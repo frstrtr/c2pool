@@ -131,3 +131,40 @@ endif()
 target_include_directories(btclibs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} util crypto compat)
 
 target_link_libraries(btclibs Boost::headers nlohmann_json::nlohmann_json)
+
+# ---------------------------------------------------------------------------
+# btclibs_script: Bitcoin Core v27.2's consensus script interpreter
+# (script/interpreter, script/script_error, pubkey, primitives/transaction,
+# consensus/amount + util/transaction_identifier, util/types), vendored with the
+# edits listed in VENDOR.md and nothing else. Every declaration is in namespace
+# legacy, like uint256.h / hash.h / serialize.h above, so nothing here can
+# collide with c2pool's own global uint256 / HashWriter / ::Serialize.
+#
+# A separate static archive, not part of btclibs: only a target that asks for
+# script verification (core_script_verify -> share_test today) pulls the
+# interpreter and its libsecp256k1 schnorrsig/extrakeys symbols in; every other
+# binary links exactly what it linked before.
+#
+# The EllSwift (BIP324) and pubkey-recovery code in pubkey.cpp is compiled out:
+# the interpreter uses neither, EllSwift needs libsecp256k1 >= 0.4 (the floor
+# here is 0.2.0, checked at configure time in the top-level CMakeLists.txt), and
+# recovery is an optional module.
+add_library(btclibs_script STATIC
+        consensus/amount.h
+        util/types.h
+        util/transaction_identifier.h
+        script/script_error.h
+        script/script_error.cpp
+        pubkey.h
+        pubkey.cpp
+        primitives/transaction.h
+        primitives/transaction.cpp
+        script/interpreter.h
+        script/interpreter.cpp
+        )
+target_compile_definitions(btclibs_script PRIVATE C2POOL_BTCLIBS_NO_ELLSWIFT C2POOL_BTCLIBS_NO_RECOVERY)
+# Assertions stay on, as Bitcoin Core builds this code (it refuses NDEBUG):
+# under NDEBUG its assert(false) on unreachable paths (EvalChecksig,
+# HandleMissingData) becomes falling off the end of a bool function.
+target_compile_options(btclibs_script PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+target_link_libraries(btclibs_script PUBLIC btclibs ${SECP256K1_LIBRARIES})
