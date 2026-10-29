@@ -136,6 +136,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (REAL peg-in / peg-out), pegin outputs without a kernel, empty vin/vout,
     # a loose HogEx -- counted by code with the kernel fees given up. Same
     # folding rule.
+    #
+    # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
+    # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
+    # activation height against litecoind's GetBlockScriptFlags and dogecoind's
+    # ConnectBlock. Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -172,6 +177,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
         restart_reorg_supersede_test.cpp
+        script_flags_test.cpp
         self_connection_ban_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
@@ -188,6 +194,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         core ltc
     )
     target_link_libraries(share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)  # OBJECT-lib SCC direct-naming (#22/#39)
+    target_link_libraries(share_test PRIVATE core_script_verify)  # script_*_test.cpp
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
