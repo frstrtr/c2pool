@@ -147,6 +147,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # vectors/README.md) plus BIP341's wallet vectors, run through the Bitcoin
     # Core v27.2 interpreter vendored in btclibs_script, directly and through
     # core::coin::verify_tx_scripts. Same folding rule.
+    #
+    # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
+    # verify_input_script driven with spends signed here by libsecp256k1
+    # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
+    # Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -185,6 +190,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
         script_vectors_test.cpp
+        script_verify_api_test.cpp
         self_connection_ban_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
