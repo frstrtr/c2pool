@@ -114,6 +114,30 @@ else()
     set(SECP256K1_INCLUDE_DIRS "")
 endif()
 
+# Script verification (btclibs_script: Bitcoin Core v27.2 pubkey.cpp, see
+# src/btclibs/VENDOR.md) needs libsecp256k1 >= 0.2.0 -- secp256k1_selftest and
+# secp256k1_context_static first shipped there -- built with the schnorrsig and
+# extrakeys modules (BIP340 signatures, BIP341 output-key tweaks). Ubuntu 24.04's
+# libsecp256k1-dev (0.2.0) and Homebrew's secp256k1 have both modules; an
+# upstream source build enables them by default. A library without them is a
+# configure error, never a build that silently cannot check Taproot spends.
+include(CheckSymbolExists)
+set(CMAKE_REQUIRED_LIBRARIES ${SECP256K1_LIBRARIES})
+set(CMAKE_REQUIRED_INCLUDES ${SECP256K1_INCLUDE_DIRS})
+check_symbol_exists(secp256k1_selftest "secp256k1.h" C2POOL_SECP256K1_HAS_SELFTEST)
+check_symbol_exists(secp256k1_schnorrsig_verify "secp256k1.h;secp256k1_schnorrsig.h" C2POOL_SECP256K1_HAS_SCHNORRSIG)
+check_symbol_exists(secp256k1_xonly_pubkey_tweak_add_check "secp256k1.h;secp256k1_extrakeys.h" C2POOL_SECP256K1_HAS_EXTRAKEYS)
+unset(CMAKE_REQUIRED_LIBRARIES)
+unset(CMAKE_REQUIRED_INCLUDES)
+if(NOT C2POOL_SECP256K1_HAS_SELFTEST)
+    message(FATAL_ERROR "libsecp256k1 >= 0.2.0 is required (secp256k1_selftest not found in ${SECP256K1_LIBRARIES})")
+endif()
+if(NOT C2POOL_SECP256K1_HAS_SCHNORRSIG OR NOT C2POOL_SECP256K1_HAS_EXTRAKEYS)
+    message(FATAL_ERROR "libsecp256k1 must be built with the schnorrsig and extrakeys modules "
+                        "(-DSECP256K1_ENABLE_MODULE_SCHNORRSIG=ON -DSECP256K1_ENABLE_MODULE_EXTRAKEYS=ON, "
+                        "or --enable-module-schnorrsig --enable-module-extrakeys)")
+endif()
+
 # ── E1 Phase-L: optional dashbls (BLS12-381) backend for type-6 quorum-
 # commitment verification ────────────────────────────────────────────────────
 # dashpay/bls-signatures ("dashbls", relic-backed, Apache-2.0) — the SAME
