@@ -74,4 +74,11 @@ target_link_libraries(core PUBLIC Boost::headers Boost::exception Boost::log Boo
 # Add LevelDB include directories
 target_include_directories(core PUBLIC ${LEVELDB_INCLUDE_DIRS})
 
+# Consensus script verification (coin/script_verify.hpp): the plain-bytes API
+# over the vendored Bitcoin Core interpreter (btclibs_script). Its own static
+# library, NOT a source of the `core` OBJECT library: object libraries link
+# every object into every binary, and nothing outside the tests calls this yet.
+add_library(core_script_verify STATIC coin/script_verify.hpp coin/script_verify.cpp)
+target_link_libraries(core_script_verify PUBLIC btclibs_script)
+
 add_subdirectory(test)

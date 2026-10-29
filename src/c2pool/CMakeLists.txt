@@ -147,6 +147,12 @@ target_link_libraries(c2pool
     ${Boost_LIBRARIES}
 )
 target_link_libraries(c2pool c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
+# Script verification (core_script_verify -> btclibs_script, the vendored
+# Bitcoin Core interpreter) is linked into no binary yet. Build it with this
+# target anyway: the Windows and macOS CI jobs build only `c2pool`, and this is
+# how they compile the interpreter against their own libsecp256k1. Build order
+# only; the c2pool binary is unchanged.
+add_dependencies(c2pool core_script_verify)
 
 # Enhanced version with explicit name (for backward compatibility)
 add_executable(c2pool_enhanced main_ltc.cpp)
