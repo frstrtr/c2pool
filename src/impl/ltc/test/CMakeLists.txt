@@ -141,6 +141,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
     # activation height against litecoind's GetBlockScriptFlags and dogecoind's
     # ConnectBlock. Same folding rule.
+    #
+    # script_vectors_test.cpp: Litecoin Core's and Dogecoin Core v1.14.9's own
+    # script_tests / tx_valid / tx_invalid / sighash vectors (vectors/, see
+    # vectors/README.md) plus BIP341's wallet vectors, run through the Bitcoin
+    # Core v27.2 interpreter vendored in btclibs_script, directly and through
+    # core::coin::verify_tx_scripts. Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -178,6 +184,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         pool_rate_head_select_test.cpp
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
+        script_vectors_test.cpp
         self_connection_ban_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
@@ -199,7 +206,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
         LTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp"
-        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")   # #1129 5-lane structural guard
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."   # #1129 5-lane structural guard
+        C2POOL_SCRIPT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")  # script_vectors_test.cpp
 
     include(GoogleTest)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
