@@ -453,10 +453,106 @@ if [ -s "$REL_BODY" ]; then
 fi
 [ "$n12" -ge 2 ] || bad "CASE 12: exercised $n12 lock config(s), want at least 2 (RAM + disk)"
 
+# ----------------------------------------------------------------------------
+# CASE 13: CodeQL c-cpp is a long leg on the VM905 build-host semaphore too
+# (option (i)). It must take the build-host lock with the SAME slots as the
+# build.yml long legs, under its own holder-env, AFTER the RAM lock; release it
+# BEFORE the RAM lock; and no job anywhere may take the two in the other order
+# (that is the only way the two semaphores could deadlock). Then the ACTUAL
+# acquire.sh takes both in one job env and the shared release body frees both.
+# ----------------------------------------------------------------------------
+echo; echo "### CASE 13 DUAL LOCK: CodeQL takes RAM then build-host (long leg), releases both"
+if python3 - "$ROOT" <<'PY2'
+import sys, yaml
+root = sys.argv[1]
+RAM, BLD = "/tmp/c2pool-heavy-leg.lock", "/tmp/c2pool-build-heavy-leg.lock"
+LONG = ("linux", "coin-bch", "coin-dgb-auxdoge", "linux-dash-bls")
+bad, long_slots = [], set()
+def acq(steps):
+    out = {}
+    for i, s in enumerate(steps):
+        if s.get("uses") == "./.github/actions/heavy-leg-lock":
+            w = s.get("with") or {}
+            out[str(w.get("lock-file", RAM))] = (i, w)
+    return out
+def rel(steps, lock):
+    return [i for i, s in enumerate(steps) if str((s.get("env") or {}).get("RELEASE_LOCK", "")) == lock]
+for wf in ("build.yml", "codeql-analysis.yml"):
+    for jn, job in (yaml.safe_load(open(f"{root}/.github/workflows/{wf}"))["jobs"] or {}).items():
+        a = acq(job.get("steps") or [])
+        if wf == "build.yml" and jn in LONG and BLD in a:
+            long_slots.add(str(a[BLD][1].get("slots", "")))
+        if RAM in a and BLD in a and a[BLD][0] < a[RAM][0]:
+            bad.append(f"{wf}:{jn} takes the build-host lock BEFORE the RAM lock (deadlock order)")
+steps = yaml.safe_load(open(f"{root}/.github/workflows/codeql-analysis.yml"))["jobs"]["analyze"]["steps"]
+a = acq(steps)
+if BLD not in a:
+    bad.append("codeql-analysis.yml:analyze does not take the VM905 build-host lock")
+elif RAM not in a:
+    bad.append("codeql-analysis.yml:analyze does not take the RAM lock")
+else:
+    (ri, rw), (bi, bw) = a[RAM], a[BLD]
+    if len(long_slots) != 1 or str(bw.get("slots", "")) not in long_slots:
+        bad.append(f"CodeQL build-host slots {bw.get('slots')!r} != build.yml long legs {sorted(long_slots)}")
+    if str(bw.get("holder-env", "HEAVY_LEG_LOCK_HOLDER")) == str(rw.get("holder-env", "HEAVY_LEG_LOCK_HOLDER")):
+        bad.append("CodeQL RAM and build-host locks share a holder-env (one pid would overwrite the other)")
+    if str(bw.get("if", "")) != str(rw.get("if", "")):
+        bad.append("CodeQL build-host acquire is gated differently from the RAM acquire")
+    rr, rb = rel(steps, RAM), rel(steps, BLD)
+    if len(rr) != 1 or len(rb) != 1:
+        bad.append(f"CodeQL release steps: RAM {len(rr)}, build-host {len(rb)}, want 1 each")
+    elif rb[0] > rr[0]:
+        bad.append("CodeQL releases the RAM lock before the build-host lock (want reverse of acquire order)")
+    print(f"  analyze: RAM step {ri}, build-host step {bi} slots {bw.get('slots')} via {bw.get('holder-env')}; long-leg slots {sorted(long_slots)}", file=sys.stderr)
+for b in bad:
+    print("  " + b, file=sys.stderr)
+raise SystemExit(1 if bad else 0)
+PY2
+then
+  ok "CASE 13: CodeQL takes RAM then build-host (long-leg slots, own holder-env), releases in reverse; no job takes them build-host first"
+else
+  bad "CASE 13: dual-lock wiring missing or out of order (see above)"
+fi
+G13="$TMP/g13"; rm -f "$G13"
+L13R="$TMP/case13-ram.lock"; H13R="$TMP/case13-ram.holder"
+L13B="$TMP/case13-bld.lock"; H13B="$TMP/case13-bld.holder"
+if HEAVY_LEG_LOCK="$L13R" HEAVY_LEG_HOLDERFILE="$H13R" HEAVY_LEG_WAIT=10 HEAVY_LEG_TTL=90 HEAVY_LEG_SWEEP=1 \
+     HEAVY_LEG_SLOTS=1 HEAVY_LEG_HOLDER_ENV=HEAVY_LEG_LOCK_HOLDER RUNNER_NAME="honesty-test-dual" \
+     GITHUB_ENV="$G13" bash "$ACQ_SH" > "$TMP/c13r.log" 2>&1 \
+   && HEAVY_LEG_LOCK="$L13B" HEAVY_LEG_HOLDERFILE="$H13B" HEAVY_LEG_WAIT=10 HEAVY_LEG_TTL=90 HEAVY_LEG_SWEEP=1 \
+     HEAVY_LEG_SLOTS=1 HEAVY_LEG_HOLDER_ENV=BUILD_HEAVY_LEG_LOCK_HOLDER RUNNER_NAME="honesty-test-dual" \
+     GITHUB_ENV="$G13" bash "$ACQ_SH" > "$TMP/c13b.log" 2>&1; then
+  pr13="$(sed -n "s/^HEAVY_LEG_LOCK_HOLDER=//p" "$G13" | tail -1)"
+  pb13="$(sed -n "s/^BUILD_HEAVY_LEG_LOCK_HOLDER=//p" "$G13" | tail -1)"
+  if [ -n "$pr13" ] && [ -n "$pb13" ] && [ "$pr13" != "$pb13" ] && alive "$pr13" && alive "$pb13"; then
+    ok "CASE 13: one job env holds both locks, two distinct live holders ($pr13 RAM, $pb13 build-host)"
+  else
+    bad "CASE 13: holder pids not both recorded/distinct/alive: RAM='$pr13' build='$pb13'"
+  fi
+  if [ -s "$REL_BODY" ]; then
+    ob13="$(run_release "$L13B" "$H13B" BUILD_HEAVY_LEG_LOCK_HOLDER "$pb13" 2>&1)" || true
+    or13="$(run_release "$L13R" "$H13R" HEAVY_LEG_LOCK_HOLDER "$pr13" 2>&1)" || true
+    if printf '%s\n' "$ob13" | grep -qxF "released $L13B, holder $pb13" \
+       && printf '%s\n' "$or13" | grep -qxF "released $L13R, holder $pr13" \
+       && ! alive "$pb13" && ! alive "$pr13" \
+       && flock -n "$L13B.1" -c true && flock -n "$L13R.1" -c true; then
+      ok "CASE 13: shared release body frees build-host then RAM, each by name"
+    else
+      bad "CASE 13: dual release failed: build='$ob13' ram='$or13'"
+    fi
+  else
+    bad "CASE 13: no release body extracted (CASE 12 failed)"
+  fi
+else
+  bad "CASE 13: dual acquire failed: $(tail -1 "$TMP/c13r.log") / $(tail -1 "$TMP/c13b.log")"
+fi
+for _p in "${pr13:-}" "${pb13:-}"; do [ -n "$_p" ] && kill "$_p" 2>/dev/null || true; done
+drop_all "$L13R"; drop_all "$L13B"
+
 echo
 echo "RESULT: ${npass} passed, ${nfail} failed"
 if [ "$fail" = 0 ]; then
-  echo "HONESTY GATE PASSED: perturb -> reaped -> green ; restore leak -> red ; slot override honoured/ignored as specified ; RAM clamp load-bearing ; RAM lock callers agree ; release steps free and name every lock"
+  echo "HONESTY GATE PASSED: perturb -> reaped -> green ; restore leak -> red ; slot override honoured/ignored as specified ; RAM clamp load-bearing ; RAM lock callers agree ; release steps free and name every lock ; CodeQL dual lock ordered"
 else
   echo "HONESTY GATE FAILED"
 fi

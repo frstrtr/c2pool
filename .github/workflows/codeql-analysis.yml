@@ -94,8 +94,9 @@ jobs:
       # (/tmp/c2pool-heavy-leg.lock, slots 2, 20 GB/slot RAM clamp). Until the
       # acquire.sh wiring this step locked /tmp/c2pool-build-heavy-leg.lock (the
       # VM905 build-host semaphore) instead, so the "shared flock" described
-      # above did not exist; CodeQL no longer counts against that build
-      # semaphore. Held by a disowned holder process so it spans every step of
+      # above did not exist. CodeQL now takes BOTH: this RAM lock first, then
+      # the build-host semaphore as a long leg (next step). Each lock is
+      # held by a disowned holder process so it spans every step of
       # this job (the heavy "Perform CodeQL Analysis" phase is an action step
       # that cannot be wrapped in a shell flock). Released by the always() step
       # at the end of the job; the holder also has a 4 h TTL so a host-reaped
@@ -115,6 +116,22 @@ jobs:
           holder-file: /tmp/c2pool-heavy-leg.holder
           slots: "2"
           mem-gb-per-slot: "20"
+      # c-cpp CodeQL is a full from-source build plus a 20 GB analysis, so it
+      # also counts as one of VM905's long legs on the build-host semaphore
+      # (slots "3", same as the build.yml compile legs). Without it VM905 could
+      # co-schedule 3 long legs + 2 CodeQL legs (~65 GiB observed-max mix vs
+      # 62.8 GiB RAM). Taken AFTER the RAM lock: every job that holds both takes
+      # the RAM lock first, so the two semaphores cannot deadlock (heavy-leg-lock
+      # test.sh CASE 13). Its own holder-env keeps the RAM holder pid intact;
+      # released by its own always() step below.
+      - name: Acquire VM905 build-host heavy-leg semaphore (long leg)
+        if: matrix.build-mode == 'manual' && runner.environment != 'github-hosted'
+        uses: ./.github/actions/heavy-leg-lock
+        with:
+          lock-file: /tmp/c2pool-build-heavy-leg.lock
+          holder-file: /tmp/c2pool-build-heavy-leg.holder
+          slots: "3"
+          holder-env: BUILD_HEAVY_LEG_LOCK_HOLDER
       - name: Checkout repository
         uses: actions/checkout@v6
 
@@ -318,6 +335,36 @@ jobs:
       # lock; the step env names the lock, its holder markers and the GITHUB_ENV
       # var acquire.sh exported the holder pid into. The log line names the lock
       # and holder it released. heavy-leg-lock/test.sh CASE 12 runs these bodies.
+      - name: Release VM905 build-host heavy-leg semaphore
+        if: always() && matrix.build-mode == 'manual' && runner.environment != 'github-hosted'
+        shell: bash
+        env:
+          RELEASE_LOCK: /tmp/c2pool-build-heavy-leg.lock
+          RELEASE_HOLDERFILE: /tmp/c2pool-build-heavy-leg.holder
+          RELEASE_HOLDER_ENV: BUILD_HEAVY_LEG_LOCK_HOLDER
+        run: |
+          alive() { case "$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')" in ''|Z*) return 1 ;; esac; }
+          H=""
+          if [ -n "${RELEASE_HOLDER_ENV:-}" ]; then H="${!RELEASE_HOLDER_ENV:-}"; fi
+          if [ -z "$H" ]; then
+            echo "no ${RELEASE_LOCK} holder recorded in this job, nothing to release"
+            exit 0
+          fi
+          note=""
+          kill "$H" 2>/dev/null || note=" (holder had already exited)"
+          for _i in 1 2 3 4 5 6 7 8 9 10; do alive "$H" || break; sleep 0.5; done
+          # drop whichever per-slot marker this holder owns
+          for MF in "${RELEASE_HOLDERFILE}".*; do
+            [ -f "$MF" ] || continue
+            read -r _mh _ < "$MF" 2>/dev/null || true
+            [ "${_mh:-}" = "$H" ] && rm -f "$MF" || true
+          done
+          if alive "$H"; then
+            echo "::warning::${RELEASE_LOCK} holder ${H} still alive after SIGTERM; its worker-death watch frees the slot at job end"
+          else
+            echo "released ${RELEASE_LOCK}, holder ${H}${note}"
+          fi
+      # Reverse of acquire order: build-host semaphore above, RAM lock here.
       - name: Release per-host heavy-leg lock
         if: always() && matrix.build-mode == 'manual' && runner.environment != 'github-hosted'
         shell: bash
