@@ -1745,10 +1745,12 @@ private:
         for (std::uint32_t k = taken ? 1 : 0; k < n; ++k) (void)dos_.grant_randomx(src, now_ns());
     }
     // BAN: the sender's address banned for ban_seconds (no address: the link dropped); the line names the check.
-    void ban(std::uint64_t p, const std::string& why) {
+    void ban(std::uint64_t p, const std::string& why) { ban(p, src_of(p), why); }
+    // ... with the source recorded with a job (a job's verdict): it names the sender's address after its link is gone.
+    void ban(std::uint64_t p, std::uint64_t src, const std::string& why) {
         st_.bans++;
         log("relay: peer " + std::to_string(p) + " BANNED: " + (why.empty() ? std::string("(no reason given)") : why));
-        defer_drop(p, src_of(p), true);
+        defer_drop(p, src, true);
     }
     // The job's token back: the solicited credit, or the source's token (a valid object, or no RandomX spent).
     void refund(const Job& j) {
@@ -1880,9 +1882,9 @@ private:
             const bool taken = kept && !j.solicited;
             const bool solicited = j.solicited;
             ++rx_events_;  // not judged until its placement runs (E-193)
-            post([this, t = std::move(t), taken, solicited, fresh]() mutable {
+            post([this, t = std::move(t), src = j.src, taken, solicited, fresh]() mutable {
                 --rx_events_;
-                complete_job(std::move(t), taken, solicited, fresh);
+                complete_job(std::move(t), src, taken, solicited, fresh);
             });
             return;
         }
@@ -1927,14 +1929,16 @@ private:
         }
         if (!j.solicited && fresh > 0) valid_count(j.peer, fresh);  // its first placement, a re-run or not
         bool kept = false;
-        for (const NodeEventResult& r : rs) kept = apply_result(j.peer, r, !kept) || kept;
+        for (const NodeEventResult& r : rs) kept = apply_result(j.peer, r, !kept, j.src) || kept;
         if (!kept) refund(j);
         run_effects(fx);
     }
     // The placement on the owner. The carriers it releases whose admission fails with a RandomX failure come back
     // from the node (take_rx_failed) and are parked and run again; the placed carrier keeps its result and effects.
-    // A RandomX failure of this frame's own re-admission parks this frame (its solicited state kept).
-    void complete_job(PathbNode::CarrierTicket t, bool token_kept, bool solicited = false, std::uint64_t fresh = 0) {
+    // A RandomX failure of this frame's own re-admission parks this frame (its solicited state kept). src: the source
+    // recorded with the job (its verdict's BAN).
+    void complete_job(PathbNode::CarrierTicket t, std::uint64_t src, bool token_kept, bool solicited = false,
+                      std::uint64_t fresh = 0) {
         const std::uint64_t peer = t.peer;
         const Hash32 digest = ::v37::sha256d(t.frame);
         std::vector<std::uint8_t> frame = t.frame;
@@ -1968,7 +1972,7 @@ private:
         if (!solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                            r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
             valid_count(peer, 1 + fresh);  // its first placement, a re-run or not: its own body and its new carried ones
-        (void)apply_result(peer, r, token_kept);
+        (void)apply_result(peer, r, token_kept, src);
         run_effects(fx);
     }
     // A RandomX failure (RandomxFailure from the hash) inside an admission: node-internal, a local alarm; the token
@@ -2553,8 +2557,8 @@ private:
         return "admission row R" + std::to_string(static_cast<int>(row)) + " of " + hex_short(id);
     }
     // The tokens of an outcome; true: the job's token is kept (STRIKE or BAN). A STRIKE, REFUSE or BAN logs its row and
-    // the id of the body it names.
-    bool apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken) {
+    // the id of the body it names. A BAN names `src`, the source recorded with the job (its link may be gone by now).
+    bool apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken, std::uint64_t src) {
         for (const auto& [q, n] : r.admit.peer_tokens) strike(q, n, false);
         const auto named = [&]() { return admission_text(r.admit.row, r.admit.id != Hash32{} ? r.admit.id : r.object); };
         switch (r.admit.verdict) {
@@ -2562,7 +2566,7 @@ private:
                 log("relay: peer " + std::to_string(peer) + " STRIKE: " + named());
                 strike(peer, std::max<std::uint32_t>(r.admit.strike, 1), token_taken);
                 return true;
-            case AdmitVerdict::Ban: ban(peer, named()); return true;
+            case AdmitVerdict::Ban: ban(peer, src, named()); return true;
             case AdmitVerdict::Refuse: log("relay: peer " + std::to_string(peer) + " REFUSE: " + named()); return false;
             case AdmitVerdict::Drop: st_.drops++; return false;
             default: return false;

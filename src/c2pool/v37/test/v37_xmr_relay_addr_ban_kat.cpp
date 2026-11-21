@@ -33,6 +33,11 @@
 //       fails is banned BY ADDRESS: dropped, its other queued receipts dropped
 //       with no RandomX evaluation, its redial refused at accept and never
 //       HELLO-ok, while a peer from 127.0.0.3 connects and passes HELLO
+//   K6  relay: a receipt job and a carrier job of a peer dialing from
+//       127.0.0.2, held for a seed not keyed; keyed, the re-run finds the PoW
+//       below d: the address is BANNED through the source recorded with the
+//       job, the link up (control) or gone before the verdict; a redial from
+//       127.0.0.2 is refused at accept
 // Loopback only (127.0.0.x); a RandomX stub; no monerod.
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -45,7 +50,11 @@
 #include <chrono>
 #include <mutex>
 #include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "xmr_pathb_relay_test_util.hpp"
 #include <c2pool/v37/carrier_net.hpp>
@@ -105,6 +114,107 @@ struct Srv {
         node.set_now_fn([this] { return base + std::chrono::seconds(offset_s.load()); });
     }
 };
+
+// A raw peer dialing from `src` (127.0.0.x); its up / down events recorded.
+struct RawPeer {
+    std::atomic<PeerId> pid{0};
+    std::atomic<bool> down{false};
+    CarrierPeerNode node;  // last: destroyed first (its threads use the members above)
+    explicit RawPeer(const char* src) {
+        node.set_dial_source(src);
+        node.set_on_peer_event([this](PeerId q, bool up) {
+            if (up) pid = q;
+            else down = true;
+        });
+    }
+    // The link to n's relay, n's HELLO sent on it (another node nonce).
+    PeerId dial(RNode& n, u16 port) {
+        const PeerId q = node.add_peer_id("127.0.0.1", port);
+        if (q) node.send_to(q, n.hello_bytes(n.r().node_nonce() ^ 0x5151, 0));
+        return q;
+    }
+};
+
+// K6's RandomX stub: the body with nonce kNkNonce answers "seed not keyed" until `keyed`, then fails its PoW.
+static constexpr std::uint32_t kNkNonce = 0x0BADC0DE;
+struct NkStub {
+    std::atomic<bool> keyed{false};
+    std::mutex m;
+    pb::Hash32 seed{};
+    bool seen = false;
+};
+
+// K6: a receipt (`carrier` false) or carrier job of E (127.0.0.2) held for its seed, not keyed; E's link gone before the
+// verdict (`leave`) or up; keyed, the re-run fails the PoW: 127.0.0.2 banned by address, a redial refused at accept.
+static void k6(Checker& C, bool carrier, bool leave) {
+    const std::string tag = std::string("K6 ") + (carrier ? "carrier" : "receipt") + (leave ? ", link gone" : ", link up");
+    Rig rig;
+    auto B = rig.make("B", Rig::opts(true), /*launch=*/true);
+    const auto nk = std::make_shared<NkStub>();
+    B->rx = [nk](const pb::HashingBlob& b, std::uint64_t, const pb::Hash32& seed) {
+        if (b.nonce != kNkNonce) return true;
+        if (nk->keyed.load()) return false;  // keyed now: the PoW fails
+        {
+            std::lock_guard<std::mutex> lk(nk->m);
+            nk->seed = seed;
+            nk->seen = true;
+        }
+        throw pb::RandomxNotKeyed("K6: the seed is not keyed", seed);
+    };
+    std::string why;
+    C(B->start(why), tag + ": relay B starts " + why);
+    const u16 port = B->port();
+    // a carrier: a job on B's best tip; a receipt: a job on a tip B has moved past
+    const bool c1 = rig.mine(*B, 0, 11).action == pb::NodeAction::Placed;
+    const std::optional<pb::PathbJob> j = rig.job(*B, 4, 77);
+    const bool c2 = carrier || rig.mine(*B, 0, 12).action == pb::NodeAction::Placed;
+    C(c1 && c2 && j.has_value() && (!carrier || j->tip == B->best()), tag + ": B mines; a job");
+    if (!j) return;
+    std::vector<u8> frame;
+    if (carrier) {
+        pb::CarrierBodyV3 c;
+        c.own = body_of(*j, kNkNonce);
+        c.carried = j->carried;
+        frame = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max).value_or(std::vector<u8>{});
+    } else {
+        frame = pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{body_of(*j, kNkNonce)}, pb::kRuledLaneParams)
+                        .value_or(std::vector<u8>{});
+    }
+    const auto& s = B->st();
+    RawPeer e("127.0.0.2");
+    const PeerId ep = e.dial(*B, port);
+    C(ep != 0 && wait_until([&] { return B->r().ready_peers().size() == 1; }, 5000ms, 10ms),
+      tag + ": E (from 127.0.0.2) passes HELLO at B");
+    e.node.send_to(ep, frame);
+    C(!frame.empty() && wait_until([&] { return B->r().seed_held() == 1; }, 5000ms, 10ms) && s.bans.load() == 0,
+      tag + ": E's frame held for its seed (not keyed); no ban");
+    if (leave) {
+        e.node.stop();
+        C(wait_until([&] { return B->r().ready_peers().empty(); }, 5000ms, 10ms), tag + ": E's link gone before the verdict");
+    }
+    pb::Hash32 seed{};
+    bool seen = false;
+    {
+        std::lock_guard<std::mutex> lk(nk->m);
+        seed = nk->seed;
+        seen = nk->seen;
+    }
+    nk->keyed = true;
+    B->r().on_seed_keyed(seed);
+    C(seen && wait_until([&] { return s.addr_bans.load() == 1; }, 5000ms, 10ms) &&
+              B->links.net().is_banned_key(key_of("127.0.0.2")) && B->r().seed_held() == 0,
+      tag + ": keyed, its re-run fails the PoW: 127.0.0.2 BANNED BY ADDRESS (the source recorded with the job)");
+    if (!leave) C(wait_until([&] { return e.down.load(); }, 5000ms, 10ms), tag + ": E's link dropped");
+    e.node.stop();
+    RawPeer e2("127.0.0.2");
+    const u64 ref0 = B->links.net().refused_banned();
+    (void)e2.dial(*B, port);
+    C(wait_until([&] { return B->links.net().refused_banned() == ref0 + 1 && e2.down.load(); }, 5000ms, 10ms) &&
+              B->r().ready_peers().empty(),
+      tag + ": E redials from 127.0.0.2: refused at accept");
+    e2.node.stop();
+    if (C.fail) B->dump_logs();
+}
 
 int main() {
     Checker C;
@@ -297,5 +407,9 @@ int main() {
         good.stop();
         if (C.fail) B->dump_logs();
     }
+
+    // ── K6 relay: a deferred BAN by the source recorded with the job ───────
+    for (const bool carrier : {false, true})
+        for (const bool leave : {false, true}) k6(C, carrier, leave);
     return C.done("v37_xmr_relay_addr_ban_kat");
 }
