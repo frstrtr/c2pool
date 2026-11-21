@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <regex>
 #include <span>
@@ -746,7 +747,10 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
     EXPECT_EQ(won_block_time_check(span_of(with_time(1001)), 1000), "");
     EXPECT_NE(won_block_time_check(span_of(with_time(1000)), 1000), "");
     EXPECT_NE(won_block_time_check(span_of(with_time(999)), 1000), "");
-    EXPECT_NE(won_block_time_check(span_of(with_time(1001)), std::nullopt), "");
+    // An unknown median (the parent known, its 11-header window not held)
+    // does not refuse the relay; it is logged.
+    EXPECT_EQ(won_block_time_check(span_of(with_time(1001)), std::nullopt), "");
+    EXPECT_EQ(won_block_time_check(span_of(with_time(999)), std::nullopt), "");
     EXPECT_NE(won_block_time_check(span_of(std::vector<unsigned char>(79, 0)), 0), "");
 
     // Through the production binding on a real header chain (easy powLimit,
@@ -796,4 +800,82 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
         EXPECT_EQ(relayed, after ? 1 : 0) << time;
         EXPECT_EQ(submitted, after ? 1 : 0) << time;
     }
+}
+
+// A block-solving share whose header time is at or before its parent's median
+// time past is not relayed on either path that fires the hook: a peer's share
+// through the verify path (check_verified_block_solution, as attempt_verify
+// calls it), and a stored share the startup scan re-fires
+// (scan_chain_for_blocks). The hook is the production shape: the real
+// dispatcher over the relay check main_btc binds. The share stays in the chain
+// with its block-solution flag either way; a share after the median is relayed.
+TEST(BtcFoundBlock, PeerAndStartupScanBlocksNotAfterTheMedianTimePastAreNotRelayed)
+{
+    auto params = btc::coin::BTCChainParams::mainnet();
+    params.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    const uint32_t tip = kInterval * (kK + 1) - 2;
+    MainnetChain m(params, 0x207fffff, tip);
+    ASSERT_TRUE(m.rule_agrees);
+    const int64_t mtp = static_cast<int64_t>(kT0) + 600 * (tip - 5 - kSeedH);
+    ASSERT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(mtp));
+
+    std::map<uint256, std::vector<unsigned char>> blocks;
+    auto solved_at = [&](int64_t time) {
+        std::vector<unsigned char> block;
+        for (uint32_t n = 0; n < 1000; ++n) {
+            block = header_bytes(make_header(m.at(tip), static_cast<uint32_t>(time), 0x207fffff, n));
+            if (hash80(block) <= chain::bits_to_target(0x207fffff)) break;
+        }
+        block.push_back(0x01);
+        const uint256 h = hash80(block);
+        blocks[h] = block;
+        return h;
+    };
+    const uint256 old_block = solved_at(mtp), new_block = solved_at(mtp + 1);
+
+    struct Wired {
+        btc::ShareTracker t;
+        int relayed = 0, submitted = 0;
+    };
+    auto wire = [&](Wired& w) {
+        btc::bind_found_block_oracle(w.t, m.chain);
+        btc::coin::WonBlockReconstructor rebuild =
+            [&blocks](const uint256& h) -> std::optional<std::pair<std::vector<unsigned char>, std::string>> {
+                auto it = blocks.find(h);
+                if (it == blocks.end()) return std::nullopt;
+                return std::make_pair(it->second, std::string("00"));
+            };
+        w.t.set_on_block_found(btc::coin::make_on_block_found(
+            btc::coin::with_relay_check(std::move(rebuild), btc::make_won_block_relay_check(w.t)),
+            [&w](const std::vector<unsigned char>&) { ++w.relayed; return true; },
+            [&w](const std::string&) { ++w.submitted; return true; }));
+    };
+
+    // A peer's shares through the verify path.
+    Wired peer;
+    wire(peer);
+    add_share(peer.t, old_block, uint256(), m.at(tip), 0x207fffff, static_cast<uint32_t>(mtp));
+    add_share(peer.t, new_block, uint256(), m.at(tip), 0x207fffff, static_cast<uint32_t>(mtp + 1));
+    EXPECT_TRUE(peer.t.check_verified_block_solution(old_block, pow_meeting(0x207fffff)));
+    EXPECT_EQ(peer.relayed, 0);
+    EXPECT_EQ(peer.submitted, 0);
+    EXPECT_TRUE(peer.t.chain.contains(old_block));
+    EXPECT_TRUE(peer.t.chain.get_index(old_block)->is_block_solution);
+    EXPECT_TRUE(peer.t.check_verified_block_solution(new_block, pow_meeting(0x207fffff)));
+    EXPECT_EQ(peer.relayed, 1);
+    EXPECT_EQ(peer.submitted, 1);
+
+    // Stored shares re-fired by the startup scan.
+    Wired scan;
+    wire(scan);
+    add_share(scan.t, old_block, uint256(), m.at(tip), 0x207fffff, static_cast<uint32_t>(mtp));
+    add_share(scan.t, new_block, old_block, m.at(tip), 0x207fffff, static_cast<uint32_t>(mtp + 1));
+    scan.t.chain.get_index(old_block)->pow_hash = pow_meeting(0x207fffff);
+    scan.t.chain.get_index(new_block)->pow_hash = pow_meeting(0x207fffff);
+    scan.t.scan_chain_for_blocks(new_block, 10);
+    EXPECT_EQ(scan.relayed, 1);     // the share after the median only
+    EXPECT_EQ(scan.submitted, 1);
+    EXPECT_TRUE(scan.t.chain.contains(old_block));
+    EXPECT_TRUE(scan.t.chain.get_index(old_block)->is_block_solution);
+    EXPECT_TRUE(scan.t.chain.get_index(new_block)->is_block_solution);
 }

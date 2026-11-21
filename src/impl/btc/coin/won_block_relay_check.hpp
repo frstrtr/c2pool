@@ -64,18 +64,29 @@ inline std::string won_block_relay_check(std::span<const unsigned char> block,
     return {};
 }
 
-/// The median-time-past rule for a block about to be relayed: its header time
-/// must be after the median time past of its parent (Core
-/// ContextualCheckBlockHeader, "time-too-old"). Returns "" when it is; a block
-/// whose parent's median time past is unknown (nullopt) is refused too. Only
-/// the relay of the block is gated: the share itself is not touched.
+/// The median-time-past rule for a block about to be relayed: a header time at
+/// or before the median time past of its parent (Core
+/// ContextualCheckBlockHeader, "time-too-old") refuses the relay. A median
+/// that is unknown here (nullopt: the parent is known to the bits check, but
+/// fewer than 11 headers are held at and below it, as after a cold start or a
+/// checkpoint) does not refuse: the block is relayed and that is logged,
+/// throttled (the first 3, then every 10th). Only the relay of the block is
+/// gated: the share itself is not touched. Returns "" when the block may be
+/// relayed.
 inline std::string won_block_time_check(std::span<const unsigned char> block,
                                         std::optional<int64_t> parent_median_time)
 {
     if (block.size() < 80)
         return "block shorter than its 80-byte header";
-    if (!parent_median_time)
-        return "the median time past of its parent is unknown";
+    if (!parent_median_time) {
+        static std::atomic<uint64_t> unknown{0};
+        const uint64_t n = ++unknown;
+        if (n <= 3 || n % 10 == 0)
+            LOG_WARNING << "[EMB-BTC] won block relayed without the median-time-past check: the"
+                           " median time past of its parent is unknown here (fewer than 11"
+                           " headers held at and below it) (#" << n << ")";
+        return {};
+    }
     const int64_t time = static_cast<int64_t>(static_cast<uint32_t>(block[68])
                                               | (static_cast<uint32_t>(block[69]) << 8)
                                               | (static_cast<uint32_t>(block[70]) << 16)
