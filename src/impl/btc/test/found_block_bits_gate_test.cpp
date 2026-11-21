@@ -702,6 +702,29 @@ TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
     EXPECT_FALSE(m.chain.median_time_past_of(m.at(kSeedH + 10)).has_value());
     EXPECT_FALSE(m.chain.median_time_past_of(kUnknownParent).has_value());
     EXPECT_FALSE(m.chain.median_time_past_of(m.fork).has_value());
+
+    // Out-of-order times: the last 11 headers carry
+    // T + {0, 30, 15, 60, 45, 90, 75, 120, 105, 150, 135} (each still after
+    // the median before it). The sorted median is T + 75; the 6th-newest
+    // header carries T + 90.
+    const auto rparams = btc::coin::BTCChainParams::regtest();
+    btc::coin::HeaderChain r(rparams, "");
+    r.init();
+    const uint32_t T = kT0 + 600 * 6;
+    const uint32_t offs[11] = {0, 30, 15, 60, 45, 90, 75, 120, 105, 150, 135};
+    uint256 prev = rparams.genesis_hash;
+    for (uint32_t h = 1; h <= 16; ++h) {
+        const uint32_t time = h <= 5 ? kT0 + 600 * h : T + offs[h - 6];
+        btc::coin::BlockHeaderType hdr;
+        for (uint32_t n = 0; n < 1000; ++n) {
+            hdr = make_header(prev, time, 0x207fffff, n);
+            if (btc::coin::block_hash(hdr) <= chain::bits_to_target(0x207fffff)) break;
+        }
+        ASSERT_TRUE(r.add_header(hdr)) << h;
+        prev = btc::coin::block_hash(hdr);
+    }
+    EXPECT_EQ(r.median_time_past_of(prev), std::optional<int64_t>(T + 75));
+    EXPECT_NE(r.median_time_past_of(prev), std::optional<int64_t>(T + 90));
 }
 
 // A rebuilt block is relayed only when its header time is after the median
