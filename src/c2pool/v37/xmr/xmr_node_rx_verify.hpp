@@ -21,13 +21,18 @@
 // sets it false); a seed not keyed answers RxHash::NotKeyed. key() builds a cache
 // off the verifier's lock (the keying thread) and installs it.
 // Thread-safe: m_mu guards the slots, the VM and the pin set (held for a hash,
-// a residency read, an install; never across a build).
+// a residency read, an install; never across a build). key() takes m_mu by a
+// turn: raised before the lock is taken, it makes a hash that takes m_mu
+// meanwhile wait (m_turn_cv, m_mu released) without hashing, so key()'s check
+// and its install each wait for at most the one hash in progress, however
+// close the hashes come. The condition variable waits on m_mu: no new lock.
 // ===========================================================================
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -139,11 +144,14 @@ public:
             return RxHash::Fault;
         }
         std::unique_lock<std::mutex> lk(m_mu);
+        after_turns_(lk);
         int i = slot_of_(seed);
         if (i < 0 && m_policy.lazy_prefetch_on_miss) {
+            const randomx_flags f = ::c2pool::xmr::cache_flags(m_opts);
             lk.unlock();
-            ::c2pool::xmr::CacheSlot s = build_(seed);
+            ::c2pool::xmr::CacheSlot s = build_(seed, f);
             lk.lock();
+            after_turns_(lk);
             if (s.keyed() && slot_of_(seed) < 0 && adopt_locked_(std::move(s)))
                 m_prefetches.fetch_add(1, std::memory_order_relaxed);
             i = slot_of_(seed);
@@ -166,19 +174,22 @@ public:
     }
 
     // The keying thread: the seed's cache built off m_mu, then installed (a pinned seed in a pin slot, any other in
-    // the third slot). true: the seed is resident.
+    // the third slot). true: the seed is resident. m_mu by a turn for the check and for the install: each waits for
+    // at most the one hash in progress.
     bool key(const Seed& seed) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (!ready()) {
             m_key_failed.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        randomx_flags f = RANDOMX_FLAG_DEFAULT;
         {
-            std::lock_guard<std::mutex> lk(m_mu);
+            const Turn t(*this);
             if (slot_of_(seed) >= 0) return true;
+            f = ::c2pool::xmr::cache_flags(m_opts);
         }
-        ::c2pool::xmr::CacheSlot s = build_(seed);
-        std::lock_guard<std::mutex> lk(m_mu);
+        ::c2pool::xmr::CacheSlot s = build_(seed, f);
+        const Turn t(*this);
         if (slot_of_(seed) >= 0) return true;
         if (!s.keyed() || !adopt_locked_(std::move(s))) {
             m_key_failed.fetch_add(1, std::memory_order_relaxed);
@@ -313,12 +324,8 @@ private:
             if (m_pin_role[i] && !pinned_(m_slot[i].key())) return static_cast<int>(i);
         return -1;
     }
-    ::c2pool::xmr::CacheSlot build_(const Seed& seed) const {
-        randomx_flags f;
-        {
-            std::lock_guard<std::mutex> lk(m_mu);
-            f = ::c2pool::xmr::cache_flags(m_opts);
-        }
+    // Off m_mu; f: the cache flags, read by the caller under m_mu.
+    static ::c2pool::xmr::CacheSlot build_(const Seed& seed, randomx_flags f) {
         ::c2pool::xmr::CacheSlot s(f);
         if (s.ok()) s.rekey(seed);
         return s;
@@ -336,6 +343,29 @@ private:
             bind_(i);
         }
         return true;
+    }
+    // key()'s hold of m_mu: the turn raised before the lock is taken, lowered under it.
+    class Turn {
+    public:
+        explicit Turn(NodeRxVerifier& v) : v_(v) {
+            v_.m_turns.fetch_add(1);
+            lk_ = std::unique_lock<std::mutex>(v_.m_mu);
+        }
+        ~Turn() {
+            v_.m_turns.fetch_sub(1);
+            lk_.unlock();
+            v_.m_turn_cv.notify_all();
+        }
+        Turn(const Turn&) = delete;
+        Turn& operator=(const Turn&) = delete;
+
+    private:
+        NodeRxVerifier& v_;
+        std::unique_lock<std::mutex> lk_;
+    };
+    // A hash's hold of m_mu: while a turn is raised, wait without hashing (m_mu released meanwhile).
+    void after_turns_(std::unique_lock<std::mutex>& lk) {
+        m_turn_cv.wait(lk, [this] { return m_turns.load() == 0; });
     }
     void release_(std::size_t i) {
         if (m_bound == m_slot[i].raw()) {
@@ -367,6 +397,8 @@ private:
     randomx_cache* m_bound = nullptr;
     ::c2pool::xmr::SeedHash m_bound_key{};
     bool m_bound_keyed = false;
+    std::atomic<std::uint32_t> m_turns{0};  // the turns raised (Turn)
+    std::condition_variable m_turn_cv;     // on m_mu: the hashes waiting for the turns
 #endif
 
     RandomXPolicy m_policy{};
