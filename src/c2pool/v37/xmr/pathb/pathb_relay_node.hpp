@@ -832,6 +832,46 @@ public:
         st_.seed_key_failed++;
         rx_alarm("keying", "the seed " + hex_short(seed) + " could not be keyed");
     }
+    // KATs (the recorded source): the run_effects sites fed with stored frames of the node (rx_retry, rx_rerun,
+    // rx_not_keyed) and drained results; the placement re-hold; re-run of parked digests; the source recorded with a
+    // queued, parked or held job of `frame` (none: no such job); a source's RandomX tokens now.
+    void test_effects(std::vector<ParkedFrame> retry, std::vector<ParkedFrame> rerun,
+                      std::vector<std::pair<ParkedFrame, Hash32>> not_keyed, std::vector<PathbNode::DrainedResult> pens) {
+        Effects fx;
+        fx.rx_retry = std::move(retry);
+        fx.rx_rerun = std::move(rerun);
+        fx.rx_not_keyed = std::move(not_keyed);
+        fx.penalties = std::move(pens);
+        run_effects(fx);
+    }
+    void test_rehold_placement(std::uint64_t peer, std::uint64_t src, const std::vector<std::uint8_t>& frame,
+                               const std::optional<Hash32>& nk) {
+        rehold_placement_(peer, src, frame, false, PathbNode::Arrival{}, nk);
+    }
+    void test_rerun_digests(const std::vector<Hash32>& ds) { rerun_digests(ds, false); }
+    bool test_apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken, std::uint64_t src) {
+        return apply_result(peer, r, token_taken, src);
+    }
+    std::optional<std::uint64_t> test_job_src(const std::vector<std::uint8_t>& frame) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (const Job& j : vq_)
+            if (j.frame == frame) return j.src;
+        for (const Job& j : parked_)
+            if (j.frame == frame) return j.src;
+        for (const auto& [s, dq] : seed_held_)
+            for (const SeedHeld& h : dq)
+                if (h.job.frame == frame) return h.job.src;
+        return std::nullopt;
+    }
+    double test_src_tokens(std::uint64_t src) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        ::c2pool::xmr::TokenBucket b = dos_.state(src).rx;  // a copy: level() refills
+        return b.level(now_ns());
+    }
+    bool test_src_known(std::uint64_t src) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        return dos_.known(src);
+    }
     // KATs: a carrier frame of `peer` held for `seed` as a job failed on it; whether a frame is held.
     void test_hold(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const Hash32& seed) {
         hold_by_seed(Job{Job::Kind::Carrier, peer, src_of(peer), frame, 0}, seed);
@@ -1569,6 +1609,8 @@ private:
         const auto it = peers_.find(p);
         return it != peers_.end() && it->second.src != 0 ? it->second.src : p;
     }
+    // The source recorded with a job or a stored frame (`src`); 0 (none recorded): the link's source now.
+    std::uint64_t recorded_src(std::uint64_t p, std::uint64_t src) const { return src != 0 ? src : src_of(p); }
     bool src_banned(std::uint64_t src) {
         {
             std::lock_guard<std::mutex> lk(vmtx_);
@@ -1735,10 +1777,12 @@ private:
         if (t == FrameToken::Drop) st_.drops++;
     }
     // STRIKE: `n` tokens of the sender's budget (`taken`: one of them was taken already, before RandomX).
-    void strike(std::uint64_t p, std::uint32_t n, bool taken) {
+    void strike(std::uint64_t p, std::uint32_t n, bool taken) { strike(p, src_of(p), n, taken); }
+    // ... with the source recorded with a job (a job's verdict): the tokens come from the sender's source after its
+    // link is gone.
+    void strike(std::uint64_t p, std::uint64_t src, std::uint32_t n, bool taken) {
         if (n == 0) return;
         st_.strikes += n;
-        const std::uint64_t src = src_of(p);
         const bool known = peer_known(p);
         std::lock_guard<std::mutex> lk(vmtx_);
         if (known) strikes_by_peer_[p] += n;  // a peer whose link is gone keeps no entry
@@ -1863,7 +1907,7 @@ private:
                 }
                 if (!j.solicited) fresh = new_carried(j.frame);
                 try {
-                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited, j.arrival);
+                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited, j.arrival, j.src);
                 } catch (const RandomxFailure& e) {
                     rx_fail = true;
                     rx_why = e.what();
@@ -1962,10 +2006,7 @@ private:
         }
         if (rx_fail) {
             if (!nk) rx_alarm("carrier placement", rx_why);
-            Job j{Job::Kind::Carrier, peer, src_of(peer), std::move(frame), 0, solicited, true};
-            j.arrival = arrival;
-            if (nk) hold_by_seed(std::move(j), *nk);
-            else park_job(std::move(j), now_ms() + o_.park_retry_ms);
+            rehold_placement_(peer, src, std::move(frame), solicited, arrival, nk);
             run_effects(fx);
             return;
         }
@@ -1974,6 +2015,15 @@ private:
             valid_count(peer, 1 + fresh);  // its first placement, a re-run or not: its own body and its new carried ones
         (void)apply_result(peer, r, token_kept, src);
         run_effects(fx);
+    }
+    // A carrier whose placement failed with a RandomX failure: held by its seed (not keyed) or parked, with the source
+    // recorded with its job.
+    void rehold_placement_(std::uint64_t peer, std::uint64_t src, std::vector<std::uint8_t> frame, bool solicited,
+                           const PathbNode::Arrival& arrival, const std::optional<Hash32>& nk) {
+        Job j{Job::Kind::Carrier, peer, src, std::move(frame), 0, solicited, true};
+        j.arrival = arrival;
+        if (nk) hold_by_seed(std::move(j), *nk);
+        else park_job(std::move(j), now_ms() + o_.park_retry_ms);
     }
     // A RandomX failure (RandomxFailure from the hash) inside an admission: node-internal, a local alarm; the token
     // goes back and the frame is parked and run again; no strike, no ban.
@@ -2206,20 +2256,21 @@ private:
         }
     }
     // After the node lock: a drained carrier's STRIKE costs its sender the verdict's tokens and its BAN bans the sender
-    // with its reason, as for a received frame (apply_result). A sender whose link is gone by then: one line, nothing
-    // applied.
+    // with its reason, as for a received frame (apply_result), by the source recorded with the frame. A sender whose
+    // link is gone by then and whose recorded source is no address: one line, nothing applied.
     void apply_drained(const PathbNode::DrainedResult& d) {
         const bool ban_v = d.verdict == AdmitVerdict::Ban;
         const std::string why = "admission row R" + std::to_string(static_cast<int>(d.row)) + " of " + hex_short(d.object != Hash32{} ? d.object : d.id);
-        if (!peer_known(d.peer)) {
+        const std::uint64_t src = recorded_src(d.peer, d.src);
+        if (!peer_known(d.peer) && !::c2pool::v37n::net::is_addr_key(src)) {
             log("relay: peer " + std::to_string(d.peer) + " gone: drained " + (ban_v ? "BAN" : "STRIKE") +
                 " not applied: " + why);
             return;
         }
         if (ban_v)
-            ban(d.peer, why);
+            ban(d.peer, src, why);
         else
-            strike(d.peer, std::max<std::uint32_t>(d.strike, 1), false);
+            strike(d.peer, src, std::max<std::uint32_t>(d.strike, 1), false);
     }
     // Under the node lock: the counts of one admission outcome of a peer's object, a received frame's or a carrier's the
     // node placed on its own (drained or walk-bound): the verdict by row, the per-peer omission log, the line of a switch
@@ -2564,7 +2615,7 @@ private:
         switch (r.admit.verdict) {
             case AdmitVerdict::Strike:
                 log("relay: peer " + std::to_string(peer) + " STRIKE: " + named());
-                strike(peer, std::max<std::uint32_t>(r.admit.strike, 1), token_taken);
+                strike(peer, src, std::max<std::uint32_t>(r.admit.strike, 1), token_taken);
                 return true;
             case AdmitVerdict::Ban: ban(peer, src, named()); return true;
             case AdmitVerdict::Refuse: log("relay: peer " + std::to_string(peer) + " REFUSE: " + named()); return false;
@@ -2577,14 +2628,15 @@ private:
         fx.lines.clear();
         for (ParkedFrame& f : fx.rx_retry) {  // parked and run again (no token)
             rx_alarm("released carrier");
-            park_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true},
+            park_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
                      now_ms() + o_.park_retry_ms);
         }
         for (ParkedFrame& f : fx.rx_rerun)
-            park_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true},
+            park_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
                      now_ms() + o_.park_retry_ms);
         for (auto& [f, seed] : fx.rx_not_keyed)  // no alarm: held by seed (no token)
-            hold_by_seed(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true}, seed);
+            hold_by_seed(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
+                         seed);
         fx.rx_not_keyed.clear();
         for (const auto& [peer, n] : fx.p15) valid_count(peer, n);  // a released carrier's first placement (P-15)
         fx.rx_retry.clear();
@@ -2699,7 +2751,7 @@ private:
         st_.rewalks += rewalked;
         for (ParkedFrame& f : again) {
             st_.parked_reruns++;
-            enqueue_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true});
+            enqueue_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true});
         }
         for (Job& j : again_receipts) {
             st_.parked_reruns++;
