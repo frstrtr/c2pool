@@ -34,6 +34,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <algorithm>
 #include <vector>
 
 namespace btc {
@@ -596,6 +597,37 @@ public:
             first = false;
         }
         return low;
+    }
+
+    /// Headers a median time past is taken over (Core MEDIAN_TIME_SPAN).
+    static constexpr std::size_t MEDIAN_TIME_SPAN = 11;
+
+    /// The median time past of `prev_hash` (Bitcoin Core GetMedianTimePast: the
+    /// median of the timestamps of that block and its 10 ancestors). A block
+    /// on top of it must carry a later time (ContextualCheckBlockHeader,
+    /// "time-too-old"). nullopt when `prev_hash` is unknown, off the best
+    /// chain or more than `max_depth` blocks below our tip, or when one of
+    /// those 11 headers is not held (a checkpoint seed has no header).
+    std::optional<int64_t> median_time_past_of(
+        const uint256& prev_hash,
+        uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto e = lookup_header_internal(prev_hash);
+        if (!e) return std::nullopt;
+        auto at = m_height_index.find(e->height);
+        if (at == m_height_index.end() || at->second != prev_hash) return std::nullopt;
+        if (m_tip_height < e->height || m_tip_height - e->height > max_depth) return std::nullopt;
+        std::vector<int64_t> times;
+        times.reserve(MEDIAN_TIME_SPAN);
+        for (;;) {
+            if (e->header.m_bits == 0) return std::nullopt;   // checkpoint seed: no header
+            times.push_back(static_cast<int64_t>(e->header.m_timestamp));
+            if (times.size() == MEDIAN_TIME_SPAN || e->height == 0) break;
+            e = lookup_header_internal(e->header.m_previous_block);
+            if (!e) return std::nullopt;
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
     }
 
     /// The nBits a block on top of `prev_hash` must carry at `block_time`: the

@@ -5,8 +5,11 @@
 // network. A BTC share hash is the SHA256d of its block header. The rebuilt
 // header must hash to the share it was rebuilt from (the header the share's
 // proof of work covers), carry the bits the network requires on its parent,
-// and meet the target of those bits.
+// meet the target of those bits, and carry a time after the median time past
+// of its parent.
 
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <iomanip>
@@ -61,15 +64,40 @@ inline std::string won_block_relay_check(std::span<const unsigned char> block,
     return {};
 }
 
+/// The median-time-past rule for a block about to be relayed: its header time
+/// must be after the median time past of its parent (Core
+/// ContextualCheckBlockHeader, "time-too-old"). Returns "" when it is; a block
+/// whose parent's median time past is unknown (nullopt) is refused too. Only
+/// the relay of the block is gated: the share itself is not touched.
+inline std::string won_block_time_check(std::span<const unsigned char> block,
+                                        std::optional<int64_t> parent_median_time)
+{
+    if (block.size() < 80)
+        return "block shorter than its 80-byte header";
+    if (!parent_median_time)
+        return "the median time past of its parent is unknown";
+    const int64_t time = static_cast<int64_t>(static_cast<uint32_t>(block[68])
+                                              | (static_cast<uint32_t>(block[69]) << 8)
+                                              | (static_cast<uint32_t>(block[70]) << 16)
+                                              | (static_cast<uint32_t>(block[71]) << 24));
+    if (time <= *parent_median_time)
+        return "header time " + std::to_string(time) + " is not after the median time past "
+             + std::to_string(*parent_median_time) + " of its parent";
+    return {};
+}
+
 /// Wrap a won-block reconstructor so a rebuilt block that fails `check` (a
-/// won_block_relay_check binding) is dropped before either sink: the wrapper
-/// returns nullopt and logs why. `check` returns "" to pass.
+/// won_block_relay_check / won_block_time_check binding) is dropped before
+/// either sink: the wrapper returns nullopt and logs why. `check` returns "" to
+/// pass. The refusal log is throttled like the found-block refusal log (the
+/// first 3, then every 10th, each with its refusal number).
 template <typename Reconstructor>
 Reconstructor with_relay_check(
     Reconstructor inner,
     std::function<std::string(const uint256&, const std::vector<unsigned char>&)> check)
 {
-    return [inner = std::move(inner), check = std::move(check)](const uint256& share_hash)
+    auto refusals = std::make_shared<std::atomic<uint64_t>>(0);
+    return [inner = std::move(inner), check = std::move(check), refusals](const uint256& share_hash)
         -> decltype(inner(share_hash)) {
         auto blk = inner(share_hash);
         if (!blk)
@@ -78,9 +106,11 @@ Reconstructor with_relay_check(
                                       : std::string("no relay check bound");
         if (why.empty())
             return blk;
-        LOG_ERROR << "[EMB-BTC] won-block " << share_hash.GetHex().substr(0, 16)
-                  << " REFUSED before relay -- " << why
-                  << " -- block NOT relayed down either path, NOT recorded";
+        const uint64_t n = ++*refusals;
+        if (n <= 3 || n % 10 == 0)
+            LOG_ERROR << "[EMB-BTC] won-block " << share_hash.GetHex().substr(0, 16)
+                      << " REFUSED before relay -- " << why
+                      << " -- block NOT relayed down either path, NOT recorded (refusal #" << n << ")";
         return std::nullopt;
     };
 }

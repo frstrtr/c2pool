@@ -680,3 +680,97 @@ TEST(BtcFoundBlock, RegtestAnswersPowLimit)
     EXPECT_TRUE(t.check_verified_block_solution(s, pow_meeting(pow_limit_bits)));
     EXPECT_EQ(fired.size(), 1u);
 }
+
+// ── the median-time-past rule on the relay of a rebuilt block ──────────────
+
+// median_time_past_of is Core's GetMedianTimePast for any best-chain parent:
+// the median of the parent's and its 10 ancestors' timestamps. Unknown, off
+// the best chain, deeper than max_depth, or a window reaching the checkpoint
+// seed (no header, no time): no answer.
+TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
+{
+    MainnetChain m;
+    ASSERT_TRUE(m.rule_agrees);
+    const uint32_t tip = kInterval * (kK + 1) + 3;
+    auto time_at = [](uint32_t h) { return static_cast<int64_t>(kT0) + 600 * (h - kSeedH); };
+    // 11 timestamps tip-10 .. tip, 600 s apart: the median is the 6th.
+    EXPECT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(time_at(tip - 5)));
+    EXPECT_EQ(m.chain.median_time_past_of(m.at(tip - 6), 6), std::optional<int64_t>(time_at(tip - 11)));
+    EXPECT_FALSE(m.chain.median_time_past_of(m.at(tip - 7), 6).has_value());
+    // The first parent whose 11-block window holds only real headers.
+    EXPECT_EQ(m.chain.median_time_past_of(m.at(kSeedH + 11)), std::optional<int64_t>(time_at(kSeedH + 6)));
+    EXPECT_FALSE(m.chain.median_time_past_of(m.at(kSeedH + 10)).has_value());
+    EXPECT_FALSE(m.chain.median_time_past_of(kUnknownParent).has_value());
+    EXPECT_FALSE(m.chain.median_time_past_of(m.fork).has_value());
+}
+
+// A rebuilt block is relayed only when its header time is after the median
+// time past of its parent; at or before it (or with that median unknown) it
+// reaches neither sink. The share is not judged by the time: the gate fires
+// for it and its block-solution flag is set.
+TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
+{
+    using btc::coin::won_block_time_check;
+    std::vector<unsigned char> hdr80(80, 0);
+    auto with_time = [&hdr80](uint32_t t) {
+        auto b = hdr80;
+        b[68] = t & 0xff; b[69] = (t >> 8) & 0xff; b[70] = (t >> 16) & 0xff; b[71] = t >> 24;
+        return b;
+    };
+    const auto span_of = [](const std::vector<unsigned char>& b) {
+        return std::span<const unsigned char>(b.data(), b.size());
+    };
+    EXPECT_EQ(won_block_time_check(span_of(with_time(1001)), 1000), "");
+    EXPECT_NE(won_block_time_check(span_of(with_time(1000)), 1000), "");
+    EXPECT_NE(won_block_time_check(span_of(with_time(999)), 1000), "");
+    EXPECT_NE(won_block_time_check(span_of(with_time(1001)), std::nullopt), "");
+    EXPECT_NE(won_block_time_check(span_of(std::vector<unsigned char>(79, 0)), 0), "");
+
+    // Through the production binding on a real header chain (easy powLimit,
+    // the tip short of the retarget, as in TheProductionRelayCheckUsesTheNetworksBits).
+    auto params = btc::coin::BTCChainParams::mainnet();
+    params.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    const uint32_t tip = kInterval * (kK + 1) - 2;
+    MainnetChain m(params, 0x207fffff, tip);
+    ASSERT_TRUE(m.rule_agrees);
+    const int64_t mtp = static_cast<int64_t>(kT0) + 600 * (tip - 5 - kSeedH);
+    ASSERT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(mtp));
+
+    auto solved_at = [&](uint32_t time) {
+        std::vector<unsigned char> block;
+        for (uint32_t n = 0; n < 1000; ++n) {
+            block = header_bytes(make_header(m.at(tip), time, 0x207fffff, n));
+            if (hash80(block) <= chain::bits_to_target(0x207fffff)) break;
+        }
+        block.push_back(0x01);
+        return block;
+    };
+    for (const int64_t time : {mtp - 600, mtp, mtp + 1}) {
+        const auto block = solved_at(static_cast<uint32_t>(time));
+        ASSERT_TRUE(hash80(block) <= chain::bits_to_target(0x207fffff));
+        const uint256 share_hash = hash80(block);
+        btc::ShareTracker t;
+        btc::bind_found_block_oracle(t, m.chain);
+        std::vector<uint256> fired;
+        bind_counting_hook(t, fired);
+        add_share(t, share_hash, uint256(), m.at(tip), 0x207fffff, static_cast<uint32_t>(time));
+        // The gate does not read the time: the share fires and keeps its flag.
+        EXPECT_TRUE(t.check_verified_block_solution(share_hash, pow_meeting(0x207fffff)));
+        EXPECT_EQ(fired.size(), 1u);
+        EXPECT_TRUE(t.chain.get_index(share_hash)->is_block_solution);
+        // The relay check refuses unless the time is after the median.
+        const bool after = time > mtp;
+        EXPECT_EQ(btc::make_won_block_relay_check(t)(share_hash, block).empty(), after) << time;
+        int relayed = 0, submitted = 0;
+        btc::coin::WonBlockReconstructor rebuild =
+            [block](const uint256&) -> std::optional<std::pair<std::vector<unsigned char>, std::string>> {
+                return std::make_pair(block, std::string("00"));
+            };
+        btc::coin::make_on_block_found(
+            btc::coin::with_relay_check(std::move(rebuild), btc::make_won_block_relay_check(t)),
+            [&relayed](const std::vector<unsigned char>&) { ++relayed; return true; },
+            [&submitted](const std::string&) { ++submitted; return true; })(share_hash);
+        EXPECT_EQ(relayed, after ? 1 : 0) << time;
+        EXPECT_EQ(submitted, after ? 1 : 0) << time;
+    }
+}

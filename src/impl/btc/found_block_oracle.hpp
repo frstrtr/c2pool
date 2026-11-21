@@ -6,10 +6,12 @@
 //    (ShareTracker::m_expected_block_bits) answers from the embedded Bitcoin
 //    header chain: the bits the network requires after a parent block
 //    (expected_bits_after, parent at most FOUND_BLOCK_MAX_PARENT_DEPTH below
-//    the tip);
+//    the tip), and ShareTracker::m_parent_median_time that parent's median
+//    time past (median_time_past_of);
 //  - make_won_block_relay_check: the last check on a rebuilt block before
-//    either sink (coin::won_block_relay_check), with the expected bits asked
-//    of that oracle for the share's own parent and header time.
+//    either sink (coin::won_block_relay_check, then coin::won_block_time_check),
+//    with the expected bits and the median time past asked for the share's own
+//    parent. Only the relay is gated; the share is not touched.
 
 #include <cstdint>
 #include <functional>
@@ -36,6 +38,10 @@ inline void bind_found_block_oracle(ShareTracker& tracker, const coin::HeaderCha
         [&chain](const uint256& prev_block, int64_t block_time) -> std::optional<uint32_t> {
             return chain.expected_bits_after(prev_block, block_time, FOUND_BLOCK_MAX_PARENT_DEPTH);
         };
+    tracker.m_parent_median_time =
+        [&chain](const uint256& prev_block) -> std::optional<int64_t> {
+            return chain.median_time_past_of(prev_block, FOUND_BLOCK_MAX_PARENT_DEPTH);
+        };
 }
 
 // The relay check main_btc wraps its won-block reconstructor with
@@ -60,8 +66,14 @@ make_won_block_relay_check(ShareTracker& tracker)
         std::optional<uint32_t> expected;
         if (found && tracker.m_expected_block_bits)
             expected = tracker.m_expected_block_bits(prev_block, static_cast<int64_t>(header_time));
-        return coin::won_block_relay_check(
-            std::span<const unsigned char>(block.data(), block.size()), share_hash, expected);
+        const std::span<const unsigned char> bytes(block.data(), block.size());
+        const std::string why = coin::won_block_relay_check(bytes, share_hash, expected);
+        if (!why.empty())
+            return why;
+        std::optional<int64_t> median_time;
+        if (found && tracker.m_parent_median_time)
+            median_time = tracker.m_parent_median_time(prev_block);
+        return coin::won_block_time_check(bytes, median_time);
     };
 }
 

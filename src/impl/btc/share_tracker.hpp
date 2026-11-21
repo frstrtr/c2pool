@@ -446,6 +446,13 @@ public:
     // by main_btc (bind_found_block_oracle). Unset: no found block is relayed.
     std::function<std::optional<uint32_t>(const uint256& prev_block, int64_t block_time)>
         m_expected_block_bits;
+    // The median time past of `prev_block` (HeaderChain::median_time_past_of,
+    // parent at most FOUND_BLOCK_MAX_PARENT_DEPTH below the tip); nullopt when
+    // unknown. Read only by the relay check on a rebuilt block
+    // (make_won_block_relay_check): a block whose time is not after it is not
+    // relayed. The share itself is never judged by it. Bound with
+    // m_expected_block_bits (bind_found_block_oracle).
+    std::function<std::optional<int64_t>(const uint256& prev_block)> m_parent_median_time;
     // Callback fired when a verified share meets a merged chain target (DOGE block)
     // Args: share_hash, pow_hash (for target comparison by caller)
     std::function<void(const uint256&, const uint256&)> m_on_merged_block_check;
