@@ -21,11 +21,15 @@
 // sets it false); a seed not keyed answers RxHash::NotKeyed. key() builds a cache
 // off the verifier's lock (the keying thread) and installs it.
 // Thread-safe: m_mu guards the slots, the VM and the pin set (held for a hash,
-// a residency read, an install; never across a build). key() takes m_mu by a
-// turn: raised before the lock is taken, it makes a hash that takes m_mu
-// meanwhile wait (m_turn_cv, m_mu released) without hashing, so key()'s check
-// and its install each wait for at most the one hash in progress, however
-// close the hashes come. The condition variable waits on m_mu: no new lock.
+// a residency read, a pin update, an install; never across a build). key(),
+// resident() and set_pins() take m_mu by a turn: raised before the lock is
+// taken, it makes a hash that takes m_mu meanwhile wait (m_turn_cv, m_mu
+// released) without hashing, so each such hold (key()'s check, key()'s
+// install, a residency read, a pin update) waits for at most the one hash in
+// progress plus the O(1) sections of the other takers of m_mu (a waiting
+// hash's test of the turns, another turn's hold, pins(), slots()), among them
+// an install's or a release's free of the replaced cache, however close the
+// hashes come. The condition variable waits on m_mu: no new lock.
 // ===========================================================================
 #pragma once
 
@@ -120,10 +124,11 @@ public:
     std::string mode_name() const { return O2RandomXVerifier::to_string(mode()); }
     const RandomXPolicy& policy() const noexcept { return m_policy; }
 
+    // m_mu by a turn: waits for at most the one hash in progress plus the O(1) sections of the other takers.
     bool resident(const Seed& s) const {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (!ready()) return false;
-        std::lock_guard<std::mutex> lk(m_mu);
+        const Turn t(*this);
         return slot_of_(s) >= 0;
 #else
         (void)s;
@@ -175,7 +180,7 @@ public:
 
     // The keying thread: the seed's cache built off m_mu, then installed (a pinned seed in a pin slot, any other in
     // the third slot). true: the seed is resident. m_mu by a turn for the check and for the install: each waits for
-    // at most the one hash in progress.
+    // at most the one hash in progress plus the O(1) sections of the other takers.
     bool key(const Seed& seed) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (!ready()) {
@@ -204,8 +209,14 @@ public:
 #endif
     }
 
+    // m_mu by a turn (RandomX built; otherwise a plain hold, no hash runs): waits for at most the one hash in progress
+    // plus the O(1) sections of the other takers.
     void set_pins(const std::vector<Pin>& pins) {
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+        const Turn t(*this);
+#else
         std::lock_guard<std::mutex> lk(m_mu);
+#endif
         const std::vector<Pin> old = m_pins;
         m_pins.assign(pins.begin(), pins.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(pins.size(), 2)));
 #if defined(V37_XMR_O2_WITH_RANDOMX)
@@ -344,12 +355,19 @@ private:
         }
         return true;
     }
-    // key()'s hold of m_mu: the turn raised before the lock is taken, lowered under it.
+    // A hold of m_mu by a turn (key(), resident(), set_pins()): the turn raised before the lock is taken, lowered
+    // under it. If the lock throws, the turn is lowered and the waiting hashes are woken before the throw goes on.
     class Turn {
     public:
-        explicit Turn(NodeRxVerifier& v) : v_(v) {
+        explicit Turn(const NodeRxVerifier& v) : v_(v) {
             v_.m_turns.fetch_add(1);
-            lk_ = std::unique_lock<std::mutex>(v_.m_mu);
+            try {
+                lk_ = std::unique_lock<std::mutex>(v_.m_mu);
+            } catch (...) {
+                v_.m_turns.fetch_sub(1);
+                v_.m_turn_cv.notify_all();
+                throw;
+            }
         }
         ~Turn() {
             v_.m_turns.fetch_sub(1);
@@ -360,7 +378,7 @@ private:
         Turn& operator=(const Turn&) = delete;
 
     private:
-        NodeRxVerifier& v_;
+        const NodeRxVerifier& v_;
         std::unique_lock<std::mutex> lk_;
     };
     // A hash's hold of m_mu: while a turn is raised, wait without hashing (m_mu released meanwhile).
@@ -397,8 +415,8 @@ private:
     randomx_cache* m_bound = nullptr;
     ::c2pool::xmr::SeedHash m_bound_key{};
     bool m_bound_keyed = false;
-    std::atomic<std::uint32_t> m_turns{0};  // the turns raised (Turn)
-    std::condition_variable m_turn_cv;     // on m_mu: the hashes waiting for the turns
+    mutable std::atomic<std::uint32_t> m_turns{0};  // the turns raised (Turn)
+    mutable std::condition_variable m_turn_cv;     // on m_mu: the hashes waiting for the turns
 #endif
 
     RandomXPolicy m_policy{};
