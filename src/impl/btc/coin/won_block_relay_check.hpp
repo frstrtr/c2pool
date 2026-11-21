@@ -67,9 +67,10 @@ inline std::string won_block_relay_check(std::span<const unsigned char> block,
 /// The median-time-past rule for a block about to be relayed: a header time at
 /// or before the median time past of its parent (Core
 /// ContextualCheckBlockHeader, "time-too-old") refuses the relay. A median
-/// that is unknown here (nullopt: the parent is known to the bits check, but
-/// fewer than 11 headers are held at and below it, as after a cold start or a
-/// checkpoint) does not refuse: the block is relayed and that is logged,
+/// that is unknown here (nullopt: the 11-header window at and below the parent
+/// is not held, as after a cold start or a checkpoint, or is not one linked
+/// run, or the parent is not known to the header chain here) does not refuse:
+/// the block is relayed and that is logged,
 /// throttled (the first 3, then every 10th). Only the relay of the block is
 /// gated: the share itself is not touched. Returns "" when the block may be
 /// relayed.
@@ -83,8 +84,9 @@ inline std::string won_block_time_check(std::span<const unsigned char> block,
         const uint64_t n = ++unknown;
         if (n <= 3 || n % 10 == 0)
             LOG_WARNING << "[EMB-BTC] won block relayed without the median-time-past check: the"
-                           " median time past of its parent is unknown here (fewer than 11"
-                           " headers held at and below it) (#" << n << ")";
+                           " median time past of its parent is unknown here (its 11-header"
+                           " window is not held or not linked, or the parent is not known"
+                           " here) (#" << n << ")";
         return {};
     }
     const int64_t time = static_cast<int64_t>(static_cast<uint32_t>(block[68])
