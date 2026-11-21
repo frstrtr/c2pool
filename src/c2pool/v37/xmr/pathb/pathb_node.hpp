@@ -544,6 +544,22 @@ public:
         if (!v.ok()) return std::nullopt;
         return v.record(v.pos());
     }
+    // The lowest Monero height the frame role admits on the best chain: H(base_pos) - (F - 1) (a carried body lies at
+    // most F - 1 heights below its parent's record, and a parent lies at or above base_pos). None: no view held, or
+    // base_pos below the store's first record (the open heights alone).
+    std::optional<std::uint64_t> lane_floor_height() const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        if (!v.ok()) return std::nullopt;
+        const std::uint64_t base = std::min(store_->base_pos(), v.pos());
+        std::uint64_t h = 0;
+        try {
+            h = v.record(base);
+        } catch (const std::out_of_range&) {
+            return std::nullopt;
+        }
+        const std::uint64_t f1 = cfg_.p.open_bins > 0 ? cfg_.p.open_bins - 1 : 0;
+        return h > f1 ? h - f1 : 0;
+    }
     bool poisoned() const noexcept { return poisoned_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the

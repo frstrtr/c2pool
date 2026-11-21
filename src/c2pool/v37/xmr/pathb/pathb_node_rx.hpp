@@ -243,6 +243,7 @@ public:
         std::uint64_t requests = 0;
         std::uint64_t built = 0;
         std::uint64_t failed = 0;
+        std::uint64_t guarded = 0;  // requests refused: the seed was built in this event's interval
     };
     RxKeyer(INodeRxEngine& e, bool manual) : e_(e), manual_(manual) {}
     ~RxKeyer() { stop(); }
@@ -272,11 +273,16 @@ public:
         idle_cv_.notify_all();
         if (th_.joinable()) th_.join();
     }
-    // One request in flight per seed; true: queued now.
+    // One request in flight per seed, and at most one successful build per seed per event (on_event); true: queued now.
     bool request(const Hash32& seed) {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stop_ || !pending_.insert(seed).second) return false;
+            if (stop_ || pending_.count(seed) != 0) return false;
+            if (built_.count(seed) != 0) {  // built in this event's interval: held for the next event
+                ++st_.guarded;
+                return false;
+            }
+            pending_.insert(seed);
             q_.push_back(seed);
             ++st_.requests;
         }
@@ -326,6 +332,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return st_;
     }
+    // A Monero tip event (node_rx_event): a new interval; the seeds built in the last one may be built again.
+    void on_event() {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++event_;
+        built_.clear();
+    }
+    std::uint64_t event() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return event_;
+    }
 
 private:
     void run_() {
@@ -348,8 +364,12 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.erase(s);
-            if (ok) ++st_.built;
-            else ++st_.failed;
+            if (ok) {
+                ++st_.built;
+                built_.insert(s);  // a failed build is not recorded: the seed may be asked again in this interval
+            } else {
+                ++st_.failed;
+            }
             cb = cb_;
             fcb = fail_cb_;
         }
@@ -369,6 +389,8 @@ private:
     std::condition_variable cv_, idle_cv_;
     std::deque<Hash32> q_;
     std::set<Hash32> pending_;
+    std::set<Hash32> built_;  // the seeds built successfully in this event's interval
+    std::uint64_t event_ = 0;
     bool busy_ = false;
     bool stop_ = false;
     Adopted cb_;
@@ -376,6 +398,16 @@ private:
     Stats st_;
     std::thread th_;
 };
+
+// The Monero tip event (a tip move or a new RowWeights record), one function for main and the KATs: the keyer's new
+// interval first, then the repin (the tip moved), the rows event and the tip step (the relay's on_monero_tip).
+inline void node_rx_event(RxKeyer& k, bool tip_moved, const std::function<void()>& repin,
+                          const std::function<void()>& rows_event, const std::function<void()>& tip_step) {
+    k.on_event();
+    if (tip_moved && repin) repin();
+    if (rows_event) rows_event();
+    if (tip_step) tip_step();
+}
 
 inline std::string rx_hex16(const Hash32& h) {
     static const char* d = "0123456789abcdef";
@@ -403,7 +435,11 @@ inline bool node_hash(INodeRxEngine& e, RxKeyer* k, const std::vector<std::uint8
     return false;
 }
 
-inline std::vector<std::pair<std::uint64_t, Hash32>> main_seed_pins(const ISeedRows& r, std::uint64_t open_heights) {
+// lane_floor: the lowest Monero height the frame role admits (H(base_pos) - (F - 1)); the oldest pinned height is the
+// lower of it and the open heights' floor, clamped to SEEDHASH_EPOCH_BLOCKS - SEEDHASH_EPOCH_LAG - 1 heights below
+// t + 1, so the old pin and the next epoch's pin are never both wanted.
+inline std::vector<std::pair<std::uint64_t, Hash32>> main_seed_pins(const ISeedRows& r, std::uint64_t open_heights,
+                                                                    std::optional<std::uint64_t> lane_floor = std::nullopt) {
     std::vector<std::pair<std::uint64_t, Hash32>> out;
     const std::uint64_t t = r.tip_height();
     if (!r.main_id_at(t)) return out;
@@ -415,7 +451,10 @@ inline std::vector<std::pair<std::uint64_t, Hash32>> main_seed_pins(const ISeedR
         if (const std::optional<Hash32> id = main_seed_at(r, s, h)) out.emplace_back(s, *id);
     };
     add(h1);
-    const std::uint64_t oldest = h1 > open_heights ? h1 - open_heights : 0;
+    std::uint64_t oldest = h1 > open_heights ? h1 - open_heights : 0;
+    if (lane_floor && *lane_floor < oldest) oldest = *lane_floor;
+    constexpr std::uint64_t kPinReach = ::xmr::coin::SEEDHASH_EPOCH_BLOCKS - ::xmr::coin::SEEDHASH_EPOCH_LAG - 1;
+    if (h1 > kPinReach && oldest < h1 - kPinReach) oldest = h1 - kPinReach;
     if (::xmr::coin::rx_seedheight(oldest) != ::xmr::coin::rx_seedheight(h1)) add(oldest);
     else if (::xmr::coin::rx_seedheight(h1 + ::xmr::coin::SEEDHASH_EPOCH_LAG) != ::xmr::coin::rx_seedheight(h1))
         add(h1 + ::xmr::coin::SEEDHASH_EPOCH_LAG);
@@ -428,6 +467,8 @@ struct NodeRxWiring {
     std::uint64_t open_heights = kRuledLaneParams.open_bins + kRuledLaneParams.fresh_max;
     std::uint64_t walk_bound = kept_rows_cap();
     bool manual = false;  // the keyer pumped by the caller
+    // the lowest Monero height the frame role admits (none: the open heights alone), read off the rows hold
+    std::function<std::optional<std::uint64_t>()> lane_floor;
     // the word on a hash computed (empty: check_hash at d)
     std::function<bool(const Hash32& pow, std::uint64_t d, const HashingBlob& b, const Hash32& seed)> judge;
 };
@@ -438,6 +479,8 @@ struct NodeRxIo {
     std::function<bool(const std::vector<std::uint8_t>& blob, const Hash32& seed, Hash32& pow)> ctx_hash;
     // the pins for the index tip (off the node lock): set on the engine, the ones not keyed requested
     std::function<std::vector<std::pair<std::uint64_t, Hash32>>()> repin;
+    // the lane floor repin reads first (main sets it once the relay holds the node; unset: the open heights alone)
+    std::shared_ptr<std::function<std::optional<std::uint64_t>()>> lane_floor;
     // a row event of the index (under the node lock)
     std::function<void()> on_rows_event;
     std::shared_ptr<RxKeyer> keyer;
@@ -479,9 +522,11 @@ inline NodeRxIo make_node_rx_io(NodeRxWiring w) {
         rx_hash_or_fail(hash, blob, seed, pow);
         return true;
     };
-    o.repin = [rows, e, k, open = w.open_heights]() {
+    o.lane_floor = std::make_shared<std::function<std::optional<std::uint64_t>()>>(w.lane_floor);
+    o.repin = [rows, e, k, open = w.open_heights, lf = o.lane_floor]() {
         std::vector<std::pair<std::uint64_t, Hash32>> pins;
-        rows([&](const ISeedRows& r) { pins = main_seed_pins(r, open); });
+        const std::optional<std::uint64_t> floor = (lf && *lf) ? (*lf)() : std::nullopt;  // before the rows hold
+        rows([&](const ISeedRows& r) { pins = main_seed_pins(r, open, floor); });
         e->set_pins(pins);
         for (const auto& p : pins)
             if (!e->resident(p.second)) (void)k->request(p.second);

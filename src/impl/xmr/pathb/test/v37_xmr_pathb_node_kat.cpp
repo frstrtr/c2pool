@@ -15032,7 +15032,9 @@ void catchctx() {
 //               a frame of L: placed, judged with the seed of each P_r's branch (3000320 on branch 2), no strike, no
 //               ban, L's link kept
 //   seednokey   the same with V's engine holding the main seeds only: the work on branch 2's seed waits for its keying
-//               (no RandomX alarm, no token), is resumed when it is keyed (one keying, within P-53), and is judged
+//               (no RandomX alarm, no token), is resumed when it is keyed (one keying, within P-53), and is judged; a
+//               frame on it after the seed left the engine is held until the next tip event (G-K: built once in the
+//               interval), then keyed once more and placed
 //   seedlost    the same with the seed keyed at its miss and no keying: each wait recorded after it resumes at once
 //   seedjoin    a load-failed node's join attempt ends on branch 2's seed: the gate shut for P-53, open at the keying
 //               on the same clock; the next attempt joins (seedjoinlost: the seed keyed at its miss)
@@ -15045,6 +15047,7 @@ void catchctx() {
 //   seedmemo    40 kept rows off the index (3000461 .. 3000500) whose parent at 3000460 nobody holds, 3 P_r on them:
 //               after the first walk each call looks up one id (the stopping id) until it arrives; then the walks
 //               resume from it and end on the main chain's seed at 3000320; the row event's drops
+// Every Monero tip event of these KATs runs through rx_event (node_rx_event, as main runs it).
 // ---------------------------------------------------------------------------
 constexpr std::uint8_t kBr2Tag = 0x42;
 constexpr std::uint64_t kSeedEdge = 3000320;  // 2048 x 1465
@@ -15105,11 +15108,14 @@ struct KatSeedRows final : pb::ISeedRows {
 };
 
 // The KATs' RandomX engine: a hash is the seed itself; `any`: every seed keyed; `silent`: a seed not keyed is keyed at
-// the miss, with no keying and no callback (a build that finished meanwhile); `fail`: every keying fails.
+// the miss, with no keying and no callback (a build that finished meanwhile); `fail`: every keying fails; `forget`: a
+// build replaced before any job runs on it (another seed's build; -1: every build); `one_other`: one slot for the seeds
+// not pinned (a build there replaces the seed it holds).
 struct KatRxEngine final : pb::INodeRxEngine {
     mutable std::mutex mu;
     std::set<pb::Hash32> keyed;
-    bool any = true, silent = false, fail = false;
+    bool any = true, silent = false, fail = false, one_other = false;
+    int forget = 0;
     mutable std::function<void()> on_miss_once;  // run once, after a residency query answers "not keyed"
     void add(const pb::Hash32& s) {
         std::lock_guard<std::mutex> lk(mu);
@@ -15174,6 +15180,17 @@ struct KatRxEngine final : pb::INodeRxEngine {
         std::lock_guard<std::mutex> lk(mu);
         ++keys;
         if (fail) return false;
+        if (forget != 0) {
+            if (forget > 0) --forget;
+            return true;
+        }
+        if (one_other)
+            for (auto it = keyed.begin(); it != keyed.end();) {
+                bool pinned = false;
+                for (const auto& p : pins) pinned = pinned || p.second == *it;
+                if (!pinned && *it != s) it = keyed.erase(it);
+                else ++it;
+            }
         keyed.insert(s);
         return true;
     }
@@ -15219,6 +15236,20 @@ void rx_wire(KatRxNode& k, pb::PathbRelayNode& r) {
     r.set_seed_resident([&k](const pb::Hash32& s) { return k.eng.resident(s); });
     k.io.keyer->set_on_adopted([&r](const pb::Hash32& s) { r.on_seed_keyed(s); });
     k.io.keyer->set_on_failed([&r](const pb::Hash32& s) { r.on_seed_key_failed(s); });
+}
+
+// The Monero tip event through the shared function, as main runs it: the keyer's new interval, the repin (the tip
+// moved), the rows event under the node lock, the relay's tip step.
+void rx_event(KatRxNode& k, pb::PathbRelayNode& r, bool tip_moved = false) {
+    pb::node_rx_event(
+            *k.io.keyer, tip_moved, [&k] { (void)k.io.repin(); },
+            [&k, &r] {
+                r.with_node([&k](pb::PathbNode&) {
+                    k.io.on_rows_event();
+                    return 0;
+                });
+            },
+            [&r] { r.on_monero_tip(); });
 }
 
 // Branch 2 in the net's rows: from main 3000319, its own blocks 3000320 .. 3000460.
@@ -15326,7 +15357,13 @@ void seedbranch_run(int mode) {
     w.run();
     const std::size_t held = rv.seed_held(seed);
     const bool waited = h[v.node].tree().best().id != h[l.node].tree().best().id;
+    bool refused = false;
     if (mode == 1) {
+        // branch 2's seed was built in this interval (the catch-up's keying) and left the engine: its request is
+        // refused until the next Monero tip event (G-K); at the event the held frame runs, asks, and is keyed
+        refused = V.io.keyer->queued() == 0 && V.io.keyer->stats().guarded >= 1 && V.eng.keyings() == 1;
+        rx_event(V, rv);
+        w.run();
         (void)V.io.keyer->pump();
         w.run();
     }
@@ -15336,9 +15373,11 @@ void seedbranch_run(int mode) {
                   && rv.stats().bans.load() == 0,
           tag + "a frame of L at h " + std::to_string(h[l.node].tree().best().h) + ": placed at V, 0 strikes, 0 bans");
     if (mode == 1)
-        check(held == 1 && waited && rv.stats().rx_not_keyed.load() == nk0 + 1 && rv.stats().rx_failures.load() == 0
-                      && rv.seed_held() == 0 && rv.stats().seed_held_released.load() >= 1,
-              tag + "the frame on a seed not keyed: held by its seed (no alarm, no token), run at its keying, placed");
+        check(held == 1 && waited && refused && rv.stats().rx_not_keyed.load() == nk0 + 2
+                      && rv.stats().rx_failures.load() == 0 && rv.seed_held() == 0
+                      && rv.stats().seed_held_released.load() >= 1 && V.eng.keyings() == 2,
+              tag + "the frame on a seed not keyed: held by its seed (no alarm, no token); the seed, built in this "
+                    "interval, asked again at the next tip event (G-K), keyed once more; the frame run and placed");
     if (mode == 2)
         check(held == 0 && !waited && rv.stats().rx_not_keyed.load() == nk0 + 1 && V.eng.keyings() == 0,
               tag + "the frame on a seed keyed at its miss: not held, run at once");
@@ -15503,7 +15542,7 @@ void seedkeyfail() {
     }
     const std::uint64_t quiet_misses = V.eng.misses() - m0;
     const bool quiet = quiet_misses == 0 && rv.seed_held(seed) == 1;
-    rv.on_monero_tip();
+    rx_event(V, rv);
     w.run();
     const std::uint64_t tip_misses = V.eng.misses() - m0 - quiet_misses;
     const bool asked = V.io.keyer->queued() == 1;
@@ -15568,7 +15607,7 @@ void seedrace() {
     w.run();
     const bool a_before_tip = same();
     const std::size_t a_held = rv.seed_held();
-    rv.on_monero_tip();
+    rx_event(V, rv);
     w.run();
     const bool a_after_tip = same() && rv.seed_held() == 0;
     // (b)
@@ -15579,7 +15618,7 @@ void seedrace() {
     w.run();
     const bool b_before_tip = same();
     const std::size_t b_held = rv.seed_held(seed);
-    rv.on_monero_tip();
+    rx_event(V, rv);
     w.run();
     const bool b_after_tip = same() && rv.seed_held() == 0;
     std::printf("  seedrace: (a) the release done while the hold read the residency %d, done after %d; placed before the tip event %d (held %zu), "
@@ -15594,6 +15633,576 @@ void seedrace() {
                   && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
           "seedrace (b): a job held with its seed keyed and no release runs at the next tip event, placed; no alarm, "
           "no strike");
+}
+
+// ---------------------------------------------------------------------------
+// G-K, the keyer's guard (NOTE-NOTKEYED-METER v2.6 4.6): at most one successful build per seed per interval between
+// Monero tip events (node_rx_event, the shared function: the rig's rx_event as main runs it); a failed build is not
+// recorded. On the rig's pump (no verify thread) with the keyer in manual mode.
+//   gkpingpong  K-GK1: two non-pinned seeds A and B in the engine's one other slot, the forced order (build A, build B
+//               replacing A before A's jobs run, A's jobs ask A again): at most 2 builds in the interval, B's jobs
+//               judged, the keyer idle; K-GK2 (unit): the same held jobs over 3 events with every build replaced
+//               before a job runs: 2 builds per event, 6 in all; kept, every job judged
+//   gkretry     K-GK2 / K-GK3: V holds a job of L on branch 2's seed; every build replaced before a job runs (the other
+//               seed's build). In the interval of a build, the not-keyed re-request (the release's re-run), rx_retry and
+//               rx_rerun reach their request and add no build; over 3 events with no new frame one build each (the
+//               held re-run per tip asks again, accepted; the seed not resident at each event); kept: placed
+//   gkdigests   K-GK2 (rerun_digests): a frame of L parked by V's node on a P_r V's index does not hold; the seed built
+//               and replaced in the interval; the index holds the P_r again and the parked digest runs again: it
+//               reaches its request, no build; the next event builds once; placed
+//   gkfail      K-GK4: a failed build leaves the interval open: a pinned seed (the keyer alone), and V's held job (an
+//               rx_retry re-run in the same interval asks again, accepted, built, placed); Stats::guarded unchanged
+//   gkorder     K-GK5: the tip step's request for a seed built in the previous interval is accepted (the clear runs
+//               first in node_rx_event)
+// (vi-a), the pin floor min(H(L - J) - (F - 1), the open heights' floor), clamped to 1,983 heights below t + 1:
+//   viafloor    K-VI1 / K-VI6: V (index main to 3000700, t + 1 = 3000701) with its lane floor wired from its node as
+//               main wires it: the old main seed 2998272 pinned and asked by V's own repin (no miss); L's carriers on
+//               it (P_r at 3000101) judged after that keying with no miss and no hold (S5)
+//   viaclamp    K-VI7: for every t + 1 inside the lag before 3002368 and a lane floor past 1,984 heights, the next
+//               seed's pin is kept (DC-4); inside 1,983 heights the old seed is pinned
+//   viareply    K-VI2..4: replies to our own asks on V's old main seed (2998272, not pinned: no lane floor): the
+//               catch-up (headers, then frames), the join path, a context block (ctx_hash): keyed once in the
+//               interval, judged
+// ---------------------------------------------------------------------------
+
+KatNet& with_br2(KatNet& n) {
+    add_branch2(n);
+    return n;
+}
+
+// The G-K relay rig: L mines on branch 2; V catches up with every seed keyed; then V keys the main seeds only and L
+// mines one carrier more: V holds its job for branch 2's seed (`hide`: the carrier's P_r taken off V's index first,
+// so V's node parks the frame).
+struct GkRig {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRxNode L, V;
+    KatRelay l, v;
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    pb::Hash32 c_new{};
+    std::vector<std::uint8_t> frame;
+    std::uint32_t mined = 0;
+    bool caught = false, placed_l = false;
+    GkRig() : h(with_br2(net)) {}
+    pb::PathbRelayNode& rv() { return *v.relay; }
+    pb::RxKeyer& K() { return *V.io.keyer; }
+    bool same() { return h[v.node].tree().best().id == h[l.node].tree().best().id; }
+    void start(bool hide = false) {
+        L.rows.rows = &net.rows;
+        L.rows.br2_main = true;
+        L.rows.tip = kBr2Top;
+        V.rows.rows = &net.rows;
+        l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        rx_wire(V, rv());
+        mined = mine_br2(h, l.node, 7000);
+        w.connect(0, 1);
+        (void)rx_catch_up(h, w, l, v, V, false);
+        caught = same();
+        V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+        const std::optional<pb::PathbJob> jb = h.job(l.node, 3, 9200);
+        placed_l = jb && h[l.node].on_own_share(*jb, 9200, pb::Hash32{}).action == pb::NodeAction::Placed;
+        c_new = h[l.node].tree().best().id;
+        frame = frame_at(h, l.node, c_new);
+        if (hide) {
+            if (const pb::CarrierBodyV3* b = h[l.node].bodies().get(c_new)) V.rows.hidden.insert(b->own.blob.prev_id);
+            rv().with_node([this](pb::PathbNode&) {
+                V.io.on_rows_event();
+                return 0;
+            });
+        }
+        w.run();
+    }
+    void tick(std::uint64_t s) {
+        h.now += s;
+        for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        w.run();
+    }
+    void event(bool tip_moved = false) {
+        rx_event(V, rv(), tip_moved);
+        w.run();
+    }
+};
+
+pb::ParkedFrame gk_parked(const std::vector<std::uint8_t>& f) {
+    pb::ParkedFrame p;
+    p.peer = 1;  // L at V
+    p.frame = f;
+    return p;
+}
+
+// K-GK1, and K-GK2 on the keyer alone.
+void gkpingpong() {
+    KatRxEngine e;
+    const pb::Hash32 P = mon_block(kSeedEdge), A = block_id(0x61, 3000001), B = block_id(0x62, 3000001);
+    e.set(false, {P});
+    e.one_other = true;
+    e.pins = {{kSeedEdge, P}};
+    pb::RxKeyer K(e, true);
+    const std::vector<std::uint8_t> bytes{1, 2, 3};
+    // each held job of seed s runs once: judged, or held again (node_hash posts its request)
+    const auto run = [&](const pb::Hash32& s, int& held, int& judged) {
+        int still = 0;
+        for (int i = 0; i < held; ++i) {
+            pb::Hash32 pow{};
+            std::string why;
+            try {
+                if (pb::node_hash(e, &K, bytes, s, pow, why)) ++judged;
+            } catch (const pb::RandomxNotKeyed&) {
+                ++still;
+            }
+        }
+        held = still;
+    };
+    int held_a = 3, held_b = 3, judged_a = 0, judged_b = 0;
+    // one interval, the forced order: the jobs ask A and B; the keyer builds A, then B (replacing A) before A's jobs
+    // run; A's jobs ask A again; ... (at most 10 rounds)
+    run(A, held_a, judged_a);
+    run(B, held_b, judged_b);
+    const bool asked = K.queued() == 2;
+    int rounds = 0;
+    for (; rounds < 10 && K.queued() > 0; ++rounds) {
+        (void)K.pump();
+        run(A, held_a, judged_a);
+        run(B, held_b, judged_b);
+    }
+    const pb::RxKeyer::Stats s1 = K.stats();
+    std::printf("  gkpingpong: one interval: builds %llu (requests %llu, guarded %llu) in %d rounds; A's jobs held %d judged %d; "
+                "B's held %d judged %d; queued %zu\n",
+                (unsigned long long)s1.built, (unsigned long long)s1.requests, (unsigned long long)s1.guarded, rounds, held_a,
+                judged_a, held_b, judged_b, K.queued());
+    check(asked && s1.built <= 2 && s1.guarded >= 1 && judged_b == 3 && held_a == 3 && K.queued() == 0,
+          "K-GK1 gkpingpong: two seeds in the one other slot, the forced order: at most 2 builds in the interval (" +
+                  std::to_string(s1.built) + "), B's jobs judged, A's held to the next event, the keyer idle");
+    // K-GK2 on the keyer: the same held jobs (A's 3, B's 3 again), NO new job, 3 events, every build replaced before a
+    // job runs (the swap order in every event)
+    held_b = 3;
+    e.drop(B);
+    e.forget = -1;
+    std::string per;
+    bool each = true;
+    std::uint64_t all = 0;
+    for (int ev = 0; ev < 3; ++ev) {
+        const pb::RxKeyer::Stats a = K.stats();
+        pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+            run(A, held_a, judged_a);
+            run(B, held_b, judged_b);
+        });
+        for (int i = 0; i < 10 && K.queued() > 0; ++i) {
+            (void)K.pump();
+            run(A, held_a, judged_a);
+            run(B, held_b, judged_b);
+        }
+        const pb::RxKeyer::Stats b = K.stats();
+        per += (ev ? "," : "") + std::to_string(b.built - a.built);
+        all += b.built - a.built;
+        each = each && b.built - a.built <= 2 && K.queued() == 0;
+    }
+    // kept (two seeds keep their slots): the next event builds each once and every held job is judged
+    e.forget = 0;
+    e.one_other = false;
+    const pb::RxKeyer::Stats k0 = K.stats();
+    pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+        run(A, held_a, judged_a);
+        run(B, held_b, judged_b);
+    });
+    (void)K.pump();
+    run(A, held_a, judged_a);
+    run(B, held_b, judged_b);
+    const std::uint64_t kept = K.stats().built - k0.built;
+    std::printf("  gkpingpong: 3 events, every build replaced: builds per event %s (%llu in all); kept: %llu builds, held %d "
+                "%d, judged %d %d\n",
+                per.c_str(), (unsigned long long)all, (unsigned long long)kept, held_a, held_b, judged_a, judged_b);
+    check(each && all <= 6 && kept == 2 && held_a == 0 && held_b == 0 && judged_a == 3 && judged_b == 6,
+          "K-GK2 gkpingpong: no input across 3 events: at most 2 builds per event (" + per + "), " + std::to_string(all) +
+                  " <= 2k in all; kept: every held job judged");
+}
+
+// K-GK2 and K-GK3 on the relay: the not-keyed re-request, rx_retry, rx_rerun and the held re-run per tip.
+void gkretry() {
+    GkRig g;
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && !g.frame.empty() && rv.seed_held(g.seed) == 1 &&
+                       K.queued() == 1;
+    g.V.eng.forget = -1;  // every build replaced before a job runs on it (the other seed's build)
+    // the interval: the held job's request builds once; the release's re-run misses and asks again: refused
+    const pb::RxKeyer::Stats s0 = K.stats();
+    const std::size_t b0 = K.pump();
+    g.w.run();
+    const pb::RxKeyer::Stats s1 = K.stats();
+    const bool nk = b0 == 1 && s1.built == s0.built + 1 && s1.guarded > s0.guarded && K.queued() == 0 &&
+                    rv.seed_held(g.seed) == 1;
+    // rx_retry: the frame parked again, run after the park retry: it misses and asks again: refused
+    rv.test_effects({gk_parked(g.frame)}, {}, {}, {});
+    g.tick(1);
+    const pb::RxKeyer::Stats s2 = K.stats();
+    const bool retry = s2.built == s1.built && s2.guarded > s1.guarded && K.queued() == 0;
+    // rx_rerun: the same
+    rv.test_effects({}, {gk_parked(g.frame)}, {}, {});
+    g.tick(1);
+    const pb::RxKeyer::Stats s3 = K.stats();
+    const bool rerun = s3.built == s2.built && s3.guarded > s2.guarded && K.queued() == 0;
+    const std::size_t extra = K.pump();
+    g.w.run();
+    const std::size_t held3 = rv.seed_held(g.seed);
+    // 3 events, no new frame: the held re-run per tip asks, accepted, one build; the release's re-runs refused
+    bool each = true;
+    std::string per;
+    for (int ev = 0; ev < 3; ++ev) {
+        const pb::RxKeyer::Stats a = K.stats();
+        const bool gone = !g.V.eng.has(g.seed);
+        g.event();
+        const bool asked = K.queued() == 1;
+        for (int i = 0; i < 4; ++i) {
+            (void)K.pump();
+            g.w.run();
+        }
+        const pb::RxKeyer::Stats b = K.stats();
+        per += (ev ? "," : "") + std::to_string(b.built - a.built);
+        each = each && gone && asked && b.built == a.built + 1 && b.guarded > a.guarded && K.queued() == 0;
+    }
+    // kept: the next event builds once and the job is placed
+    g.V.eng.forget = 0;
+    g.event();
+    const std::size_t b5 = K.pump();
+    g.w.run();
+    const bool placed = g.same();
+    std::printf("  gkretry: setup %d (held %zu); the interval: built %llu, guarded %llu -> %llu -> %llu -> %llu, extra builds "
+                "%zu, held %zu; 3 events: builds %s; kept: %zu build, placed %d; strikes %llu bans %llu\n",
+                setup ? 1 : 0, rv.seed_held(), (unsigned long long)(s1.built - s0.built), (unsigned long long)s0.guarded,
+                (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)s3.guarded, extra, held3,
+                per.c_str(), b5, placed ? 1 : 0, (unsigned long long)rv.strikes_of(1),
+                (unsigned long long)rv.stats().bans.load());
+    check(setup, "gkretry: setup (V caught up; L's new carrier held at V for branch 2's seed, its request queued)");
+    check(nk, "K-GK2 gkretry: the not-keyed re-request (the release's re-run) in the interval of the seed's build: refused, "
+              "no build");
+    check(retry && rerun && extra == 0,
+          "K-GK2 gkretry: rx_retry and rx_rerun re-runs reach their request in the interval: refused, no build");
+    check(each, "K-GK2/K-GK3 gkretry: 3 events, no new frame: one build each (" + per +
+                        "): the held re-run per tip asks again, accepted (the seed not resident at each event)");
+    check(placed && b5 == 1 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0 && rv.seed_held() == 0,
+          "gkretry: kept at the next event: one build, the job placed, no strike, no ban");
+}
+
+// K-GK2 on rerun_digests: a frame parked by V's node (its P_r off V's index) run again in the interval of a build.
+void gkdigests() {
+    GkRig g;
+    g.start(true);
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const std::vector<pb::Hash32> ds = rv.with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+    const std::size_t held0 = rv.seed_held(g.seed);
+    const std::size_t q0 = K.queued();
+    // the seed built in this interval (a request of the node's other work, or the one queued) and replaced
+    g.V.eng.forget = -1;
+    (void)K.request(g.seed);
+    const pb::RxKeyer::Stats s0 = K.stats();
+    const std::size_t b0 = K.pump();
+    g.w.run();
+    // V's index holds the P_r again (no event): the parked digests run again: the frame misses, asks: refused
+    g.V.rows.hidden.clear();
+    const pb::RxKeyer::Stats s1 = K.stats();
+    const std::uint64_t rr0 = rv.stats().parked_reruns.load();
+    rv.test_rerun_digests(ds);
+    g.w.run();
+    const pb::RxKeyer::Stats s2 = K.stats();
+    const std::uint64_t rr = rv.stats().parked_reruns.load() - rr0;
+    const bool refused = rr >= 1 && s2.built == s1.built && s2.guarded > s1.guarded && K.queued() == 0 &&
+                         rv.seed_held(g.seed) >= 1;
+    // the next event: one build; kept: placed
+    g.V.eng.forget = 0;
+    g.event();
+    const std::size_t b1 = K.pump();
+    g.w.run();
+    const bool placed = g.same();
+    std::printf("  gkdigests: parked digests %zu (held by seed %zu, queued %zu); the interval: built %llu; re-run %llu: guarded "
+                "%llu -> %llu, built +%llu, held %zu; next event: %zu build, placed %d\n",
+                ds.size(), held0, q0, (unsigned long long)(s1.built - s0.built), (unsigned long long)rr,
+                (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)(s2.built - s1.built),
+                rv.seed_held(g.seed), b1, placed ? 1 : 0);
+    check(g.mined > 0 && g.caught && g.placed_l && !ds.empty() && b0 == 1,
+          "gkdigests: setup (L's new carrier parked by V's node on its P_r; the seed built once in the interval)");
+    check(refused, "K-GK2 gkdigests: rerun_digests in the interval of the seed's build: the frame reaches its request, "
+                   "refused, no build");
+    check(b1 == 1 && placed && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "gkdigests: the next event builds once; placed, no strike, no ban");
+}
+
+// K-GK4: a failed build leaves the interval open.
+void gkfail() {
+    KatRxEngine e;
+    const pb::Hash32 P = mon_block(kSeedEdge);
+    e.set(false, {});
+    e.pins = {{kSeedEdge, P}};
+    pb::RxKeyer K(e, true);
+    e.failing(true);
+    const bool q1 = K.request(P);
+    const std::size_t b1 = K.pump();
+    e.failing(false);
+    const bool q2 = K.request(P);
+    const std::size_t b2 = K.pump();
+    const pb::RxKeyer::Stats s = K.stats();
+    check(q1 && b1 == 0 && q2 && b2 == 1 && s.failed == 1 && s.built == 1 && s.guarded == 0 && e.has(P),
+          "K-GK4 gkfail: a pinned seed's failed build: the next request in the same interval accepted and built; "
+          "Stats::guarded unchanged");
+    GkRig g;
+    g.start();
+    pb::RxKeyer& KV = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && KV.queued() == 1;
+    g.V.eng.failing(true);
+    const std::size_t f0 = KV.pump();
+    g.w.run();
+    g.V.eng.failing(false);
+    const pb::RxKeyer::Stats a = KV.stats();
+    rv.test_effects({gk_parked(g.frame)}, {}, {}, {});
+    g.tick(1);
+    const bool asked = KV.queued() == 1;
+    const std::size_t b3 = KV.pump();
+    g.w.run();
+    const pb::RxKeyer::Stats b = KV.stats();
+    std::printf("  gkfail: V: failed builds %llu; the rx_retry re-run asked again %d, built %zu, placed %d; guarded %llu -> "
+                "%llu\n",
+                (unsigned long long)b.failed, asked ? 1 : 0, b3, g.same() ? 1 : 0, (unsigned long long)a.guarded,
+                (unsigned long long)b.guarded);
+    check(setup && f0 == 0 && b.failed == 1 && asked && b3 == 1 && g.same() && b.guarded == a.guarded &&
+                  rv.stats().bans.load() == 0,
+          "K-GK4 gkfail: V's held job: a failed build leaves the interval open: an rx_retry re-run in the same interval "
+          "asks again, accepted, built, placed");
+}
+
+// K-GK5: the clear runs first in the shared function.
+void gkorder() {
+    KatRxEngine e;
+    e.set(false, {});
+    e.forget = -1;
+    pb::RxKeyer K(e, true);
+    const pb::Hash32 A = block_id(0x61, 3000001);
+    const bool q0 = K.request(A);
+    const std::size_t b0 = K.pump();
+    const bool refused = !K.request(A);
+    bool in_step = false;
+    std::uint64_t ev = 0;
+    pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+        in_step = K.request(A);
+        ev = K.event();
+    });
+    const std::size_t b1 = K.pump();
+    check(q0 && b0 == 1 && refused && in_step && ev == 1 && b1 == 1 && K.stats().guarded == 1,
+          "K-GK5 gkorder: the tip step's request for a seed built in the previous interval: accepted (the clear first), "
+          "built again");
+}
+
+// The rows of a main chain at every height up to `tip` (K-VI7: heights past the KATs' Monero rows).
+struct SynthSeedRows final : pb::ISeedRows {
+    std::uint64_t tip = 0;
+    std::optional<pb::SeedRow> held(const pb::Hash32&) const override { return std::nullopt; }
+    std::optional<pb::SeedRow> kept(const pb::Hash32&, std::uint64_t) const override { return std::nullopt; }
+    std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override {
+        return h <= tip ? std::optional<pb::Hash32>(block_id(0x53, h)) : std::nullopt;
+    }
+    std::optional<pb::Hash32> seed_id_for(std::uint64_t h_child) const override {
+        return main_id_at(::xmr::coin::rx_seedheight(h_child));
+    }
+    std::uint64_t tip_height() const override { return tip; }
+};
+
+bool has_pin(const std::vector<std::pair<std::uint64_t, pb::Hash32>>& pins, std::uint64_t s) {
+    for (const auto& p : pins)
+        if (p.first == s) return true;
+    return false;
+}
+
+// K-VI1 and K-VI6.
+void viafloor() {
+    KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    V.rows.rows = &net.rows;  // main to 3000700: t + 1 = 3000701, the open heights' floor 3000603 (seed 3000320)
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    *V.io.lane_floor = [&rv] { return rv.with_node([](pb::PathbNode& n) { return n.lane_floor_height(); }); };
+    // L mines on main at the default Monero tip (P_r at 3000101: seed 2998272); V catches up, every seed keyed
+    std::uint32_t n = 0;
+    bool mined = true;
+    for (; mined && n < 24; ++n) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, 8000 + n);
+        mined = j && h[l.node].on_own_share(*j, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    w.connect(0, 1);
+    (void)rx_catch_up(h, w, l, v, V, false, 120);
+    const bool caught = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    // V restarts its keying (nothing keyed); its own repin: the pins with the lane floor; the ones not keyed asked
+    V.eng.set(false, {});
+    const std::optional<std::uint64_t> floor = (*V.io.lane_floor)();
+    const pb::RxKeyer::Stats s0 = V.io.keyer->stats();
+    const std::uint64_t m0 = V.eng.misses();
+    const std::vector<std::pair<std::uint64_t, pb::Hash32>> pins = V.io.repin();
+    const pb::RxKeyer::Stats s1 = V.io.keyer->stats();
+    const bool old_pinned = has_pin(pins, 2998272) && has_pin(pins, kSeedEdge);
+    const std::size_t keyed = V.io.keyer->pump();
+    // L mines on: V judges its carriers on the old main seed after its own keying: no miss, no hold
+    const std::uint64_t judged0 = V.judged, nk0 = rv.stats().rx_not_keyed.load();
+    for (std::uint32_t k = 0; mined && k < 6; ++k) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, k % 5, 8100 + k);
+        mined = j && h[l.node].on_own_share(*j, 8100 + k, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    w.run();
+    const bool placed = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    std::printf("  viafloor: L mined %u; V caught up %d; lane floor %llu; pins %zu (old 2998272 %d); requests +%llu, misses "
+                "+%llu, built %zu; then judged +%llu, not keyed +%llu, misses %llu; placed %d\n",
+                n, caught ? 1 : 0, (unsigned long long)floor.value_or(0), pins.size(), has_pin(pins, 2998272) ? 1 : 0,
+                (unsigned long long)(s1.requests - s0.requests), (unsigned long long)(V.eng.misses() - m0), keyed,
+                (unsigned long long)(V.judged - judged0), (unsigned long long)(rv.stats().rx_not_keyed.load() - nk0),
+                (unsigned long long)V.eng.misses(), placed ? 1 : 0);
+    check(mined && caught && floor && *floor < 3000385 && old_pinned && s1.requests == s0.requests + 2 && keyed == 2 &&
+                  V.eng.misses() == m0,
+          "K-VI1 viafloor: the lane floor H(L - J) - (F - 1) below the switch: the old main seed 2998272 pinned and "
+          "keyed by V's own repin (no miss, no peer-caused request)");
+    check(placed && V.judged > judged0 && rv.stats().rx_not_keyed.load() == nk0 && V.eng.misses() == m0 &&
+                  rv.seed_held() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "K-VI6 viafloor: S5: L's carriers on the old main seed judged after V's own keying: no miss, no hold");
+}
+
+// K-VI7.
+void viaclamp() {
+    SynthSeedRows r;
+    const std::uint64_t open = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t next = 3002368;  // 2048 x 1466
+    int windows = 0, kept = 0;
+    for (std::uint64_t h1 = next + 1; h1 <= next + ::xmr::coin::SEEDHASH_EPOCH_LAG; ++h1) {
+        r.tip = h1 - 1;
+        for (const std::uint64_t reach : {std::uint64_t{98}, std::uint64_t{1984}, std::uint64_t{1985}, std::uint64_t{2100}}) {
+            const std::vector<std::pair<std::uint64_t, pb::Hash32>> pins = pb::main_seed_pins(r, open, h1 - reach);
+            ++windows;
+            if (has_pin(pins, next) && has_pin(pins, kSeedEdge)) ++kept;
+        }
+    }
+    r.tip = 3000600;
+    const bool inside = has_pin(pb::main_seed_pins(r, open, 3000601 - 1983), 2998272) &&
+                        !has_pin(pb::main_seed_pins(r, open), 2998272);
+    std::printf("  viaclamp: t + 1 inside the lag before %llu: the next seed pinned in %d of %d (reach 98, 1984, 1985, 2100)\n",
+                (unsigned long long)next, kept, windows);
+    check(windows == 4 * 64 && kept == windows && inside,
+          "K-VI7 viaclamp: a lane floor past 1,984 heights inside the lag keeps the next seed's pin (DC-4); within "
+          "1,983 heights the old seed is pinned");
+}
+
+// K-VI2..4.
+void viareply() {
+    // (2) the catch-up: headers, then frames, on V's old main seed (not pinned: no lane floor)
+    {
+        KatNet net;
+        Harness h(net);
+        FakeWire w;
+        KatRxNode L, V;
+        L.rows.rows = &net.rows;
+        V.rows.rows = &net.rows;
+        V.eng.set(false, {mon_block(kSeedEdge)});
+        KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        pb::PathbRelayNode& rv = *v.relay;
+        rx_wire(V, rv);
+        std::uint32_t n = 0;
+        bool mined = true;
+        for (; mined && n < 24; ++n) {
+            const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, 8000 + n);
+            mined = j && h[l.node].on_own_share(*j, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+        }
+        w.connect(0, 1);
+        const int secs = rx_catch_up(h, w, l, v, V, true, 120);
+        const pb::RxKeyer::Stats s = V.io.keyer->stats();
+        std::printf("  viareply: catch-up after %d s: V at %llu (L at %llu); builds %llu, guarded %llu; not keyed %llu; "
+                    "judged %llu\n",
+                    secs, (unsigned long long)h[v.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
+                    (unsigned long long)s.built, (unsigned long long)s.guarded,
+                    (unsigned long long)rv.stats().rx_not_keyed.load(), (unsigned long long)V.judged);
+        check(mined && h[v.node].tree().best().id == h[l.node].tree().best().id && s.built == 1 &&
+                      V.eng.has(mon_block(2998272)) && rv.stats().rx_not_keyed.load() > 0 &&
+                      rv.stats().rx_failures.load() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+              "K-VI2 viareply: the catch-up on V's old main seed: keyed once in the interval, judged, placed");
+    }
+    // (3) the join path
+    {
+        KatNet net;
+        Harness h(net);
+        FakeWire w;
+        KatRxNode L, J;
+        L.rows.rows = &net.rows;
+        J.rows.rows = &net.rows;
+        J.eng.set(false, {mon_block(kSeedEdge)});
+        KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        KatRelay j = kat_relay(h, w, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; },
+                               nullptr, rx_io(J, net));
+        pb::PathbRelayNode& rj = *j.relay;
+        rx_wire(J, rj);
+        std::uint32_t n = 0;
+        bool mined = true;
+        for (; mined && n < 24; ++n) {
+            const std::optional<pb::PathbJob> jb = h.job(l.node, n % 5, 8000 + n);
+            mined = jb && h[l.node].on_own_share(*jb, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+        }
+        w.connect(l.node, j.node);
+        w.run();
+        const std::optional<pb::JoinStep> s1 = rj.join_step();
+        w.run();
+        const bool nk = s1 && s1->report && s1->report->end == pb::AttemptEnd::NodeInternal &&
+                        s1->report->not_keyed == std::optional<pb::Hash32>(mon_block(2998272));
+        const std::size_t b = J.io.keyer->pump();
+        w.run();
+        const std::optional<pb::JoinStep> s2 = rj.join_step();
+        w.run();
+        const pb::RxKeyer::Stats s = J.io.keyer->stats();
+        std::printf("  viareply: join: attempt 1 not keyed on 2998272 %d; built %zu; attempt 2 switched %d; builds %llu\n",
+                    nk ? 1 : 0, b, s2 && s2->switched ? 1 : 0, (unsigned long long)s.built);
+        check(mined && nk && b == 1 && s2 && s2->switched && h[j.node].tree().best().id == h[l.node].tree().best().id &&
+                      s.built == 1 && rj.stats().rx_failures.load() == 0 && rj.stats().bans.load() == 0,
+              "K-VI3 viareply: the join path on the old main seed: keyed once in the interval, judged, joined");
+    }
+    // (4) a context block (ctx_hash): keyed once in the interval, judged
+    {
+        KatNet net;
+        KatSeedRows rows;
+        rows.rows = &net.rows;
+        KatRxEngine e;
+        e.set(false, {});
+        e.forget = -1;
+        pb::NodeRxWiring wr;
+        wr.engine = &e;
+        wr.rows = rows.hold();
+        wr.manual = true;
+        pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+        const pb::Hash32 S = mon_block(2998272);
+        const std::vector<std::uint8_t> blob{7, 7, 7};
+        const auto ctx = [&] {
+            pb::Hash32 pow{};
+            try {
+                return io.ctx_hash(blob, S, pow) && pow == S;
+            } catch (const pb::RandomxFailure&) {
+                return false;
+            }
+        };
+        const bool m1 = !ctx() && io.keyer->queued() == 1;
+        const std::size_t b1 = io.keyer->pump();  // built, replaced
+        const bool m2 = !ctx() && io.keyer->queued() == 0 && io.keyer->stats().guarded == 1;
+        e.forget = 0;
+        pb::node_rx_event(*io.keyer, false, nullptr, nullptr, nullptr);
+        const bool m3 = !ctx() && io.keyer->queued() == 1;
+        const std::size_t b2 = io.keyer->pump();
+        const bool judged = ctx();
+        check(m1 && b1 == 1 && m2 && m3 && b2 == 1 && judged && io.keyer->stats().built == 2,
+              "K-VI4 viareply: a context block on the old main seed (ctx_hash): keyed once per interval, judged");
+    }
 }
 
 // parkretry: the relay refuses to start with park_retry_ms outside 100 .. 2000 ms; at the bounds it starts.
@@ -18309,6 +18918,14 @@ int main(int argc, char** argv) {
                                 {"seedkeyfail", seedkeyfail, 2},
                                 {"seedthread", seedthread, 2},
                                 {"seedrace", seedrace, 2},
+                                {"gkpingpong", gkpingpong, 0},
+                                {"gkretry", gkretry, 2},
+                                {"gkdigests", gkdigests, 2},
+                                {"gkfail", gkfail, 2},
+                                {"gkorder", gkorder, 0},
+                                {"viafloor", viafloor, 2},
+                                {"viaclamp", viaclamp, 0},
+                                {"viareply", viareply, 2},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
                                 {"viins", viins, 1},

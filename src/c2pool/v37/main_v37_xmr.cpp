@@ -1258,6 +1258,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the keying worker: the jobs held for a seed run again when it is keyed; the pinned main seeds keyed before the
     // links open
     relay->set_seed_resident([e = rxio.engine](const pb::Hash32& s) { return e->resident(s); });
+    // repin's lane floor (the node lock taken and let go before the rows hold)
+    *rxio.lane_floor = [r = relay.get()]() {
+        return r->with_node([](pb::PathbNode& n) { return n.lane_floor_height(); });
+    };
     rxio.keyer->set_on_adopted([r = relay.get()](const pb::Hash32& s) { r->on_seed_keyed(s); });
     rxio.keyer->set_on_failed([r = relay.get()](const pb::Hash32& s) { r->on_seed_key_failed(s); });
     rxio.keyer->start();
@@ -1633,16 +1637,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 else ++tip_extends;
             }
         }
-        // a Monero tip change or a new RowWeights record: the frames parked on a Monero input run again (the relay
-        // node's on_monero_tip, called here outside the node lock)
-        if (tip_moved) rxio.repin();  // the pinned main seeds of the new tip, keyed ahead (off the node lock)
+        // a Monero tip change or a new RowWeights record: one event (node_rx_event): the keyer's new interval; the pinned
+        // main seeds of the new tip keyed ahead (off the node lock); the seed memo's row event (under the node lock);
+        // the frames parked on a Monero input run again (the relay node's on_monero_tip, outside the node lock)
         if (tip_moved || rows.recorded() != last_rows_recorded) {
             last_rows_recorded = rows.recorded();
-            relay->with_node([&](pb::PathbNode&) {  // the seed memo's row event, under the node lock
-                rxio.on_rows_event();
-                return 0;
-            });
-            relay->on_monero_tip();
+            pb::node_rx_event(
+                    *rxio.keyer, tip_moved, [&] { (void)rxio.repin(); },
+                    [&] {
+                        relay->with_node([&](pb::PathbNode&) {
+                            rxio.on_rows_event();
+                            return 0;
+                        });
+                    },
+                    [&] { relay->on_monero_tip(); });
         }
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
         if (inject_pump) inject_pump();
