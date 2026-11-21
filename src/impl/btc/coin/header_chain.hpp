@@ -30,6 +30,7 @@
 #include <thread>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -595,6 +596,37 @@ public:
             first = false;
         }
         return low;
+    }
+
+    /// The nBits a block on top of `prev_hash` must carry at `block_time`: the
+    /// rule validate_difficulty applies (get_next_work_required), for any
+    /// `prev_hash` on the best chain at most `max_depth` blocks below the tip.
+    /// nullopt when `prev_hash` is unknown, off the best chain or deeper, or
+    /// when the rule reads a block this chain holds no header for.
+    std::optional<uint32_t> expected_bits_after(
+        const uint256& prev_hash, int64_t block_time,
+        uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto prev = lookup_header_internal(prev_hash);
+        if (!prev || is_seeded_root(*prev)) return std::nullopt;
+        const auto at = m_height_index.find(prev->height);
+        if (at == m_height_index.end() || at->second != prev_hash) return std::nullopt;
+        if (m_tip_height < prev->height || m_tip_height - prev->height > max_depth) return std::nullopt;
+        if (block_time < 0 || block_time > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+            return std::nullopt;
+        bool missing = false;
+        const uint32_t bits = get_next_work_required(
+            [&](uint32_t h) -> std::optional<IndexEntry> {
+                auto e = get_header_by_height_internal(h);
+                if (!e || is_seeded_root(*e)) {
+                    missing = true;
+                    return std::nullopt;
+                }
+                return e;
+            },
+            prev->height, prev->header.m_bits, prev->header.m_timestamp, static_cast<uint32_t>(block_time), m_params);
+        if (missing) return std::nullopt;
+        return bits;
     }
 
     /// Add a single header. Returns true if accepted (new + valid).

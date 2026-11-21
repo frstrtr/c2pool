@@ -64,6 +64,8 @@
 #include <impl/btc/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#840)
 #include <impl/btc/coin/reconstruct_won_block.hpp> // make_reconstruct_closure — faithful won-block body (#839)
 #include <impl/btc/coin/won_block_dispatch.hpp>    // make_on_block_found — dual-path won-block dispatch (#744)
+#include <impl/btc/found_block_oracle.hpp>         // found-block relay: network bits for the parent
+#include <impl/btc/coin/won_block_relay_check.hpp> // last check on a rebuilt block before relay
 #include <impl/btc/coin/block_confirm.hpp>       // #995/#1155 found-block confirm/orphan resolver
 #include <impl/btc/found_block_ledger.hpp>       // found_blocks_db persistence + --import-found-blocks
 #include <impl/btc/coin/merged_spec.hpp>          // parse --merged SPEC -> AuxChainConfig (NMC PE host-wire slice 3)
@@ -2874,7 +2876,17 @@ int main(int argc, char* argv[])
             /*template_other_txs_fn=*/
             btc::coin::make_template_other_txs_fn(template_capture.provider()));
 
-        p2p_node_raw->tracker().m_on_block_found = btc::coin::make_on_block_found(
+        // Found-block relay: the tracker fires its found-block hook only for a
+        // share whose header bits are the bits this header chain computes for
+        // its parent (ShareTracker::fire_block_found_checked). The rebuilt
+        // block is checked once more before either arm: its header must hash
+        // to the share, carry those bits and meet their target
+        // (make_won_block_relay_check).
+        btc::bind_found_block_oracle(p2p_node_raw->tracker(), header_chain);
+        reconstruct = btc::coin::with_relay_check(
+            std::move(reconstruct), btc::make_won_block_relay_check(p2p_node_raw->tracker()));
+
+        p2p_node_raw->tracker().set_on_block_found(btc::coin::make_on_block_found(
             /*reconstruct=*/std::move(reconstruct),
             /*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool](
                               const std::vector<unsigned char>& block_bytes)
@@ -2903,7 +2915,7 @@ int main(int argc, char* argv[])
                 // Forward to the dashboard/verdict producer once it is bound
                 // (below, under --http). No-op while unbound. Telemetry only.
                 if (*found_block_report) (*found_block_report)(sh, bytes, hex);
-            });
+            }));
     }
     LOG_INFO << "[BTC] won-block dispatch WIRED: m_on_block_found -> faithful"
              << " reconstruct (share fields + SSOT gentx + captured template txs)"
