@@ -167,9 +167,9 @@ static std::uint32_t g_relay_verify_threads = 0;         // --relay-verify-threa
 static std::optional<std::uint32_t> g_relay_solicited;   // --relay-solicited-credits N
 static std::size_t   g_relay_parked_max = 0;             // --relay-parked-max N (0 = the relay node's default)
 static std::uint64_t g_relay_frame_rate_x = 0;           // --relay-frame-rate-x N (0 = the relay node's default)
-static std::uint64_t g_relay_frame_burst = 0;            // --relay-frame-burst N (0 = derived)
-static std::uint64_t g_relay_frame_start = 0;            // --relay-frame-start N (0 = derived)
-static std::size_t   g_relay_frame_keys = 0;             // --relay-frame-keys N (0 = derived)
+static std::uint64_t g_relay_frame_burst = 0;            // --relay-frame-burst N (0 = the default)
+static std::uint64_t g_relay_frame_start = 0;            // --relay-frame-start N (0 = the default)
+static std::size_t   g_relay_frame_keys = 0;             // --relay-frame-keys N (0 = the default)
 static std::size_t   g_relay_own_asks_max = 0;           // --relay-own-asks-max N (0 = master's own bound)
 static std::optional<std::uint32_t> g_relay_park_retry_ms;  // --relay-park-retry-ms MS
 static std::optional<std::uint32_t> g_relay_keepalive_ms;   // --relay-keepalive-ms MS

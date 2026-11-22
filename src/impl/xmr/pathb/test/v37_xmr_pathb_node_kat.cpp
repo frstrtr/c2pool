@@ -9661,7 +9661,7 @@ void pwalkskipfull() {
 
 // pwalkasked: J (deferred store cap 1,000) follows S at T. S holds 600 carriers t_k on T, none of them flooded to J;
 // J holds 600 parked chains, each a frame on t_k (parked through the node's park, no sender connected). S's asked
-// record (its capacity 2 x J's deferred cap, 2,000) already holds 1,744 ids asked before, so 256 are left [v2.13]. The
+// record (its capacity 2 x J's deferred cap, 2,000) already holds 1,744 ids asked before, so 256 are left. The
 // relay's tick asks each t_k of S, its only peer: the first pass asks the 256 left, the record stays within its
 // capacity at every pass (the rest waits for room), every reply is solicited, each t_k asked once, and J holds all 600.
 void pwalkasked() {
@@ -15075,12 +15075,12 @@ void catchctx() {
 //               ban, L's link kept
 //   seednokey   the same with V's engine holding the main seeds only: the work on branch 2's seed waits for its keying
 //               (no RandomX alarm, no token), is resumed when it is keyed (one keying, within P-53), and is judged; a
-//               frame on it after the seed left the engine is held until the next tip event (G-K: built once in the
-//               interval), then keyed once more and placed
+//               frame on it after the seed left the engine is held until the next tip event (a seed is built once in
+//               an interval), then keyed once more and placed
 //   seedlost    the same with the seed keyed at its miss and no keying: each wait recorded after it resumes at once
 //   seedjoin    a load-failed node's join attempt ends on branch 2's seed: the gate shut for P-53, open at the keying
 //               on the same clock; the next attempt joins (seedjoinlost: the seed keyed at its miss)
-//   seedrulec   the jobs held for a seed, one cap: the source with the most jobs loses its oldest; at the keying the
+//   seedheldcap   the jobs held for a seed, one cap: the source with the most jobs loses its oldest; at the keying the
 //               other source's job is placed
 //   seedkeyfail a failed keying: the RandomX alarm; the held job not run on the clock, once at the tip event
 //   seedthread  seednokey with the keying worker on its own thread
@@ -15402,7 +15402,7 @@ void seedbranch_run(int mode) {
     bool refused = false;
     if (mode == 1) {
         // branch 2's seed was built in this interval (the catch-up's keying) and left the engine: its request is
-        // refused until the next Monero tip event (G-K); at the event the held frame runs, asks, and is keyed
+        // refused until the next Monero tip event (one build per seed per interval); at the event the held frame runs, asks, and is keyed
         refused = V.io.keyer->queued() == 0 && V.io.keyer->stats().guarded >= 1 && V.eng.keyings() == 1;
         rx_event(V, rv);
         w.run();
@@ -15419,7 +15419,7 @@ void seedbranch_run(int mode) {
                       && rv.stats().rx_failures.load() == 0 && rv.seed_held() == 0
                       && rv.stats().seed_held_released.load() >= 1 && V.eng.keyings() == 2,
               tag + "the frame on a seed not keyed: held by its seed (no alarm, no token); the seed, built in this "
-                    "interval, asked again at the next tip event (G-K), keyed once more; the frame run and placed");
+                    "interval, asked again at the next tip event, keyed once more; the frame run and placed");
     if (mode == 2)
         check(held == 0 && !waited && rv.stats().rx_not_keyed.load() == nk0 + 1 && V.eng.keyings() == 0,
               tag + "the frame on a seed keyed at its miss: not held, run at once");
@@ -15483,9 +15483,9 @@ void seedjoin_run(bool lost) {
 void seedjoin() { seedjoin_run(false); }
 void seedjoinlost() { seedjoin_run(true); }
 
-// seedrulec: the jobs held for a seed under one cap (the default parked_max): source Y holds one job, the oldest;
+// seedheldcap: the jobs held for a seed under one cap (the default parked_max): source Y holds one job, the oldest;
 // source X the rest; one more job of X: X loses its oldest, Y's job stays; at the keying Y's frame is placed.
-void seedrulec() {
+void seedheldcap() {
     const pb::Hash32 seed = br2_block(kSeedEdge);
     KatNet net;
     add_branch2(net);
@@ -15526,7 +15526,7 @@ void seedrulec() {
     (void)V.io.keyer->request(seed);
     (void)V.io.keyer->pump();
     w.run();
-    std::printf("  seedrulec: cap %zu (frame buffer %llu B); full %d; after one more of X: evicted %llu, Y held %d, X's "
+    std::printf("  seedheldcap: cap %zu (frame buffer %llu B); full %d; after one more of X: evicted %llu, Y held %d, X's "
                 "oldest held %d; at the keying V at %llu (Y's carrier at %llu); strikes Y %llu X %llu, bans %llu\n",
                 cap, (unsigned long long)h[v.node].config().buffers.frame, full ? 1 : 0,
                 (unsigned long long)rv.stats().seed_held_evicted.load(), y_held ? 1 : 0, x0_held ? 1 : 0,
@@ -15536,7 +15536,7 @@ void seedrulec() {
     check(n > 0 && caught && mined && !fy.empty() && !fx0.empty() && fx0 != fx1 && full && rule_c
                   && h[v.node].tree().best().id == c_new && rv.strikes_of(pl) == 0 && rv.strikes_of(px) == 0
                   && rv.stats().bans.load() == 0,
-          "seedrulec: the set full, X (the most jobs) loses its oldest, Y's older job stays; at the keying Y's frame is "
+          "seedheldcap: the set full, X (the most jobs) loses its oldest, Y's older job stays; at the keying Y's frame is "
           "placed; no strike, no ban");
 }
 
@@ -15678,33 +15678,32 @@ void seedrace() {
 }
 
 // ---------------------------------------------------------------------------
-// G-K, the keyer's guard (NOTE-NOTKEYED-METER v2.6 4.6): at most one successful build per seed per interval between
-// Monero tip events (node_rx_event, the shared function: the rig's rx_event as main runs it); a failed build is not
-// recorded. On the rig's pump (no verify thread) with the keyer in manual mode.
-//   gkpingpong  K-GK1: two non-pinned seeds A and B in the engine's one other slot, the forced order (build A, build B
-//               replacing A before A's jobs run, A's jobs ask A again): at most 2 builds in the interval, B's jobs
-//               judged, the keyer idle; K-GK2 (unit): the same held jobs over 3 events with every build replaced
-//               before a job runs: 2 builds per event, 6 in all; kept, every job judged
-//   gkretry     K-GK2 / K-GK3: V holds a job of L on branch 2's seed; every build replaced before a job runs (the other
-//               seed's build). In the interval of a build, the not-keyed re-request (the release's re-run), rx_retry and
-//               rx_rerun reach their request and add no build; over 3 events with no new frame one build each (the
-//               held re-run per tip asks again, accepted; the seed not resident at each event); kept: placed
-//   gkdigests   K-GK2 (rerun_digests): a frame of L parked by V's node on a P_r V's index does not hold; the seed built
-//               and replaced in the interval; the index holds the P_r again and the parked digest runs again: it
-//               reaches its request, no build; the next event builds once; placed
-//   gkfail      K-GK4: a failed build leaves the interval open: a pinned seed (the keyer alone), and V's held job (an
-//               rx_retry re-run in the same interval asks again, accepted, built, placed); Stats::guarded unchanged
-//   gkorder     K-GK5: the tip step's request for a seed built in the previous interval is accepted (the clear runs
-//               first in node_rx_event)
-// (vi-a), the pin floor min(H(L - J) - (F - 1), the open heights' floor), clamped to 1,983 heights below t + 1:
-//   viafloor    K-VI1 / K-VI6: V (index main to 3000700, t + 1 = 3000701) with its lane floor wired from its node as
-//               main wires it: the old main seed 2998272 pinned and asked by V's own repin (no miss); L's carriers on
-//               it (P_r at 3000101) judged after that keying with no miss and no hold (S5)
-//   viaclamp    K-VI7: for every t + 1 inside the lag before 3002368 and a lane floor past 1,984 heights, the next
-//               seed's pin is kept (DC-4); inside 1,983 heights the old seed is pinned
-//   viareply    K-VI2..4: replies to our own asks on V's old main seed (2998272, not pinned: no lane floor): the
-//               catch-up (headers, then frames), the join path, a context block (ctx_hash): keyed once in the
-//               interval, judged
+// The keyer's guard: at most one successful build per seed per interval between Monero tip events (node_rx_event, the
+// shared function: the rig's rx_event as main runs it); a failed build is not recorded. On the rig's pump (no verify
+// thread) with the keyer in manual mode.
+//   keyerpingpong  two non-pinned seeds A and B in the engine's one other slot, the forced order (build A, build B
+//                  replacing A before A's jobs run, A's jobs ask A again): at most 2 builds in the interval, B's jobs
+//                  judged, the keyer idle; the same held jobs over 3 events with every build replaced before a job
+//                  runs: 2 builds per event, 6 in all; kept, every job judged
+//   keyerretry     V holds a job of L on branch 2's seed; every build replaced before a job runs (the other seed's
+//                  build). In the interval of a build, the not-keyed re-request (the release's re-run), rx_retry and
+//                  rx_rerun reach their request and add no build; over 3 events with no new frame one build each (the
+//                  held re-run per tip asks again, accepted; the seed not resident at each event); kept: placed
+//   keyerdigests   a frame of L parked by V's node on a P_r V's index does not hold (rerun_digests); the seed built and
+//                  replaced in the interval; the index holds the P_r again and the parked digest runs again: it
+//                  reaches its request, no build; the next event builds once; placed
+//   keyerfail      a failed build leaves the interval open: a pinned seed (the keyer alone), and V's held job (an
+//                  rx_retry re-run in the same interval asks again, accepted, built, placed); Stats::guarded unchanged
+//   keyerorder     the tip step's request for a seed built in the previous interval is accepted (the clear runs first in
+//                  node_rx_event)
+// The pin floor: min(H(L - J) - (F - 1), the open heights' floor), clamped to 1,983 heights below t + 1:
+//   pinfloor       V (index main to 3000700, t + 1 = 3000701) with its lane floor wired from its node as main wires it:
+//                  the old main seed 2998272 pinned and asked by V's own repin (no miss); L's carriers on it (P_r at
+//                  3000101) judged after that keying with no miss and no hold
+//   pinclamp       for every t + 1 inside the lag before 3002368 and a lane floor past 1,984 heights, the next seed's
+//                  pin is kept; inside 1,983 heights the old seed is pinned
+//   pinreply       replies to our own asks on V's old main seed (2998272, not pinned: no lane floor): the catch-up
+//                  (headers, then frames), the join path, a context block (ctx_hash): keyed once in the interval, judged
 // ---------------------------------------------------------------------------
 
 KatNet& with_br2(KatNet& n) {
@@ -15712,7 +15711,7 @@ KatNet& with_br2(KatNet& n) {
     return n;
 }
 
-// The G-K relay rig: L mines on branch 2; V catches up with every seed keyed; then V keys the main seeds only and L
+// The keyer guard's relay rig: L mines on branch 2; V catches up with every seed keyed; then V keys the main seeds only and L
 // mines one carrier more: V holds its job for branch 2's seed (`hide`: the carrier's P_r taken off V's index first,
 // so V's node parks the frame).
 struct GkRig {
@@ -15777,8 +15776,8 @@ pb::ParkedFrame gk_parked(const std::vector<std::uint8_t>& f) {
     return p;
 }
 
-// K-GK1, and K-GK2 on the keyer alone.
-void gkpingpong() {
+// Two seeds in one slot, and the same held jobs over 3 events, on the keyer alone.
+void keyerpingpong() {
     KatRxEngine e;
     const pb::Hash32 P = mon_block(kSeedEdge), A = block_id(0x61, 3000001), B = block_id(0x62, 3000001);
     e.set(false, {P});
@@ -15813,14 +15812,14 @@ void gkpingpong() {
         run(B, held_b, judged_b);
     }
     const pb::RxKeyer::Stats s1 = K.stats();
-    std::printf("  gkpingpong: one interval: builds %llu (requests %llu, guarded %llu) in %d rounds; A's jobs held %d judged %d; "
+    std::printf("  keyerpingpong: one interval: builds %llu (requests %llu, guarded %llu) in %d rounds; A's jobs held %d judged %d; "
                 "B's held %d judged %d; queued %zu\n",
                 (unsigned long long)s1.built, (unsigned long long)s1.requests, (unsigned long long)s1.guarded, rounds, held_a,
                 judged_a, held_b, judged_b, K.queued());
     check(asked && s1.built <= 2 && s1.guarded >= 1 && judged_b == 3 && held_a == 3 && K.queued() == 0,
-          "K-GK1 gkpingpong: two seeds in the one other slot, the forced order: at most 2 builds in the interval (" +
+          "keyerpingpong: two seeds in the one other slot, the forced order: at most 2 builds in the interval (" +
                   std::to_string(s1.built) + "), B's jobs judged, A's held to the next event, the keyer idle");
-    // K-GK2 on the keyer: the same held jobs (A's 3, B's 3 again), NO new job, 3 events, every build replaced before a
+    // On the keyer: the same held jobs (A's 3, B's 3 again), NO new job, 3 events, every build replaced before a
     // job runs (the swap order in every event)
     held_b = 3;
     e.drop(B);
@@ -15856,16 +15855,16 @@ void gkpingpong() {
     run(A, held_a, judged_a);
     run(B, held_b, judged_b);
     const std::uint64_t kept = K.stats().built - k0.built;
-    std::printf("  gkpingpong: 3 events, every build replaced: builds per event %s (%llu in all); kept: %llu builds, held %d "
+    std::printf("  keyerpingpong: 3 events, every build replaced: builds per event %s (%llu in all); kept: %llu builds, held %d "
                 "%d, judged %d %d\n",
                 per.c_str(), (unsigned long long)all, (unsigned long long)kept, held_a, held_b, judged_a, judged_b);
     check(each && all <= 6 && kept == 2 && held_a == 0 && held_b == 0 && judged_a == 3 && judged_b == 6,
-          "K-GK2 gkpingpong: no input across 3 events: at most 2 builds per event (" + per + "), " + std::to_string(all) +
+          "keyerpingpong: no input across 3 events: at most 2 builds per event (" + per + "), " + std::to_string(all) +
                   " <= 2k in all; kept: every held job judged");
 }
 
-// K-GK2 and K-GK3 on the relay: the not-keyed re-request, rx_retry, rx_rerun and the held re-run per tip.
-void gkretry() {
+// On the relay: the not-keyed re-request, rx_retry, rx_rerun and the held re-run per tip.
+void keyerretry() {
     GkRig g;
     g.start();
     pb::RxKeyer& K = g.K();
@@ -15915,25 +15914,25 @@ void gkretry() {
     const std::size_t b5 = K.pump();
     g.w.run();
     const bool placed = g.same();
-    std::printf("  gkretry: setup %d (held %zu); the interval: built %llu, guarded %llu -> %llu -> %llu -> %llu, extra builds "
+    std::printf("  keyerretry: setup %d (held %zu); the interval: built %llu, guarded %llu -> %llu -> %llu -> %llu, extra builds "
                 "%zu, held %zu; 3 events: builds %s; kept: %zu build, placed %d; strikes %llu bans %llu\n",
                 setup ? 1 : 0, rv.seed_held(), (unsigned long long)(s1.built - s0.built), (unsigned long long)s0.guarded,
                 (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)s3.guarded, extra, held3,
                 per.c_str(), b5, placed ? 1 : 0, (unsigned long long)rv.strikes_of(1),
                 (unsigned long long)rv.stats().bans.load());
-    check(setup, "gkretry: setup (V caught up; L's new carrier held at V for branch 2's seed, its request queued)");
-    check(nk, "K-GK2 gkretry: the not-keyed re-request (the release's re-run) in the interval of the seed's build: refused, "
+    check(setup, "keyerretry: setup (V caught up; L's new carrier held at V for branch 2's seed, its request queued)");
+    check(nk, "keyerretry: the not-keyed re-request (the release's re-run) in the interval of the seed's build: refused, "
               "no build");
     check(retry && rerun && extra == 0,
-          "K-GK2 gkretry: rx_retry and rx_rerun re-runs reach their request in the interval: refused, no build");
-    check(each, "K-GK2/K-GK3 gkretry: 3 events, no new frame: one build each (" + per +
+          "keyerretry: rx_retry and rx_rerun re-runs reach their request in the interval: refused, no build");
+    check(each, "keyerretry: 3 events, no new frame: one build each (" + per +
                         "): the held re-run per tip asks again, accepted (the seed not resident at each event)");
     check(placed && b5 == 1 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0 && rv.seed_held() == 0,
-          "gkretry: kept at the next event: one build, the job placed, no strike, no ban");
+          "keyerretry: kept at the next event: one build, the job placed, no strike, no ban");
 }
 
-// K-GK2 on rerun_digests: a frame parked by V's node (its P_r off V's index) run again in the interval of a build.
-void gkdigests() {
+// On rerun_digests: a frame parked by V's node (its P_r off V's index) run again in the interval of a build.
+void keyerdigests() {
     GkRig g;
     g.start(true);
     pb::RxKeyer& K = g.K();
@@ -15963,21 +15962,21 @@ void gkdigests() {
     const std::size_t b1 = K.pump();
     g.w.run();
     const bool placed = g.same();
-    std::printf("  gkdigests: parked digests %zu (held by seed %zu, queued %zu); the interval: built %llu; re-run %llu: guarded "
+    std::printf("  keyerdigests: parked digests %zu (held by seed %zu, queued %zu); the interval: built %llu; re-run %llu: guarded "
                 "%llu -> %llu, built +%llu, held %zu; next event: %zu build, placed %d\n",
                 ds.size(), held0, q0, (unsigned long long)(s1.built - s0.built), (unsigned long long)rr,
                 (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)(s2.built - s1.built),
                 rv.seed_held(g.seed), b1, placed ? 1 : 0);
     check(g.mined > 0 && g.caught && g.placed_l && !ds.empty() && b0 == 1,
-          "gkdigests: setup (L's new carrier parked by V's node on its P_r; the seed built once in the interval)");
-    check(refused, "K-GK2 gkdigests: rerun_digests in the interval of the seed's build: the frame reaches its request, "
+          "keyerdigests: setup (L's new carrier parked by V's node on its P_r; the seed built once in the interval)");
+    check(refused, "keyerdigests: rerun_digests in the interval of the seed's build: the frame reaches its request, "
                    "refused, no build");
     check(b1 == 1 && placed && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
-          "gkdigests: the next event builds once; placed, no strike, no ban");
+          "keyerdigests: the next event builds once; placed, no strike, no ban");
 }
 
-// K-GK4: a failed build leaves the interval open.
-void gkfail() {
+// A failed build leaves the interval open.
+void keyerfail() {
     KatRxEngine e;
     const pb::Hash32 P = mon_block(kSeedEdge);
     e.set(false, {});
@@ -15991,7 +15990,7 @@ void gkfail() {
     const std::size_t b2 = K.pump();
     const pb::RxKeyer::Stats s = K.stats();
     check(q1 && b1 == 0 && q2 && b2 == 1 && s.failed == 1 && s.built == 1 && s.guarded == 0 && e.has(P),
-          "K-GK4 gkfail: a pinned seed's failed build: the next request in the same interval accepted and built; "
+          "keyerfail: a pinned seed's failed build: the next request in the same interval accepted and built; "
           "Stats::guarded unchanged");
     GkRig g;
     g.start();
@@ -16009,18 +16008,18 @@ void gkfail() {
     const std::size_t b3 = KV.pump();
     g.w.run();
     const pb::RxKeyer::Stats b = KV.stats();
-    std::printf("  gkfail: V: failed builds %llu; the rx_retry re-run asked again %d, built %zu, placed %d; guarded %llu -> "
+    std::printf("  keyerfail: V: failed builds %llu; the rx_retry re-run asked again %d, built %zu, placed %d; guarded %llu -> "
                 "%llu\n",
                 (unsigned long long)b.failed, asked ? 1 : 0, b3, g.same() ? 1 : 0, (unsigned long long)a.guarded,
                 (unsigned long long)b.guarded);
     check(setup && f0 == 0 && b.failed == 1 && asked && b3 == 1 && g.same() && b.guarded == a.guarded &&
                   rv.stats().bans.load() == 0,
-          "K-GK4 gkfail: V's held job: a failed build leaves the interval open: an rx_retry re-run in the same interval "
+          "keyerfail: V's held job: a failed build leaves the interval open: an rx_retry re-run in the same interval "
           "asks again, accepted, built, placed");
 }
 
-// K-GK5: the clear runs first in the shared function.
-void gkorder() {
+// The clear runs first in the shared function.
+void keyerorder() {
     KatRxEngine e;
     e.set(false, {});
     e.forget = -1;
@@ -16037,11 +16036,11 @@ void gkorder() {
     });
     const std::size_t b1 = K.pump();
     check(q0 && b0 == 1 && refused && in_step && ev == 1 && b1 == 1 && K.stats().guarded == 1,
-          "K-GK5 gkorder: the tip step's request for a seed built in the previous interval: accepted (the clear first), "
+          "keyerorder: the tip step's request for a seed built in the previous interval: accepted (the clear first), "
           "built again");
 }
 
-// The rows of a main chain at every height up to `tip` (K-VI7: heights past the KATs' Monero rows).
+// The rows of a main chain at every height up to `tip` (pinclamp: heights past the KATs' Monero rows).
 struct SynthSeedRows final : pb::ISeedRows {
     std::uint64_t tip = 0;
     std::optional<pb::SeedRow> held(const pb::Hash32&) const override { return std::nullopt; }
@@ -16061,8 +16060,8 @@ bool has_pin(const std::vector<std::pair<std::uint64_t, pb::Hash32>>& pins, std:
     return false;
 }
 
-// K-VI1 and K-VI6.
-void viafloor() {
+// The lane floor from the node; the old main seed's carriers judged after the node's own keying.
+void pinfloor() {
     KatNet net;
     Harness h(net);
     FakeWire w;
@@ -16101,7 +16100,7 @@ void viafloor() {
     }
     w.run();
     const bool placed = h[v.node].tree().best().id == h[l.node].tree().best().id;
-    std::printf("  viafloor: L mined %u; V caught up %d; lane floor %llu; pins %zu (old 2998272 %d); requests +%llu, misses "
+    std::printf("  pinfloor: L mined %u; V caught up %d; lane floor %llu; pins %zu (old 2998272 %d); requests +%llu, misses "
                 "+%llu, built %zu; then judged +%llu, not keyed +%llu, misses %llu; placed %d\n",
                 n, caught ? 1 : 0, (unsigned long long)floor.value_or(0), pins.size(), has_pin(pins, 2998272) ? 1 : 0,
                 (unsigned long long)(s1.requests - s0.requests), (unsigned long long)(V.eng.misses() - m0), keyed,
@@ -16109,15 +16108,15 @@ void viafloor() {
                 (unsigned long long)V.eng.misses(), placed ? 1 : 0);
     check(mined && caught && floor && *floor < 3000385 && old_pinned && s1.requests == s0.requests + 2 && keyed == 2 &&
                   V.eng.misses() == m0,
-          "K-VI1 viafloor: the lane floor H(L - J) - (F - 1) below the switch: the old main seed 2998272 pinned and "
+          "pinfloor: the lane floor H(L - J) - (F - 1) below the switch: the old main seed 2998272 pinned and "
           "keyed by V's own repin (no miss, no peer-caused request)");
     check(placed && V.judged > judged0 && rv.stats().rx_not_keyed.load() == nk0 && V.eng.misses() == m0 &&
                   rv.seed_held() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
-          "K-VI6 viafloor: S5: L's carriers on the old main seed judged after V's own keying: no miss, no hold");
+          "pinfloor: L's carriers on the old main seed judged after V's own keying: no miss, no hold");
 }
 
-// K-VI7.
-void viaclamp() {
+// The clamp inside the lag.
+void pinclamp() {
     SynthSeedRows r;
     const std::uint64_t open = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
     const std::uint64_t next = 3002368;  // 2048 x 1466
@@ -16133,15 +16132,15 @@ void viaclamp() {
     r.tip = 3000600;
     const bool inside = has_pin(pb::main_seed_pins(r, open, 3000601 - 1983), 2998272) &&
                         !has_pin(pb::main_seed_pins(r, open), 2998272);
-    std::printf("  viaclamp: t + 1 inside the lag before %llu: the next seed pinned in %d of %d (reach 98, 1984, 1985, 2100)\n",
+    std::printf("  pinclamp: t + 1 inside the lag before %llu: the next seed pinned in %d of %d (reach 98, 1984, 1985, 2100)\n",
                 (unsigned long long)next, kept, windows);
     check(windows == 4 * 64 && kept == windows && inside,
-          "K-VI7 viaclamp: a lane floor past 1,984 heights inside the lag keeps the next seed's pin (DC-4); within "
+          "pinclamp: a lane floor past 1,984 heights inside the lag keeps the next seed's pin; within "
           "1,983 heights the old seed is pinned");
 }
 
-// K-VI2..4.
-void viareply() {
+// Replies to our own asks on the old main seed: the catch-up, the join path, a context block.
+void pinreply() {
     // (2) the catch-up: headers, then frames, on V's old main seed (not pinned: no lane floor)
     {
         KatNet net;
@@ -16164,7 +16163,7 @@ void viareply() {
         w.connect(0, 1);
         const int secs = rx_catch_up(h, w, l, v, V, true, 120);
         const pb::RxKeyer::Stats s = V.io.keyer->stats();
-        std::printf("  viareply: catch-up after %d s: V at %llu (L at %llu); builds %llu, guarded %llu; not keyed %llu; "
+        std::printf("  pinreply: catch-up after %d s: V at %llu (L at %llu); builds %llu, guarded %llu; not keyed %llu; "
                     "judged %llu\n",
                     secs, (unsigned long long)h[v.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
                     (unsigned long long)s.built, (unsigned long long)s.guarded,
@@ -16172,7 +16171,7 @@ void viareply() {
         check(mined && h[v.node].tree().best().id == h[l.node].tree().best().id && s.built == 1 &&
                       V.eng.has(mon_block(2998272)) && rv.stats().rx_not_keyed.load() > 0 &&
                       rv.stats().rx_failures.load() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
-              "K-VI2 viareply: the catch-up on V's old main seed: keyed once in the interval, judged, placed");
+              "pinreply: the catch-up on V's old main seed: keyed once in the interval, judged, placed");
     }
     // (3) the join path
     {
@@ -16205,11 +16204,11 @@ void viareply() {
         const std::optional<pb::JoinStep> s2 = rj.join_step();
         w.run();
         const pb::RxKeyer::Stats s = J.io.keyer->stats();
-        std::printf("  viareply: join: attempt 1 not keyed on 2998272 %d; built %zu; attempt 2 switched %d; builds %llu\n",
+        std::printf("  pinreply: join: attempt 1 not keyed on 2998272 %d; built %zu; attempt 2 switched %d; builds %llu\n",
                     nk ? 1 : 0, b, s2 && s2->switched ? 1 : 0, (unsigned long long)s.built);
         check(mined && nk && b == 1 && s2 && s2->switched && h[j.node].tree().best().id == h[l.node].tree().best().id &&
                       s.built == 1 && rj.stats().rx_failures.load() == 0 && rj.stats().bans.load() == 0,
-              "K-VI3 viareply: the join path on the old main seed: keyed once in the interval, judged, joined");
+              "pinreply: the join path on the old main seed: keyed once in the interval, judged, joined");
     }
     // (4) a context block (ctx_hash): keyed once in the interval, judged
     {
@@ -16243,7 +16242,7 @@ void viareply() {
         const std::size_t b2 = io.keyer->pump();
         const bool judged = ctx();
         check(m1 && b1 == 1 && m2 && m3 && b2 == 1 && judged && io.keyer->stats().built == 2,
-              "K-VI4 viareply: a context block on the old main seed (ctx_hash): keyed once per interval, judged");
+              "pinreply: a context block on the old main seed (ctx_hash): keyed once per interval, judged");
     }
 }
 
@@ -18724,27 +18723,25 @@ void hp_qbound() {
 }
 
 // ---------------------------------------------------------------------------
-// The frame meter and the two ask records (NOTE-NOTKEYED-METER v2.12; pathb_ask_meter.hpp):
-//   fvmeter    K-V4, K-V6, K-V7, K-V8, K-V9, K-V11 on FrameMeter at relay_frame_meter_default()
-//   fvrecords  K-V10, K-V12, K-V14, K-V15 on AskedRecord, RelayRecord and page_want
-//   fvcharge   K-V1, K-V2, K-V3, K-V5: the relay's charge points (one unit per wire frame, unsolicited only)
-//   fvasked    K-V10, K-V12: the node's asks at the relay (the page's room, the parent asks, the PF-18 (b) end)
-//   fvrelay    K-V12, K-V13, K-V15, K-V16: the relay's own asks (the missing-bodies fetch driven by test hooks: it is
-//              not reached from a wire frame at J)
-//   fvpace     the production meter against an honest stream at the real pace (v2.13)
-//   fvcost     the asked record's cost at 113 peers x its capacity; the worst re-ask pass (v2.13)
-//   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here) [v2.13, RQ:4777]; the
-//   relay record 256.
+// The frame meter and the two ask records (pathb_ask_meter.hpp):
+//   meterbucket  FrameMeter at relay_frame_meter_default(): the defaults, bursts, a new key, a live trace, kept keys
+//   askrecords   AskedRecord, RelayRecord and page_want
+//   metercharge  the relay's charge points (one unit per wire frame, unsolicited only); the removers of a peer's record
+//   nodeasks     the node's asks at the relay (the page's room, the parent asks, an asked id's end)
+//   relayasks    the relay's own asks (the missing-bodies fetch driven by test hooks)
+//   meterpace    the production meter against an honest stream at the real pace
+//   askcost      the asked record's cost at 113 peers x its capacity; the worst re-ask pass
+//   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here); the relay record 256.
 // ---------------------------------------------------------------------------
 constexpr std::uint64_t kNs = 1000000000ull;
 
 pb::Hash32 fv_id(std::uint64_t i) { return block_id(0x7e, 9000000 + i); }
 
-void fvmeter() {
+void meterbucket() {
     const pb::FrameMeterPolicy d = pb::relay_frame_meter_default();
     check(d.rate == 51.0 / 10.0 && d.burst == 4474 && d.start == 1085 && d.keys == 16384,
-          "fvmeter: the defaults: 5.1 frames /s, burst 4,474, start 1,085, 16,384 keys");
-    // K-V9: a key not seen starts at 1,085; 665 s later 4,474; a kept key's reconnect does not raise its level
+          "meterbucket: the defaults: 5.1 frames /s, burst 4,474, start 1,085, 16,384 keys");
+    // A key not seen starts at 1,085; 665 s later 4,474; a kept key's reconnect does not raise its level
     {
         pb::FrameMeter m(d);
         m.link_up(1, 0);
@@ -18759,13 +18756,13 @@ void fvmeter() {
         const double kept = *m.level(3, 10 * kNs);
         m.link_up(3, 10 * kNs);
         const double back = *m.level(3, 10 * kNs);
-        std::printf("  fvmeter K-V9: taken %llu of 1,086 at start; level at 665 s %.3f; kept %.3f, after the reconnect %.3f\n",
+        std::printf("  meterbucket: taken %llu of 1,086 at start; level at 665 s %.3f; kept %.3f, after the reconnect %.3f\n",
                     (unsigned long long)ok, at665, kept, back);
         check(ok == 1085 && !over && at665 == 4474 && back == kept && kept < 1085,
-              "K-V9 fvmeter: a key not seen starts at 1,085 (a full re-offer passes, the next frame dropped); 665 s later "
+              "meterbucket: a key not seen starts at 1,085 (a full re-offer passes, the next frame dropped); 665 s later "
               "4,474; a kept key's reconnect does not raise its level");
     }
-    // K-V4 and K-V6: a full key takes the worst-case honest burst back to back; a second inside the refill time is
+    // A full key takes a burst of 4,474 frames back to back; a second burst inside the refill time is
     // dropped beyond the refill
     {
         pb::FrameMeter m(d);
@@ -18777,14 +18774,14 @@ void fvmeter() {
         std::uint64_t again = 0;
         for (int i = 0; i < 4474; ++i) again += m.take(4, t + 100 * kNs) ? 1 : 0;
         const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 100.0);
-        std::printf("  fvmeter K-V4/K-V6: burst %llu of 4,474, then %d; a second burst 100 s later: %llu taken (refill %llu)\n",
+        std::printf("  meterbucket: burst %llu of 4,474, then %d; a second burst 100 s later: %llu taken (refill %llu)\n",
                     (unsigned long long)ok, over ? 1 : 0, (unsigned long long)again, (unsigned long long)want);
-        check(ok == 4474 && !over, "K-V4 fvmeter: a re-offer (1,085), a re-pend offer (1,085) and a catch-up flood (2,304) "
-                                   "back to back on a full key pass");
-        check(again == want, "K-V6 fvmeter: a second worst-case burst inside the refill time: only the refill passes, the "
+        check(ok == 4474 && !over, "meterbucket: a burst of 4,474 frames back to back on a full key "
+                                   "passes");
+        check(again == want, "meterbucket: a second worst-case burst inside the refill time: only the refill passes, the "
                              "rest dropped and counted");
     }
-    // K-V7: a new key: a HELLO re-offer, then a re-pend offer of 200 inside the refill time
+    // A new key: a HELLO re-offer, then a re-pend offer of 200 inside the refill time
     {
         pb::FrameMeter m(d);
         m.link_up(5, 0);
@@ -18792,10 +18789,10 @@ void fvmeter() {
         for (int i = 0; i < 1085; ++i) first += m.take(5, 0) ? 1 : 0;
         for (int i = 0; i < 200; ++i) second += m.take(5, 10 * kNs) ? 1 : 0;
         const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 10.0);
-        check(first == 1085 && second == want, "K-V7 fvmeter: a re-offer then a re-pend offer inside the refill time: "
+        check(first == 1085 && second == want, "meterbucket: a re-offer then a re-pend offer inside the refill time: "
                                                "the frames within the bucket pass, the rest counted");
     }
-    // K-V8: a fixed arrival trace from a stated level: on a full key the live stream (17 per 10 s = 1.7 /s) and two
+    // A fixed arrival trace from a stated level: on a full key the live stream (17 per 10 s = 1.7 /s) and two
     // streams (34 per 10 s) pass for an hour; on a spent key frames above 5.1 /s are dropped until it rebuilds
     {
         pb::FrameMeter m(d);
@@ -18808,20 +18805,20 @@ void fvmeter() {
             for (int i = 0; i < 34; ++i) two += m.take(7, t0 + s * kNs) ? 0 : 1;
         }
         m.link_up(8, 0);
-        bool spent = false;  // the key spent by a refusal within burst + 1 takes (N-4: a bound, not a wait)
+        bool spent = false;  // the key spent by a refusal within burst + 1 takes
         for (std::uint64_t i = 0; i <= static_cast<std::uint64_t>(d.burst) && !spent; ++i) spent = !m.take(8, 0);
         std::uint64_t spent_ok = 0, spent_drop = 0;
         for (std::uint64_t s = 1; s <= 20; ++s)
             for (int i = 0; i < 6; ++i) (m.take(8, s * kNs) ? spent_ok : spent_drop) += 1;
-        std::printf("  fvmeter K-V8: drops on one stream %llu, two streams %llu; a spent key at 6 /s for 20 s: %llu taken, "
+        std::printf("  meterbucket: drops on one stream %llu, two streams %llu; a spent key at 6 /s for 20 s: %llu taken, "
                     "%llu dropped\n",
                     (unsigned long long)one, (unsigned long long)two, (unsigned long long)spent_ok,
                     (unsigned long long)spent_drop);
         check(spent && one == 0 && two == 0 && spent_drop > 0 && spent_ok <= static_cast<std::uint64_t>(d.rate * 20.0) + 1,
-              "K-V8 fvmeter: a fixed trace from a stated level: one and two live streams pass on a full key; on a spent "
+              "meterbucket: a fixed trace from a stated level: one and two live streams pass on a full key; on a spent "
               "key frames above 5.1 /s are dropped and counted until the level rebuilds");
     }
-    // K-V11: the kept keys (cap 3 here): a live key never evicted; a key full again dropped, back at 1,085; one address
+    // The kept keys (cap 3 here): a live key never evicted; a key full again dropped, back at 1,085; one address
     // that reconnects many times holds one entry
     {
         pb::FrameMeterPolicy p = d;
@@ -18850,24 +18847,24 @@ void fvmeter() {
             (void)r.take(300, static_cast<std::uint64_t>(i) * kNs);
             r.link_down(300, static_cast<std::uint64_t>(i) * kNs);
         }
-        std::printf("  fvmeter K-V11: live key kept %d, oldest kept key evicted %d, kept %zu; full again dropped %d, back "
+        std::printf("  meterbucket: live key kept %d, oldest kept key evicted %d, kept %zu; full again dropped %d, back "
                     "at %.1f; 100 reconnects: kept %zu, keys %zu\n",
                     live_kept ? 1 : 0, oldest_gone ? 1 : 0, kept1, dropped ? 1 : 0, back, r.kept(), r.keys());
         check(live_kept && oldest_gone && kept1 == 3 && dropped && back == 1085 && r.kept() == 1 && r.keys() == 1,
-              "K-V11 fvmeter: a live key is never evicted at the cap; a key full again is dropped and returns at 1,085; one "
+              "meterbucket: a live key is never evicted at the cap; a key full again is dropped and returns at 1,085; one "
               "address that reconnects many times holds one entry");
     }
 }
 
-void fvrecords() {
-    // K-V10 (a direct drive past the bound) and K-V12 (the PF-18 (b) end) on the asked record
+void askrecords() {
+    // The asked record: a direct drive past the bound; an asked id's end
     {
         pb::AskedRecord a(256);
         std::vector<pb::Hash32> ids;
         for (std::uint64_t i = 0; i < 257; ++i) ids.push_back(fv_id(i));
         (void)a.record(1, ids, 0, 0, 11);
         check(a.size(1) == 257 && a.over() == 1 && a.room(1, 5, 11) == 0 && a.room(1, 11, 11) == 256,
-              "K-V10 fvrecords: an ask past the bound: no clear (257 recorded, counted once); the room counts live ids "
+              "askrecords: an ask past the bound: no clear (257 recorded, counted once); the room counts live ids "
               "only: 0 inside the node's time, 256 after it");
         pb::AskedRecord b(256);
         (void)b.record(1, {fv_id(1)}, 0, 0, 11);
@@ -18881,11 +18878,11 @@ void fvrecords() {
         c.unrecord(1, added);
         const bool only_added = added.size() == 1 && c.holds(1, fv_id(1)) && !c.holds(1, fv_id(2));
         check(kept && gone && only_added,
-              "K-V12 fvrecords: an id asked again of another peer inside its time keeps the first peer's entry; asked again "
+              "askrecords: an id asked again of another peer inside its time keeps the first peer's entry; asked again "
               "after its end, the first peer's entry is gone and its room is free; a refused send removes only the ids that "
               "call added");
     }
-    // N-2: an ask recorded for a forgotten peer (its link gone) and taken back at the refused send leaves no per-peer
+    // An ask recorded for a forgotten peer (its link gone) and taken back at the refused send leaves no per-peer
     // slot; a live peer's slot with other ids stays
     {
         pb::AskedRecord a(8);
@@ -18898,15 +18895,35 @@ void fvrecords() {
         (void)a.record(6, {fv_id(902)}, 1, 1, 11);
         const std::vector<pb::Hash32> more = a.record(6, {fv_id(903)}, 1, 1, 11);
         a.unrecord(6, more);
-        std::printf("  fvrecords N-2: slots after the forget %zu, after the refused ask %zu; a live peer's slot kept %zu\n",
+        std::printf("  askrecords: slots after the forget %zu, after the refused ask %zu; a live peer's slot kept %zu\n",
                     s0, s1, a.slots());
         check(s0 == 0 && added.size() == 1 && s1 == 0 && a.ids() == 1 && a.slots() == 1 && a.holds(6, fv_id(902)),
-              "N-2 fvrecords: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live "
+              "askrecords: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live "
               "peer's slot with other ids stays");
     }
-    // S-1: an id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
+    // The relay record: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live
+    // peer's slot with another id stays
+    {
+        pb::RelayRecord r(4);
+        (void)r.record(5, fv_id(910), pb::RelayAsk::Fetch);
+        r.forget_peer(5);
+        const std::size_t s0 = r.slots();
+        const bool rec = r.record(5, fv_id(911), pb::RelayAsk::Fetch);
+        r.unrecord(5, fv_id(911));
+        const std::size_t s1 = r.slots();
+        (void)r.record(6, fv_id(912), pb::RelayAsk::Fetch);
+        (void)r.record(6, fv_id(913), pb::RelayAsk::BodySet);
+        r.unrecord(6, fv_id(913));
+        std::printf("  askrecords: relay record slots after the forget %zu, after the refused ask %zu; a live peer's slot "
+                    "kept %zu\n",
+                    s0, s1, r.slots());
+        check(s0 == 0 && rec && s1 == 0 && r.slots() == 1 && r.holds(6, fv_id(912)) && !r.holds(6, fv_id(913)),
+              "askrecords: the relay record: an ask to a forgotten peer, taken back at its refused send, leaves no "
+              "per-peer slot; a live peer's slot with another id stays");
+    }
+    // An id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
     // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
-    // last one (released at a quarter full; libstdc++ doubles a full list)
+    // last one
     {
         pb::AskedRecord a(4);
         const pb::Hash32 x = fv_id(777);
@@ -18922,14 +18939,14 @@ void fvrecords() {
             bound = bound && h == 113 - p && c < pb::AskedRecord::kHoldersRelease * h;
             worst = std::max(worst, h == 0 ? 0 : (c + h - 1) / h);
         }
-        std::printf("  fvrecords S-1: 113 holders, list capacity %zu; after 112 left: %zu holder, capacity %zu; at most %zu "
+        std::printf("  askrecords: 113 holders, list capacity %zu; after 112 left: %zu holder, capacity %zu; at most %zu "
                     "slots per holder on the way\n",
                     cap0, a.holders(x), a.holders_capacity(x), worst);
         check(bound && a.holders(x) == 1 && a.holders_capacity(x) < pb::AskedRecord::kHoldersRelease && a.holds(113, x),
-              "S-1 fvrecords: an id's holders' list keeps fewer than 4 x its holders' slots at every exit (a reply, a "
+              "askrecords: an id's holders' list keeps fewer than 4 x its holders' slots at every exit (a reply, a "
               "refused send, a link's down); the last holder keeps at most 3");
     }
-    // K-V15 on the relay record: 256, master's clear at a NEW id, a repeated id neither counts nor clears, kinds kept
+    // The relay record: 256, master's clear at a NEW id, a repeated id neither counts nor clears, kinds kept
     {
         pb::RelayRecord r(256);
         for (std::uint64_t i = 0; i < 256; ++i) (void)r.record(1, fv_id(i), pb::RelayAsk::Fetch);
@@ -18941,10 +18958,10 @@ void fvrecords() {
         for (std::uint64_t i = 0; i < 4; ++i) (void)s.record(2, fv_id(i), pb::RelayAsk::Fetch);
         const bool small_rep = !s.record(2, fv_id(0), pb::RelayAsk::Fetch) && s.size(2) == 4 && s.clears() == 0;
         check(full && rep && fresh && k == pb::RelayAsk::BodySet && !r.holds(1, fv_id(999)) && small_rep,
-              "K-V15 fvrecords: the relay record holds 256 ids with no clear; a repeated id at a full record neither counts "
+              "askrecords: the relay record holds 256 ids with no clear; a repeated id at a full record neither counts "
               "nor clears (at 256 and at 4); a NEW id at a full record clears it and is recorded; the kind is kept");
     }
-    // K-V14 and K-V10 on a page's body asks
+    // A page's body asks
     {
         std::vector<pb::Hash32> ids;
         for (std::uint64_t i = 0; i < 10; ++i) ids.push_back(fv_id(i));
@@ -18954,11 +18971,11 @@ void fvrecords() {
         const pb::PageWant zero = pb::page_want(ids, 100, 0, none);
         const pb::PageWant skip = pb::page_want(ids, 2, 100, [&](const pb::Hash32& id) { return id == fv_id(0); });
         check(full_store.want.size() == 1 && !full_store.record_full,
-              "K-V14 fvrecords: a page at a full store still asks one id (master's 'at least the first of them') when the "
+              "askrecords: a page at a full store still asks one id (master's 'at least the first of them') when the "
               "asked record has room");
         check(split.want.size() == 3 && split.record_full && zero.want.empty() && zero.record_full && skip.want.size() == 2
                       && skip.want[0] == fv_id(1),
-              "K-V10 fvrecords: a page asks at most the asked record's room (a hard limit; none at room 0) and at most the "
+              "askrecords: a page asks at most the asked record's room (a hard limit; none at room 0) and at most the "
               "store's room; held or waiting ids skipped");
     }
 }
@@ -19039,13 +19056,13 @@ std::vector<pb::Hash32> fv_ids(std::uint64_t from, std::uint64_t n) {
     return o;
 }
 
-void fvcharge() {
+void metercharge() {
     const auto small = [](pb::PathbRelayOptions& o) {
         o.frame_burst = 3;
         o.frame_start = 3;
         o.frame_rate_x = 1;  // 1.7 /s; the harness clock is held while a leg charges
     };
-    // K-V1 and K-V2: unsolicited FC_CARRIER and FB_RECEIPTS frames charged one unit each, a 17-body frame one unit;
+    // Unsolicited FC_CARRIER and FB_RECEIPTS frames charged one unit each, a 17-body frame one unit;
     // over the bucket dropped and counted; another key unaffected; a reply to the node's own ask exempt
     {
         FvRig g(small, true);
@@ -19092,18 +19109,18 @@ void fvcharge() {
         for (int i = 0; i < 3; ++i) g.push(g.l.node, fr);
         const pb::FrameMeter::Stats s6 = g.rv().frame_stats();
         const bool receipts_kind = s6.taken - s5.taken == 2 && s6.dropped - s5.dropped == 1;
-        std::printf("  fvcharge: L mined %u, caught %d, pm %llu; carriers taken +%llu dropped +%llu; M +%llu; reply %d; "
+        std::printf("  metercharge: L mined %u, caught %d, pm %llu; carriers taken +%llu dropped +%llu; M +%llu; reply %d; "
                     "17-body frame +%llu; receipts taken +%llu dropped +%llu (%zu bodies)\n",
                     n, caught ? 1 : 0, (unsigned long long)pm, (unsigned long long)(s1.taken - s0.taken),
                     (unsigned long long)(s1.dropped - s0.dropped), (unsigned long long)(s2.taken - s1.taken),
                     exempt ? 1 : 0, (unsigned long long)(s5.taken - s4.taken), (unsigned long long)(s6.taken - s5.taken),
                     (unsigned long long)(s6.dropped - s5.dropped), bodies.size());
         check(n == 20 && caught && carrier_kind && other && bodies.size() == 17 && one_unit && receipts_kind,
-              "K-V1 fvcharge: unsolicited FC_CARRIER and FB_RECEIPTS frames are charged one unit per wire frame (a 17-body "
+              "metercharge: unsolicited FC_CARRIER and FB_RECEIPTS frames are charged one unit per wire frame (a 17-body "
               "frame one unit); over the bucket dropped and counted; another key unaffected");
-        check(exempt, "K-V2 fvcharge: a reply to the node's own ask is not charged");
+        check(exempt, "metercharge: a reply to the node's own ask is not charged");
     }
-    // N-3: a link's down event that runs between its up's record and the up's link test: one link_down, not two; the
+    // A link's down event that runs between its up's record and the up's link test: one link_down, not two; the
     // other link of the same address key stays counted live
     {
         FvRig g(nullptr, true);
@@ -19124,14 +19141,14 @@ void fvcharge() {
         g.w.run();
         g.rv().set_test_up_mid(nullptr);
         const std::uint32_t after = g.rv().frame_live(key);
-        std::printf("  fvcharge N-3: live links on the key %u before; the down ran inside the up %d; after %u (M's link "
+        std::printf("  metercharge: live links on the key %u before; the down ran inside the up %d; after %u (M's link "
                     "up %d)\n",
                     before, fired ? 1 : 0, after, g.v.links->has_peer(pm) ? 1 : 0);
         check(before == 1 && fired && after == 1 && g.v.links->has_peer(pm),
-              "N-3 fvcharge: a down event between a link's up record and its link test counts one link down; the other "
+              "metercharge: a down event between a link's up record and its link test counts one link down; the other "
               "link of that address key stays counted live");
     }
-    // S-L1: a link with no HELLO whose drop is in flight (the transport removed it, its down event not fired yet):
+    // A link with no HELLO whose drop is in flight (the transport removed it, its down event not fired yet):
     // whichever remover takes the peer's record, the hello-timeout tick or the down event, counts the address key down
     // and releases its budget state, once; the other then finds no record. Both orders.
     for (const bool timeout_first : {true, false}) {
@@ -19160,7 +19177,8 @@ void fvcharge() {
         const std::uint32_t live2 = g.rv().frame_live(key);
         const bool known2 = g.rv().test_src_known(key);
         const std::uint64_t timeouts = g.rv().stats().hello_timeout.load() - to0;
-        const std::string tag = timeout_first ? "S-L1 fvcharge (timeout first)" : "S-L1 fvcharge (down first)";
+        const std::string tag = timeout_first ? "metercharge (a hello timeout before the down event)"
+                                              : "metercharge (the down event before a hello timeout)";
         std::printf("  %s: the key's live links %u, %u, %u; its budget state known %d, %d, %d; timeouts %llu\n",
                     tag.c_str(), live0, live1, live2, known0 ? 1 : 0, known1 ? 1 : 0, known2 ? 1 : 0,
                     (unsigned long long)timeouts);
@@ -19169,7 +19187,40 @@ void fvcharge() {
         check(known0 && !known1 && !known2, tag + ": the record's remover releases the address key's budget state once");
         check(timeouts == (timeout_first ? 1u : 0u), tag + ": a hello timeout counted only for a record held at the tick");
     }
-    // K-V3 and K-V5: an address key's bucket survives a reconnect; a link with no address key is its own key
+    // Two links on one address key, M's past HELLO: a hello timeout of L, whose drop is in flight, counts the key down
+    // once (2, then 1) and keeps the key's budget state while M's link holds the key; the down event after it changes
+    // nothing
+    {
+        FvRig g(nullptr, true);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 12;
+        g.v.links->keys[g.l.node] = key;
+        g.v.links->keys[g.m.node] = key;
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();                         // M's HELLO
+        g.w.connect(g.l.node, g.v.node);  // L's record and link counted; no wire step: no HELLO from L
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        (void)g.rv().test_src_tokens(key);
+        const std::uint32_t live0 = g.rv().frame_live(key);
+        const std::uint64_t to0 = g.rv().stats().hello_timeout.load();
+        g.v.links->live.erase(pl);  // the transport removed L's link; its down event has not fired
+        g.h.now += 11;
+        g.rv().tick();
+        const std::uint32_t live1 = g.rv().frame_live(key);
+        const bool known1 = g.rv().test_src_known(key);
+        g.v.links->event(pl, false);
+        g.rv().pump();
+        const std::uint32_t live2 = g.rv().frame_live(key);
+        const bool known2 = g.rv().test_src_known(key);
+        const std::uint64_t timeouts = g.rv().stats().hello_timeout.load() - to0;
+        std::printf("  metercharge (two links on the key, a hello timeout of one): live links %u, %u, %u; budget state "
+                    "known %d, %d; timeouts %llu; M up %d\n",
+                    live0, live1, live2, known1 ? 1 : 0, known2 ? 1 : 0, (unsigned long long)timeouts,
+                    g.v.links->has_peer(pm) ? 1 : 0);
+        check(live0 == 2 && live1 == 1 && live2 == 1 && known1 && known2 && timeouts == 1 && g.v.links->has_peer(pm),
+              "metercharge (two links on the key, a hello timeout of one): one count down; the key's budget state kept "
+              "while the other link holds the key; the down event after it counts nothing");
+    }
+    // An address key's bucket survives a reconnect; a link with no address key is its own key
     for (const bool keyed : {true, false}) {
         FvRig g(small);
         const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 7;
@@ -19190,19 +19241,19 @@ void fvcharge() {
         const std::uint64_t pl2 = g.at_v(g.l);
         const std::uint64_t k2 = keyed ? key : pl2;
         const double after = g.rv().frame_level(k2).value_or(-1);
-        std::printf("  fvcharge K-V%d: caught %d; level spent %.2f; after the reconnect (key %s) %.2f\n", keyed ? 3 : 5,
-                    caught ? 1 : 0, spent, keyed ? "kept" : "new", after);
+        std::printf("  metercharge (%s): caught %d; level spent %.2f; after the reconnect (key %s) %.2f\n",
+                    keyed ? "an address key" : "no address key", caught ? 1 : 0, spent, keyed ? "kept" : "new", after);
         if (keyed)
-            check(caught && spent < 1 && after < 1, "K-V3 fvcharge: an address key's spent bucket is not reset by a "
+            check(caught && spent < 1 && after < 1, "metercharge: an address key's spent bucket is not reset by a "
                                                     "reconnect");
         else
-            check(caught && spent < 1 && pl2 != pl && after == 3, "K-V5 fvcharge: a link with no address key is its own "
+            check(caught && spent < 1 && pl2 != pl && after == 3, "metercharge: a link with no address key is its own "
                                                                   "key: a new link starts at the start level");
     }
 }
 
-void fvasked() {
-    // K-V10: a page asks at most the asked record's room; nothing is charged; bodies_asked_ holds only the ids sent
+void nodeasks() {
+    // A page asks at most the asked record's room; nothing is charged; bodies_asked_ holds only the ids sent
     {
         FvRig g;
         AskTap tap;
@@ -19221,16 +19272,16 @@ void fvasked() {
             if (g.h[g.v.node].bodies_asked_count() > sent) markall = true;
             if (g.rv().asked_carriers_of(pl) > cap) over = true;
         }
-        std::printf("  fvasked K-V10: L mined %u; V caught %d; page ids sent %llu; asked over %llu; carriers charged %llu\n",
+        std::printf("  nodeasks: L mined %u; V caught %d; page ids sent %llu; asked over %llu; carriers charged %llu\n",
                     n, g.same() ? 1 : 0, (unsigned long long)tap.ids[g.l.node], (unsigned long long)g.rv().asked_over(),
                     (unsigned long long)g.rv().stats().frame_carrier_charged.load());
         check(n == 60 && room20 && g.same() && !over && g.rv().asked_over() == 0 && !markall
                       && g.rv().stats().frame_carrier_charged.load() == 0,
-              "K-V10 fvasked: with ids already recorded for the server, its pages ask at most the record's room; the record "
+              "nodeasks: with ids already recorded for the server, its pages ask at most the record's room; the record "
               "never passes its capacity (2 x the node's deferred cap) and no clear runs; no reply is charged; "
               "bodies_asked_ holds only the ids sent");
     }
-    // K-V10: a page at room 0 asks nothing until the room is free (the PF-18 (b) end), then the catch-up completes
+    // A page at room 0 asks nothing until the room is free (the earlier asks' end), then the catch-up completes
     {
         FvRig g;
         AskTap tap;
@@ -19243,11 +19294,11 @@ void fvasked() {
         g.step_s(9);
         const std::uint64_t early = tap.ids[g.l.node];
         const bool caught = g.catch_up(120);
-        std::printf("  fvasked K-V10 room 0: ids asked in 9 s %llu; caught %d\n", (unsigned long long)early, caught ? 1 : 0);
-        check(early == 0 && caught, "K-V10 fvasked: a page at room 0 asks nothing and holds no page in flight; once the "
+        std::printf("  nodeasks room 0: ids asked in 9 s %llu; caught %d\n", (unsigned long long)early, caught ? 1 : 0);
+        check(early == 0 && caught, "nodeasks: a page at room 0 asks nothing and holds no page in flight; once the "
                                     "node's records of the earlier asks end the next page goes and the catch-up completes");
     }
-    // K-V10 and K-V12: the first parent ask at a full record is withheld and not recorded as made; when one id's node
+    // The first parent ask at a full record is withheld and not recorded as made; when one id's node
     // record ends (room 1) one reask goes, not two; a refused send leaves no entry; a direct drive past the bound
     {
         FvRig g;
@@ -19282,19 +19333,19 @@ void fvasked() {
         g.step_s(1);  // the first id's node record ended: room 1
         const std::uint64_t one = g.h[g.v.node].parent_reasks() - reasks0;
         const bool placed = g.catch_up(120);
-        std::printf("  fvasked parents: caught %d; withheld %d; none before the end %d; reasks at room 1: %llu; over %llu; "
+        std::printf("  nodeasks parents: caught %d; withheld %d; none before the end %d; reasks at room 1: %llu; over %llu; "
                     "placed %d\n",
                     caught ? 1 : 0, withheld ? 1 : 0, none_yet ? 1 : 0, (unsigned long long)one,
                     (unsigned long long)g.rv().asked_over(), placed ? 1 : 0);
         check(caught && withheld && none_yet && one == 1 && g.rv().asked_over() == 0 && placed,
-              "K-V10 fvasked: a first parent ask at a full record is withheld and NOT recorded as made; reask_parents asks "
-              "it once the room frees (the earlier ids' node records ended: PF-18 (b)), one parent per free place; the "
+              "nodeasks: a first parent ask at a full record is withheld and NOT recorded as made; reask_parents asks "
+              "it once the room frees (the earlier ids' node records ended), one parent per free place; the "
               "chain is placed");
         const std::size_t a0 = g.rv().asked_carriers_of(pl);
         g.v.links->refuse_next = true;
         g.rv().test_node_ask(pl, {fv_id(900000)});  // outside every id this leg recorded
         const bool unsent = g.rv().asked_carriers_of(pl) == a0;
-        check(unsent, "K-V12 fvasked: a node ask whose frame the link did not take leaves no entry");
+        check(unsent, "nodeasks: a node ask whose frame the link did not take leaves no entry");
     }
     {
         FvRig g;
@@ -19304,13 +19355,13 @@ void fvasked() {
         const std::size_t cap = g.rv().asked_max();
         g.node_asks(pl, fv_ids(4000, cap + 1));
         check(g.rv().asked_carriers_of(pl) == cap + 1 && g.rv().asked_over() >= 1,
-              "K-V10 fvasked: node asks driven past the bound (its capacity + 1): no whole-set clear (" +
+              "nodeasks: node asks driven past the bound (its capacity + 1): no whole-set clear (" +
                       std::to_string(cap + 1) + " recorded), counted");
     }
 }
 
-void fvrelay() {
-    // K-V13: relay asks that are never answered: the asked record keeps its room; the 257th relay ask is sent after a
+void relayasks() {
+    // Relay asks that are never answered: the asked record keeps its room; the 257th relay ask is sent after a
     // clear; the catch-up by headers first completes
     {
         FvRig g;
@@ -19326,15 +19377,15 @@ void fvrelay() {
         const std::size_t room = g.rv().test_ask_room(pl);
         const std::uint64_t sent = tap.frames[g.l.node] - f0;
         const bool caught = g.catch_up(300);
-        std::printf("  fvrelay K-V13: relay asks sent %llu; relay record %zu, clears %llu; asked room %zu; caught %d\n",
+        std::printf("  relayasks: relay asks sent %llu; relay record %zu, clears %llu; asked room %zu; caught %d\n",
                     (unsigned long long)sent, g.rv().relay_asked_of(pl), (unsigned long long)g.rv().relay_clears(), room,
                     caught ? 1 : 0);
         check(sent >= 300 && g.rv().relay_clears() == 1 && room == g.rv().asked_max() && caught,
-              "K-V13 fvrelay: relay asks never answered: every NEW id is sent, the 257th after a clear (no per-kind stop); "
+              "relayasks: relay asks never answered: every NEW id is sent, the 257th after a clear (no per-kind stop); "
               "the asked record keeps its room (its capacity, 2 x the node's deferred cap); the catch-up completes by "
               "headers first");
     }
-    // K-V15, K-V12: duplicates, kinds, both records, a refused send, no time end, a re-run, the size 256
+    // Duplicates, kinds, both records, a refused send, no time end, a re-run, the size 256
     {
         FvRig g;
         AskTap tap;
@@ -19389,20 +19440,20 @@ void fvrelay() {
         const bool full = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
         g.rv().test_request_carrier(pl, fv_id(7999));
         const bool cleared = g.rv().relay_asked_of(pl) == 1 && g.rv().relay_clears() == 1;
-        std::printf("  fvrelay K-V15: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
+        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
                     "full %d, cleared %d\n",
                     caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, waits ? 1 : 0, k_rerun,
                     ds.size(), full ? 1 : 0, cleared ? 1 : 0);
-        check(caught && dup, "K-V15 fvrelay: duplicates suppressed: a second ask of a recorded id is not sent");
-        check(k_set == 2 && k_fetch == 1, "K-V15 fvrelay: the kind is kept: a body-set reply classed as a body set, a fetch "
+        check(caught && dup, "relayasks: duplicates suppressed: a second ask of a recorded id is not sent");
+        check(k_set == 2 && k_fetch == 1, "relayasks: the kind is kept: a body-set reply classed as a body set, a fetch "
                                           "reply as solicited");
-        check(both, "K-V12 fvrelay: an id in both records leaves both at its reply");
-        check(unsent, "K-V15 fvrelay: a relay ask whose frame the link did not take leaves no entry");
-        check(waits, "K-V15 fvrelay: a relay id has no time end (recorded past abandon_timeout_s)");
-        check(!ds.empty() && k_rerun == 2, "K-V12 fvrelay: a body-set id is not ended by its frame's re-run");
-        check(full && cleared, "K-V15 fvrelay: the relay record clears at 256 (a NEW id at a full record), not before");
+        check(both, "relayasks: an id in both records leaves both at its reply");
+        check(unsent, "relayasks: a relay ask whose frame the link did not take leaves no entry");
+        check(waits, "relayasks: a relay id has no time end (recorded past abandon_timeout_s)");
+        check(!ds.empty() && k_rerun == 2, "relayasks: a body-set id is not ended by its frame's re-run");
+        check(full && cleared, "relayasks: the relay record clears at 256 (a NEW id at a full record), not before");
     }
-    // K-V15 (receipts), K-V16 (b): a withheld receipt ask leaves its `may` unspent; the stall's re-ask after a clear
+    // A withheld receipt ask leaves its `may` unspent; an unanswered id's re-ask after a clear
     {
         FvRig g([](pb::PathbRelayOptions& o) { o.relay_own_asks_max = 4; });
         AskTap tap;
@@ -19434,13 +19485,13 @@ void fvrelay() {
         g.rv().test_receipt_asks(pl, k2, fr(b2), pb::Missing::Bodies, x);  // its `may` unspent: asked
         g.w.run();
         const std::uint64_t f4 = tap.frames[g.l.node];
-        std::printf("  fvrelay receipts: caught %d; first two %llu; after the clear +%llu; re-runs +%llu, +%llu\n",
+        std::printf("  relayasks receipts: caught %d; first two %llu; after the clear +%llu; re-runs +%llu, +%llu\n",
                     caught ? 1 : 0, (unsigned long long)(f1 - f0), (unsigned long long)(f2 - f1),
                     (unsigned long long)(f3 - f2), (unsigned long long)(f4 - f3));
         check(caught && f1 - f0 == 1 && f2 - f1 == 4 && f3 == f2 && f4 - f3 == 1,
-              "K-V15 fvrelay: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
+              "relayasks: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
               "at its next run, while the receipt that asked first does not (its `may` spent)");
-        // K-V16 (b): an unanswered id is asked again of its peer only after its record clears; the link's down ends it
+        // An unanswered id is asked again of its peer only after its record clears; the link's down ends it
         const pb::Hash32 y = fv_id(8100);
         g.rv().test_request_carrier(pl, y);
         g.rv().test_request_carrier(pl, y);
@@ -19453,10 +19504,10 @@ void fvrelay() {
         g.w.links[g.v.node]->disconnect(pl);
         g.w.run();
         check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
-              "K-V16 fvrelay: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
+              "relayasks: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
               "relay record clears; the link's down ends the record");
     }
-    // K-V16 (a): the same id asked of another peer through that peer's own path; not again while recorded there
+    // The same id asked of another peer through that peer's own path; not again while recorded there
     {
         FvRig g(nullptr, true);
         AskTap tap;
@@ -19475,20 +19526,20 @@ void fvrelay() {
         g.rv().test_request_carrier(pm, x);
         g.w.run();
         const std::uint64_t m2 = tap.frames[g.m.node];
-        check(m1 - m0 == 1 && m2 == m1, "K-V16 fvrelay: an id in flight to A is still asked of B through B's own path "
+        check(m1 - m0 == 1 && m2 == m1, "relayasks: an id in flight to A is still asked of B through B's own path "
                                         "(one ask), and not again of B while recorded there");
     }
 }
 
 // ---------------------------------------------------------------------------
-// fvpace: V at the PRODUCTION meter defaults (relay_frame_meter_default(): 5.1 frames /s, burst 4,474, a new key's
+// meterpace: V at the PRODUCTION meter defaults (relay_frame_meter_default(): 5.1 frames /s, burst 4,474, a new key's
 // start 1,085) against an honest stream at the real pace. When V connects, L holds a gap of 1,500 carriers and a full
 // pending set (P-09 = 18,432 receipts, made on an older tip): L's HELLO re-offer (frames of 17 receipts), V's catch-up
 // (the replies to its asks are solicited), and from the connect on, L's live stream: one carrier and 16 receipts per
 // T = 10 s (1.7 frames /s; one receipt per FB_RECEIPTS frame), for 900 s after V reaches L's tip. The wire carries at
 // most 1,000 frames per simulated second (pwalk's pace). V reaches L's tip; no frame dropped at V; every FB_RECEIPTS
 // frame of L charged; 0 strikes, 0 bans.
-void fvpace() {
+void meterpace() {
     FvRig g([](pb::PathbRelayOptions& o) {
         o.frame_rate_x = 0;  // 0: relay_frame_meter_default(), the production defaults
         o.frame_burst = 0;
@@ -19553,7 +19604,7 @@ void fvpace() {
     const std::uint64_t reoffer = g.l.relay->stats().reoffer_frames.load();
     const std::uint64_t strikes = g.rv().stats().strikes.load() + g.l.relay->stats().strikes.load();
     const std::uint64_t bans = g.rv().stats().bans.load() + g.l.relay->stats().bans.load();
-    std::printf("  fvpace: gap %llu; pending at L %zu (P-09 %llu); re-offer frames %llu; V at L's tip after %llu s (ran %llu "
+    std::printf("  meterpace: gap %llu; pending at L %zu (P-09 %llu); re-offer frames %llu; V at L's tip after %llu s (ran %llu "
                 "s, L at %llu); live %llu carriers, %llu receipts; frames L to V: FB_RECEIPTS %llu, FC_CARRIER %llu; V's "
                 "meter: taken %llu (at most %llu in one second), dropped %llu (relay %llu); L's key level at least %.1f "
                 "(start %.0f, burst %.0f, rate %.1f /s); V's queue dropped %llu, P-15 dropped %llu; strikes %llu, bans "
@@ -19567,21 +19618,21 @@ void fvpace() {
                 (unsigned long long)g.rv().stats().queue_dropped.load(), (unsigned long long)g.rv().stats().p15_drops.load(),
                 (unsigned long long)strikes, (unsigned long long)bans);
     check(ok && pending0 == p09 && reoffer >= (p09 + r_max) / (1 + r_max) && live_r == live_c * r_max,
-          "fvpace: setup (L: a gap of 1,500 carriers, a full pending set of P-09 receipts re-offered at the HELLO; the "
+          "meterpace: setup (L: a gap of 1,500 carriers, a full pending set of P-09 receipts re-offered at the HELLO; the "
           "live stream of one carrier and 16 receipts per T)");
-    check(caught_s != 0 && g.same(), "fvpace: V reaches L's tip and follows the live stream");
+    check(caught_s != 0 && g.same(), "meterpace: V reaches L's tip and follows the live stream");
     check(s1.dropped == s0.dropped && g.rv().stats().frame_dropped.load() == 0,
-          "fvpace: at the production defaults no honest frame is dropped (the re-offer, the catch-up, the live stream)");
+          "meterpace: at the production defaults no honest frame is dropped (the re-offer, the catch-up, the live stream)");
     check(s1.taken - s0.taken >= to_v_rec && to_v_rec >= reoffer + live_r,
-          "fvpace: every FB_RECEIPTS frame of L (the re-offer and the live receipts) is charged at V");
-    check(strikes == 0 && bans == 0, "fvpace: 0 strikes, 0 bans");
+          "meterpace: every FB_RECEIPTS frame of L (the re-offer and the live receipts) is charged at V");
+    check(strikes == 0 && bans == 0, "meterpace: 0 strikes, 0 bans");
 }
 
 // ---------------------------------------------------------------------------
-// fvcost: the asked record's cost at 113 peers x its capacity (2 x P-47 = 2,304, twice the node's deferred cap by
+// askcost: the asked record's cost at 113 peers x its capacity (2 x P-47 = 2,304, twice the node's deferred cap by
 // default) and at a quarter of it, every peer's ids distinct (the most entries): room, a re-ask's record of one id, a reply's erase with
 // the ask again, and the sweep per ended id. Each op's time per call at the capacity is within 3 times its time at the
-// quarter (O(1) or O(log a); an op linear in a takes 4 times or more). Then the worst re-ask pass as the node lock holds
+// quarter. Then the worst re-ask pass as the node lock holds
 // it: 1,152 parked frames (the store's cap) waiting on 1,152 parents none asked, 113 peers past HELLO, every peer's
 // record full at its capacity (room 0):
 // reask_parents tries every peer for every parent and asks nothing; its time is printed.
@@ -19627,19 +19678,19 @@ FvCost fv_cost(std::size_t a, std::uint64_t peers) {
     c.ok = sink == 2 * n && held == a * peers && r.ids() == 0 && r.size(1) == 0 && r.room(1, 200, 11) == a;
     return c;
 }
-void fvcost() {
+void askcost() {
     const std::size_t store = static_cast<std::size_t>(pb::waiting_cap_default()), cap = 2 * store;
     const std::uint64_t peers = 113;
     const FvCost lo = fv_cost(cap / 4, peers), hi = fv_cost(cap, peers);
     const auto x = [](double h, double l) { return l > 0 ? h / l : 1e9; };
     const double rr = x(hi.room_ns, lo.room_ns), rc = x(hi.record_ns, lo.record_ns), re = x(hi.erase_ns, lo.erase_ns),
                  rs = x(hi.sweep_ns, lo.sweep_ns);
-    std::printf("  fvcost: 113 peers x %zu (x %zu): room %.0f ns (%.0f), record one id %.0f ns (%.0f), erase and record "
+    std::printf("  askcost: 113 peers x %zu (x %zu): room %.0f ns (%.0f), record one id %.0f ns (%.0f), erase and record "
                 "%.0f ns (%.0f), sweep per ended id %.0f ns (%.0f); ratios %.2f %.2f %.2f %.2f\n",
                 cap, cap / 4, hi.room_ns, lo.room_ns, hi.record_ns, lo.record_ns, hi.erase_ns, lo.erase_ns, hi.sweep_ns,
                 lo.sweep_ns, rr, rc, re, rs);
     check(lo.ok && hi.ok && rr <= 3 && rc <= 3 && re <= 3 && rs <= 3,
-          "fvcost: at 113 peers x the capacity (2,304) against x a quarter, room, record, erase and the sweep per ended "
+          "askcost: at 113 peers x the capacity (2,304) against x a quarter, room, record, erase and the sweep per ended "
           "id each within 3 times per op (O(1) or O(log a), not O(a))");
     // the worst re-ask pass
     const KatNet net;
@@ -19682,12 +19733,12 @@ void fvcost() {
     const auto t0 = std::chrono::steady_clock::now();
     h[j].reask_parents(room);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("  fvcost re-ask: %zu parked frames, %llu peers past HELLO, every record full; room read %llu times; asks "
+    std::printf("  askcost re-ask: %zu parked frames, %llu peers past HELLO, every record full; room read %llu times; asks "
                 "%llu; the pass %.1f ms (the time the node lock holds it)\n",
                 parked, (unsigned long long)peers, (unsigned long long)calls,
                 (unsigned long long)(h[j].parent_asks() - asks0), ms);
     check(parked == store && calls == store * peers && h[j].parent_asks() == asks0 && h.q.size() == q0,
-          "fvcost: the worst re-ask pass (1,152 parents, 113 peers, every record full): every peer tried for every parent, "
+          "askcost: the worst re-ask pass (1,152 parents, 113 peers, every record full): every peer tried for every parent, "
           "nothing asked; its time printed");
 }
 
@@ -19925,25 +19976,25 @@ int main(int argc, char** argv) {
                                 {"seedlost", seedlost, 2},
                                 {"seedjoin", seedjoin, 2},
                                 {"seedjoinlost", seedjoinlost, 2},
-                                {"seedrulec", seedrulec, 3},
+                                {"seedheldcap", seedheldcap, 3},
                                 {"seedkeyfail", seedkeyfail, 2},
                                 {"seedthread", seedthread, 2},
                                 {"seedrace", seedrace, 2},
-                                {"gkpingpong", gkpingpong, 0},
-                                {"gkretry", gkretry, 2},
-                                {"gkdigests", gkdigests, 2},
-                                {"gkfail", gkfail, 2},
-                                {"gkorder", gkorder, 0},
-                                {"viafloor", viafloor, 2},
-                                {"viaclamp", viaclamp, 0},
-                                {"viareply", viareply, 2},
-                                {"fvmeter", fvmeter, 0},
-                                {"fvrecords", fvrecords, 0},
-                                {"fvcharge", fvcharge, 2},
-                                {"fvasked", fvasked, 4},
-                                {"fvrelay", fvrelay, 4},
-                                {"fvpace", fvpace, 30},
-                                {"fvcost", fvcost, 5},
+                                {"keyerpingpong", keyerpingpong, 0},
+                                {"keyerretry", keyerretry, 2},
+                                {"keyerdigests", keyerdigests, 2},
+                                {"keyerfail", keyerfail, 2},
+                                {"keyerorder", keyerorder, 0},
+                                {"pinfloor", pinfloor, 2},
+                                {"pinclamp", pinclamp, 0},
+                                {"pinreply", pinreply, 2},
+                                {"meterbucket", meterbucket, 0},
+                                {"askrecords", askrecords, 0},
+                                {"metercharge", metercharge, 2},
+                                {"nodeasks", nodeasks, 4},
+                                {"relayasks", relayasks, 4},
+                                {"meterpace", meterpace, 30},
+                                {"askcost", askcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
                                 {"viins", viins, 1},

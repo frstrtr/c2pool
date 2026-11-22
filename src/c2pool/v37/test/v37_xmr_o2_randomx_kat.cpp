@@ -406,16 +406,13 @@ void suite_c(const Vector& kat) {
 //   three threads hash the pinned KAT seed back to back (no gap) on one NodeRxVerifier while another thread takes
 //   the verifier by a turn, three tries each:
 //   (1) key() of a new seed into the third slot returns within one build plus one hash per hold of the verifier it
-//       takes (two: the check and the install), with a margin of half a build for the build's noise:
+//       takes (two: the check and the install):
 //       bound = 1.5 R + 2 H, R = a bare build of another seed (alloc, Argon2d, free) on the keying thread just
 //       before, under the same hashing;
-//   (2) resident(A) (the hold's residency read) returns within 2 H: the one hash in progress, and as much again;
+//   (2) resident(A) (the hold's residency read) returns within 2 H;
 //   (3) set_pins({A}) (the main loop's re-pin, the pins unchanged; no build) returns within S + 2 H, S = the same
 //       call alone.
-//   H = the longest of 8 hashes alone. The 0.5 R margin, the factor 2 and H taken alone are test choices: they only
-//   trade false reds under load; the red side does not depend on them (a starved plain hold returns only after the
-//   hashers stop, whatever the factor). On one CPU a plain hold does not starve (the plain-lock forms pass pinned to
-//   one CPU and fail pinned to two): the red side needs two CPUs or more.
+//   H = the longest of 8 hashes alone. The red side needs two CPUs or more.
 // A call not returned at its bound FAILS; the hashers then stop, so the call gets the verifier and the try ends
 // (red by the check, never by a hang). Every hash stays the KAT PoW.
 // ---------------------------------------------------------------------------

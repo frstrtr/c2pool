@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 // src/c2pool/v37/xmr/pathb/pathb_node_rx.hpp
 // The node's RandomX wiring, shared by main_v37_xmr.cpp and the KATs:
-//   seed_walk        the seed of P_r's branch (S1.3 #11, S2.3 #15): from P_r by parent links over the rows the index
+//   seed_walk        the seed of P_r's branch: from P_r by parent links over the rows the index
 //                    holds (main or alternative) and the follower's kept rows, down to the seed height, at most
 //                    kept_rows_cap() links, under one hold of the rows. At the seed height: the row's own id. On a
 //                    main-chain row above it: the held main row at the seed height, else the index's seed table.
@@ -437,7 +437,7 @@ inline bool node_hash(INodeRxEngine& e, RxKeyer* k, const std::vector<std::uint8
 
 // lane_floor: the lowest Monero height the frame role admits (H(base_pos) - (F - 1)); the oldest pinned height is the
 // lower of it and the open heights' floor, clamped to SEEDHASH_EPOCH_BLOCKS - SEEDHASH_EPOCH_LAG - 1 heights below
-// t + 1, so the old pin and the next epoch's pin are never both wanted.
+// t + 1: the old pin and the next epoch's pin are never both wanted.
 inline std::vector<std::pair<std::uint64_t, Hash32>> main_seed_pins(const ISeedRows& r, std::uint64_t open_heights,
                                                                     std::optional<std::uint64_t> lane_floor = std::nullopt) {
     std::vector<std::pair<std::uint64_t, Hash32>> out;

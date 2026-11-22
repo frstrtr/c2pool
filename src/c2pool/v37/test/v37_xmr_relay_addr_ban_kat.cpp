@@ -222,7 +222,7 @@ static void k6(Checker& C, bool carrier, bool leave) {
     if (C.fail) B->dump_logs();
 }
 
-// K6-e..k: the sites of NOTE-BAN-STORED-SRC v3, each fed with the source recorded with the job or stored frame.
+// K6-e..k: the sites fed with the source recorded with the job or the stored frame.
 static void k6_sites(Checker& C) {
     Rig rig;
     auto B = rig.make("B", Rig::opts(true), /*launch=*/true);
@@ -347,10 +347,10 @@ static void k6_sites(Checker& C) {
             B->r().test_effects({}, {}, {}, {d});
         }
         C(s.addr_bans.load() == b0 && s.bans.load() == n0 && !B->r().test_src_known(pL),
-          "K6-n: no address key and the link gone: the drained BAN not applied, no budget entry (as at H)");
+          "K6-n: no address key and the link gone: the drained BAN not applied, no budget entry");
     }
 
-    // controls, the link up (127.0.0.3): none recorded (0) falls back to the link's address, as at H
+    // controls, the link up (127.0.0.3): none recorded (0) falls back to the link's address
     {
         const u64 A3 = key_of("127.0.0.3");
         RawPeer g("127.0.0.3");
@@ -359,14 +359,14 @@ static void k6_sites(Checker& C) {
         const u64 pG = B->r().ready_peers().empty() ? 0 : B->r().ready_peers().front();
         const std::vector<u8> fc = frame_of('c');
         B->r().test_effects({}, {}, {{parked(pG, 0, fc), seedX}}, {});
-        C(B->r().test_job_src(fc) == std::optional<u64>(A3), "K6-ctl: link up, none recorded: the job takes the link's address (as at H)");
+        C(B->r().test_job_src(fc) == std::optional<u64>(A3), "K6-ctl: link up, none recorded: the job takes the link's address");
         const u64 b0 = s.addr_bans.load();
         pb::PathbNode::DrainedResult d;
         d.peer = pG;
         d.verdict = pb::AdmitVerdict::Ban;
         B->r().test_effects({}, {}, {}, {d});
         C(wait_until([&] { return s.addr_bans.load() == b0 + 1 && g.down.load(); }, 5000ms, 10ms) && B->links.net().is_banned_key(A3),
-          "K6-ctl: link up, a drained BAN: 127.0.0.3 BANNED BY ADDRESS and its link dropped (as at H)");
+          "K6-ctl: link up, a drained BAN: 127.0.0.3 BANNED BY ADDRESS and its link dropped");
         g.node.stop();
     }
     if (C.fail) B->dump_logs();

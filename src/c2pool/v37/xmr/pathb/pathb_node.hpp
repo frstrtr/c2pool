@@ -547,8 +547,7 @@ public:
         if (!v.ok()) return std::nullopt;
         return v.record(v.pos());
     }
-    // The lowest Monero height the frame role admits on the best chain: H(base_pos) - (F - 1) (a carried body lies at
-    // most F - 1 heights below its parent's record, and a parent lies at or above base_pos). None: no view held, or
+    // The lowest Monero height the frame role admits on the best chain: H(base_pos) - (F - 1). None: no view held, or
     // base_pos below the store's first record (the open heights alone).
     std::optional<std::uint64_t> lane_floor_height() const {
         const LaneView v = store_->view_at(store_->best_tip());
@@ -2173,7 +2172,7 @@ public:
                                                                                                    : std::next(a);
             const std::uint64_t used = deferred_.size() + bodies_asked_.size();
             const std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
-            // the asked record's room for that server: a hard limit (park-fix W-3 as extended)
+            // the asked record's room for that server: a hard limit
             const std::uint64_t rec = io_.ask_room ? io_.ask_room(peer) : std::numeric_limits<std::uint64_t>::max();
             // F deep when fixed (the ids above it not kept) and not deep now (the base dropped): the win stands; the
             // last id is named, the catch-up's next round pages the rest

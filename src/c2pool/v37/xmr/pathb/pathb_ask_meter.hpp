@@ -19,9 +19,8 @@
 //                 parent asks), per peer: no clear; an id lives while the
 //                 node's own record of its ask does (a copy of the node's last
 //                 ask time per id, ended `life` seconds after it); its capacity
-//                 twice the node's deferred store cap (2 x P-47 by default:
-//                 one store room of page ids, one parent ask per parked
-//                 frame); an expiry
+//                 twice the node's deferred store cap (2 x P-47 by default);
+//                 an expiry
 //                 index drops the ended ids first, so a peer's set holds live
 //                 ids only: room O(1), record O(log) per id
 //   RelayRecord   the relay's own asks (the missing-bodies fetch, the body-set
@@ -357,7 +356,9 @@ public:
     }
     void unrecord(std::uint64_t peer, const Hash32& id) {
         const auto it = per_.find(peer);
-        if (it != per_.end()) it->second.erase(id);
+        if (it == per_.end()) return;
+        it->second.erase(id);
+        if (it->second.empty()) per_.erase(it);  // no empty slot
     }
     // A reply of `peer` names `id`: its kind, the entry gone; none: not recorded.
     std::optional<RelayAsk> take(std::uint64_t peer, const Hash32& id) {
@@ -379,6 +380,7 @@ public:
     }
     void forget_peer(std::uint64_t peer) { per_.erase(peer); }
     std::uint64_t clears() const { return clears_; }
+    std::size_t slots() const { return per_.size(); }  // KATs: the per-peer slots held
 
 private:
     std::size_t max_;

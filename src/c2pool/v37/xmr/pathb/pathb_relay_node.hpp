@@ -234,11 +234,10 @@ inline RelayBudget relay_budget_default(std::size_t verify_workers, std::size_t 
 // P-21: the solicited credit's refill.
 inline constexpr std::uint32_t kSolicitedRefillPerS = 8;
 
-// The frame meter's multiple of the live rate: p2pool's longest-window multiple of its normal rate (P2H:438).
+// The frame meter's multiple of the live rate (--relay-frame-rate-x).
 inline constexpr std::uint64_t kFrameRateX = 3;
-// The frame meter's defaults, one derivation: rate = rate_x x (1 + R_MAX) / T, the live honest stream's multiple;
-// start = ceil(P-09 / (1 + R_MAX)), one HELLO re-offer of a full pending set; burst = 2 x start + J_0 + P-47 (the
-// re-offer, a re-pend offer and a catch-up's flood on the main path); keys = the RandomX budget's retention.
+// The frame meter's defaults: rate = rate_x x (1 + R_MAX) / T; start = ceil(P-09 / (1 + R_MAX));
+// burst = 2 x start + J_0 + P-47; keys = the RandomX budget's retention.
 inline FrameMeterPolicy relay_frame_meter_default(std::uint64_t rate_x = kFrameRateX, const LaneParams& p = kRuledLaneParams) {
     const std::uint64_t per = 1 + p.r_max;
     const std::uint64_t start = (relay_horizons(p).pending_cap + per - 1) / per;
@@ -444,7 +443,7 @@ public:
         node_ = &n;
         {
             std::lock_guard<std::mutex> lk(kmtx_);
-            // one store room of page ids plus one parent ask per parked frame (2 x P-47 by default)
+            // 2 x the node's deferred cap (2 x P-47 by default)
             asked_.set_max(2 * static_cast<std::size_t>(n.deferred_cap()));
         }
         n.set_join_transport(&port_);
@@ -1800,13 +1799,19 @@ private:
         if (test_up_mid_) test_up_mid_(p);  // KATs: a down event between this record and the link test below
         if (!links_.has_peer(p)) {  // the link ended: its down event ran already, or none follows
             bool had = false;
+            std::uint64_t src = 0;
             {
                 std::lock_guard<std::mutex> lk(pmtx_);
                 // the record's remover counts the link down: a down event that ran meanwhile removed it and did so
-                had = peers_.erase(p) != 0;
-                if (had) meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
+                const auto it = peers_.find(p);
+                had = it != peers_.end();
+                if (had) {
+                    src = it->second.src;
+                    peers_.erase(it);
+                    meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+                }
             }
-            if (had) release_src_(akey != 0 ? akey : p);
+            if (had) release_src_(src);
             return;
         }
         if (over) {
@@ -4201,13 +4206,13 @@ private:
                 if (!s.hello_ok && now - s.connected_ms > o_.hello_timeout_ms) stale.push_back(p);
         }
         for (std::uint64_t p : stale) {
-            st_.hello_timeout++;
             {
                 std::lock_guard<std::mutex> lk(tmtx_);
                 for (Target& t : targets_)
                     if (t.pid == p) t.hello_timed_out = true;
             }
             if (links_.has_peer(p)) {
+                st_.hello_timeout++;
                 links_.disconnect(p);
                 continue;
             }
@@ -4217,7 +4222,8 @@ private:
             {
                 std::lock_guard<std::mutex> lk(pmtx_);
                 const auto it = peers_.find(p);
-                if (it == peers_.end()) continue;
+                if (it == peers_.end()) continue;  // the down event took it: no timeout counted
+                st_.hello_timeout++;
                 src = it->second.src;
                 peers_.erase(it);
                 meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
@@ -4348,7 +4354,7 @@ private:
             }
             node_->gate_clock(now_ms(), lock_.busy_ms());  // the template gate's delivery clock (E-194)
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
-            {  // the asked record: the ids whose node record ended go (PF-18 (b) narrowed)
+            {  // the asked record: the ids whose node record ended go
                 std::lock_guard<std::mutex> lk(kmtx_);
                 asked_.sweep(node_->clock_now_s(), abandon_s_);
             }
