@@ -381,6 +381,7 @@ namespace c2pool::xmr::pathb {
 // The KATs' view of a node's private state.
 struct PathbNodeTestAccess {
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
+    static void add_peer(PathbNode& n, std::uint64_t p) { n.peers_[p] = HelloTail{}; }  // a peer past HELLO
     static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) { return n.carried_list(x, h); }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
@@ -2187,11 +2188,20 @@ struct FakeLinks final : pb::RelayLinks {
     void disconnect(std::uint64_t p) override;
     void ban_key(std::uint64_t, std::uint32_t) override {}
     bool is_banned_key(std::uint64_t) override { return false; }
-    std::uint64_t addr_key(std::uint64_t) const override { return 0; }
+    std::map<std::size_t, std::uint64_t> keys;  // an address key per remote node (none: the link is its own key)
+    bool refuse_next = false;                    // the next send is not taken (the link stays up)
+    std::uint64_t addr_key(std::uint64_t p) const override {
+        const auto it = keys.find(static_cast<std::size_t>((p - 1) % 100));
+        return it == keys.end() ? 0 : it->second;
+    }
     bool is_inbound(std::uint64_t) const override { return false; }
     bool has_peer(std::uint64_t p) const override { return live.count(p) != 0; }
     std::vector<std::uint64_t> peer_ids() const override { return {live.begin(), live.end()}; }
-    std::size_t conns_from(std::uint64_t) const override { return 0; }
+    std::size_t conns_from(std::uint64_t src) const override {
+        std::size_t n = 0;
+        for (const std::uint64_t p : live) n += src != 0 && addr_key(p) == src ? 1 : 0;
+        return n;
+    }
     std::string remote_ip(std::uint64_t) const override { return {}; }
     std::size_t n_peers() const override { return live.size(); }
     void stop() override {}
@@ -2215,6 +2225,7 @@ struct FakeWire {
     std::vector<FakeLinks*> links;
     std::vector<pb::PathbRelayNode*> relays;
     std::function<void(Msg&)> edit;  // edits a frame in flight
+    bool compressed_clock = false;   // the rig floods at a held clock: its relays' frame meters off (kFvMeterOff)
     // A link's id at node `at` for node `from`: from + 1 on the first link, + 100 per reconnect (link ids not reused).
     std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> epoch;
     std::uint64_t id(std::size_t at, std::size_t from) const {
@@ -2253,6 +2264,10 @@ struct FakeWire {
 
 bool FakeLinks::send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) {
     if (live.count(p) == 0) return false;
+    if (refuse_next) {
+        refuse_next = false;
+        return false;
+    }
     if (full_next) {
         full_next = false;
         ++full_drops;
@@ -2275,6 +2290,12 @@ void FakeLinks::disconnect(std::uint64_t p) {
 // The relays' log lines by node, while a vector sets it (kat_relay's log sink).
 std::map<std::size_t, std::vector<std::string>>* g_relay_lines = nullptr;
 
+// The rig parameter FakeWire::compressed_clock (false, the default: the relays run the PRODUCTION frame meter,
+// relay_frame_meter_default()): a rig that floods frames at a held clock sets it, and its relays then run the meter off
+// (start and burst 2^40). Each rig that sets it states its measured rate (frames on one link in one simulated second)
+// against the honest live pace of 1.7 frames /s per link (a burst of at most 4,474, a new key's start 1,085).
+constexpr std::uint64_t kFvMeterOff = std::uint64_t{1} << 40;
+
 struct KatRelay {
     std::unique_ptr<FakeLinks> links;
     std::unique_ptr<pb::PathbRelayNode> relay;
@@ -2296,6 +2317,7 @@ KatRelay kat_relay(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -6862,6 +6884,7 @@ void catchpage() {
     Harness h(net);
     h.headers_frame = 700000;  // P-14: one FC_HEADERS frame holds a full page of P-01 headers
     FakeWire w;
+    w.compressed_clock = true;  // catch_chain: A's 1,300 carriers to B and C at a held clock (1,300 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), true);
     KatRelay c = kat_relay(h, w, table0(net), true);
@@ -7641,6 +7664,7 @@ void revjunkbig() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // 19,932 junk frames in 1.2 s to reach the park's cap (18,932 units in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), false);
     w.connect(0, 1);
@@ -8679,6 +8703,7 @@ PwalkRun pwalk_run(std::uint64_t n, std::uint64_t k, std::uint64_t per_s, std::u
     Harness h(net);
     h.headers_frame = 700000;  // P-14: one FC_HEADERS frame holds a full page of P-01 headers
     FakeWire w;
+    w.compressed_clock = true;  // catch_chain: A's 3,000 carriers to B and C at a held clock (3,000 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), true);
     KatRelay c = kat_relay(h, w, table0(net), true);
@@ -9635,9 +9660,10 @@ void pwalkskipfull() {
 }
 
 // pwalkasked: J (deferred store cap 1,000) follows S at T. S holds 600 carriers t_k on T, none of them flooded to J;
-// J holds 600 parked chains, each a frame on t_k (parked through the node's park, no sender connected). The relay's
-// tick asks each t_k of S, its only peer: S's asked-carrier record stays within kAskedMax (256) at every pass (the rest
-// waits for room), every reply is solicited, each t_k asked once, and J holds all 600.
+// J holds 600 parked chains, each a frame on t_k (parked through the node's park, no sender connected). S's asked
+// record (its capacity 2 x J's deferred cap, 2,000) already holds 1,744 ids asked before, so 256 are left [v2.13]. The
+// relay's tick asks each t_k of S, its only peer: the first pass asks the 256 left, the record stays within its
+// capacity at every pass (the rest waits for room), every reply is solicited, each t_k asked once, and J holds all 600.
 void pwalkasked() {
     const KatNet net;
     Harness h(net);
@@ -9699,7 +9725,15 @@ void pwalkasked() {
     pb::PathbRelayNode& rj = *j.relay;
     const std::uint64_t ps = w.id(j.node, s.node);
     const std::uint64_t sol0 = rj.stats().solicited_jobs.load(), p15 = rj.stats().p15_drops.load();
-    std::size_t held = 0, peak = 0, worst_pass = 0;
+    const std::size_t cap = rj.asked_max(), left = 256;
+    {
+        std::vector<pb::Hash32> before;  // ids asked of S before, recorded at J's time
+        for (std::size_t i = 0; i + left < cap; ++i) before.push_back(block_id(0x7d, 8800000 + i));
+        rj.with_node([&](pb::PathbNode& x) { (void)x.tick(h.now); });  // J's clock at the harness's time
+        rj.test_asked_add(ps, before);
+    }
+    const std::size_t room0 = rj.test_ask_room(ps);
+    std::size_t held = 0, peak = 0, worst_pass = 0, first_pass = 0;
     int secs = 0;
     for (; secs < 60 && held < n; ++secs) {
         h.now += 1;
@@ -9708,19 +9742,23 @@ void pwalkasked() {
         peak = std::max(peak, rj.asked_carriers_of(ps));
         w.run();
         worst_pass = std::max<std::size_t>(worst_pass, to_s - before);
+        if (secs == 0) first_pass = to_s - before;
         held = 0;
         for (const SiblingFrame& f : t) held += h[j.node].tree().find(f.id) != nullptr ? 1 : 0;
     }
     w.edit = nullptr;
     const std::uint64_t solicited = rj.stats().solicited_jobs.load() - sol0;
-    std::printf("  pwalkasked: parked %zu; J holds %zu of %zu after %d s; asks of S %llu (at most %zu in one pass); S's "
-                "asked-carrier record at most %zu; solicited replies %llu; P-15 drops %llu; re-asks %llu\n",
-                parked, held, n, secs, (unsigned long long)to_s, worst_pass, peak, (unsigned long long)solicited,
+    std::printf("  pwalkasked: parked %zu; capacity %zu, room %zu at the start; J holds %zu of %zu after %d s; asks of S %llu "
+                "(%zu in the first pass, at most %zu in one); S's asked-carrier record at most %zu; solicited replies %llu; "
+                "P-15 drops %llu; re-asks %llu\n",
+                parked, cap, room0, held, n, secs, (unsigned long long)to_s, first_pass, worst_pass, peak,
+                (unsigned long long)solicited,
                 (unsigned long long)(rj.stats().p15_drops.load() - p15), (unsigned long long)h[j.node].parent_reasks());
     check(parked == n && held == n, "pwalkasked: 600 parked chains towards S, J holds all 600 t_k");
-    check(peak <= 256 && worst_pass <= 256 && to_s == n,
-          "pwalkasked: S's asked-carrier record within kAskedMax at every pass, each t_k asked once (record at most " +
-                  std::to_string(peak) + ", " + std::to_string(worst_pass) + " in one pass)");
+    check(cap == 2 * h[j.node].deferred_cap() && room0 == left && first_pass == left && peak <= cap && to_s == n,
+          "pwalkasked: S's asked record within its capacity (2 x J's deferred cap, " + std::to_string(cap) +
+                  ") at every pass: the first pass asks the " + std::to_string(left) + " left, each t_k asked once "
+                  "(record at most " + std::to_string(peak) + ", " + std::to_string(first_pass) + " in the first pass)");
     check(solicited >= n && rj.stats().p15_drops.load() == p15, "pwalkasked: every reply solicited, no P-15 drop");
 }
 
@@ -10081,6 +10119,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -12954,6 +12993,7 @@ DeepPruned deep_pruned(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // A's chain of up to 1,175 shared carriers at a held clock (1,204 frames on one link in one simulated second)
     DeepPruned o;
     KatRelay a = kat_relay(h, w, table0(net), true, false);
     std::map<std::size_t, std::vector<std::string>> lines;
@@ -13073,8 +13113,9 @@ struct PrunedRestart {
     bool ok = true;
     std::uint64_t root = 0;
     pb::Hash32 a_tip{};
-    PrunedRestart(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_a, std::uint64_t hide_pos)
+    PrunedRestart(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_a, std::uint64_t hide_pos, bool compressed_clock)
         : h(net), hrows(net.rows, hidden), hview(hrows) {
+        w.compressed_clock = compressed_clock;  // the rig parameter: `shared` carriers flooded A to D at a held clock
         a = kat_relay(h, w, table0(net), true);  // wire 0
         d = kat_relay(h, w, table0(net), true);  // wire 1
         w.connect(0, 1);
@@ -13139,7 +13180,7 @@ struct PrunedRestart {
 // lowest held position gets no header: the root-evidence line (that position), A's tip a root-evidence pair, the
 // hand-over recorded (no caught-up line at the reply); the attempt Completed, adopted; then the caught-up line.
 void rootevid() {
-    PrunedRestart r(40, 1200, 1208, 0);
+    PrunedRestart r(40, 1200, 1208, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -13187,7 +13228,7 @@ void rootevid() {
 // C2 walked D's chain, pruned, the P_r of A's position 1,205 hidden at C2. C2's catch-up toward A defers on it past its
 // context's time: A's tip offered to the joiner as a root-evidence pair.
 void fd1mark() {
-    PrunedRestart r(1200, 20, 28, 1205);
+    PrunedRestart r(1200, 20, 28, 1205, true);  // 1,200 shared at a held clock (1,200 frames on one link in one simulated second)
     r.w.connect(0, 2);
     r.w.run();
     const std::uint64_t pa = r.w.id(2, 0);
@@ -14437,6 +14478,7 @@ void e185mark() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // A's chain of 1,175 carriers at a held clock (1,175 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);  // wire 0
     KatRelay c = kat_relay(h, w, table0(net), true, false, [](pb::PathbRelayOptions& r) { r.join_min_peers = 1; },
                            [](pb::PathbNodeConfig& cf) {
@@ -14547,7 +14589,7 @@ void e185mark() {
 // rootevidneg (the offer at a pruned full node's root reply leaves no live pair): rootevid's shape, A excluded at C2's
 // joiner before C2 meets A: no root-evidence line; the catch-up ends by its reply (the caught-up line); no attempt.
 void rootevidneg() {
-    PrunedRestart r(40, 1200, 1208, 0);
+    PrunedRestart r(40, 1200, 1208, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -17392,6 +17434,7 @@ KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool la
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -18680,6 +18723,864 @@ void hp_qbound() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The frame meter and the two ask records (NOTE-NOTKEYED-METER v2.12; pathb_ask_meter.hpp):
+//   fvmeter    K-V4, K-V6, K-V7, K-V8, K-V9, K-V11 on FrameMeter at relay_frame_meter_default()
+//   fvrecords  K-V10, K-V12, K-V14, K-V15 on AskedRecord, RelayRecord and page_want
+//   fvcharge   K-V1, K-V2, K-V3, K-V5: the relay's charge points (one unit per wire frame, unsolicited only)
+//   fvasked    K-V10, K-V12: the node's asks at the relay (the page's room, the parent asks, the PF-18 (b) end)
+//   fvrelay    K-V12, K-V13, K-V15, K-V16: the relay's own asks (the missing-bodies fetch driven by test hooks: it is
+//              not reached from a wire frame at J)
+//   fvpace     the production meter against an honest stream at the real pace (v2.13)
+//   fvcost     the asked record's cost at 113 peers x its capacity; the worst re-ask pass (v2.13)
+//   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here) [v2.13, RQ:4777]; the
+//   relay record 256.
+// ---------------------------------------------------------------------------
+constexpr std::uint64_t kNs = 1000000000ull;
+
+pb::Hash32 fv_id(std::uint64_t i) { return block_id(0x7e, 9000000 + i); }
+
+void fvmeter() {
+    const pb::FrameMeterPolicy d = pb::relay_frame_meter_default();
+    check(d.rate == 51.0 / 10.0 && d.burst == 4474 && d.start == 1085 && d.keys == 16384,
+          "fvmeter: the defaults: 5.1 frames /s, burst 4,474, start 1,085, 16,384 keys");
+    // K-V9: a key not seen starts at 1,085; 665 s later 4,474; a kept key's reconnect does not raise its level
+    {
+        pb::FrameMeter m(d);
+        m.link_up(1, 0);
+        std::uint64_t ok = 0;
+        for (int i = 0; i < 1085; ++i) ok += m.take(1, 0) ? 1 : 0;
+        const bool over = m.take(1, 0);
+        m.link_up(2, 0);
+        const double at665 = *m.level(2, 665 * kNs);
+        m.link_up(3, 0);
+        for (int i = 0; i < 500; ++i) (void)m.take(3, 0);
+        m.link_down(3, 10 * kNs);
+        const double kept = *m.level(3, 10 * kNs);
+        m.link_up(3, 10 * kNs);
+        const double back = *m.level(3, 10 * kNs);
+        std::printf("  fvmeter K-V9: taken %llu of 1,086 at start; level at 665 s %.3f; kept %.3f, after the reconnect %.3f\n",
+                    (unsigned long long)ok, at665, kept, back);
+        check(ok == 1085 && !over && at665 == 4474 && back == kept && kept < 1085,
+              "K-V9 fvmeter: a key not seen starts at 1,085 (a full re-offer passes, the next frame dropped); 665 s later "
+              "4,474; a kept key's reconnect does not raise its level");
+    }
+    // K-V4 and K-V6: a full key takes the worst-case honest burst back to back; a second inside the refill time is
+    // dropped beyond the refill
+    {
+        pb::FrameMeter m(d);
+        m.link_up(4, 0);
+        const std::uint64_t t = 3000 * kNs;
+        std::uint64_t ok = 0;
+        for (int i = 0; i < 1085 + 1085 + 2304; ++i) ok += m.take(4, t) ? 1 : 0;
+        const bool over = m.take(4, t);
+        std::uint64_t again = 0;
+        for (int i = 0; i < 4474; ++i) again += m.take(4, t + 100 * kNs) ? 1 : 0;
+        const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 100.0);
+        std::printf("  fvmeter K-V4/K-V6: burst %llu of 4,474, then %d; a second burst 100 s later: %llu taken (refill %llu)\n",
+                    (unsigned long long)ok, over ? 1 : 0, (unsigned long long)again, (unsigned long long)want);
+        check(ok == 4474 && !over, "K-V4 fvmeter: a re-offer (1,085), a re-pend offer (1,085) and a catch-up flood (2,304) "
+                                   "back to back on a full key pass");
+        check(again == want, "K-V6 fvmeter: a second worst-case burst inside the refill time: only the refill passes, the "
+                             "rest dropped and counted");
+    }
+    // K-V7: a new key: a HELLO re-offer, then a re-pend offer of 200 inside the refill time
+    {
+        pb::FrameMeter m(d);
+        m.link_up(5, 0);
+        std::uint64_t first = 0, second = 0;
+        for (int i = 0; i < 1085; ++i) first += m.take(5, 0) ? 1 : 0;
+        for (int i = 0; i < 200; ++i) second += m.take(5, 10 * kNs) ? 1 : 0;
+        const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 10.0);
+        check(first == 1085 && second == want, "K-V7 fvmeter: a re-offer then a re-pend offer inside the refill time: "
+                                               "the frames within the bucket pass, the rest counted");
+    }
+    // K-V8: a fixed arrival trace from a stated level: on a full key the live stream (17 per 10 s = 1.7 /s) and two
+    // streams (34 per 10 s) pass for an hour; on a spent key frames above 5.1 /s are dropped until it rebuilds
+    {
+        pb::FrameMeter m(d);
+        m.link_up(6, 0);
+        m.link_up(7, 0);
+        std::uint64_t one = 0, two = 0;
+        const std::uint64_t t0 = 1000 * kNs;  // both full
+        for (std::uint64_t s = 0; s < 3600; s += 10) {
+            for (int i = 0; i < 17; ++i) one += m.take(6, t0 + s * kNs) ? 0 : 1;
+            for (int i = 0; i < 34; ++i) two += m.take(7, t0 + s * kNs) ? 0 : 1;
+        }
+        m.link_up(8, 0);
+        while (m.take(8, 0)) {
+        }
+        std::uint64_t spent_ok = 0, spent_drop = 0;
+        for (std::uint64_t s = 1; s <= 20; ++s)
+            for (int i = 0; i < 6; ++i) (m.take(8, s * kNs) ? spent_ok : spent_drop) += 1;
+        std::printf("  fvmeter K-V8: drops on one stream %llu, two streams %llu; a spent key at 6 /s for 20 s: %llu taken, "
+                    "%llu dropped\n",
+                    (unsigned long long)one, (unsigned long long)two, (unsigned long long)spent_ok,
+                    (unsigned long long)spent_drop);
+        check(one == 0 && two == 0 && spent_drop > 0 && spent_ok <= static_cast<std::uint64_t>(d.rate * 20.0) + 1,
+              "K-V8 fvmeter: a fixed trace from a stated level: one and two live streams pass on a full key; on a spent "
+              "key frames above 5.1 /s are dropped and counted until the level rebuilds");
+    }
+    // K-V11: the kept keys (cap 3 here): a live key never evicted; a key full again dropped, back at 1,085; one address
+    // that reconnects many times holds one entry
+    {
+        pb::FrameMeterPolicy p = d;
+        p.keys = 3;
+        pb::FrameMeter m(p);
+        m.link_up(100, 0);  // live, the oldest
+        for (std::uint64_t k = 101; k <= 104; ++k) {
+            m.link_up(k, 0);
+            (void)m.take(k, 0);
+        }
+        for (std::uint64_t k = 101; k <= 104; ++k) m.link_down(k, 1 * kNs);  // the fourth release evicts 101
+        const bool live_kept = m.level(100, 1 * kNs).has_value() && m.live(100);
+        const bool oldest_gone = !m.level(101, 1 * kNs).has_value() && m.level(104, 1 * kNs).has_value();
+        const std::size_t kept1 = m.kept();
+        pb::FrameMeter f(d);
+        f.link_up(200, 0);
+        for (int i = 0; i < 100; ++i) (void)f.take(200, 0);
+        f.link_down(200, 0);
+        f.sweep(877 * kNs);
+        const bool dropped = !f.level(200, 877 * kNs).has_value();
+        f.link_up(200, 877 * kNs);
+        const double back = *f.level(200, 877 * kNs);
+        pb::FrameMeter r(d);
+        for (int i = 0; i < 100; ++i) {
+            r.link_up(300, static_cast<std::uint64_t>(i) * kNs);
+            (void)r.take(300, static_cast<std::uint64_t>(i) * kNs);
+            r.link_down(300, static_cast<std::uint64_t>(i) * kNs);
+        }
+        std::printf("  fvmeter K-V11: live key kept %d, oldest kept key evicted %d, kept %zu; full again dropped %d, back "
+                    "at %.1f; 100 reconnects: kept %zu, keys %zu\n",
+                    live_kept ? 1 : 0, oldest_gone ? 1 : 0, kept1, dropped ? 1 : 0, back, r.kept(), r.keys());
+        check(live_kept && oldest_gone && kept1 == 3 && dropped && back == 1085 && r.kept() == 1 && r.keys() == 1,
+              "K-V11 fvmeter: a live key is never evicted at the cap; a key full again is dropped and returns at 1,085; one "
+              "address that reconnects many times holds one entry");
+    }
+}
+
+void fvrecords() {
+    // K-V10 (a direct drive past the bound) and K-V12 (the PF-18 (b) end) on the asked record
+    {
+        pb::AskedRecord a(256);
+        std::vector<pb::Hash32> ids;
+        for (std::uint64_t i = 0; i < 257; ++i) ids.push_back(fv_id(i));
+        (void)a.record(1, ids, 0, 0, 11);
+        check(a.size(1) == 257 && a.over() == 1 && a.room(1, 5, 11) == 0 && a.room(1, 11, 11) == 256,
+              "K-V10 fvrecords: an ask past the bound: no clear (257 recorded, counted once); the room counts live ids "
+              "only: 0 inside the node's time, 256 after it");
+        pb::AskedRecord b(256);
+        (void)b.record(1, {fv_id(1)}, 0, 0, 11);
+        (void)b.record(2, {fv_id(1)}, 5, 5, 11);  // asked again of another peer inside its time
+        const bool kept = b.holds(1, fv_id(1));
+        (void)b.record(2, {fv_id(1)}, 20, 20, 11);  // asked again after its end: dropped everywhere first
+        const bool gone = !b.holds(1, fv_id(1)) && b.room(1, 20, 11) == 256 && b.holds(2, fv_id(1));
+        pb::AskedRecord c(256);
+        (void)c.record(1, {fv_id(1)}, 0, 0, 11);
+        const std::vector<pb::Hash32> added = c.record(1, {fv_id(1), fv_id(2)}, 1, 1, 11);
+        c.unrecord(1, added);
+        const bool only_added = added.size() == 1 && c.holds(1, fv_id(1)) && !c.holds(1, fv_id(2));
+        check(kept && gone && only_added,
+              "K-V12 fvrecords: an id asked again of another peer inside its time keeps the first peer's entry; asked again "
+              "after its end, the first peer's entry is gone and its room is free; a refused send removes only the ids that "
+              "call added");
+    }
+    // K-V15 on the relay record: 256, master's clear at a NEW id, a repeated id neither counts nor clears, kinds kept
+    {
+        pb::RelayRecord r(256);
+        for (std::uint64_t i = 0; i < 256; ++i) (void)r.record(1, fv_id(i), pb::RelayAsk::Fetch);
+        const bool full = r.size(1) == 256 && r.clears() == 0;
+        const bool rep = !r.record(1, fv_id(5), pb::RelayAsk::Fetch) && r.size(1) == 256 && r.clears() == 0;
+        const bool fresh = r.record(1, fv_id(999), pb::RelayAsk::BodySet) && r.size(1) == 1 && r.clears() == 1;
+        const std::optional<pb::RelayAsk> k = r.take(1, fv_id(999));
+        pb::RelayRecord s(4);
+        for (std::uint64_t i = 0; i < 4; ++i) (void)s.record(2, fv_id(i), pb::RelayAsk::Fetch);
+        const bool small_rep = !s.record(2, fv_id(0), pb::RelayAsk::Fetch) && s.size(2) == 4 && s.clears() == 0;
+        check(full && rep && fresh && k == pb::RelayAsk::BodySet && !r.holds(1, fv_id(999)) && small_rep,
+              "K-V15 fvrecords: the relay record holds 256 ids with no clear; a repeated id at a full record neither counts "
+              "nor clears (at 256 and at 4); a NEW id at a full record clears it and is recorded; the kind is kept");
+    }
+    // K-V14 and K-V10 on a page's body asks
+    {
+        std::vector<pb::Hash32> ids;
+        for (std::uint64_t i = 0; i < 10; ++i) ids.push_back(fv_id(i));
+        const auto none = [](const pb::Hash32&) { return false; };
+        const pb::PageWant full_store = pb::page_want(ids, 0, 5, none);
+        const pb::PageWant split = pb::page_want(ids, 100, 3, none);
+        const pb::PageWant zero = pb::page_want(ids, 100, 0, none);
+        const pb::PageWant skip = pb::page_want(ids, 2, 100, [&](const pb::Hash32& id) { return id == fv_id(0); });
+        check(full_store.want.size() == 1 && !full_store.record_full,
+              "K-V14 fvrecords: a page at a full store still asks one id (master's 'at least the first of them') when the "
+              "asked record has room");
+        check(split.want.size() == 3 && split.record_full && zero.want.empty() && zero.record_full && skip.want.size() == 2
+                      && skip.want[0] == fv_id(1),
+              "K-V10 fvrecords: a page asks at most the asked record's room (a hard limit; none at room 0) and at most the "
+              "store's room; held or waiting ids skipped");
+    }
+}
+
+// The relay rig: L launched (it mines), V not (it catches up), M launched; V's options by `vt`.
+struct FvRig {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRelay l, v, m;
+    bool with_m = false;
+    explicit FvRig(const std::function<void(pb::PathbRelayOptions&)>& vt = nullptr, bool three = false)
+        : h(net), with_m(three) {
+        h.headers_frame = 700000;
+        l = kat_relay(h, w, table0(net), true);
+        v = kat_relay(h, w, table0(net), false, false, vt);
+        if (three) m = kat_relay(h, w, table0(net), true);
+    }
+    pb::PathbRelayNode& rv() { return *v.relay; }
+    std::uint64_t at_v(const KatRelay& x) const { return w.id(v.node, x.node); }
+    std::uint32_t mine(std::uint32_t k, std::uint32_t nonce0) {
+        std::uint32_t n = 0;
+        for (; n < k; ++n) {
+            const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, nonce0 + n);
+            if (!j || h[l.node].on_own_share(*j, nonce0 + n, pb::Hash32{}).action != pb::NodeAction::Placed) break;
+        }
+        return n;
+    }
+    void step_s(int secs) {
+        for (int s = 0; s < secs; ++s) {
+            h.now += 1;
+            std::vector<pb::PathbRelayNode*> rs{l.relay.get(), v.relay.get()};
+            if (with_m) rs.push_back(m.relay.get());
+            for (pb::PathbRelayNode* r : rs) {
+                r->tick();
+                r->pump();
+            }
+            w.run();
+        }
+    }
+    bool same() { return h[v.node].tree().best().id == h[l.node].tree().best().id; }
+    bool catch_up(int max_s) {
+        for (int s = 0; s < max_s && !same(); ++s) step_s(1);
+        return same();
+    }
+    void push(std::size_t from, const std::vector<std::uint8_t>& f) {
+        w.q.push_back(FakeWire::Msg{from, v.node, f});
+        w.run();
+    }
+    // The node's own asks of `ids` to `peer`, in frames of 16.
+    void node_asks(std::uint64_t peer, const std::vector<pb::Hash32>& ids) {
+        for (std::size_t i = 0; i < ids.size(); i += 16)
+            rv().test_node_ask(peer, std::vector<pb::Hash32>(ids.begin() + static_cast<std::ptrdiff_t>(i),
+                                                              ids.begin() + static_cast<std::ptrdiff_t>(std::min(i + 16, ids.size()))));
+    }
+};
+
+// V's FC_GETCARRIER frames and ids by the node they go to.
+struct AskTap {
+    std::map<std::size_t, std::uint64_t> frames, ids;
+    std::function<bool(FakeWire::Msg&)> drop;  // a frame cleared in flight
+    void arm(FvRig& g) {
+        g.w.edit = [this, &g](FakeWire::Msg& m) {
+            if (m.from == g.v.node && !m.f.empty() && m.f[0] == pb::kOpFcGetCarrier) {
+                ++frames[m.to];
+                pb::GetCarrier q;
+                if (pb::decode_fc_getcarrier(m.f, g.h[g.v.node].config().identity.chain_id, pb::kRuledLaneParams, q).ok())
+                    ids[m.to] += q.ids.size();
+            }
+            if (drop && drop(m)) m.f.clear();
+        };
+    }
+};
+
+std::vector<pb::Hash32> fv_ids(std::uint64_t from, std::uint64_t n) {
+    std::vector<pb::Hash32> o;
+    for (std::uint64_t i = 0; i < n; ++i) o.push_back(fv_id(from + i));
+    return o;
+}
+
+void fvcharge() {
+    const auto small = [](pb::PathbRelayOptions& o) {
+        o.frame_burst = 3;
+        o.frame_start = 3;
+        o.frame_rate_x = 1;  // 1.7 /s; the harness clock is held while a leg charges
+    };
+    // K-V1 and K-V2: unsolicited FC_CARRIER and FB_RECEIPTS frames charged one unit each, a 17-body frame one unit;
+    // over the bucket dropped and counted; another key unaffected; a reply to the node's own ask exempt
+    {
+        FvRig g(small, true);
+        AskTap tap;
+        bool hold_asks = false;  // V's FC_GETCARRIER to L cleared in flight (L does not answer)
+        tap.drop = [&](FakeWire::Msg& m) { return hold_asks && m.from == g.v.node && m.to == g.l.node && m.f[0] == pb::kOpFcGetCarrier; };
+        tap.arm(g);
+        const std::uint32_t n = g.mine(20, 6000);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(300);
+        g.step_s(5);  // L's key full again (3 at 1.7 /s)
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 held = g.h[g.l.node].tree().best().id;
+        const std::vector<std::uint8_t> fc = frame_at(g.h, g.l.node, held);
+        const pb::FrameMeter::Stats s0 = g.rv().frame_stats();
+        for (int i = 0; i < 5; ++i) g.push(g.l.node, fc);
+        const pb::FrameMeter::Stats s1 = g.rv().frame_stats();
+        const bool carrier_kind = s1.taken - s0.taken == 3 && s1.dropped - s0.dropped == 2;
+        g.push(g.m.node, fc);  // M's key: its own bucket
+        const pb::FrameMeter::Stats s2 = g.rv().frame_stats();
+        const bool other = s2.taken - s1.taken == 1 && s2.dropped == s1.dropped;
+        // a reply to the node's own ask: not charged, even at an empty level
+        hold_asks = true;
+        g.rv().test_node_ask(pl, {held});
+        g.w.run();
+        hold_asks = false;
+        g.push(g.l.node, fc);
+        const pb::FrameMeter::Stats s3 = g.rv().frame_stats();
+        const bool exempt = s3.taken == s2.taken && s3.dropped == s2.dropped;
+        // FB_RECEIPTS: 17 bodies in one frame are one unit
+        g.step_s(2);  // full again
+        std::vector<pb::ReceiptBodyV3> bodies;
+        for (const pb::CarrierNode* x = &g.h[g.l.node].tree().best(); x != nullptr && x->pos > 0 && bodies.size() < 17;
+             x = g.h[g.l.node].tree().find(x->parent))
+            bodies.push_back(g.h[g.l.node].bodies().get(x->id)->own);
+        const std::vector<std::uint8_t> fr =
+                pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id, bodies, pb::kRuledLaneParams)
+                        .value_or(std::vector<std::uint8_t>{});
+        const pb::FrameMeter::Stats s4 = g.rv().frame_stats();
+        g.push(g.l.node, fr);
+        const pb::FrameMeter::Stats s5 = g.rv().frame_stats();
+        const bool one_unit = s5.taken - s4.taken == 1 && s5.dropped == s4.dropped;
+        for (int i = 0; i < 3; ++i) g.push(g.l.node, fr);
+        const pb::FrameMeter::Stats s6 = g.rv().frame_stats();
+        const bool receipts_kind = s6.taken - s5.taken == 2 && s6.dropped - s5.dropped == 1;
+        std::printf("  fvcharge: L mined %u, caught %d, pm %llu; carriers taken +%llu dropped +%llu; M +%llu; reply %d; "
+                    "17-body frame +%llu; receipts taken +%llu dropped +%llu (%zu bodies)\n",
+                    n, caught ? 1 : 0, (unsigned long long)pm, (unsigned long long)(s1.taken - s0.taken),
+                    (unsigned long long)(s1.dropped - s0.dropped), (unsigned long long)(s2.taken - s1.taken),
+                    exempt ? 1 : 0, (unsigned long long)(s5.taken - s4.taken), (unsigned long long)(s6.taken - s5.taken),
+                    (unsigned long long)(s6.dropped - s5.dropped), bodies.size());
+        check(n == 20 && caught && carrier_kind && other && bodies.size() == 17 && one_unit && receipts_kind,
+              "K-V1 fvcharge: unsolicited FC_CARRIER and FB_RECEIPTS frames are charged one unit per wire frame (a 17-body "
+              "frame one unit); over the bucket dropped and counted; another key unaffected");
+        check(exempt, "K-V2 fvcharge: a reply to the node's own ask is not charged");
+    }
+    // K-V3 and K-V5: an address key's bucket survives a reconnect; a link with no address key is its own key
+    for (const bool keyed : {true, false}) {
+        FvRig g(small);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 7;
+        if (keyed) g.v.links->keys[g.l.node] = key;
+        (void)g.mine(5, 6100);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        g.step_s(5);
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::uint64_t k1 = keyed ? key : pl;
+        const std::vector<std::uint8_t> fc = frame_at(g.h, g.l.node, g.h[g.l.node].tree().best().id);
+        for (int i = 0; i < 4; ++i) g.push(g.l.node, fc);
+        const double spent = g.rv().frame_level(k1).value_or(-1);
+        g.w.links[g.v.node]->disconnect(pl);
+        g.w.run();
+        g.w.reconnect(g.v.node, g.l.node);
+        g.rv().pump();  // the up event, no frame delivered
+        const std::uint64_t pl2 = g.at_v(g.l);
+        const std::uint64_t k2 = keyed ? key : pl2;
+        const double after = g.rv().frame_level(k2).value_or(-1);
+        std::printf("  fvcharge K-V%d: caught %d; level spent %.2f; after the reconnect (key %s) %.2f\n", keyed ? 3 : 5,
+                    caught ? 1 : 0, spent, keyed ? "kept" : "new", after);
+        if (keyed)
+            check(caught && spent < 1 && after < 1, "K-V3 fvcharge: an address key's spent bucket is not reset by a "
+                                                    "reconnect");
+        else
+            check(caught && spent < 1 && pl2 != pl && after == 3, "K-V5 fvcharge: a link with no address key is its own "
+                                                                  "key: a new link starts at the start level");
+    }
+}
+
+void fvasked() {
+    // K-V10: a page asks at most the asked record's room; nothing is charged; bodies_asked_ holds only the ids sent
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        const std::uint32_t n = g.mine(60, 6200);
+        g.step_s(1);  // the node clocks set
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::size_t cap = g.rv().asked_max();  // 2 x the node's deferred cap
+        g.rv().test_asked_add(pl, fv_ids(0, cap - 20));  // room 20 left
+        const bool room20 = cap == 2 * g.h[g.v.node].deferred_cap() && g.rv().test_ask_room(pl) == 20;
+        g.w.connect(g.l.node, g.v.node);
+        bool over = false, markall = false;
+        for (int s = 0; s < 400 && !g.same(); ++s) {
+            g.step_s(1);
+            const std::uint64_t sent = tap.ids[g.l.node];
+            if (g.h[g.v.node].bodies_asked_count() > sent) markall = true;
+            if (g.rv().asked_carriers_of(pl) > cap) over = true;
+        }
+        std::printf("  fvasked K-V10: L mined %u; V caught %d; page ids sent %llu; asked over %llu; carriers charged %llu\n",
+                    n, g.same() ? 1 : 0, (unsigned long long)tap.ids[g.l.node], (unsigned long long)g.rv().asked_over(),
+                    (unsigned long long)g.rv().stats().frame_carrier_charged.load());
+        check(n == 60 && room20 && g.same() && !over && g.rv().asked_over() == 0 && !markall
+                      && g.rv().stats().frame_carrier_charged.load() == 0,
+              "K-V10 fvasked: with ids already recorded for the server, its pages ask at most the record's room; the record "
+              "never passes its capacity (2 x the node's deferred cap) and no clear runs; no reply is charged; "
+              "bodies_asked_ holds only the ids sent");
+    }
+    // K-V10: a page at room 0 asks nothing until the room is free (the PF-18 (b) end), then the catch-up completes
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(30, 6300);
+        g.step_s(1);
+        const std::uint64_t pl = g.at_v(g.l);
+        g.rv().test_asked_add(pl, fv_ids(1000, g.rv().asked_max()));  // room 0
+        g.w.connect(g.l.node, g.v.node);
+        g.step_s(9);
+        const std::uint64_t early = tap.ids[g.l.node];
+        const bool caught = g.catch_up(120);
+        std::printf("  fvasked K-V10 room 0: ids asked in 9 s %llu; caught %d\n", (unsigned long long)early, caught ? 1 : 0);
+        check(early == 0 && caught, "K-V10 fvasked: a page at room 0 asks nothing and holds no page in flight; once the "
+                                    "node's records of the earlier asks end the next page goes and the catch-up completes");
+    }
+    // K-V10 and K-V12: the first parent ask at a full record is withheld and not recorded as made; when one id's node
+    // record ends (room 1) one reask goes, not two; a refused send leaves no entry; a direct drive past the bound
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(5, 6400);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        g.step_s(12);  // headers first ended
+        const std::uint64_t pl = g.at_v(g.l);
+        bool drop = true;
+        tap.drop = [&](FakeWire::Msg& m) { return drop && m.from == g.l.node && !m.f.empty() && m.f[0] == pb::kOpFcCarrier; };
+        std::vector<pb::Hash32> c;
+        for (int i = 0; i < 4; ++i) {
+            (void)g.mine(1, 6500 + static_cast<std::uint32_t>(i));
+            c.push_back(g.h[g.l.node].tree().best().id);
+        }
+        g.w.run();
+        drop = false;
+        g.rv().test_asked_add(pl, fv_ids(2000, 1));  // ends first
+        g.step_s(3);
+        g.rv().test_asked_add(pl, fv_ids(2001, g.rv().asked_max() - 1));  // room 0
+        g.step_s(2);
+        const std::uint64_t asks0 = g.h[g.v.node].parent_asks(), reasks0 = g.h[g.v.node].parent_reasks();
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, c[1]));
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, c[3]));
+        g.w.run();
+        const bool withheld = g.h[g.v.node].parent_asks() == asks0 && tap.frames[g.l.node] == f0;
+        g.step_s(5);
+        const bool none_yet = g.h[g.v.node].parent_reasks() == reasks0;
+        g.step_s(1);  // the first id's node record ended: room 1
+        const std::uint64_t one = g.h[g.v.node].parent_reasks() - reasks0;
+        const bool placed = g.catch_up(120);
+        std::printf("  fvasked parents: caught %d; withheld %d; none before the end %d; reasks at room 1: %llu; over %llu; "
+                    "placed %d\n",
+                    caught ? 1 : 0, withheld ? 1 : 0, none_yet ? 1 : 0, (unsigned long long)one,
+                    (unsigned long long)g.rv().asked_over(), placed ? 1 : 0);
+        check(caught && withheld && none_yet && one == 1 && g.rv().asked_over() == 0 && placed,
+              "K-V10 fvasked: a first parent ask at a full record is withheld and NOT recorded as made; reask_parents asks "
+              "it once the room frees (the earlier ids' node records ended: PF-18 (b)), one parent per free place; the "
+              "chain is placed");
+        const std::size_t a0 = g.rv().asked_carriers_of(pl);
+        g.v.links->refuse_next = true;
+        g.rv().test_node_ask(pl, {fv_id(900000)});  // outside every id this leg recorded
+        const bool unsent = g.rv().asked_carriers_of(pl) == a0;
+        check(unsent, "K-V12 fvasked: a node ask whose frame the link did not take leaves no entry");
+    }
+    {
+        FvRig g;
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::size_t cap = g.rv().asked_max();
+        g.node_asks(pl, fv_ids(4000, cap + 1));
+        check(g.rv().asked_carriers_of(pl) == cap + 1 && g.rv().asked_over() >= 1,
+              "K-V10 fvasked: node asks driven past the bound (its capacity + 1): no whole-set clear (" +
+                      std::to_string(cap + 1) + " recorded), counted");
+    }
+}
+
+void fvrelay() {
+    // K-V13: relay asks that are never answered: the asked record keeps its room; the 257th relay ask is sent after a
+    // clear; the catch-up by headers first completes
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(40, 6600);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        for (std::uint64_t i = 0; i < 300; ++i) g.rv().test_request_carrier(pl, fv_id(5000 + i));
+        g.w.run();
+        const std::size_t room = g.rv().test_ask_room(pl);
+        const std::uint64_t sent = tap.frames[g.l.node] - f0;
+        const bool caught = g.catch_up(300);
+        std::printf("  fvrelay K-V13: relay asks sent %llu; relay record %zu, clears %llu; asked room %zu; caught %d\n",
+                    (unsigned long long)sent, g.rv().relay_asked_of(pl), (unsigned long long)g.rv().relay_clears(), room,
+                    caught ? 1 : 0);
+        check(sent >= 300 && g.rv().relay_clears() == 1 && room == g.rv().asked_max() && caught,
+              "K-V13 fvrelay: relay asks never answered: every NEW id is sent, the 257th after a clear (no per-kind stop); "
+              "the asked record keeps its room (its capacity, 2 x the node's deferred cap); the catch-up completes by "
+              "headers first");
+    }
+    // K-V15, K-V12: duplicates, kinds, both records, a refused send, no time end, a re-run, the size 256
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(10, 6700);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        std::vector<pb::Hash32> c;
+        for (const pb::CarrierNode* x = &g.h[g.l.node].tree().best(); x != nullptr && x->pos > 0 && c.size() < 4;
+             x = g.h[g.l.node].tree().find(x->parent))
+            c.push_back(x->id);
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        const std::uint64_t w0 = g.rv().stats().relay_asks_withheld.load();
+        g.rv().test_request_carrier(pl, fv_id(6000));
+        g.rv().test_request_carrier(pl, fv_id(6000));
+        g.w.run();
+        const bool dup = tap.frames[g.l.node] - f0 == 1 && g.rv().stats().relay_asks_withheld.load() == w0 + 1;
+        g.rv().test_request_body_set(pl, c[0]);
+        g.rv().test_request_carrier(pl, c[1]);
+        const int k_set = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[0]));
+        const int k_fetch = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[1]));
+        const std::size_t a0 = g.rv().asked_carriers_of(pl), r0 = g.rv().relay_asked_of(pl);
+        g.rv().test_node_ask(pl, {c[2]});
+        g.rv().test_request_carrier(pl, c[2]);
+        (void)g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[2]));
+        const bool both = g.rv().asked_carriers_of(pl) == a0 && g.rv().relay_asked_of(pl) == r0;
+        g.v.links->refuse_next = true;
+        g.rv().test_request_carrier(pl, fv_id(6001));
+        const bool unsent = g.rv().relay_asked_of(pl) == r0;
+        g.rv().test_request_carrier(pl, fv_id(6002));
+        g.step_s(15);  // the node's clock past abandon_timeout_s
+        const bool waits = g.rv().relay_asked_of(pl) == r0 + 1;
+        // a body-set id survives its frame's re-run: L's carrier parked at V (its parent withheld), run again
+        bool drop = true;  // L's floods and V's asks to L cleared in flight
+        tap.drop = [&](FakeWire::Msg& m) {
+            return drop && !m.f.empty()
+                   && ((m.from == g.l.node && m.f[0] == pb::kOpFcCarrier) || (m.from == g.v.node && m.to == g.l.node && m.f[0] == pb::kOpFcGetCarrier));
+        };
+        g.rv().test_request_body_set(pl, c[3]);
+        (void)g.mine(2, 6800);
+        g.w.run();
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, g.h[g.l.node].tree().best().id));
+        const std::vector<pb::Hash32> ds = g.rv().with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+        g.rv().test_rerun_digests(ds);
+        g.w.run();
+        const int k_rerun = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[3]));
+        drop = false;
+        // the size: 256 at the default
+        const std::size_t r1 = g.rv().relay_asked_of(pl);
+        for (std::uint64_t i = 0; r1 + i < 256; ++i) g.rv().test_request_carrier(pl, fv_id(7000 + i));
+        const bool full = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
+        g.rv().test_request_carrier(pl, fv_id(7999));
+        const bool cleared = g.rv().relay_asked_of(pl) == 1 && g.rv().relay_clears() == 1;
+        std::printf("  fvrelay K-V15: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
+                    "full %d, cleared %d\n",
+                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, waits ? 1 : 0, k_rerun,
+                    ds.size(), full ? 1 : 0, cleared ? 1 : 0);
+        check(caught && dup, "K-V15 fvrelay: duplicates suppressed: a second ask of a recorded id is not sent");
+        check(k_set == 2 && k_fetch == 1, "K-V15 fvrelay: the kind is kept: a body-set reply classed as a body set, a fetch "
+                                          "reply as solicited");
+        check(both, "K-V12 fvrelay: an id in both records leaves both at its reply");
+        check(unsent, "K-V15 fvrelay: a relay ask whose frame the link did not take leaves no entry");
+        check(waits, "K-V15 fvrelay: a relay id has no time end (recorded past abandon_timeout_s)");
+        check(!ds.empty() && k_rerun == 2, "K-V12 fvrelay: a body-set id is not ended by its frame's re-run");
+        check(full && cleared, "K-V15 fvrelay: the relay record clears at 256 (a NEW id at a full record), not before");
+    }
+    // K-V15 (receipts), K-V16 (b): a withheld receipt ask leaves its `may` unspent; the stall's re-ask after a clear
+    {
+        FvRig g([](pb::PathbRelayOptions& o) { o.relay_own_asks_max = 4; });
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(4, 6900);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        const auto fr = [&](const pb::Hash32& id) {
+            return pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id,
+                                          std::vector<pb::ReceiptBodyV3>{g.h[g.l.node].bodies().get(id)->own},
+                                          pb::kRuledLaneParams)
+                    .value_or(std::vector<std::uint8_t>{});
+        };
+        const pb::Hash32 b1 = g.h[g.l.node].tree().best().id;
+        const pb::Hash32 b2 = g.h[g.l.node].tree().find(b1)->parent;
+        const pb::Hash32 k1 = block_id(0x71, 1), k2 = block_id(0x71, 2), x = fv_id(8000);
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k1, fr(b1), pb::Missing::Bodies, x);  // sent
+        g.rv().test_receipt_asks(pl, k2, fr(b2), pb::Missing::Bodies, x);  // withheld: x in flight
+        g.w.run();
+        const std::uint64_t f1 = tap.frames[g.l.node];
+        for (std::uint64_t i = 1; i <= 4; ++i) g.rv().test_request_carrier(pl, fv_id(8000 + i));  // a clear frees x
+        g.w.run();
+        const std::uint64_t f2 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k1, fr(b1), pb::Missing::Bodies, x);  // its `may` spent: not asked
+        g.w.run();
+        const std::uint64_t f3 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k2, fr(b2), pb::Missing::Bodies, x);  // its `may` unspent: asked
+        g.w.run();
+        const std::uint64_t f4 = tap.frames[g.l.node];
+        std::printf("  fvrelay receipts: caught %d; first two %llu; after the clear +%llu; re-runs +%llu, +%llu\n",
+                    caught ? 1 : 0, (unsigned long long)(f1 - f0), (unsigned long long)(f2 - f1),
+                    (unsigned long long)(f3 - f2), (unsigned long long)(f4 - f3));
+        check(caught && f1 - f0 == 1 && f2 - f1 == 4 && f3 == f2 && f4 - f3 == 1,
+              "K-V15 fvrelay: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
+              "at its next run, while the receipt that asked first does not (its `may` spent)");
+        // K-V16 (b): an unanswered id is asked again of its peer only after its record clears; the link's down ends it
+        const pb::Hash32 y = fv_id(8100);
+        g.rv().test_request_carrier(pl, y);
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        const std::uint64_t f5 = tap.frames[g.l.node];
+        for (std::uint64_t i = 1; i <= 4; ++i) g.rv().test_request_carrier(pl, fv_id(8100 + i));
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        const std::uint64_t f6 = tap.frames[g.l.node];
+        g.w.links[g.v.node]->disconnect(pl);
+        g.w.run();
+        check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
+              "K-V16 fvrelay: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
+              "relay record clears; the link's down ends the record");
+    }
+    // K-V16 (a): the same id asked of another peer through that peer's own path; not again while recorded there
+    {
+        FvRig g(nullptr, true);
+        AskTap tap;
+        tap.arm(g);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 x = fv_id(9000);
+        g.rv().test_request_carrier(pl, x);
+        g.w.run();
+        const std::uint64_t m0 = tap.frames[g.m.node];
+        g.rv().test_request_carrier(pm, x);
+        g.w.run();
+        const std::uint64_t m1 = tap.frames[g.m.node];
+        g.rv().test_request_carrier(pm, x);
+        g.w.run();
+        const std::uint64_t m2 = tap.frames[g.m.node];
+        check(m1 - m0 == 1 && m2 == m1, "K-V16 fvrelay: an id in flight to A is still asked of B through B's own path "
+                                        "(one ask), and not again of B while recorded there");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fvpace: V at the PRODUCTION meter defaults (relay_frame_meter_default(): 5.1 frames /s, burst 4,474, a new key's
+// start 1,085) against an honest stream at the real pace. When V connects, L holds a gap of 1,500 carriers and a full
+// pending set (P-09 = 18,432 receipts, made on an older tip): L's HELLO re-offer (frames of 17 receipts), V's catch-up
+// (the replies to its asks are solicited), and from the connect on, L's live stream: one carrier and 16 receipts per
+// T = 10 s (1.7 frames /s; one receipt per FB_RECEIPTS frame), for 900 s after V reaches L's tip. The wire carries at
+// most 1,000 frames per simulated second (pwalk's pace). V reaches L's tip; no frame dropped at V; every FB_RECEIPTS
+// frame of L charged; 0 strikes, 0 bans.
+void fvpace() {
+    FvRig g([](pb::PathbRelayOptions& o) {
+        o.frame_rate_x = 0;  // 0: relay_frame_meter_default(), the production defaults
+        o.frame_burst = 0;
+        o.frame_start = 0;
+    });
+    const pb::FrameMeterPolicy def = pb::relay_frame_meter_default();
+    const pb::LaneParams& p = pb::kRuledLaneParams;
+    const std::uint64_t gap = 1500, live_s = 900, per_s = 1000, T = p.carrier_interval_s, r_max = p.r_max;
+    const std::uint64_t p09 = pb::relay_horizons(p).pending_cap;
+    std::uint32_t nonce = 71000;
+    std::uint64_t carriers = 0;
+    const auto carrier = [&] {
+        if (carriers % 12 == 0) g.h.tick_monero();
+        ++carriers;
+        return g.mine(1, nonce++) == 1;
+    };
+    bool ok = true;
+    for (std::uint64_t i = 0; i < gap && ok; ++i) ok = carrier();
+    // the pending set: shares of a job on L's tip before its next carrier (a share whose job's tip moved is a receipt)
+    const std::optional<pb::PathbJob> old = g.h.job(g.l.node, 1, nonce++);
+    ok = ok && old && carrier();
+    for (std::uint64_t i = 0; ok && i < p09; ++i)
+        (void)g.h[g.l.node].on_own_share(*old, 2000000 + static_cast<std::uint32_t>(i), pb::Hash32{});
+    const std::size_t pending0 = g.h[g.l.node].pending().size();
+    std::uint64_t to_v_rec = 0, to_v_car = 0;
+    g.w.edit = [&](FakeWire::Msg& m) {
+        if (m.to != g.v.node || m.from != g.l.node || m.f.empty()) return;
+        to_v_rec += m.f[0] == pb::kOpFbReceipts ? 1 : 0;
+        to_v_car += m.f[0] == pb::kOpFcCarrier ? 1 : 0;
+    };
+    g.w.connect(g.l.node, g.v.node);
+    const std::uint64_t pl = g.at_v(g.l);
+    const pb::FrameMeter::Stats s0 = g.rv().frame_stats();
+    double level_min = def.start;
+    std::uint64_t caught_s = 0, live_c = 0, live_r = 0, taken_max_s = 0, secs = 0;
+    for (std::uint64_t s = 1; s <= 1800 && ok && (caught_s == 0 || s <= caught_s + live_s); ++s) {
+        secs = s;
+        g.h.now += 1;
+        if (s % T == 0) {  // L's live stream: 16 receipts of a job on the tip before its carrier, then the carrier
+            const std::optional<pb::PathbJob> lj = g.h.job(g.l.node, 2, nonce++);
+            ok = lj && carrier();
+            ++live_c;
+            for (std::uint64_t k = 0; ok && k < r_max; ++k)
+                live_r += g.h[g.l.node].on_own_share(*lj, 3000000 + static_cast<std::uint32_t>(s * r_max + k), pb::Hash32{}).action
+                                          == pb::NodeAction::Pending
+                                  ? 1
+                                  : 0;
+        }
+        const std::uint64_t t0 = g.rv().frame_stats().taken;
+        for (pb::PathbRelayNode* r : {g.l.relay.get(), g.v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        for (std::uint64_t m = 0; m < per_s && g.w.step(); ++m) {
+        }
+        taken_max_s = std::max(taken_max_s, g.rv().frame_stats().taken - t0);
+        if (const std::optional<double> lv = g.rv().frame_level(pl)) level_min = std::min(level_min, *lv);
+        if (caught_s == 0 && g.same()) caught_s = s;
+    }
+    g.w.edit = nullptr;
+    const pb::FrameMeter::Stats s1 = g.rv().frame_stats();
+    const std::uint64_t reoffer = g.l.relay->stats().reoffer_frames.load();
+    const std::uint64_t strikes = g.rv().stats().strikes.load() + g.l.relay->stats().strikes.load();
+    const std::uint64_t bans = g.rv().stats().bans.load() + g.l.relay->stats().bans.load();
+    std::printf("  fvpace: gap %llu; pending at L %zu (P-09 %llu); re-offer frames %llu; V at L's tip after %llu s (ran %llu "
+                "s, L at %llu); live %llu carriers, %llu receipts; frames L to V: FB_RECEIPTS %llu, FC_CARRIER %llu; V's "
+                "meter: taken %llu (at most %llu in one second), dropped %llu (relay %llu); L's key level at least %.1f "
+                "(start %.0f, burst %.0f, rate %.1f /s); V's queue dropped %llu, P-15 dropped %llu; strikes %llu, bans "
+                "%llu\n",
+                (unsigned long long)gap, pending0, (unsigned long long)p09, (unsigned long long)reoffer,
+                (unsigned long long)caught_s, (unsigned long long)secs,
+                (unsigned long long)g.h[g.l.node].tree().best().pos, (unsigned long long)live_c, (unsigned long long)live_r,
+                (unsigned long long)to_v_rec, (unsigned long long)to_v_car, (unsigned long long)(s1.taken - s0.taken),
+                (unsigned long long)taken_max_s, (unsigned long long)(s1.dropped - s0.dropped),
+                (unsigned long long)g.rv().stats().frame_dropped.load(), level_min, def.start, def.burst, def.rate,
+                (unsigned long long)g.rv().stats().queue_dropped.load(), (unsigned long long)g.rv().stats().p15_drops.load(),
+                (unsigned long long)strikes, (unsigned long long)bans);
+    check(ok && pending0 == p09 && reoffer >= (p09 + r_max) / (1 + r_max) && live_r == live_c * r_max,
+          "fvpace: setup (L: a gap of 1,500 carriers, a full pending set of P-09 receipts re-offered at the HELLO; the "
+          "live stream of one carrier and 16 receipts per T)");
+    check(caught_s != 0 && g.same(), "fvpace: V reaches L's tip and follows the live stream");
+    check(s1.dropped == s0.dropped && g.rv().stats().frame_dropped.load() == 0,
+          "fvpace: at the production defaults no honest frame is dropped (the re-offer, the catch-up, the live stream)");
+    check(s1.taken - s0.taken >= to_v_rec && to_v_rec >= reoffer + live_r,
+          "fvpace: every FB_RECEIPTS frame of L (the re-offer and the live receipts) is charged at V");
+    check(strikes == 0 && bans == 0, "fvpace: 0 strikes, 0 bans");
+}
+
+// ---------------------------------------------------------------------------
+// fvcost: the asked record's cost at 113 peers x its capacity (2 x P-47 = 2,304, twice the node's deferred cap by
+// default) and at a quarter of it, every peer's ids distinct (the most entries): room, a re-ask's record of one id, a reply's erase with
+// the ask again, and the sweep per ended id. Each op's time per call at the capacity is within 3 times its time at the
+// quarter (O(1) or O(log a); an op linear in a takes 4 times or more). Then the worst re-ask pass as the node lock holds
+// it: 1,152 parked frames (the store's cap) waiting on 1,152 parents none asked, 113 peers past HELLO, every peer's
+// record full at its capacity (room 0):
+// reask_parents tries every peer for every parent and asks nothing; its time is printed.
+struct FvCost {
+    double room_ns = 0, record_ns = 0, erase_ns = 0, sweep_ns = 0;
+    bool ok = false;
+};
+FvCost fv_cost(std::size_t a, std::uint64_t peers) {
+    using clk = std::chrono::steady_clock;
+    const auto per = [](clk::time_point t0, std::size_t n) {
+        return std::chrono::duration<double, std::nano>(clk::now() - t0).count() / static_cast<double>(n);
+    };
+    pb::AskedRecord r(a);
+    for (std::uint64_t p = 1; p <= peers; ++p) {
+        std::vector<pb::Hash32> ids;
+        for (std::size_t i = 0; i < a; ++i) ids.push_back(fv_id(p * 100000 + i));
+        (void)r.record(p, ids, 100, 100, 11);
+    }
+    FvCost c;
+    std::size_t sink = 0;
+    const std::size_t n = 100000;
+    auto t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) sink += r.room(1 + k % peers, 105, 11);
+    c.room_ns = per(t0, n);
+    t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::uint64_t p = 1 + k % peers;
+        sink += r.record(p, {fv_id(p * 100000 + (k / peers) % a)}, 101, 101, 11).size();
+    }
+    c.record_ns = per(t0, n);
+    t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::uint64_t p = 1 + k % peers;
+        const pb::Hash32 id = fv_id(p * 100000 + (k / peers) % a);
+        sink += r.erase(p, id) ? 1 : 0;
+        sink += r.record(p, {id}, 102, 102, 11).size();
+    }
+    c.erase_ns = per(t0, n);
+    const std::size_t held = r.ids();
+    t0 = clk::now();
+    r.sweep(200, 11);
+    c.sweep_ns = per(t0, held);
+    c.ok = sink == 2 * n && held == a * peers && r.ids() == 0 && r.size(1) == 0 && r.room(1, 200, 11) == a;
+    return c;
+}
+void fvcost() {
+    const std::size_t store = static_cast<std::size_t>(pb::waiting_cap_default()), cap = 2 * store;
+    const std::uint64_t peers = 113;
+    const FvCost lo = fv_cost(cap / 4, peers), hi = fv_cost(cap, peers);
+    const auto x = [](double h, double l) { return l > 0 ? h / l : 1e9; };
+    const double rr = x(hi.room_ns, lo.room_ns), rc = x(hi.record_ns, lo.record_ns), re = x(hi.erase_ns, lo.erase_ns),
+                 rs = x(hi.sweep_ns, lo.sweep_ns);
+    std::printf("  fvcost: 113 peers x %zu (x %zu): room %.0f ns (%.0f), record one id %.0f ns (%.0f), erase and record "
+                "%.0f ns (%.0f), sweep per ended id %.0f ns (%.0f); ratios %.2f %.2f %.2f %.2f\n",
+                cap, cap / 4, hi.room_ns, lo.room_ns, hi.record_ns, lo.record_ns, hi.erase_ns, lo.erase_ns, hi.sweep_ns,
+                lo.sweep_ns, rr, rc, re, rs);
+    check(lo.ok && hi.ok && rr <= 3 && rc <= 3 && re <= 3 && rs <= 3,
+          "fvcost: at 113 peers x the capacity (2,304) against x a quarter, room, record, erase and the sweep per ended "
+          "id each within 3 times per op (O(1) or O(log a), not O(a))");
+    // the worst re-ask pass
+    const KatNet net;
+    Harness h(net);
+    const std::size_t s = h.add(table0(net), true);
+    const std::size_t j = h.add(table0(net), false);
+    h.cut = {{s, j}, {j, s}};
+    for (int i = 0; i < 3; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        h.mine(s, static_cast<std::size_t>(i % 5), 83000 + static_cast<std::uint32_t>(i));
+    }
+    for (std::uint32_t k = 0; k < store; ++k) {
+        const std::optional<pb::PathbJob> jb = h.job(s, k % 5, 84000 + k);
+        if (!jb) break;
+        pb::CarrierBodyV3 c;
+        c.own = jb->body;
+        c.own.blob.nonce = 84000 + k;
+        c.own.side.tip = fv_id(30000000 + k);
+        c.own.blob.prev_id = seq32(0xd1);
+        c.own.blob.prev_id[1] = static_cast<std::uint8_t>(k);
+        c.own.blob.prev_id[2] = static_cast<std::uint8_t>(k >> 8);
+        pb::PathbNodeTestAccess::park(h[j], pb::PathbNode::kOwnPeer, *pb::encode_fc_carrier(0, c, 16),
+                                      pb::Missing::ParentUnknown, pb::RowId::R4, fv_id(30000000 + k));
+    }
+    for (std::uint64_t p = 1; p <= peers; ++p) pb::PathbNodeTestAccess::add_peer(h[j], 7000 + p);
+    pb::AskedRecord rec(cap);
+    for (std::uint64_t p = 1; p <= peers; ++p) {
+        std::vector<pb::Hash32> ids;
+        for (std::size_t i = 0; i < cap; ++i) ids.push_back(fv_id(p * 100000 + i));
+        (void)rec.record(7000 + p, ids, 100, 100, 11);
+    }
+    std::uint64_t calls = 0;
+    const auto room = [&](std::uint64_t p) {
+        ++calls;
+        return rec.room(p, 100, 11);
+    };
+    const std::size_t parked = h[j].deferred().size();
+    const std::uint64_t asks0 = h[j].parent_asks();
+    const std::size_t q0 = h.q.size();
+    const auto t0 = std::chrono::steady_clock::now();
+    h[j].reask_parents(room);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  fvcost re-ask: %zu parked frames, %llu peers past HELLO, every record full; room read %llu times; asks "
+                "%llu; the pass %.1f ms (the time the node lock holds it)\n",
+                parked, (unsigned long long)peers, (unsigned long long)calls,
+                (unsigned long long)(h[j].parent_asks() - asks0), ms);
+    check(parked == store && calls == store * peers && h[j].parent_asks() == asks0 && h.q.size() == q0,
+          "fvcost: the worst re-ask pass (1,152 parents, 113 peers, every record full): every peer tried for every parent, "
+          "nothing asked; its time printed");
+}
+
 int main(int argc, char** argv) {
     std::printf("v37_xmr_pathb_node_kat\n");
     return run_sections("v37_xmr_pathb_node_kat",
@@ -18926,6 +19827,13 @@ int main(int argc, char** argv) {
                                 {"viafloor", viafloor, 2},
                                 {"viaclamp", viaclamp, 0},
                                 {"viareply", viareply, 2},
+                                {"fvmeter", fvmeter, 0},
+                                {"fvrecords", fvrecords, 0},
+                                {"fvcharge", fvcharge, 2},
+                                {"fvasked", fvasked, 4},
+                                {"fvrelay", fvrelay, 4},
+                                {"fvpace", fvpace, 30},
+                                {"fvcost", fvcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
                                 {"viins", viins, 1},

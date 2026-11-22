@@ -85,6 +85,7 @@
 #include "c2pool/v37/xmr/relay/xmr_relay_peerbook.hpp"  // PeerBook, dup_link_rule
 #include "c2pool/v37/xmr/relay/xmr_relay_wire.hpp"      // FB_GETCTX / FB_CTX, FB_PING / FB_PONG, FB_GETADDR / FB_ADDR
 #include "impl/xmr/wire/xmr_carrier_dos_budget.hpp"     // CarrierDosBudget
+#include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"     // FrameMeter, AskedRecord, RelayRecord
 
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_node.hpp"
@@ -168,6 +169,14 @@ struct PathbRelayOptions {
     std::size_t verify_queue_max = 4096;
     std::size_t parked_max = kRuledLaneParams.open_bins * (1 + kRuledLaneParams.r_max);  // --relay-parked-max
     std::uint32_t park_retry_ms = 500;  // --relay-park-retry-ms: a parked job's wait before its next try
+    // the frame meter (0: relay_frame_meter_default): --relay-frame-rate-x (the multiple of the live rate),
+    // --relay-frame-burst, --relay-frame-start, --relay-frame-keys
+    std::uint64_t frame_rate_x = 0;
+    std::uint64_t frame_burst = 0;
+    std::uint64_t frame_start = 0;
+    std::size_t frame_keys = 0;
+    // the relay's own asks kept per peer (--relay-own-asks-max; 0: master's own bound, kAskedMax)
+    std::size_t relay_own_asks_max = 0;
     // liveness (0: no PING sent or answered, no silence timeout)
     std::uint32_t keepalive_ms = 5000;
     std::uint32_t silence_timeout_ms = 25000;
@@ -225,6 +234,22 @@ inline RelayBudget relay_budget_default(std::size_t verify_workers, std::size_t 
 // P-21: the solicited credit's refill.
 inline constexpr std::uint32_t kSolicitedRefillPerS = 8;
 
+// The frame meter's multiple of the live rate: p2pool's longest-window multiple of its normal rate (P2H:438).
+inline constexpr std::uint64_t kFrameRateX = 3;
+// The frame meter's defaults, one derivation: rate = rate_x x (1 + R_MAX) / T, the live honest stream's multiple;
+// start = ceil(P-09 / (1 + R_MAX)), one HELLO re-offer of a full pending set; burst = 2 x start + J_0 + P-47 (the
+// re-offer, a re-pend offer and a catch-up's flood on the main path); keys = the RandomX budget's retention.
+inline FrameMeterPolicy relay_frame_meter_default(std::uint64_t rate_x = kFrameRateX, const LaneParams& p = kRuledLaneParams) {
+    const std::uint64_t per = 1 + p.r_max;
+    const std::uint64_t start = (relay_horizons(p).pending_cap + per - 1) / per;
+    FrameMeterPolicy f;
+    f.rate = static_cast<double>(rate_x * per) / static_cast<double>(p.carrier_interval_s);
+    f.start = static_cast<double>(start);
+    f.burst = static_cast<double>(2 * start + journal_j0(p, kSealDepth) + waiting_cap_default());
+    f.keys = ::c2pool::xmr::DosPolicy{}.retain_max;
+    return f;
+}
+
 struct PathbRelayStats {
     std::atomic<std::uint64_t> hello_sent{0}, hello_ok{0}, hello_rejected{0}, hello_closed{0}, hello_timeout{0};
     std::atomic<std::uint64_t> hello_tag_mismatch{0}, hello_rules_mismatch{0}, hello_old_version{0};
@@ -236,6 +261,9 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> bucket_requests{0}, parked_reruns{0}, rewalks{0}, solicited_jobs{0};
     std::atomic<std::uint64_t> owner_queue_hwm{0}, owner_waits{0};  // the owner's event queue: high-water mark; reader waits
     std::atomic<std::uint64_t> stale_events{0}, reoffer_paused{0}, p15_drops{0}, p15_counted{0}, rx_failures{0};
+    // the frame meter: unsolicited carrier frames charged; frames over a bucket (dropped and counted); the relay's own
+    // asks not sent again while recorded
+    std::atomic<std::uint64_t> frame_carrier_charged{0}, frame_dropped{0}, relay_asks_withheld{0};
     // RandomX on a seed not keyed (no alarm): the jobs held by seed, run again when it is keyed, evicted at the cap
     std::atomic<std::uint64_t> rx_not_keyed{0}, seed_held_released{0}, seed_held_evicted{0}, seed_key_failed{0};
     std::atomic<std::uint64_t> tip_header_requests{0}, body_set_requests{0}, body_sets{0}, walk_placed{0};
@@ -398,6 +426,7 @@ public:
     PathbNodeIo bind_io(PathbNodeIo io) {
         PathbNodeIo out = std::move(io);
         out.send = [this](std::uint64_t peer, const std::vector<std::uint8_t>& f) { node_send(peer, f); };
+        out.ask_room = [this](std::uint64_t peer) { return ask_room(peer); };
         out.flood = [this](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) { node_flood(f, except); };
         out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) { return fetch_context(id, timeout_s); };
         auto rx = std::move(out.verify);
@@ -413,6 +442,11 @@ public:
     // The node this relay serves, built with bind_io's I/O. Before start().
     void attach(PathbNode& n) {
         node_ = &n;
+        {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            // one store room of page ids plus one parent ask per parked frame (2 x P-47 by default)
+            asked_.set_max(2 * static_cast<std::size_t>(n.deferred_cap()));
+        }
         n.set_join_transport(&port_);
         n.set_join_step([this] { const JoinRelease r(*this); });
         n.set_inbound_idle([this] { return inbound_idle(); });
@@ -466,6 +500,15 @@ public:
             why = "relay: park retry " + std::to_string(o_.park_retry_ms) + " ms outside " + std::to_string(kParkRetryMsMin) +
                   " .. " + std::to_string(kParkRetryMsMax) + " ms";
             return false;
+        }
+        {
+            FrameMeterPolicy f = relay_frame_meter_default(o_.frame_rate_x != 0 ? o_.frame_rate_x : kFrameRateX);
+            if (o_.frame_burst != 0) f.burst = static_cast<double>(o_.frame_burst);
+            if (o_.frame_start != 0) f.start = static_cast<double>(o_.frame_start);
+            if (o_.frame_keys != 0) f.keys = o_.frame_keys;
+            meter_.set_policy(f);
+            std::lock_guard<std::mutex> lk(kmtx_);
+            relay_asked_.set_max(o_.relay_own_asks_max != 0 ? o_.relay_own_asks_max : kAskedMax);
         }
         if (o_.send_queue_bytes < 2 * (headers_frame_ + 4)) {
             why = "relay: send queue " + std::to_string(o_.send_queue_bytes) + " B below two FC_HEADERS frames with their "
@@ -642,6 +685,7 @@ public:
             case kOpFbCtx: judge([this, p, f] { on_ctx(p, f); }); return;
             case kOpFbReceipts:
                 if (f.size() > 1 && f[1] != kFrameVersion2) break;  // the old receipts v2 frame: unknown
+                if (!meter_take(p)) return;  // the frame meter: one unit per wire frame, over the bucket dropped
                 on_receipts_frame(p, f);
                 return;
             case kOpFcCarrier: {
@@ -654,6 +698,10 @@ public:
                 if (k == CarrierReply::BodySet) {
                     judge([this, p, f] { handle_body_set(p, f); });
                     return;
+                }
+                if (k == CarrierReply::None) {  // the frame meter: an unsolicited carrier frame, one unit
+                    st_.frame_carrier_charged++;
+                    if (!meter_take(p)) return;
                 }
                 Job j{Job::Kind::Carrier, p, src_of(p), f, 0, k == CarrierReply::Solicited};
                 if (j.solicited) j.arrival = arrival_now();  // a reply to the node's own request: its arrival (E-194)
@@ -958,8 +1006,82 @@ public:
     // The carrier ids of this node's own FC_GETCARRIER kept for `peer` (its replies count as solicited).
     std::size_t asked_carriers_of(std::uint64_t peer) const {
         std::lock_guard<std::mutex> lk(kmtx_);
-        const auto a = asked_carriers_.find(peer);
-        return a == asked_carriers_.end() ? 0 : a->second.size();
+        return asked_.size(peer);
+    }
+    // The relay's own asks kept for `peer`; the clears of that record; the node's asks recorded past the bound.
+    std::size_t relay_asked_of(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return relay_asked_.size(peer);
+    }
+    std::uint64_t relay_clears() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return relay_asked_.clears();
+    }
+    std::uint64_t asked_over() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.over();
+    }
+    std::size_t asked_max() const {  // the asked record's capacity (2 x the node's deferred cap)
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.max();
+    }
+    // The frame meter: its counts; a key's level now.
+    FrameMeter::Stats frame_stats() const { return meter_.stats(); }
+    std::optional<double> frame_level(std::uint64_t key) const {
+        return meter_.level(key, static_cast<std::uint64_t>(now_ns()));
+    }
+    std::size_t frame_keys() const { return meter_.keys(); }
+    // KATs: a node ask of `ids` to `peer` (through node_send); the relay's own asks; the class of a carrier frame of
+    // `peer` (0 none, 1 solicited, 2 body set); the asked record's room for `peer`; a parked receipt's asks (`key`,
+    // parked on `m` and `fetch` as the relay parks a receipt job, then its asks: the same path a run of it takes).
+    void test_node_ask(std::uint64_t peer, const std::vector<Hash32>& ids) {
+        GetCarrier q;
+        q.chain_id = chain_id_;
+        q.ids = ids;
+        q.want_bodies = true;
+        const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_);
+        if (!f) return;
+        const NodeGuard g(*this);
+        node_send(peer, *f);
+    }
+    void test_request_carrier(std::uint64_t peer, const Hash32& id) {
+        const NodeGuard g(*this);
+        request_carrier(peer, id);
+    }
+    void test_request_body_set(std::uint64_t peer, const Hash32& id) {
+        const NodeGuard g(*this);
+        request_body_set(peer, id, std::nullopt);
+    }
+    int test_carrier_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f) {
+        const CarrierReply k = carrier_reply(peer, f);
+        return k == CarrierReply::None ? 0 : k == CarrierReply::Solicited ? 1 : 2;
+    }
+    void test_asked_add(std::uint64_t peer, const std::vector<Hash32>& ids) {  // recorded at the node's time, not sent
+        const NodeGuard g(*this);
+        const std::uint64_t now = node_->clock_now_s();
+        std::lock_guard<std::mutex> lk(kmtx_);
+        (void)asked_.record(peer, ids, now, now, abandon_s_);
+    }
+    std::size_t test_ask_room(std::uint64_t peer) {
+        const NodeGuard g(*this);
+        return ask_room(peer);
+    }
+    void test_receipt_asks(std::uint64_t peer, const Hash32& key, const std::vector<std::uint8_t>& frame, Missing m,
+                           const Hash32& fetch) {
+        NodeEventResult r;
+        r.action = NodeAction::Parked;
+        r.admit.missing = m;
+        r.admit.fetch = fetch;
+        Effects fx;
+        {
+            const NodeGuard g(*this);
+            if (parked_receipts_.count(key) == 0) {
+                Job j{Job::Kind::Receipt, peer, src_of(peer), frame, 0, false, false};
+                park_receipt_locked(key, {}, j);
+            }
+            after_result_locked(peer, r, std::nullopt, fx, true, false, key);
+        }
+        run_effects(fx);
     }
     std::uint64_t node_nonce() const noexcept { return nonce_; }
     const std::set<std::string>& self_keys() const noexcept { return self_keys_; }
@@ -1339,7 +1461,7 @@ private:
         PathbNode::Arrival arrival{};  // a reply to the node's own FC_GETCARRIER: its arrival (E-194)
     };
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
-    static constexpr std::size_t kAskedMax = 256;       // asked carrier ids kept per peer
+    static constexpr std::size_t kAskedMax = 256;       // the relay record's size (master's bound for the relay's asks)
     struct Ticket {
         std::uint64_t peer = 0;
         std::uint8_t op = 0;             // the reply opcode
@@ -1661,6 +1783,7 @@ private:
                 s.out_port = dial_port_;
             }
             peers_[p] = s;
+            meter_.link_up(s.src, static_cast<std::uint64_t>(now_ns()));
             if (inbound) {
                 std::size_t n_in = 0;
                 for (const auto& [q, ps] : peers_) n_in += ps.inbound ? 1 : 0;
@@ -1670,6 +1793,7 @@ private:
         if (!links_.has_peer(p)) {  // the link ended before this ran: no down event follows
             std::lock_guard<std::mutex> lk(pmtx_);
             peers_.erase(p);
+            meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
             return;
         }
         if (over) {
@@ -1680,6 +1804,7 @@ private:
         post([this, p] { send_our_hello(p); });
     }
     void on_peer_down(std::uint64_t p, std::uint64_t src) {
+        meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
         {
             const bool addr = ::c2pool::v37n::net::is_addr_key(src);
             const bool last = !addr || links_.conns_from(src) == 0;
@@ -2352,11 +2477,11 @@ private:
             case Missing::TipHeaders:
                 if (may(r.admit.fetch)) request_tip_headers(peer, r.admit.fetch_from, r.admit.fetch, d, receipt ? receipt : d);
                 break;
-            case Missing::ClosureBodies:
-                if (may(r.admit.fetch)) request_body_set(peer, r.admit.fetch, d);
+            case Missing::ClosureBodies:  // the relay record first: an id in flight to that peer is not asked again
+                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_body_set(peer, r.admit.fetch, d);
                 break;
             case Missing::Bodies:
-                if (may(r.admit.fetch)) request_carrier(peer, r.admit.fetch);
+                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_carrier(peer, r.admit.fetch);
                 break;
             case Missing::TipBodies: {
                 const PathbNode::WalkBind wb = node_->bind_walked_branch(r.admit.bind);
@@ -2377,9 +2502,14 @@ private:
                 fx.bans_why.insert(fx.bans_why.end(), wb.banned_why.begin(), wb.banned_why.end());
                 fx.bans_why.resize(fx.bans.size());
                 fx.strikes.insert(fx.strikes.end(), wb.struck.begin(), wb.struck.end());
-                if (!wb.need_bodies.empty() && (!d || node_->may_ask(*d, peer)))
+                if (!wb.need_bodies.empty()) {  // the relay record before the node's C-6 record and `may`
+                    std::vector<Hash32> todo;
                     for (const Hash32& id : wb.need_bodies)
-                        if (may(id)) request_body_set(peer, id, std::nullopt);
+                        if (!relay_withheld(peer, id)) todo.push_back(id);
+                    if (!todo.empty() && (!d || node_->may_ask(*d, peer)))
+                        for (const Hash32& id : todo)
+                            if (may(id)) request_body_set(peer, id, std::nullopt);
+                }
                 if (!wb.placed.empty()) fx.rerun.insert(Missing::TipBodies);
                 break;
             }
@@ -2577,31 +2707,44 @@ private:
         }
     }
     // FC_GETCARRIER (want_bodies 1) of a walked carrier to the sender: its reply is that peer's body set.
-    void request_body_set(std::uint64_t peer, const Hash32& id, const std::optional<Hash32>& digest) {
-        if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
-        if (digest && !node_->may_ask(*digest, peer)) return;
+    // The relay record (the relay's own asks, per peer): `id` is in flight to `peer` (counted: not asked again).
+    bool relay_withheld(std::uint64_t peer, const Hash32& id) {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        if (!relay_asked_.holds(peer, id)) return false;
+        st_.relay_asks_withheld++;
+        return true;
+    }
+    // One relay ask of `id` to `peer`, recorded before the send and removed if the link does not take the frame.
+    bool relay_ask(std::uint64_t peer, const Hash32& id, RelayAsk kind) {
         GetCarrier q;
         q.chain_id = chain_id_;
         q.ids = {id};
         q.want_bodies = true;
         const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_);
-        if (!f) return;
+        if (!f) return false;
+        bool added = false;
         {
             std::lock_guard<std::mutex> lk(kmtx_);
-            std::set<Hash32>& a = bodyset_asked_[peer];
-            if (a.size() >= kAskedMax) a.clear();
-            a.insert(id);
+            added = relay_asked_.record(peer, id, kind);
         }
-        if (send_link(peer, *f)) st_.body_set_requests++;
+        if (send_link(peer, *f)) return true;
+        if (added) {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            relay_asked_.unrecord(peer, id);
+        }
+        return false;
+    }
+    void request_body_set(std::uint64_t peer, const Hash32& id, const std::optional<Hash32>& digest) {
+        if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
+        if (relay_withheld(peer, id)) return;  // before the node's C-6 record
+        if (digest && !node_->may_ask(*digest, peer)) return;
+        if (relay_ask(peer, id, RelayAsk::BodySet)) st_.body_set_requests++;
     }
     // FC_GETCARRIER (want_bodies 1) of a carrier to the sender: its reply is admitted as a frame.
     void request_carrier(std::uint64_t peer, const Hash32& id) {
         if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
-        GetCarrier q;
-        q.chain_id = chain_id_;
-        q.ids = {id};
-        q.want_bodies = true;
-        if (const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_)) node_send(peer, *f);
+        if (relay_withheld(peer, id)) return;
+        (void)relay_ask(peer, id, RelayAsk::Fetch);
     }
     // The text of an admission line: its row and the id of the body it names.
     static std::string admission_text(RowId row, const Hash32& id) {
@@ -2886,33 +3029,42 @@ private:
             std::lock_guard<std::mutex> lk(kmtx_);
             hdr_fifo_[peer].push_back(HdrWait{true, 0, false});
         }
-        if (!f.empty() && f[0] == kOpFcGetCarrier) {  // its reply frames are solicited
+        if (!f.empty() && f[0] == kOpFcGetCarrier) {  // the node's own asks: the asked record (no clear)
             GetCarrier q;
             if (decode_fc_getcarrier(f, chain_id_, p_, q).ok()) {
-                std::lock_guard<std::mutex> lk(kmtx_);
-                std::set<Hash32>& a = asked_carriers_[peer];
-                if (a.size() + q.ids.size() > kAskedMax) a.clear();  // a peer that does not answer: bounded
-                a.insert(q.ids.begin(), q.ids.end());
+                const std::uint64_t now = node_->clock_now_s();  // under the node lock (the node's send)
+                std::vector<Hash32> added;
+                {
+                    std::lock_guard<std::mutex> lk(kmtx_);
+                    added = asked_.record(peer, q.ids, now, now, abandon_s_);
+                }
+                if (!send_link(peer, f)) {  // not taken: the ids this call added go
+                    std::lock_guard<std::mutex> lk(kmtx_);
+                    asked_.unrecord(peer, added);
+                }
+                return;
             }
         }
         (void)send_link(peer, f);
     }
-    // The carrier ids this node may still ask of `peer` before its asked-carrier record (kAskedMax) is full.
-    std::size_t ask_room(std::uint64_t peer) const {
+    // The frame meter: one unit of `p`'s key (its address key; the link where it has none).
+    bool meter_take(std::uint64_t p) {
+        if (meter_.take(src_of(p), static_cast<std::uint64_t>(now_ns()))) return true;
+        st_.frame_dropped++;
+        return false;
+    }
+    // The carrier ids this node may still ask of `peer` before its asked record (2 x the node's deferred cap) is full.
+    std::size_t ask_room(std::uint64_t peer) {
+        const std::uint64_t now = node_->clock_now_s();  // under the node lock (its callers)
         std::lock_guard<std::mutex> lk(kmtx_);
-        const auto a = asked_carriers_.find(peer);
-        const std::size_t n = a == asked_carriers_.end() ? 0 : a->second.size();
-        return n < kAskedMax ? kAskedMax - n : 0;
+        return asked_.room(peer, now, abandon_s_);
     }
     // An FC_CARRIER of `peer` that answers this node's own request: a body set it asked for, or a carrier.
     enum class CarrierReply : std::uint8_t { None, Solicited, BodySet };
     CarrierReply carrier_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f) {
         {
             std::lock_guard<std::mutex> lk(kmtx_);
-            const auto a = asked_carriers_.find(peer);
-            const auto b = bodyset_asked_.find(peer);
-            if ((a == asked_carriers_.end() || a->second.empty()) && (b == bodyset_asked_.end() || b->second.empty()))
-                return CarrierReply::None;
+            if (asked_.empty(peer) && relay_asked_.empty(peer)) return CarrierReply::None;
         }
         CarrierBodyV3 c;
         if (!check_fc_carrier(f, chain_id_, buffers_).ok()
@@ -2922,10 +3074,10 @@ private:
             return CarrierReply::None;
         const Hash32 id = receipt_id(c.own);
         std::lock_guard<std::mutex> lk(kmtx_);
-        if (const auto b = bodyset_asked_.find(peer); b != bodyset_asked_.end() && b->second.erase(id) != 0)
-            return CarrierReply::BodySet;
-        if (const auto a = asked_carriers_.find(peer); a != asked_carriers_.end() && a->second.erase(id) != 0)
-            return CarrierReply::Solicited;
+        const std::optional<RelayAsk> rk = relay_asked_.take(peer, id);  // the relay record first
+        const bool node_ask = asked_.erase(peer, id);                     // an id in both records leaves both
+        if (rk) return *rk == RelayAsk::BodySet ? CarrierReply::BodySet : CarrierReply::Solicited;
+        if (node_ask) return CarrierReply::Solicited;
         return CarrierReply::None;
     }
     // A walked carrier's body set from `peer`: the parked frames that need it run again.
@@ -3909,8 +4061,8 @@ private:
             hdr_fifo_.erase(p);
             hdr_arrived_.erase(p);
             hdr_at_.erase(p);
-            asked_carriers_.erase(p);
-            bodyset_asked_.erase(p);
+            asked_.forget_peer(p);
+            relay_asked_.forget_peer(p);
         }
         kcv_.notify_all();
     }
@@ -4168,6 +4320,11 @@ private:
             }
             node_->gate_clock(now_ms(), lock_.busy_ms());  // the template gate's delivery clock (E-194)
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
+            {  // the asked record: the ids whose node record ended go (PF-18 (b) narrowed)
+                std::lock_guard<std::mutex> lk(kmtx_);
+                asked_.sweep(node_->clock_now_s(), abandon_s_);
+            }
+            meter_.sweep(static_cast<std::uint64_t>(now_ns()));  // the kept keys full again
             // the lowest frame of a parked chain: its parent, once per P-53, within each peer's asked-carrier record
             node_->reask_parents([this](std::uint64_t p) { return ask_room(p); });
             {  // the wants re-made for an id a join pair waits on (it gave up before): the pairs are tried again
@@ -5064,8 +5221,9 @@ private:
     std::map<std::uint64_t, std::deque<HdrWait>> hdr_fifo_;
     std::map<std::uint64_t, std::uint64_t> hdr_arrived_;  // replies to node requests arrived, not handled yet (kmtx_)
     std::map<std::uint64_t, std::deque<PathbNode::Arrival>> hdr_at_;  // ... their arrivals in link order (kmtx_)
-    std::map<std::uint64_t, std::set<Hash32>> asked_carriers_;  // ids of the node's own FC_GETCARRIER, per peer
-    std::map<std::uint64_t, std::set<Hash32>> bodyset_asked_;   // walked carriers whose body set is asked, per peer
+    AskedRecord asked_{2 * waiting_cap_default()};  // the node's own asks, per peer (kmtx_); attach: 2 x the deferred cap
+    RelayRecord relay_asked_{kAskedMax};  // the relay's own asks, per peer, each with its kind (kmtx_)
+    FrameMeter meter_;                    // the frame meter (its own lock)
     std::uint64_t next_ticket_ = 0;
     JoinPort port_;
 

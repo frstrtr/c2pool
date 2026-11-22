@@ -166,6 +166,11 @@ static std::optional<std::uint32_t> g_relay_ban_seconds; // --relay-ban-seconds 
 static std::uint32_t g_relay_verify_threads = 0;         // --relay-verify-threads N (0 = auto)
 static std::optional<std::uint32_t> g_relay_solicited;   // --relay-solicited-credits N
 static std::size_t   g_relay_parked_max = 0;             // --relay-parked-max N (0 = the relay node's default)
+static std::uint64_t g_relay_frame_rate_x = 0;           // --relay-frame-rate-x N (0 = the relay node's default)
+static std::uint64_t g_relay_frame_burst = 0;            // --relay-frame-burst N (0 = derived)
+static std::uint64_t g_relay_frame_start = 0;            // --relay-frame-start N (0 = derived)
+static std::size_t   g_relay_frame_keys = 0;             // --relay-frame-keys N (0 = derived)
+static std::size_t   g_relay_own_asks_max = 0;           // --relay-own-asks-max N (0 = master's own bound)
 static std::optional<std::uint32_t> g_relay_park_retry_ms;  // --relay-park-retry-ms MS
 static std::optional<std::uint32_t> g_relay_keepalive_ms;   // --relay-keepalive-ms MS
 static std::optional<std::uint32_t> g_relay_silence_ms;     // --relay-silence-timeout-ms MS
@@ -685,6 +690,11 @@ static bool relay_options_of(const XmrNodeConfig& cfg, pb::PathbRelayOptions& ro
     ro.discovery = g_relay_discovery;
     if (g_relay_solicited) ro.solicited_credits = *g_relay_solicited;
     if (g_relay_parked_max) ro.parked_max = g_relay_parked_max;
+    ro.frame_rate_x = g_relay_frame_rate_x;
+    ro.frame_burst = g_relay_frame_burst;
+    ro.frame_start = g_relay_frame_start;
+    ro.frame_keys = g_relay_frame_keys;
+    ro.relay_own_asks_max = g_relay_own_asks_max;
     if (g_relay_park_retry_ms) ro.park_retry_ms = *g_relay_park_retry_ms;
     if (g_relay_keepalive_ms) ro.keepalive_ms = *g_relay_keepalive_ms;
     if (g_relay_silence_ms) ro.silence_timeout_ms = *g_relay_silence_ms;
@@ -2365,6 +2375,8 @@ static void print_help() {
             "  --relay-ban-seconds <s>      address ban\n"
             "  --relay-verify-threads <n>   RandomX verify workers (0 = auto)\n"
             "  --relay-solicited-credits <n>  --relay-parked-max <n>\n"
+            "  --relay-frame-rate-x <n>  --relay-frame-burst <n>  --relay-frame-start <n>  --relay-frame-keys <n>\n"
+            "  --relay-own-asks-max <n>\n"
             "  --relay-park-retry-ms <ms>   a parked job's wait before its next try (default 500; 100 .. 2000)\n"
             "  --relay-keepalive-ms <ms>    PING interval (default 5000; 0 = off)\n"
             "  --relay-silence-timeout-ms <ms>  drop a silent link (default 25000; 0 = never)\n"
@@ -2577,6 +2589,11 @@ int main(int argc, char** argv) {
             else if (a == "--relay-verify-threads") g_relay_verify_threads = u32();
             else if (a == "--relay-solicited-credits") g_relay_solicited = u32();
             else if (a == "--relay-parked-max") g_relay_parked_max = static_cast<std::size_t>(u64());
+            else if (a == "--relay-frame-rate-x") g_relay_frame_rate_x = u64();
+            else if (a == "--relay-frame-burst") g_relay_frame_burst = u64();
+            else if (a == "--relay-frame-start") g_relay_frame_start = u64();
+            else if (a == "--relay-frame-keys") g_relay_frame_keys = static_cast<std::size_t>(u64());
+            else if (a == "--relay-own-asks-max") g_relay_own_asks_max = static_cast<std::size_t>(u64());
             else if (a == "--relay-park-retry-ms") {
                 g_relay_park_retry_ms = u32();
                 if (*g_relay_park_retry_ms < pb::kParkRetryMsMin || *g_relay_park_retry_ms > pb::kParkRetryMsMax)

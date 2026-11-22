@@ -113,6 +113,7 @@
 #include "impl/xmr/pathb/pathb_relay_wire.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
 
+#include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"  // page_want
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_select.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_timers.hpp"
@@ -173,6 +174,8 @@ struct PathbNodeIo {
     std::function<void(const std::vector<std::uint8_t>& frame, std::optional<std::uint64_t> except)> flood;
     // FB_GETCTX of a Monero block from any peer into the follower within the timeout (a join attempt's context)
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
+    std::function<std::size_t(std::uint64_t peer)> ask_room;
 };
 
 // RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
@@ -1010,6 +1013,9 @@ public:
     std::uint64_t parent_asks() const noexcept { return parent_asks_; }
     // ... of them sent by reask_parents.
     std::uint64_t parent_reasks() const noexcept { return parent_reasks_; }
+    // The latest time given to tick or on_headers (s); the ids the header pages asked, not placed yet.
+    std::uint64_t clock_now_s() const noexcept { return clock_s_; }
+    std::size_t bodies_asked_count() const noexcept { return bodies_asked_.size(); }
     // The relay's maintenance tick, after tick(now_s): the lowest frame of a parked chain (its parent neither held nor
     // parked) has FC_GETCARRIER(parent) sent while that parent is missing, once it was not asked within P-53 (an ask
     // lost or not served, an ancestor the deferred store evicted), whether or not the best tip moves, while headers first
@@ -2166,19 +2172,19 @@ public:
                 a = tree_->find(a->first) != nullptr || now_s >= a->second + cfg_.abandon_timeout_s ? bodies_asked_.erase(a)
                                                                                                    : std::next(a);
             const std::uint64_t used = deferred_.size() + bodies_asked_.size();
-            std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
-            std::vector<Hash32> want;
+            const std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
+            // the asked record's room for that server: a hard limit (park-fix W-3 as extended)
+            const std::uint64_t rec = io_.ask_room ? io_.ask_room(peer) : std::numeric_limits<std::uint64_t>::max();
             // F deep when fixed (the ids above it not kept) and not deep now (the base dropped): the win stands; the
             // last id is named, the catch-up's next round pages the rest
             const std::vector<Hash32> named = fo.keep_above ? std::vector<Hash32>{} : std::vector<Hash32>{fo.last};
-            for (const Hash32& id : fo.keep_above ? fo.above : named) {
-                if (room == 0 && !want.empty()) break;
-                if (tree_->find(id) != nullptr || tree_->is_waiting(id)) continue;
-                want.push_back(id);
-                bodies_asked_[id] = now_s;
-                if (room > 0) --room;
-            }
-            out.fetch_last = want.empty() ? fo.last : want.back();
+            const PageWant pw = page_want(fo.keep_above ? fo.above : named, room, rec, [&](const Hash32& id) {
+                return tree_->find(id) != nullptr || tree_->is_waiting(id);
+            });
+            const std::vector<Hash32>& want = pw.want;
+            for (const Hash32& id : want) bodies_asked_[id] = now_s;  // only the ids sent
+            // no record room: no id asked and no page in flight (the catch-up asks the headers again)
+            out.fetch_last = !want.empty() ? want.back() : (pw.record_full ? Hash32{} : fo.last);
             const std::size_t per = static_cast<std::size_t>(max_receipts_per_frame(cfg_.p.r_max));
             for (std::size_t i = 0; i < want.size(); i += per) {
                 GetCarrier q;
@@ -3480,7 +3486,7 @@ private:
         // FC_GETCARRIER(parent) for a frame parked now (a copy held already asks nothing), whose parent is neither held,
         // nor parked, nor asked within P-53, while headers first is not live
         if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer && stored && !headers_first_live()
-            && parent_ask_due(r.fetch)) {
+            && (!io_.ask_room || io_.ask_room(peer) > 0) && parent_ask_due(r.fetch)) {  // the room before the record
             GetCarrier q;
             q.chain_id = cfg_.identity.chain_id;
             q.ids = {r.fetch};
