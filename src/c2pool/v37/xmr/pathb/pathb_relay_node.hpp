@@ -738,18 +738,23 @@ public:
             return;
         }
         std::uint64_t src = 0;
+        bool had = false;
         {
             std::lock_guard<std::mutex> lk(pmtx_);
             const auto it = peers_.find(p);
-            if (it != peers_.end()) src = it->second.src;
-            peers_.erase(p);
+            if (it != peers_.end()) {  // the record's remover counts the link down (and releases its source below)
+                src = it->second.src;
+                had = true;
+                peers_.erase(it);
+                meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+            }
             up_done_.erase(p);
         }
         {
             std::lock_guard<std::mutex> lk(nkmtx_);
             fold_wait_.erase(p);
         }
-        on_peer_down(p, src != 0 ? src : p);
+        on_peer_down(p, had ? src : p, had);
     }
 
     // ---- manual mode (o_.threads false; the KATs) ----
@@ -1794,9 +1799,14 @@ private:
         }
         if (test_up_mid_) test_up_mid_(p);  // KATs: a down event between this record and the link test below
         if (!links_.has_peer(p)) {  // the link ended: its down event ran already, or none follows
-            std::lock_guard<std::mutex> lk(pmtx_);
-            // the record's remover counts the link down: a down event that ran meanwhile removed it and did so
-            if (peers_.erase(p) != 0) meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
+            bool had = false;
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                // the record's remover counts the link down: a down event that ran meanwhile removed it and did so
+                had = peers_.erase(p) != 0;
+                if (had) meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
+            }
+            if (had) release_src_(akey != 0 ? akey : p);
             return;
         }
         if (over) {
@@ -1806,16 +1816,21 @@ private:
         }
         post([this, p] { send_our_hello(p); });
     }
-    void on_peer_down(std::uint64_t p, std::uint64_t src) {
-        meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+    // A removed record's source: its budget state forgotten (a link id) or released (an address key's last link).
+    void release_src_(std::uint64_t src) {
+        const bool addr = ::c2pool::v37n::net::is_addr_key(src);
+        const bool last = !addr || links_.conns_from(src) == 0;
+        std::lock_guard<std::mutex> lk(vmtx_);
+        if (!addr)
+            dos_.forget(src);
+        else if (last)
+            dos_.release(src, now_ns());
+    }
+    // `had`: this down event removed the peer's record (the meter counted the link down there).
+    void on_peer_down(std::uint64_t p, std::uint64_t src, bool had) {
+        if (had) release_src_(src);
         {
-            const bool addr = ::c2pool::v37n::net::is_addr_key(src);
-            const bool last = !addr || links_.conns_from(src) == 0;
             std::lock_guard<std::mutex> lk(vmtx_);
-            if (!addr)
-                dos_.forget(src);
-            else if (last)
-                dos_.release(src, now_ns());
             strikes_by_peer_.erase(p);
             valid_.erase(p);
             claim_budget_.forget(p);
@@ -4196,8 +4211,18 @@ private:
                 links_.disconnect(p);
                 continue;
             }
-            std::lock_guard<std::mutex> lk(pmtx_);
-            peers_.erase(p);
+            // the link's drop is in flight (the transport removed it before its down event): this remover counts the
+            // link down and releases its source; the down event that follows finds no record
+            std::uint64_t src = 0;
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                const auto it = peers_.find(p);
+                if (it == peers_.end()) continue;
+                src = it->second.src;
+                peers_.erase(it);
+                meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+            }
+            release_src_(src);
         }
     }
     std::set<std::string> linked_keys() const {

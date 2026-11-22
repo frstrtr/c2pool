@@ -208,13 +208,9 @@ private:
 };
 
 // ---- the asked record (the node's own asks) ----
-// Each id keeps the node's last ask time (to any peer) and the peers whose record holds it; one expiry index of (time,
-// id) holds the oldest first. A call that reads the node's time drops the ended ids first, each once, from every peer
-// that holds it, so a peer's set holds live ids only and its size is its live count: room O(1) after that drop; record
-// O(log T) per id (T ids held, T <= P a); an ended id O(log T + p log a) for the p peers that hold it; memory one set
-// entry per (peer, id) and one map entry and one index entry per id. An id's holders' list keeps fewer than
-// kHoldersRelease x its holders' slots at every exit (released when a quarter full or less), so a (peer, id) entry
-// costs at most 80 + 112 + 80 + 32 = 304 B (the most at one holder: 3 slots, one 32 B chunk).
+// Per peer its live ids; per id its last ask time and its holders; an expiry index, the oldest first; the ended ids
+// dropped first by every call that reads the node's time. An id's holders' list keeps fewer than kHoldersRelease x its
+// holders' slots. At most 304 B per (peer, id) entry.
 class AskedRecord {
 public:
     explicit AskedRecord(std::size_t max) : max_(max) {}
@@ -245,6 +241,7 @@ public:
     // A frame the link did not take: the ids that call added go.
     void unrecord(std::uint64_t peer, const std::vector<Hash32>& added) {
         for (const Hash32& id : added) (void)remove_(peer, id);
+        if (const auto it = per_.find(peer); it != per_.end() && it->second.empty()) per_.erase(it);  // no empty slot
     }
     // The asks `peer` may take now.
     std::size_t room(std::uint64_t peer, std::uint64_t now, std::uint64_t life) {
@@ -289,11 +286,9 @@ public:
         const auto it = ids_.find(id);
         return it == ids_.end() ? 0 : it->second.peers.capacity();
     }
-    // The release point of a holders' list: DERIVED from the growth factor g = 2 of libstdc++'s vector (a full list
-    // grows to size + max(size, 1), bits/stl_vector.h:1896-1903 via bits/vector.tcc:455), as g x g = 4. After a release
-    // to its size s the list grows to 2 s, and the next release needs at most s / 2 holders, so releases cannot thrash
-    // (O(1) amortised per removal); after a growth the capacity is at most 2 x size and after a removal below 4 x size.
+    // A holders' list is released when its holders are at most 1 / kHoldersRelease of its capacity.
     static constexpr std::size_t kHoldersRelease = 4;
+    std::size_t slots() const { return per_.size(); }  // KATs: the per-peer slots held
 
 private:
     struct Entry {
@@ -327,8 +322,7 @@ private:
             ends_.erase({it->second.t, id});
             ids_.erase(it);
         } else if (ps.size() * kHoldersRelease <= ps.capacity()) {
-            // a copy holds exactly its size (bits/stl_vector.h:601-609): the spare slots released
-            std::vector<std::uint64_t>(ps).swap(ps);
+            std::vector<std::uint64_t>(ps).swap(ps);  // the spare slots released
         }
     }
     std::size_t max_;

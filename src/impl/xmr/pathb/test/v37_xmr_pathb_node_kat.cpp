@@ -18885,6 +18885,25 @@ void fvrecords() {
               "after its end, the first peer's entry is gone and its room is free; a refused send removes only the ids that "
               "call added");
     }
+    // N-2: an ask recorded for a forgotten peer (its link gone) and taken back at the refused send leaves no per-peer
+    // slot; a live peer's slot with other ids stays
+    {
+        pb::AskedRecord a(8);
+        (void)a.record(5, {fv_id(900)}, 0, 0, 11);
+        a.forget_peer(5);
+        const std::size_t s0 = a.slots();
+        const std::vector<pb::Hash32> added = a.record(5, {fv_id(901)}, 1, 1, 11);
+        a.unrecord(5, added);
+        const std::size_t s1 = a.slots();
+        (void)a.record(6, {fv_id(902)}, 1, 1, 11);
+        const std::vector<pb::Hash32> more = a.record(6, {fv_id(903)}, 1, 1, 11);
+        a.unrecord(6, more);
+        std::printf("  fvrecords N-2: slots after the forget %zu, after the refused ask %zu; a live peer's slot kept %zu\n",
+                    s0, s1, a.slots());
+        check(s0 == 0 && added.size() == 1 && s1 == 0 && a.ids() == 1 && a.slots() == 1 && a.holds(6, fv_id(902)),
+              "N-2 fvrecords: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live "
+              "peer's slot with other ids stays");
+    }
     // S-1: an id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
     // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
     // last one (released at a quarter full; libstdc++ doubles a full list)
@@ -19111,6 +19130,44 @@ void fvcharge() {
         check(before == 1 && fired && after == 1 && g.v.links->has_peer(pm),
               "N-3 fvcharge: a down event between a link's up record and its link test counts one link down; the other "
               "link of that address key stays counted live");
+    }
+    // S-L1: a link with no HELLO whose drop is in flight (the transport removed it, its down event not fired yet):
+    // whichever remover takes the peer's record, the hello-timeout tick or the down event, counts the address key down
+    // and releases its budget state, once; the other then finds no record. Both orders.
+    for (const bool timeout_first : {true, false}) {
+        FvRig g;
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 11;
+        g.v.links->keys[g.l.node] = key;
+        g.w.connect(g.l.node, g.v.node);  // V's up event: the record, the key's link counted; no wire step: no HELLO
+        const std::uint64_t pl = g.at_v(g.l);
+        (void)g.rv().test_src_tokens(key);  // the key's budget state: a full bucket, no score
+        const std::uint32_t live0 = g.rv().frame_live(key);
+        const bool known0 = g.rv().test_src_known(key);
+        const std::uint64_t to0 = g.rv().stats().hello_timeout.load();
+        g.v.links->live.erase(pl);  // the transport removed the link; its down event has not fired
+        const auto down = [&] {
+            g.v.links->event(pl, false);
+            g.rv().pump();
+        };
+        const auto timeout = [&] {
+            g.h.now += 11;  // past hello_timeout_ms (10 s)
+            g.rv().tick();
+        };
+        if (timeout_first) timeout(); else down();
+        const std::uint32_t live1 = g.rv().frame_live(key);
+        const bool known1 = g.rv().test_src_known(key);
+        if (timeout_first) down(); else timeout();
+        const std::uint32_t live2 = g.rv().frame_live(key);
+        const bool known2 = g.rv().test_src_known(key);
+        const std::uint64_t timeouts = g.rv().stats().hello_timeout.load() - to0;
+        const std::string tag = timeout_first ? "S-L1 fvcharge (timeout first)" : "S-L1 fvcharge (down first)";
+        std::printf("  %s: the key's live links %u, %u, %u; its budget state known %d, %d, %d; timeouts %llu\n",
+                    tag.c_str(), live0, live1, live2, known0 ? 1 : 0, known1 ? 1 : 0, known2 ? 1 : 0,
+                    (unsigned long long)timeouts);
+        check(live0 == 1 && live1 == 0 && live2 == 0,
+              tag + ": the record's remover counts the address key down once (1, then 0, then 0)");
+        check(known0 && !known1 && !known2, tag + ": the record's remover releases the address key's budget state once");
+        check(timeouts == (timeout_first ? 1u : 0u), tag + ": a hello timeout counted only for a record held at the tick");
     }
     // K-V3 and K-V5: an address key's bucket survives a reconnect; a link with no address key is its own key
     for (const bool keyed : {true, false}) {
