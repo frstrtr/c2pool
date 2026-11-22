@@ -83,6 +83,12 @@ public:
         ++e.live;
     }
     // A link of key `k` went down: at its last link the key is kept, or dropped when its bucket is full.
+    // KATs: the links counted live on `k`.
+    std::uint32_t live_links(std::uint64_t k) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = m_.find(k);
+        return it == m_.end() ? 0 : it->second.live;
+    }
     void link_down(std::uint64_t k, std::uint64_t now_ns) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = m_.find(k);
@@ -206,7 +212,9 @@ private:
 // id) holds the oldest first. A call that reads the node's time drops the ended ids first, each once, from every peer
 // that holds it, so a peer's set holds live ids only and its size is its live count: room O(1) after that drop; record
 // O(log T) per id (T ids held, T <= P a); an ended id O(log T + p log a) for the p peers that hold it; memory one set
-// entry per (peer, id) and one map entry and one index entry per id.
+// entry per (peer, id) and one map entry and one index entry per id. An id's holders' list keeps fewer than
+// kHoldersRelease x its holders' slots at every exit (released when a quarter full or less), so a (peer, id) entry
+// costs at most 80 + 112 + 80 + 32 = 304 B (the most at one holder: 3 slots, one 32 B chunk).
 class AskedRecord {
 public:
     explicit AskedRecord(std::size_t max) : max_(max) {}
@@ -272,6 +280,20 @@ public:
     }
     std::uint64_t over() const { return over_; }
     std::size_t ids() const { return ids_.size(); }  // the ids held, each once (KATs)
+    // KATs: an id's holders and its holders' list's capacity (0: the id not held).
+    std::size_t holders(const Hash32& id) const {
+        const auto it = ids_.find(id);
+        return it == ids_.end() ? 0 : it->second.peers.size();
+    }
+    std::size_t holders_capacity(const Hash32& id) const {
+        const auto it = ids_.find(id);
+        return it == ids_.end() ? 0 : it->second.peers.capacity();
+    }
+    // The release point of a holders' list: DERIVED from the growth factor g = 2 of libstdc++'s vector (a full list
+    // grows to size + max(size, 1), bits/stl_vector.h:1896-1903 via bits/vector.tcc:455), as g x g = 4. After a release
+    // to its size s the list grows to 2 s, and the next release needs at most s / 2 holders, so releases cannot thrash
+    // (O(1) amortised per removal); after a growth the capacity is at most 2 x size and after a removal below 4 x size.
+    static constexpr std::size_t kHoldersRelease = 4;
 
 private:
     struct Entry {
@@ -304,6 +326,9 @@ private:
         if (ps.empty()) {
             ends_.erase({it->second.t, id});
             ids_.erase(it);
+        } else if (ps.size() * kHoldersRelease <= ps.capacity()) {
+            // a copy holds exactly its size (bits/stl_vector.h:601-609): the spare slots released
+            std::vector<std::uint64_t>(ps).swap(ps);
         }
     }
     std::size_t max_;

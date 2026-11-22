@@ -1031,6 +1031,8 @@ public:
         return meter_.level(key, static_cast<std::uint64_t>(now_ns()));
     }
     std::size_t frame_keys() const { return meter_.keys(); }
+    std::uint32_t frame_live(std::uint64_t key) const { return meter_.live_links(key); }
+    void set_test_up_mid(std::function<void(std::uint64_t)> f) { test_up_mid_ = std::move(f); }
     // KATs: a node ask of `ids` to `peer` (through node_send); the relay's own asks; the class of a carrier frame of
     // `peer` (0 none, 1 solicited, 2 body set); the asked record's room for `peer`; a parked receipt's asks (`key`,
     // parked on `m` and `fetch` as the relay parks a receipt job, then its asks: the same path a run of it takes).
@@ -1790,10 +1792,11 @@ private:
                 over = n_in > o_.max_inbound;
             }
         }
-        if (!links_.has_peer(p)) {  // the link ended before this ran: no down event follows
+        if (test_up_mid_) test_up_mid_(p);  // KATs: a down event between this record and the link test below
+        if (!links_.has_peer(p)) {  // the link ended: its down event ran already, or none follows
             std::lock_guard<std::mutex> lk(pmtx_);
-            peers_.erase(p);
-            meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
+            // the record's remover counts the link down: a down event that ran meanwhile removed it and did so
+            if (peers_.erase(p) != 0) meter_.link_down(akey != 0 ? akey : p, static_cast<std::uint64_t>(now_ns()));
             return;
         }
         if (over) {
@@ -5224,6 +5227,7 @@ private:
     AskedRecord asked_{2 * waiting_cap_default()};  // the node's own asks, per peer (kmtx_); attach: 2 x the deferred cap
     RelayRecord relay_asked_{kAskedMax};  // the relay's own asks, per peer, each with its kind (kmtx_)
     FrameMeter meter_;                    // the frame meter (its own lock)
+    std::function<void(std::uint64_t)> test_up_mid_;  // KATs only (manual mode): see on_peer_up
     std::uint64_t next_ticket_ = 0;
     JoinPort port_;
 

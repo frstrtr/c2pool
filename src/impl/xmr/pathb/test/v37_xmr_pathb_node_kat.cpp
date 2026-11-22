@@ -18808,8 +18808,8 @@ void fvmeter() {
             for (int i = 0; i < 34; ++i) two += m.take(7, t0 + s * kNs) ? 0 : 1;
         }
         m.link_up(8, 0);
-        while (m.take(8, 0)) {
-        }
+        bool spent = false;  // the key spent by a refusal within burst + 1 takes (N-4: a bound, not a wait)
+        for (std::uint64_t i = 0; i <= static_cast<std::uint64_t>(d.burst) && !spent; ++i) spent = !m.take(8, 0);
         std::uint64_t spent_ok = 0, spent_drop = 0;
         for (std::uint64_t s = 1; s <= 20; ++s)
             for (int i = 0; i < 6; ++i) (m.take(8, s * kNs) ? spent_ok : spent_drop) += 1;
@@ -18817,7 +18817,7 @@ void fvmeter() {
                     "%llu dropped\n",
                     (unsigned long long)one, (unsigned long long)two, (unsigned long long)spent_ok,
                     (unsigned long long)spent_drop);
-        check(one == 0 && two == 0 && spent_drop > 0 && spent_ok <= static_cast<std::uint64_t>(d.rate * 20.0) + 1,
+        check(spent && one == 0 && two == 0 && spent_drop > 0 && spent_ok <= static_cast<std::uint64_t>(d.rate * 20.0) + 1,
               "K-V8 fvmeter: a fixed trace from a stated level: one and two live streams pass on a full key; on a spent "
               "key frames above 5.1 /s are dropped and counted until the level rebuilds");
     }
@@ -18884,6 +18884,31 @@ void fvrecords() {
               "K-V12 fvrecords: an id asked again of another peer inside its time keeps the first peer's entry; asked again "
               "after its end, the first peer's entry is gone and its room is free; a refused send removes only the ids that "
               "call added");
+    }
+    // S-1: an id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
+    // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
+    // last one (released at a quarter full; libstdc++ doubles a full list)
+    {
+        pb::AskedRecord a(4);
+        const pb::Hash32 x = fv_id(777);
+        for (std::uint64_t p = 1; p <= 113; ++p) (void)a.record(p, {x}, 0, 0, 11);
+        const std::size_t cap0 = a.holders_capacity(x);
+        bool bound = a.holders(x) == 113 && cap0 >= 113;
+        std::size_t worst = 0;  // the most slots per holder seen
+        for (std::uint64_t p = 1; p <= 112; ++p) {
+            if (p % 3 == 0) (void)a.erase(p, x);
+            else if (p % 3 == 1) a.unrecord(p, {x});
+            else a.forget_peer(p);
+            const std::size_t h = a.holders(x), c = a.holders_capacity(x);
+            bound = bound && h == 113 - p && c < pb::AskedRecord::kHoldersRelease * h;
+            worst = std::max(worst, h == 0 ? 0 : (c + h - 1) / h);
+        }
+        std::printf("  fvrecords S-1: 113 holders, list capacity %zu; after 112 left: %zu holder, capacity %zu; at most %zu "
+                    "slots per holder on the way\n",
+                    cap0, a.holders(x), a.holders_capacity(x), worst);
+        check(bound && a.holders(x) == 1 && a.holders_capacity(x) < pb::AskedRecord::kHoldersRelease && a.holds(113, x),
+              "S-1 fvrecords: an id's holders' list keeps fewer than 4 x its holders' slots at every exit (a reply, a "
+              "refused send, a link's down); the last holder keeps at most 3");
     }
     // K-V15 on the relay record: 256, master's clear at a NEW id, a repeated id neither counts nor clears, kinds kept
     {
@@ -19058,6 +19083,34 @@ void fvcharge() {
               "K-V1 fvcharge: unsolicited FC_CARRIER and FB_RECEIPTS frames are charged one unit per wire frame (a 17-body "
               "frame one unit); over the bucket dropped and counted; another key unaffected");
         check(exempt, "K-V2 fvcharge: a reply to the node's own ask is not charged");
+    }
+    // N-3: a link's down event that runs between its up's record and the up's link test: one link_down, not two; the
+    // other link of the same address key stays counted live
+    {
+        FvRig g(nullptr, true);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 9;
+        g.v.links->keys[g.l.node] = key;
+        g.v.links->keys[g.m.node] = key;
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.w.id(g.v.node, g.l.node), pm = g.w.id(g.v.node, g.m.node);
+        const std::uint32_t before = g.rv().frame_live(key);
+        bool fired = false;
+        g.rv().set_test_up_mid([&](std::uint64_t p) {
+            if (p != pl || fired) return;
+            fired = true;
+            g.v.links->disconnect(p);  // the down event runs at once (the link's reader thread, in production)
+        });
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        g.rv().set_test_up_mid(nullptr);
+        const std::uint32_t after = g.rv().frame_live(key);
+        std::printf("  fvcharge N-3: live links on the key %u before; the down ran inside the up %d; after %u (M's link "
+                    "up %d)\n",
+                    before, fired ? 1 : 0, after, g.v.links->has_peer(pm) ? 1 : 0);
+        check(before == 1 && fired && after == 1 && g.v.links->has_peer(pm),
+              "N-3 fvcharge: a down event between a link's up record and its link test counts one link down; the other "
+              "link of that address key stays counted live");
     }
     // K-V3 and K-V5: an address key's bucket survives a reconnect; a link with no address key is its own key
     for (const bool keyed : {true, false}) {
