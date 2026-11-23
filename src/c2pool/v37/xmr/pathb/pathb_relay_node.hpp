@@ -949,7 +949,7 @@ public:
     }
     // KATs: the join gate (the next attempt allowed now).
     bool join_gate_open() const { return now_ms() >= join_not_before_ms_.load(); }
-    // The catch-up comparisons stopped on a seed not keyed (one per link).
+    // KATs: the catch-up comparisons stopped on a seed not keyed (one per link).
     std::size_t fold_waits() {
         std::lock_guard<std::mutex> lk(nkmtx_);
         return fold_wait_.size();
@@ -2279,7 +2279,7 @@ private:
     }
     // Into the verify queue: every job held for any seed. A seed in key_failed_ (its keying failed since the last tip
     // event) that is not keyed now counts one for each of its jobs; a job at kSeedKeyFailsMax is dropped (`expired`;
-    // no strike, no ban: it holds no token). key_failed_ is cleared.
+    // no strike, no ban). key_failed_ is cleared.
     std::size_t release_all_seed_held_locked(std::size_t& expired) {
         std::size_t n = 0;
         for (auto& [s, dq] : seed_held_) {
@@ -2302,7 +2302,7 @@ private:
         return n;
     }
     // Into the verify queue: every job held for `seed`, in order; then one pass over the sources' lists takes out the
-    // entries of `seed` (a source left with none is erased): O(log D + n + S), the steps counted.
+    // entries of `seed` (a source left with none is erased); its steps counted in seed_release_steps.
     std::size_t release_seed_held_locked(const Hash32& seed) {
         const auto s = seed_held_.find(seed);
         if (s == seed_held_.end()) return 0;

@@ -15751,25 +15751,24 @@ KatNet& with_br2(KatNet& n) {
 }
 
 // The pumping legs' bounds: at most `steps` FakeWire deliveries and `reads` residency reads in the leg (UINT64_MAX:
-// none), each the leg's count on a clean run of this build (manual mode: the same on every run), as the leg's
-// "steps ... residency reads ..." line prints it (v37_xmr_pathb_node_kat <section>).
+// none).
 struct LegBound {
     std::uint64_t steps = UINT64_MAX;
     std::uint64_t reads = UINT64_MAX;
 };
-constexpr LegBound kBoundKeyerFailB{186, 5};  // v37_xmr_pathb_node_kat keyerfail
-constexpr LegBound kBoundSeedFailEnd{190, 20};  // v37_xmr_pathb_node_kat seedfailend
-constexpr LegBound kBoundSeedCarryA{186, 9};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryD{186, 4};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryE{189, 9};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryF1{186, 2};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryF2{186, 4};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryF2C{186, 4};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryF2U{186, 2};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryG1{187, 5};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedCarryG2{187, 3};  // v37_xmr_pathb_node_kat seedcarry
-constexpr LegBound kBoundSeedHeldRelease{0, UINT64_MAX};  // v37_xmr_pathb_node_kat seedheldrelease, no residency callback
-constexpr LegBound kBoundFoldWaitGone{180, 2};  // v37_xmr_pathb_node_kat foldwaitgone
+constexpr LegBound kBoundKeyerFailB{186, 5};
+constexpr LegBound kBoundSeedFailEnd{190, 20};
+constexpr LegBound kBoundSeedCarryA{186, 9};
+constexpr LegBound kBoundSeedCarryD{186, 4};
+constexpr LegBound kBoundSeedCarryE{189, 9};
+constexpr LegBound kBoundSeedCarryF1{186, 2};
+constexpr LegBound kBoundSeedCarryF2{186, 4};
+constexpr LegBound kBoundSeedCarryF2C{186, 4};
+constexpr LegBound kBoundSeedCarryF2U{186, 2};
+constexpr LegBound kBoundSeedCarryG1{187, 5};
+constexpr LegBound kBoundSeedCarryG2{187, 3};
+constexpr LegBound kBoundSeedHeldRelease{0, UINT64_MAX};
+constexpr LegBound kBoundFoldWaitGone{180, 2};
 
 std::string bound_text(std::uint64_t b) { return b == UINT64_MAX ? std::string("none") : std::to_string(b); }
 
@@ -16158,8 +16157,9 @@ void keyerorder() {
 // count travels with the job, its ticket and its parked frame. On GkRig (V holds L's job for branch 2's seed).
 //   seedfailend      (a) the keying failing: the first counted tip event releases the job (asked again, held), the
 //                    second drops it: none held, no strike, no ban, its source's tokens not reduced, inbound idle;
-//                    (b) the keying healed: L's frame offered again is placed; (c) a later job on the same seed, its
-//                    builds replaced for 2 events (no failure): kept, placed at the third; (d) a job at 1, its retry
+//                    (b) the keying healed: L's frame offered again is placed; (c) a later job on the same seed, whose
+//                    keying failed in (a) (the tip events since cleared that record), its builds replaced for 2 events
+//                    (no failure): kept, placed at the third; (d) a job at 1, its retry
 //                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
 //                    retry queued and not pumped across the next event: not counted, held; pumped: placed
 //   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
@@ -16217,7 +16217,9 @@ void seedfailend() {
         g.w.run();
         return ok;
     };
-    // (c) the seed not resident; every build replaced for 2 events; kept at the third
+    // (c) the seed not resident; every build replaced for 2 events; kept at the third. The seed's keying failed twice in
+    // (a) on this relay: the tip events since cleared that record, so no event here counts
+    const std::uint64_t e0_c = g.expired();
     g.V.eng.drop(g.seed);
     g.V.eng.forget = -1;
     const bool mined_c = next(9210);
@@ -16232,8 +16234,9 @@ void seedfailend() {
     g.event();
     (void)K.pump();
     g.w.run();
-    const bool placed_c = mined_c && kept_c && g.same() && rv.seed_held() == 0 && g.expired() == 1;
+    const bool placed_c = mined_c && kept_c && g.same() && rv.seed_held() == 0 && g.expired() == e0_c;
     // (d) a job at 1, its retry failed, the seed keyed with no callback before the event
+    const std::uint64_t e0_d = g.expired();
     g.V.eng.drop(g.seed);
     const bool mined_d = next(9220);
     g.event();
@@ -16241,14 +16244,15 @@ void seedfailend() {
     (void)K.pump();
     g.w.run();
     g.event();
-    const bool at1_d = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == 1;
+    const bool at1_d = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == e0_d;
     (void)K.pump();
     g.w.run();
     g.V.eng.failing(false);
     g.V.eng.add(g.seed);
     g.event();
-    const bool placed_d = mined_d && at1_d && g.same() && rv.seed_held() == 0 && g.expired() == 1;
+    const bool placed_d = mined_d && at1_d && g.same() && rv.seed_held() == 0 && g.expired() == e0_d;
     // (e) a job at 1, its retry queued and not pumped across the next event
+    const std::uint64_t e0_e = g.expired();
     g.V.eng.drop(g.seed);
     const bool mined_e = next(9230);
     const bool held_e = rv.seed_held(g.seed) == 1 && K.queued() == 1;
@@ -16257,19 +16261,20 @@ void seedfailend() {
     g.w.run();
     g.V.eng.failing(false);
     g.event();
-    const bool at1_e = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == 1;
+    const bool at1_e = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == e0_e;
     g.event();
-    const bool kept_e = rv.seed_held(g.seed) == 1 && g.expired() == 1;
+    const bool kept_e = rv.seed_held(g.seed) == 1 && g.expired() == e0_e;
     (void)K.pump();
     g.w.run();
     const bool placed_e = mined_e && held_e && at1_e && kept_e && g.same() && rv.seed_held() == 0;
     std::printf("  seedfailend: setup %d; (a) first %d, second %d (held %zu, dropped %llu, strikes %llu, bans %llu, tokens "
-                "%.1f -> %.1f, idle %d); (b) %d; (c) kept %d, placed %d; (d) at 1 %d, placed %d; (e) at 1 %d, kept %d, "
-                "placed %d\n",
+                "%.1f -> %.1f, idle %d); (b) %d; (c) mined %d, kept %d, placed %d; (d) mined %d, at 1 %d, placed %d; (e) "
+                "mined %d, held %d, at 1 %d, kept %d, placed %d\n",
                 setup ? 1 : 0, first ? 1 : 0, second ? 1 : 0, rv.seed_held(), (unsigned long long)g.expired(),
                 (unsigned long long)rv.strikes_of(pl), (unsigned long long)rv.stats().bans.load(), tok0, tok1,
-                idle ? 1 : 0, healed ? 1 : 0, kept_c ? 1 : 0, placed_c ? 1 : 0, at1_d ? 1 : 0, placed_d ? 1 : 0,
-                at1_e ? 1 : 0, kept_e ? 1 : 0, placed_e ? 1 : 0);
+                idle ? 1 : 0, healed ? 1 : 0, mined_c ? 1 : 0, kept_c ? 1 : 0, placed_c ? 1 : 0, mined_d ? 1 : 0,
+                at1_d ? 1 : 0, placed_d ? 1 : 0, mined_e ? 1 : 0, held_e ? 1 : 0, at1_e ? 1 : 0, kept_e ? 1 : 0,
+                placed_e ? 1 : 0);
     check(setup && first, "seedfailend (a): the first tip event with the keying failed releases the job: asked again, held");
     check(second, "seedfailend (a): the second drops it: none held, no strike, no ban, its source's tokens not reduced, "
                   "inbound idle");
