@@ -420,13 +420,13 @@ struct PathbNodeTestAccess {
     static std::uint64_t omissions(PathbNode& n, const AdmitResult& a) { return n.omissions_of(a); }
     // A frame parked through the node's own park as a DEFER of `cause` at `row` (`fetch`: the id it waits on).
     static void park(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, Missing cause, RowId row,
-                     const Hash32& fetch = Hash32{}) {
+                     const Hash32& fetch = Hash32{}, std::uint8_t key_fails = 0) {
         AdmitResult r;
         r.verdict = AdmitVerdict::Defer;
         r.row = row;
         r.missing = cause;
         r.fetch = fetch;
-        n.park(peer, frame, r);
+        n.park(peer, frame, r, false, 0, key_fails);
     }
     static bool amount_held(const PathbNode& n, const Hash32& tip, const Hash32& p_r) {
         return n.amounts_.count(std::make_pair(tip, p_r)) != 0;
@@ -2233,9 +2233,20 @@ struct FakeWire {
         return from + 1 + 100 * (it == epoch.end() ? 0 : it->second);
     }
     static std::size_t node_of(std::uint64_t p) { return static_cast<std::size_t>((p - 1) % 100); }
+    // A leg's bound (UINT64_MAX: none): at most max_steps deliveries; past it the leg records a failure and step()
+    // delivers nothing more (run() returns with frames left).
+    std::uint64_t steps = 0, max_steps = UINT64_MAX;
+    std::string bound_leg;
+    bool over = false;
     // Delivers one frame, then runs what every relay has queued; false: nothing to deliver.
     bool step() {
         if (q.empty()) return false;
+        if (steps >= max_steps) {
+            if (!over) check(false, bound_leg + ": the FakeWire step bound " + std::to_string(max_steps) + " reached");
+            over = true;
+            return false;
+        }
+        ++steps;
         Msg m = std::move(q.front());
         q.pop_front();
         if (edit) edit(m);
@@ -15159,6 +15170,7 @@ struct KatRxEngine final : pb::INodeRxEngine {
     bool any = true, silent = false, fail = false, one_other = false;
     int forget = 0;
     mutable std::function<void()> on_miss_once;  // run once, after a residency query answers "not keyed"
+    std::function<void()> on_hash_miss_once;     // run once, at a hash that answers "not keyed" (before it answers)
     void add(const pb::Hash32& s) {
         std::lock_guard<std::mutex> lk(mu);
         keyed.insert(s);
@@ -15209,14 +15221,19 @@ struct KatRxEngine final : pb::INodeRxEngine {
         return r;
     }
     pb::RxHash hash(const std::vector<std::uint8_t>&, const pb::Hash32& seed, pb::Hash32& pow) override {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!any && keyed.count(seed) == 0) {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (any || keyed.count(seed) != 0) {
+                pow = seed;
+                return pb::RxHash::Hashed;
+            }
             ++not_keyed;
             if (silent) keyed.insert(seed);
-            return pb::RxHash::NotKeyed;
+            hook = std::exchange(on_hash_miss_once, nullptr);
         }
-        pow = seed;
-        return pb::RxHash::Hashed;
+        if (hook) hook();
+        return pb::RxHash::NotKeyed;
     }
     bool key(const pb::Hash32& s) override {
         std::lock_guard<std::mutex> lk(mu);
@@ -15247,6 +15264,22 @@ struct KatRxNode {
     KatRxEngine eng;
     pb::NodeRxIo io;
     std::uint64_t judged = 0, judged_edge = 0;  // PoW words; with branch 2's seed at 3000320
+    // a leg's bound on the relay's residency reads (rx_wire; UINT64_MAX: none): past it a read records a failure and
+    // answers "not keyed"
+    std::atomic<std::uint64_t> res_reads{0};
+    std::uint64_t res_max = UINT64_MAX;
+    std::string res_leg;
+    // run once, inside the judge call that brings `judged` to judge_at (0: none), after its hash
+    std::uint64_t judge_at = 0;
+    std::function<void()> on_judge;
+    bool resident_read(const pb::Hash32& s) {
+        const std::uint64_t n = ++res_reads;
+        if (n > res_max) {
+            if (n == res_max + 1) check(false, res_leg + ": the residency read bound " + std::to_string(res_max) + " passed");
+            return false;
+        }
+        return eng.resident(s);
+    }
 };
 
 // The node's I/O through make_node_rx_io; L: its template P_r on branch 2 from the seed edge; `manual`: the keyer
@@ -15261,6 +15294,10 @@ std::function<void(pb::PathbNodeIo&)> rx_io(KatRxNode& k, const KatNet& net, boo
             const pb::Hash32 s = branch_seed(net.rows, b.prev_id);
             ++k.judged;
             if (s == br2_block(kSeedEdge)) ++k.judged_edge;
+            if (k.judge_at != 0 && k.judged == k.judge_at && k.on_judge) {  // a leg's one-shot step after this hash
+                k.judge_at = 0;
+                std::exchange(k.on_judge, nullptr)();
+            }
             return pow == s;
         };
         k.io = pb::make_node_rx_io(std::move(w));
@@ -15275,7 +15312,7 @@ std::function<void(pb::PathbNodeIo&)> rx_io(KatRxNode& k, const KatNet& net, boo
 
 // The relay wired to the node's keying as main wires it.
 void rx_wire(KatRxNode& k, pb::PathbRelayNode& r) {
-    r.set_seed_resident([&k](const pb::Hash32& s) { return k.eng.resident(s); });
+    r.set_seed_resident([&k](const pb::Hash32& s) { return k.resident_read(s); });
     k.io.keyer->set_on_adopted([&r](const pb::Hash32& s) { r.on_seed_keyed(s); });
     k.io.keyer->set_on_failed([&r](const pb::Hash32& s) { r.on_seed_key_failed(s); });
 }
@@ -15678,9 +15715,9 @@ void seedrace() {
 }
 
 // ---------------------------------------------------------------------------
-// The keyer's guard: at most one successful build per seed per interval between Monero tip events (node_rx_event, the
-// shared function: the rig's rx_event as main runs it); a failed build is not recorded. On the rig's pump (no verify
-// thread) with the keyer in manual mode.
+// The keyer's guard: at most one build per seed per interval between Monero tip events, success or failure
+// (node_rx_event, the shared function: the rig's rx_event as main runs it); a failed build is recorded for its interval.
+// On the rig's pump (no verify thread) with the keyer in manual mode.
 //   keyerpingpong  two non-pinned seeds A and B in the engine's one other slot, the forced order (build A, build B
 //                  replacing A before A's jobs run, A's jobs ask A again): at most 2 builds in the interval, B's jobs
 //                  judged, the keyer idle; the same held jobs over 3 events with every build replaced before a job
@@ -15692,8 +15729,10 @@ void seedrace() {
 //   keyerdigests   a frame of L parked by V's node on a P_r V's index does not hold (rerun_digests); the seed built and
 //                  replaced in the interval; the index holds the P_r again and the parked digest runs again: it
 //                  reaches its request, no build; the next event builds once; placed
-//   keyerfail      a failed build leaves the interval open: a pinned seed (the keyer alone), and V's held job (an
-//                  rx_retry re-run in the same interval asks again, accepted, built, placed); Stats::guarded unchanged
+//   keyerfail      a failed build is recorded for its interval: (a) a pinned seed, the keyer alone, in the first
+//                  interval: 3 requests, one accepted, failed 1, fail_guarded 2; at the next event accepted, built;
+//                  (b) V's held job: an rx_retry re-run in the failure's interval refused, no build; after the event
+//                  asked again, built, placed
 //   keyerorder     the tip step's request for a seed built in the previous interval is accepted (the clear runs first in
 //                  node_rx_event)
 // The pin floor: min(H(L - J) - (F - 1), the open heights' floor), clamped to 1,983 heights below t + 1:
@@ -15709,6 +15748,37 @@ void seedrace() {
 KatNet& with_br2(KatNet& n) {
     add_branch2(n);
     return n;
+}
+
+// The pumping legs' bounds: at most `steps` FakeWire deliveries and `reads` residency reads in the leg (UINT64_MAX:
+// none), each the leg's count on a clean run of this build (manual mode: the same on every run), as the leg's
+// "steps ... residency reads ..." line prints it (v37_xmr_pathb_node_kat <section>).
+struct LegBound {
+    std::uint64_t steps = UINT64_MAX;
+    std::uint64_t reads = UINT64_MAX;
+};
+constexpr LegBound kBoundKeyerFailB{186, 5};  // v37_xmr_pathb_node_kat keyerfail
+constexpr LegBound kBoundSeedFailEnd{190, 20};  // v37_xmr_pathb_node_kat seedfailend
+constexpr LegBound kBoundSeedCarryA{186, 9};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryD{186, 4};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryE{189, 9};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryF1{186, 2};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryF2{186, 4};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryF2C{186, 4};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryF2U{186, 2};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryG1{187, 5};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedCarryG2{187, 3};  // v37_xmr_pathb_node_kat seedcarry
+constexpr LegBound kBoundSeedHeldRelease{0, UINT64_MAX};  // v37_xmr_pathb_node_kat seedheldrelease, no residency callback
+constexpr LegBound kBoundFoldWaitGone{180, 2};  // v37_xmr_pathb_node_kat foldwaitgone
+
+std::string bound_text(std::uint64_t b) { return b == UINT64_MAX ? std::string("none") : std::to_string(b); }
+
+// A leg's counts against its bounds.
+void leg_counts(const std::string& leg, const FakeWire& w, const KatRxNode* V) {
+    std::printf("  %s: steps %llu (bound %s), residency reads %llu (bound %s)\n", leg.c_str(),
+                (unsigned long long)w.steps, bound_text(w.max_steps).c_str(),
+                (unsigned long long)(V != nullptr ? V->res_reads.load() : 0),
+                V != nullptr ? bound_text(V->res_max).c_str() : "none");
 }
 
 // The keyer guard's relay rig: L mines on branch 2; V catches up with every seed keyed; then V keys the main seeds only and L
@@ -15766,6 +15836,29 @@ struct GkRig {
     void event(bool tip_moved = false) {
         rx_event(V, rv(), tip_moved);
         w.run();
+    }
+    // The leg's bounds, set before start(); its counts.
+    std::string leg;
+    void bound(const std::string& name, const LegBound& b) {
+        leg = w.bound_leg = V.res_leg = name;
+        w.max_steps = b.steps;
+        V.res_max = b.reads;
+    }
+    void counts() const { leg_counts(leg, w, &V); }
+    // One request for branch 2's seed and its build pumped with the engine failing (the failure recorded); then the
+    // next tip event.
+    void fail_event() {
+        (void)K().request(seed);
+        V.eng.failing(true);
+        (void)K().pump();
+        w.run();
+        V.eng.failing(false);
+        event();
+    }
+    std::uint64_t expired() { return rv().stats().seed_held_expired.load(); }
+    bool placed(const pb::Hash32& id) {
+        const pb::CarrierNode* n = h[v.node].tree().find(id);
+        return n != nullptr && n->verified;
     }
 };
 
@@ -15975,24 +16068,39 @@ void keyerdigests() {
           "keyerdigests: the next event builds once; placed, no strike, no ban");
 }
 
-// A failed build leaves the interval open.
+// A failed build is recorded for its interval.
 void keyerfail() {
+    // (a) the keyer alone: a pinned seed, the engine failing, the first interval (no event yet); each request after the
+    // previous build ended
     KatRxEngine e;
     const pb::Hash32 P = mon_block(kSeedEdge);
     e.set(false, {});
     e.pins = {{kSeedEdge, P}};
     pb::RxKeyer K(e, true);
     e.failing(true);
-    const bool q1 = K.request(P);
-    const std::size_t b1 = K.pump();
+    constexpr std::uint64_t kAsks = 3;
+    std::uint64_t accepted = 0;
+    for (std::uint64_t i = 0; i < kAsks; ++i) {
+        accepted += K.request(P) ? 1 : 0;
+        (void)K.pump();
+    }
+    const pb::RxKeyer::Stats s = K.stats();
+    const std::size_t q = K.queued();
     e.failing(false);
+    pb::node_rx_event(K, false, nullptr, nullptr, nullptr);
     const bool q2 = K.request(P);
     const std::size_t b2 = K.pump();
-    const pb::RxKeyer::Stats s = K.stats();
-    check(q1 && b1 == 0 && q2 && b2 == 1 && s.failed == 1 && s.built == 1 && s.guarded == 0 && e.has(P),
-          "keyerfail: a pinned seed's failed build: the next request in the same interval accepted and built; "
-          "Stats::guarded unchanged");
+    std::printf("  keyerfail (a): %llu requests in the first interval, the engine failing: accepted %llu, failed %llu, "
+                "fail_guarded %llu, queued %zu; after the event: accepted %d, built %zu, resident %d\n",
+                (unsigned long long)kAsks, (unsigned long long)accepted, (unsigned long long)s.failed,
+                (unsigned long long)s.fail_guarded, q, q2 ? 1 : 0, b2, e.has(P) ? 1 : 0);
+    check(accepted == 1 && s.failed == 1 && s.fail_guarded == kAsks - 1 && q == 0,
+          "keyerfail (a): a pinned seed's failed build in the first interval: the later requests refused (failed 1, "
+          "fail_guarded " + std::to_string(kAsks - 1) + "), none queued");
+    check(q2 && b2 == 1 && e.has(P), "keyerfail (a): at the next event one request accepted, built, resident");
+    // (b) V's held job
     GkRig g;
+    g.bound("keyerfail (b)", kBoundKeyerFailB);
     g.start();
     pb::RxKeyer& KV = g.K();
     pb::PathbRelayNode& rv = g.rv();
@@ -16000,22 +16108,26 @@ void keyerfail() {
     g.V.eng.failing(true);
     const std::size_t f0 = KV.pump();
     g.w.run();
-    g.V.eng.failing(false);
     const pb::RxKeyer::Stats a = KV.stats();
     rv.test_effects({gk_parked(g.frame)}, {}, {}, {});
     g.tick(1);
+    const pb::RxKeyer::Stats b = KV.stats();
+    const bool refused = KV.queued() == 0 && b.fail_guarded > a.fail_guarded && b.built == a.built && b.failed == a.failed;
+    g.V.eng.failing(false);
+    g.event();
     const bool asked = KV.queued() == 1;
     const std::size_t b3 = KV.pump();
     g.w.run();
-    const pb::RxKeyer::Stats b = KV.stats();
-    std::printf("  keyerfail: V: failed builds %llu; the rx_retry re-run asked again %d, built %zu, placed %d; guarded %llu -> "
-                "%llu\n",
-                (unsigned long long)b.failed, asked ? 1 : 0, b3, g.same() ? 1 : 0, (unsigned long long)a.guarded,
-                (unsigned long long)b.guarded);
-    check(setup && f0 == 0 && b.failed == 1 && asked && b3 == 1 && g.same() && b.guarded == a.guarded &&
-                  rv.stats().bans.load() == 0,
-          "keyerfail: V's held job: a failed build leaves the interval open: an rx_retry re-run in the same interval "
-          "asks again, accepted, built, placed");
+    std::printf("  keyerfail (b): V: failed builds %llu; the rx_retry re-run in the interval: queued %zu, fail_guarded "
+                "%llu -> %llu, built +%llu; after the event asked %d, built %zu, placed %d\n",
+                (unsigned long long)a.failed, KV.queued(), (unsigned long long)a.fail_guarded,
+                (unsigned long long)b.fail_guarded, (unsigned long long)(b.built - a.built), asked ? 1 : 0, b3,
+                g.same() ? 1 : 0);
+    check(setup && f0 == 0 && a.failed == 1 && refused,
+          "keyerfail (b): V's held job: an rx_retry re-run in the failure's interval is refused, no build");
+    check(asked && b3 == 1 && g.same() && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "keyerfail (b): after the event asked again, built, placed; no strike, no ban");
+    g.counts();
 }
 
 // The clear runs first in the shared function.
@@ -16038,6 +16150,573 @@ void keyerorder() {
     check(q0 && b0 == 1 && refused && in_step && ev == 1 && b1 == 1 && K.stats().guarded == 1,
           "keyerorder: the tip step's request for a seed built in the previous interval: accepted (the clear first), "
           "built again");
+}
+
+// ---------------------------------------------------------------------------
+// The end of a job held for a seed's keying: a tip event that finds its seed's keying failed since the previous event
+// and the seed not keyed counts one for each job held on it; a job at 2 is dropped (no strike, no ban, no token). The
+// count travels with the job, its ticket and its parked frame. On GkRig (V holds L's job for branch 2's seed).
+//   seedfailend      (a) the keying failing: the first counted tip event releases the job (asked again, held), the
+//                    second drops it: none held, no strike, no ban, its source's tokens not reduced, inbound idle;
+//                    (b) the keying healed: L's frame offered again is placed; (c) a later job on the same seed, its
+//                    builds replaced for 2 events (no failure): kept, placed at the third; (d) a job at 1, its retry
+//                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
+//                    retry queued and not pumped across the next event: not counted, held; pumped: placed
+//   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
+//                    (b) the placement re-hold; (c) the node's park, taken back at 1; (d) a frame parked by V's node at 1
+//                    run again through rerun_digests; (e) a receipt job at 1 parked on its seed, taken back and run
+//                    again, and the same receipt parked again at 0 keeps 1; (f1) a carrier job at 1 whose admission
+//                    DEFERs: parked at 1, and begin_carrier at 1 returns a ticket at 1; (f2) the placement's count
+//                    through test_fail_next_complete: held at 1, dropped at the next counted tip event (a job at 0:
+//                    not dropped); (f2-u) the hook not armed: placed; (f2-o) the hook fired once: the same frame
+//                    placed; (g1) a frame at 1 parked on its parent, released by the parent's placement, meets the seed
+//                    not keyed: held at 1, dropped; (g2) it DEFERs again: parked at 1; (h) a digest stored at 0, parked
+//                    again at 1: the stored copy reads 1. Each "dropped" at its first counted tip event
+//   seedheldrelease  a held set at the cap whose released seed's entries are not at the front of their source's list:
+//                    the keying's release: the released count and the other seed's count; its steps at most n + S;
+//                    the next eviction's victim the oldest job of the source with the most jobs
+//   foldwaitgone     a link down between the owner event's link test and the not-keyed wait of its headers: no wait
+//                    stays; a live link keeps its wait; the seed's keying erases it
+// ---------------------------------------------------------------------------
+
+void seedfailend() {
+    GkRig g;
+    g.bound("seedfailend", kBoundSeedFailEnd);
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const std::uint64_t pl = 1;  // L at V
+    const std::optional<std::uint64_t> src = rv.test_job_src(g.frame);
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && K.queued() == 1 && src;
+    const double tok0 = src ? rv.test_src_tokens(*src) : 0.0;
+    // (a) the engine failing: pump (fails), event; pump (fails), event
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool first = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool idle = rv.with_node([](pb::PathbNode& n) { return n.drain_done(); });
+    const double tok1 = src ? rv.test_src_tokens(*src) : 0.0;
+    const bool second = rv.seed_held() == 0 && g.expired() == 1 && rv.strikes_of(pl) == 0 &&
+                        rv.stats().bans.load() == 0 && tok1 >= tok0 && idle;
+    g.V.eng.failing(false);
+    // (b) healed: L's frame offered again
+    g.w.q.push_back(FakeWire::Msg{g.l.node, g.v.node, g.frame});
+    g.w.run();
+    const bool reheld = rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    (void)K.pump();
+    g.w.run();
+    const bool healed = reheld && g.same() && rv.seed_held() == 0;
+    // L's next carrier, delivered to V
+    const auto next = [&g](std::uint32_t nonce) {
+        const std::optional<pb::PathbJob> j = g.h.job(g.l.node, 3, nonce);
+        const bool ok = j && g.h[g.l.node].on_own_share(*j, nonce, pb::Hash32{}).action == pb::NodeAction::Placed;
+        g.w.run();
+        return ok;
+    };
+    // (c) the seed not resident; every build replaced for 2 events; kept at the third
+    g.V.eng.drop(g.seed);
+    g.V.eng.forget = -1;
+    const bool mined_c = next(9210);
+    bool kept_c = rv.seed_held(g.seed) == 1;
+    for (int ev = 0; ev < 2; ++ev) {
+        g.event();
+        (void)K.pump();
+        g.w.run();
+        kept_c = kept_c && rv.seed_held(g.seed) == 1;
+    }
+    g.V.eng.forget = 0;
+    g.event();
+    (void)K.pump();
+    g.w.run();
+    const bool placed_c = mined_c && kept_c && g.same() && rv.seed_held() == 0 && g.expired() == 1;
+    // (d) a job at 1, its retry failed, the seed keyed with no callback before the event
+    g.V.eng.drop(g.seed);
+    const bool mined_d = next(9220);
+    g.event();
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool at1_d = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == 1;
+    (void)K.pump();
+    g.w.run();
+    g.V.eng.failing(false);
+    g.V.eng.add(g.seed);
+    g.event();
+    const bool placed_d = mined_d && at1_d && g.same() && rv.seed_held() == 0 && g.expired() == 1;
+    // (e) a job at 1, its retry queued and not pumped across the next event
+    g.V.eng.drop(g.seed);
+    const bool mined_e = next(9230);
+    const bool held_e = rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.V.eng.failing(false);
+    g.event();
+    const bool at1_e = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == 1;
+    g.event();
+    const bool kept_e = rv.seed_held(g.seed) == 1 && g.expired() == 1;
+    (void)K.pump();
+    g.w.run();
+    const bool placed_e = mined_e && held_e && at1_e && kept_e && g.same() && rv.seed_held() == 0;
+    std::printf("  seedfailend: setup %d; (a) first %d, second %d (held %zu, dropped %llu, strikes %llu, bans %llu, tokens "
+                "%.1f -> %.1f, idle %d); (b) %d; (c) kept %d, placed %d; (d) at 1 %d, placed %d; (e) at 1 %d, kept %d, "
+                "placed %d\n",
+                setup ? 1 : 0, first ? 1 : 0, second ? 1 : 0, rv.seed_held(), (unsigned long long)g.expired(),
+                (unsigned long long)rv.strikes_of(pl), (unsigned long long)rv.stats().bans.load(), tok0, tok1,
+                idle ? 1 : 0, healed ? 1 : 0, kept_c ? 1 : 0, placed_c ? 1 : 0, at1_d ? 1 : 0, placed_d ? 1 : 0,
+                at1_e ? 1 : 0, kept_e ? 1 : 0, placed_e ? 1 : 0);
+    check(setup && first, "seedfailend (a): the first tip event with the keying failed releases the job: asked again, held");
+    check(second, "seedfailend (a): the second drops it: none held, no strike, no ban, its source's tokens not reduced, "
+                  "inbound idle");
+    check(healed, "seedfailend (b): the keying healed: L's frame offered again is placed");
+    check(placed_c, "seedfailend (c): builds replaced for 2 events, no failure: the job kept, placed at the third");
+    check(placed_d, "seedfailend (d): a job at 1, its retry failed, the seed keyed with no callback before the event: "
+                    "released, placed");
+    check(placed_e, "seedfailend (e): a job at 1, its retry queued and not pumped across the next event: not counted, "
+                    "held; pumped: placed");
+    g.counts();
+}
+
+// seedcarry's rig: GkRig; V's held job placed; L's next carriers c1 (on V's tip) and c2 (on c1) not delivered; branch
+// 2's seed taken off V's engine; one tip event.
+struct ScRig : GkRig {
+    pb::Hash32 c1{}, c2{};
+    std::vector<std::uint8_t> f1, f2;
+    bool ready = false;
+    std::vector<std::uint8_t> next(std::uint32_t nonce, pb::Hash32& id) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, 3, nonce);
+        if (!j || h[l.node].on_own_share(*j, nonce, pb::Hash32{}).action != pb::NodeAction::Placed) return {};
+        id = h[l.node].tree().best().id;
+        return frame_at(h, l.node, id);
+    }
+    std::size_t carried(const pb::Hash32& id) {
+        const pb::CarrierBodyV3* b = h[l.node].bodies().get(id);
+        return b == nullptr ? SIZE_MAX : b->carried.size();
+    }
+    pb::Hash32 pr_of(const pb::Hash32& id) {
+        const pb::CarrierBodyV3* b = h[l.node].bodies().get(id);
+        return b == nullptr ? pb::Hash32{} : b->own.blob.prev_id;
+    }
+    void begin(const std::string& name, const LegBound& b) {
+        bound(name, b);
+        start();
+        const bool held = rv().seed_held(seed) == 1 && K().queued() == 1;
+        (void)K().pump();
+        w.run();
+        const bool healed = same() && rv().seed_held() == 0;
+        f1 = next(9300, c1);
+        f2 = next(9301, c2);
+        w.q.clear();
+        V.eng.drop(seed);
+        event();
+        ready = mined > 0 && caught && placed_l && held && healed && !f1.empty() && !f2.empty() && carried(c1) == 0 &&
+                carried(c2) == 0;
+    }
+    // `f` run once right after c1's own hash (inside its admission)
+    void after_c1_hash(std::function<void()> f) {
+        V.judge_at = V.judged + 1;
+        V.on_judge = std::move(f);
+    }
+    int parked_fails() {
+        return rv().with_node([](pb::PathbNode& n) {
+            const std::vector<pb::Hash32> ds = n.parked_digests();
+            const pb::ParkedFrame* p = ds.size() == 1 ? n.deferred().get(ds[0]) : nullptr;
+            return p != nullptr ? static_cast<int>(p->key_fails) : -1;
+        });
+    }
+    int take_parked_fails() {
+        return rv().with_node([](pb::PathbNode& n) {
+            const std::vector<pb::Hash32> ds = n.parked_digests();
+            const std::optional<pb::ParkedFrame> f = ds.size() == 1 ? n.take_parked(ds[0]) : std::nullopt;
+            return f ? static_cast<int>(f->key_fails) : -1;
+        });
+    }
+};
+
+void seedcarry() {
+    const auto pf = [](const std::vector<std::uint8_t>& f, std::uint8_t kf) {
+        pb::ParkedFrame p = gk_parked(f);
+        p.key_fails = kf;
+        return p;
+    };
+    // (a) the not_keyed, retry and rerun frames of test_effects; (b) the placement re-hold; (c) the node's park; (h)
+    run_part("seedcarry (a)-(c), (h)", [&] {
+        ScRig g;
+        g.begin("seedcarry (a)-(c), (h)", kBoundSeedCarryA);
+        pb::PathbRelayNode& rv = g.rv();
+        std::uint64_t e0 = g.expired();
+        rv.test_effects({}, {}, {{pf(g.f1, 1), g.seed}}, {});
+        const bool h_nk = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool nk = h_nk && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_effects({pf(g.f1, 1)}, {}, {}, {});
+        g.tick(1);  // the park retry due: run, not keyed, held
+        const bool h_rt = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool rt = h_rt && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_effects({}, {pf(g.f1, 1)}, {}, {});
+        g.tick(1);
+        const bool h_rr = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool rr = h_rr && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_rehold_placement(1, 1, g.f1, g.seed, 1);
+        const bool h_b = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool b = h_b && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        (void)rv.with_node([&g](pb::PathbNode& n) {
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 1);
+            return 0;
+        });
+        const int kc = g.take_parked_fails();
+        (void)rv.with_node([&g](pb::PathbNode& n) {
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 0);
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 1);
+            return 0;
+        });
+        const int kh = g.parked_fails();
+        (void)g.take_parked_fails();
+        std::printf("  seedcarry (a)-(c), (h): ready %d; (a) not_keyed %d, retry %d, rerun %d; (b) %d; (c) taken at %d; "
+                    "(h) stored at %d; dropped %llu\n",
+                    g.ready ? 1 : 0, nk ? 1 : 0, rt ? 1 : 0, rr ? 1 : 0, b ? 1 : 0, kc, kh,
+                    (unsigned long long)g.expired());
+        check(g.ready && nk, "seedcarry (a) not_keyed: a frame at 1 held, dropped at its first counted tip event");
+        check(g.ready && rt, "seedcarry (a) retry: a frame at 1 parked, run, held, dropped at its first counted tip event");
+        check(g.ready && rr, "seedcarry (a) rerun: a frame at 1 parked, run, held, dropped at its first counted tip event");
+        check(g.ready && b, "seedcarry (b): the placement re-hold at 1: held, dropped at its first counted tip event");
+        check(g.ready && kc == 1, "seedcarry (c): a frame parked at 1 by the node's park is taken back at 1");
+        check(g.ready && kh == 1, "seedcarry (h): a digest stored at 0, parked again at 1: the stored copy reads 1");
+        g.counts();
+    });
+    // (d) a frame parked by V's node at 1 (its P_r off V's index), run again through rerun_digests
+    run_part("seedcarry (d)", [&] {
+        ScRig g;
+        g.begin("seedcarry (d)", kBoundSeedCarryD);
+        pb::PathbRelayNode& rv = g.rv();
+        g.V.rows.hidden.insert(g.pr_of(g.c1));
+        g.V.eng.add(g.seed);
+        rv.test_hold(1, g.f1, g.seed, 1);  // the seed resident: to the queue; its admission DEFERs on the seed
+        g.w.run();
+        const int kp = g.parked_fails();
+        const std::vector<pb::Hash32> ds = rv.with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+        g.V.rows.hidden.clear();
+        g.V.eng.drop(g.seed);
+        const std::uint64_t e0 = g.expired();
+        rv.test_rerun_digests(ds);
+        g.w.run();
+        const bool held = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool d = kp == 1 && held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        std::printf("  seedcarry (d): ready %d; parked at %d; run again: held %d; dropped %llu\n", g.ready ? 1 : 0, kp,
+                    held ? 1 : 0, (unsigned long long)(g.expired() - e0));
+        check(g.ready && d, "seedcarry (d): a frame parked by V's node at 1, run again through rerun_digests: held, "
+                            "dropped at its first counted tip event");
+        g.counts();
+    });
+    // (e) a receipt job at 1 parked on its seed (its P_r off V's index), taken back, run again
+    run_part("seedcarry (e)", [&] {
+        ScRig g;
+        g.begin("seedcarry (e)", kBoundSeedCarryE);
+        pb::PathbRelayNode& rv = g.rv();
+        pb::RxKeyer& K = g.K();
+        const pb::CarrierBodyV3* c = g.h[g.l.node].bodies().get(g.c1);
+        const std::vector<std::uint8_t> fr =
+                c == nullptr ? std::vector<std::uint8_t>{}
+                             : pb::encode_fb_receipts(g.h[g.v.node].config().identity.chain_id,
+                                                      std::vector<pb::ReceiptBodyV3>{c->own}, pb::kRuledLaneParams)
+                                       .value_or(std::vector<std::uint8_t>{});
+        const pb::Hash32 key = ::v37::sha256d(fr);
+        const pb::Hash32 pr = g.pr_of(g.c1);
+        const auto send = [&g, &fr] {
+            g.w.q.push_back(FakeWire::Msg{g.l.node, g.v.node, fr});
+            g.w.run();
+        };
+        // held at 0; a failed keying; the tip event with its P_r off V's index: counted to 1, run, parked on its seed
+        const auto park_at1 = [&] {
+            send();
+            const bool h0 = rv.seed_held(g.seed) == 1;
+            (void)K.request(g.seed);
+            g.V.eng.failing(true);
+            (void)K.pump();
+            g.w.run();
+            g.V.eng.failing(false);
+            g.V.rows.hidden.insert(pr);
+            g.event();
+            return h0 && rv.seed_held() == 0 && rv.receipt_parked(fr);
+        };
+        // its P_r held again: taken back and run (not keyed: held); a failed keying; the next tip event
+        const auto taken_dropped = [&] {
+            g.V.rows.hidden.clear();
+            const std::uint64_t e0 = g.expired();
+            rv.test_rerun_digests({key});
+            g.w.run();
+            const bool held = rv.seed_held(g.seed) == 1 && !rv.receipt_parked(fr);
+            g.fail_event();
+            return held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        };
+        const bool p1 = !fr.empty() && park_at1();
+        const bool e1 = p1 && taken_dropped();
+        const bool p2 = park_at1();
+        send();  // the same receipt's job at 0, its P_r still off V's index: parked again on the same key
+        const bool again = rv.receipt_parked(fr) && rv.seed_held() == 0;
+        const bool e2 = p2 && again && taken_dropped();
+        std::printf("  seedcarry (e): ready %d; parked at 1 %d, dropped %d; parked again %d %d, dropped %d\n",
+                    g.ready ? 1 : 0, p1 ? 1 : 0, e1 ? 1 : 0, p2 ? 1 : 0, again ? 1 : 0, e2 ? 1 : 0);
+        check(g.ready && e1, "seedcarry (e): a receipt job at 1 parked on its seed, taken back and run again: held, "
+                             "dropped at its first counted tip event");
+        check(g.ready && e2, "seedcarry (e): the same receipt parked again at 0 keeps the larger count 1");
+        g.counts();
+    });
+    // (f1) a carrier job at 1 on the real path whose admission DEFERs (its parent not held)
+    run_part("seedcarry (f1)", [&] {
+        ScRig g;
+        g.begin("seedcarry (f1)", kBoundSeedCarryF1);
+        pb::PathbRelayNode& rv = g.rv();
+        g.V.eng.add(g.seed);
+        rv.test_hold(88, g.f2, g.seed, 1);  // the seed resident: to the queue
+        g.w.run();
+        const int kf = g.take_parked_fails();
+        const int kt = rv.with_node([&g](pb::PathbNode& n) {
+            return static_cast<int>(n.begin_carrier(88, g.f2, true, false, {}, 88, 1).key_fails);
+        });
+        std::printf("  seedcarry (f1): ready %d; parked and taken back at %d; begin_carrier at 1: a ticket at %d\n",
+                    g.ready ? 1 : 0, kf, kt);
+        check(g.ready && kf == 1, "seedcarry (f1): V's carrier job at 1 whose admission DEFERs: parked, taken back at 1");
+        check(g.ready && kt == 1, "seedcarry (f1): begin_carrier at 1 returns a ticket at 1");
+        g.counts();
+    });
+    // (f2) the placement's count through test_fail_next_complete: V's carrier job passes begin_carrier with the seed
+    // resident; the seed taken off the engine right after c1's own hash (inside its admission); the hook armed before the
+    // pump (the release queue empty)
+    const auto f2_rig = [](ScRig& g, const std::string& name, const LegBound& b, bool arm, std::uint8_t kf) {
+        g.begin(name, b);
+        g.V.eng.add(g.seed);
+        g.after_c1_hash([&g] { g.V.eng.drop(g.seed); });
+        if (arm)
+            (void)g.rv().with_node([&g](pb::PathbNode& n) {
+                n.test_fail_next_complete(g.seed);
+                return 0;
+            });
+        g.rv().test_hold(1, g.f1, g.seed, kf);
+        g.w.run();
+    };
+    // (f2) at 1; then (f2-o)
+    run_part("seedcarry (f2)", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2)", kBoundSeedCarryF2, true, 1);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = rv.seed_held(g.seed) == 1 && !g.V.eng.has(g.seed) && !g.placed(g.c1);
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool dropped = held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        (void)rv.test_park(1, g.f1, 0);  // the same frame once more, due at once; the seed still off the engine
+        g.w.run();
+        const bool once = g.placed(g.c1) && rv.seed_held() == 0;
+        std::printf("  seedcarry (f2): ready %d; held at 1 %d, dropped %d; (f2-o) the same frame again: placed %d, held %zu\n",
+                    g.ready ? 1 : 0, held ? 1 : 0, dropped ? 1 : 0, g.placed(g.c1) ? 1 : 0, rv.seed_held());
+        check(g.ready && dropped, "seedcarry (f2): V's carrier job at 1, its placement not keyed (the test hook): held at 1, "
+                                  "dropped at its first counted tip event");
+        check(g.ready && once, "seedcarry (f2-o): the hook fired once: the same frame run once more is placed, none held");
+        g.counts();
+    });
+    // (f2) control: the same steps with a job at 0
+    run_part("seedcarry (f2) control", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2) control", kBoundSeedCarryF2C, true, 0);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = rv.seed_held(g.seed) == 1 && !g.placed(g.c1);
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool released = held && g.expired() == e0 && (g.placed(g.c1) || rv.seed_held(g.seed) == 1);
+        std::printf("  seedcarry (f2) control: ready %d; held at 0 %d; at the event dropped %llu, placed %d, held %zu\n",
+                    g.ready ? 1 : 0, held ? 1 : 0, (unsigned long long)(g.expired() - e0), g.placed(g.c1) ? 1 : 0,
+                    rv.seed_held());
+        check(g.ready && released, "seedcarry (f2) control: the same steps with a job at 0: released at the event, not "
+                                   "dropped");
+        g.counts();
+    });
+    // (f2-u) the hook not armed
+    run_part("seedcarry (f2-u): the hook not armed", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2-u)", kBoundSeedCarryF2U, false, 1);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool placed = g.placed(g.c1) && rv.seed_held() == 0 && !g.V.eng.has(g.seed);
+        std::printf("  seedcarry (f2-u): ready %d; placed %d, held %zu\n", g.ready ? 1 : 0, g.placed(g.c1) ? 1 : 0,
+                    rv.seed_held());
+        check(g.ready && placed, "seedcarry (f2-u): the hook not armed: the placement runs as in production, placed, none "
+                                 "held");
+        g.counts();
+    });
+    // (g) c2's frame at 1 parked by V's node on its parent c1; c1 placed (its job at 0, the seed resident); right after
+    // c1's own hash `step` runs; the drain then runs c2
+    const auto g_rig = [](ScRig& g, const std::string& name, const LegBound& b, const std::function<void()>& step) {
+        g.begin(name, b);
+        g.V.eng.add(g.seed);
+        g.rv().test_hold(88, g.f2, g.seed, 1);  // the seed resident: to the queue; DEFERs on its parent: parked at 1
+        g.w.run();
+        const int kp = g.parked_fails();
+        g.after_c1_hash(step);
+        g.rv().test_hold(88, g.f1, g.seed, 0);
+        g.w.run();
+        return kp;
+    };
+    // (g1) the drain meets the seed not keyed
+    run_part("seedcarry (g1)", [&] {
+        ScRig g;
+        const int kp = g_rig(g, "seedcarry (g1)", kBoundSeedCarryG1, [&g] { g.V.eng.drop(g.seed); });
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = g.placed(g.c1) && !g.placed(g.c2) && rv.seed_held(g.seed) == 1 && g.parked_fails() == -1;
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool g1 = kp == 1 && held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        std::printf("  seedcarry (g1): ready %d; parked at %d; c1 placed, c2 held %d; dropped %llu\n", g.ready ? 1 : 0, kp,
+                    held ? 1 : 0, (unsigned long long)(g.expired() - e0));
+        check(g.ready && g1, "seedcarry (g1): a frame at 1 parked on its parent, released by the parent's placement, meets "
+                             "the seed not keyed: held, dropped at its first counted tip event");
+        g.counts();
+    });
+    // (g2) the drain DEFERs again (c2's P_r taken off V's index)
+    run_part("seedcarry (g2)", [&] {
+        ScRig g;
+        const int kp = g_rig(g, "seedcarry (g2)", kBoundSeedCarryG2, [&g] { g.V.rows.hidden.insert(g.pr_of(g.c2)); });
+        const bool parked = g.placed(g.c1) && !g.placed(g.c2) && g.rv().seed_held() == 0;
+        const int kt = g.take_parked_fails();
+        std::printf("  seedcarry (g2): ready %d; parked at %d; c1 placed, c2 parked again %d, taken back at %d\n",
+                    g.ready ? 1 : 0, kp, parked ? 1 : 0, kt);
+        check(g.ready && kp == 1 && parked && kt == 1, "seedcarry (g2): a frame at 1 parked on its parent, released by the "
+                                                      "parent's placement, DEFERs again: parked, taken back at 1");
+        g.counts();
+    });
+}
+
+void seedheldrelease() {
+    KatNet net;
+    Harness h(net);
+    FakeWire w;
+    w.bound_leg = "seedheldrelease";
+    w.max_steps = kBoundSeedHeldRelease.steps;
+    KatRelay v = kat_relay(h, w, table0(net), false);
+    pb::PathbRelayNode& rv = *v.relay;
+    const std::size_t cap = pb::PathbRelayOptions{}.parked_max;
+    const std::size_t q = cap / 8;
+    const pb::Hash32 A = block_id(0x61, 1), B = block_id(0x62, 1), C = block_id(0x63, 1);
+    const auto fr = [](std::uint64_t i) {
+        return std::vector<std::uint8_t>{0xa5, static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)};
+    };
+    const std::uint64_t px = 88, py = 89;  // X, Y: two sources
+    std::uint64_t fi = 0;
+    // X: q jobs on B, then 3q on A; Y: 2q on B, then 2q on A (A's entries behind B's in each source's list)
+    for (std::size_t i = 0; i < q; ++i) rv.test_hold(px, fr(fi++), B);
+    for (std::size_t i = 0; i < 3 * q; ++i) rv.test_hold(px, fr(fi++), A);
+    const std::uint64_t y0 = fi;
+    for (std::size_t i = 0; i < 2 * q; ++i) rv.test_hold(py, fr(fi++), B);
+    for (std::size_t i = 0; i < 2 * q; ++i) rv.test_hold(py, fr(fi++), A);
+    const std::size_t n = rv.seed_held();
+    const std::size_t S = 2;
+    const bool full = 8 * q == cap && n == cap && rv.seed_held(A) == 5 * q && rv.seed_held(B) == 3 * q &&
+                      rv.stats().seed_held_evicted.load() == 0;
+    const std::uint64_t r0 = rv.stats().seed_held_released.load(), s0 = rv.stats().seed_release_steps.load();
+    rv.on_seed_keyed(A);
+    const std::uint64_t released = rv.stats().seed_held_released.load() - r0;
+    const std::uint64_t steps = rv.stats().seed_release_steps.load() - s0;
+    const std::size_t b_after = rv.seed_held(B);
+    const bool counts = released == 5 * q && rv.seed_held(A) == 0 && b_after == 3 * q && rv.seed_held() == 3 * q;
+    // filled to the cap on C by 6 sources of fewer jobs than X's q; one more job of X: the source with the most jobs (Y,
+    // 2q) loses its oldest
+    for (std::uint64_t k = 0; rv.seed_held() < cap; ++k) rv.test_hold(100 + k % 6, fr(fi++), C);
+    const std::uint64_t ev0 = rv.stats().seed_held_evicted.load();
+    rv.test_hold(px, fr(fi++), C);
+    const bool victim = rv.stats().seed_held_evicted.load() == ev0 + 1 && !rv.seed_held_has(fr(y0)) &&
+                        rv.seed_held_has(fr(y0 + 1)) && rv.seed_held_has(fr(0)) && rv.seed_held() == cap;
+    std::printf("  seedheldrelease: cap %zu, held %zu (A %zu, B %zu); the keying of A: released %llu, B held %zu, steps "
+                "%llu (n + S = %zu); the next eviction: Y's oldest %d, X's oldest kept %d\n",
+                cap, n, 5 * q, 3 * q, (unsigned long long)released, b_after, (unsigned long long)steps, n + S,
+                !rv.seed_held_has(fr(y0)) ? 1 : 0, rv.seed_held_has(fr(0)) ? 1 : 0);
+    check(full && counts, "seedheldrelease: a keying's release at the cap, its seed's entries behind another's: the "
+                          "released count and the other seed's count");
+    check(full && steps <= n + S, "seedheldrelease: the keying release's steps at most n + S (" + std::to_string(steps) +
+                                          " <= " + std::to_string(n + S) + ")");
+    check(full && victim, "seedheldrelease: the next eviction's victim: the oldest job of the source with the most jobs");
+    leg_counts("seedheldrelease", w, nullptr);
+}
+
+void foldwaitgone() {
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    w.bound_leg = "foldwaitgone";
+    w.max_steps = kBoundFoldWaitGone.steps;
+    KatRxNode L, V;
+    V.res_leg = "foldwaitgone";
+    V.res_max = kBoundFoldWaitGone.reads;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    // the first hash on branch 2's seed (not keyed) takes V's link to L down before it answers: after the owner event's
+    // link test, before the not-keyed branch records its wait
+    std::uint64_t downed = 0;
+    V.eng.on_hash_miss_once = [&] {
+        downed = w.id(v.node, l.node);
+        v.links->disconnect(downed);
+    };
+    // the harness clock in 1 s steps (each relay ticked and pumped, the wire run) until `done`, within P-53
+    const int p53 = static_cast<int>(h[v.node].config().abandon_timeout_s);
+    const auto tick_until = [&](const std::function<bool()>& done) {
+        int secs = 0;
+        for (; secs < p53 && !done(); ++secs) {
+            h.now += 1;
+            for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+                r->tick();
+                r->pump();
+            }
+            while (w.step()) {
+            }
+        }
+        return secs;
+    };
+    std::map<std::size_t, std::vector<std::string>> lines;
+    g_relay_lines = &lines;
+    w.connect(l.node, v.node);
+    w.run();
+    const int race_s = tick_until([&downed] { return downed != 0; });
+    g_relay_lines = nullptr;
+    bool branch = false;
+    for (const std::string& s : lines[v.node])
+        branch = branch || s.find("peer " + std::to_string(downed) + " FC_HEADERS not judged") != std::string::npos;
+    const bool gone = n > 0 && downed != 0 && !rv.peer_known(downed) && branch;
+    const std::size_t after_race = rv.fold_waits();
+    // a live link: its wait kept; the seed's keying erases it
+    w.reconnect(l.node, v.node);
+    w.run();
+    const int live_s = tick_until([&rv] { return rv.fold_waits() != 0; });
+    const std::size_t live = rv.fold_waits();
+    (void)V.io.keyer->pump();
+    w.run();
+    const std::size_t keyed = rv.fold_waits();
+    std::printf("  foldwaitgone: L mined %u; the race after %d s (P-53 %d s): link %llu down %d, its headers' not-keyed "
+                "branch %d, waits %zu; a live link after %d s: waits %zu; after the keying %zu\n",
+                n, race_s, p53, (unsigned long long)downed, downed != 0 && !rv.peer_known(downed) ? 1 : 0, branch ? 1 : 0,
+                after_race, live_s, live, keyed);
+    check(gone && after_race == 0, "foldwaitgone: a link down between the owner event's link test and the not-keyed "
+                                   "wait: no wait stays");
+    check(gone && live == 1, "foldwaitgone: a live link keeps its wait");
+    check(gone && live == 1 && keyed == 0, "foldwaitgone: the seed's keying erases it");
+    leg_counts("foldwaitgone", w, &V);
 }
 
 // The rows of a main chain at every height up to `tip` (pinclamp: heights past the KATs' Monero rows).
@@ -19985,6 +20664,10 @@ int main(int argc, char** argv) {
                                 {"keyerdigests", keyerdigests, 2},
                                 {"keyerfail", keyerfail, 2},
                                 {"keyerorder", keyerorder, 0},
+                                {"seedfailend", seedfailend, 2},
+                                {"seedcarry", seedcarry, 18},
+                                {"seedheldrelease", seedheldrelease, 1},
+                                {"foldwaitgone", foldwaitgone, 2},
                                 {"pinfloor", pinfloor, 2},
                                 {"pinclamp", pinclamp, 0},
                                 {"pinreply", pinreply, 2},

@@ -244,6 +244,7 @@ public:
         std::uint64_t built = 0;
         std::uint64_t failed = 0;
         std::uint64_t guarded = 0;  // requests refused: the seed was built in this event's interval
+        std::uint64_t fail_guarded = 0;  // requests refused: the seed's build failed in this event's interval
     };
     RxKeyer(INodeRxEngine& e, bool manual) : e_(e), manual_(manual) {}
     ~RxKeyer() { stop(); }
@@ -273,11 +274,16 @@ public:
         idle_cv_.notify_all();
         if (th_.joinable()) th_.join();
     }
-    // One request in flight per seed, and at most one successful build per seed per event (on_event); true: queued now.
+    // One request in flight per seed, and at most one build per seed per event, success or failure (on_event); true:
+    // queued now.
     bool request(const Hash32& seed) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_ || pending_.count(seed) != 0) return false;
+            if (failed_.count(seed) != 0) {  // its build failed in this event's interval: asked again at the next event
+                ++st_.fail_guarded;
+                return false;
+            }
             if (built_.count(seed) != 0) {  // built in this event's interval: held for the next event
                 ++st_.guarded;
                 return false;
@@ -332,11 +338,13 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return st_;
     }
-    // A Monero tip event (node_rx_event): a new interval; the seeds built in the last one may be built again.
+    // A Monero tip event (node_rx_event): a new interval; the seeds built, or whose build failed, in the last one may
+    // be built again.
     void on_event() {
         std::lock_guard<std::mutex> lk(mu_);
         ++event_;
         built_.clear();
+        failed_.clear();
     }
     std::uint64_t event() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -366,9 +374,10 @@ private:
             pending_.erase(s);
             if (ok) {
                 ++st_.built;
-                built_.insert(s);  // a failed build is not recorded: the seed may be asked again in this interval
+                built_.insert(s);
             } else {
                 ++st_.failed;
+                failed_.insert(s);  // a failed build is recorded: the seed is asked again at the next event
             }
             cb = cb_;
             fcb = fail_cb_;
@@ -390,6 +399,7 @@ private:
     std::deque<Hash32> q_;
     std::set<Hash32> pending_;
     std::set<Hash32> built_;  // the seeds built successfully in this event's interval
+    std::set<Hash32> failed_;  // the seeds whose build failed in this event's interval
     std::uint64_t event_ = 0;
     bool busy_ = false;
     bool stop_ = false;

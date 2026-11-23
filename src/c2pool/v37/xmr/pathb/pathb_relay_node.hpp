@@ -265,6 +265,9 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> frame_carrier_charged{0}, frame_dropped{0}, relay_asks_withheld{0};
     // RandomX on a seed not keyed (no alarm): the jobs held by seed, run again when it is keyed, evicted at the cap
     std::atomic<std::uint64_t> rx_not_keyed{0}, seed_held_released{0}, seed_held_evicted{0}, seed_key_failed{0};
+    // held jobs dropped at their second tip event with their seed's keying failed and the seed not keyed (no strike, no
+    // ban); the steps of the keying releases (one pass over the sources' lists each)
+    std::atomic<std::uint64_t> seed_held_expired{0}, seed_release_steps{0};
     std::atomic<std::uint64_t> tip_header_requests{0}, body_set_requests{0}, body_sets{0}, walk_placed{0};
     std::atomic<std::uint64_t> headers_ctx_deferred{0}, headers_ctx_reasks{0};  // header replies deferred on a P_r; asked again
     // replies to header requests retired at P-53, DROPped; header requests merged with an equal one in flight or waiting
@@ -844,10 +847,11 @@ public:
     // The KATs: a due end of K_NCU is tried only at the tick (the window between the last judged frame and its end).
     void test_defer_ends(bool on) { defer_ends_ = on; }
     // Parks a carrier frame of `peer` in the verify parked list, run again at `not_before_ms` (default: never; the
-    // parked-cap KAT).
+    // parked-cap KAT); `key_fails`: the job's count.
     std::size_t test_park(std::uint64_t peer, const std::vector<std::uint8_t>& frame,
-                          std::uint64_t not_before_ms = UINT64_MAX) {
+                          std::uint64_t not_before_ms = UINT64_MAX, std::uint8_t key_fails = 0) {
         Job j{Job::Kind::Carrier, peer, peer, frame, 0};
+        j.key_fails = key_fails;
         park_job(std::move(j), not_before_ms);
         return parked_size();
     }
@@ -878,10 +882,14 @@ public:
         if (n > 0) vcv_.notify_all();
         post([this, seed] { resume_on_seed(seed); });
     }
-    // The keying of `seed` failed (the keying worker, any thread): the RandomX alarm; its held jobs run again at the
-    // next Monero tip event (on_monero_tip), which asks for the seed again.
+    // The keying of `seed` failed (the keying worker, any thread): the RandomX alarm; the seed recorded until the next
+    // Monero tip event (on_monero_tip), whose release counts it for the jobs held on it and asks for the seed again.
     void on_seed_key_failed(const Hash32& seed) {
         st_.seed_key_failed++;
+        {
+            std::lock_guard<std::mutex> lk(vmtx_);
+            key_failed_.insert(seed);
+        }
         rx_alarm("keying", "the seed " + hex_short(seed) + " could not be keyed");
     }
     // KATs (the recorded source): the run_effects sites fed with stored frames of the node (rx_retry, rx_rerun,
@@ -897,8 +905,8 @@ public:
         run_effects(fx);
     }
     void test_rehold_placement(std::uint64_t peer, std::uint64_t src, const std::vector<std::uint8_t>& frame,
-                               const std::optional<Hash32>& nk) {
-        rehold_placement_(peer, src, frame, false, PathbNode::Arrival{}, nk);
+                               const std::optional<Hash32>& nk, std::uint8_t key_fails = 0) {
+        rehold_placement_(peer, src, frame, false, PathbNode::Arrival{}, nk, key_fails);
     }
     void test_rerun_digests(const std::vector<Hash32>& ds) { rerun_digests(ds, false); }
     bool test_apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken, std::uint64_t src) {
@@ -924,9 +932,13 @@ public:
         std::lock_guard<std::mutex> lk(vmtx_);
         return dos_.known(src);
     }
-    // KATs: a carrier frame of `peer` held for `seed` as a job failed on it; whether a frame is held.
-    void test_hold(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const Hash32& seed) {
-        hold_by_seed(Job{Job::Kind::Carrier, peer, src_of(peer), frame, 0}, seed);
+    // KATs: a carrier frame of `peer` held for `seed` as a job failed on it (`key_fails`: its count); whether a frame
+    // is held.
+    void test_hold(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const Hash32& seed,
+                   std::uint8_t key_fails = 0) {
+        Job j{Job::Kind::Carrier, peer, src_of(peer), frame, 0};
+        j.key_fails = key_fails;
+        hold_by_seed(std::move(j), seed);
     }
     bool seed_held_has(const std::vector<std::uint8_t>& frame) const {
         std::lock_guard<std::mutex> lk(vmtx_);
@@ -937,6 +949,11 @@ public:
     }
     // KATs: the join gate (the next attempt allowed now).
     bool join_gate_open() const { return now_ms() >= join_not_before_ms_.load(); }
+    // The catch-up comparisons stopped on a seed not keyed (one per link).
+    std::size_t fold_waits() {
+        std::lock_guard<std::mutex> lk(nkmtx_);
+        return fold_wait_.size();
+    }
     void resume_on_seed(const Hash32& seed) {
         bool join = false;
         std::vector<std::uint64_t> peers;
@@ -1073,7 +1090,7 @@ public:
         return ask_room(peer);
     }
     void test_receipt_asks(std::uint64_t peer, const Hash32& key, const std::vector<std::uint8_t>& frame, Missing m,
-                           const Hash32& fetch) {
+                           const Hash32& fetch, std::uint8_t key_fails = 0) {
         NodeEventResult r;
         r.action = NodeAction::Parked;
         r.admit.missing = m;
@@ -1083,6 +1100,7 @@ public:
             const NodeGuard g(*this);
             if (parked_receipts_.count(key) == 0) {
                 Job j{Job::Kind::Receipt, peer, src_of(peer), frame, 0, false, false};
+                j.key_fails = key_fails;
                 park_receipt_locked(key, {}, j);
             }
             after_result_locked(peer, r, std::nullopt, fx, true, false, key);
@@ -1129,12 +1147,16 @@ public:
             post([this] { on_monero_tip(); });
             return;
         }
-        std::size_t n = 0;
-        {  // every job held for a seed runs once: keyed now, it runs; not keyed, it is held again and its seed asked
+        std::size_t n = 0, expired = 0;
+        {  // every job held for a seed runs once: keyed now, it runs; not keyed, it is held again and its seed asked; a
+           // job at its second tip event with its seed's keying failed and the seed not keyed is dropped
             std::lock_guard<std::mutex> lk(vmtx_);
-            n = release_all_seed_held_locked();
+            n = release_all_seed_held_locked(expired);
         }
         st_.seed_held_released += n;
+        if (expired > 0)
+            log("relay: tip event: " + std::to_string(expired) +
+                " held job(s) dropped: their seed's keying failed at 2 tip events (no strike, no ban)");
         if (n > 0) vcv_.notify_all();
         rerun_ready_ctx(std::nullopt);
     }
@@ -1465,8 +1487,10 @@ private:
         std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked;
         std::uint64_t origin_h = 0;  // a parked receipt's origin height h(r) (0: its P_r not held yet)
         PathbNode::Arrival arrival{};  // a reply to the node's own FC_GETCARRIER: its arrival (E-194)
+        std::uint8_t key_fails = 0;    // tip events that found it held with its seed's keying failed, the seed not keyed
     };
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
+    static constexpr std::uint8_t kSeedKeyFailsMax = 2;  // a held job's count at which it is dropped
     static constexpr std::size_t kAskedMax = 256;       // the relay record's size (master's bound for the relay's asks)
     struct Ticket {
         std::uint64_t peer = 0;
@@ -2055,7 +2079,7 @@ private:
                 }
                 if (!j.solicited) fresh = new_carried(j.frame);
                 try {
-                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited, j.arrival, j.src);
+                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited, j.arrival, j.src, j.key_fails);
                 } catch (const RandomxFailure& e) {
                     rx_fail = true;
                     rx_why = e.what();
@@ -2135,6 +2159,7 @@ private:
         const Hash32 digest = ::v37::sha256d(t.frame);
         std::vector<std::uint8_t> frame = t.frame;
         const PathbNode::Arrival arrival = t.arrival;
+        const std::uint8_t key_fails = t.key_fails;
         NodeEventResult r;
         Effects fx;
         bool rx_fail = false;
@@ -2154,7 +2179,7 @@ private:
         }
         if (rx_fail) {
             if (!nk) rx_alarm("carrier placement", rx_why);
-            rehold_placement_(peer, src, std::move(frame), solicited, arrival, nk);
+            rehold_placement_(peer, src, std::move(frame), solicited, arrival, nk, key_fails);
             run_effects(fx);
             return;
         }
@@ -2165,11 +2190,12 @@ private:
         run_effects(fx);
     }
     // A carrier whose placement failed with a RandomX failure: held by its seed (not keyed) or parked, with the source
-    // recorded with its job.
+    // recorded with its job and its count.
     void rehold_placement_(std::uint64_t peer, std::uint64_t src, std::vector<std::uint8_t> frame, bool solicited,
-                           const PathbNode::Arrival& arrival, const std::optional<Hash32>& nk) {
+                           const PathbNode::Arrival& arrival, const std::optional<Hash32>& nk, std::uint8_t key_fails) {
         Job j{Job::Kind::Carrier, peer, src, std::move(frame), 0, solicited, true};
         j.arrival = arrival;
+        j.key_fails = key_fails;
         if (nk) hold_by_seed(std::move(j), *nk);
         else park_job(std::move(j), now_ms() + o_.park_retry_ms);
     }
@@ -2208,7 +2234,8 @@ private:
     // The jobs waiting for a seed's keying, by seed, under one cap for the whole set (parked_max); when it is full the
     // source with the most jobs loses its oldest. They run again when their seed is keyed (on_seed_keyed), at once
     // when it is keyed already (read under vmtx_, which on_seed_keyed takes after the keying is installed), and all
-    // of them at each Monero tip event (on_monero_tip).
+    // of them at each Monero tip event (on_monero_tip); a job is dropped at the second tip event in its life that finds
+    // its seed's keying failed since the previous event and the seed not keyed (no strike, no ban).
     void hold_by_seed(Job j, const Hash32& seed) {
         st_.rx_not_keyed++;
         {
@@ -2250,44 +2277,52 @@ private:
         st_.seed_held_evicted++;
         st_.queue_dropped++;
     }
-    // Into the verify queue: every job held for any seed.
-    std::size_t release_all_seed_held_locked() {
+    // Into the verify queue: every job held for any seed. A seed in key_failed_ (its keying failed since the last tip
+    // event) that is not keyed now counts one for each of its jobs; a job at kSeedKeyFailsMax is dropped (`expired`;
+    // no strike, no ban: it holds no token). key_failed_ is cleared.
+    std::size_t release_all_seed_held_locked(std::size_t& expired) {
         std::size_t n = 0;
-        for (auto& [s, dq] : seed_held_)
+        for (auto& [s, dq] : seed_held_) {
+            const bool counted = key_failed_.count(s) != 0 && !(seed_resident_ && seed_resident_(s));
             for (SeedHeld& h : dq) {
+                if (counted && ++h.job.key_fails >= kSeedKeyFailsMax) {
+                    ++expired;
+                    continue;
+                }
                 vq_.push_front(std::move(h.job));
                 ++n;
             }
+        }
         seed_held_.clear();
         seed_src_.clear();
         seed_held_n_ = 0;
+        key_failed_.clear();
+        st_.seed_held_expired += expired;
+        st_.queue_dropped += expired;
         return n;
     }
-    // Into the verify queue: every job held for `seed`.
+    // Into the verify queue: every job held for `seed`, in order; then one pass over the sources' lists takes out the
+    // entries of `seed` (a source left with none is erased): O(log D + n + S), the steps counted.
     std::size_t release_seed_held_locked(const Hash32& seed) {
+        const auto s = seed_held_.find(seed);
+        if (s == seed_held_.end()) return 0;
         std::size_t n = 0;
-        for (auto s = seed_held_.begin(); s != seed_held_.end();) {
-            if (s->first != seed) {
-                ++s;
-                continue;
-            }
-            for (auto it = s->second.begin(); it != s->second.end();) {
-                const auto src = seed_src_.find(it->job.src);
-                if (src != seed_src_.end()) {
-                    for (auto e = src->second.begin(); e != src->second.end(); ++e)
-                        if (e->first == it->seq) {
-                            src->second.erase(e);
-                            break;
-                        }
-                    if (src->second.empty()) seed_src_.erase(src);
-                }
-                vq_.push_front(std::move(it->job));
-                it = s->second.erase(it);
-                --seed_held_n_;
-                ++n;
-            }
-            s = s->second.empty() ? seed_held_.erase(s) : std::next(s);
+        for (SeedHeld& h : s->second) {
+            vq_.push_front(std::move(h.job));
+            ++n;
         }
+        seed_held_.erase(s);
+        seed_held_n_ -= n;
+        std::uint64_t steps = 0;
+        for (auto src = seed_src_.begin(); src != seed_src_.end();) {
+            auto& l = src->second;
+            steps += 1 + l.size();
+            l.erase(std::remove_if(l.begin(), l.end(),
+                                   [&seed](const std::pair<std::uint64_t, Hash32>& e) { return e.second == seed; }),
+                    l.end());
+            src = l.empty() ? seed_src_.erase(src) : std::next(src);
+        }
+        st_.seed_release_steps += steps;
         return n;
     }
     // The alarm: every failure counted; a log line when RandomX starts failing (where, and the failure's reason) and
@@ -2337,6 +2372,13 @@ private:
         if (peer_known(p)) return;
         std::lock_guard<std::mutex> lk(vmtx_);
         valid_.erase(p);
+    }
+    // A catch-up wait recorded for a link that went down meanwhile does not stay (the link-down handler erases the
+    // others).
+    void fold_wait_gone(std::uint64_t p) {
+        if (peer_known(p)) return;
+        std::lock_guard<std::mutex> lk(nkmtx_);
+        fold_wait_.erase(p);
     }
     // An omission entry made for a link that went down meanwhile does not stay (a carrier run again after its link's
     // down: a RandomX park, a parked frame's re-run, a queued verify job); the total keeps the count. The link-down
@@ -2794,15 +2836,20 @@ private:
         fx.lines.clear();
         for (ParkedFrame& f : fx.rx_retry) {  // parked and run again (no token)
             rx_alarm("released carrier");
-            park_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
-                     now_ms() + o_.park_retry_ms);
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
         }
-        for (ParkedFrame& f : fx.rx_rerun)
-            park_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
-                     now_ms() + o_.park_retry_ms);
-        for (auto& [f, seed] : fx.rx_not_keyed)  // no alarm: held by seed (no token)
-            hold_by_seed(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true},
-                         seed);
+        for (ParkedFrame& f : fx.rx_rerun) {
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+        }
+        for (auto& [f, seed] : fx.rx_not_keyed) {  // no alarm: held by seed (no token)
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            hold_by_seed(std::move(j), seed);
+        }
         fx.rx_not_keyed.clear();
         for (const auto& [peer, n] : fx.p15) valid_count(peer, n);  // a released carrier's first placement (P-15)
         fx.rx_retry.clear();
@@ -2917,7 +2964,9 @@ private:
         st_.rewalks += rewalked;
         for (ParkedFrame& f : again) {
             st_.parked_reruns++;
-            enqueue_job(Job{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true});
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            enqueue_job(std::move(j));
         }
         for (Job& j : again_receipts) {
             st_.parked_reruns++;
@@ -2949,15 +2998,18 @@ private:
     // as a re-run: the sender's RandomX token taken and given back like any job's, no P-15 gate at its arrival, P-15
     // counted at its first admission), at most the pending set's cap (P-09; a first-in-first-out store of its own,
     // not the pending set's overflow order): over it the oldest goes, with its asks. The same receipt parked again
-    // keeps the asks made for it.
+    // keeps the asks made for it and the larger count of the two copies.
     void park_receipt_locked(const Hash32& key, std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked, const Job& j) {
+        std::uint8_t key_fails = j.key_fails;
         const auto it = parked_receipts_.find(key);
         if (it != parked_receipts_.end()) {
             asked.insert(it->second.second.asked.begin(), it->second.second.asked.end());
+            key_fails = std::max(key_fails, it->second.second.key_fails);
             parked_receipt_order_.erase(it->second.first);
             receipt_due_.erase(it->second.first);
         }
         Job k{j.kind, j.peer, j.src, j.frame, 0, j.solicited, true, std::move(asked), receipt_origin_locked(j.frame)};
+        k.key_fails = key_fails;
         const std::uint64_t seq = ++parked_receipt_seq_;
         parked_receipts_[key] = std::make_pair(seq, std::move(k));
         parked_receipt_order_[seq] = key;
@@ -3551,6 +3603,7 @@ private:
                         std::lock_guard<std::mutex> lk(nkmtx_);
                         fold_wait_[p] = *nk;
                     }
+                    fold_wait_gone(p);
                     resume_if_keyed(*nk);
                 } else {
                     rx_alarm("headers of peer " + std::to_string(p), e.what());
@@ -5221,6 +5274,7 @@ private:
     std::size_t seed_held_n_ = 0;
     std::uint64_t seed_seq_ = 0;
     std::function<bool(const Hash32&)> seed_resident_;
+    std::set<Hash32> key_failed_;  // the seeds whose keying failed since the last tip event (vmtx_)
     std::mutex nkmtx_;                                     // fold_wait_, join_wait_seed_ (a leaf lock)
     std::map<std::uint64_t, Hash32> fold_wait_;            // a catch-up comparison stopped on a seed not keyed
     std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed
