@@ -43,6 +43,8 @@
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
+#include "oracle_txset.hpp"
+
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -226,8 +228,20 @@ struct OracleRig {
         now = tip_ts() + gap_before(i);
         tip_bits = block_bits_of(i);
         // A new template: rebinding the tip seam drops the work source's TTL cache.
-        ws->set_gbt_tip_fn([this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-            return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", tip_bits, kHeight};
+        // Every fourth job carries digibyted's body: the oracle's 3 legacy + 2
+        // witness transactions with their fees, coinbasevalue = subsidy + fees.
+        const bool with_txs = i % 4 == 1;
+        ws->set_gbt_tip_fn([this, with_txs]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+            dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", tip_bits, kHeight};
+            if (with_txs) {
+                uint64_t fees = 0;
+                for (std::size_t k = 0; k < dgb_test::kOracleTxs.size(); ++k) {
+                    t.transactions.push_back({{"data", dgb_test::kOracleTxs[k].data}, {"fee", 700 * (k + 1)}});
+                    fees += 700 * (k + 1);
+                }
+                t.coinbasevalue = dgb::CoinParams::subsidy(kHeight) + fees;
+            }
+            return t;
         });
         // Split jobs (donation 32768) and donation-0 jobs
         // among the --give-author (66) ones, through the job's share donation
@@ -251,6 +265,10 @@ struct OracleRig {
         j.prev_share_hash = order.back();
         j.subsidy = cbr.snapshot.subsidy;
         j.frozen_ref = cbr.snapshot.frozen_ref;
+        j.segwit_active = cbr.snapshot.segwit_active;     // as the stratum server copies them
+        j.merkle_branches = cbr.snapshot.merkle_branches;
+        j.tx_data = cbr.snapshot.tx_data;
+        j.witness_root = cbr.snapshot.witness_root;
         char en2[9], ntime[9];
         std::snprintf(en2, sizeof en2, "%08x", static_cast<unsigned>(i));
         std::snprintf(ntime, sizeof ntime, "%08x", cbr.snapshot.frozen_ref.timestamp);
@@ -359,6 +377,18 @@ TEST(DgbOracleVectors, MintedChainPassesOwnChecksAndIsDumped)
         });
     }
 
+    // Coverage: shares with transactions (segwit_data over a non-empty set)
+    // are among the vectors.
+    {
+        int with_txs = 0;
+        for (const auto& h : rig.order)
+            rig.tracker.chain.get(h).share.invoke([&](auto* s) {
+                if constexpr (requires { s->m_segwit_data; })
+                    if (s->m_segwit_data && !s->m_segwit_data->m_txid_merkle_link.m_branch.empty())
+                        ++with_txs;
+            });
+        EXPECT_GE(with_txs, 25) << "too few shares with transactions in the vectors";
+    }
     // Coverage: the retarget and its +-10% clip move
     // max_bits inside the chain, and more than one block-bits value is used.
     {
