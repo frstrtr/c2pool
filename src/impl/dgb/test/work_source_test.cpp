@@ -1091,10 +1091,10 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
         t.coinbasevalue = 123456789;
         return t;
     });
-    auto gbt = ws->get_current_work_template();
-    ASSERT_EQ(gbt["previousblockhash"].get<std::string>(), std::string(56, '0') + "0badf00d");
-    EXPECT_EQ(gbt["transactions"], gbt_txs) << "not digibyted's body";
-    EXPECT_EQ(gbt["coinbasevalue"].get<uint64_t>(), 123456789u);
+    auto gbt_body_tpl = ws->get_current_work_template();
+    ASSERT_EQ(gbt_body_tpl["previousblockhash"].get<std::string>(), std::string(56, '0') + "0badf00d");
+    EXPECT_EQ(gbt_body_tpl["transactions"], gbt_txs) << "not digibyted's body";
+    EXPECT_EQ(gbt_body_tpl["coinbasevalue"].get<uint64_t>(), 123456789u);
     // digibyted's reply without a body: none, the subsidy at its height.
     ws->set_gbt_tip_fn([]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
         return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
