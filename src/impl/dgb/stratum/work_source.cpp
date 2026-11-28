@@ -833,7 +833,7 @@ core::stratum::CoinbaseResult DGBWorkSource::build_connection_coinbase_for(
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
     const std::optional<uint16_t>& share_donation,
-    const std::optional<double>& /*desired_share_difficulty*/) const
+    const std::optional<double>& desired_share_difficulty) const
 {
     LocalRateFn fn;
     {
@@ -841,7 +841,8 @@ core::stratum::CoinbaseResult DGBWorkSource::build_connection_coinbase_for(
         fn = local_rate_fn_;
     }
     const double rate = fn ? fn(login_key) : 0.0;
-    return build_coinbase(prev_share_hash, extranonce1_hex, payout_script, merged_addrs, rate, share_donation);
+    return build_coinbase(prev_share_hash, extranonce1_hex, payout_script, merged_addrs, rate, share_donation,
+                          desired_share_difficulty);
 }
 
 void DGBWorkSource::set_local_rate_fn(LocalRateFn fn)
@@ -886,7 +887,8 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     const std::string& extranonce1_hex,
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-    double local_hash_rate, const std::optional<uint16_t>& share_donation) const
+    double local_hash_rate, const std::optional<uint16_t>& share_donation,
+    const std::optional<double>& share_difficulty) const
 {
     // Phase B live-wire: delegate to the PPLNS->coinbase SSOT
     // (build_connection_coinbase_from_pplns), which itself routes through the
@@ -1066,6 +1068,7 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     };
     set_body(inc);
     block.local_hash_rate = local_hash_rate;
+    block.share_difficulty = share_difficulty;
     block.share_donation = share_donation;
 
     // The producer and the PPLNS->coinbase build may throw (a V35 key the

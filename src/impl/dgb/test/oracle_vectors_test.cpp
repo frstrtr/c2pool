@@ -152,6 +152,7 @@ struct OracleRig {
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;
+            req.share_difficulty = block.share_difficulty;
             req.now = now;
             // main_dgb's choice: a split job's own donation, else --give-author's.
             req.donation = core::job_share_donation(block.share_donation, 0.1);   // 0.1 % = 66

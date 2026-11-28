@@ -1883,6 +1883,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.block_bits        = block.bits;
                 req.block_value       = block.value;
                 req.local_hash_rate   = block.local_hash_rate;
+                req.share_difficulty  = block.share_difficulty;   // the login's "/N"
                 req.now               = static_cast<uint32_t>(std::time(nullptr));
                 // --give-author's, or a split job's own (decide_job_payout):
                 // the ref_hash commits to it.

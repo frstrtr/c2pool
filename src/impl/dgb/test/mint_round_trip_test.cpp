@@ -177,6 +177,7 @@ struct RtRig {
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;
+            req.share_difficulty = block.share_difficulty;
             last_block = block;
             req.now = now ? now : chain.tip_ts + 15;
             req.donation = 66;
@@ -569,6 +570,7 @@ TEST(DgbMintRoundTrip, CommitmentAppendedAfterTheRefIsNotCredited)
         req.block_bits = block.bits;
         req.block_value = block.value;
         req.local_hash_rate = block.local_hash_rate;
+        req.share_difficulty = block.share_difficulty;
         req.now = rig.chain.tip_ts + 15;
         req.donation = 66;
         auto in = dgb::build_conn_job_inputs(rig.chain.tracker, rig.params, req, []() {
@@ -1275,4 +1277,56 @@ TEST(DgbMintRoundTrip, JobsOnOneTemplateShareItsBody)
     ASSERT_TRUE(a.snapshot.tx_data && b.snapshot.tx_data);
     EXPECT_EQ(a.snapshot.tx_data.get(), b.snapshot.tx_data.get()) << "each job parsed the template again";
     EXPECT_EQ(a.snapshot.tx_data->size(), dgb_test::kOracleTxs.size());
+// A login "/N" (python get_user_details' desired_share_target =
+// difficulty_to_target(N)) is the job's desired share target in place of the
+// per-login 1.67% cap (get_work runs the cap only when no "/N" is given), and
+// compute_share_target clips it into [pool/30, pool] like any desired target.
+// An N python's difficulty_to_target raises on sets none: the cap applies.
+TEST(DgbMintRoundTrip, ALoginShareDifficultyReplacesTheCapInsideTheBand)
+{
+    RtRig rig;
+    rig.tip_bits = "1a00ffff";
+    core::stratum::PayoutKey key{};
+    key.fill(0xa1);
+    const double rate = 4670.0;   // the cap alone: ~pool/4
+    rig.ws->set_local_rate_fn([key, rate](const core::stratum::PayoutKey& k) { return k == key ? rate : 0.0; });
+    auto job_bits = [&](std::optional<double> n) {
+        auto r = rig.ws->build_connection_coinbase_for(key, rig.chain.tip, "cafef00d", stratum_payout(miner_login()),
+                                                       {}, std::nullopt, n);
+        EXPECT_FALSE(r.held);
+        EXPECT_EQ(rig.last_block.share_difficulty, n) << "the login's /N did not reach the producer";
+        return std::pair<uint32_t, uint32_t>{r.snapshot.frozen_ref.bits, r.snapshot.frozen_ref.max_bits};
+    };
+    const auto capped = job_bits(std::nullopt);
+    const uint32_t ts = rig.last_inputs->frozen_timestamp;
+    const auto pool = rig.chain.tracker.compute_share_target(rig.chain.tip, ts, dgb::job_desired_share_target(0.0, 15), 36);
+    const double pool_diff = chain::target_to_difficulty(chain::bits_to_target(pool.bits));
+    ASSERT_NE(capped.first, pool.bits) << "the rate cap is not in force";
+
+    // Inside the band: the "/N" target as it is, not the cap.
+    const double n = pool_diff * 10;
+    const auto with_n = job_bits(n);
+    const auto want = rig.chain.tracker.compute_share_target(rig.chain.tip, rig.last_inputs->frozen_timestamp,
+                                                             *chain::difficulty_to_target(n), 36);
+    EXPECT_EQ(with_n.first, want.bits);
+    EXPECT_NE(with_n.first, capped.first) << "the cap still sized the job";
+    EXPECT_EQ(with_n.second, capped.second) << "max_bits is the pool's either way";
+
+    // Easier than the pool: the pool target, though the login has a rate.
+    EXPECT_EQ(job_bits(pool_diff / 1000).first, pool.bits);
+    // Harder than pool/30: pool/30.
+    const auto floor30 = rig.chain.tracker.compute_share_target(rig.chain.tip, rig.last_inputs->frozen_timestamp,
+                                                                uint256(), 36);
+    EXPECT_EQ(job_bits(1e30).first, floor30.bits);
+    // No target from N: the cap.
+    for (double bad : {0.0, -5.0, 1e-300})
+        EXPECT_EQ(job_bits(bad).first, capped.first) << bad;
+
+    // A share minted from a "/N" job carries its bits and is credited.
+    auto cbr = rig.ws->build_connection_coinbase_for(key, rig.chain.tip, "cafef00d", stratum_payout(miner_login()),
+                                                     {}, std::nullopt, n);
+    auto j = rig.job(cbr, 0x2100ffffu);
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "00000030", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    ASSERT_FALSE(rig.minted.IsNull()) << "the /N share was not minted";
+    rig.chain.tracker.chain.get_share(rig.minted).invoke([&](auto* s) { EXPECT_EQ(s->m_bits, want.bits); });
 }
