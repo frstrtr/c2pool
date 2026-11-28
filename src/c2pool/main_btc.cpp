@@ -3457,8 +3457,13 @@ int main(int argc, char* argv[])
         // This runs for every verified share of any member that meets the
         // block target, one learned long after its block was found included:
         // the row takes the block's own nTime, nBits, BIP34 height and
-        // coinbase value (btc::dashboard::row_from_won_block), never the
-        // clock, the tip or the template at record time.
+        // coinbase value (btc::dashboard::row_from_won_block), not the clock,
+        // the tip or the template at record time. What the block does not
+        // say falls back: a coinbase without a BIP34 push takes the header
+        // chain's height of its prev + 1, else the tip + 1
+        // (btc::dashboard::won_block_height); a coinbase value that cannot be
+        // read is passed as 0, and record_found_block fills it from the live
+        // template's coinbasevalue.
         *found_block_report =
             [mi, &header_chain](const uint256& /*share_hash*/,
                                 const std::vector<unsigned char>& block_bytes,
@@ -3466,20 +3471,16 @@ int main(int argc, char* argv[])
                 const auto row = btc::dashboard::row_from_won_block(block_bytes);
                 if (!row) return;   // no header -> nothing to key on
                 const uint256& block_hash = row->block_hash;
-                // A coinbase without a BIP34 push: the header chain's height
-                // of the block's prev + 1, else the tip + 1.
-                uint64_t height = row->height;
-                bool height_from_block = height != 0;
-                if (height == 0) {
-                    if (const auto prev = header_chain.get_header(row->prev_hash)) {
-                        height = static_cast<uint64_t>(prev->height) + 1;
-                        height_from_block = true;
-                    } else {
-                        height = static_cast<uint64_t>(header_chain.height()) + 1;
-                    }
-                }
+                const auto height = btc::dashboard::won_block_height(
+                    *row,
+                    [&header_chain](const uint256& prev) -> std::optional<uint64_t> {
+                        if (const auto e = header_chain.get_header(prev))
+                            return static_cast<uint64_t>(e->height);
+                        return std::nullopt;
+                    },
+                    static_cast<uint64_t>(header_chain.height()));
                 mi->record_found_block(
-                    height, block_hash, row->timestamp,
+                    height.height, block_hash, row->timestamp,
                     /*chain=*/btc::found_block_ledger::kChainLabel,
                     /*miner=*/"", /*share_hash=*/block_hash.GetHex(),
                     row->network_difficulty, /*share_difficulty=*/0.0,
@@ -3490,7 +3491,7 @@ int main(int argc, char* argv[])
                     // was measured against one node's miners, not the pool.
                     /*pool_hashrate=*/0.0, row->subsidy,
                     core::MiningInterface::BlockAuthorship::unknown,
-                    height_from_block);
+                    height.from_block);
                 mi->schedule_block_verification(block_hash.GetHex());
                 LOG_INFO << "[BTC] recorded found block hash="
                          << block_hash.GetHex().substr(0, 16)

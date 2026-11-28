@@ -15,6 +15,12 @@
 //   subsidy             the coinbase value: the sum of the coinbase outputs
 //                       (subsidy + fees).
 //
+// What the block does not say is left 0 (unknown): a coinbase that does not
+// parse, or whose outputs are not money amounts, has no subsidy here, and
+// record_found_block fills a 0 subsidy from the live template's
+// coinbasevalue. A coinbase without a BIP34 push takes its height from
+// won_block_height.
+//
 // Display only: nothing here reaches a submit, a target or a payout.
 
 #include <core/found_block_submit.hpp>   // core::bip34_height_from_script_sig
@@ -33,6 +39,9 @@
 
 namespace btc::dashboard {
 
+/// Bitcoin's MAX_MONEY (amount.h): 21,000,000 BTC in satoshis.
+inline constexpr int64_t kMaxMoney = 21'000'000LL * 100'000'000LL;
+
 /// The record_found_block fields that are facts of the block.
 struct WonBlockRow
 {
@@ -44,9 +53,34 @@ struct WonBlockRow
     uint64_t subsidy{0};               ///< sum of the coinbase outputs; 0 = unknown
 };
 
+/// The height a won block is recorded at, and whether it is the block's own
+/// (record_found_block's height_from_block: such a height corrects a stored
+/// one; any other only fills a 0).
+struct WonBlockHeight
+{
+    uint64_t height{0};
+    bool     from_block{false};
+};
+
+/// The BIP34 height of the row; else the height `prev_height` gives the
+/// block's prev (std::optional<uint64_t>(const uint256&), nullopt = not held)
+/// + 1; else `tip_height` + 1. Only the BIP34 height is the block's own.
+template <class PrevHeightFn>
+inline WonBlockHeight won_block_height(const WonBlockRow& row, PrevHeightFn&& prev_height,
+                                       uint64_t tip_height)
+{
+    if (row.height != 0)
+        return {row.height, true};
+    if (const std::optional<uint64_t> prev = prev_height(row.prev_hash))
+        return {*prev + 1, false};
+    return {tip_height + 1, false};
+}
+
 /// The row of a serialized block (header, tx count, coinbase first; the
 /// witness serialization or the legacy one). nullopt: shorter than a header.
-/// A coinbase that does not parse leaves height and subsidy 0.
+/// A coinbase that does not parse leaves height and subsidy 0; an output
+/// value below 0 or above kMaxMoney, or a sum above kMaxMoney, leaves the
+/// subsidy 0.
 inline std::optional<WonBlockRow> row_from_won_block(const std::vector<unsigned char>& block_bytes)
 {
     if (block_bytes.size() < 80)
@@ -72,11 +106,16 @@ inline std::optional<WonBlockRow> row_from_won_block(const std::vector<unsigned 
         btc::coin::UnserializeTransaction(coinbase, ps, btc::coin::TX_WITH_WITNESS);
         if (!coinbase.vin.empty())
             row.height = core::bip34_height_from_script_sig(coinbase.vin[0].scriptSig.m_data);
-        uint64_t value = 0;
-        for (const auto& out : coinbase.vout)
-            if (out.value > 0)
-                value += static_cast<uint64_t>(out.value);
-        row.subsidy = value;
+        int64_t value = 0;
+        bool money = true;
+        for (const auto& out : coinbase.vout) {
+            if (out.value < 0 || out.value > kMaxMoney || value > kMaxMoney - out.value) {
+                money = false;
+                break;
+            }
+            value += out.value;
+        }
+        row.subsidy = money ? static_cast<uint64_t>(value) : 0;
     } catch (const std::exception&) {
         row.height = 0;
         row.subsidy = 0;

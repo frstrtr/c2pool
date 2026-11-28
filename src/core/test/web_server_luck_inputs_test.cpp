@@ -1103,3 +1103,31 @@ TEST(PoolLuckInputs, ParentRowRecordedLateWithNoHistoryHasNoRateAtFind)
     EXPECT_EQ(str(row, "luck_method"), "hashrate_unavailable");
     EXPECT_NEAR(num(row, "time_to_find"), 86400.0, 1e-6);
 }
+
+// A block whose time is far AHEAD of now (a header clock hours fast, a
+// mis-set node clock) is no fresher than one hours behind it: the live rate
+// is not its rate at find either way (|now - ts| > kLiveRateAtFindMaxLag).
+TEST(PoolLuckInputs, ParentRowWithAFutureTimeIsNotStoredAtTodaysRate)
+{
+    using FB = MiningInterface::FoundBlock;
+    const double now = std::floor(now_s());
+    const double H_now = 6.0e11, D = 2.0e7;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    std::vector<FB> written;
+    mi.set_found_block_persistence(
+        [&written](const FB& b) { written.push_back(b); return true; },
+        [] { return std::vector<FB>{}; });
+    mi.set_pool_hashrate_fn([H_now] { return H_now; });
+    for (double t = now - 600.0; t <= now; t += 60.0)
+        mi.add_luck_rate_sample(t, H_now, 0.0, D);
+    EXPECT_DOUBLE_EQ(mi.gross_pool_hashrate_at(now + 6 * 3600.0, now), 0.0);
+
+    record(mi, "LTC", 3211000, 0xf5, now + 6 * 3600.0, D, /*pool_rate=*/0.0);
+    ASSERT_EQ(written.size(), 1u);
+    EXPECT_DOUBLE_EQ(written.back().pool_hashrate, 0.0)
+        << "a block six hours ahead stored at the rate of now";
+    const auto row = find_row(mi.rest_recent_blocks(), "hash", hash_of(0xf5));
+    ASSERT_TRUE(row.is_object());
+    EXPECT_TRUE(row["pool_hashrate_at_find"].is_null()) << row.dump(1);
+    EXPECT_TRUE(row["pool_hashrate_source"].is_null());
+}
