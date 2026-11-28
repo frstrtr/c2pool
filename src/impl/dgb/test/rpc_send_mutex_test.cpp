@@ -30,7 +30,9 @@ namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
 
-// Answers every request on each accepted connection until it closes.
+// Answers every request on ONE accepted connection until the client closes
+// it, then returns (the client's close ends the thread, so no blocked
+// accept is left to interrupt).
 struct FakeRpcServer {
     asio::io_context ioc;
     asio::ip::tcp::acceptor acceptor{ioc, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)};
@@ -42,40 +44,36 @@ struct FakeRpcServer {
     void start()
     {
         th = std::thread([this] {
+            asio::ip::tcp::socket sock(ioc);
+            beast::error_code ec;
+            acceptor.accept(sock, ec);
+            if (ec)
+                return;
+            beast::flat_buffer buf;
             for (;;) {
-                asio::ip::tcp::socket sock(ioc);
-                beast::error_code ec;
-                acceptor.accept(sock, ec);
+                http::request<http::string_body> req;
+                http::read(sock, buf, req, ec);
                 if (ec)
                     return;
-                beast::flat_buffer buf;
-                for (;;) {
-                    http::request<http::string_body> req;
-                    http::read(sock, buf, req, ec);
-                    if (ec)
-                        break;
-                    nlohmann::json in = nlohmann::json::parse(req.body(), nullptr, false);
-                    nlohmann::json out;
-                    out["jsonrpc"] = "2.0";
-                    out["id"] = in.is_object() && in.contains("id") ? in["id"] : nlohmann::json(nullptr);
-                    out["result"] = {{"method", in.is_object() ? in.value("method", "") : ""},
-                                     {"n", served.fetch_add(1) + 1}};
-                    http::response<http::string_body> res{http::status::ok, 11};
-                    res.set(http::field::content_type, "application/json");
-                    res.keep_alive(true);
-                    res.body() = out.dump();
-                    res.prepare_payload();
-                    http::write(sock, res, ec);
-                    if (ec)
-                        break;
-                }
+                nlohmann::json in = nlohmann::json::parse(req.body(), nullptr, false);
+                nlohmann::json out;
+                out["jsonrpc"] = "2.0";
+                out["id"] = in.is_object() && in.contains("id") ? in["id"] : nlohmann::json(nullptr);
+                out["result"] = {{"method", in.is_object() ? in.value("method", "") : ""},
+                                 {"n", served.fetch_add(1) + 1}};
+                http::response<http::string_body> res{http::status::ok, 11};
+                res.set(http::field::content_type, "application/json");
+                res.keep_alive(true);
+                res.body() = out.dump();
+                res.prepare_payload();
+                http::write(sock, res, ec);
+                if (ec)
+                    return;
             }
         });
     }
-    void stop()
+    void join()
     {
-        beast::error_code ec;
-        acceptor.close(ec);
         if (th.joinable())
             th.join();
     }
@@ -115,6 +113,6 @@ TEST(DgbNodeRpc, TwoThreadsGetTheirOwnRepliesOnOneConnection)
         EXPECT_EQ(bad.load(), 0) << "a thread got another thread's reply or a broken one";
         EXPECT_EQ(ok.load(), 2 * kPerThread);
         EXPECT_EQ(server.served.load(), 2 * kPerThread);
-    }
-    server.stop();
+    }   // the client closes its connection: the server returns
+    server.join();
 }
