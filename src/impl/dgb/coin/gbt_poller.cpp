@@ -128,7 +128,7 @@ std::optional<GbtBody> GbtPoller::fetch_once()
     nlohmann::json req_body = {{"jsonrpc", "1.0"},
                                {"id", ++request_id_},
                                {"method", "getblocktemplate"},
-                               {"params", nlohmann::json::array({make_gbt_request(cfg_.rules)})}};
+                               {"params", make_gbt_params(cfg_.rules)}};
     http::request<http::string_body> req{http::verb::post, "/", 11};
     req.set(http::field::host, cfg_.host);
     req.set(http::field::content_type, "application/json");

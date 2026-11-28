@@ -45,6 +45,7 @@ struct FakeGbt {
     std::atomic<bool> answer{true};
     std::atomic<bool> done{false};
     std::atomic<int> requests{0};
+    std::atomic<int> positional_scrypt{0};   // requests with params[1] == "scrypt"
     nlohmann::json result;
     std::thread th;
 
@@ -76,6 +77,10 @@ struct FakeGbt {
                         break;   // the client has given up on this connection
                     }
                     nlohmann::json in = nlohmann::json::parse(req.body(), nullptr, false);
+                    if (in.is_object() && in.contains("params") && in["params"].is_array() && in["params"].size() == 2
+                        && in["params"][1] == "scrypt" && in["params"][0].is_object()
+                        && !in["params"][0].contains("algo"))
+                        ++positional_scrypt;
                     nlohmann::json out = {{"result", result}, {"error", nullptr},
                                           {"id", in.is_object() ? in["id"] : nlohmann::json(nullptr)}};
                     http::response<http::string_body> res{http::status::ok, 11};
@@ -151,6 +156,8 @@ TEST(DgbGbtPoller, PublishesTheTemplateWithItsBody)
     std::lock_guard<std::mutex> lk(mu);
     ASSERT_TRUE(got);
     EXPECT_EQ(got->height, 24200000u);
+    EXPECT_GE(srv.positional_scrypt.load(), 1) << "the algo is not params[1] (DigiByte Core reads it there)";
+    EXPECT_EQ(srv.positional_scrypt.load(), srv.requests.load());
     // A reply without a 64-hex previousblockhash is no template.
     EXPECT_FALSE(dgb::coin::parse_gbt_result({{"previousblockhash", "00"}, {"bits", "1a00ffff"}}).has_value());
 }

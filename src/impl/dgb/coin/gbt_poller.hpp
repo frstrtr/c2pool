@@ -4,7 +4,7 @@
 // GbtPoller: digibyted's getblocktemplate, fetched on a thread of its own
 // over a connection of its own, so the stratum IO thread never waits on
 // digibyted. Every poll_interval it asks for the template (rules "segwit",
-// algo "scrypt": make_gbt_request) and publishes {previousblockhash, bits,
+// algo "scrypt" as params[1]: make_gbt_params) and publishes {previousblockhash, bits,
 // height, transactions[], coinbasevalue} through the callback, as one
 // immutable value. Connect and each request are bounded (connect_timeout,
 // io_timeout); a failure closes the connection and the next try waits a
