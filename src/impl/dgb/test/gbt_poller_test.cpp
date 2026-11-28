@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// ---------------------------------------------------------------------------
+// digibyted's getblocktemplate on a thread of its own (coin::GbtPoller; rides
+// dgb_work_source_test):
+//   - a fetch publishes digibyted's template, body included;
+//   - a host that accepts and never answers is cut off at the request bound,
+//     stop() returns promptly while a request hangs, and the poller recovers
+//     when the host answers again;
+//   - the work source reads only the published value once a poller is
+//     bound: no request on the IO thread, a stale value is not served, and
+//     an embedded header takes digibyted's body only when its prevhash and
+//     height match.
+// ---------------------------------------------------------------------------
+
+#include <impl/dgb/coin/gbt_poller.hpp>
+#include <impl/dgb/coin/header_chain.hpp>
+#include <impl/dgb/coin/mempool.hpp>
+#include <impl/dgb/config_coin.hpp>
+#include <impl/dgb/stratum/work_source.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast.hpp>
+#include <nlohmann/json.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+
+// A getblocktemplate server: answers each request with `reply` while
+// `answer` is set; otherwise reads the request and never answers.
+struct FakeGbt {
+    asio::io_context ioc;
+    asio::ip::tcp::acceptor acceptor{ioc, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)};
+    std::atomic<bool> answer{true};
+    std::atomic<bool> done{false};
+    std::atomic<int> requests{0};
+    nlohmann::json result;
+    std::thread th;
+
+    uint16_t port() const { return acceptor.local_endpoint().port(); }
+    void start()
+    {
+        acceptor.non_blocking(true);
+        th = std::thread([this] {
+            while (!done) {
+                asio::ip::tcp::socket sock(ioc);
+                beast::error_code ec;
+                acceptor.accept(sock, ec);
+                if (ec) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+                sock.non_blocking(false);
+                beast::flat_buffer buf;
+                while (!done) {
+                    http::request<http::string_body> req;
+                    http::read(sock, buf, req, ec);
+                    if (ec)
+                        break;
+                    ++requests;
+                    if (!answer) {
+                        // Hang: keep the connection, answer nothing.
+                        while (!answer && !done)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        break;   // the client has given up on this connection
+                    }
+                    nlohmann::json in = nlohmann::json::parse(req.body(), nullptr, false);
+                    nlohmann::json out = {{"result", result}, {"error", nullptr},
+                                          {"id", in.is_object() ? in["id"] : nlohmann::json(nullptr)}};
+                    http::response<http::string_body> res{http::status::ok, 11};
+                    res.keep_alive(true);
+                    res.body() = out.dump();
+                    res.prepare_payload();
+                    http::write(sock, res, ec);
+                    if (ec)
+                        break;
+                }
+            }
+        });
+    }
+    ~FakeGbt()
+    {
+        done = true;
+        if (th.joinable())
+            th.join();
+    }
+};
+
+nlohmann::json sample_result(const std::string& prev, uint32_t height)
+{
+    return {{"previousblockhash", prev},
+            {"bits", "1a00ffff"},
+            {"height", height},
+            {"coinbasevalue", 27000000000ULL},
+            {"transactions", nlohmann::json::array({{{"data", "00"}, {"fee", 1000}}})}};
+}
+
+dgb::coin::GbtPollerConfig fast_config(uint16_t port)
+{
+    dgb::coin::GbtPollerConfig c;
+    c.port = port;
+    c.userpass = "u:p";
+    c.poll_interval = std::chrono::milliseconds(50);
+    c.connect_timeout = std::chrono::milliseconds(300);
+    c.io_timeout = std::chrono::milliseconds(300);
+    c.max_backoff = std::chrono::milliseconds(100);
+    return c;
+}
+
+} // namespace
+
+TEST(DgbGbtPoller, PublishesTheTemplateWithItsBody)
+{
+    FakeGbt srv;
+    srv.result = sample_result(std::string(56, '0') + "0badf00d", 24200000);
+    srv.start();
+    std::mutex mu;
+    std::shared_ptr<const dgb::coin::GbtBody> got;
+    dgb::coin::GbtPoller poller(fast_config(srv.port()), [&](std::shared_ptr<const dgb::coin::GbtBody> b) {
+        std::lock_guard<std::mutex> lk(mu);
+        got = std::move(b);
+    });
+    const auto one = poller.fetch_once();
+    ASSERT_TRUE(one.has_value());
+    EXPECT_EQ(one->previousblockhash, std::string(56, '0') + "0badf00d");
+    EXPECT_EQ(one->bits, "1a00ffff");
+    EXPECT_EQ(one->height, 24200000u);
+    EXPECT_EQ(one->coinbasevalue, std::optional<uint64_t>(27000000000ULL));
+    EXPECT_EQ(one->transactions.size(), 1u);
+    poller.start();
+    for (int i = 0; i < 100; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (got)
+                break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    poller.stop();
+    std::lock_guard<std::mutex> lk(mu);
+    ASSERT_TRUE(got);
+    EXPECT_EQ(got->height, 24200000u);
+    // A reply without a 64-hex previousblockhash is no template.
+    EXPECT_FALSE(dgb::coin::parse_gbt_result({{"previousblockhash", "00"}, {"bits", "1a00ffff"}}).has_value());
+}
+
+TEST(DgbGbtPoller, AHungHostIsCutOffStopsPromptlyAndRecovers)
+{
+    FakeGbt srv;
+    srv.result = sample_result(std::string(56, '0') + "0badf00d", 24200000);
+    srv.answer = false;
+    srv.start();
+    dgb::coin::GbtPoller poller(fast_config(srv.port()), {});
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(poller.fetch_once().has_value()) << "a hung host answered";
+    const auto took = std::chrono::steady_clock::now() - t0;
+    EXPECT_LT(took, std::chrono::milliseconds(2000)) << "the request bound did not cut the hung host off";
+    // stop() while the loop's request hangs: returns promptly.
+    poller.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto s0 = std::chrono::steady_clock::now();
+    poller.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - s0, std::chrono::milliseconds(1000)) << "stop() waited on the host";
+    // The host answers again: the next fetch recovers.
+    srv.answer = true;
+    std::optional<dgb::coin::GbtBody> ok;
+    for (int i = 0; i < 20 && !ok; ++i)
+        ok = poller.fetch_once();
+    ASSERT_TRUE(ok.has_value()) << "no recovery once the host answers";
+    EXPECT_GE(poller.failures(), 1u);
+}
+
+TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
+{
+    c2pool::dgb::HeaderChain chain;
+    dgb::coin::Mempool mempool;
+    auto submit = [](const std::vector<unsigned char>&, uint32_t) -> bool { return false; };
+    dgb::stratum::DGBWorkSource ws(chain, mempool, false, submit,
+                                   [](uint32_t h) -> uint64_t { return dgb::CoinParams::subsidy(h); });
+    std::atomic<int> calls{0};
+    ws.set_gbt_tip_fn([&calls]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        ++calls;   // a request on the IO thread: must not happen once a poller is bound
+        return std::nullopt;
+    });
+    int64_t now = 1'800'000'000;
+    ws.set_gbt_clock([&now]() { return now; });
+    ws.set_gbt_poller_bound(true);
+    EXPECT_FALSE(ws.get_current_work_template().contains("previousblockhash")) << "work without a published template";
+    dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+    t.transactions = nlohmann::json::array();
+    t.coinbasevalue = dgb::CoinParams::subsidy(24200000);
+    ws.publish_gbt(t);
+    const auto served = ws.get_current_work_template();
+    ASSERT_TRUE(served.contains("previousblockhash"));
+    EXPECT_EQ(served["previousblockhash"].get<std::string>(), std::string(56, '0') + "0badf00d");
+    EXPECT_EQ(served["height"].get<uint32_t>(), 24200000u);
+    // Stale (older than kGbtBodyFreshSec): not served.
+    now += dgb::stratum::DGBWorkSource::kGbtBodyFreshSec + 1;
+    EXPECT_FALSE(ws.get_current_work_template().contains("previousblockhash")) << "a stale published template was served";
+    EXPECT_EQ(calls.load(), 0) << "the IO thread asked digibyted itself";
+}

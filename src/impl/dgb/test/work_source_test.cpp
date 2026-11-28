@@ -1105,6 +1105,27 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     ws->set_gbt_tip_fn(nullptr);
     ws->set_tip_clock(nullptr);
     ws->set_embedded_txs(false);
+
+    // A bound GBT poller's fresh template that agrees with the embedded
+    // header (prevhash and height): its body, even without --embedded-txs;
+    // one for another block: not used.
+    ws->set_tip_recent_sec(0);
+    ws->set_gbt_poller_bound(true);
+    dgb::stratum::DGBWorkSource::GbtTip agree{expected_prev, "1a47e953", 24155942};
+    agree.transactions = gbt_txs;
+    agree.coinbasevalue = 987654321;
+    ws->publish_gbt(agree);
+    auto agreed = ws->get_current_work_template();
+    EXPECT_EQ(agreed["previousblockhash"].get<std::string>(), expected_prev) << "the header is the embedded chain's";
+    EXPECT_EQ(agreed["transactions"], gbt_txs) << "digibyted's agreeing body not used";
+    EXPECT_EQ(agreed["coinbasevalue"].get<uint64_t>(), 987654321u);
+    dgb::stratum::DGBWorkSource::GbtTip other = agree;
+    other.previousblockhash = std::string(56, '0') + "0badf00d";
+    ws->publish_gbt(other);
+    auto differs = ws->get_current_work_template();
+    EXPECT_TRUE(differs["transactions"].empty()) << "a body for another block was used";
+    EXPECT_EQ(differs["coinbasevalue"].get<uint64_t>(), subsidy);
+    ws->set_gbt_poller_bound(false);
 }
 
 // main_dgb arms the tip check on mainnet only.

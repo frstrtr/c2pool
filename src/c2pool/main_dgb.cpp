@@ -82,6 +82,7 @@
 #include <impl/dgb/redistribute.hpp>    // Redistribute V2 node-local payout policy (#307)
 #include <impl/dgb/config_pool.hpp>     // PoolConfig::COMBINED_DONATION_SCRIPT (donate identity)
 #include <impl/dgb/coin/p2p_node.hpp>
+#include <impl/dgb/coin/gbt_poller.hpp> // GbtPoller: digibyted GBT on its own thread
 #include <impl/dgb/coin/rpc.hpp>        // NodeRPC — external-daemon submitblock arm (#82)
 #include <impl/dgb/coin/rpc_conf.hpp>   // digibyte.conf creds resolution (rpcpassword off argv)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
@@ -862,6 +863,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         }
     }
     std::unique_ptr<dgb::coin::NodeRPC> rpc;
+    std::unique_ptr<dgb::coin::GbtPoller> gbt_poller;   // started once the work source exists
     if (rpc_conf.armed()) {
         rpc = std::make_unique<dgb::coin::NodeRPC>(&ioc, /*coin=*/nullptr, testnet,
                                                   /*dev_relax_algo_softforks=*/dev_relax_algo_softforks);
@@ -1771,53 +1773,37 @@ int run_node(const core::CoinParams& params, bool testnet,
     // dashd_fallback); stratum/ holds only the std::function seam. UNARMED (no
     // digibyte.conf creds) -> seam left unbound -> truthful absence, byte-identical
     // to the daemon-less default build. A real embedded tip always wins over this.
-    if (rpc) {
-        auto* rpc_ptr = rpc.get();
-        work_source->set_gbt_tip_fn(
-            [rpc_ptr]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-                try {
-                    // DGB GBT: "segwit" BIP9 rule; NodeRPC::getblocktemplate injects
-                    // the mandatory separate Scrypt "algo" param (V36 Scrypt-only).
-                    nlohmann::json tmpl = rpc_ptr->getblocktemplate({"segwit"});
-                    if (!tmpl.is_object())
-                        return std::nullopt;
-                    auto ph = tmpl.find("previousblockhash");
-                    auto bt = tmpl.find("bits");
-                    if (ph == tmpl.end() || !ph->is_string() ||
-                        bt == tmpl.end() || !bt->is_string())
-                        return std::nullopt;
-                    dgb::stratum::DGBWorkSource::GbtTip tip;
-                    tip.previousblockhash = ph->get<std::string>();
-                    tip.bits              = bt->get<std::string>();
-                    if (auto ht = tmpl.find("height"); ht != tmpl.end() && ht->is_number_unsigned())
-                        tip.height = ht->get<uint32_t>();
-                    // digibyted's block body: its transactions and coinbasevalue.
-                    if (auto tx = tmpl.find("transactions"); tx != tmpl.end() && tx->is_array())
-                        tip.transactions = *tx;
-                    if (auto cv = tmpl.find("coinbasevalue"); cv != tmpl.end() && cv->is_number_unsigned())
-                        tip.coinbasevalue = cv->get<uint64_t>();
-                    // GBT previousblockhash is 64-hex big-endian display -- the
-                    // exact u256_be_display_hex convention the embedded path emits,
-                    // so it flows verbatim (parity by the daemon's own GBT contract).
-                    // Width-guard so a malformed reply is a truthful absence, never a
-                    // fabricated short id.
-                    if (tip.previousblockhash.size() != 64)
-                        return std::nullopt;
-                    return tip;
-                } catch (const std::exception& e) {
-                    std::cerr << "[DGB-STRATUM] GBT tip fallback RPC failed: "
-                              << e.what() << " -- prevhash/bits held absent"
-                              << std::endl;
-                    return std::nullopt;
-                }
+    // digibyted's getblocktemplate comes from the GBT poller: its own thread
+    // and its own connection (connect 5 s / request 10 s bounds, backoff to
+    // 30 s), polling every 2 s and publishing into the work source, which
+    // reads only the published value: the stratum IO thread never waits on
+    // digibyted. Unarmed (no digibyted creds): nothing bound, as before.
+    if (rpc_conf.armed()) {
+        dgb::coin::GbtPollerConfig gcfg;
+        gcfg.host = rpc_conf.host;
+        gcfg.port = rpc_conf.port;
+        gcfg.userpass = rpc_conf.userpass();
+        gbt_poller = std::make_unique<dgb::coin::GbtPoller>(
+            gcfg, [weak = std::weak_ptr<dgb::stratum::DGBWorkSource>(work_source)](
+                      std::shared_ptr<const dgb::coin::GbtBody> b) {
+                auto ws = weak.lock();   // the work source may be gone at shutdown
+                if (!ws)
+                    return;
+                dgb::stratum::DGBWorkSource::GbtTip tip;
+                tip.previousblockhash = b->previousblockhash;
+                tip.bits = b->bits;
+                tip.height = b->height;
+                tip.transactions = b->transactions;
+                tip.coinbasevalue = b->coinbasevalue;
+                ws->publish_gbt(tip);
             });
-        std::cout << "[DGB] stratum GBT tip fallback ARMED: previousblockhash+bits "
-                     "<- digibyted getblocktemplate (embedded-empty-chain path)"
+        work_source->set_gbt_poller_bound(true);
+        gbt_poller->start();
+        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << rpc_conf.host << ":" << rpc_conf.port
+                  << ", every 2 s): its template, and its transactions when it agrees with the header chain"
                   << std::endl;
     } else {
-        std::cout << "[DGB] stratum GBT tip fallback UNARMED (no digibyted creds) "
-                     "-- prevhash/bits truthful-absent until embedded chain feeds"
-                  << std::endl;
+        std::cout << "[DGB] digibyted getblocktemplate poller UNARMED (no digibyted creds)" << std::endl;
     }
 
     // -- Phase-B producer bind: per-connection coinbase PPLNS inputs ----------
@@ -3130,6 +3116,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);
     stratum_server.reset();

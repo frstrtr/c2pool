@@ -539,10 +539,39 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
     // The block's transactions, from one source with its header:
     //  - digibyted's header: its own body (GBT transactions[] and
     //    coinbasevalue), as python takes it;
-    //  - an embedded header: the embedded mempool's selection (fee-known,
-    //    inputs in the UTXO view) when --embedded-txs is on, else none.
+    //  - an embedded header that digibyted's fresh published template agrees
+    //    with (the same prevhash and height): that body;
+    //  - else an embedded header: the embedded mempool's selection
+    //    (fee-known, inputs in the UTXO view) when --embedded-txs is on,
+    //    else none.
     // None: coinbase-only, the subsidy alone.
-    if (from_gbt && gbt_body && gbt_body->coinbasevalue) {
+    if (!from_gbt && in.previousblockhash) {
+        int state = 0;
+        if (auto pub = fresh_published_gbt()) {
+            const auto lower = [](std::string x) {
+                for (auto& c : x)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                return x;
+            };
+            if (lower(pub->previousblockhash) == lower(*in.previousblockhash) && pub->height == in.next_height) {
+                gbt_body = *pub;
+                state = 1;
+            } else {
+                state = 2;
+            }
+        }
+        const int was = gbt_body_state_.exchange(state);
+        if (was != state && (state != 0 || was > 0)) {
+            if (state == 1)
+                LOG_INFO << "[DGB-STRATUM] digibyted's template agrees with the header chain: serving its transactions";
+            else if (state == 2)
+                LOG_WARNING << "[DGB-STRATUM] digibyted's template is for another block than the header chain's tip:"
+                               " its transactions are not used";
+            else
+                LOG_WARNING << "[DGB-STRATUM] no fresh digibyted template: its transactions are not used";
+        }
+    }
+    if (gbt_body && gbt_body->coinbasevalue) {
         in.transactions  = gbt_body->transactions.is_array() ? gbt_body->transactions : nlohmann::json::array();
         in.coinbasevalue = *gbt_body->coinbasevalue;
     } else if (!from_gbt && embedded_txs_.load()) {
@@ -1679,8 +1708,33 @@ void DGBWorkSource::set_gbt_tip_fn(GbtTipFn fn)
     gbt_tip_fail_time_ = 0;
 }
 
+void DGBWorkSource::publish_gbt(const GbtTip& tip)
+{
+    auto v = std::make_shared<const GbtTip>(tip);
+    std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
+    published_gbt_time_ = gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
+    published_gbt_ = std::move(v);
+}
+
+std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt() const
+{
+    std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
+    if (!published_gbt_)
+        return nullptr;
+    const int64_t now = gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
+    if (now - published_gbt_time_ > kGbtBodyFreshSec)
+        return nullptr;
+    return published_gbt_;
+}
+
 std::optional<DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fallback() const
 {
+    // A bound GBT poller: its published value only (never a request here).
+    if (gbt_poller_bound_.load()) {
+        if (auto p = fresh_published_gbt())
+            return *p;
+        return std::nullopt;
+    }
     // Copy the seam + serve a fresh-enough cache under the lock; run the blocking
     // RPC round-trip OUTSIDE the lock (single io_context thread today, but never
     // hold a lock across network IO). TTL-bound so per-heartbeat template/prevhash

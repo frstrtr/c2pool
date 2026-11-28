@@ -392,6 +392,15 @@ public:
     };
     using GbtTipFn = std::function<std::optional<GbtTip>()>;
     void set_gbt_tip_fn(GbtTipFn fn);
+    /// digibyted's template published by the GBT poller (its own thread and
+    /// connection, coin::GbtPoller), stamped now. Once a poller is bound
+    /// (set_gbt_poller_bound), the GBT fallback reads only this, never
+    /// waiting on digibyted, and an embedded header whose prevhash and height
+    /// it matches takes its body. A published value counts while at most
+    /// kGbtBodyFreshSec old.
+    void publish_gbt(const GbtTip& tip);
+    void set_gbt_poller_bound(bool on) { gbt_poller_bound_.store(on); }
+    static constexpr int64_t kGbtBodyFreshSec = 4;   // two 2 s poll periods
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -636,6 +645,12 @@ private:
     mutable int64_t               gbt_tip_fail_time_ = 0;   // last failed GBT (negative cache)
     std::function<int64_t()>      gbt_clock_;               // under gbt_tip_mutex_
     static constexpr int64_t      GBT_TIP_TTL_SECONDS = 5;
+    std::shared_ptr<const GbtTip> published_gbt_;           // under gbt_tip_mutex_
+    int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
+    std::atomic<bool>             gbt_poller_bound_{false};
+    mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
+    std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
