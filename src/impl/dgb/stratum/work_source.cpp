@@ -571,10 +571,19 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     if (!from_gbt && in.previousblockhash) {
         int state = 0;
         int bits_state = 0;
+        int height_state = 0;
+        const uint32_t embedded_next = in.next_height;
         if (auto pub = fresh_published_gbt()) {
-            if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash) && pub->height == in.next_height) {
+            if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash)) {
                 gbt_body = pub;
                 state = 1;
+                // The same parent at another height: digibyted's, at once
+                // (the parent fixes the next height; this node's differs).
+                if (pub->height != 0 && pub->height != in.next_height) {
+                    note_height(*in.previousblockhash, in.next_height, &pub->height);
+                    in.next_height = pub->height;
+                    height_state = 1;
+                }
                 // The same block, other bits: digibyted's (its own
                 // MultiShield), at once.
                 if (in.bits && !pub->bits.empty() && lower_hex(pub->bits) != lower_hex(*in.bits)) {
@@ -588,6 +597,8 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
         }
         if (bits_state == 0)
             note_bits(in.next_height, in.bits ? *in.bits : std::string(), nullptr);
+        if (height_state == 0)
+            note_height(*in.previousblockhash, embedded_next, nullptr);
         const int was = gbt_body_state_.exchange(state);
         if (was != state && (state != 0 || was > 0)) {
             if (state == 1)
@@ -1856,8 +1867,10 @@ std::shared_ptr<const DGBWorkSource::GbtTip>
 DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const
 {
     auto pub = fresh_published_gbt();
+    // Another parent. The same parent at another height is not one: the
+    // template takes digibyted's height at once (get_current_work_template).
     const bool other_block = pub && pub->height != 0
-        && (lower_hex(pub->previousblockhash) != lower_hex(prevhash) || pub->height != height);
+        && lower_hex(pub->previousblockhash) != lower_hex(prevhash);
     if (!other_block) {
         // Agrees, or no fresh template (no second view to go by).
         gbt_disagree_since_.store(0);
@@ -1899,8 +1912,6 @@ void DGBWorkSource::set_cross_state(int state, const GbtTip* pub, const std::str
         std::ostringstream o;
         o << "digibyted prev " << pub->previousblockhash << " height " << pub->height << ", header chain prev "
           << prevhash << " height " << height << ", for " << for_sec << " s";
-        if (lower_hex(pub->previousblockhash) == lower_hex(prevhash))
-            o << "; the same parent at another height: the block heights disagree";
         return o.str();
     };
     switch (state) {
@@ -1949,6 +1960,30 @@ void DGBWorkSource::note_bits(uint32_t height, const std::string& embedded, cons
                   << " for the same block: serving digibyted's. This node's DGB difficulty calculation is"
                      " wrong for this algo/height.";
     bits_mismatch_active_ = true;
+}
+
+void DGBWorkSource::note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const
+{
+    std::lock_guard<std::mutex> lk(cross_mutex_);
+    if (!digibyted) {
+        if (height_mismatch_active_)
+            LOG_INFO << "[DGB-STRATUM] the header chain's next height agrees with digibyted's again (" << embedded
+                     << " at parent " << parent << ")";
+        height_mismatch_active_ = false;
+        return;
+    }
+    // One count per parent (and digibyted height) served at digibyted's height.
+    const bool fresh = !height_mismatch_active_ || cross_stats_.last_height_parent != parent
+        || cross_stats_.last_height_digibyted != *digibyted;
+    if (fresh) {
+        ++cross_stats_.height_mismatches;
+        cross_stats_.last_height_parent = parent;
+        cross_stats_.last_height_embedded = embedded;
+        cross_stats_.last_height_digibyted = *digibyted;
+        LOG_ERROR << "[DGB-STRATUM] HEIGHT MISMATCH at parent " << parent << ": header chain next " << embedded
+                  << ", digibyted " << *digibyted << ": serving digibyted's height";
+    }
+    height_mismatch_active_ = true;
 }
 
 DGBWorkSource::GbtCrossStats DGBWorkSource::gbt_cross_stats() const

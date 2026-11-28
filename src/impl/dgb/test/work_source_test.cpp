@@ -1203,13 +1203,6 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     hold(lower_unknown, 600);
     EXPECT_EQ(prev_of(), expected_prev);
     EXPECT_EQ(state(), "digibyted_behind");
-    // The same parent at a lower height: not followed either.
-    agree_again();
-    WS::GbtTip same_parent_lower = agree;
-    same_parent_lower.height = next_h - 1;
-    hold(same_parent_lower, 600);
-    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
-    EXPECT_EQ(state(), "digibyted_behind");
 
     // 3. Competing tips: the same height, another prevhash: digibyted's.
     agree_again();
@@ -1219,13 +1212,40 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     EXPECT_EQ(prev_of(), rival.previousblockhash);
     EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
     EXPECT_EQ(state(), "competing_tips");
-    // The same parent at a higher height: the chain behind, digibyted's.
+    // The same parent at another height, either direction: the parent fixes
+    // the next height, so digibyted's, at once (no wait), with its body,
+    // counted once per parent and height.
     agree_again();
+    EXPECT_EQ(ws->gbt_cross_stats().height_mismatches, 0u);
     WS::GbtTip same_parent_higher = agree;
     same_parent_higher.height = next_h + 1;
-    hold(same_parent_higher, WS::kGbtDisagreeSec);
-    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h + 1);
-    EXPECT_EQ(state(), "embedded_behind");
+    ws->publish_gbt(same_parent_higher);
+    auto higher = ws->get_current_work_template();
+    EXPECT_EQ(higher["previousblockhash"].get<std::string>(), expected_prev);
+    EXPECT_EQ(higher["height"].get<uint32_t>(), next_h + 1) << "the header chain's height kept for this parent";
+    EXPECT_EQ(higher["transactions"], gbt_txs) << "not the template's body";
+    EXPECT_EQ(higher["coinbasevalue"].get<uint64_t>(), 987654321u);
+    EXPECT_EQ(state(), "agree") << "the same parent is no other block";
+    (void)ws->get_current_work_template();
+    auto hx = ws->gbt_cross_stats();
+    EXPECT_EQ(hx.height_mismatches, 1u) << "one parent, counted once";
+    EXPECT_EQ(hx.last_height_parent, expected_prev);
+    EXPECT_EQ(hx.last_height_embedded, next_h);
+    EXPECT_EQ(hx.last_height_digibyted, next_h + 1);
+    WS::GbtTip same_parent_lower = agree;
+    same_parent_lower.height = next_h - 1;
+    ws->publish_gbt(same_parent_lower);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h - 1)
+        << "the header chain's height kept when digibyted's is lower";
+    hx = ws->gbt_cross_stats();
+    EXPECT_EQ(hx.height_mismatches, 2u);
+    EXPECT_EQ(hx.last_height_digibyted, next_h - 1);
+    clk += 600;   // held: still digibyted's height, no wait involved
+    ws->publish_gbt(same_parent_lower);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h - 1);
+    EXPECT_EQ(ws->gbt_cross_stats().height_mismatches, 2u);
+    agree_again();
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
 
     // 4. No fresh template (the poller stopped): the chain's tip.
     clk += WS::kGbtBodyFreshSec + 1;

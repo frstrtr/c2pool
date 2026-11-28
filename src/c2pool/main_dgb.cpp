@@ -2534,6 +2534,12 @@ int run_node(const core::CoinParams& params, bool testnet,
                                           {"embedded_bits", x.last_embedded_bits},
                                           {"digibyted_bits", x.last_digibyted_bits}};
                 }
+                g["height_mismatches"] = x.height_mismatches;
+                if (x.height_mismatches > 0) {
+                    g["last_height_mismatch"] = {{"parent", x.last_height_parent},
+                                                 {"embedded_next", x.last_height_embedded},
+                                                 {"digibyted", x.last_height_digibyted}};
+                }
                 r["gbt_cross_check"] = g;
             }
             return r;

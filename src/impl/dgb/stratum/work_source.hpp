@@ -423,8 +423,12 @@ public:
     /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
     /// (python's work refresh, about every 15 s).
     static constexpr int64_t kGbtTxRefreshSec = 15;
-    /// digibyted's fresh template for another block than the embedded
-    /// chain's tip (another prevhash or height) for kGbtDisagreeSec on end:
+    /// digibyted's fresh template on the chain's tip (the same prevhash) at
+    /// another height: digibyted's height at once, with that template's body
+    /// (the next height is the parent's; this node's derivation differs),
+    /// logged as an error and counted, whatever the direction.
+    /// digibyted's fresh template for another parent than the embedded
+    /// chain's tip (another prevhash) for kGbtDisagreeSec on end:
     ///  - digibyted behind (its height below the chain's next height, or its
     ///    prevhash a retained header below the chain's tip): the chain's tip;
     ///  - the chain behind (digibyted's height above, its prevhash not
@@ -440,6 +444,10 @@ public:
         uint32_t    last_mismatch_height = 0;
         std::string last_embedded_bits;
         std::string last_digibyted_bits;
+        uint64_t    height_mismatches = 0;        // parents served at digibyted's other height
+        std::string last_height_parent;
+        uint32_t    last_height_embedded = 0;     // the header chain's next height
+        uint32_t    last_height_digibyted = 0;
     };
     GbtCrossStats gbt_cross_stats() const;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
@@ -704,10 +712,12 @@ private:
     mutable std::atomic<int>      gbt_cross_state_{kCrossAgree};
     mutable std::mutex            cross_mutex_;
     mutable bool                  bits_mismatch_active_ = false;   // under cross_mutex_
+    mutable bool                  height_mismatch_active_ = false; // under cross_mutex_
     mutable GbtCrossStats         cross_stats_;                    // under cross_mutex_ (not .state)
     void set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
                          int64_t for_sec) const;
     void note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const;
+    void note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const;
     int64_t gbt_now() const;
     /// The fresh published template when it has been for another block than
     /// (prevhash, height) for kGbtDisagreeSec (kept in gbt_disagree_since_),

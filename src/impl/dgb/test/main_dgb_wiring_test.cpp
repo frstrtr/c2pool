@@ -136,7 +136,8 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
                              "if (gbt_poller) gbt_poller->stop();",
                              "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());",
                              "req.share_difficulty  = block.share_difficulty;",
-                             "r[\"gbt_cross_check\"] = g;"})
+                             "r[\"gbt_cross_check\"] = g;",
+                             "g[\"height_mismatches\"] = x.height_mismatches;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
 }
