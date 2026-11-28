@@ -22,6 +22,7 @@
 // Share.check / generate_transaction (python2 + twisted; not in CI).
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/address_encoding.hpp>
 #include <impl/dgb/coin/coinbase_scriptsig.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
@@ -145,6 +146,7 @@ struct OracleRig {
             req.payout_script = payout;
             req.merged_addrs = merged;
             req.next_block_height = block.height;
+            req.segwit_data = dgb::coin::segwit_data_of(block.txs);   // main_dgb's producer
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;

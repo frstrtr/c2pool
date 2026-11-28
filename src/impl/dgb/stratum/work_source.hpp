@@ -44,6 +44,7 @@
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
 #include <core/pow.hpp>       // core::SubsidyFunc — embedded coinbasevalue SSOT feed
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/coin/connection_coinbase.hpp>  // ConnCoinbasePplnsInputs (PPLNS->coinbase SSOT)
 
 #include <atomic>
@@ -128,6 +129,13 @@ public:
         /// The share's donation when its job set one (a split job,
         /// JobSnapshot::share_donation); none: the node's own (--give-author).
         std::optional<uint16_t>    donation;
+        /// The job's transactions (none: coinbase-only): their wtxid merkle
+        /// root (segwit_data, under the P2Pool witness commitment), the
+        /// share's merkle_link branch over their data hashes, and their bytes
+        /// (hex, with witness) for the block.
+        uint256                    witness_root;
+        std::vector<uint256>       share_merkle_branch;
+        std::shared_ptr<const std::vector<std::string>> tx_data;
     };
 
     /// Callback invoked when `mining_submit` validates a submission whose
@@ -339,6 +347,10 @@ public:
         uint32_t height = 0;
         uint32_t bits   = 0;
         uint64_t value  = 0;
+        /// The block's transactions after python's inclusion rule (none:
+        /// coinbase-only): the producer's segwit_data and the job's branches
+        /// and body all come from these.
+        std::vector<dgb::coin::JobTx> txs;
         double   local_hash_rate = 0.0;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
@@ -372,6 +384,11 @@ public:
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
         uint32_t    height = 0;         ///< GBT height (the next block's); 0 = unknown: no work
+        /// digibyted's block body: GBT transactions[] ({data, txid, hash,
+        /// fee}, in template order) and coinbasevalue (none: the subsidy at
+        /// `height` and no transactions).
+        nlohmann::json              transactions = nlohmann::json::array();
+        std::optional<uint64_t>     coinbasevalue;
     };
     using GbtTipFn = std::function<std::optional<GbtTip>()>;
     void set_gbt_tip_fn(GbtTipFn fn);
@@ -388,6 +405,11 @@ public:
     /// GBT fallback's template is served when bound, else no work: the
     /// embedded template would be for an old height and prevhash.
     void set_tip_recent_sec(uint32_t sec) { tip_recent_sec_.store(sec); }
+    /// Blocks from the embedded header chain carry the embedded mempool's
+    /// transactions (python's inclusion rule) only when on (--embedded-txs);
+    /// off, the default: coinbase-only. digibyted's transactions never mix
+    /// with an embedded header.
+    void set_embedded_txs(bool on) { embedded_txs_.store(on); }
     /// The tip-age clock (seconds), a test seam; unset: std::time.
     void set_tip_clock(std::function<int64_t()> fn)
     {
@@ -577,6 +599,7 @@ private:
     mutable std::mutex          pplns_inputs_mutex_;
     PplnsInputsFn               pplns_inputs_fn_;
     std::atomic<uint32_t>       tip_recent_sec_{0};
+    std::atomic<bool>           embedded_txs_{false};
     mutable std::mutex          work_hold_mutex_;
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;

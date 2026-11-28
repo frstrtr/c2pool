@@ -2195,7 +2195,10 @@ uint256 create_local_share_v35(
     bool     has_frozen = false,
     const std::vector<uint256>& frozen_merkle_branches = {},
     const uint256& frozen_witness_root = uint256(),
-    uint64_t desired_version = 36)
+    uint64_t desired_version = 36,
+    // The share's own merkle_link (python get_share: over [None] + the
+    // hash256(data) hashes of the job's transactions); empty: merkle_branches.
+    const std::vector<uint256>& share_merkle_branch = {})
 {
     PaddingBugfixShare share;
     share.m_min_header = min_header;
@@ -2307,8 +2310,9 @@ uint256 create_local_share_v35(
     // ref_merkle_link: empty
     share.m_ref_merkle_link.m_branch.clear();
     share.m_ref_merkle_link.m_index = 0;
-    // merkle_link: from Stratum
-    share.m_merkle_link.m_branch = merkle_branches;
+    // merkle_link: python's, over the transactions' data hashes when given
+    // (a witness transaction's is its wtxid), else the stratum branches.
+    share.m_merkle_link.m_branch = share_merkle_branch.empty() ? merkle_branches : share_merkle_branch;
     share.m_merkle_link.m_index  = 0;
 
     // Segwit data
@@ -2499,7 +2503,11 @@ uint256 create_local_share_v35(
             coinbase_bytes_for_hashlink.data(), coinbase_bytes_for_hashlink.size());
         gentx_hash_for_header = Hash(cb_span);
     }
-    uint256 merkle_root = check_merkle_link(gentx_hash_for_header, share.m_merkle_link);
+    // The header's merkle root: over segwit_data.txid_merkle_link when the
+    // share carries one (python Share.__init__), else merkle_link.
+    uint256 merkle_root = check_merkle_link(gentx_hash_for_header,
+                                            share.m_segwit_data.has_value() ? share.m_segwit_data->m_txid_merkle_link
+                                                                            : share.m_merkle_link);
 
     header_stream << merkle_root;
     header_stream << min_header.m_timestamp;
@@ -2592,7 +2600,8 @@ uint256 create_local_share(
     const uint256& frozen_witness_root = uint256(),
     const std::vector<unsigned char>& frozen_merged_coinbase_info = {},
     int64_t share_version = 36,
-    uint64_t desired_version = 36)
+    uint64_t desired_version = 36,
+    const std::vector<uint256>& share_merkle_branch = {})   // V35: create_local_share_v35's
 {
     // V35 path: delegate to version-specific implementation
     if (share_version <= 35)
@@ -2601,7 +2610,8 @@ uint256 create_local_share(
             payout_script, donation, stale_info, segwit_active, witness_commitment_hex,
             actual_coinbase_bytes, witness_root, override_max_bits, override_bits,
             frozen_absheight, frozen_abswork, frozen_far_share_hash, frozen_timestamp,
-            has_frozen, frozen_merkle_branches, frozen_witness_root, desired_version);
+            has_frozen, frozen_merkle_branches, frozen_witness_root, desired_version,
+            share_merkle_branch);
 
     MergedMiningShare share;
     share.m_min_header = min_header;

@@ -24,9 +24,11 @@
 // (kat_params); everything else is the production path.
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/conn_job_producer.hpp>
 #include <impl/dgb/coin/aux_doge_payout_provider.hpp>
 #include "doge_backend_fixture.hpp"
+#include "oracle_txset.hpp"
 #include <impl/dgb/run_loop_mint.hpp>
 #include <impl/dgb/coin/reconstruct_closure.hpp>
 #include <impl/dgb/share.hpp>
@@ -57,6 +59,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -138,6 +141,8 @@ struct RtRig {
     dgb::stratum::DGBWorkSource::JobBlock last_block;   // what the producer was handed
     std::string tip_bits = "1b0404cb";                   // the template's block bits
     Bytes won_block;                                     // the last won block sent
+    nlohmann::json gbt_transactions = nlohmann::json::array();   // digibyted's body
+    std::optional<uint64_t> gbt_coinbasevalue;
     Bytes last_payout;                                   // what the producer was handed
     std::vector<std::pair<uint32_t, Bytes>> last_merged;
     uint256 minted;
@@ -153,7 +158,10 @@ struct RtRig {
         hc.set_base_height(kRtBlockHeight);
         ws = std::make_unique<dgb::stratum::DGBWorkSource>(hc, mempool, false, submit, kRtSubsidy);
         ws->set_gbt_tip_fn([this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-            return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", tip_bits, kRtBlockHeight};
+            dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", tip_bits, kRtBlockHeight};
+            t.transactions = gbt_transactions;
+            t.coinbasevalue = gbt_coinbasevalue;
+            return t;
         });
         ws->set_pplns_inputs_fn([this](const uint256& prev, const std::string&, const Bytes& payout,
                                        const std::vector<std::pair<uint32_t, Bytes>>& merged, const Bytes& aux, const dgb::stratum::DGBWorkSource::JobBlock& block)
@@ -163,6 +171,7 @@ struct RtRig {
             req.payout_script = payout;
             req.merged_addrs = merged;
             req.next_block_height = block.height;   // main_dgb's producer
+            req.segwit_data = dgb::coin::segwit_data_of(block.txs);
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;
@@ -211,6 +220,9 @@ struct RtRig {
         j.subsidy = cbr.snapshot.subsidy;
         j.segwit_active = cbr.snapshot.segwit_active;   // as core copies it to the job
         j.frozen_ref = cbr.snapshot.frozen_ref;
+        j.merkle_branches = cbr.snapshot.merkle_branches;   // the job's transactions
+        j.tx_data = cbr.snapshot.tx_data;
+        j.witness_root = cbr.snapshot.witness_root;
         return j;
     }
 };
@@ -223,6 +235,12 @@ Bytes miner_header(const core::stratum::JobSnapshot& j, const std::string& en1, 
     if (coinbase_out)
         *coinbase_out = cb;
     uint256 txid = Hash(std::span<const unsigned char>(cb.data(), cb.size()));
+    for (const auto& b_hex : j.merkle_branches) {   // the job's branches, as the miner ascends them
+        uint256 b;
+        const auto bb = ParseHex(b_hex);
+        std::memcpy(b.begin(), bb.data(), 32);
+        txid = Hash(txid, b);
+    }
     Bytes h;
     auto u32 = [&h](uint32_t v) { for (int i = 0; i < 4; ++i) h.push_back(static_cast<unsigned char>(v >> (8 * i))); };
     auto be = [](const std::string& s) { return static_cast<uint32_t>(std::stoul(s, nullptr, 16)); };
@@ -545,6 +563,7 @@ TEST(DgbMintRoundTrip, CommitmentAppendedAfterTheRefIsNotCredited)
         req.payout_script = payout;
         req.merged_addrs = merged;
         req.next_block_height = block.height;   // the job template's block
+        req.segwit_data = dgb::coin::segwit_data_of(block.txs);   // main_dgb's producer
         req.block_bits = block.bits;
         req.block_value = block.value;
         req.local_hash_rate = block.local_hash_rate;
@@ -1016,5 +1035,60 @@ TEST(DgbMintRoundTrip, ASubmitAfterTheBestMovedMintsTheJobsCoinbase)
         rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* s) {
             EXPECT_EQ(s->m_prev_hash, prev) << "the share moved to the new best";
         });
+    }
+}
+
+// A job with transactions (digibyted's body: GBT transactions[] and
+// coinbasevalue) mints a share the ref check accepts, exactly as with none:
+// the job's branches give the header the miner hashed, the share's
+// segwit_data is the transactions' (txid link, wtxid root under the P2Pool
+// commitment), its merkle_link is python's over their data hashes, its
+// subsidy is coinbasevalue, and its generation transaction is the coinbase
+// the miner hashed. V35.
+TEST(DgbMintRoundTrip, AJobWithTransactionsMintsAShareTheRefCheckAccepts)
+{
+    for (bool with_txs : {false, true}) {
+        SCOPED_TRACE(with_txs ? "with transactions" : "coinbase-only");
+        RtRig rig;
+        rig.mint_version = 35;
+        std::vector<dgb::coin::JobTx> set;
+        uint64_t fees = 0;
+        if (with_txs) {
+            for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {
+                const uint64_t fee = 1000 * (i + 1);
+                set.push_back(dgb::coin::make_job_tx(ParseHex(dgb_test::kOracleTxs[i].data), fee));
+                rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data},
+                                                {"txid", dgb_test::kOracleTxs[i].txid},
+                                                {"hash", dgb_test::kOracleTxs[i].data_hash},
+                                                {"fee", fee}});
+                fees += fee;
+            }
+            rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+        }
+        const Bytes payout = stratum_payout(miner_login());
+        auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+        ASSERT_FALSE(cbr.coinb1.empty());
+        EXPECT_EQ(rig.last_block.txs.size(), set.size());
+        EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + fees) << "the coinbase claims coinbasevalue";
+        EXPECT_EQ(cbr.snapshot.merkle_branches.size(), dgb::coin::stratum_branch_of(set).size());
+        auto j = rig.job(cbr, 0x2100ffffu, &payout);
+        const auto m = submit_and_read(rig, j, miner_login(), {}, 35);
+        ASSERT_TRUE(m.ok) << "the ref check declined the share (or its header is not the miner's)";
+        EXPECT_TRUE(m.gentx_ok) << "the share's generation transaction is not the coinbase the miner hashed";
+        rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* sh) {
+            if constexpr (requires { sh->m_segwit_data; }) {
+                ASSERT_TRUE(sh->m_segwit_data.has_value());
+                const auto want = dgb::coin::segwit_data_of(set);
+                EXPECT_EQ(sh->m_segwit_data->m_txid_merkle_link.m_branch, want.m_txid_merkle_link.m_branch);
+                EXPECT_EQ(sh->m_segwit_data->m_wtxid_merkle_root, want.m_wtxid_merkle_root);
+            }
+            EXPECT_EQ(sh->m_merkle_link.m_branch, dgb::coin::share_merkle_branch_of(set))
+                << "the share's merkle_link is not python's (over the data hashes)";
+            EXPECT_EQ(sh->m_subsidy, kRtSubsidy(kRtBlockHeight) + fees);
+        });
+        if (with_txs) {
+            ASSERT_NE(dgb::coin::share_merkle_branch_of(set), dgb::coin::stratum_branch_of(set));
+            ASSERT_TRUE(j.tx_data && j.tx_data->size() == set.size());
+        }
     }
 }

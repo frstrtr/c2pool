@@ -617,6 +617,11 @@ C2P_PARAM("embedded.doge_header_checkpoint", Embedded, STRING, RESTART, C_LTC|C_
 
 // The full DOGE UTXO set (built from genesis; prices the DOGE template once
 // complete). Off keeps the accrual view only (the rollback).
+// DGB: a block carries the embedded mempool's transactions only when the
+// operator enables it (default: coinbase-only without digibyted).
+C2P_PARAM("embedded.dgb_txs", Embedded, BOOL, MONEY_RESTART, C_DGB, LIT, "false", NONE, "include embedded-mempool transactions in DGB blocks (default: coinbase-only without digibyted)")
+  C2P_ALIAS("embedded.dgb_txs", BIN_DGB, "--embedded-txs", FLAG)
+
 C2P_PARAM("embedded.doge_utxo_full", Embedded, TRISTATE_BOOL, RESTART, C_LTC|C_DOGE, NONE, "", NONE, "embedded DOGE full UTXO set built from genesis (default on)")
   C2P_ALIAS("embedded.doge_utxo_full", BIN_LTC, "--doge-utxo-full", FLAG)
   C2P_ALIAS("embedded.doge_utxo_full", BIN_LTC, "--no-doge-utxo-full", FLAG_NO_PREFIX)

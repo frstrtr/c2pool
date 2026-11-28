@@ -28,6 +28,9 @@
 
 #include <core/stratum_work_source.hpp>
 
+#include <btclibs/util/strencodings.h>
+#include <core/pack.hpp>
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1041,6 +1044,67 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
               std::string(56, '0') + "0badf00d") << "a stale tip: digibyted's template";
     ws->set_gbt_tip_fn(nullptr);
     ws->set_tip_clock(nullptr);
+
+    // The block's transactions come from one source with its header. Two
+    // fee-known mempool transactions; the chain is at its tip (check off).
+    ws->set_tip_recent_sec(0);
+    const auto mk = [](int64_t value, uint32_t index) {
+        dgb::coin::MutableTransaction tx;
+        tx.version = 1;
+        tx.locktime = 0;
+        dgb::coin::TxIn in;
+        in.prevout.hash.SetNull();
+        in.prevout.index = index;
+        in.sequence = 0xffffffff;
+        tx.vin.push_back(in);
+        dgb::coin::TxOut out;
+        out.value = value;
+        tx.vout.push_back(out);
+        return tx;
+    };
+    const auto ta = mk(11, 0), tb = mk(22, 1);
+    ASSERT_TRUE(fx.mempool.add_tx(ta));
+    ASSERT_TRUE(fx.mempool.add_tx(tb));
+    fx.mempool.set_tx_fee(dgb::coin::compute_txid(ta), 700);
+    fx.mempool.set_tx_fee(dgb::coin::compute_txid(tb), 300);
+    const uint64_t subsidy = kSubsidyFunc(24155942);
+    // Default (no --embedded-txs): an embedded header carries none.
+    auto bare = ws->get_current_work_template();
+    ASSERT_TRUE(bare.contains("bits"));
+    EXPECT_TRUE(bare["transactions"].empty()) << "embedded transactions without --embedded-txs";
+    EXPECT_EQ(bare["coinbasevalue"].get<uint64_t>(), subsidy);
+    // --embedded-txs: the embedded selection, its fees in coinbasevalue.
+    ws->set_embedded_txs(true);
+    auto with = ws->get_current_work_template();
+    EXPECT_EQ(with["transactions"].size(), 2u);
+    EXPECT_EQ(with["coinbasevalue"].get<uint64_t>(), subsidy + 1000);
+    // digibyted's header (the chain behind its tip): digibyted's own body,
+    // never the embedded selection, even with --embedded-txs.
+    int64_t late = fx.chain.median_time_past() + 7200;
+    ws->set_tip_clock([&late]() { return late; });
+    ws->set_tip_recent_sec(3600);
+    nlohmann::json gbt_txs = nlohmann::json::array();
+    gbt_txs.push_back({{"data", HexStr(pack(dgb::coin::TX_WITH_WITNESS(tb)).get_span())}, {"fee", 300}});
+    ws->set_gbt_tip_fn([gbt_txs]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+        t.transactions = gbt_txs;
+        t.coinbasevalue = 123456789;
+        return t;
+    });
+    auto gbt = ws->get_current_work_template();
+    ASSERT_EQ(gbt["previousblockhash"].get<std::string>(), std::string(56, '0') + "0badf00d");
+    EXPECT_EQ(gbt["transactions"], gbt_txs) << "not digibyted's body";
+    EXPECT_EQ(gbt["coinbasevalue"].get<uint64_t>(), 123456789u);
+    // digibyted's reply without a body: none, the subsidy at its height.
+    ws->set_gbt_tip_fn([]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+    });
+    auto plain = ws->get_current_work_template();
+    EXPECT_TRUE(plain["transactions"].empty());
+    EXPECT_EQ(plain["coinbasevalue"].get<uint64_t>(), kSubsidyFunc(24200000));
+    ws->set_gbt_tip_fn(nullptr);
+    ws->set_tip_clock(nullptr);
+    ws->set_embedded_txs(false);
 }
 
 // main_dgb arms the tip check on mainnet only.
