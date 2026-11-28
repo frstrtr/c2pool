@@ -31,6 +31,8 @@
 #include "oracle_txset.hpp"
 #include <impl/dgb/run_loop_mint.hpp>
 #include <impl/dgb/coin/reconstruct_closure.hpp>
+#include <impl/dgb/coin/template_capture.hpp>
+#include <impl/dgb/coin/template_other_txs.hpp>
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_check.hpp>
 #include <impl/dgb/share_tracker.hpp>
@@ -1091,4 +1093,72 @@ TEST(DgbMintRoundTrip, AJobWithTransactionsMintsAShareTheRefCheckAccepts)
             ASSERT_TRUE(j.tx_data && j.tx_data->size() == set.size());
         }
     }
+}
+
+// A won block with transactions carries them on both arms: the stratum arm
+// sends the job's body (tx_data) under the miner's header, and the
+// sharechain arm rebuilds the share's block from the body the mint recorded
+// (TemplateCapture, keyed by the share hash, as main_dgb's mint does) with
+// the share's header hash. Without that record the rebuild is another block
+// and is not relayed. V35, the oracle's 3 legacy + 2 witness transactions.
+TEST(DgbMintRoundTrip, AWonBlockWithTransactionsCarriesThemOnBothArms)
+{
+    RtRig rig;
+    rig.mint_version = 35;
+    uint64_t fees = 0;
+    for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {
+        const uint64_t fee = 500 * (i + 1);
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}});
+        fees += fee;
+    }
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr.held);
+    auto j = rig.job(cbr, 0x2100ffffu);
+    j.block_nbits = "2100ffff";   // every hash is a block
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "0000002f", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    ASSERT_FALSE(rig.minted.IsNull()) << "the won share was not minted";
+    const uint256 share = rig.minted;
+
+    // Stratum arm: the miner's header over the job's body.
+    const Bytes& b = rig.won_block;
+    ASSERT_GT(b.size(), 81u) << "no won block was sent";
+    EXPECT_EQ(Hash(std::span<const unsigned char>(b.data(), 80)), share) << "the sent block is another block";
+    EXPECT_EQ(b[80], 0x06) << "coinbase + 5 transactions";
+    for (const auto& t : dgb_test::kOracleTxs) {
+        const Bytes tx = ParseHex(t.data);
+        EXPECT_NE(std::search(b.begin(), b.end(), tx.begin(), tx.end()), b.end()) << "a transaction is missing";
+    }
+
+    // Sharechain arm: the body recorded at mint.
+    dgb::coin::TemplateCapture capture;
+    nlohmann::json recorded = nlohmann::json::array();
+    for (const auto& hex : *j.tx_data)
+        recorded.push_back({{"data", hex}});
+    capture.capture(share, recorded);
+    auto fields = [&rig](const uint256& h) {
+        dgb::coin::WonShareInputs si{};
+        rig.chain.tracker.chain.get_share(h).invoke([&](auto* s) { si = dgb::coin::won_share_inputs(*s); });
+        return si;
+    };
+    auto gentx = [&rig](const uint256& h) {
+        dgb::coin::GentxCoinbase gc;
+        rig.chain.tracker.chain.get_share(h).invoke([&](auto* s) {
+            (void)dgb::generate_share_transaction(*s, rig.chain.tracker, rig.params, false, false, &gc);
+        });
+        return gc.bytes;
+    };
+    auto closure = dgb::coin::make_reconstruct_closure_from_template(
+        fields, gentx, dgb::coin::make_template_other_txs_fn(capture.provider()));
+    const auto rebuilt = closure(share);
+    ASSERT_TRUE(rebuilt.has_value()) << "the share's block was not rebuilt with its recorded body";
+    EXPECT_EQ(Hash(std::span<const unsigned char>(rebuilt->first.data(), 80)), share);
+    EXPECT_EQ(rebuilt->first[80], 0x06);
+    EXPECT_EQ(rebuilt->first, b) << "the two arms send different blocks";
+
+    // No record: the rebuild is coinbase-only, another header: not relayed.
+    dgb::coin::TemplateCapture empty;
+    auto miss = dgb::coin::make_reconstruct_closure_from_template(
+        fields, gentx, dgb::coin::make_template_other_txs_fn(empty.provider()));
+    EXPECT_FALSE(miss(share).has_value()) << "a block without its transactions was relayed";
 }

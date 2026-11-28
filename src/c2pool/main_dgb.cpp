@@ -1936,7 +1936,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -1957,7 +1957,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, in,
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, in,
                                 hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
@@ -1975,6 +1975,15 @@ int run_node(const core::CoinParams& params, bool testnet,
                     }
                     lk.unlock();
                     if (!share_hash.IsNull()) {
+                        // The share's block body (the job's transactions),
+                        // for the won-block rebuild of this share: its
+                        // header hash is the share's only with these.
+                        if (in.tx_data && !in.tx_data->empty()) {
+                            nlohmann::json txs = nlohmann::json::array();
+                            for (const auto& hex : *in.tx_data)
+                                txs.push_back({{"data", hex}});
+                            template_capture.capture(share_hash, std::move(txs));
+                        }
                         p2p_node.broadcast_share(share_hash);
                         p2p_node.notify_local_share(share_hash);
                         LOG_INFO << "[DGB-MINT] share "

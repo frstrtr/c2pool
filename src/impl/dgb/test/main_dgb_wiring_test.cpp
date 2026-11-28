@@ -114,3 +114,23 @@ TEST(DgbMainWiring, TrackerReadsFromCallbacksAreGuarded)
     ASSERT_NE(hr, std::string::npos);
     EXPECT_EQ(s.substr(hr, s.find("});", hr) - hr).find("p2p_node.tracker()"), std::string::npos);
 }
+
+// The mint records each share's block body (the job's transactions) for the
+// won-block rebuild, keyed by the share hash; the GBT poller replaces the
+// in-thread GBT seam.
+TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
+{
+    std::ifstream f(DGB_MAIN_SRC);
+    ASSERT_TRUE(f.good()) << DGB_MAIN_SRC;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string s = ss.str();
+    for (const char* line : {"template_capture.capture(share_hash, std::move(txs));",
+                             "work_source->set_gbt_poller_bound(true);",
+                             "ws->publish_gbt(tip);",
+                             "if (gbt_poller) gbt_poller->stop();",
+                             "work_source->set_embedded_txs(embedded_txs);",
+                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs);"})
+        EXPECT_NE(s.find(line), std::string::npos) << line;
+    EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
+}
