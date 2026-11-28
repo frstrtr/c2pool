@@ -36,6 +36,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -332,4 +333,97 @@ TEST(MultiShieldV4Kat, ShortWindowReturnsNulloptNotFabrication) {
         s.n_bits    = f.bits;
         chain.validate_and_append(s);
     }
+}
+
+// 5. The work of a header (DigiByte Core GetBlockProof, height >=
+//    workComputationChangeTarget): the geometric mean of the five active
+//    algos' V4 next targets after its parent, ApproxNthRoot(5) each, as
+//    ((~t / (t + 1)) + 1) << 7. Expected values from the earlier python V4
+//    port (dgb179-vectors verify_v4.py) with a python ApproxNthRoot, over the
+//    89 fixture blocks with a full window below their parent.
+namespace {
+dgb::coin::u256 hex256(const char* h)
+{
+    dgb::coin::u256 v;
+    for (int li = 3; li >= 0; --li) {
+        uint64_t w = 0;
+        for (int k = 0; k < 16; ++k) {
+            const char c = h[(3 - li) * 16 + k];
+            w = (w << 4) | static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        v.limb[li] = w;
+    }
+    return v;
+}
+} // namespace
+
+TEST(MultiShieldV4Kat, ApproxNthRootIsDigiBytes)
+{
+    using c2pool::dgb::approx_nth_root;
+    struct R { const char* x; const char* root5; };
+    const R rows[] = {
+        {"0000000000000000000000000000000000000000000000000000000000000000",
+         "0000000000000000000000000000000000000000000000000000000000000000"},
+        {"0000000000000000000000000000000000000000000000000000000000000001",
+         "0000000000000000000000000000000000000000000000000000000000000001"},
+        {"000000000000000000000000000000000000000000000000000000000000001f",
+         "0000000000000000000000000000000000000000000000000000000000000001"},
+        {"0000000000000000000000000000000000000000000000000000000000000020",
+         "0000000000000000000000000000000000000000000000000000000000000002"},
+        {"000000000000000000000000000000000000000000000000ffffffffffffffff",
+         "0000000000000000000000000000000000000000000000000000000000001bda"},
+        {"0000000000000100000000000000000000000000000000000000000000003039",
+         "0000000000000000000000000000000000000000000000000000010000000000"},
+        {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "0000000000000000000000000000000000000000000000000009300000000000"},
+    };
+    for (const auto& r : rows)
+        EXPECT_TRUE(approx_nth_root(hex256(r.x), 5) == hex256(r.root5)) << r.x;
+}
+
+TEST(MultiShieldV4Kat, BlockProofIsTheGeometricMeanOfTheFiveAlgos)
+{
+    using c2pool::dgb::multialgo_block_proof;
+    std::map<uint32_t, dgb::coin::u256> pinned = {
+        {24155941, hex256("000000000000000000000000000000000000000000000000112f074a5ffbf380")},
+        {24155942, hex256("0000000000000000000000000000000000000000000000001176fbbb1ebb0380")},
+        {24155943, hex256("000000000000000000000000000000000000000000000000119acaf559909380")},
+        {24156028, hex256("0000000000000000000000000000000000000000000000000c6aae8a115def80")},
+        {24156029, hex256("0000000000000000000000000000000000000000000000000c7c31a495d9ee00")},
+    };
+    dgb::coin::u256 sum;
+    int derived = 0, matched = 0;
+    for (std::size_t i = 1; i < kN; ++i) {
+        // Nearest-first from the parent (block i - 1).
+        const std::size_t depth = i;
+        const auto at = [depth](std::size_t k) -> MsHeader {
+            const FixtureHeader& f = kFixture[depth - 1 - k];
+            return MsHeader{static_cast<int32_t>(f.version), f.bits, f.time};
+        };
+        const auto p = multialgo_block_proof(at, depth, MultiShieldV4Params{});
+        if (!p) {
+            EXPECT_LT(i, kMinWindow) << "no proof with a full window at " << kFixture[i].height;
+            continue;
+        }
+        ++derived;
+        sum += *p;
+        // A header of any algo: the same proof for its parent.
+        if (auto it = pinned.find(kFixture[i].height); it != pinned.end()) {
+            EXPECT_TRUE(*p == it->second) << "proof at " << kFixture[i].height;
+            ++matched;
+        }
+    }
+    EXPECT_EQ(derived, 89);
+    EXPECT_EQ(matched, 5);
+    EXPECT_TRUE(sum == hex256("0000000000000000000000000000000000000000000000057ceb8c87b05a5780"))
+        << "the 89 proofs' sum";
+}
+
+// 6. Against digibyted: the proof of each header equals digibyted's
+//    chainwork(h) - chainwork(h - 1) over a window of consecutive headers.
+//    The vectors come from a LAN digibyted (getblockheader <hash> / false,
+//    read-only RPC), not yet captured.
+TEST(MultiShieldV4Kat, BlockProofMatchesDigibytedChainwork)
+{
+    GTEST_SKIP() << "chainwork vectors from a LAN digibyted are not captured yet";
 }

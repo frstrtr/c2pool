@@ -262,6 +262,93 @@ inline bool compact_negative_or_overflow(uint32_t bits)
     return size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32);
 }
 
+namespace work_detail {
+// a << n modulo 2^256 (arith_uint256::operator<<=).
+inline u256 shl(const u256& a, unsigned int n)
+{
+    u256 r;
+    if (n >= 256)
+        return r;
+    const unsigned int word = n / 64, bit = n % 64;
+    for (int i = 3; i >= 0; --i) {
+        const int src = i - static_cast<int>(word);
+        if (src >= 0) {
+            uint64_t v = a.limb[src] << bit;
+            if (bit != 0 && src - 1 >= 0)
+                v |= a.limb[src - 1] >> (64 - bit);
+            r.limb[i] = v;
+        }
+    }
+    return r;
+}
+// a * b modulo 2^256 (arith_uint256::operator*=).
+inline u256 mul(const u256& a, const u256& b)
+{
+    u256 r;
+    for (int j = 0; j < 4; ++j) {
+        if (b.limb[j] == 0)
+            continue;
+        u256 part = a.mul_u64(b.limb[j]);
+        r += shl(part, static_cast<unsigned int>(64 * j));
+    }
+    return r;
+}
+} // namespace work_detail
+
+/// arith_uint256::ApproxNthRoot (DigiByte Core arith_uint256.cpp:202-225):
+/// the n-th root of the top 64 bits, binary-searched, shifted back.
+inline u256 approx_nth_root(const u256& x, int n)
+{
+    if (!(1 < n && n < 64))
+        return u256{};
+    const int length = static_cast<int>(x.bits());
+    const int shifts = std::max(0, ((length - 1) / n) + 1 - (64 / n));
+    const uint64_t head = x.shr_bits(static_cast<unsigned int>(n * shifts)).low64();
+    uint64_t root = 0;
+    for (int i = 64 / n - 1; i >= 0; --i) {
+        const uint64_t next = root | (uint64_t(1) << i);
+        uint64_t power = next;
+        for (int j = 1; j < n; ++j)
+            power *= next;
+        if (power <= head)
+            root = next;
+    }
+    return work_detail::shl(u256::from_u64(root), static_cast<unsigned int>(shifts));
+}
+
+/// The algos the work of a header is averaged over: the five active since the
+/// Odo fork (validation.cpp IsAlgoActive; GROESTL is not).
+inline constexpr DgbAlgo kActiveAlgos[] = {DgbAlgo::SHA256D, DgbAlgo::SCRYPT, DgbAlgo::SKEIN, DgbAlgo::QUBIT,
+                                           DgbAlgo::ODO};
+
+/// The work of a header, DigiByte Core GetBlockProof (chain.cpp:261-295) at
+/// heights >= workComputationChangeTarget: the geometric mean of the five
+/// active algos' next targets after the header's parent (GetNextWorkRequired
+/// (pprev, algo), here MultiShield V4), each root taken first
+/// (ApproxNthRoot(5)) and multiplied, as work (~t / (t + 1)) + 1, shifted
+/// left 7. The same for a header of any algo. `prev_at` is nearest-first from
+/// the parent. None while the V4 window below the parent is short; 0 when a
+/// next target is negative, overflowing or zero.
+inline std::optional<u256> multialgo_block_proof(const MsAccessor& prev_at, std::size_t depth,
+                                                 const MultiShieldV4Params& params)
+{
+    u256 avg = u256(1);
+    for (const DgbAlgo algo : kActiveAlgos) {
+        const auto bits = multishield_v4_next_bits(prev_at, depth, params, algo);
+        if (!bits)
+            return std::nullopt;
+        const u256 target = ::dgb::coin::compact_to_target(*bits);
+        if (compact_negative_or_overflow(*bits) || target.is_zero())
+            return u256{};
+        avg = work_detail::mul(avg, approx_nth_root(target, params.num_algos));
+    }
+    u256 plus_one = avg;
+    plus_one += u256(1);
+    u256 res = work_detail::div(work_detail::bit_not(avg), plus_one);
+    res += u256(1);
+    return work_detail::shl(res, 7);
+}
+
 /// a + b, saturating at 2^256 - 1.
 inline u256 saturating_add(const u256& a, const u256& b)
 {
