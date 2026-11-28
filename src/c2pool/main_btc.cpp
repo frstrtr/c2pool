@@ -53,6 +53,7 @@
 #include <impl/btc/auto_ratchet.hpp>     // AutoRatchet V35->V36 forward-version-voting
 #include <impl/btc/share_check.hpp>      // RefHashParams + compute_ref_hash_for_work
 #include <impl/btc/share_tracker.hpp>    // get_v35_expected_payouts
+#include <impl/btc/dashboard_found_block.hpp> // btc::dashboard::row_from_won_block — a won block's own row facts
 #include <impl/btc/dashboard_pplns.hpp>  // btc::dashboard::pplns_payouts_current — pool-wide Current Payouts (read-only)
 #include <impl/btc/dashboard_sharechain.hpp> // btc::dashboard window / delta / tip / share detail (read-only)
 #include <impl/btc/stratum/work_source.hpp>
@@ -3453,27 +3454,43 @@ int main(int argc, char* argv[])
         // PRODUCER. The reconstructed parent block bytes carry the 80-byte header
         // first; the block IDENTITY hash is SHA256d(header) -- the same key the
         // embedded HeaderChain and bitcoind getblockheader answer on.
+        // This runs for every verified share of any member that meets the
+        // block target, one learned long after its block was found included:
+        // the row takes the block's own nTime, nBits, BIP34 height and
+        // coinbase value (btc::dashboard::row_from_won_block), never the
+        // clock, the tip or the template at record time.
         *found_block_report =
             [mi, &header_chain](const uint256& /*share_hash*/,
                                 const std::vector<unsigned char>& block_bytes,
                                 const std::string& /*block_hex*/) {
-                if (block_bytes.size() < 80) return;   // no header -> nothing to key on
-                std::vector<unsigned char> hdr(block_bytes.begin(),
-                                               block_bytes.begin() + 80);
-                uint256 block_hash = Hash(hdr);        // SHA256d(80-byte header)
-                // Height of the block we just won == the pool tip + 1.
-                uint64_t height = static_cast<uint64_t>(header_chain.height()) + 1;
+                const auto row = btc::dashboard::row_from_won_block(block_bytes);
+                if (!row) return;   // no header -> nothing to key on
+                const uint256& block_hash = row->block_hash;
+                // A coinbase without a BIP34 push: the header chain's height
+                // of the block's prev + 1, else the tip + 1.
+                uint64_t height = row->height;
+                bool height_from_block = height != 0;
+                if (height == 0) {
+                    if (const auto prev = header_chain.get_header(row->prev_hash)) {
+                        height = static_cast<uint64_t>(prev->height) + 1;
+                        height_from_block = true;
+                    } else {
+                        height = static_cast<uint64_t>(header_chain.height()) + 1;
+                    }
+                }
                 mi->record_found_block(
-                    height, block_hash, static_cast<uint64_t>(std::time(nullptr)),
+                    height, block_hash, row->timestamp,
                     /*chain=*/btc::found_block_ledger::kChainLabel,
                     /*miner=*/"", /*share_hash=*/block_hash.GetHex(),
-                    mi->get_network_difficulty(), /*share_difficulty=*/0.0,
+                    row->network_difficulty, /*share_difficulty=*/0.0,
                     // Pool hashrate 0 -> record_found_block reads the
                     // sharechain pool estimator. This site passed
                     // get_local_hashrate(): this node's OWN stratum rate in a
                     // field named pool_hashrate_at_find, so a block's luck
                     // was measured against one node's miners, not the pool.
-                    /*pool_hashrate=*/0.0, /*subsidy=*/0);
+                    /*pool_hashrate=*/0.0, row->subsidy,
+                    core::MiningInterface::BlockAuthorship::unknown,
+                    height_from_block);
                 mi->schedule_block_verification(block_hash.GetHex());
                 LOG_INFO << "[BTC] recorded found block hash="
                          << block_hash.GetHex().substr(0, 16)
@@ -3482,9 +3499,9 @@ int main(int argc, char* argv[])
 
         // The block's OWN difficulty and time, by hash, off the embedded
         // header chain: a recorded block's network difficulty is its header's
-        // nBits (the record above passes the live template's reading, which
-        // record_found_block replaces as soon as the header is held, at
-        // record time or at the confirm verdict). Merged NMC blocks likewise,
+        // nBits (the record above passes the bits of the block it is handed;
+        // record_found_block asks the header chain first, at record time or
+        // at the confirm verdict). Merged NMC blocks likewise,
         // off the embedded NMC header chain. Display only.
         {
             auto lookups = core::header_chain_block_lookups(&header_chain);
