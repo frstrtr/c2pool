@@ -52,6 +52,10 @@ void GbtPoller::start()
     if (thread_.joinable())
         return;
     stopping_ = false;
+    // A cancel a previous stop() posted runs here, before the loop's first
+    // request: no stream is open then, so it touches nothing.
+    ioc_.restart();
+    ioc_.poll();
     thread_ = std::thread([this] { run_loop(); });
 }
 
@@ -63,10 +67,16 @@ void GbtPoller::stop()
     }
     wait_cv_.notify_all();
     {
-        // A pending connect / write / read is cancelled: run() returns.
+        // A pending connect / write / read is cancelled: run() returns. The
+        // handler cancels whatever stream is current when it runs (under the
+        // lock): a stream closed since is never touched, and one posted to a
+        // stopped context finds none after the loop closed it.
         std::lock_guard<std::mutex> lk(stream_mutex_);
-        if (stream_)
-            asio::post(ioc_, [s = stream_.get()] { s->cancel(); });
+        asio::post(ioc_, [this] {
+            std::lock_guard<std::mutex> lk2(stream_mutex_);
+            if (stream_)
+                stream_->cancel();
+        });
         ioc_.stop();
     }
     if (thread_.joinable())
@@ -138,7 +148,10 @@ std::optional<GbtBody> GbtPoller::fetch_once()
     req.prepare_payload();
 
     beast::flat_buffer buf;
-    http::response<http::string_body> res;
+    // A full template is up to 4 MB of transactions, hex-encoded with their
+    // fields: the body limit is kGbtResponseLimit (beast's default is 8 MB).
+    http::response_parser<http::string_body> parser;
+    parser.body_limit(kGbtResponseLimit);
     bool wrote = false, read = false;
     s->expires_after(cfg_.io_timeout);
     http::async_write(*s, req, [&](beast::error_code e, std::size_t) {
@@ -146,7 +159,7 @@ std::optional<GbtBody> GbtPoller::fetch_once()
             return;
         wrote = true;
         s->expires_after(cfg_.io_timeout);
-        http::async_read(*s, buf, res, [&](beast::error_code e2, std::size_t) { read = !e2; });
+        http::async_read(*s, buf, parser, [&](beast::error_code e2, std::size_t) { read = !e2; });
     });
     ioc_.restart();
     ioc_.run();
@@ -156,6 +169,7 @@ std::optional<GbtBody> GbtPoller::fetch_once()
         return std::nullopt;
     }
     s->expires_never();
+    http::response<http::string_body> res = parser.release();
     nlohmann::json reply = nlohmann::json::parse(res.body(), nullptr, false);
     std::optional<GbtBody> body;
     if (reply.is_object() && reply.contains("result") && (!reply.contains("error") || reply["error"].is_null()))
@@ -195,6 +209,7 @@ void GbtPoller::run_loop()
         std::unique_lock<std::mutex> lk(wait_mutex_);
         wait_cv_.wait_for(lk, wait, [this] { return stopping_.load(); });
     }
+    close_stream();   // stopped: no stream is left for a later start()
 }
 
 } // namespace coin

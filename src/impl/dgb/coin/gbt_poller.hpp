@@ -39,6 +39,10 @@ struct GbtBody {
     std::optional<uint64_t> coinbasevalue;
 };
 
+/// The largest getblocktemplate reply read (bytes): a full 4 MB block of
+/// transactions, hex-encoded, with their fields.
+inline constexpr std::uint64_t kGbtResponseLimit = 64ull * 1024 * 1024;
+
 struct GbtPollerConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 0;

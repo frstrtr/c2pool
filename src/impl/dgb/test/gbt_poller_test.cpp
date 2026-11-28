@@ -207,6 +207,47 @@ TEST(DgbGbtPoller, AHungHostIsCutOffStopsPromptlyAndRecovers)
     EXPECT_FALSE(poller.fetch_once().has_value()) << "a stopped poller requested";
 }
 
+// start() after stop(), repeatedly, while requests hang and while they are
+// answered: each cycle stops promptly and publishes again; the cancel a stop
+// posts never touches a stream closed since (run under TSan:
+// ~/dgb-tsan-build.sh dgb_work_source_test 'DgbGbtPoller.*').
+TEST(DgbGbtPoller, StartAfterStopCyclesCleanly)
+{
+    FakeGbt srv;
+    srv.result = sample_result(std::string(56, '0') + "0badf00d", 24200000);
+    srv.start();
+    std::mutex mu;
+    int published = 0;
+    dgb::coin::GbtPoller poller(fast_config(srv.port()), [&](std::shared_ptr<const dgb::coin::GbtBody>) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++published;
+    });
+    for (int cycle = 0; cycle < 6; ++cycle) {
+        const bool hang = cycle % 2 == 1;
+        srv.answer = !hang;
+        int before;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            before = published;
+        }
+        poller.start();
+        bool got = false;
+        for (int i = 0; i < 200 && !got && !hang; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::lock_guard<std::mutex> lk(mu);
+            got = published > before;
+        }
+        if (hang)
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));   // a request hangs
+        else
+            EXPECT_TRUE(got) << "cycle " << cycle << " published nothing";
+        const auto s0 = std::chrono::steady_clock::now();
+        poller.stop();
+        EXPECT_LT(std::chrono::steady_clock::now() - s0, std::chrono::milliseconds(1000)) << "cycle " << cycle;
+    }
+    srv.answer = true;
+}
+
 TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
 {
     c2pool::dgb::HeaderChain chain;
