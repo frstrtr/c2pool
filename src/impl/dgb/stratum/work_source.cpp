@@ -1133,8 +1133,8 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
         const auto branch = dgb::coin::stratum_branch_of(block.txs);
         const auto sd = dgb::coin::segwit_data_of(block.txs);
         out.snapshot.merkle_branches.reserve(branch.size());
-        for (uint256 b : branch)   // a copy: uint256::begin() is not const
-            out.snapshot.merkle_branches.push_back(HexStr(Span<const unsigned char>(b.begin(), 32)));
+        for (const uint256& b : branch)   // the internal byte order
+            out.snapshot.merkle_branches.push_back(HexStr(Span<const unsigned char>(b.data(), 32)));
         auto data = std::make_shared<std::vector<std::string>>();
         data->reserve(block.txs.size());
         for (const auto& t : block.txs)
