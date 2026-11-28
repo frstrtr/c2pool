@@ -26,6 +26,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <chrono>
 #include <fstream>
@@ -72,6 +73,14 @@ void wire_dash_template(MiningInterface& mi)
     mi.set_pool_hashrate_fn([]() { return 4294967296.0; });   // 2^32 H/s
 }
 
+// Block times of rows recorded as they are found: the live estimator is a
+// block's rate at find only while the block is within
+// MiningInterface::kLiveRateAtFindMaxLag of now.
+uint64_t found_now(int64_t offset = 0)
+{
+    return static_cast<uint64_t>(static_cast<int64_t>(std::time(nullptr)) + offset);
+}
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -97,14 +106,15 @@ TEST(DashboardData, LuckIsComputedFromTheLiveTemplateWhenTheCacheIsCold)
     // NO dashboard poll has happened: the netdiff cache is cold (0), and the
     // caller passes 0 for both netdiff and pool hashrate — the exact call
     // shape of the DASH record sites after this fix.
-    mi.record_found_block(2516911, uint256S(h1), /*ts=*/1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), /*ts=*/t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           /*network_difficulty=*/0.0,
                           /*share_difficulty=*/kShareDifficulty,
                           /*pool_hashrate=*/0.0, /*subsidy=*/0);
     // Second block 2 s later: expected_time = 1.0 * 2^32 / 2^32 = 1 s,
     // time_to_find = 2 s, luck = 50%.
-    mi.record_found_block(2516914, uint256S(h2), /*ts=*/1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -887,16 +897,17 @@ TEST(DashboardData, RecentBlocksCarriesOracleParityResidualFields)
     const std::string h2 =
         "2222222222222222222222222222222222222222222222222222222222222222";
     // Two blocks 2 s apart -> the newer row computes a luck (single-hashrate).
-    mi.record_found_block(2516911, uint256S(h1), 1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2516914, uint256S(h2), 1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
     // As of the second block's own time, so the open round after it adds
     // nothing to the pool aggregate below.
-    auto arr = mi.rest_recent_blocks_at(1785955174.0);
+    auto arr = mi.rest_recent_blocks_at(static_cast<double>(t1 + 2));
     auto blk = find_block(arr, h2);
     ASSERT_TRUE(blk.is_object());
 
@@ -1027,10 +1038,11 @@ TEST(DashboardData, HeaderLookupFillsNetdiffWhenTemplateAndCacheAreCold)
 
     // First (predecessor) block, then the winning block 2 s later — the exact
     // call shape of the replay hook: netdiff 0, pool_hashrate 0, subsidy 0.
-    mi.record_found_block(2531045, uint256S(h1), /*ts=*/1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), /*ts=*/t1, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), /*ts=*/1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -1098,9 +1110,10 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         "3333333333333333333333333333333333333333333333333333333333330002";
     // Predecessor, then the attributed win with NO netdiff (no header, no
     // template) — lands attributed but luck-less.
-    mi.record_found_block(2531045, uint256S(h1), 1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), t1, "DASH",
                           "Xminer", h1, 0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, 0.0, kShareDifficulty, 0.0, 0);
     {
         auto blk = find_block(mi.rest_recent_blocks(), h2);
@@ -1109,7 +1122,7 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         EXPECT_TRUE(blk["luck"].is_null());
     }
     // A later attributed record for the same block carries the real netdiff.
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, /*network_difficulty=*/1.0,
                           kShareDifficulty, 4294967296.0, 0);
 

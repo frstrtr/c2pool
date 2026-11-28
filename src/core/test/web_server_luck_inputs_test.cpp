@@ -1026,3 +1026,80 @@ TEST(PoolLuckInputs, LiveRateStandsForAFindOnlyWhileTheBlockIsFresh)
     EXPECT_DOUBLE_EQ(mi.gross_pool_hashrate_at(now - 6 * 3600.0, now), 0.0);
     EXPECT_DOUBLE_EQ(mi.gross_pool_hashrate_at(0.0, now), 0.0);
 }
+
+// A parent-chain row recorded with no rate takes the live estimator only while
+// the block is fresh (gross_pool_hashrate_at, the merged rows' rule). A block
+// recorded hours after its find -- the startup scan of the share chain, a win
+// learned after downtime -- is stored with none (0), never today's rate; the
+// rate history's reading at its own time is served instead. One recorded as
+// it is found keeps the live rate.
+TEST(PoolLuckInputs, ParentRowRecordedLateIsNotStoredAtTodaysRate)
+{
+    using FB = MiningInterface::FoundBlock;
+    const double now = std::floor(now_s());
+    const double then = now - 6 * 3600.0;
+    const double H_then = 1.5e11, H_now = 6.0e11, D = 2.0e7;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    std::vector<FB> written;
+    mi.set_found_block_persistence(
+        [&written](const FB& b) { written.push_back(b); return true; },
+        [] { return std::vector<FB>{}; });
+    mi.set_pool_hashrate_fn([H_now] { return H_now; });
+    // The node ran over the hour around `then`, and over the last ten minutes.
+    for (double t = then - 1800.0; t <= then + 1800.0; t += 60.0)
+        mi.add_luck_rate_sample(t, H_then, 0.0, D);
+    for (double t = now - 600.0; t <= now; t += 60.0)
+        mi.add_luck_rate_sample(t, H_now, 0.0, D);
+
+    record(mi, "LTC", 3211000, 0xf1, then, D, /*pool_rate=*/0.0);
+    ASSERT_EQ(written.size(), 1u);
+    EXPECT_DOUBLE_EQ(written.back().pool_hashrate, 0.0)
+        << "stored at the rate of the moment it was recorded";
+    auto row = find_row(mi.rest_recent_blocks(), "hash", hash_of(0xf1));
+    EXPECT_NEAR(num(row, "pool_hashrate_at_find"), H_then, 1e-3) << row.dump(1);
+    EXPECT_EQ(str(row, "pool_hashrate_source"), "history");
+
+    // Recorded as it is found: the live rate, as before.
+    record(mi, "LTC", 3211001, 0xf2, now, D, /*pool_rate=*/0.0);
+    ASSERT_EQ(written.size(), 2u);
+    EXPECT_DOUBLE_EQ(written.back().pool_hashrate, H_now);
+    row = find_row(mi.rest_recent_blocks(), "hash", hash_of(0xf2));
+    EXPECT_NEAR(num(row, "pool_hashrate_at_find"), H_now, 1e-3) << row.dump(1);
+    EXPECT_EQ(str(row, "pool_hashrate_source"), "recorded");
+}
+
+// A block found while the node was down: no rate history near its time, and
+// the live rate is not its own. The row has no rate at find
+// (pool_hashrate_at_find null) and so no single-sample luck -- rather than a
+// luck taken at today's rate.
+TEST(PoolLuckInputs, ParentRowRecordedLateWithNoHistoryHasNoRateAtFind)
+{
+    using FB = MiningInterface::FoundBlock;
+    const double now = std::floor(now_s());
+    const double H_now = 6.0e11, D = 2.0e7;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    std::vector<FB> written;
+    mi.set_found_block_persistence(
+        [&written](const FB& b) { written.push_back(b); return true; },
+        [] { return std::vector<FB>{}; });
+    mi.set_pool_hashrate_fn([H_now] { return H_now; });
+    // The node has run for the last ten minutes only.
+    for (double t = now - 600.0; t <= now; t += 60.0)
+        mi.add_luck_rate_sample(t, H_now, 0.0, D);
+
+    record(mi, "LTC", 3211000, 0xf3, now - 2 * 86400.0, D, /*pool_rate=*/0.0);
+    record(mi, "LTC", 3211576, 0xf4, now - 86400.0, D, /*pool_rate=*/0.0);
+    ASSERT_EQ(written.size(), 2u);
+    for (const auto& b : written)
+        EXPECT_DOUBLE_EQ(b.pool_hashrate, 0.0) << b.hash;
+
+    const auto row = find_row(mi.rest_recent_blocks(), "hash", hash_of(0xf4));
+    ASSERT_TRUE(row.is_object());
+    EXPECT_TRUE(row["pool_hashrate_at_find"].is_null()) << row.dump(1);
+    EXPECT_TRUE(row["pool_hashrate_source"].is_null());
+    EXPECT_TRUE(row["luck"].is_null());
+    EXPECT_TRUE(row["effort"].is_null());
+    EXPECT_TRUE(row["expected_time"].is_null());
+    EXPECT_EQ(str(row, "luck_method"), "hashrate_unavailable");
+    EXPECT_NEAR(num(row, "time_to_find"), 86400.0, 1e-6);
+}
