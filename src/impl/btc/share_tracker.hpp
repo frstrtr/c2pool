@@ -29,6 +29,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <core/netaddress.hpp>
+#include <sharechain/merged_payout_hash_memo.hpp>
 #include <sharechain/weights_skiplist.hpp>
 #include <btclibs/base58.h>
 #include <btclibs/bech32.h>
@@ -2671,11 +2672,45 @@ public:
     // Committed into V36 shares so peers can verify that the share creator's
     // merged mining payouts match the expected distribution.
     //
+    // Memoized: the result is a pure function of (prev_share_hash, chain_len,
+    // PoolConfig::is_testnet), chain_len = min(get_height(prev), REAL_CHAIN_LENGTH)
+    // (sharechain/merged_payout_hash_memo.hpp lists what the computation
+    // reads). block_target is not read. A miss computes it below, uncached.
+    uint256 compute_merged_payout_hash(
+        const uint256& prev_share_hash, const uint256& block_target)
+    {
+        if (!m_merged_payout_hash_memo_on.load(std::memory_order_relaxed) ||
+            prev_share_hash.IsNull() || !chain.contains(prev_share_hash))
+            return compute_merged_payout_hash_uncached(prev_share_hash, block_target);
+        // The chain_len the computation uses: has_depth(h, n) == !(n > get_height(h)),
+        // so this is min(get_height(prev), rcl), walking at most rcl shares
+        // when the chain is that deep.
+        const uint32_t rcl = PoolConfig::real_chain_length();
+        const int32_t chain_len = chain.has_depth(prev_share_hash, rcl)
+            ? static_cast<int32_t>(rcl)
+            : chain.get_height(prev_share_hash);
+        const chain::MergedPayoutHashMemo::Key key{prev_share_hash, chain_len, PoolConfig::is_testnet};
+        if (auto hit = m_merged_payout_hash_memo.find(key))
+            return *hit;
+        const uint256 result = compute_merged_payout_hash_uncached(prev_share_hash, block_target);
+        m_merged_payout_hash_memo.insert(key, result);
+        return result;
+    }
+
+    // Test-only: the memo off (every call computes), and the memo itself.
+    void set_merged_payout_hash_memo_for_test(bool on)
+    {
+        m_merged_payout_hash_memo_on.store(on, std::memory_order_relaxed);
+        m_merged_payout_hash_memo.clear();
+    }
+    chain::MergedPayoutHashMemo& merged_payout_hash_memo_for_test() { return m_merged_payout_hash_memo; }
+
+    // The computation, uncached.
     // Format: sorted "addr_hex:weight|...|T:total|D:donation" → SHA256d
     // Returns zero uint256 if no V36 shares in window.
     //
     // Python ref: p2pool/data.py compute_merged_payout_hash()
-    uint256 compute_merged_payout_hash(
+    uint256 compute_merged_payout_hash_uncached(
         const uint256& prev_share_hash, const uint256& block_target)
     {
         if (prev_share_hash.IsNull())
@@ -3001,6 +3036,10 @@ private:
     // mutex. The skip lists' delta / previous callbacks read the chain only
     // and never take it; no function holding it calls another that does.
     mutable std::mutex m_weights_cache_mutex;
+
+    // -- compute_merged_payout_hash memo (own leaf lock, see the header) --
+    chain::MergedPayoutHashMemo m_merged_payout_hash_memo;
+    std::atomic<bool> m_merged_payout_hash_memo_on{true};
 
     // -- Retroactive merged address lookup table --
     // Maps (chain_id) → (parent_script → explicit_merged_script).

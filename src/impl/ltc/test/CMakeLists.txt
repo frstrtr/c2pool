@@ -530,6 +530,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
+        merged_payout_hash_memo_test.cpp
         merged_rebuild_payouts_test.cpp
         merged_refresh_request_test.cpp
         merged_weights_threads_test.cpp
@@ -596,7 +597,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # L1 runs the committed topology fixture (fixtures/); L2 the full store
     # named by C2POOL_REPLAY_STORE_LTC (skipped when unset). Listed in
     # build.yml's --target allowlists.
-    add_executable(ltc_walk_replay_test walk_replay_test.cpp)
+    # merged_payout_hash_memo_replay_test.cpp: the compute_merged_payout_hash
+    # memo against the direct computation over the same fixture (L1) and the
+    # same recorded store (L2, $C2POOL_REPLAY_STORE_LTC).
+    add_executable(ltc_walk_replay_test
+        merged_payout_hash_memo_replay_test.cpp
+        walk_replay_test.cpp
+    )
     target_link_libraries(ltc_walk_replay_test PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc
