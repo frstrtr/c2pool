@@ -1119,6 +1119,61 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     auto differs = ws->get_current_work_template();
     EXPECT_TRUE(differs["transactions"].empty()) << "a body for another block was used";
     EXPECT_EQ(differs["coinbasevalue"].get<uint64_t>(), subsidy);
+
+    // digibyted's template for another block (prevhash or height): the
+    // header chain's tip while that is new (a block reaches one first),
+    // digibyted's template (header and body) once it has lasted
+    // kGbtDisagreeSec, until they agree again. The same block with other
+    // bits: digibyted's bits at once.
+    using WS = dgb::stratum::DGBWorkSource;
+    int64_t clk = 1000000;
+    ws->set_gbt_clock([&clk]() { return clk; });
+    const auto prev_of = [&ws]() { return ws->get_current_work_template()["previousblockhash"].get<std::string>(); };
+    WS::GbtTip elsewhere = agree;
+    elsewhere.previousblockhash = std::string(56, '0') + "0badf00d";
+    elsewhere.height = 24155943;
+    elsewhere.bits = "1a00ffff";
+    ws->publish_gbt(elsewhere);
+    EXPECT_EQ(prev_of(), expected_prev) << "a new disagreement moved the work at once";
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    clk += WS::kGbtDisagreeSec - 1;
+    ws->publish_gbt(elsewhere);
+    EXPECT_EQ(prev_of(), expected_prev);
+    clk += 1;
+    ws->publish_gbt(elsewhere);
+    auto served = ws->get_current_work_template();
+    EXPECT_EQ(served["previousblockhash"].get<std::string>(), elsewhere.previousblockhash);
+    EXPECT_EQ(served["bits"].get<std::string>(), "1a00ffff");
+    EXPECT_EQ(served["height"].get<uint32_t>(), 24155943u);
+    EXPECT_EQ(served["transactions"], gbt_txs) << "not digibyted's body with its header";
+    EXPECT_EQ(served["coinbasevalue"].get<uint64_t>(), 987654321u);
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), elsewhere.previousblockhash) << "the job push follows another prevhash";
+    // Another height alone counts as another block.
+    WS::GbtTip next_height = agree;
+    next_height.height = 24155943;
+    ws->publish_gbt(next_height);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), 24155943u);
+    // Agrees again: the header chain's tip at once, and the wait starts over.
+    ws->publish_gbt(agree);
+    EXPECT_EQ(prev_of(), expected_prev);
+    clk += 1;
+    ws->publish_gbt(elsewhere);
+    EXPECT_EQ(prev_of(), expected_prev) << "the wait did not start over";
+    // No fresh template (the poller stopped): the header chain's tip.
+    clk += WS::kGbtDisagreeSec + WS::kGbtBodyFreshSec + 1;
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    // The same block with other bits: digibyted's bits, at once, with its body.
+    WS::GbtTip rebits = agree;
+    rebits.bits = "1a0fffff";
+    ws->publish_gbt(rebits);
+    auto same_block = ws->get_current_work_template();
+    EXPECT_EQ(same_block["previousblockhash"].get<std::string>(), expected_prev);
+    EXPECT_EQ(same_block["bits"].get<std::string>(), "1a0fffff") << "the header chain's bits for digibyted's block";
+    EXPECT_EQ(same_block["transactions"], gbt_txs);
+    ws->publish_gbt(agree);
+    EXPECT_EQ(ws->get_current_work_template()["bits"].get<std::string>(), "1a47e953");
+    ws->set_gbt_clock(nullptr);
     ws->set_gbt_poller_bound(false);
 }
 

@@ -423,6 +423,12 @@ public:
     /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
     /// (python's work refresh, about every 15 s).
     static constexpr int64_t kGbtTxRefreshSec = 15;
+    /// digibyted's fresh template for another block than the embedded
+    /// chain's tip (another prevhash or height) for kGbtDisagreeSec on end:
+    /// the work is digibyted's template (its prevhash, bits, height and
+    /// body), as when the embedded chain is behind, until they agree again.
+    /// The same block with other bits: digibyted's bits at once.
+    static constexpr int64_t kGbtDisagreeSec = 6;    // three 2 s poll periods
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -678,6 +684,14 @@ private:
     int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
     std::atomic<bool>             gbt_poller_bound_{false};
     mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    mutable std::atomic<int64_t>  gbt_disagree_since_{0};   // first seen for another block (0: agrees)
+    mutable std::atomic<int>      gbt_cross_state_{0};      // last logged: 0 agrees, 2 digibyted's served
+    mutable std::atomic<int>      gbt_bits_state_{0};       // last logged: 0 same bits, 1 digibyted's bits
+    int64_t gbt_now() const;
+    /// The fresh published template when it has been for another block than
+    /// (prevhash, height) for kGbtDisagreeSec (kept in gbt_disagree_since_),
+    /// else none. Logs each change once.
+    std::shared_ptr<const GbtTip> gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const;
     /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
     std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 

@@ -304,8 +304,14 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
     // the embedded chain is behind its tip, the job push follows digibyted's
     // tip, not the syncing chain's.
     if (embedded_chain_serves())
-        if (auto th = chain_.tip_hash())
-            return u256_be_display_hex(*th);
+        if (auto th = chain_.tip_hash()) {
+            const std::string prev = u256_be_display_hex(*th);
+            // digibyted's template for another block for kGbtDisagreeSec:
+            // its prevhash, as the template serves it.
+            if (auto pub = gbt_overrides_embedded(prev, chain_.next_block_height()))
+                return pub->previousblockhash;
+            return prev;
+        }
     // Embedded chain unfed (or behind) -> external-daemon GBT fallback (the mining.notify
     // prevhash path: stratum_server.cpp get_current_gbt_prevhash caller). Drawn
     // from the SAME single GBT source as get_current_work_template()'s
@@ -518,6 +524,17 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
             in.bits = std::string(bits_buf);
         }
     }
+    // digibyted's fresh template for another block than the embedded tip for
+    // kGbtDisagreeSec: digibyted's template (header and body), as behind.
+    if (in.previousblockhash) {
+        if (auto pub = gbt_overrides_embedded(*in.previousblockhash, in.next_height)) {
+            in.previousblockhash = pub->previousblockhash;
+            in.bits              = pub->bits;
+            in.next_height       = pub->height;
+            gbt_body             = *pub;
+            from_gbt             = true;
+        }
+    }
     if (!in.previousblockhash) {
         // Embedded HeaderChain unfed (or behind) -> external-daemon GBT fallback
         // (persist per V36). Sources previousblockhash, the daemon-authoritative
@@ -552,14 +569,27 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     // parsed set (attach_parsed): the JSON copy only when asked for.
     if (!from_gbt && in.previousblockhash) {
         int state = 0;
+        int bits_state = 0;
         if (auto pub = fresh_published_gbt()) {
             if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash) && pub->height == in.next_height) {
                 gbt_body = pub;
                 state = 1;
+                // The same block, other bits: digibyted's (its own
+                // MultiShield), at once.
+                if (in.bits && !pub->bits.empty() && lower_hex(pub->bits) != lower_hex(*in.bits)) {
+                    if (gbt_bits_state_.exchange(1) != 1)
+                        LOG_WARNING << "[DGB-STRATUM] digibyted's bits " << pub->bits
+                                    << " differ from the header chain's " << *in.bits
+                                    << " for the same block: serving digibyted's";
+                    in.bits = pub->bits;
+                    bits_state = 1;
+                }
             } else {
                 state = 2;
             }
         }
+        if (bits_state == 0 && gbt_bits_state_.exchange(0) != 0)
+            LOG_INFO << "[DGB-STRATUM] the header chain's bits agree with digibyted's again";
         const int was = gbt_body_state_.exchange(state);
         if (was != state && (state != 0 || was > 0)) {
             if (state == 1)
@@ -1816,6 +1846,43 @@ void DGBWorkSource::publish_gbt(const GbtTip& tip)
     }
     if (bump)
         bump_work_generation();
+}
+
+int64_t DGBWorkSource::gbt_now() const
+{
+    std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
+    return gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
+}
+
+std::shared_ptr<const DGBWorkSource::GbtTip>
+DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const
+{
+    auto pub = fresh_published_gbt();
+    const bool other_block = pub && pub->height != 0
+        && (lower_hex(pub->previousblockhash) != lower_hex(prevhash) || pub->height != height);
+    if (!other_block) {
+        // Agrees, or no fresh template (no second view to go by).
+        gbt_disagree_since_.store(0);
+        if (gbt_cross_state_.exchange(0) == 2)
+            LOG_INFO << "[DGB-STRATUM] "
+                     << (pub ? "digibyted's template agrees with the header chain again"
+                             : "no fresh digibyted template")
+                     << ": serving the header chain's tip";
+        return nullptr;
+    }
+    const int64_t now = gbt_now();
+    int64_t since = 0;
+    if (gbt_disagree_since_.compare_exchange_strong(since, now))
+        since = now;
+    if (now - since < kGbtDisagreeSec)
+        return nullptr;
+    if (gbt_cross_state_.exchange(2) != 2)
+        LOG_WARNING << "[DGB-STRATUM] digibyted's template has been for another block than the header chain's"
+                       " tip for "
+                    << (now - since) << " s (digibyted " << pub->previousblockhash << " height " << pub->height
+                    << ", header chain " << prevhash << " height " << height
+                    << "): serving digibyted's template";
+    return pub;
 }
 
 std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt() const
