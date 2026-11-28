@@ -490,7 +490,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CoinNode::submit_block_hex !m_rpc guard + embedded WorkView slice are
     # build- and run-verified. Pins the external-digibyted RPC fallback half of
     # the won-block dispatch (web_server -> ICoinNode::submit_block_hex).
-    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp)
+    # rpc_send_mutex_test: NodeRPC serves one request at a time on its one stream.
+    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp rpc_send_mutex_test.cpp)
     target_link_libraries(dgb_coin_node_seam_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
