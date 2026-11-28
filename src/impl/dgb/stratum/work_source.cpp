@@ -53,6 +53,7 @@
 #include <chrono>
 #include <ctime>
 #include <span>
+#include <sstream>
 #include <string>
 #include <limits>
 
@@ -577,10 +578,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
                 // The same block, other bits: digibyted's (its own
                 // MultiShield), at once.
                 if (in.bits && !pub->bits.empty() && lower_hex(pub->bits) != lower_hex(*in.bits)) {
-                    if (gbt_bits_state_.exchange(1) != 1)
-                        LOG_WARNING << "[DGB-STRATUM] digibyted's bits " << pub->bits
-                                    << " differ from the header chain's " << *in.bits
-                                    << " for the same block: serving digibyted's";
+                    note_bits(in.next_height, *in.bits, &pub->bits);
                     in.bits = pub->bits;
                     bits_state = 1;
                 }
@@ -588,8 +586,8 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
                 state = 2;
             }
         }
-        if (bits_state == 0 && gbt_bits_state_.exchange(0) != 0)
-            LOG_INFO << "[DGB-STRATUM] the header chain's bits agree with digibyted's again";
+        if (bits_state == 0)
+            note_bits(in.next_height, in.bits ? *in.bits : std::string(), nullptr);
         const int was = gbt_body_state_.exchange(state);
         if (was != state && (state != 0 || was > 0)) {
             if (state == 1)
@@ -1863,11 +1861,7 @@ DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t heig
     if (!other_block) {
         // Agrees, or no fresh template (no second view to go by).
         gbt_disagree_since_.store(0);
-        if (gbt_cross_state_.exchange(0) == 2)
-            LOG_INFO << "[DGB-STRATUM] "
-                     << (pub ? "digibyted's template agrees with the header chain again"
-                             : "no fresh digibyted template")
-                     << ": serving the header chain's tip";
+        set_cross_state(pub ? kCrossAgree : kCrossNoTemplate, pub.get(), prevhash, height, 0);
         return nullptr;
     }
     const int64_t now = gbt_now();
@@ -1875,14 +1869,103 @@ DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t heig
     if (gbt_disagree_since_.compare_exchange_strong(since, now))
         since = now;
     if (now - since < kGbtDisagreeSec)
-        return nullptr;
-    if (gbt_cross_state_.exchange(2) != 2)
-        LOG_WARNING << "[DGB-STRATUM] digibyted's template has been for another block than the header chain's"
-                       " tip for "
-                    << (now - since) << " s (digibyted " << pub->previousblockhash << " height " << pub->height
-                    << ", header chain " << prevhash << " height " << height
-                    << "): serving digibyted's template";
-    return pub;
+        return nullptr;   // a block reaching one of them first: no change yet
+    // Which side is behind. digibyted's prevhash a retained header below
+    // the chain's tip (the tip is at height - 1): digibyted is behind,
+    // whatever height it gives.
+    bool known_below_tip = false;
+    if (const auto ph = dgb::coin::u256_from_be_display_hex(pub->previousblockhash))
+        if (const auto idx = chain_.find_index(*ph))
+            known_below_tip = static_cast<uint64_t>(chain_.base_height()) + *idx + 1 < height;
+    int state;
+    if (pub->height < height || known_below_tip)
+        state = kCrossDigibytedBehind;
+    else if (pub->height > height)
+        state = kCrossEmbeddedBehind;
+    else
+        state = kCrossCompeting;
+    set_cross_state(state, pub.get(), prevhash, height, now - since);
+    return state == kCrossDigibytedBehind ? nullptr : pub;
+}
+
+void DGBWorkSource::set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                                    int64_t for_sec) const
+{
+    const int was = gbt_cross_state_.exchange(state);
+    if (was == state)
+        return;
+    const bool was_disagreeing = was == kCrossEmbeddedBehind || was == kCrossDigibytedBehind || was == kCrossCompeting;
+    const auto views = [&]() {
+        std::ostringstream o;
+        o << "digibyted prev " << pub->previousblockhash << " height " << pub->height << ", header chain prev "
+          << prevhash << " height " << height << ", for " << for_sec << " s";
+        if (lower_hex(pub->previousblockhash) == lower_hex(prevhash))
+            o << "; the same parent at another height: the block heights disagree";
+        return o.str();
+    };
+    switch (state) {
+    case kCrossAgree:
+        if (was_disagreeing)
+            LOG_INFO << "[DGB-STRATUM] digibyted's template agrees with the header chain again";
+        break;
+    case kCrossNoTemplate:
+        if (was_disagreeing)
+            LOG_INFO << "[DGB-STRATUM] no fresh digibyted template: serving the header chain's tip";
+        break;
+    case kCrossEmbeddedBehind:
+        LOG_WARNING << "[DGB-STRATUM] embedded behind digibyted (" << views() << "): serving digibyted's template";
+        break;
+    case kCrossDigibytedBehind:
+        LOG_WARNING << "[DGB-STRATUM] digibyted behind (" << views() << "): serving the header chain's tip";
+        break;
+    case kCrossCompeting:
+        LOG_WARNING << "[DGB-STRATUM] competing tips at height " << height << " (" << views()
+                    << "): serving digibyted's template (its node validates fully)";
+        break;
+    default:
+        break;
+    }
+}
+
+void DGBWorkSource::note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const
+{
+    std::lock_guard<std::mutex> lk(cross_mutex_);
+    if (!digibyted) {
+        if (bits_mismatch_active_)
+            LOG_INFO << "[DGB-STRATUM] the header chain's bits agree with digibyted's again (height " << height << ")";
+        bits_mismatch_active_ = false;
+        return;
+    }
+    // One count per block served with digibyted's other bits.
+    if (!bits_mismatch_active_ || cross_stats_.last_mismatch_height != height) {
+        ++cross_stats_.bits_mismatches;
+        cross_stats_.last_mismatch_height = height;
+        cross_stats_.last_embedded_bits = embedded;
+        cross_stats_.last_digibyted_bits = *digibyted;
+    }
+    if (!bits_mismatch_active_)
+        LOG_ERROR << "[DGB-STRATUM] DIFFICULTY MISMATCH at height " << height << ": the header chain's bits "
+                  << embedded << ", digibyted's " << *digibyted
+                  << " for the same block: serving digibyted's. This node's DGB difficulty calculation is"
+                     " wrong for this algo/height.";
+    bits_mismatch_active_ = true;
+}
+
+DGBWorkSource::GbtCrossStats DGBWorkSource::gbt_cross_stats() const
+{
+    GbtCrossStats s;
+    {
+        std::lock_guard<std::mutex> lk(cross_mutex_);
+        s = cross_stats_;
+    }
+    switch (gbt_cross_state_.load()) {
+    case kCrossNoTemplate:      s.state = "no_template"; break;
+    case kCrossEmbeddedBehind:  s.state = "embedded_behind"; break;
+    case kCrossDigibytedBehind: s.state = "digibyted_behind"; break;
+    case kCrossCompeting:       s.state = "competing_tips"; break;
+    default:                    s.state = "agree"; break;
+    }
+    return s;
 }
 
 std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt() const

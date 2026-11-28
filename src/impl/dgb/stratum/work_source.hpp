@@ -425,10 +425,23 @@ public:
     static constexpr int64_t kGbtTxRefreshSec = 15;
     /// digibyted's fresh template for another block than the embedded
     /// chain's tip (another prevhash or height) for kGbtDisagreeSec on end:
-    /// the work is digibyted's template (its prevhash, bits, height and
-    /// body), as when the embedded chain is behind, until they agree again.
-    /// The same block with other bits: digibyted's bits at once.
+    ///  - digibyted behind (its height below the chain's next height, or its
+    ///    prevhash a retained header below the chain's tip): the chain's tip;
+    ///  - the chain behind (digibyted's height above, its prevhash not
+    ///    below the tip), or competing tips (the same height, another
+    ///    prevhash): digibyted's template (its prevhash, bits, height and
+    ///    body), until they agree again or no fresh template is published.
+    /// The same block with other bits: digibyted's bits at once, logged with
+    /// both values and counted (gbt_cross_stats). Each change logged once.
     static constexpr int64_t kGbtDisagreeSec = 6;    // three 2 s poll periods
+    struct GbtCrossStats {
+        std::string state = "agree";   // agree | no_template | embedded_behind | digibyted_behind | competing_tips
+        uint64_t    bits_mismatches = 0;          // blocks served with digibyted's other bits
+        uint32_t    last_mismatch_height = 0;
+        std::string last_embedded_bits;
+        std::string last_digibyted_bits;
+    };
+    GbtCrossStats gbt_cross_stats() const;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -685,8 +698,16 @@ private:
     std::atomic<bool>             gbt_poller_bound_{false};
     mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
     mutable std::atomic<int64_t>  gbt_disagree_since_{0};   // first seen for another block (0: agrees)
-    mutable std::atomic<int>      gbt_cross_state_{0};      // last logged: 0 agrees, 2 digibyted's served
-    mutable std::atomic<int>      gbt_bits_state_{0};       // last logged: 0 same bits, 1 digibyted's bits
+    // Cross-check states (gbt_cross_state_, last logged).
+    static constexpr int kCrossAgree = 0, kCrossNoTemplate = 1, kCrossEmbeddedBehind = 2,
+                         kCrossDigibytedBehind = 3, kCrossCompeting = 4;
+    mutable std::atomic<int>      gbt_cross_state_{kCrossAgree};
+    mutable std::mutex            cross_mutex_;
+    mutable bool                  bits_mismatch_active_ = false;   // under cross_mutex_
+    mutable GbtCrossStats         cross_stats_;                    // under cross_mutex_ (not .state)
+    void set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                         int64_t for_sec) const;
+    void note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const;
     int64_t gbt_now() const;
     /// The fresh published template when it has been for another block than
     /// (prevhash, height) for kGbtDisagreeSec (kept in gbt_disagree_since_),

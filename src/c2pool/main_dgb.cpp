@@ -2484,7 +2484,8 @@ int run_node(const core::CoinParams& params, bool testnet,
         //     dual-path broadcaster arm state, so a dual-path regression is
         //     observable from the dashboard, not only from gtest.
         mi->set_node_topology_fn([&embedded_coin, &coin_node, &coin_p2p,
-                                  &coin_peer_mgr, bcast_telem, no_p2p_relay]() {
+                                  &coin_peer_mgr, bcast_telem, no_p2p_relay,
+                                  ws_weak = std::weak_ptr<dgb::stratum::DGBWorkSource>(work_source)]() {
             nlohmann::json dgb_e = nlohmann::json::object();
             dgb_e["coin"]     = "DGB";
             dgb_e["primary"]  = true;
@@ -2520,6 +2521,21 @@ int run_node(const core::CoinParams& params, bool testnet,
             r["node_symbol"]  = "DGB";
             r["coins"]        = coins;
             r["broadcaster"]  = bc;
+            // The header chain against digibyted's template (the GBT poller):
+            // which one the work follows, and the blocks served with
+            // digibyted's other bits (a difficulty mismatch here).
+            if (auto ws = ws_weak.lock()) {
+                const auto x = ws->gbt_cross_stats();
+                nlohmann::json g = nlohmann::json::object();
+                g["state"]           = x.state;
+                g["bits_mismatches"] = x.bits_mismatches;
+                if (x.bits_mismatches > 0) {
+                    g["last_mismatch"] = {{"height", x.last_mismatch_height},
+                                          {"embedded_bits", x.last_embedded_bits},
+                                          {"digibyted_bits", x.last_digibyted_bits}};
+                }
+                r["gbt_cross_check"] = g;
+            }
             return r;
         });
 

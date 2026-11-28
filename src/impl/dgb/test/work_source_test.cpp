@@ -980,6 +980,8 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
         s.n_bits    = r.bits;                  // fed verbatim to the V4 walk
         if (i + 1 == kWindowN)                 // populate the tip's real block id
             s.block_hash = dgb::coin::u256::from_u64(kTipId);
+        else                                   // ancestors: ids the cross-check can find
+            s.block_hash = dgb::coin::u256::from_u64(0xa0000000ULL + i);
         const auto res = fx.chain.validate_and_append(s);
         ASSERT_NE(res, c2pool::dgb::IngestResult::REJECTED)
             << "fixture header " << r.height << " unexpectedly rejected";
@@ -1120,50 +1122,120 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     EXPECT_TRUE(differs["transactions"].empty()) << "a body for another block was used";
     EXPECT_EQ(differs["coinbasevalue"].get<uint64_t>(), subsidy);
 
-    // digibyted's template for another block (prevhash or height): the
-    // header chain's tip while that is new (a block reaches one first),
-    // digibyted's template (header and body) once it has lasted
-    // kGbtDisagreeSec, until they agree again. The same block with other
-    // bits: digibyted's bits at once.
+    // digibyted's template for another block (prevhash or height) for
+    // kGbtDisagreeSec on end (before: the header chain's tip, a block reaching
+    // one of them first). digibyted behind (a lower height, or a prevhash
+    // below the chain's tip): never followed. The chain behind (a higher
+    // height) or competing tips (the same height, another prevhash):
+    // digibyted's template, header and body. The same block with other bits:
+    // digibyted's bits at once, counted.
     using WS = dgb::stratum::DGBWorkSource;
     int64_t clk = 1000000;
     ws->set_gbt_clock([&clk]() { return clk; });
     const auto prev_of = [&ws]() { return ws->get_current_work_template()["previousblockhash"].get<std::string>(); };
-    WS::GbtTip elsewhere = agree;
-    elsewhere.previousblockhash = std::string(56, '0') + "0badf00d";
-    elsewhere.height = 24155943;
-    elsewhere.bits = "1a00ffff";
-    ws->publish_gbt(elsewhere);
+    const auto state = [&ws]() { return ws->gbt_cross_stats().state; };
+    const auto id_hex = [](uint64_t v) {
+        char b[17];
+        std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+        return std::string(48, '0') + b;
+    };
+    const uint32_t next_h = 24155942;   // the chain's next height (its tip 24155941)
+    // Publish `t` and hold it for `sec` (republished: kept fresh).
+    const auto hold = [&](const WS::GbtTip& t, int64_t sec) {
+        ws->publish_gbt(t);
+        (void)prev_of();
+        clk += sec;
+        ws->publish_gbt(t);
+    };
+    const auto agree_again = [&]() {
+        ws->publish_gbt(agree);
+        EXPECT_EQ(prev_of(), expected_prev);
+        EXPECT_EQ(state(), "agree");
+    };
+    agree_again();   // from an agreeing template on this clock
+    // 1. The chain behind digibyted: a higher height, an unknown prevhash.
+    WS::GbtTip ahead = agree;
+    ahead.previousblockhash = std::string(56, '0') + "0badf00d";
+    ahead.height = next_h + 1;
+    ahead.bits = "1a00ffff";
+    hold(ahead, WS::kGbtDisagreeSec - 1);
     EXPECT_EQ(prev_of(), expected_prev) << "a new disagreement moved the work at once";
     EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
-    clk += WS::kGbtDisagreeSec - 1;
-    ws->publish_gbt(elsewhere);
-    EXPECT_EQ(prev_of(), expected_prev);
     clk += 1;
-    ws->publish_gbt(elsewhere);
+    ws->publish_gbt(ahead);
     auto served = ws->get_current_work_template();
-    EXPECT_EQ(served["previousblockhash"].get<std::string>(), elsewhere.previousblockhash);
+    EXPECT_EQ(served["previousblockhash"].get<std::string>(), ahead.previousblockhash);
     EXPECT_EQ(served["bits"].get<std::string>(), "1a00ffff");
-    EXPECT_EQ(served["height"].get<uint32_t>(), 24155943u);
+    EXPECT_EQ(served["height"].get<uint32_t>(), next_h + 1);
     EXPECT_EQ(served["transactions"], gbt_txs) << "not digibyted's body with its header";
     EXPECT_EQ(served["coinbasevalue"].get<uint64_t>(), 987654321u);
-    EXPECT_EQ(ws->get_current_gbt_prevhash(), elsewhere.previousblockhash) << "the job push follows another prevhash";
-    // Another height alone counts as another block.
-    WS::GbtTip next_height = agree;
-    next_height.height = 24155943;
-    ws->publish_gbt(next_height);
-    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), 24155943u);
-    // Agrees again: the header chain's tip at once, and the wait starts over.
-    ws->publish_gbt(agree);
-    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), ahead.previousblockhash) << "the job push follows another prevhash";
+    EXPECT_EQ(state(), "embedded_behind");
+    agree_again();
+    // The wait starts over after they agree.
     clk += 1;
-    ws->publish_gbt(elsewhere);
+    ws->publish_gbt(ahead);
     EXPECT_EQ(prev_of(), expected_prev) << "the wait did not start over";
-    // No fresh template (the poller stopped): the header chain's tip.
-    clk += WS::kGbtDisagreeSec + WS::kGbtBodyFreshSec + 1;
+
+    // 2. digibyted behind never wins: its prevhash a header below the tip
+    // (its height below the chain's next), held far past the wait.
+    agree_again();
+    WS::GbtTip behind = agree;
+    behind.previousblockhash = id_hex(0xa0000000ULL + 59);   // height 24155939
+    behind.height = next_h - 2;
+    hold(behind, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), expected_prev) << "work followed a digibyted that is behind";
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    hold(behind, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_TRUE(ws->get_current_work_template()["transactions"].empty()) << "a stale body was used";
+    // A prevhash below the tip wins over a height that says ahead.
+    WS::GbtTip below_but_higher = behind;
+    below_but_higher.height = next_h + 5;
+    hold(below_but_higher, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    // A lower height with a prevhash the chain does not have: still behind.
+    agree_again();
+    WS::GbtTip lower_unknown = ahead;
+    lower_unknown.height = next_h - 1;
+    hold(lower_unknown, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    // The same parent at a lower height: not followed either.
+    agree_again();
+    WS::GbtTip same_parent_lower = agree;
+    same_parent_lower.height = next_h - 1;
+    hold(same_parent_lower, 600);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
+    EXPECT_EQ(state(), "digibyted_behind");
+
+    // 3. Competing tips: the same height, another prevhash: digibyted's.
+    agree_again();
+    WS::GbtTip rival = ahead;
+    rival.height = next_h;
+    hold(rival, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), rival.previousblockhash);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
+    EXPECT_EQ(state(), "competing_tips");
+    // The same parent at a higher height: the chain behind, digibyted's.
+    agree_again();
+    WS::GbtTip same_parent_higher = agree;
+    same_parent_higher.height = next_h + 1;
+    hold(same_parent_higher, WS::kGbtDisagreeSec);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h + 1);
+    EXPECT_EQ(state(), "embedded_behind");
+
+    // 4. No fresh template (the poller stopped): the chain's tip.
+    clk += WS::kGbtBodyFreshSec + 1;
     EXPECT_EQ(prev_of(), expected_prev);
     EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
-    // The same block with other bits: digibyted's bits, at once, with its body.
+    EXPECT_EQ(state(), "no_template");
+
+    // 5. The same block with other bits: digibyted's at once, with its body,
+    // one count per block.
+    EXPECT_EQ(ws->gbt_cross_stats().bits_mismatches, 0u);
     WS::GbtTip rebits = agree;
     rebits.bits = "1a0fffff";
     ws->publish_gbt(rebits);
@@ -1171,8 +1243,17 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     EXPECT_EQ(same_block["previousblockhash"].get<std::string>(), expected_prev);
     EXPECT_EQ(same_block["bits"].get<std::string>(), "1a0fffff") << "the header chain's bits for digibyted's block";
     EXPECT_EQ(same_block["transactions"], gbt_txs);
+    (void)ws->get_current_work_template();
+    auto x = ws->gbt_cross_stats();
+    EXPECT_EQ(x.bits_mismatches, 1u) << "one block, counted once";
+    EXPECT_EQ(x.last_mismatch_height, next_h);
+    EXPECT_EQ(x.last_embedded_bits, "1a47e953");
+    EXPECT_EQ(x.last_digibyted_bits, "1a0fffff");
     ws->publish_gbt(agree);
     EXPECT_EQ(ws->get_current_work_template()["bits"].get<std::string>(), "1a47e953");
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(ws->gbt_cross_stats().bits_mismatches, 2u) << "a new mismatch was not counted";
     ws->set_gbt_clock(nullptr);
     ws->set_gbt_poller_bound(false);
 }
