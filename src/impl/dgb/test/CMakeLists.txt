@@ -498,6 +498,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_coin_node_seam_test "" AUTO)
+    # The two-thread NodeRPC KAT fails fast rather than at ctest's 1500 s default.
+    set_tests_properties(DgbNodeRpc.TwoThreadsGetTheirOwnRepliesOnOneConnection PROPERTIES TIMEOUT 60)
 
     # --- coin-peer emergency-fallback RE-ARM (never-re-arm defect fix) ------
     # Pins coin/coin_peer_manager.hpp's emergency re-arm state machine

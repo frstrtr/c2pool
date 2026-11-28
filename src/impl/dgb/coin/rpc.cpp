@@ -69,12 +69,11 @@ void NodeRPC::connect(NetService address, std::string userpass)
             m_stream.async_connect(endpoint,
                 [this](boost::system::error_code ec)
                 {
+                    if (ec == boost::system::errc::operation_canceled)
+                        return;   // cancelled (shutdown): touch nothing
                     std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
                     if (ec)
                     {
-                        if (ec == boost::system::errc::operation_canceled)
-                            return;
-
                         LOG_ERROR << "CoindRPC error when try connect: [" << ec.message() << "].";
                     } else
                     {

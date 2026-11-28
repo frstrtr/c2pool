@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ---------------------------------------------------------------------------
-// NodeRPC serves one request at a time on its one HTTP stream. The stratum
-// IO thread (getblocktemplate, submitblock) and the HTTP thread
-// (getblockheader) share the connection; two threads sending at once must
+// NodeRPC serves one request at a time on its one HTTP stream. The IO
+// thread (stratum submitblock, GBT tip, block-verify getblockheader) and the
+// sharechain compute thread (a share that is a block: submit_block_hex, then
+// getblockheader) share the connection; two threads sending at once must
 // each get their own reply, with no data race on the stream (run under
 // TSan: build with -fsanitize=thread; on vm905 under setarch $(uname -m) -R).
 // A local JSON-RPC server answers each request on one keep-alive connection
@@ -31,15 +32,16 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 
 // Answers every request on ONE accepted connection until the client closes
-// it, then returns (the client's close ends the thread, so no blocked
-// accept is left to interrupt).
+// it, then returns. The acceptor is closed right after the accept: no
+// blocked accept is left to interrupt, and a reconnect is refused at once.
 struct FakeRpcServer {
     asio::io_context ioc;
     asio::ip::tcp::acceptor acceptor{ioc, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)};
     std::atomic<int> served{0};
     std::thread th;
+    const uint16_t port_ = acceptor.local_endpoint().port();   // cached before the thread closes it
 
-    uint16_t port() const { return acceptor.local_endpoint().port(); }
+    uint16_t port() const { return port_; }
 
     void start()
     {
@@ -47,6 +49,10 @@ struct FakeRpcServer {
             asio::ip::tcp::socket sock(ioc);
             beast::error_code ec;
             acceptor.accept(sock, ec);
+            // One connection only: a reconnect is refused, so the test fails
+            // fast instead of blocking.
+            beast::error_code cec;
+            acceptor.close(cec);
             if (ec)
                 return;
             beast::flat_buffer buf;
@@ -93,11 +99,11 @@ TEST(DgbNodeRpc, TwoThreadsGetTheirOwnRepliesOnOneConnection)
 
         constexpr int kPerThread = 200;
         std::atomic<int> ok{0}, bad{0};
-        auto worker = [&](bool header) {
+        auto worker = [&](bool mininginfo) {
             for (int i = 0; i < kPerThread; ++i) {
                 try {
-                    const nlohmann::json r = header ? rpc.getmininginfo() : rpc.getnetworkinfo();
-                    const std::string want = header ? "getmininginfo" : "getnetworkinfo";
+                    const nlohmann::json r = mininginfo ? rpc.getmininginfo() : rpc.getnetworkinfo();
+                    const std::string want = mininginfo ? "getmininginfo" : "getnetworkinfo";
                     if (r.is_object() && r.value("method", "") == want)
                         ok.fetch_add(1);
                     else
