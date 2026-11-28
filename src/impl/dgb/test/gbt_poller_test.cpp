@@ -161,24 +161,43 @@ TEST(DgbGbtPoller, AHungHostIsCutOffStopsPromptlyAndRecovers)
     srv.result = sample_result(std::string(56, '0') + "0badf00d", 24200000);
     srv.answer = false;
     srv.start();
-    dgb::coin::GbtPoller poller(fast_config(srv.port()), {});
-    const auto t0 = std::chrono::steady_clock::now();
-    EXPECT_FALSE(poller.fetch_once().has_value()) << "a hung host answered";
-    const auto took = std::chrono::steady_clock::now() - t0;
-    EXPECT_LT(took, std::chrono::milliseconds(2000)) << "the request bound did not cut the hung host off";
-    // stop() while the loop's request hangs: returns promptly.
+    {
+        dgb::coin::GbtPoller once(fast_config(srv.port()), {});
+        const auto t0 = std::chrono::steady_clock::now();
+        EXPECT_FALSE(once.fetch_once().has_value()) << "a hung host answered";
+        EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(2000))
+            << "the request bound did not cut the hung host off";
+        EXPECT_EQ(once.failures(), 1u);
+    }
+    // The loop backs off while the host hangs, and recovers once it answers.
+    std::mutex mu;
+    int published = 0;
+    dgb::coin::GbtPoller poller(fast_config(srv.port()), [&](std::shared_ptr<const dgb::coin::GbtBody>) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++published;
+    });
     poller.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        EXPECT_EQ(published, 0) << "a hung host's template was published";
+    }
+    EXPECT_GE(poller.failures(), 1u);
+    srv.answer = true;
+    bool recovered = false;
+    for (int i = 0; i < 300 && !recovered; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lk(mu);
+        recovered = published > 0;
+    }
+    EXPECT_TRUE(recovered) << "no recovery once the host answers";
+    // stop() while the loop's request hangs: returns promptly.
+    srv.answer = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     const auto s0 = std::chrono::steady_clock::now();
     poller.stop();
     EXPECT_LT(std::chrono::steady_clock::now() - s0, std::chrono::milliseconds(1000)) << "stop() waited on the host";
-    // The host answers again: the next fetch recovers.
-    srv.answer = true;
-    std::optional<dgb::coin::GbtBody> ok;
-    for (int i = 0; i < 20 && !ok; ++i)
-        ok = poller.fetch_once();
-    ASSERT_TRUE(ok.has_value()) << "no recovery once the host answers";
-    EXPECT_GE(poller.failures(), 1u);
+    EXPECT_FALSE(poller.fetch_once().has_value()) << "a stopped poller requested";
 }
 
 TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
