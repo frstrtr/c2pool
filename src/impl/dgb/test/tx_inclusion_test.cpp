@@ -9,10 +9,13 @@
 //   M = check_merkle_link(0x11..11, that link).
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/coin/merkle_link.hpp>
 
 #include <core/hash.hpp>
 #include <core/uint256.hpp>
+
+#include <btclibs/util/strencodings.h>
 
 #include <gtest/gtest.h>
 
@@ -70,4 +73,110 @@ TEST(DgbTxInclusion, MerklePiecesMatchThePythonOracle)
         EXPECT_EQ(dgb::coin::witness_merkle_root(hs).GetHex(), v.witness_root);
         EXPECT_EQ(dgb::coin::check_coinbase_merkle_branch(u(std::string(64, '1')), branch).GetHex(), v.header_root);
     }
+}
+
+namespace {
+
+// The oracle's tx-set vectors: 3 legacy + 2 witness transactions (index 1
+// and 3), in that order. Per tx: data hex, get_txid, hash256(data),
+// get_wtxid, stripped size.
+struct TxVector {
+    std::string data;
+    std::string txid;
+    std::string data_hash;
+    std::string wtxid;
+    uint64_t stripped_size;
+};
+const std::vector<TxVector> kOracleTxs = {
+    {"01000000012020202020202020202020202020202020202020202020202020202020202020000000000151ffffffff01e8030000000000001976a914404040404040404040404040404040404040404088ac00000000", "b7ee8722363398fd7f2cf7484c5b63211ecbb9bd1bdc443cdfcfe3688352855a", "b7ee8722363398fd7f2cf7484c5b63211ecbb9bd1bdc443cdfcfe3688352855a", "b7ee8722363398fd7f2cf7484c5b63211ecbb9bd1bdc443cdfcfe3688352855a", 86},
+    {"0200000000010121212121212121212121212121212121212121212121212121212121212121210100000000ffffffff01d0070000000000001976a914414141414141414141414141414141414141414188ac024730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030302102020202020202020202020202020202020202020202020202020202020202020200000000", "9e139f95d46045bfc2c5d958c7ae5bbe1b90e3fe82e9b81bbf19798b4292526b", "14469ce559408590a2c3abedb3229b37c4062e3dcc3b1388bf8363cee610b358", "14469ce559408590a2c3abedb3229b37c4062e3dcc3b1388bf8363cee610b358", 85},
+    {"010000000122222222222222222222222222222222222222222222222222222222222222220200000003515151ffffffff01b80b0000000000001976a914424242424242424242424242424242424242424288ac02000000", "a98d647fd4c6df1f4292169a51fc6598184abbb6a87ae2647d4966020a89b795", "a98d647fd4c6df1f4292169a51fc6598184abbb6a87ae2647d4966020a89b795", "a98d647fd4c6df1f4292169a51fc6598184abbb6a87ae2647d4966020a89b795", 88},
+    {"0200000000010123232323232323232323232323232323232323232323232323232323232323230300000000ffffffff01a00f0000000000001976a914434343434343434343434343434343434343434388ac0249303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030302102020202020202020202020202020202020202020202020202020202020202020200000000", "9337a80fdb2a3423e915ebfc84bf6ec3fec9cea05293da0b8e5f554f3430b895", "4b388e1bf35c37292fe5d986d78d3af6b259b0dd92d0b5e3c34172712d97bb19", "4b388e1bf35c37292fe5d986d78d3af6b259b0dd92d0b5e3c34172712d97bb19", 85},
+    {"0100000001242424242424242424242424242424242424242424242424242424242424242404000000055151515151ffffffff0188130000000000001976a914444444444444444444444444444444444444444488ac04000000", "16b0ec65b43ff9e81b55a6aa21fe9412f55ca23b6a1fd4a74a0e881cc68b3254", "16b0ec65b43ff9e81b55a6aa21fe9412f55ca23b6a1fd4a74a0e881cc68b3254", "16b0ec65b43ff9e81b55a6aa21fe9412f55ca23b6a1fd4a74a0e881cc68b3254", 90},
+};
+const std::vector<std::string> kOracleTxidBranch = {"b7ee8722363398fd7f2cf7484c5b63211ecbb9bd1bdc443cdfcfe3688352855a", "7e130c13cec2550894373b1168d6844083a9651b773a4bbabcb93a21c441bb3e", "1c6bb91a0758606150ebe0c113948239ffd942f034b6b1da069d4867ad1cf493"};
+const std::string kOracleWtxidRoot = "3ed9d800bdcc4a664baf9677c8b14659af9bb51e01e5a7e9b0db0b17d985c745";
+const std::vector<std::string> kOracleShareBranch = {"b7ee8722363398fd7f2cf7484c5b63211ecbb9bd1bdc443cdfcfe3688352855a", "7543266599fe91300f40865444957afad68294a89f0f2d9caaaa28a6465dc729", "20a0cf90cb1ea96632dc5c330cda06cd35df8f49178439ada7bd57ba526291ee"};
+const std::string kOracleHeaderRoot = "7f4eb4cce42de88d78ac579f741650b013b27ff12409fbf47acd1f0767c82204";
+
+std::vector<dgb::coin::JobTx> oracle_set(std::vector<std::optional<uint64_t>> fees = {})
+{
+    std::vector<dgb::coin::JobTx> out;
+    for (std::size_t i = 0; i < kOracleTxs.size(); ++i)
+        out.push_back(dgb::coin::make_job_tx(ParseHex(kOracleTxs[i].data),
+                                             i < fees.size() ? fees[i] : std::optional<uint64_t>(100 * (i + 1))));
+    return out;
+}
+
+} // namespace
+
+// A served transaction's ids and the set's segwit_data, stratum branch and
+// share merkle_link are the oracle's (helper.py, data.py generate_transaction
+// and get_share).
+TEST(DgbTxInclusion, TheTxSetMatchesThePythonOracle)
+{
+    const auto set = oracle_set();
+    ASSERT_EQ(set.size(), 5u);
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(set[i].txid.GetHex(), kOracleTxs[i].txid);
+        EXPECT_EQ(set[i].data_hash.GetHex(), kOracleTxs[i].data_hash);
+        EXPECT_EQ(set[i].wtxid.GetHex(), kOracleTxs[i].wtxid);
+        EXPECT_EQ(set[i].stripped_size, kOracleTxs[i].stripped_size);
+        if (i == 1 || i == 3)
+            EXPECT_NE(set[i].wtxid, set[i].txid) << "a witness transaction's wtxid is its data hash";
+        else
+            EXPECT_EQ(set[i].wtxid, set[i].txid);
+    }
+    const auto sd = dgb::coin::segwit_data_of(set);
+    ASSERT_EQ(sd.m_txid_merkle_link.m_branch.size(), kOracleTxidBranch.size());
+    for (std::size_t i = 0; i < kOracleTxidBranch.size(); ++i)
+        EXPECT_EQ(sd.m_txid_merkle_link.m_branch[i].GetHex(), kOracleTxidBranch[i]);
+    EXPECT_EQ(sd.m_txid_merkle_link.m_index, 0u);
+    EXPECT_EQ(sd.m_wtxid_merkle_root.GetHex(), kOracleWtxidRoot);
+    EXPECT_EQ(dgb::coin::stratum_branch_of(set), sd.m_txid_merkle_link.m_branch);
+    const auto sb = dgb::coin::share_merkle_branch_of(set);
+    ASSERT_EQ(sb.size(), kOracleShareBranch.size());
+    for (std::size_t i = 0; i < sb.size(); ++i)
+        EXPECT_EQ(sb[i].GetHex(), kOracleShareBranch[i]);
+    EXPECT_NE(sb, sd.m_txid_merkle_link.m_branch) << "the share link is over data hashes, not txids";
+    EXPECT_EQ(dgb::coin::check_coinbase_merkle_branch(u(std::string(64, '1')), sd.m_txid_merkle_link.m_branch).GetHex(),
+              kOracleHeaderRoot);
+    // No transactions: the coinbase-only segwit_data every V35 share had.
+    const auto none = dgb::coin::segwit_data_of({});
+    EXPECT_TRUE(none.m_txid_merkle_link.m_branch.empty());
+    EXPECT_TRUE(none.m_wtxid_merkle_root.IsNull());
+    EXPECT_THROW(dgb::coin::make_job_tx(ParseHex(kOracleTxs[0].data + "00"), 1), std::out_of_range);
+}
+
+// python's inclusion (data.py:190-221) and share subsidy (data.py:245-252).
+TEST(DgbTxInclusion, InclusionAndSubsidyAreThePythonRules)
+{
+    using dgb::coin::python_inclusion;
+    const auto set = oracle_set();
+    uint64_t fees = 0;
+    for (const auto& t : set)
+        fees += *t.fee;
+    // Everything fits: coinbasevalue as the subsidy.
+    auto all = python_inclusion(set, 10'000 + fees, 10'000);
+    EXPECT_EQ(all.included.size(), 5u);
+    EXPECT_EQ(all.subsidy, 10'000 + fees);
+    // A size limit that fits two: the first one past it stops the walk, and
+    // the removed fees come off coinbasevalue.
+    const uint64_t two = set[0].stripped_size + set[1].stripped_size + 80 + 50'000 + 500;
+    auto cut = python_inclusion(set, 10'000 + fees, 10'000, two, dgb::coin::kBlockMaxWeight);
+    ASSERT_EQ(cut.included.size(), 2u);
+    EXPECT_EQ(cut.included[1].txid, set[1].txid);
+    EXPECT_EQ(cut.subsidy, 10'000 + *set[0].fee + *set[1].fee);
+    // The same by weight (4 x stripped, 4 x 80 + 200000 + 2000).
+    const uint64_t two_w = 4 * (set[0].stripped_size + set[1].stripped_size) + 320 + 200'000 + 2'000;
+    auto cut_w = python_inclusion(set, 10'000 + fees, 10'000, dgb::coin::kBlockMaxSize, two_w);
+    EXPECT_EQ(cut_w.included.size(), 2u);
+    // A removed transaction with an unknown fee: SUBSIDY + the known included fees.
+    auto unk = python_inclusion(oracle_set({100, std::nullopt, 300, std::nullopt, 500}), 999'999, 10'000, two,
+                                dgb::coin::kBlockMaxWeight);
+    ASSERT_EQ(unk.included.size(), 2u);
+    EXPECT_EQ(unk.subsidy, 10'000 + 100) << "an unknown included fee counts 0";
+    // Nothing desired: coinbasevalue.
+    EXPECT_EQ(python_inclusion({}, 7'000, 6'000).subsidy, 7'000u);
 }
