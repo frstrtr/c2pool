@@ -805,9 +805,10 @@ public:
     // window and the nearest-Scrypt-ancestor base target are both present.
     //
     // Returns nullopt when the local window is too shallow (< 61 headers: the
-    // 50-back pindexFirst plus its 10-ancestor MedianTimePast) or holds no Scrypt
-    // ancestor -- a TRUTHFUL absence the caller turns into "hold work / wait for
-    // sync", never a fabricated target. Distinct from the demoted parent-difficulty
+    // 50-back pindexFirst plus its 10-ancestor MedianTimePast) -- a TRUTHFUL
+    // absence the caller turns into "hold work / wait for sync", never a
+    // fabricated target. A full window with no Scrypt header gives Core's
+    // InitialDifficulty (multishield_v4_next_bits). Distinct from the demoted parent-difficulty
     // INGEST gate above (which stays a no-op, per p2pool-merged-v36 compat): this
     // is the forward, template-emit direction, not a per-header validation.
     std::optional<uint32_t> next_scrypt_bits() const

@@ -74,7 +74,18 @@ struct MultiShieldV4Params {
     int64_t  max_actual_timespan     = 870;  // nMaxActualTimespanV4 = 750*116/100
     int      local_target_adjustment = 4;    // nLocalTargetAdjustment
     u256     pow_limit               = multishield_pow_limit();
+    // InitialDifficulty(params, algo) (pow.cpp): consensus.initialTarget[algo]
+    // when set -- mainnet ODO: ~uint256(0) >> 40, compact 0x1c00ffff
+    // (kernel/chainparams.cpp) -- else PowLimit (0x1e0fffff).
+    uint32_t odo_initial_bits        = 0x1c00ffffu;
 };
+
+// DigiByte Core InitialDifficulty(params, algo) (pow.cpp): the next bits
+// GetNextWorkRequiredV4 returns when the chain holds no block of `algo`.
+inline uint32_t multishield_initial_bits(const MultiShieldV4Params& params, DgbAlgo algo)
+{
+    return algo == DgbAlgo::ODO ? params.odo_initial_bits : target_to_compact(params.pow_limit);
+}
 
 // Nearest-first view of one header the V4 walk reads. k==0 is the tip (the block
 // the next template builds ON); k grows toward older ancestors.
@@ -134,8 +145,15 @@ multishield_v4_next_bits(const MsAccessor& at, std::size_t depth,
     for (std::size_t k = 0; k < depth; ++k) {
         if (dgb_block_algo(at(k).n_version) == algo) { prev_k = k; break; }
     }
+    // No block of `algo` in the full window: InitialDifficulty, as Core's
+    // GetNextWorkRequiredV4 returns when GetLastBlockIndexForAlgoFast finds
+    // none (pow.cpp: `if (pindexPrevAlgo == nullptr ...) return
+    // InitialDifficulty(params, algo)`); e.g. the first ODO block after the
+    // Odo activation. (Core searches the whole chain; this, the retained
+    // window -- up to HEADER_WINDOW_CAP headers -- the same unless an algo is
+    // absent for that long.)
     if (!prev_k)
-        return std::nullopt;   // no same-algo ancestor in the window.
+        return multishield_initial_bits(params, algo);
 
     // nActualTimespan = MTP(tip) - MTP(pindexFirst); damped: TS + (n - TS)/4.
     // C++ integer division truncates toward zero -- the exact behaviour Core

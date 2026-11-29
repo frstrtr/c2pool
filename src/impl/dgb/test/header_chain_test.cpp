@@ -962,15 +962,16 @@ TEST(HeaderChainValidate, TheAllAlgosRulesStartAtTheOdoHeight)
 
 // The V4 nBits check and the multi-algo credit across the Odo activation:
 // the window below the first headers from 9,112,320 holds pre-Odo headers
-// (GROESTL ones appended by continuity) and no ODO one.
-//  - the first ODO header: no ODO ancestor, no V4 next bits for it: taken
-//    unchecked (counted), credited its own target's work (no multi-algo
-//    proof without an ODO next target);
-//  - the first header of another algo: its V4 next bits come from its
-//    pre-Odo ancestors and the global window through the GROESTL ones; other
-//    bits are refused;
+// (GROESTL ones appended by continuity) and no ODO one. As DigiByte Core's
+// GetNextWorkRequiredV4 (pow.cpp), an algo with no block in the chain gets
+// InitialDifficulty(params, algo): ODO's initialTarget ~uint256(0) >> 40
+// (kernel/chainparams.cpp), compact 0x1c00ffff.
 //  - GROESTL from 9,112,320: refused;
-//  - once an ODO header is in the window, the multi-algo proof.
+//  - the first SHA256D header: its V4 next bits from its pre-Odo ancestors
+//    through the GROESTL ones (other bits refused), credited the multi-algo
+//    proof with ODO's InitialDifficulty in the geometric mean;
+//  - the first ODO header: nBits must be 0x1c00ffff (other bits refused);
+//  - the first SKEIN and QUBIT headers after it: V4-checked, the proof.
 TEST(HeaderChainValidate, TheV4CheckAndTheCreditAcrossTheOdoActivation)
 {
     HeaderChain hc;   // mainnet policy: from kDgbMainnetOdoHeight, V4 nBits on
@@ -990,36 +991,48 @@ TEST(HeaderChainValidate, TheV4CheckAndTheCreditAcrossTheOdoActivation)
         s.target = dgb::coin::compact_to_target(nbits);
         return s;
     };
+    // GetBlockProof from the five algos' next bits after the tip.
+    const auto proof_now = [&hc]() {
+        u256 avg(1);
+        for (auto algo : {dgb::coin::DgbAlgo::SHA256D, dgb::coin::DgbAlgo::SCRYPT, dgb::coin::DgbAlgo::SKEIN,
+                          dgb::coin::DgbAlgo::QUBIT, dgb::coin::DgbAlgo::ODO})
+            avg = work_detail::mul(avg, approx_nth_root(dgb::coin::compact_to_target(*hc.next_bits(algo)), 5));
+        u256 plus = avg;
+        plus += u256(1);
+        u256 r = work_detail::div(work_detail::bit_not(avg), plus);
+        r += u256(1);
+        return work_detail::shl(r, 7);
+    };
     for (int i = 0; i < 80; ++i)
         ASSERT_NE(hc.validate_and_append(sample(pre_odo[i % 5], bits)), IngestResult::REJECTED) << i;
     ASSERT_EQ(hc.next_block_height(), kDgbMainnetOdoHeight);
-    // GROESTL from the Odo height: refused.
     EXPECT_EQ(hc.validate_and_append(sample(GROESTL, bits)), IngestResult::REJECTED);
-    // The first SHA256D header: its V4 next bits through the pre-Odo window.
+    // No ODO block yet: ODO's next bits are its InitialDifficulty.
+    ASSERT_EQ(hc.next_bits(dgb::coin::DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu));
+    // The first SHA256D header.
     const auto sha_bits = hc.next_bits(dgb::coin::DgbAlgo::SHA256D);
     ASSERT_TRUE(sha_bits.has_value()) << "no V4 next bits from the pre-Odo SHA256D ancestors";
     EXPECT_EQ(hc.validate_and_append(sample(SHA256D, *sha_bits + 1)), IngestResult::REJECTED) << "other bits taken";
     const uint64_t unchecked0 = hc.bits_unchecked();
+    const u256 want_sha = proof_now();
     ASSERT_EQ(hc.validate_and_append(sample(SHA256D, *sha_bits)), IngestResult::VALIDATED);
     EXPECT_EQ(hc.bits_unchecked(), unchecked0);
-    // No ODO next target yet: credited its own target's work.
-    EXPECT_TRUE(hc.work_after(hc.size() - 2) == header_work(dgb::coin::compact_to_target(*sha_bits)));
-    // The first ODO header: no ODO ancestor, taken unchecked and counted.
-    EXPECT_FALSE(hc.next_bits(dgb::coin::DgbAlgo::ODO).has_value());
-    ASSERT_EQ(hc.validate_and_append(sample(ODO, bits)), IngestResult::VALIDATED);
-    EXPECT_EQ(hc.bits_unchecked(), unchecked0 + 1);
-    // The first SKEIN and QUBIT headers after it: V4-checked from their
-    // pre-Odo ancestors; then the multi-algo proof (an ODO next target).
+    EXPECT_TRUE(hc.work_after(hc.size() - 2) == want_sha)
+        << "not the multi-algo proof with ODO's InitialDifficulty in the mean";
+    EXPECT_FALSE(want_sha == header_work(dgb::coin::compact_to_target(*sha_bits)));
+    // The first ODO header: InitialDifficulty's bits only.
+    EXPECT_EQ(hc.validate_and_append(sample(ODO, bits)), IngestResult::REJECTED) << "a first ODO header at other bits";
+    const u256 want_odo = proof_now();
+    ASSERT_EQ(hc.validate_and_append(sample(ODO, 0x1c00ffffu)), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.bits_unchecked(), unchecked0);
+    EXPECT_TRUE(hc.work_after(hc.size() - 2) == want_odo);
+    // The first SKEIN and QUBIT headers after it.
     for (int32_t v : {SKEIN, QUBIT}) {
-        const auto algo = dgb::coin::dgb_block_algo(v);
-        const auto nb = hc.next_bits(algo);
+        const auto nb = hc.next_bits(dgb::coin::dgb_block_algo(v));
         ASSERT_TRUE(nb.has_value()) << v;
         EXPECT_EQ(hc.validate_and_append(sample(v, *nb + 1)), IngestResult::REJECTED) << v;
-        const std::size_t depth = hc.size();
+        const u256 want = proof_now();
         ASSERT_EQ(hc.validate_and_append(sample(v, *nb)), IngestResult::VALIDATED) << v;
-        // Its credit is the multi-algo proof for its parent.
-        EXPECT_FALSE(hc.work_after(depth - 1).is_zero());
-        EXPECT_FALSE(hc.work_after(depth - 1) == header_work(dgb::coin::compact_to_target(*nb)))
-            << "still its own target's work with an ODO next target available";
+        EXPECT_TRUE(hc.work_after(hc.size() - 2) == want) << v;
     }
 }
