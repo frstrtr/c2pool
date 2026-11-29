@@ -1901,7 +1901,8 @@ public:
     /// peer's share relayed as it is found), else 0 -- a block learned long
     /// after it was found (the startup scan of the share chain) is not
     /// measured at today's rate. What a merged block learned from a peer is
-    /// stored with (DiscoveredMergedBlock::pool_hashrate).
+    /// stored with (DiscoveredMergedBlock::pool_hashrate), and what
+    /// record_found_block stores for a row recorded with pool_hashrate 0.
     /// KNOWN LIMIT: on a FRESH node's first share-chain sync a block whose
     /// share is under kLiveRateAtFindMaxLag old gets the estimator's reading
     /// over a chain still filling its lookbehind; nothing checks it when it

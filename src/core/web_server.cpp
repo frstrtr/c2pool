@@ -5373,8 +5373,18 @@ void MiningInterface::record_found_block(uint64_t height, const uint256& hash, u
     // every node records the same block with, and the rate luck is defined
     // over. It is the round's rate only where no rate history covers the
     // round (effort_method "single_sample").
+    // Only while the block's time is within kLiveRateAtFindMaxLag of now
+    // (gross_pool_hashrate_at, the rule a merged row learned from a peer is
+    // stored by): a block recorded later than that (the startup scan of the
+    // share chain, a win relayed after downtime) stores 0, never the rate of
+    // the moment it is recorded. A row stored with 0 is served the history's
+    // reading at its own time (rate_at_find_locked, in memory), and
+    // repair_found_block_inputs_locked writes back the sample of its own
+    // minute when the history is rebuilt; with no history near its time it
+    // has no rate at find (pool_hashrate_at_find null, no single-sample luck).
     if (blk.pool_hashrate <= 0.0)
-        blk.pool_hashrate = gross_pool_hashrate();
+        blk.pool_hashrate = gross_pool_hashrate_at(static_cast<double>(ts),
+                                                   static_cast<double>(std::time(nullptr)));
     // A merged (aux) row recorded with a difficulty carries the aux chain's
     // own (record_merged_found_block); the flag tells it from a row stored
     // earlier, which holds the parent's.
