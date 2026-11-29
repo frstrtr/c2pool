@@ -50,6 +50,7 @@
 #include <impl/dgb/coin/dgb_block_algo.hpp>
 
 using c2pool::dgb::HeaderChain;
+using c2pool::dgb::make_header_fields;
 using c2pool::dgb::make_header_sample;
 using c2pool::dgb::wire_header_ingest;
 using dgb::coin::BlockHeaderType;

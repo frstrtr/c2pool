@@ -177,7 +177,8 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
     const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
     for (const char* line : {"boost::asio::post(ioc,", "coin_peer_mgr->notify_misbehaving(peer);",
                              "coin_p2p->disconnect();", "dial_standalone_peer();",
-                             "if (peer != *standalone_current)", "coin_p2p->stop_reconnect();"})
+                             "if (peer != *standalone_current)", "coin_p2p->stop_reconnect();",
+                             "if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {"})
         EXPECT_NE(body.find(line), std::string::npos) << line;
     EXPECT_LT(body.find("coin_p2p->stop_reconnect();"), body.find("coin_p2p->disconnect();"))
         << "the dropped peer's reconnect dials it again";

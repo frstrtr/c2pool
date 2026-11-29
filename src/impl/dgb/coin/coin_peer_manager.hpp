@@ -538,6 +538,15 @@ public:
         }
     }
 
+    /// Whether `key` is the protected peer (the local digibyted, pinned):
+    /// never dropped.
+    bool is_protected(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        return it != m_peers.end() && it->second.is_protected;
+    }
+
     /// Notify that a peer sent invalid headers (the header ingest's
     /// misbehaviour threshold): DgbPeerInfo::record_misbehaving. An unknown
     /// key is a silent no-op.

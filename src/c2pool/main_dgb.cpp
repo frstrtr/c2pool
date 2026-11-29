@@ -1544,12 +1544,20 @@ int run_node(const core::CoinParams& params, bool testnet,
         // next one dialled. Only while it is still the current peer: a drop
         // queued for a peer already replaced does not touch the next one.
         *coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,
-                                  dial_standalone_peer](const std::string& why) {
+                                  dial_standalone_peer, header_state](const std::string& why) {
             const std::string peer = *standalone_current;
             boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, standalone_current,
-                                    dial_standalone_peer]() {
+                                    dial_standalone_peer, header_state]() {
                 if (peer != *standalone_current)
                     return;   // already replaced
+                if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {
+                    // The pinned local digibyted is never dropped (Core never
+                    // disconnects a manual peer): kept, logged.
+                    LOG_WARNING << "[DGB-HEADERS] the protected coin peer " << peer << " misbehaved (" << why
+                                << "): kept";
+                    header_state->new_peer();   // kept: its headers are read again
+                    return;
+                }
                 LOG_WARNING << "[DGB-HEADERS] disconnecting coin peer " << peer << ": " << why;
                 if (coin_peer_mgr && !peer.empty())
                     coin_peer_mgr->notify_misbehaving(peer);
