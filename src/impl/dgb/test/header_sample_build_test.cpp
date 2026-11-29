@@ -22,7 +22,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
+#include <iostream>
+#include <map>
 #include <string>
 
 #include <core/uint256.hpp>
@@ -288,5 +291,77 @@ TEST(DgbAllAlgoHeaders, TheScryptOnlyPolicyKeepsTheEarlierChain)
         EXPECT_EQ(r, scrypt ? c2pool::dgb::IngestResult::VALIDATED_SCRYPT : c2pool::dgb::IngestResult::ACCEPTED_CONTINUITY);
         if (i > 0 && !scrypt)
             EXPECT_TRUE(chain.work_after(chain.size() - 2).is_zero()) << "a non-Scrypt header credited work";
+    }
+}
+
+// Not a KAT: the per-header cost of the ingest (the sample's id and PoW
+// digest per algo; the chain's append with the multi-algo credit, and with
+// the Scrypt-only rules), for the header-sync time projection. Run on
+// demand: --gtest_also_run_disabled_tests --gtest_filter='*DISABLED_Cost*'.
+TEST(DgbAllAlgoHeaders, DISABLED_CostPerHeader)
+{
+    using clk = std::chrono::steady_clock;
+    const auto us_since = [](clk::time_point t0, double n) {
+        return std::chrono::duration<double, std::micro>(clk::now() - t0).count() / n;
+    };
+    std::map<int, std::vector<BlockHeaderType>> by_algo;
+    for (std::size_t i = 0; i < dgb_test::kTestnetChain.size(); ++i) {
+        const auto h = testnet_header(i);
+        by_algo[static_cast<int>(::dgb::coin::dgb_block_algo(static_cast<int32_t>(h.m_version)))].push_back(h);
+    }
+    constexpr int kReps = 400;
+    for (const auto& [algo, hs] : by_algo) {
+        const auto t0 = clk::now();
+        ::dgb::coin::u256 sink{};
+        for (int r = 0; r < kReps; ++r)
+            for (const auto& h : hs)
+                sink += testnet_sample(h).pow_hash;
+        std::cout << "[cost] sample algo=" << algo << " us_per_header=" << us_since(t0, double(kReps) * hs.size())
+                  << " (" << hs.size() << " headers x " << kReps << ")" << (sink.is_zero() ? " " : "") << std::endl;
+    }
+    {   // the block id alone (master's sample for a non-Scrypt header)
+        const auto h = testnet_header(0);
+        auto packed = pack(h);
+        const auto t0 = clk::now();
+        ::dgb::coin::u256 sink{};
+        for (int r = 0; r < 20000; ++r) {
+            const auto d = ::dgb::coin::sha256d_pow(reinterpret_cast<const unsigned char*>(packed.get_span().data()), 80);
+            sink.limb[0] ^= d[r % 32];
+        }
+        std::cout << "[cost] sha256d_id us_per_header=" << us_since(t0, 20000) << (sink.is_zero() ? " " : "") << std::endl;
+    }
+    {   // an Odo key change (OdoCrypt construction), once per 10-day epoch
+        const auto h = testnet_header(0);
+        auto packed = pack(h);
+        const auto t0 = clk::now();
+        ::dgb::coin::u256 sink{};
+        for (uint32_t k = 0; k < 200; ++k) {
+            const auto d = ::dgb::coin::odo_pow(reinterpret_cast<const unsigned char*>(packed.get_span().data()), 80,
+                                                1'700'000'000u + 864000u * k);
+            sink.limb[0] ^= d[k % 32];
+        }
+        std::cout << "[cost] odo_key_change us_each=" << us_since(t0, 200) << (sink.is_zero() ? " " : "") << std::endl;
+    }
+    // The chain's append (checks, V4 walk, credit), samples precomputed.
+    std::vector<HeaderSample> samples;
+    for (std::size_t i = 0; i < dgb_test::kTestnetChain.size(); ++i)
+        samples.push_back(testnet_sample(testnet_header(i)));
+    for (int mode = 0; mode < 2; ++mode) {
+        const auto t0 = clk::now();
+        constexpr int kChainReps = 40;
+        for (int r = 0; r < kChainReps; ++r) {
+            c2pool::dgb::HeaderChain chain;
+            c2pool::dgb::HeaderPolicy p;
+            p.all_algos = mode == 0;
+            p.v4_bits = mode == 0;   // the gate's V4 walk too (testnet bits may be refused: cost only)
+            p.all_algos_from_height = 0;
+            p.multi_algo_credit = mode == 0;
+            chain.set_policy(p);
+            chain.set_base_height(dgb_test::kTestnetChainBase);
+            for (const auto& s : samples)
+                (void)chain.validate_and_append(s);
+        }
+        std::cout << "[cost] append mode=" << (mode == 0 ? "all_algos+multi_credit+v4" : "scrypt_only")
+                  << " us_per_header=" << us_since(t0, double(kChainReps) * samples.size()) << std::endl;
     }
 }
