@@ -29,12 +29,42 @@
 #include <ctime>
 #include <string>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <random>
+#include <system_error>
 #include <thread>
 
 using core::MiningInterface;
 
 namespace {
+
+// A fresh directory for the files of one test in this process, removed at
+// the end of the test: <gtest TempDir>/c2pool_dashboard_data_<test>_<token>,
+// the token random per directory. Two processes running the same test (CTest
+// -j, two jobs on one host) never share a file. Declared first in a test, so
+// it outlives every MiningInterface that writes into it.
+struct TestTmpDir {
+    std::filesystem::path dir;
+    TestTmpDir()
+    {
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        std::random_device rd;
+        const uint64_t token = (static_cast<uint64_t>(rd()) << 32) ^ rd()
+            ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        dir = std::filesystem::path(::testing::TempDir())
+            / ("c2pool_dashboard_data_" + std::string(info ? info->name() : "test") + "_" + std::to_string(token));
+        std::filesystem::create_directories(dir);
+    }
+    ~TestTmpDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    TestTmpDir(const TestTmpDir&) = delete;
+    TestTmpDir& operator=(const TestTmpDir&) = delete;
+    std::string file(const std::string& name) const { return (dir / name).string(); }
+};
 
 nlohmann::json find_block(const nlohmann::json& arr, const std::string& hash)
 {
@@ -377,7 +407,8 @@ TEST(DashboardData, GlobalStatsLastBlockReadsTheFoundBlockLedger)
 
 TEST(DashboardData, AllTimeBestShareSurvivesARestart)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_statlog.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
 
@@ -415,7 +446,8 @@ TEST(DashboardData, AllTimeBestShareSurvivesARestart)
 // A persisted record must only ever RAISE the in-memory one.
 TEST(DashboardData, PersistedBestShareNeverLowersALiveRecord)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_statlog2.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_statlog2.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
     {
@@ -711,7 +743,8 @@ constexpr double kWeekBinWidth = 604800.0 / 300.0;  // 2016.0
 
 TEST(DashboardData, GraphViewsSidecarRoundTrip)
 {
-    const std::string path = "/tmp/c2pool_test_g4_views.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_views.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -764,7 +797,8 @@ TEST(DashboardData, GraphViewsSidecarRoundTrip)
 // into DOA — review-mandated served-dict hygiene).
 TEST(DashboardData, GraphViewsPoolRatesServedShapeHasNoNullKey)
 {
-    const std::string path = "/tmp/c2pool_test_g4_poolrates.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_poolrates.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -798,7 +832,8 @@ TEST(DashboardData, GraphViewsPoolRatesServedShapeHasNoNullKey)
 // file from loading; the node degrades to reseed-from-flat and keeps serving.
 TEST(DashboardData, GraphViewsCorruptSidecarDegradesToFlatSeed)
 {
-    const std::string path = "/tmp/c2pool_test_g4_corrupt.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_corrupt.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -833,7 +868,8 @@ TEST(DashboardData, GraphViewsCorruptSidecarDegradesToFlatSeed)
 // absent sidecar on an existing flat log is the ordinary upgrade path.
 TEST(DashboardData, GraphViewsTruncatedAndMissingSidecarTolerated)
 {
-    const std::string path = "/tmp/c2pool_test_g4_trunc.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_trunc.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -1988,7 +2024,8 @@ TEST(DashboardData, BestShareMedianRowIsTheWindowMedian)
 
 TEST(DashboardData, MergedAllTimeBestShareSurvivesARestart)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_merged_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_merged_statlog.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
     {
@@ -2054,7 +2091,8 @@ TEST(DashboardData, BestPseudoshareHashIsItsHeadersPowHash)
 // (web_server_best_share_at_time_test.cpp).
 TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_v1_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_v1_statlog.json");
     const std::string side = log_path + ".best.json";
     const auto write_v1 = [&side] {
         std::ofstream f(side, std::ios::trunc);
