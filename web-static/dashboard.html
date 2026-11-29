@@ -582,7 +582,14 @@
         .hash-link:hover {
             text-decoration: underline;
         }
-        
+        /* A hash or address the node has no explorer page for: plain text. */
+        span.hash-link {
+            color: var(--text);
+        }
+        span.hash-link:hover {
+            text-decoration: none;
+        }
+
         /* Full address shown via native tooltip only — no expansion on hover */
         
         /* Scrollable table wrapper */
@@ -3121,9 +3128,7 @@
                         var mergedDiv = addressCell.append('div')
                             .attr('style', 'font-size: 0.7rem; color: #c3a634; margin-top: 2px; margin-left: 20px;');
                         mergedDiv.append('span').text('🐕 ');
-                        mergedDiv.append('a')
-                            .attr('href', ((typeof currency_info!=="undefined" && currency_info.merged_child_address_explorer_url_prefix) || 'https://blockchair.com/dogecoin/address/') + encodeURIComponent(miner.mergedAddress))
-                            .attr('target', '_blank')
+                        c2pLinkOrText(mergedDiv, c2pMergedAddressHref(currency_info, currency_info.merged_child_symbol, miner.mergedAddress))
                             .attr('onclick', 'event.stopPropagation()')
                             .attr('style', 'color: #c3a634; text-decoration: none;')
                             .text(miner.mergedAddress);
@@ -3377,6 +3382,41 @@
         
         var currency_info = {};
         window.currency_info = currency_info;
+
+        // BEGIN c2pExplorer
+        // Explorer links come only from /web/currency_info: the node's own
+        // chain from its top-level *_explorer_url_prefix fields, another chain
+        // (a merged child) from its currency_info.coins row. A prefix the node
+        // does not publish gives null and the caller shows plain text, never
+        // another chain's explorer.
+        function c2pExplorerHref(ci, kind, value) {
+            var p = ci && ci[kind + '_explorer_url_prefix'];
+            return (p && value) ? p + value : null;
+        }
+        function c2pCoinExplorerHref(ci, symbol, kind, value) {
+            var sym = String(symbol || '').toUpperCase();
+            if (!sym || !ci) return null;
+            if (sym === String(ci.symbol || '').toUpperCase()) return c2pExplorerHref(ci, kind, value);
+            var coins = Array.isArray(ci.coins) ? ci.coins : [];
+            for (var i = 0; i < coins.length; i++)
+                if (coins[i] && String(coins[i].symbol || '').toUpperCase() === sym)
+                    return c2pExplorerHref(coins[i], kind, value);
+            return null;
+        }
+        // A merged-child payout address: merged_child_address_explorer_url_prefix,
+        // else that chain's currency_info.coins row.
+        function c2pMergedAddressHref(ci, symbol, addr) {
+            if (!addr) return null;
+            var p = ci && ci.merged_child_address_explorer_url_prefix;
+            if (p) return p + encodeURIComponent(addr);
+            return c2pCoinExplorerHref(ci, symbol, 'address', encodeURIComponent(addr));
+        }
+        // d3: an <a> that opens href in a new tab, or a <span> when href is null.
+        function c2pLinkOrText(sel, href) {
+            return href ? sel.append('a').attr('href', href).attr('target', '_blank')
+                        : sel.append('span');
+        }
+        // END c2pExplorer
         var parentBlockPeriodMs = 150000; // default, updated from currency_info
         window.parentBlockPeriodMs = parentBlockPeriodMs;
 
@@ -4879,12 +4919,12 @@
                     }
                 });
                 var hashTd = tr.append('td');
-                hashTd.append('a')
-                    .attr('class', 'hash-link')
-                    .attr('href', function(b) { return currency_info.block_explorer_url_prefix + b.hash; })
-                    .attr('target', '_blank')
-                    .attr('title', function(b) { return b.hash; })
-                    .text(function(b) { return '...' + b.hash.substr(-8); });
+                hashTd.each(function(b) {
+                    c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'block', b.hash))
+                        .attr('class', 'hash-link')
+                        .attr('title', b.hash)
+                        .text('...' + b.hash.substr(-8));
+                });
                 // DASH: a second explorer next to the configured one, so a lagging
                 // explorer index ("block not found" minutes after the find) has a
                 // fallback one click away.
@@ -5043,14 +5083,6 @@
                 window.allMergedBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.mergedBlocksDisplayCount = Math.min(10, window.allMergedBlocks.length);
                 
-                // Block explorer URLs for different merged mining chains
-                var merged_explorers = {
-                    98: {  // Dogecoin (chainid 98)
-                        testnet: 'https://blockchair.com/dogecoin/block/',
-                        mainnet: 'https://blockchair.com/dogecoin/block/',
-                    },
-                };
-                
                 // Function to render merged blocks
                 function renderMergedBlocks() {
                     var displayBlocks = window.allMergedBlocks.slice(0, window.mergedBlocksDisplayCount);
@@ -5072,12 +5104,9 @@
                         .style('font-weight', 'bold')
                         .each(function(b) {
                             if (!b.height) { d3.select(this).text('-'); return; }
-                            var chain = (b.symbol || '').toLowerCase() === 'doge' ? 'dogecoin' : 'litecoin';
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.symbol || b.network, 'block', b.height))
                                 .attr('class', 'hash-link')
                                 .style('color', '#6f42c1')
-                                .attr('href', 'https://blockchair.com/' + chain + '/block/' + b.height)
-                                .attr('target', '_blank')
                                 .attr('title', (b.symbol || 'AUX') + ' block #' + b.height)
                                 .text('#' + b.height);
                         });
@@ -5106,30 +5135,19 @@
                             }
                         })
                         .attr('title', function(b) { return c2pEffortCellTip(b, mergedPaceOf(b)); });
-                    tr.append('td').append('a')
-                        .attr('class', 'hash-link')
-                        .attr('href', function(b) {
-                            var chain = (b.symbol || '').toLowerCase() === 'doge' ? 'dogecoin' : 'litecoin';
-                            if (b.pow_hash) return 'https://blockchair.com/' + chain + '/block/' + b.pow_hash;
-                            return '#';
-                        })
-                        .attr('target', '_blank')
-                        .attr('title', function(b) {
-                            return 'Block Hash: ' + (b.pow_hash || 'N/A');
-                        })
-                        .text(function(b) {
-                            var hash = b.pow_hash || '-';
-                            return '...' + hash.substr(-12);
-                        });
+                    tr.append('td').each(function(b) {
+                        c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.symbol || b.network, 'block', b.pow_hash))
+                            .attr('class', 'hash-link')
+                            .attr('title', 'Block Hash: ' + (b.pow_hash || 'N/A'))
+                            .text('...' + (b.pow_hash || '-').substr(-12));
+                    });
                     tr.append('td')
                         .style('font-family', 'monospace')
                         .style('font-size', '11px')
                         .each(function(b) {
                             if (!b.miner) { d3.select(this).text('-'); return; }
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'address', b.miner))
                                 .attr('class', 'hash-link')
-                                .attr('href', 'https://blockchair.com/litecoin/address/' + b.miner)
-                                .attr('target', '_blank')
                                 .attr('title', b.miner)
                                 .text(b.miner.substr(0, 8) + '...');
                         });
@@ -5206,10 +5224,8 @@
                     tr.append('td').each(function(b) {
                         var td = d3.select(this);
                         if (b.number) {
-                            td.append('a')
+                            c2pLinkOrText(td, c2pExplorerHref(currency_info, 'block', b.hash))
                                 .attr('class', 'hash-link')
-                                .attr('href', currency_info.block_explorer_url_prefix + b.hash)
-                                .attr('target', '_blank')
                                 .attr('title', b.hash)
                                 .text('...' + b.hash.substr(-8));
                         } else {
@@ -5231,13 +5247,13 @@
                             if (b.aux_block_height) return (b.aux_symbol || 'AUX') + ' block #' + b.aux_block_height + (b.aux_confirmations ? ' (' + b.aux_confirmations + ' confirmations)' : '');
                             return 'Pending daemon lookup';
                         });
-                    tr.append('td').append('a')
-                        .attr('class', 'hash-link')
-                        .style('color', '#6f42c1')
-                        .attr('href', function(b) { return 'https://blockchair.com/dogecoin/block/' + b.aux_hash; })
-                        .attr('target', '_blank')
-                        .attr('title', function(b) { return 'Aux hash: ' + b.aux_hash; })
-                        .text(function(b) { return '...' + b.aux_hash.substr(-12); });
+                    tr.append('td').each(function(b) {
+                        c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.aux_symbol, 'block', b.aux_hash))
+                            .attr('class', 'hash-link')
+                            .style('color', '#6f42c1')
+                            .attr('title', 'Aux hash: ' + b.aux_hash)
+                            .text('...' + (b.aux_hash || '').substr(-12));
+                    });
                     tr.append('td')
                         .style('font-family', 'monospace')
                         .style('font-size', '11px')
@@ -5255,10 +5271,8 @@
                         .style('font-size', '11px')
                         .each(function(b) {
                             if (!b.miner) { d3.select(this).text('-'); return; }
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'address', b.miner))
                                 .attr('class', 'hash-link')
-                                .attr('href', 'https://blockchair.com/litecoin/address/' + b.miner)
-                                .attr('target', '_blank')
                                 .attr('title', b.miner)
                                 .text(b.miner.substr(0, 8) + '...');
                         });
@@ -5469,10 +5483,8 @@
                 // Main row for parent chain
                 var mainRow = tbody.append('tr');
                 var addrTd = mainRow.append('td');
-                addrTd.append('a')
+                c2pLinkOrText(addrTd, c2pExplorerHref(currency_info, 'address', addr))
                     .attr('class', 'hash-link')
-                    .attr('href', currency_info.address_explorer_url_prefix + addr)
-                    .attr('target', '_blank')
                     .attr('title', (((typeof currency_info !== 'undefined' && currency_info.symbol) || 'LTC')) + ': ' + addr)
                     .text(addr);
                 var role = c2pPayoutRole(addr, entry, currency_info);
@@ -5504,10 +5516,8 @@
                             .style('margin-right', '6px')
                             .style('font-size', '0.7rem')
                             .text('↳');
-                        addrCell.append('a')
+                        c2pLinkOrText(addrCell, c2pMergedAddressHref(currency_info, merged.symbol, merged.address))
                             .attr('class', 'hash-link')
-                            .attr('href', getMergedExplorerUrl(merged.symbol, merged.address))
-                            .attr('target', '_blank')
                             .attr('title', merged.symbol + ': ' + merged.address)
                             .text(merged.address);
                         // Source labels (/current_merged_payouts "source"):
@@ -5696,22 +5706,6 @@
             });
         }
         
-        function getMergedExplorerUrl(symbol, address) {
-            // Merged-chain address explorer: prefer the topology-sourced prefix
-            // from currency_info (per-node truthful, never hardcoded); fall back
-            // to a static map only when the backend supplied none.
-            var ci = (typeof currency_info !== 'undefined') ? currency_info : {};
-            var prefix = ci.merged_child_address_explorer_url_prefix;
-            if (!prefix) {
-                var explorers = {
-                    'tDOGE': 'https://blockchair.com/dogecoin/address/',
-                    'DOGE': 'https://blockchair.com/dogecoin/address/',
-                };
-                prefix = explorers[symbol] || '#';
-            }
-            return prefix + address;
-        }
-        
         function renderSimplePayouts(pays) {
             // Fallback simple payout rendering with show more
             var arr = [];
@@ -5752,10 +5746,8 @@
             display.forEach(function(addr) {
                 var tr = tbody.append('tr');
                 var addrTd = tr.append('td');
-                addrTd.append('a')
+                c2pLinkOrText(addrTd, c2pExplorerHref(currency_info, 'address', addr))
                     .attr('class', 'hash-link')
-                    .attr('href', currency_info.address_explorer_url_prefix + addr)
-                    .attr('target', '_blank')
                     .attr('title', addr)
                     .text(addr);
                 var role = c2pPayoutRole(addr, null, currency_info);
@@ -8123,8 +8115,8 @@
                         return { x: r.x, y: r.y, w: r.w, h: r.h, addr: d.addr, pct: d.pct, amt: d.amt, doge: d.doge, dogeAddr: d.dogeAddr };
                     });
 
-                var addrPrefix = (typeof currency_info !== 'undefined' && currency_info.address_explorer_url_prefix)
-                    ? currency_info.address_explorer_url_prefix : 'https://blockchair.com/litecoin/address/';
+                // No address explorer published: the cells open nothing.
+                var addrPrefix = (typeof currency_info !== 'undefined' && currency_info.address_explorer_url_prefix) || '';
 
                 rects.forEach(function(r) {
                     var mv = getMinerVersion(r.addr);
@@ -8224,8 +8216,8 @@
                         cell.appendChild(el);
                     }
 
-                    // Click → blockchair
-                    cell.addEventListener('click', function() {
+                    // Click → the coin's address explorer
+                    if (addrPrefix) cell.addEventListener('click', function() {
                         window.open(addrPrefix + r.addr, '_blank');
                     });
                     // Tooltip
@@ -8277,7 +8269,7 @@
                                 '<div style="color:var(--primary);font-weight:700;margin-bottom:4px">' + r.addr + '</div>' +
                                 '<div style="font-weight:600">' + (r.pct*100).toFixed(2) + '% \u2014 ' + r.amt.toFixed(8) + ' ' + _pplnsSym + '</div>' +
                                 dogeLine + hrLine + verLine +
-                                '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view on Blockchair</div>';
+                                (addrPrefix ? '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view in the explorer</div>' : '');
                             tooltip.style.display = 'block';
                             positionTip(ev);
                         });
