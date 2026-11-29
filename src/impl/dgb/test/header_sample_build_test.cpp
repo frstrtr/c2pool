@@ -161,12 +161,13 @@ BlockHeaderType testnet_header(std::size_t i)
     return h;
 }
 
-c2pool::dgb::HeaderChain testnet_chain()
+c2pool::dgb::HeaderChain testnet_chain(bool multi_algo_credit = false)
 {
     c2pool::dgb::HeaderChain chain;
     c2pool::dgb::HeaderPolicy p;
     p.v4_bits = false;
     p.all_algos_from_height = c2pool::dgb::kDgbTestnetOdoHeight;   // as main_dgb runs testnet
+    p.multi_algo_credit = multi_algo_credit;
     chain.set_policy(p);
     chain.set_base_height(dgb_test::kTestnetChainBase);
     return chain;
@@ -179,9 +180,14 @@ HeaderSample testnet_sample(const BlockHeaderType& h, uint32_t interval = ::dgb:
 
 } // namespace
 
+// main_dgb's testnet policy credits a header its own target's work (the
+// testnet multi-algo credit is not Core-exact); with the multi-algo credit
+// on, each header is credited its parent's multi-algo proof.
 TEST(DgbAllAlgoHeaders, RealHeadersOfEveryAlgoAreValidatedAndCredited)
 {
-    auto chain = testnet_chain();
+  for (bool multi : {false, true}) {
+    SCOPED_TRACE(multi ? "multi-algo credit" : "own-target credit (testnet)");
+    auto chain = testnet_chain(multi);
     int per_algo[8] = {};
     std::vector<HeaderSample> appended;
     for (std::size_t i = 0; i < dgb_test::kTestnetChain.size(); ++i) {
@@ -200,7 +206,9 @@ TEST(DgbAllAlgoHeaders, RealHeadersOfEveryAlgoAreValidatedAndCredited)
         // full, else its own target's work; never zero.
         const ::dgb::coin::u256 credit = chain.work_after(chain.size() - 2);
         EXPECT_FALSE(credit.is_zero()) << "header " << i << " credits no work";
-        if (appended.size() >= 61) {
+        if (!multi) {
+            EXPECT_TRUE(credit == c2pool::dgb::header_work(s.target)) << "header " << i;
+        } else if (appended.size() >= 61) {
             const std::size_t depth = appended.size();
             const auto at = [&appended, depth](std::size_t k) -> ::dgb::coin::MsHeader {
                 const HeaderSample& p = appended[depth - 1 - k];
@@ -219,6 +227,7 @@ TEST(DgbAllAlgoHeaders, RealHeadersOfEveryAlgoAreValidatedAndCredited)
                    ::dgb::coin::DgbAlgo::QUBIT, ::dgb::coin::DgbAlgo::ODO})
         EXPECT_GT(per_algo[static_cast<int>(a)], 10) << static_cast<int>(a);
     EXPECT_TRUE(*chain.tip_hash() == appended.back().block_hash);
+  }
 }
 
 TEST(DgbAllAlgoHeaders, AHeaderFailingItsPowOrOfAnInactiveAlgoIsRefusedAlone)

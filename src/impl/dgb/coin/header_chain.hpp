@@ -18,7 +18,11 @@
 // of the five algos' next targets after its parent); the tip follows the
 // branch with the most of it, a fork's headers credited in the fork's own
 // context (credit_on). While the V4 window below a parent is short (after a
-// checkpoint start) a header is credited its own target's work.
+// checkpoint start) a header is credited its own target's work. Limits
+// (HeaderPolicy): these rules start at the network's Odo activation (below
+// it, the Scrypt-only rules); on testnet and regtest a header is credited
+// its own target's work and the nBits check is off (their V4 rules are not
+// ported): the testnet multi-algo credit is not Core-exact.
 //
 // HeaderPolicy{all_algos=false} keeps the earlier Scrypt-only chain, which
 // synthetic test chains use: Scrypt headers validated and credited, the
@@ -120,10 +124,17 @@ enum class IngestResult {
 ///    genesis passes the GROESTL era.
 inline constexpr uint32_t kDgbMainnetOdoHeight = 9'112'320;   // chainparams.cpp OdoHeight (mainnet)
 inline constexpr uint32_t kDgbTestnetOdoHeight = 600;         // testnet / regtest OdoHeight
+///  - multi_algo_credit: credit the multi-algo work (mainnet); off, a
+///    header's own target's work. Testnet's V4 (its max timespan and
+///    min-difficulty rule) and regtest's fixed difficulty are not ported,
+///    so their multi-algo credit would not be Core's: they run with it off
+///    (the testnet multi-algo credit is not Core-exact; the nBits gate is
+///    off there too).
 struct HeaderPolicy {
     bool all_algos = true;
     bool v4_bits = true;
     uint32_t all_algos_from_height = kDgbMainnetOdoHeight;
+    bool multi_algo_credit = true;
 };
 
 // Inputs of the Scrypt-only DigiShield window helper (test scaffolding, see
@@ -517,7 +528,7 @@ public:
         const uint32_t height = static_cast<uint32_t>(m_base_height + parent_index + 1 + before.size());
         if (!pow_ok(h, height))
             return u256{};   // also a work-neutral continuity header (Scrypt-only rules)
-        if (!all_algos_at(height) || parent_index >= m_chain.size())
+        if (!all_algos_at(height) || !m_policy.multi_algo_credit || parent_index >= m_chain.size())
             return header_work(h.target);
         const std::size_t depth = parent_index + 1 + before.size();
         const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {

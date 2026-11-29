@@ -483,6 +483,9 @@ int run_node(const core::CoinParams& params, bool testnet,
         // the sync from genesis passes the GROESTL era).
         policy.all_algos_from_height =
             testnet || regtest ? c2pool::dgb::kDgbTestnetOdoHeight : c2pool::dgb::kDgbMainnetOdoHeight;
+        // The multi-algo work is mainnet's; testnet and regtest headers are
+        // credited their own target's work (their V4 rules are not ported).
+        policy.multi_algo_credit = !testnet && !regtest;
         header_chain.set_policy(policy);
     }
 
