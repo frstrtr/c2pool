@@ -154,10 +154,10 @@ struct NetPeriodicity {
         if (testnet) {
             p.dkg_windows = {{{24, 10, 18}}, {{288, 20, 28}},
                              {{576, 20, 48}}, {{288, 42, 50}}};
-            p.superblock_cycle = 24;
+            p.superblock_cycle = static_cast<uint32_t>(dash_superblock_cycle(true, false));
         } else {
             p.dkg_windows = {{{288, 24, 32}}};   // headline; full table = follow-up
-            p.superblock_cycle = 16616;
+            p.superblock_cycle = static_cast<uint32_t>(dash_superblock_cycle(false, false));
         }
         return p;
     }
@@ -294,7 +294,10 @@ inline std::vector<FieldResult> compare_templates(
     // ── EQUALITY (cross-node) ───────────────────────────────────────────────
     eq("height",   Regime::Equality, true, std::to_string(emb.m_height), std::to_string(dashd.m_height));
     eq("bits",     Regime::Equality, true, std::to_string(emb.m_bits),   std::to_string(dashd.m_bits));
-    eq("mintime",  Regime::Equality, true, std::to_string(emb.m_mintime),std::to_string(dashd.m_mintime));
+    // mintime 0 on the embedded side is a withheld floor (the tip's MTP window
+    // is incomplete), not a wrong value: shown, not counted.
+    eq("mintime",  Regime::Equality, emb.m_mintime != 0,
+       std::to_string(emb.m_mintime), std::to_string(dashd.m_mintime));
     eq("payee_identities", Regime::Equality, true,
        payee_identity_str(emb.m_packed_payments), payee_identity_str(dashd.m_packed_payments));
     // Incident h=2516595: the FULL MN payout SET (owner + operator + ratio),
@@ -594,13 +597,14 @@ public:
         , periodicity_(NetPeriodicity::for_net(cfg_.testnet))
     {
         load_graduation_state();
-        // A fallback/dev/no-git commit string (empty, "dev", or the CMake
-        // "0.1.0-alpha" default) can be shared across DIFFERENT binaries, so it
+        // A fallback/dev/no-git commit string (empty, "dev", the CMake
+        // "unknown" default, or the older "0.1.0-alpha" one) can be shared across DIFFERENT binaries, so it
         // must NEVER inherit a prior streak (review nit c). `--dirty` in the git
         // describe (CMakeLists) covers tag-exact dirty rebuilds; this covers the
         // no-git fallbacks.
         const bool fallback_commit = cfg_.c2pool_commit.empty()
-            || cfg_.c2pool_commit == "dev" || cfg_.c2pool_commit == "0.1.0-alpha";
+            || cfg_.c2pool_commit == "dev" || cfg_.c2pool_commit == "unknown"
+            || cfg_.c2pool_commit == "0.1.0-alpha";
         // Streak-invalidation on identity change (§6 cond. 4).
         if (fallback_commit
             || ledger_.key_comparator != kOracleComparatorVersion
