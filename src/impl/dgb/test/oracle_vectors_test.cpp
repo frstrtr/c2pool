@@ -236,7 +236,7 @@ struct OracleRig {
             if (with_txs) {
                 uint64_t fees = 0;
                 for (std::size_t k = 0; k < dgb_test::kOracleTxs.size(); ++k) {
-                    t.transactions.push_back({{"data", dgb_test::kOracleTxs[k].data}, {"fee", 700 * (k + 1)}});
+                    t.transactions.push_back({{"data", dgb_test::kOracleTxs[k].data}, {"fee", 700 * (k + 1)}, {"sigops", 4}});
                     fees += 700 * (k + 1);
                 }
                 t.coinbasevalue = dgb::CoinParams::subsidy(kHeight) + fees;

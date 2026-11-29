@@ -206,8 +206,9 @@ TEST(DgbTxInclusion, ABodyIsThePrefixWithinTheBlockLimits)
 }
 
 // A GBT transactions[] is parsed once: a fee or sigops a non-negative integer
-// (signed or unsigned JSON), else unknown; an unreadable entry sets error;
-// the hex is the served data.
+// (signed or unsigned JSON), else unknown (no sigops: the whole block's sigop
+// cost, so a body stops before it); an unreadable entry sets error; the hex
+// is the served data.
 TEST(DgbTxInclusion, TheTemplateBodyIsParsedOnce)
 {
     nlohmann::json txs = nlohmann::json::array();
@@ -221,6 +222,7 @@ TEST(DgbTxInclusion, TheTemplateBodyIsParsedOnce)
     EXPECT_EQ(body->txs[0].fee, std::optional<uint64_t>(700)) << "a signed JSON fee is a fee";
     EXPECT_EQ(body->txs[0].sigops, 12u) << "GBT's sigop cost";
     EXPECT_EQ(body->txs[1].fee, std::optional<uint64_t>(800));
+    EXPECT_EQ(body->txs[1].sigops, dgb::coin::kDgbMaxBlockSigopsCost) << "no sigops: the whole block's";
     EXPECT_FALSE(body->txs[2].fee.has_value()) << "a negative fee is unknown";
     EXPECT_FALSE(body->txs[3].fee.has_value()) << "a string fee is unknown";
     ASSERT_EQ(body->hex->size(), 4u);

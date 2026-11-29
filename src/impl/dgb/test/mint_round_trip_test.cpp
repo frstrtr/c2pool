@@ -1062,7 +1062,7 @@ TEST(DgbMintRoundTrip, AJobWithTransactionsMintsAShareTheRefCheckAccepts)
                 rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data},
                                                 {"txid", dgb_test::kOracleTxs[i].txid},
                                                 {"hash", dgb_test::kOracleTxs[i].data_hash},
-                                                {"fee", fee}});
+                                                {"fee", fee}, {"sigops", 4}});
                 fees += fee;
             }
             rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
@@ -1108,7 +1108,7 @@ TEST(DgbMintRoundTrip, AWonBlockWithTransactionsCarriesThemOnBothArms)
     uint64_t fees = 0;
     for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {
         const uint64_t fee = 500 * (i + 1);
-        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}});
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}, {"sigops", 4}});
         fees += fee;
     }
     rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
@@ -1175,7 +1175,7 @@ TEST(DgbMintRoundTrip, AV36JobTakesNoWitnessTransactions)
     uint64_t fees = 0;
     for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {   // index 1 and 3 have witnesses
         const uint64_t fee = 1000 * (i + 1);
-        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}});
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}, {"sigops", 4}});
         fees += fee;
     }
     rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
@@ -1202,8 +1202,8 @@ TEST(DgbMintRoundTrip, AV36JobTakesNoWitnessTransactions)
     // Only witness transactions first: coinbase-only, coinbasevalue less all fees.
     RtRig rig2;
     rig2.mint_version = 36;
-    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[1].data}, {"fee", 5000}});
-    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[0].data}, {"fee", 7000}});
+    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[1].data}, {"fee", 5000}, {"sigops", 4}});
+    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[0].data}, {"fee", 7000}, {"sigops", 4}});
     rig2.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 12000;
     auto cbr2 = rig2.ws->build_connection_coinbase(rig2.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
     ASSERT_FALSE(cbr2.held);
@@ -1247,6 +1247,18 @@ TEST(DgbMintRoundTrip, AJobBodyFitsTheBlockLimitsBesideItsCoinbase)
         ASSERT_FALSE(rig.minted.IsNull());
         rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* sh) { EXPECT_EQ(sh->m_subsidy, cbr.snapshot.subsidy); });
     }
+    // A template entry without its sigop cost counts the whole block's: the
+    // body stops before it.
+    RtRig rig;
+    rig.mint_version = 35;
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[0].data}, {"fee", 1000}, {"sigops", 4}});
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[1].data}, {"fee", 2000}});
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[2].data}, {"fee", 3000}, {"sigops", 4}});
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 6000;
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr.held);
+    EXPECT_EQ(rig.last_block.tx_count, 1u) << "a transaction of unknown sigop cost in the body";
+    EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + 1000);
 }
 
 // Jobs on one template share its parsed body: one transaction hex vector
@@ -1256,7 +1268,7 @@ TEST(DgbMintRoundTrip, JobsOnOneTemplateShareItsBody)
     RtRig rig;
     rig.mint_version = 35;
     for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i)
-        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", 100}});
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", 100}, {"sigops", 4}});
     rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 500;
     auto a = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
     auto b = rig.ws->build_connection_coinbase(rig.chain.tip, "beefcafe", stratum_payout(miner_login()), {});

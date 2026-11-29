@@ -278,9 +278,10 @@ TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
     EXPECT_EQ(calls.load(), 0) << "the IO thread asked digibyted itself";
 }
 
-// A published template that is another block moves the work at once (the
-// work generation the stratum sessions follow); another transaction set at
-// most once per kGbtTxRefreshSec; the same template not at all.
+// A published template that is another block (prevhash, height or bits)
+// moves the work at once (the work generation the stratum sessions follow);
+// another body (transaction set or coinbasevalue) at most once per
+// kGbtTxRefreshSec; the same template not at all.
 TEST(DgbGbtPoller, APublishedTemplateMovesTheWork)
 {
     using WS = dgb::stratum::DGBWorkSource;
@@ -304,24 +305,48 @@ TEST(DgbGbtPoller, APublishedTemplateMovesTheWork)
     now += 2;
     ws.publish_gbt(t);
     EXPECT_EQ(gen(), g) << "the same template moved the work";
-    // Another transaction set: once, then not again within kGbtTxRefreshSec.
+    // Another transaction set on the same block: not within kGbtTxRefreshSec
+    // of that block's body, then once.
     WS::GbtTip more = t;
     more.transactions.push_back({{"data", tx2}, {"fee", 300}});
     ws.publish_gbt(more);
-    EXPECT_EQ(gen(), g + 1) << "a new transaction set did not move the work";
-    g = gen();
-    now += 2;
-    ws.publish_gbt(t);
-    EXPECT_EQ(gen(), g) << "the transaction set moved the work again within the refresh period";
+    EXPECT_EQ(gen(), g) << "the transaction set moved the work within the refresh period";
     now += WS::kGbtTxRefreshSec;
-    ws.publish_gbt(more);
-    EXPECT_EQ(gen(), g + 1);
+    ws.publish_gbt(t);
+    EXPECT_EQ(gen(), g + 1) << "a new transaction set did not move the work after the refresh period";
     g = gen();
-    // Another block: at once.
+    // coinbasevalue (the fees) alone on the same block: throttled the same way.
+    WS::GbtTip fees = t;
+    fees.coinbasevalue = *t.coinbasevalue + 1;
+    now += 2;
+    ws.publish_gbt(fees);
+    EXPECT_EQ(gen(), g) << "a coinbasevalue change moved the work at once";
+    WS::GbtTip fees2 = t;
+    fees2.coinbasevalue = *t.coinbasevalue + 2;
     now += 1;
-    WS::GbtTip next = more;
-    next.previousblockhash = std::string(56, '0') + "0badf00e";
+    ws.publish_gbt(fees2);
+    EXPECT_EQ(gen(), g) << "two moves within the refresh period";
+    now += WS::kGbtTxRefreshSec;
+    ws.publish_gbt(fees);
+    EXPECT_EQ(gen(), g + 1) << "a coinbasevalue change did not move the work after the refresh period";
+    g = gen();
+    // Another prevhash at the same height (a competing block): at once.
+    now += 1;
+    WS::GbtTip rival = fees;
+    rival.previousblockhash = std::string(56, '0') + "0badbeef";
+    ws.publish_gbt(rival);
+    EXPECT_EQ(gen(), g + 1) << "a competing block at the same height did not move the work at once";
+    g = gen();
+    // Another height, and other bits: at once.
+    now += 1;
+    WS::GbtTip next = rival;
     next.height = 24200001;
     ws.publish_gbt(next);
     EXPECT_EQ(gen(), g + 1) << "a new block did not move the work at once";
+    g = gen();
+    now += 1;
+    WS::GbtTip rebits = next;
+    rebits.bits = "1a00fffe";
+    ws.publish_gbt(rebits);
+    EXPECT_EQ(gen(), g + 1) << "new bits did not move the work at once";
 }

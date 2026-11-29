@@ -416,9 +416,9 @@ public:
     void set_gbt_poller_bound(bool on) { gbt_poller_bound_.store(on); }
     static constexpr int64_t kGbtBodyFreshSec = 4;   // two 2 s poll periods
     /// Published template changes that move the work (the work generation):
-    /// another block (prevhash, height, bits, coinbasevalue) at once; another
-    /// transaction set at most once per kGbtTxRefreshSec (python's work
-    /// refresh, about every 15 s).
+    /// another block (prevhash, height, bits) at once; another body (the
+    /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
+    /// (python's work refresh, about every 15 s).
     static constexpr int64_t kGbtTxRefreshSec = 15;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
@@ -665,7 +665,7 @@ private:
     // template + prevhash accessors can be polled per stratum session heartbeat).
     mutable std::mutex            gbt_tip_mutex_;
     GbtTipFn                      gbt_tip_fn_;
-    mutable std::optional<GbtTip> gbt_tip_cache_;
+    mutable std::shared_ptr<const GbtTip> gbt_tip_cache_;
     mutable int64_t               gbt_tip_cache_time_ = 0;
     mutable int64_t               gbt_tip_fail_time_ = 0;   // last failed GBT (negative cache)
     std::function<int64_t()>      gbt_clock_;               // under gbt_tip_mutex_
@@ -681,7 +681,7 @@ private:
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
     // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
-    std::optional<GbtTip> resolve_gbt_tip_fallback() const;
+    std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)
     // Stage 4c populates these.

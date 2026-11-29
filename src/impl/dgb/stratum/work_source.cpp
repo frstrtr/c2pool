@@ -491,7 +491,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     // its initial sync, behind its tip.
     bool from_gbt = false;
     bool embedded_behind = false;
-    std::optional<GbtTip> gbt_body;   // digibyted's reply the header came from
+    std::shared_ptr<const GbtTip> gbt_body;   // digibyted's reply the header came from (shared, not copied)
     if (auto th = chain_.tip_hash()) {
         // #179: derive the block-template bits from the synced header chain via
         // DigiByte-Core MultiShield V4 (chain_.next_scrypt_bits()), replacing the
@@ -554,7 +554,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
         int state = 0;
         if (auto pub = fresh_published_gbt()) {
             if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash) && pub->height == in.next_height) {
-                gbt_body = *pub;
+                gbt_body = pub;
                 state = 1;
             } else {
                 state = 2;
@@ -1092,7 +1092,8 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
             dgb::coin::UnserializeTransaction(cb, ps, dgb::coin::TX_WITH_WITNESS);
             cb_sigops = dgb::coin::tx_legacy_sigop_cost(cb);
         } catch (const std::exception&) {
-            cb_sigops = dgb::coin::kDgbMaxBlockSigopsCost;   // unreadable: no room
+            // Its sigop cost unknown: no room at all, a coinbase-only body.
+            return std::pair<dgb::coin::BlockRoom, bool>{dgb::coin::BlockRoom{0, 0}, segwit};
         }
         // The witness form adds marker, flag and the 32-byte reserved value.
         const uint64_t cb_weight = 4 * parts.gentx.bytes.size() + (segwit ? 2 + 1 + 1 + 32 : 0);
@@ -1786,8 +1787,9 @@ void DGBWorkSource::publish_gbt(const GbtTip& tip)
     {
         std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
         const int64_t now = gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
-        // The work moves with digibyted's template: another block at once,
-        // another transaction set at most once per kGbtTxRefreshSec.
+        // The work moves with digibyted's template: another block (prevhash,
+        // height, bits) at once; another body (the transaction set or the
+        // coinbasevalue: fees) at most once per kGbtTxRefreshSec.
         const auto& old = published_gbt_;
         const auto same_txs = [](const GbtTip& a, const GbtTip& b) {
             if (!a.parsed || !b.parsed || a.parsed->txs.size() != b.parsed->txs.size())
@@ -1798,9 +1800,11 @@ void DGBWorkSource::publish_gbt(const GbtTip& tip)
             return true;
         };
         if (!old || lower_hex(old->previousblockhash) != lower_hex(v->previousblockhash) || old->height != v->height
-            || old->bits != v->bits || old->coinbasevalue != v->coinbasevalue) {
+            || old->bits != v->bits) {
             bump = true;
-        } else if (!same_txs(*old, *v) && now - last_tx_bump_ >= kGbtTxRefreshSec) {
+            last_tx_bump_ = now;   // the new block's body counts as refreshed
+        } else if ((!same_txs(*old, *v) || old->coinbasevalue != v->coinbasevalue)
+                   && now - last_tx_bump_ >= kGbtTxRefreshSec) {
             bump = true;
             last_tx_bump_ = now;
         }
@@ -1822,14 +1826,12 @@ std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt(
     return published_gbt_;
 }
 
-std::optional<DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fallback() const
+std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fallback() const
 {
-    // A bound GBT poller: its published value only (never a request here).
-    if (gbt_poller_bound_.load()) {
-        if (auto p = fresh_published_gbt())
-            return *p;
-        return std::nullopt;
-    }
+    // A bound GBT poller: its published value only (never a request here),
+    // shared, not copied.
+    if (gbt_poller_bound_.load())
+        return fresh_published_gbt();
     // Copy the seam + serve a fresh-enough cache under the lock; run the blocking
     // RPC round-trip OUTSIDE the lock (single io_context thread today, but never
     // hold a lock across network IO). TTL-bound so per-heartbeat template/prevhash
@@ -1850,19 +1852,22 @@ std::optional<DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fallback() c
         // fails, each session's 1 s template retry would otherwise run its own
         // blocking getblocktemplate on the IO thread.
         if (gbt_tip_fail_time_ != 0 && (now - gbt_tip_fail_time_) < GBT_TIP_TTL_SECONDS)
-            return std::nullopt;
+            return nullptr;
         fn = gbt_tip_fn_;  // copy so a concurrent set_gbt_tip_fn() cannot tear it out
     }
     if (!fn)
-        return std::nullopt;   // unbound (no digibyted creds armed) -> truthful absence
+        return nullptr;   // unbound (no digibyted creds armed) -> truthful absence
 
-    std::optional<GbtTip> tip = fn();   // blocking getblocktemplate; nullopt on RPC failure
+    std::optional<GbtTip> got = fn();   // blocking getblocktemplate; nullopt on RPC failure
     // Stamped when the call returns: an RPC to an
     // unreachable host can block ~2 min, longer than the TTL, and a stamp
     // from before the call would have expired already.
     const int64_t done = now_sec();
-    if (tip)
-        attach_parsed(*tip);   // one parse per cached template, outside the lock
+    std::shared_ptr<const GbtTip> tip;
+    if (got) {
+        attach_parsed(*got);   // one parse per cached template, outside the lock
+        tip = std::make_shared<const GbtTip>(std::move(*got));
+    }
     {
         std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
         if (tip) {

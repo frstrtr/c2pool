@@ -246,8 +246,9 @@ struct TemplateBody {
 };
 
 /// Parse a GBT transactions[] (data, fee, sigops; a fee or sigops a
-/// non-negative integer, else unknown). Never throws: an unreadable entry
-/// gives a body with `error` set.
+/// non-negative integer, else unknown). An entry without its sigop cost
+/// counts the whole block's (kDgbMaxBlockSigopsCost): a body stops before
+/// it. Never throws: an unreadable entry gives a body with `error` set.
 inline std::shared_ptr<const TemplateBody> parse_template_body(const nlohmann::json& transactions)
 {
     auto body = std::make_shared<TemplateBody>();
@@ -268,7 +269,8 @@ inline std::shared_ptr<const TemplateBody> parse_template_body(const nlohmann::j
             hex->reserve(transactions.size());
             for (const auto& e : transactions) {
                 const std::string& data = e.at("data").get_ref<const std::string&>();
-                body->txs.push_back(make_job_tx(ParseHex(data), count_of(e, "fee"), count_of(e, "sigops")));
+                body->txs.push_back(make_job_tx(ParseHex(data), count_of(e, "fee"),
+                                                count_of(e, "sigops").value_or(kDgbMaxBlockSigopsCost)));
                 hex->push_back(data);
             }
         }

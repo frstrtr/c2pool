@@ -1079,7 +1079,7 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     ws->set_tip_clock([&late]() { return late; });
     ws->set_tip_recent_sec(3600);
     nlohmann::json gbt_txs = nlohmann::json::array();
-    gbt_txs.push_back({{"data", HexStr(pack(dgb::coin::TX_WITH_WITNESS(tb)).get_span())}, {"fee", 300}});
+    gbt_txs.push_back({{"data", HexStr(pack(dgb::coin::TX_WITH_WITNESS(tb)).get_span())}, {"fee", 300}, {"sigops", 4}});
     ws->set_gbt_tip_fn([gbt_txs]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
         dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
         t.transactions = gbt_txs;
