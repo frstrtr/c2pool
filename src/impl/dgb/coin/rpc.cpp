@@ -30,6 +30,7 @@ NodeRPC::NodeRPC(io::io_context* context, dgb::interfaces::Node* coin, bool test
 
 void NodeRPC::connect(NetService address, std::string userpass)
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	m_address = address;
 	m_userpass = userpass;
 
@@ -56,6 +57,7 @@ void NodeRPC::connect(NetService address, std::string userpass)
     m_resolver.async_resolve(address.address(), address.port_str(),
         [this](boost::system::error_code ec, boost::asio::ip::tcp::resolver::results_type results)
         {
+            std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
             if (ec)
             {
                 LOG_ERROR << "CoindRPC DNS resolve failed: " << ec.message() << ", retrying in 15s";
@@ -67,11 +69,11 @@ void NodeRPC::connect(NetService address, std::string userpass)
             m_stream.async_connect(endpoint,
                 [this](boost::system::error_code ec)
                 {
+                    if (ec == boost::system::errc::operation_canceled)
+                        return;   // cancelled (shutdown): touch nothing
+                    std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
                     if (ec)
                     {
-                        if (ec == boost::system::errc::operation_canceled)
-                            return;
-
                         LOG_ERROR << "CoindRPC error when try connect: [" << ec.message() << "].";
                     } else
                     {
@@ -112,6 +114,7 @@ NodeRPC::~NodeRPC()
 
 void NodeRPC::reconnect()
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	if (!m_connected)
 		return;  // already reconnecting or never connected
 	m_connected = false;
@@ -123,6 +126,7 @@ void NodeRPC::reconnect()
 
 void NodeRPC::sync_reconnect()
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	beast::error_code ec;
 	m_stream.socket().shutdown(io::ip::tcp::socket::shutdown_both, ec);
 	m_stream.close();
@@ -143,6 +147,8 @@ void NodeRPC::sync_reconnect()
 
 std::string NodeRPC::Send(const std::string &request)
 {
+	// One request at a time on the stream (m_io_mutex).
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	// Retry once after synchronous reconnect on write/read failure
 	for (int attempt = 0; attempt < 2; ++attempt)
 	{
