@@ -64,6 +64,8 @@ void mainnet_origin_is_the_anchor() {
     CHECK(daemon.chain().height() == Rec::height);
     const auto tip = daemon.chain().tip();
     CHECK(tip && tip->block_hash == uint256S(std::string(Rec::hash)));
+    CHECK(tip && tip->header.m_timestamp == Rec::time);   // the seed carries the record's time
+    CHECK(tip && tip->header.m_bits == Rec::bits);        // ...and its nBits
     CHECK(daemon.abla().tracker().cursor_height() == Rec::height);
     CHECK(daemon.abla().tracker().budget_for_tip(Rec::height) == Rec::abla_blocksizelimit);
 }

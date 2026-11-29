@@ -697,7 +697,10 @@ public:
                      << " (at or above the anchor " << Rec::height << "), kept.";
             return;
         }
-        m_chain.set_dynamic_checkpoint(Rec::height, uint256S(std::string(Rec::hash)));
+        // The record's time lets the first header above the anchor be held to
+        // its ASERT bits too (ASERT needs only the parent's height and time).
+        m_chain.set_dynamic_checkpoint(Rec::height, uint256S(std::string(Rec::hash)),
+                                       Rec::time, Rec::bits);
         LOG_INFO << "[EMB-BCH] header origin: BCHN anchor height=" << Rec::height
                  << " hash=" << Rec::hash << " (cold start syncs anchor -> tip).";
     }

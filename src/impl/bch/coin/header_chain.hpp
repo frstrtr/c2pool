@@ -452,6 +452,16 @@ public:
     /// Only applied if the chain is still at or below the hardcoded checkpoint.
     /// This allows an accessible daemon to provide a more recent starting point.
     void set_dynamic_checkpoint(uint32_t height, const uint256& hash) {
+        set_dynamic_checkpoint(height, hash, /*time=*/0, /*bits=*/0);
+    }
+
+    /// As above, with the seed block's own timestamp and nBits. ASERT needs
+    /// only the parent's height and time, so the block built directly on such a
+    /// seed is held to its ASERT bits like any other block (validate_difficulty).
+    /// With time 0 (unknown) that one block's bits stay trusted, as before. The
+    /// seed's nBits only feeds displays (the network difficulty at the seed).
+    void set_dynamic_checkpoint(uint32_t height, const uint256& hash, uint32_t time,
+                                uint32_t bits) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (height > m_tip_height) {
             IndexEntry entry;
@@ -460,6 +470,8 @@ public:
             entry.chain_work = uint256::ONE;
             entry.status = HEADER_VALID_CHAIN;
             entry.header.m_previous_block.SetNull();
+            entry.header.m_timestamp = time;
+            entry.header.m_bits = bits;
             put_header_internal(hash, entry);
             m_height_index[height] = hash;
             mark_height_dirty_internal(height);
@@ -753,11 +765,14 @@ private:
             return true;
 
         // Fast-start / dynamic checkpoint seeds carry a synthetic header (null
-        // prev, zero timestamp/bits). The block building directly on such a seed
-        // has no real tip time to anchor the ASERT delta — trust it for one
-        // block; its successors validate against a real tip header. (The true
-        // genesis also has a null prev but height 0, already handled above.)
-        if (tip.header.m_previous_block.IsNull() && tip.height != 0)
+        // prev). A seed given only {height, hash} has a zero timestamp: the
+        // block building directly on it has no real tip time to anchor the
+        // ASERT delta, so it is trusted for one block and its successors
+        // validate against a real tip header. A seed that carries its block's
+        // timestamp (the BCHN anchor record) is checked like any other parent.
+        // (The true genesis also has a null prev but height 0, handled above.)
+        if (tip.header.m_previous_block.IsNull() && tip.height != 0
+                && tip.header.m_timestamp == 0)
             return true;
 
         uint32_t expected_bits = get_next_work_required(

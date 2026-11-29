@@ -53,6 +53,10 @@ if(BUILD_TESTING)
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
     target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # The header on a time-carrying anchor seed is held to its ASERT bits (a
+    # {height, hash} seed keeps its one-block trust): rides the allowlisted
+    # bch_asert_kat_test; its main() calls run_seed_time_asert_checks().
+    target_sources(bch_asert_kat_test PRIVATE seed_time_asert_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
