@@ -56,12 +56,12 @@ using dash::coin::make_dash_chain_params_mainnet;
 
 namespace {
 
-// The real hashMerkleRoot of mainnet block 2522504 (big-endian display), as
+// The real hashMerkleRoot of mainnet block 2563800 (big-endian display), as
 // reported by two independent chain sources and, decisively, as recomputed by
 // X11 over the pinned 80-byte header inside the product itself.
 constexpr const char* kAnchorMerkleRoot =
-    "68a1e828b55bddf70048e5ea8403aa2c7c0ae2e7e9d73cd8fe066feb352c88b3";
-constexpr uint32_t kAnchorHeight = 2522504;
+    "ca996896c66729694de8ec1bf488011b7105e50ada2b965ab982e7023bc76197";
+constexpr uint32_t kAnchorHeight = 2563800;
 
 } // namespace
 

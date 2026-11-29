@@ -21,7 +21,9 @@
 #include <impl/dash/config_pool.hpp>   // dash::SharechainConfig SHARE_PERIOD / TARGET_LOOKBEHIND
 #include <impl/ltc/config_pool.hpp>    // ltc::PoolConfig  SHARE_PERIOD / TARGET_LOOKBEHIND
 
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <fstream>   // folded merged-gating KAT (#912)
 #include <sstream>
 #include <vector>
@@ -226,6 +228,100 @@ TEST(WebHonestyRegression, MinerStatsUnknownAddressIsHonestlyInactive) {
     EXPECT_EQ(r["orphan_shares"].get<uint64_t>(), 0u);
     EXPECT_EQ(r["doa_shares"].get<uint64_t>(), 0u);
     EXPECT_EQ(r["rejected_shares"].get<uint64_t>(), 0u);
+}
+
+// --- rest_miner_stats: windowed DOA, unknown-job submits kept apart ---------
+// Production 2026-10-26: after a hard reboot rigs flushed ~2600 results for job
+// ids the previous process had issued. Every one was counted stale, and the
+// miner page's cumulative doa_rate read "Error 10.90%, 2600 dead" long after
+// the burst while the sharechain had 0 dead. The window fields cover the last
+// 10 minutes and leave unknown-job submits out of the rate; the cumulative
+// fields keep their meaning.
+TEST(WebHonestyRegression, MinerStatsWindowedDoaLeavesOutUnknownJobs) {
+    using W = core::stratum::SubmitOutcomeWindow;
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+
+    core::stratum::WorkerInfo w;
+    w.username = "addr1.rig";
+    w.accepted = 21251;
+    w.stale = 2600 + 3;   // 2600 restart leftovers + 3 genuinely expired jobs
+    w.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 2600; ++i) w.submit_window->record(W::Outcome::UnknownJob);
+    for (int i = 0; i < 3; ++i)    w.submit_window->record(W::Outcome::Stale);
+    for (int i = 0; i < 197; ++i)  w.submit_window->record(W::Outcome::Accepted);
+    mi.register_stratum_worker("sess-1", w);
+
+    core::stratum::WorkerInfo w2;  // second rig on the same address
+    w2.username = "addr1.rig2";
+    w2.accepted = 100;
+    w2.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 100; ++i) w2.submit_window->record(W::Outcome::Accepted);
+    mi.register_stratum_worker("sess-2", w2);
+
+    json r = mi.rest_miner_stats("addr1");
+
+    // Cumulative fields: unchanged meaning (every submit whose job was not active).
+    EXPECT_EQ(r["dead_shares"].get<uint64_t>(), 2603u);
+    EXPECT_EQ(r["orphan_shares"].get<uint64_t>(), 2603u);
+    EXPECT_EQ(r["total_shares"].get<uint64_t>(), 21351u + 2603u);
+    EXPECT_EQ(r["unstale_shares"].get<uint64_t>(), 21351u);
+    EXPECT_EQ(r["doa_shares"].get<uint64_t>(), 0u);
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 2603.0 / (21351.0 + 2603.0));
+
+    // Window fields, summed over the address's sessions.
+    ASSERT_TRUE(r.contains("doa_rate_window")) << r.dump();
+    EXPECT_EQ(r["window_seconds"].get<int64_t>(), 600);
+    EXPECT_EQ(r["window_accepted_shares"].get<uint64_t>(), 297u);
+    EXPECT_EQ(r["window_dead_shares"].get<uint64_t>(), 3u);
+    EXPECT_EQ(r["window_unknown_job_shares"].get<uint64_t>(), 2600u);
+    EXPECT_EQ(r["unknown_job_shares"].get<uint64_t>(), 2600u);
+    EXPECT_DOUBLE_EQ(r["doa_rate_window"].get<double>(), 3.0 / 300.0)
+        << "unknown-job submits must not count as DOA";
+}
+
+// Outcomes older than the window roll off; the cumulative fields and the
+// since-connect unknown-job count do not.
+TEST(WebHonestyRegression, MinerStatsWindowRollsOffCumulativeStays) {
+    using W = core::stratum::SubmitOutcomeWindow;
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+
+    const auto old = std::chrono::steady_clock::now() - std::chrono::minutes(11);
+    core::stratum::WorkerInfo w;
+    w.username = "addr1";
+    w.accepted = 45;
+    w.stale = 55;
+    w.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 50; ++i) w.submit_window->record(W::Outcome::UnknownJob, old);
+    for (int i = 0; i < 5; ++i)  w.submit_window->record(W::Outcome::Stale, old);
+    for (int i = 0; i < 45; ++i) w.submit_window->record(W::Outcome::Accepted, old);
+    mi.register_stratum_worker("sess-1", w);
+
+    json r = mi.rest_miner_stats("addr1");
+    ASSERT_TRUE(r.contains("doa_rate_window")) << r.dump();
+    EXPECT_EQ(r["window_accepted_shares"].get<uint64_t>(), 0u);
+    EXPECT_EQ(r["window_dead_shares"].get<uint64_t>(), 0u);
+    EXPECT_EQ(r["window_unknown_job_shares"].get<uint64_t>(), 0u);
+    EXPECT_DOUBLE_EQ(r["doa_rate_window"].get<double>(), 0.0);
+    EXPECT_EQ(r["unknown_job_shares"].get<uint64_t>(), 50u);
+    EXPECT_EQ(r["dead_shares"].get<uint64_t>(), 55u);
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 55.0 / 100.0);
+}
+
+// A registry entry without a window (not from a core stratum session) gets no
+// window fields rather than a made-up 0% -- the page then uses doa_rate.
+TEST(WebHonestyRegression, MinerStatsWithoutWindowOmitsWindowFields) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    core::stratum::WorkerInfo w;
+    w.username = "addr1";
+    w.accepted = 90;
+    w.stale = 10;
+    mi.register_stratum_worker("sess-1", w);
+
+    json r = mi.rest_miner_stats("addr1");
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 0.1);
+    EXPECT_FALSE(r.contains("doa_rate_window"));
+    EXPECT_FALSE(r.contains("window_seconds"));
+    EXPECT_FALSE(r.contains("unknown_job_shares"));
 }
 
 // --- rest_stratum_security: signal not-instrumented, never a fake all-clear ---
@@ -530,8 +626,8 @@ TEST(WebHonestyRegression, VersionSignalingEmptyUntilRealCrossingState) {
 // the sampling window, which is the "propagating" phase). On an 8640-share LTC
 // window that is ~86 shares; on DASH's 4320 it is ~43.
 
-// (a) DASH ACCEPTANCE CASE -- verbatim from the live hotel prod node
-//     (109.161.57.3:8080/version_signaling): share format 16 across the whole
+// (a) DASH ACCEPTANCE CASE -- verbatim from the live production node
+//     (/version_signaling): share format 16 across the whole
 //     4320-share window, 100% of shares desiring 16, ZERO v36 votes, accept-floor
 //     still cold at 1700. Nothing higher is signalled, so the banner, the
 //     authority message and the progress bar are ALL hidden. Before the gate fix
@@ -932,9 +1028,9 @@ TEST(WebHonestyRegression, PatronSendmanySelfLabelsAsStubNeverFabricatesPayouts)
 // ── Stratum-URL external_ip override (DASH NAT/port-mapped nodes) ──────────
 // The dashboard Stratum-URL card renders nodeInfo.external_ip
 // (dashboard.html:2889-2892). When a node NATs out through a shared gateway
-// (both hotel DASH nodes: LAN 192.168.1.x, one public 31.172.65.125), the
+// (both production DASH nodes: LAN 192.168.1.x, one shared public address), the
 // auto-detected OUTBOUND IP is NOT the address miners dial -- they reach the
-// external-mapped hosts (109.161.57.3 / 109.161.52.148). c2pool-dash exposes
+// external-mapped hosts. c2pool-dash exposes
 // --external-ip (alias --stratum-advertise / --public-host) which feeds
 // set_external_ip(); rest_node_info() must then SERVE that operator-supplied
 // host verbatim so the Stratum URL is truthful. Unset must stay honest-absent
@@ -951,10 +1047,10 @@ TEST(WebHonestyRegression, NodeInfoExternalIpUnsetIsHonestlyUnspecified) {
 TEST(WebHonestyRegression, NodeInfoExternalIpServesOperatorAdvertisedHost) {
     MiningInterface mi(/*testnet=*/true, /*node=*/nullptr, Blockchain::DASH);
     // Operator advertises the real miner-facing external-mapped host (primary
-    // hotel node), NOT the auto-detected 31.172.65.125 NAT gateway.
-    mi.set_external_ip("109.161.57.3");
+    // production node), NOT the auto-detected shared NAT gateway address.
+    mi.set_external_ip("203.0.113.10");
     json ni = mi.rest_node_info();
-    EXPECT_EQ(ni.value("external_ip", std::string{}), "109.161.57.3")
+    EXPECT_EQ(ni.value("external_ip", std::string{}), "203.0.113.10")
         << "served external_ip must be the operator-advertised miner-facing "
            "host so the dashboard Stratum URL is not the wrong NAT IP";
 }
@@ -1067,6 +1163,58 @@ TEST(WebGaugeParity, BestShareRecordIsRealNotSharechainAverage) {
                "not the sharechain average";
         EXPECT_NE(d, 1024.0)
             << scope << " must not be re-sourced from average_difficulty";
+    }
+}
+
+// /best_share shape: every leg keeps its fields and adds the network
+// difficulty in effect when its hash was found (network_difficulty_at_share,
+// 0 = unknown) and the basis of pct_of_block ("at_share" / "current");
+// network_difficulty stays the live value. Additive only: an older dashboard
+// reads the same keys as before.
+TEST(WebGaugeParity, BestShareLegsCarryTheDifficultyAtTheShare) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    mi.update_network_difficulty(2000.0, "test");
+    mi.record_share_difficulty(500.0, "minerA", "aa");
+    mi.record_best_pseudoshare(400.0, "minerA", "", "", "", "", "", "", 0, "", "", {});
+    mi.update_network_difficulty(1000.0, "test");
+
+    const json b = mi.rest_best_share();
+    ASSERT_TRUE(b.contains("network_difficulty"));
+    EXPECT_DOUBLE_EQ(b["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(b.contains(scope)) << scope;
+        const auto& e = b[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << scope << "." << key;
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 2000.0) << scope;
+        EXPECT_DOUBLE_EQ(e["pct_of_block"].get<double>(), 25.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "at_share") << scope;
+    }
+    ASSERT_TRUE(b.contains("merged"));
+    for (const char* scope : {"all_time", "round"}) {
+        const auto& e = b["merged"][scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "merged." << scope << "." << key;
+        // No aux chain: nothing to measure against, and it says so.
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 0.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "current") << scope;
+    }
+    EXPECT_TRUE(b["merged"].contains("network_difficulty"));
+
+    // /local_stats best_share serves the same legs with the same math.
+    const json ls = mi.rest_local_stats()["best_share"];
+    EXPECT_DOUBLE_EQ(ls["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(ls.contains(scope)) << "local_stats." << scope;
+        const auto& e = ls[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "local_stats." << scope << "." << key;
+        EXPECT_EQ(e["network_difficulty_at_share"], b[scope]["network_difficulty_at_share"]) << scope;
+        EXPECT_EQ(e["pct_of_block"], b[scope]["pct_of_block"]) << scope;
+        EXPECT_EQ(e["pct_basis"], b[scope]["pct_basis"]) << scope;
     }
 }
 
@@ -1323,7 +1471,7 @@ TEST(DashboardMergedGating, MergedExplorerRoutedThroughCurrencyInfo) {
 // ─────────────────────────────────────────────────────────────────────────
 // #922 — BEST-SHARE "round" must RESET at a block-found boundary.
 //
-// Operator-reported + reproduced on the live hotel: GET /best_share returned
+// Operator-reported + reproduced on the live production node: GET /best_share returned
 // round.hash == all_time.hash and round.difficulty == all_time.difficulty for
 // a share attached to a block found hours (and hundreds of shares) earlier —
 // both rows 932.28% of target. The all_time/round SPLIT already existed in the
@@ -1511,7 +1659,7 @@ TEST(DashboardCrossingCard, ReadsOnlyEmittedNestedFields) {
 // set) and NOT an absent-source 0.
 TEST(ShareDifficultyTrend, GraphSourcesRealVardiffFromSharechainStats) {
     MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
-    mi.set_pool_hashrate_fn([] { return 1.5e12; });   // ~1.5 TH/s per hotel
+    mi.set_pool_hashrate_fn([] { return 1.5e12; });   // ~1.5 TH/s per production node
     mi.set_sharechain_stats_fn([] {
         return json{{"total_shares", 4096}, {"orphan_shares", 0},
                     {"dead_shares", 0}, {"min_difficulty", 2048.0}};
@@ -1542,7 +1690,7 @@ TEST(ShareDifficultyTrend, GraphFallsBackToRecordedShareDifficulty) {
                     {"dead_shares", 0}};
     });
     // A real accepted share at difficulty 4096 (vardiff top of the 2048<->4096
-    // retarget band the hotel node was running).
+    // retarget band the production node was running).
     mi.record_share_difficulty(4096.0, "miner1", "deadbeef");
 
     mi.update_stat_log();
@@ -1656,6 +1804,33 @@ TEST(DashboardBestShare, RecordGatesOnHasBestNotAverage) {
            "it a syncing node renders the sharechain average as a 'Best Share'.";
 }
 
+// renderBestShare shows "best / difficulty" with the network difficulty in
+// effect when the share was found, for the parent and the merged row, and
+// marks a pct measured against the live difficulty (pct_basis "current" or
+// absent).
+TEST(DashboardBestShare, ShowsTheDifficultyAtTheShareAndMarksTheLiveBasis) {
+    const auto html = read_dashboard();
+    auto start = html.find("function renderBestShare(bs)");
+    ASSERT_NE(start, std::string::npos) << "renderBestShare not found";
+    auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+
+    EXPECT_NE(fn.find("network_difficulty_at_share"), std::string::npos)
+        << "the card must show the difficulty the share was measured against";
+    EXPECT_NE(fn.find("pct_basis === 'at_share'"), std::string::npos)
+        << "the card must tell an at-share pct from a live-difficulty one";
+    EXPECT_NE(fn.find("vs current difficulty"), std::string::npos)
+        << "a pct against the live difficulty must be marked";
+    EXPECT_NE(fn.find("shareNetDiff(bs.round, bs.network_difficulty)"), std::string::npos)
+        << "the parent row's divisor must be the round leg's at-share difficulty";
+    EXPECT_NE(fn.find("shareNetDiff(mr, bs.merged.network_difficulty)"), std::string::npos)
+        << "the merged row's divisor must be the merged round leg's at-share difficulty";
+    // The divisor is no longer the bare live value.
+    EXPECT_EQ(fn.find("format_difficulty(bs.network_difficulty))"), std::string::npos);
+    EXPECT_EQ(fn.find("format_difficulty(bs.merged.network_difficulty))"), std::string::npos);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // #948 — block_value_miner (NET of pool fee) vs block_value_payments (GROSS):
 // the two sibling fields used different conventions with nothing in the name
@@ -1664,7 +1839,7 @@ TEST(DashboardBestShare, RecordGatesOnHasBestNotAverage) {
 // the legacy keys byte-for-byte and adds explicit gross / net / fee fields such
 // that the reconciliation identity holds on a fee'd node. These pin it.
 //
-// Live hotel primary (DASH, --fee 1) numbers, re-derived per the issue:
+// Live primary node (DASH, --fee 1) numbers, re-derived per the issue:
 //     block_value           1.77033183
 //     block_value_payments   1.32774887   (75%: masternode + treasury)
 //     miner GROSS 25%        0.44258296
@@ -1845,6 +2020,24 @@ TEST(WebStaticMergedGating, MinerPageMergedBlocksSectionIsTopologyGated) {
            "merged blocks section on the miner page.";
 }
 
+// miner.html: the headline Error / Efficiency / DOA read the windowed rate
+// (doa_rate_window), falling back to the cumulative doa_rate only for a node
+// without it, and unknown-job submits (restart leftovers) are shown apart
+// instead of as dead shares. Production 2026-10-26: the cumulative rate showed
+// "Error 10.90%" for a burst that had ended.
+TEST(WebStaticMinerPage, HeadlineDoaUsesWindowedRateAndShowsUnknownJobsApart) {
+    const auto html = read_web_static("miner.html");
+    EXPECT_NE(html.find("stats.doa_rate_window"), std::string::npos)
+        << "the miner page does not read the windowed DOA rate";
+    EXPECT_EQ(html.find("stats.doa_rate * 100"), std::string::npos)
+        << "a headline still renders the cumulative doa_rate directly";
+    EXPECT_NE(html.find("stats.unknown_job_shares"), std::string::npos)
+        << "unknown-job submits are not taken out of the dead count";
+    EXPECT_NE(html.find("id=\"unknown_job_shares\""), std::string::npos)
+        << "no separate unknown-job count on the miner page";
+    EXPECT_NE(html.find("unknown job (previous session)"), std::string::npos);
+}
+
 // loading.html: the startup page must not hardcode LTC/DOGE SPV rows. The
 // parent row's label is currency_info-driven and both rows appear only when
 // the node reports SPV progress; the child row additionally requires a merged
@@ -1932,4 +2125,66 @@ TEST(WebHonestyRegression, V36CrossingSummaryLatchesWhenNodeProducesV36) {
     json r = mi.rest_global_stats();
     EXPECT_TRUE(r["v36_active"].get<bool>())
         << "/global_stats v36_active must follow the live latch to V36";
+}
+
+// ===========================================================================
+// Stratum session states on the Active-Miners table. All nodes are peers: a
+// rig may hold a failover connection to this node while it hashes on another.
+// Such a STANDBY connection must not read as a fault (no warning line, no
+// hashrate estimated from its authorize-time difficulty); only a STALLED
+// session (shared here, then stopped) is named as a warning.
+// ===========================================================================
+TEST(DashboardSessionStates, StandbyIsMutedAndOnlyStalledWarns) {
+    const auto html = read_dashboard();
+    // The table renders the per-worker state the API reports.
+    EXPECT_NE(html.find("var state = workerData.state || null;"), std::string::npos)
+        << "the miners table ignores /stratum_stats workers[].state";
+    // A standby connection never gets a hashrate estimated from difficulty.
+    EXPECT_NE(html.find("var noLiveRate = workerData.state === 'stalled' || workerData.state === 'standby';"),
+              std::string::npos);
+    EXPECT_NE(html.find("var estimatedHashrate = noLiveRate ? 0 : estimateHashrate(difficulty);"),
+              std::string::npos)
+        << "a connection that never submitted (or stopped) shows an invented hashrate";
+    // Header chips from /local_stats stratum_sessions.{hashing,standby,stalled}.
+    EXPECT_NE(html.find("id=\"miners_state_chips\""), std::string::npos);
+    EXPECT_NE(html.find("_ss.standby"), std::string::npos);
+    EXPECT_NE(html.find("_ss.stalled"), std::string::npos);
+    // The warning line names stalled workers only, never standby ones.
+    EXPECT_NE(html.find("return sw.state === 'stalled';"), std::string::npos)
+        << "the warning line still lists standby (failover) sessions as silent";
+    // Standby rows are collapsed behind one muted summary row.
+    EXPECT_NE(html.find("standby-summary"), std::string::npos);
+    EXPECT_NE(html.find("tr.row-standby td"), std::string::npos);
+    EXPECT_NE(html.find("tr.row-stalled"), std::string::npos);
+    // The column shows the last accepted share, not the stats poll time.
+    EXPECT_NE(html.find(">Last Share</th>"), std::string::npos);
+    EXPECT_EQ(html.find(">Last Seen</th>"), std::string::npos)
+        << "'Last Seen' was the stats poll time, which is always 'now' for a "
+           "connected session; it hid a stalled rig";
+}
+
+// ===========================================================================
+// Failback: a rig that failed over to this node and back keeps its session
+// here, receives work and submits nothing. The API reads it standby with
+// hashing_elsewhere (its payout address keeps getting shares minted by another
+// node). The table and the chips must show it muted as standby ("hashing
+// elsewhere"), never amber stalled, and never in the stalled warning line.
+// ===========================================================================
+TEST(DashboardSessionStates, FailbackReadsStandbyHashingElsewhere) {
+    const auto html = read_dashboard();
+    // Per worker: the API's mark is carried into the row.
+    EXPECT_NE(html.find("elsewhere: workerData.hashing_elsewhere === true,"), std::string::npos)
+        << "the miners table ignores /stratum_stats workers[].hashing_elsewhere";
+    EXPECT_NE(html.find("var standbyTitle = worker.elsewhere ? ELSEWHERE_TITLE : STANDBY_TITLE;"),
+              std::string::npos);
+    EXPECT_NE(html.find("var ELSEWHERE_TITLE = 'Hashing on another node:"), std::string::npos);
+    // The standby summary row names them.
+    EXPECT_NE(html.find("(nElsewhere === standbyWorkers.length ? 'hashing on another node '"),
+              std::string::npos);
+    // Chips from /local_stats stratum_sessions.standby_elsewhere.
+    EXPECT_NE(html.find("_ss.standby_elsewhere"), std::string::npos);
+    EXPECT_NE(html.find("' (hashing elsewhere)'"), std::string::npos)
+        << "the standby chip does not say the rigs hash on another node";
+    // The stalled warning still lists stalled only (failback rows are standby).
+    EXPECT_NE(html.find("return sw.state === 'stalled';"), std::string::npos);
 }

@@ -153,7 +153,7 @@ inline const char* shadow_txset_mode_name(ShadowTxSetMode m)
 /// --embedded-serve-mempool-txs on. Set membership is the wrong question in
 /// two directions at once —
 ///   * UNREACHABLE: two independently-connected nodes never hold identical
-///     mempools. MEASURED on the production hotel over 6056 samples,
+///     mempools. MEASURED on the production node over 6056 samples,
 ///     ours_only == 0 in 91.2% and > 0 in 8.8%, mean 65.3 when non-zero, max
 ///     287; over the LAST 200 samples it was zero only 37% of the time.
 ///   * BLIND to the case that costs money: FEWER transactions than dashd but
@@ -525,6 +525,14 @@ inline ShadowOutcome shadow_evaluate(WorkSource source,
             ecb.merkleRootQuorums.GetHex(), dcb.merkleRootQuorums.GetHex());
         add("cbtx_version", /*commitment=*/false,
             std::to_string(ecb.nVersion), std::to_string(dcb.nVersion));
+        // Dash Core v24 CbTx version 4: the unlock root is TX-SET-DEPENDENT
+        // (the body's v2 asset unlocks), so it is never a commitment-trio
+        // member here; a difference between equal bodies shows in the
+        // block-level merkle root instead.
+        if (ecb.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_ASSETUNLOCKS
+            && dcb.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_ASSETUNLOCKS)
+            add("merkleRootAssetUnlocks", /*commitment=*/false,
+                ecb.merkleRootAssetUnlocks.GetHex(), dcb.merkleRootAssetUnlocks.GetHex());
         add("cbtx_height",  /*commitment=*/false,
             std::to_string(ecb.nHeight),  std::to_string(dcb.nHeight));
     } else {

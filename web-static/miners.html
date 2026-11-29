@@ -484,10 +484,8 @@
                 </div>
                 <nav>
                     <a href="dashboard.html">Dashboard</a>
-                    <a href="graphs.html">Graphs</a>
                     <a href="stratum.html">Stratum</a>
                     <a href="miners.html" class="active">Miners</a>
-                    <a href="index.html">Classic</a>
                     <a href="#" onclick="location.reload(); return false;">🔄 Refresh</a>
                 </nav>
             </div>
@@ -719,9 +717,23 @@
                     // Group workers by base address - use stratum_stats as source
                     var minerGroups = {};
                     var stratumWorkers = (stratum_stats && stratum_stats.workers) || {};
-                    
-                    for (var workerName in stratumWorkers) {
-                        var workerData = stratumWorkers[workerName];
+                    // #1142 item 4: stratum_stats only lists this node's stratum sessions, so a miner
+                    // whose shares reach the node another way vanished from this table. Add every
+                    // local_stats.miner_hash_rates key with no stratum session under its base address
+                    // as a hashrate-only row (no connection data), without double-counting stratum miners.
+                    var stratumBases = {};
+                    for (var sw in stratumWorkers) stratumBases[extractAddress(sw)] = true;
+                    var minerRates = local_stats.miner_hash_rates || {};
+                    var allWorkers = {};
+                    for (var sw2 in stratumWorkers) allWorkers[sw2] = stratumWorkers[sw2];
+                    for (var mk in minerRates) {
+                        if (minerRates[mk] > 0 && !stratumBases[extractAddress(mk)] && !allWorkers[mk]) {
+                            allWorkers[mk] = { hash_rate: minerRates[mk], connections: 0, last_seen: 0, non_stratum: true };
+                        }
+                    }
+
+                    for (var workerName in allWorkers) {
+                        var workerData = allWorkers[workerName];
                         var baseAddress = extractAddress(workerName);
                         var mergedAddr = extractMergedAddress(workerName);
                         
@@ -781,6 +793,7 @@
                         minerGroups[baseAddress].totalHashrate += hashrate;
                         minerGroups[baseAddress].totalDoa += doa_hashrate;
                         minerGroups[baseAddress].totalConnections += (workerData.connections || 0);
+                        if (workerData.non_stratum) minerGroups[baseAddress].nonStratum = true;
                         if (isEstimated) {
                             minerGroups[baseAddress].hasEstimatedHashrate = true;
                         }
@@ -1013,8 +1026,12 @@
                     var thead = table.append('thead').append('tr');
                     thead.append('th').text('Worker Name');
                     thead.append('th').text('Hashrate');
+                    thead.append('th')
+                        .attr('title', 'Mean of the last-24h samples where this worker was reporting; blank when there are none')
+                        .text('24h Avg HR');
                     thead.append('th').text('Difficulty');
                     thead.append('th').text('DOA Rate');
+                    thead.append('th').text('DOA Hashrate');
                     
                     var tbody = table.append('tbody');
                     miner.workers.forEach(function(worker) {
@@ -1029,9 +1046,11 @@
                         row.append('td')
                             .attr('title', worker.isEstimated ? 'Estimated from difficulty' : '')
                             .text(workerHashrateText);
+                        row.append('td').text(avg_24h[worker.name] === undefined ? '-' : format_hashrate(avg_24h[worker.name]));
                         row.append('td').text(d3.format('.2f')(worker.difficulty));
                         var worker_doa_percent = worker.hashrate > 0 ? worker.doa_hashrate / worker.hashrate : 0;
                         row.append('td').text(d3.format('.2%')(worker_doa_percent));
+                        row.append('td').text(format_hashrate(worker.doa_hashrate));
                     });
                 }
             });

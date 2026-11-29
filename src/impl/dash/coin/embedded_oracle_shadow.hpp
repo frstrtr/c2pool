@@ -107,10 +107,13 @@ namespace coin {
 
 // Bump on ANY change to the field-comparison / graduation semantics so a new
 // comparator does NOT inherit an old comparator's clean streak (§6 cond. 4).
-inline constexpr uint32_t kOracleComparatorVersion = 1;
+// 2: Dash Core v24 -- CbTx version 4 is a known version, not a drift
+//    sentinel (kMaxKnownCbTxVersion below), so the graduation semantics changed.
+inline constexpr uint32_t kOracleComparatorVersion = 2;
 // Highest CbTx payload version this comparator models. A connected/observed
 // CbTx with a higher nVersion is a chain-drift sentinel (§6 cond. 5).
-inline constexpr uint16_t kMaxKnownCbTxVersion = vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+// Dash Core v24 CbTx version 4 is modelled (vendor/cbtx.hpp).
+inline constexpr uint16_t kMaxKnownCbTxVersion = vendor::CCbTx::VERSION_MERKLE_ROOT_ASSETUNLOCKS;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Height-class taxonomy. A single height can belong to MULTIPLE classes;
@@ -151,10 +154,10 @@ struct NetPeriodicity {
         if (testnet) {
             p.dkg_windows = {{{24, 10, 18}}, {{288, 20, 28}},
                              {{576, 20, 48}}, {{288, 42, 50}}};
-            p.superblock_cycle = 24;
+            p.superblock_cycle = static_cast<uint32_t>(dash_superblock_cycle(true, false));
         } else {
             p.dkg_windows = {{{288, 24, 32}}};   // headline; full table = follow-up
-            p.superblock_cycle = 16616;
+            p.superblock_cycle = static_cast<uint32_t>(dash_superblock_cycle(false, false));
         }
         return p;
     }
@@ -291,7 +294,10 @@ inline std::vector<FieldResult> compare_templates(
     // ── EQUALITY (cross-node) ───────────────────────────────────────────────
     eq("height",   Regime::Equality, true, std::to_string(emb.m_height), std::to_string(dashd.m_height));
     eq("bits",     Regime::Equality, true, std::to_string(emb.m_bits),   std::to_string(dashd.m_bits));
-    eq("mintime",  Regime::Equality, true, std::to_string(emb.m_mintime),std::to_string(dashd.m_mintime));
+    // mintime 0 on the embedded side is a withheld floor (the tip's MTP window
+    // is incomplete), not a wrong value: shown, not counted.
+    eq("mintime",  Regime::Equality, emb.m_mintime != 0,
+       std::to_string(emb.m_mintime), std::to_string(dashd.m_mintime));
     eq("payee_identities", Regime::Equality, true,
        payee_identity_str(emb.m_packed_payments), payee_identity_str(dashd.m_packed_payments));
     // Incident h=2516595: the FULL MN payout SET (owner + operator + ratio),
@@ -591,13 +597,14 @@ public:
         , periodicity_(NetPeriodicity::for_net(cfg_.testnet))
     {
         load_graduation_state();
-        // A fallback/dev/no-git commit string (empty, "dev", or the CMake
-        // "0.1.0-alpha" default) can be shared across DIFFERENT binaries, so it
+        // A fallback/dev/no-git commit string (empty, "dev", the CMake
+        // "unknown" default, or the older "0.1.0-alpha" one) can be shared across DIFFERENT binaries, so it
         // must NEVER inherit a prior streak (review nit c). `--dirty` in the git
         // describe (CMakeLists) covers tag-exact dirty rebuilds; this covers the
         // no-git fallbacks.
         const bool fallback_commit = cfg_.c2pool_commit.empty()
-            || cfg_.c2pool_commit == "dev" || cfg_.c2pool_commit == "0.1.0-alpha";
+            || cfg_.c2pool_commit == "dev" || cfg_.c2pool_commit == "unknown"
+            || cfg_.c2pool_commit == "0.1.0-alpha";
         // Streak-invalidation on identity change (§6 cond. 4).
         if (fallback_commit
             || ledger_.key_comparator != kOracleComparatorVersion
@@ -662,7 +669,7 @@ public:
     /// gap, never a wrong count — and on the ~2.6 min interval the worker keeps
     /// up with room to spare).
     ///
-    /// OWNERSHIP (heap-corruption fix, hotel SIGABRT 2026-08-05 21:52:38 MSK):
+    /// OWNERSHIP (heap-corruption fix, production SIGABRT 2026-08-05 21:52:38 MSK):
     /// the embedded arm is resolved HERE, on the tip/io thread that exclusively
     /// owns NodeCoinState, and the worker is handed a DEEP COPY. It used to be
     /// resolved on the WORKER thread (process_tip called coin_state_.
@@ -1013,7 +1020,7 @@ private:
     // into its live containers out of select_work(); it may be read ONLY from
     // the thread that mutates it (the io/tip thread). The single legal use of
     // this reference is inside on_new_tip(). The worker thread must never
-    // reach it — that was the 2026-08-05 hotel heap corruption.
+    // reach it — that was the 2026-08-05 production heap corruption.
     const NodeCoinState&          coin_state_;
     std::function<DashWorkData()> dashd_gbt_;
     ProposalFn                    proposal_fn_;

@@ -6,7 +6,7 @@
 /// and the never-a-reject conjunct measurable PROGRAM-LEVEL over a standing
 /// soak instead of only within a single process.
 ///
-/// THE DEFECT THIS CLOSES (measured on hotel-primary, 2026-08-23): the
+/// THE DEFECT THIS CLOSES (measured on the primary node, 2026-08-23): the
 /// [EMBED-GATE-ROLLUP] denominator `observed=` equalled wall-clock since the
 /// LAST restart — 7211 s at the 06:00 tick for a 04:00 restart — because
 /// ServeGateJournal is deliberately pure policy (no I/O, no clock of its own)
@@ -47,6 +47,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <core/durable_file.hpp>   // rename_over: replaces the target on Windows too
 #include <impl/dash/coin/serve_gate_journal.hpp>
 
 namespace dash {
@@ -270,7 +271,7 @@ inline bool save_serve_gate_state_atomic(const std::string& path,
             return false;
         }
     }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    if (!core::durable_file::rename_over(tmp, path)) {
         std::remove(tmp.c_str());
         return false;
     }

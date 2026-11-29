@@ -135,6 +135,28 @@ struct ConnCoinbasePplnsInputs
     uint256  ref_hash;                            // p2pool ref_hash (32B)
     uint64_t last_txout_nonce{0};                 // OP_RETURN nonce (extranonce slot)
 
+    // #884: the {mint, vote} version pair the AutoRatchet selected ONCE for this
+    // template. Not read by the coinbase build below (the version-dependent
+    // fields are use_v36_pplns / finder_script / donation_script); the work
+    // source freezes it onto the job so the mint stamps the SAME version the
+    // miner's coinbase was built for. Default 36 == the pre-#884 hardcode.
+    int64_t  share_version{36};
+    uint64_t desired_version{36};
+
+    // The share fields the ref_hash commits to, exactly as the producer derived
+    // them (conn_job_producer.hpp). Not read by the coinbase build below; the
+    // work source freezes them onto the job (JobSnapshot::frozen_ref) and the
+    // mint stamps them (has_frozen), so the share it records is the one this
+    // coinbase's OP_RETURN ref commits to. frozen_bits is also the job's share
+    // target. Zero / null when no producer set them.
+    uint32_t frozen_absheight{0};
+    uint128  frozen_abswork;
+    uint256  frozen_far_share_hash;
+    uint32_t frozen_max_bits{0};
+    uint32_t frozen_bits{0};
+    uint32_t frozen_timestamp{0};
+    uint256  frozen_merged_payout_hash;
+
     // DGB-as-DOGE-parent merged-mining commitment (-DAUX_DOGE=ON path only).
     // The pre-built 44-byte AuxPoW MM tag (magic fabe6d6d || aux_merkle_root32 BE
     // || size4 LE || nonce4 LE) produced by dgb::coin::build_aux_mm_commitment
@@ -142,8 +164,11 @@ struct ConnCoinbasePplnsInputs
     // mint so a won DGB block carries the DOGE merged-mining commitment the aux
     // verifier decodes.  DEFAULT nullopt -> coinbase_script is emitted unchanged,
     // so the assembled coinbase is BYTE-IDENTICAL to the standalone-parent build.
-    // The producer (main_dgb seam) only ever populates this under #ifdef AUX_DOGE;
-    // sourcing a LIVE aux merkle root is the gated DC routing slice, not this one.
+    // Production does NOT set it: the producer (conn_job_producer.hpp) puts the
+    // commitment into coinbase_script itself, BEFORE it computes ref_hash, so
+    // the ref commits to it. Appending it here after ref_hash was computed
+    // makes the share minted from this coinbase commit to a scriptSig its own
+    // OP_RETURN ref does not (every such share is declined).
     std::optional<std::vector<unsigned char>> aux_mm_commitment;
 };
 
