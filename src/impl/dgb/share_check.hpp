@@ -1694,10 +1694,10 @@ void check_v35_share_info(const ShareT& share, TrackerT& tracker, const core::Co
             throw std::invalid_argument("share_info invalid: abswork");
     }
     {
-        uint256 far;
+        uint256 far_hash;
         if (!(last.IsNull() && prev_height < 99))
-            far = tracker.chain.get_nth_parent_key(share.m_prev_hash, 99);
-        if (share.m_far_share_hash != far)
+            far_hash = tracker.chain.get_nth_parent_key(share.m_prev_hash, 99);
+        if (share.m_far_share_hash != far_hash)
             throw std::invalid_argument("share_info invalid: far_share_hash");
     }
     const auto st = tracker.compute_share_target(share.m_prev_hash, share.m_timestamp,
