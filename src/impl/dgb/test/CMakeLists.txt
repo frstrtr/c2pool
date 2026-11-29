@@ -490,13 +490,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CoinNode::submit_block_hex !m_rpc guard + embedded WorkView slice are
     # build- and run-verified. Pins the external-digibyted RPC fallback half of
     # the won-block dispatch (web_server -> ICoinNode::submit_block_hex).
-    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp)
+    # rpc_send_mutex_test: NodeRPC serves one request at a time on its one stream.
+    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp rpc_send_mutex_test.cpp)
     target_link_libraries(dgb_coin_node_seam_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_coin_node_seam_test "" AUTO)
+    # The two-thread NodeRPC KAT fails fast rather than at ctest's 1500 s default.
+    set_tests_properties(DgbNodeRpc.TwoThreadsGetTheirOwnRepliesOnOneConnection PROPERTIES TIMEOUT 60)
 
     # --- coin-peer emergency-fallback RE-ARM (never-re-arm defect fix) ------
     # Pins coin/coin_peer_manager.hpp's emergency re-arm state machine
