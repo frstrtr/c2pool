@@ -17,6 +17,7 @@
 
 #include <core/target_utils.hpp>
 #include <core/address_utils.hpp>          // M3 mint: username -> payout_script
+#include <core/known_key_payout.hpp>        // payouts whose private key is public
 #include <core/log.hpp>
 
 #include <algorithm>
@@ -973,6 +974,14 @@ nlohmann::json Bip110WorkSource::mining_submit(
                 LOG_WARNING << "[BIP110-STRATUM] REJECTED foreign-coin payout "
                                "address (user=" << username << ") — not a BIP-110 "
                                "address; refusing to misdirect funds";
+        }
+        // A payout whose private key is public (core/known_key_payout.hpp):
+        // mining.authorize refuses such a login, so this only holds the line
+        // if one reaches here; the share then pays the donation script.
+        if (core::is_known_key_payout_script(payout_script)) {
+            LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
+                        << username << "): " << core::known_key_payout_refusal(username);
+            payout_script.clear();
         }
         if (payout_script.empty()) payout_script = donation_script_;
         create_share_fn_(coinbase, hdr, *job, payout_script);

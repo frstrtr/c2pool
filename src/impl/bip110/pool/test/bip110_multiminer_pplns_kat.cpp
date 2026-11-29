@@ -50,6 +50,7 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
+#include <core/known_key_payout.hpp>   // [K]: login policy only, not verification
 
 #include <algorithm>
 #include <cstdio>
@@ -119,7 +120,19 @@ std::vector<unsigned char> p2pkh(unsigned char fill)
     s.push_back(0x88); s.push_back(0xac);
     return s;
 }
-const std::vector<unsigned char> PAYOUT_A = p2pkh(0xA1);
+// A pays HASH160(key 1) (751e76e8...3bd6), a payout core/known_key_payout.hpp
+// refuses at the stratum door. Share verification never reads that list, so a
+// window holding such a share still verifies byte for byte ([K] and [X] below).
+std::vector<unsigned char> p2pkh_key1()
+{
+    static const unsigned char h[20] = {0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 0xd4, 0x54, 0x94,
+                                        0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43, 0x3b, 0xd6};
+    std::vector<unsigned char> s = { 0x76, 0xa9, 0x14 };
+    s.insert(s.end(), h, h + 20);
+    s.push_back(0x88); s.push_back(0xac);
+    return s;
+}
+const std::vector<unsigned char> PAYOUT_A = p2pkh_key1();
 const std::vector<unsigned char> PAYOUT_B = p2pkh(0xB2);
 const std::vector<unsigned char> PAYOUT_C = p2pkh(0xC3);
 
@@ -241,6 +254,8 @@ int main()
     { PackStream ps(hdr_bytes); ps >> carrier; }
 
     // ── Step 1: seed a 2-share chain (miner A genesis <- miner B) = tip ───────
+    expect_true("[K] miner A pays a known-key payout (refused at the stratum door only)",
+                core::is_known_key_payout_script(PAYOUT_A));
     uint256 shareA = seed_share(tracker, carrier, uint256(), PAYOUT_A);
     expect_true("[1] genesis share A minted + tracked", !shareA.IsNull() && tracker.chain.contains(shareA));
     if (shareA.IsNull()) { std::printf("RESULT: FAIL — could not seed A.\n"); return 1; }
