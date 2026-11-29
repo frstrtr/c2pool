@@ -206,9 +206,9 @@ struct SlowRpcServer {
 };
 } // namespace
 
-// A digibyted that takes the request and never answers: Send() gives up
-// after its deadline on each of its two attempts (the reconnect between),
-// instead of holding the caller and the stream forever.
+// A digibyted that takes the request and never answers: Send() gives up at
+// its deadline (one for the call; not re-sent after it), instead of holding
+// the caller and the stream as long as the daemon does.
 TEST(DgbNodeRpc, ASilentDaemonTimesOut)
 {
     SlowRpcServer server({-1, -1});
@@ -216,7 +216,7 @@ TEST(DgbNodeRpc, ASilentDaemonTimesOut)
     {
         asio::io_context ioc;
         dgb::coin::NodeRPC rpc(&ioc, /*coin=*/nullptr, /*testnet=*/false);
-        rpc.set_io_timeout_sec(1);
+        rpc.set_io_timeout(std::chrono::milliseconds(1000));
         rpc.connect(NetService(std::string("127.0.0.1"), server.port()), "user:pass");
         rpc.sync_reconnect();
         const auto t0 = std::chrono::steady_clock::now();
@@ -227,9 +227,9 @@ TEST(DgbNodeRpc, ASilentDaemonTimesOut)
         }
         const auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         EXPECT_FALSE(answered);
-        EXPECT_GE(secs, 1.5) << "no deadline was waited for";
-        EXPECT_LT(secs, 8.0) << "the deadline did not bound the request";
-        EXPECT_EQ(server.conns.load(), 2) << "one reconnect between the two attempts";
+        EXPECT_GE(secs, 0.9) << "no deadline was waited for";
+        EXPECT_LT(secs, 4.0) << "the deadline did not bound the request";
+        EXPECT_EQ(server.conns.load(), 1) << "re-sent after the deadline";
     }
     server.join();
 }
@@ -238,13 +238,13 @@ TEST(DgbNodeRpc, ASilentDaemonTimesOut)
 // the stream is closed after the last attempt, the next request reconnects.
 TEST(DgbNodeRpc, ALateReplyIsNotTheNextRequests)
 {
-    // Connections 1 and 2 answer after 2.5 s (past the 1 s deadline); 3 at once.
-    SlowRpcServer server({2500, 2500, 0});
+    // Connection 1 answers after 2.5 s (past the 1 s deadline); 2 at once.
+    SlowRpcServer server({2500, 0});
     server.start();
     {
         asio::io_context ioc;
         dgb::coin::NodeRPC rpc(&ioc, /*coin=*/nullptr, /*testnet=*/false);
-        rpc.set_io_timeout_sec(1);
+        rpc.set_io_timeout(std::chrono::milliseconds(1000));
         rpc.connect(NetService(std::string("127.0.0.1"), server.port()), "user:pass");
         rpc.sync_reconnect();
         bool first = false;
@@ -252,7 +252,7 @@ TEST(DgbNodeRpc, ALateReplyIsNotTheNextRequests)
             first = rpc.getnetworkinfo().is_object();
         } catch (const std::exception&) {
         }
-        EXPECT_FALSE(first) << "both attempts were past the deadline";
+        EXPECT_FALSE(first) << "the reply was past the deadline";
         std::this_thread::sleep_for(std::chrono::milliseconds(3000));   // the late reply arrives
         nlohmann::json r;
         try {
@@ -261,7 +261,7 @@ TEST(DgbNodeRpc, ALateReplyIsNotTheNextRequests)
             ADD_FAILURE() << "the next request failed: " << e.what();
         }
         EXPECT_EQ(r.value("method", ""), "getmininginfo") << "the next request read the late reply: " << r.dump();
-        EXPECT_EQ(server.conns.load(), 3);
+        EXPECT_EQ(server.conns.load(), 2) << "the next request on a new connection";
     }
     server.join();
 }
