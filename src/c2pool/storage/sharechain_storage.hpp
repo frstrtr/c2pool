@@ -169,6 +169,9 @@ public:
     /// Batch-mark shares as verified in LevelDB metadata.
     bool mark_shares_verified(const std::vector<uint256>& hashes);
 
+    /// Batch-clear the verified flag in LevelDB metadata (shares are kept).
+    bool mark_shares_unverified(const std::vector<uint256>& hashes);
+
     /// Batch-mark verified + persist pow_hash in one write.
     bool mark_shares_verified_with_pow(const std::vector<std::pair<uint256, uint256>>& hash_pow_pairs);
 
@@ -198,6 +201,11 @@ public:
      * @return Vector of share hashes
      */
     std::vector<uint256> get_shares_by_height_range(uint64_t start_height, uint64_t end_height);
+
+    /// Every stored share as its own index record names it (hash, absheight,
+    /// verified), sorted by (absheight, hash) — read from the index records,
+    /// not the height index. See core::SharechainLevelDBStore::scan_share_index.
+    bool scan_share_index(std::vector<core::SharechainLevelDBStore::IndexEntry>& out);
     
     /**
      * @brief Schedule periodic maintenance tasks

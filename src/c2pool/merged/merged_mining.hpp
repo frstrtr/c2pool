@@ -356,6 +356,15 @@ struct DiscoveredMergedBlock
     bool        is_local{false};  // true = our own submission, false = detected from peer share
     uint32_t    parent_height{0}; // parent (LTC) block height (absheight)
     std::string miner;            // miner address who found the block
+    // The aux chain's own network difficulty at find, read off the aux
+    // block's bits (0 = not known). Display only (the block's luck).
+    double      difficulty{0.0};
+    // The GROSS parent-chain pool rate when the block was found (the
+    // sharechain estimator, MiningInterface::gross_pool_hashrate_at); 0 = not
+    // known: a record from before it was kept, or a block learned long after
+    // its find. Display only: served as pool_hashrate_at_find, the
+    // single-sample fallback of the block's luck.
+    double      pool_hashrate{0.0};
 };
 
 // ─── Integrated Merged Mining Manager ────────────────────────────────────────
@@ -532,6 +541,25 @@ public:
         return {};
     }
 
+    /// The merged payouts with their origins (which parent payout scripts
+    /// each output is paid for, explicit or derived), for display. Set by an
+    /// integration layer that knows them; without it, get_payouts with no
+    /// origins.
+    using PayoutDetailProvider = std::function<MergedPayoutDetail(uint32_t chain_id, uint64_t coinbase_value)>;
+    void set_payout_detail_provider(PayoutDetailProvider provider)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
+        m_payout_detail_provider = std::move(provider);
+    }
+    MergedPayoutDetail get_payout_detail(uint32_t chain_id, uint64_t coinbase_value) const
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
+        if (m_payout_detail_provider) return m_payout_detail_provider(chain_id, coinbase_value);
+        MergedPayoutDetail d;
+        if (m_payout_provider) d.payouts = m_payout_provider(chain_id, coinbase_value);
+        return d;
+    }
+
     /// Callback to get current THE state root for sharechain anchoring in merged coinbases.
     using StateRootProvider = std::function<uint256()>;
     void set_state_root_provider(StateRootProvider provider);
@@ -626,7 +654,10 @@ public:
     // ─── Shared helpers (used by both build_multiaddress_block and rebuild_cached_blocks) ───
 
     // Build canonical merged coinbase TX hex from PPLNS payouts.
-    // Matches p2pool's build_canonical_merged_coinbase output ordering.
+    // Matches p2pool's build_canonical_merged_coinbase output ordering. The
+    // donation output (last) pays merged_donation_script(); payout entries
+    // with that script or the old combined P2SH are folded into it
+    // (merged_donation.hpp).
     static std::string build_pplns_coinbase_hex(
         int height,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,
@@ -803,6 +834,7 @@ private:
 
     // Per-chain payout provider (set by integration layer)
     PayoutProvider m_payout_provider;
+    PayoutDetailProvider m_payout_detail_provider;
     std::shared_ptr<MergedPayoutSource> m_payout_source = std::make_shared<MergedPayoutSource>();
 
     // Rebuilds without payouts (guarded by m_mutex).
@@ -853,9 +885,10 @@ private:
     // The block a share actually committed to: its hash, height and coinbase
     // value from the frozen snapshot the block was built from (a stale job's
     // is not the current work).
+    // `difficulty`: the block's own, from its bits (0 = not known). Display only.
     void record_discovered_block(const ChainState& chain, const SubmitVerdict& verdict,
                                  const std::string& parent_hash, const uint256& block_hash,
-                                 int height, uint64_t coinbase_value);
+                                 int height, uint64_t coinbase_value, double difficulty = 0.0);
 
     // recursive_mutex: rebuild_cached_blocks() acquires/releases m_mutex
     // in phases (snapshot → payout_fn → re-acquire to store).  poll_loop
