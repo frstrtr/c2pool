@@ -137,7 +137,6 @@ TEST(MakeHeaderSample, NonScryptHeaderPowHashZero)
     EXPECT_TRUE(s.pow_hash.is_zero());
 }
 
-} // namespace
 // u256_from_be_display_hex is u256_be_display_hex's inverse (either case);
 // any other text is none.
 TEST(HashFormat, BeDisplayHexParsesBack)
@@ -159,3 +158,5 @@ TEST(HashFormat, BeDisplayHexParsesBack)
     EXPECT_FALSE(::dgb::coin::u256_from_be_display_hex(hex.substr(1)).has_value());
     EXPECT_FALSE(::dgb::coin::u256_from_be_display_hex(std::string(63, '0') + "g").has_value());
 }
+
+} // namespace

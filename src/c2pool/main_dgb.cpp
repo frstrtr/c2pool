@@ -2535,6 +2535,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                                           {"digibyted_bits", x.last_digibyted_bits}};
                 }
                 g["height_mismatches"] = x.height_mismatches;
+                g["mismatch_episodes"] = {{"bits", x.bits_mismatch_episodes}, {"height", x.height_mismatch_episodes}};
                 if (x.height_mismatches > 0) {
                     g["last_height_mismatch"] = {{"parent", x.last_height_parent},
                                                  {"embedded_next", x.last_height_embedded},

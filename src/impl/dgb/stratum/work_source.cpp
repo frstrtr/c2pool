@@ -583,6 +583,8 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
                     note_height(*in.previousblockhash, in.next_height, &pub->height);
                     in.next_height = pub->height;
                     height_state = 1;
+                } else if (pub->height != 0) {
+                    note_height(*in.previousblockhash, embedded_next, nullptr);   // compared: agrees
                 }
                 // The same block, other bits: digibyted's (its own
                 // MultiShield), at once.
@@ -590,15 +592,17 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
                     note_bits(in.next_height, *in.bits, &pub->bits);
                     in.bits = pub->bits;
                     bits_state = 1;
+                } else if (in.bits && !pub->bits.empty()) {
+                    note_bits(in.next_height, *in.bits, nullptr);   // compared: agrees
                 }
             } else {
                 state = 2;
             }
         }
-        if (bits_state == 0)
-            note_bits(in.next_height, in.bits ? *in.bits : std::string(), nullptr);
-        if (height_state == 0)
-            note_height(*in.previousblockhash, embedded_next, nullptr);
+        // A mismatch episode ends only on a same-parent comparison that
+        // agrees (above), not on a template for another parent or none.
+        (void)bits_state;
+        (void)height_state;
         const int was = gbt_body_state_.exchange(state);
         if (was != state && (state != 0 || was > 0)) {
             if (state == 1)
@@ -1567,7 +1571,9 @@ nlohmann::json DGBWorkSource::mining_submit(
     switch (klass) {
     case dgb::coin::SubmitClass::WonBlock: {
         // pow_hash <= block_target -> a full network block. NEVER drop it.
-        const uint32_t height = chain_.next_block_height();
+        // The job's block height (its template's, also when the work
+        // follows digibyted's), else the header chain's next.
+        const uint32_t height = job && job->height != 0 ? job->height : chain_.next_block_height();
         LOG_WARNING << "[DGB-STRATUM-BLOCK] *** BLOCK FOUND *** user=" << username
                     << " height~=" << height << " job=" << job_id;
 
@@ -1867,20 +1873,35 @@ std::shared_ptr<const DGBWorkSource::GbtTip>
 DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const
 {
     auto pub = fresh_published_gbt();
+    if (pub && pub->height == 0)
+        pub = nullptr;   // a template with no height is no second view
     // Another parent. The same parent at another height is not one: the
     // template takes digibyted's height at once (get_current_work_template).
-    const bool other_block = pub && pub->height != 0
-        && lower_hex(pub->previousblockhash) != lower_hex(prevhash);
+    const bool other_block = pub && lower_hex(pub->previousblockhash) != lower_hex(prevhash);
     if (!other_block) {
         // Agrees, or no fresh template (no second view to go by).
-        gbt_disagree_since_.store(0);
+        {
+            std::lock_guard<std::mutex> lk(cross_mutex_);
+            disagree_since_ = 0;
+            disagree_prev_.clear();
+        }
         set_cross_state(pub ? kCrossAgree : kCrossNoTemplate, pub.get(), prevhash, height, 0);
         return nullptr;
     }
+    // The wait runs per digibyted prevhash: another one starts it again.
     const int64_t now = gbt_now();
     int64_t since = 0;
-    if (gbt_disagree_since_.compare_exchange_strong(since, now))
-        since = now;
+    bool height_offset = false;
+    {
+        std::lock_guard<std::mutex> lk(cross_mutex_);
+        const std::string theirs = lower_hex(pub->previousblockhash);
+        if (disagree_since_ == 0 || disagree_prev_ != theirs) {
+            disagree_since_ = now;
+            disagree_prev_ = theirs;
+        }
+        since = disagree_since_;
+        height_offset = height_mismatch_active_;
+    }
     if (now - since < kGbtDisagreeSec)
         return nullptr;   // a block reaching one of them first: no change yet
     // Which side is behind. digibyted's prevhash a retained header below
@@ -1890,15 +1911,20 @@ DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t heig
     if (const auto ph = dgb::coin::u256_from_be_display_hex(pub->previousblockhash))
         if (const auto idx = chain_.find_index(*ph))
             known_below_tip = static_cast<uint64_t>(chain_.base_height()) + *idx + 1 < height;
+    // While the block heights disagree (the same parent at another height,
+    // not yet seen agreeing), height is no evidence: only a prevhash below
+    // the tip decides (digibyted behind), else the chain's tip is kept.
     int state;
-    if (pub->height < height || known_below_tip)
+    if (known_below_tip || (!height_offset && pub->height < height))
         state = kCrossDigibytedBehind;
+    else if (height_offset)
+        state = kCrossHeightsDisagree;
     else if (pub->height > height)
         state = kCrossEmbeddedBehind;
     else
         state = kCrossCompeting;
     set_cross_state(state, pub.get(), prevhash, height, now - since);
-    return state == kCrossDigibytedBehind ? nullptr : pub;
+    return state == kCrossEmbeddedBehind || state == kCrossCompeting ? pub : nullptr;
 }
 
 void DGBWorkSource::set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
@@ -1933,6 +1959,10 @@ void DGBWorkSource::set_cross_state(int state, const GbtTip* pub, const std::str
         LOG_WARNING << "[DGB-STRATUM] competing tips at height " << height << " (" << views()
                     << "): serving digibyted's template (its node validates fully)";
         break;
+    case kCrossHeightsDisagree:
+        LOG_WARNING << "[DGB-STRATUM] digibyted's template is for another parent while the block heights disagree ("
+                    << views() << "): serving the header chain's tip";
+        break;
     default:
         break;
     }
@@ -1954,6 +1984,8 @@ void DGBWorkSource::note_bits(uint32_t height, const std::string& embedded, cons
         cross_stats_.last_embedded_bits = embedded;
         cross_stats_.last_digibyted_bits = *digibyted;
     }
+    if (!bits_mismatch_active_)
+        ++cross_stats_.bits_mismatch_episodes;
     if (!bits_mismatch_active_)
         LOG_ERROR << "[DGB-STRATUM] DIFFICULTY MISMATCH at height " << height << ": the header chain's bits "
                   << embedded << ", digibyted's " << *digibyted
@@ -1980,6 +2012,9 @@ void DGBWorkSource::note_height(const std::string& parent, uint32_t embedded, co
         cross_stats_.last_height_parent = parent;
         cross_stats_.last_height_embedded = embedded;
         cross_stats_.last_height_digibyted = *digibyted;
+    }
+    if (!height_mismatch_active_) {
+        ++cross_stats_.height_mismatch_episodes;
         LOG_ERROR << "[DGB-STRATUM] HEIGHT MISMATCH at parent " << parent << ": header chain next " << embedded
                   << ", digibyted " << *digibyted << ": serving digibyted's height";
     }
@@ -1998,6 +2033,7 @@ DGBWorkSource::GbtCrossStats DGBWorkSource::gbt_cross_stats() const
     case kCrossEmbeddedBehind:  s.state = "embedded_behind"; break;
     case kCrossDigibytedBehind: s.state = "digibyted_behind"; break;
     case kCrossCompeting:       s.state = "competing_tips"; break;
+    case kCrossHeightsDisagree: s.state = "heights_disagree"; break;
     default:                    s.state = "agree"; break;
     }
     return s;

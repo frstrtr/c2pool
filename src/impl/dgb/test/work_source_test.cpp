@@ -1274,6 +1274,96 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     ws->publish_gbt(rebits);
     (void)ws->get_current_work_template();
     EXPECT_EQ(ws->gbt_cross_stats().bits_mismatches, 2u) << "a new mismatch was not counted";
+
+    // 6. One mismatch episode, one error: a template for another parent, or
+    // none, does not end it; only a same-parent comparison that agrees does.
+    const auto episodes = [&ws]() { return ws->gbt_cross_stats().bits_mismatch_episodes; };
+    const uint64_t e0 = episodes();
+    WS::GbtTip other_parent = ahead;
+    ws->publish_gbt(other_parent);
+    (void)ws->get_current_work_template();
+    clk += WS::kGbtBodyFreshSec + 1;   // no fresh template
+    (void)ws->get_current_work_template();
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(episodes(), e0) << "the error fired again within one episode";
+    ws->publish_gbt(agree);
+    (void)ws->get_current_work_template();
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(episodes(), e0 + 1) << "a new episode after an agreeing comparison";
+    agree_again();
+
+    // 7. The wait runs per digibyted prevhash: after a long behind episode,
+    // digibyted ahead (another prevhash) waits kGbtDisagreeSec again.
+    hold(behind, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), expected_prev) << "followed at once after a behind episode";
+    clk += WS::kGbtDisagreeSec - 1;
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), expected_prev);
+    clk += 1;
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), ahead.previousblockhash);
+    agree_again();
+
+    // 8. The tip's parent with a contradictory higher height: behind (a
+    // prevhash below the tip decides).
+    WS::GbtTip parent_higher = agree;
+    parent_higher.previousblockhash = id_hex(0xa0000000ULL + 60);   // the tip's parent, height 24155940
+    parent_higher.height = next_h + 3;
+    hold(parent_higher, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    agree_again();
+
+    // 9. While the block heights disagree (the same parent at another
+    // height, not yet seen agreeing), height is no evidence: digibyted on an
+    // unknown branch at a higher height is not followed.
+    WS::GbtTip offset = agree;
+    offset.height = next_h + 1;   // digibyted counts one more: the chain's height one low
+    ws->publish_gbt(offset);
+    (void)ws->get_current_work_template();
+    WS::GbtTip stale_branch = ahead;
+    stale_branch.previousblockhash = id_hex(0xdeadULL);
+    stale_branch.height = next_h + 1;
+    hold(stale_branch, 600);
+    EXPECT_EQ(prev_of(), expected_prev) << "another parent followed on height alone while the heights disagree";
+    EXPECT_EQ(state(), "heights_disagree");
+    hold(parent_higher, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind") << "a prevhash below the tip still decides";
+    agree_again();
+
+    // 10. A template with no height is no second view (not "agree").
+    WS::GbtTip no_height = ahead;
+    no_height.height = 0;
+    ws->publish_gbt(no_height);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "no_template");
+    agree_again();
+
+    // 11. A job on a followed template: the producer builds for digibyted's
+    // height (the coinbase's BIP34 push) and bits.
+    std::optional<WS::JobBlock> produced;
+    ws->set_pplns_inputs_fn([&produced](const uint256&, const std::string&, const std::vector<unsigned char>&,
+                                        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&,
+                                        const std::vector<unsigned char>&, const WS::JobBlock& block)
+                                -> std::optional<dgb::coin::ConnCoinbasePplnsInputs> {
+        produced = block;
+        return std::nullopt;
+    });
+    hold(ahead, WS::kGbtDisagreeSec);
+    ASSERT_EQ(prev_of(), ahead.previousblockhash);
+    const std::vector<unsigned char> p2pkh{0x76, 0xa9, 0x14, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x88, 0xac};
+    (void)ws->build_connection_coinbase(uint256(), "cafef00d", p2pkh, {});
+    ASSERT_TRUE(produced.has_value()) << "no job was produced on the followed template";
+    EXPECT_EQ(produced->height, ahead.height) << "the coinbase's BIP34 height is not digibyted's";
+    EXPECT_EQ(produced->bits, 0x1a00ffffu);
+    ws->set_pplns_inputs_fn(nullptr);
+    agree_again();
     ws->set_gbt_clock(nullptr);
     ws->set_gbt_poller_bound(false);
 }
