@@ -54,6 +54,11 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // The port the peer listens on (p2pool sendAdvertisement): with its IP,
+    // where the dialer would reach it (try_connect_peers skips that address).
+    if (msg->m_port != 0)
+        peer->m_listen_addr = NetService{peer->addr().address(), msg->m_port};
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))

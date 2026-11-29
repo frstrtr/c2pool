@@ -11,6 +11,7 @@
 #include <set>
 #include <map>
 #include <optional>
+#include <core/netaddress.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/uint256.hpp>
 
@@ -25,8 +26,14 @@ struct Peer
     uint64_t m_nonce;
     std::chrono::steady_clock::time_point m_connected_at{std::chrono::steady_clock::now()};
     // When a message last arrived on this connection (stamped at the receive
-    // choke point, Node::handle).
+    // choke point, Node::handle). A link with traffic within PING_DELAY + 15 s
+    // is live: a duplicate-nonce connection replaces it only by the lower-nonce
+    // tie-break (NodeImpl::handle_version).
     std::chrono::steady_clock::time_point m_last_recv{std::chrono::steady_clock::now()};
+    // Where the peer accepts connections: this connection's IP and the port it
+    // advertises (version addr_from, then its addrme). The dialer skips an
+    // address a connected peer listens on.
+    std::optional<NetService> m_listen_addr;
 
     std::set<uint256> m_remote_txs; // hashes
 

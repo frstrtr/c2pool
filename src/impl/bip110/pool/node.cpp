@@ -326,27 +326,60 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
             throw std::runtime_error("peer protocol too old");
         }
 
-        // Duplicate-nonce policy: REPLACE-OLD (accept-then-drop busy-loop fix).
-        // A peer redialing with the same (per-process) nonce is signalling its
-        // previous connection is gone from its side. The existing m_peers entry is
-        // very likely a half-dead connection we have not yet timed out (up to
-        // PEER_TIMEOUT_TIME away). Silently dropping the NEW dial wastes the
-        // accepted socket and forces the peer into a ~3s redial busy-loop,
-        // starving it of the bulk chain download it is asking for. Instead close
-        // the stale connection and accept the newest one, logged at INFO.
+        // Duplicate-nonce policy. A second connection with a nonce we already
+        // hold is either the same node dialing us while it is linked to us
+        // (both sides dial each other), or a redial after its old connection
+        // died on its side.
+        //   KEEP-LIVE (p2pool's "duplicate connection"): while the old connection
+        //   had traffic within PING_DELAY + 15 s it is live, so the new one is
+        //   dropped and the link stays up. When the two run in opposite
+        //   directions (each side dialed once, e.g. both at startup), both
+        //   sides keep the one dialed by the node with the lower nonce: they
+        //   see the same pair, so exactly one link survives.
+        //   REPLACE-STALE: an old connection quiet for longer is likely
+        //   half-dead (not yet timed out, up to PEER_TIMEOUT_TIME away); close
+        //   it and accept the new one, so a redialing peer is not held off.
         if (auto dup = m_peers.find(msg->m_nonce); dup != m_peers.end())
         {
                 NetService old_addr = dup->second ? dup->second->addr() : NetService{};
-                LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
-                         << msg->m_addr_from.m_endpoint.to_string()
-                         << " (nonce match): closing previous " << old_addr.to_string()
-                         << ", accepting new " << peer->addr().to_string();
+                const auto live_window = std::chrono::seconds(PING_DELAY + 15);
+                if (dup->second && old_addr != peer->addr()
+                    && std::chrono::steady_clock::now() - dup->second->m_last_recv < live_window)
+                {
+                        const bool old_out = m_outbound_addrs.contains(old_addr);
+                        const bool new_out = m_outbound_addrs.contains(peer->addr());
+                        // The link we dialed is the outbound one; keep it iff our nonce is lower.
+                        const bool keep_new = (old_out != new_out) && (new_out == (m_nonce < msg->m_nonce));
+                        if (!keep_new)
+                        {
+                                LOG_INFO << "[Pool] Duplicate connection for peer "
+                                         << msg->m_addr_from.m_endpoint.to_string()
+                                         << " (nonce match): keeping the live " << old_addr.to_string()
+                                         << ", dropping new " << peer->addr().to_string();
+                                return std::nullopt;
+                        }
+                        LOG_INFO << "[Pool] Duplicate connection for peer "
+                                 << msg->m_addr_from.m_endpoint.to_string()
+                                 << " (nonce match, opposite directions): keeping the one dialed by the lower nonce, "
+                                 << peer->addr().to_string() << "; closing " << old_addr.to_string();
+                }
+                else
+                {
+                        LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
+                                 << msg->m_addr_from.m_endpoint.to_string()
+                                 << " (nonce match): closing previous " << old_addr.to_string()
+                                 << ", accepting new " << peer->addr().to_string();
+                }
+                // Both the tie-break and the stale case drop the old connection.
                 m_peers.erase(dup);
                 if (old_addr != peer->addr())
                         close_connection(old_addr);
         }
 
         peer->m_nonce = msg->m_nonce;
+        if (msg->m_addr_from.m_endpoint.port() != 0)
+                peer->m_listen_addr = NetService(peer->addr().address(),
+                                                 msg->m_addr_from.m_endpoint.port());
         m_peers[peer->m_nonce] = peer;
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
 
@@ -1862,8 +1895,11 @@ void NodeImpl::start_outbound_connections()
         {
             if (needed == 0)
                 break;
-            // Skip if already connected, already dialing, or banned
-            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
+            // Skip if already connected, already dialing, or banned; and when a
+            // peer we hold listens there (its inbound link to us comes from
+            // another port, so m_connections alone does not show it).
+            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr)
+                || linked_to_listen_addr(ap.addr))
                 continue;
 
             LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
@@ -1889,6 +1925,14 @@ void NodeImpl::start_outbound_connections()
     // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
     m_connect_timer->start(m_connect_interval, try_connect_peers);
+}
+
+bool NodeImpl::linked_to_listen_addr(const NetService& addr) const
+{
+    for (const auto& [nonce, p] : m_peers)
+        if (p && p->m_listen_addr && *p->m_listen_addr == addr)
+            return true;
+    return false;
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)

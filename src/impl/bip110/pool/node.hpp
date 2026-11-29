@@ -787,6 +787,9 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    // True when a handshaken peer listens on `addr` (Peer::m_listen_addr): we
+    // are already linked to that node, in either direction.
+    bool linked_to_listen_addr(const NetService& addr) const;
 
     // Peer banning: maps address → ban expiry time
 
