@@ -46,6 +46,7 @@
 #include <impl/dgb/coin/dgb_arith256.hpp>     // compact_to_target / target_to_compact
 #include <impl/dgb/coin/dgb_block_algo.hpp>   // dgb_block_algo
 #include <impl/dgb/coin/dgb_checkpoint.hpp>   // the mainnet checkpoint (the same 150 headers)
+#include "testnet_headers.hpp"                 // 240 real testnet26 headers + digibyted's chainwork
 
 using dgb::coin::compact_to_target;
 using dgb::coin::target_to_compact;
@@ -424,12 +425,53 @@ TEST(MultiShieldV4Kat, BlockProofIsTheGeometricMeanOfTheFiveAlgos)
 }
 
 // 6. Against digibyted: the proof of each header equals digibyted's
-//    chainwork(h) - chainwork(h - 1) over a window of consecutive headers.
-//    The vectors come from a LAN digibyted (getblockheader <hash> / false,
-//    read-only RPC), not yet captured.
+//    chainwork(h) - chainwork(h - 1) (GetBlockProof), over 240 consecutive
+//    real testnet26 headers (testnet_headers.hpp; the chainwork read from
+//    the LAN testnet26 node). testnet26's V4 params, explicit here (the live
+//    --testnet is another chain and runs own-target credit): the max
+//    timespan 750 * (100 + nMaxAdjustUpV4) / 100 = 810 (v9.26.7
+//    chainparams.cpp testnet), no ODO initialTarget (powLimit), no
+//    min-difficulty blocks; the five active algos from 501. Every header
+//    with a full window below it: its nBits are the V4 next bits too.
+namespace {
+uint32_t tn_le32(const std::string& hex, std::size_t at)
+{
+    uint32_t v = 0;
+    for (int b = 3; b >= 0; --b)
+        v = (v << 8) | static_cast<uint32_t>(std::stoul(hex.substr((at + b) * 2, 2), nullptr, 16));
+    return v;
+}
+} // namespace
+
 TEST(MultiShieldV4Kat, BlockProofMatchesDigibytedChainwork)
 {
-    GTEST_SKIP() << "chainwork vectors from a LAN digibyted are not captured yet";
+    using c2pool::dgb::multialgo_block_proof;
+    const auto& chain = dgb_test::kTestnetChain;
+    const auto& cw = dgb_test::kTestnetChainwork;
+    ASSERT_EQ(chain.size(), 240u);
+    ASSERT_EQ(cw.size(), 241u);
+    ASSERT_EQ(dgb_test::kTestnetChainworkBase + 1, dgb_test::kTestnetChainBase);
+    std::vector<MsHeader> hdr;
+    for (const auto& h : chain)
+        hdr.push_back(MsHeader{static_cast<int32_t>(tn_le32(h, 0)), tn_le32(h, 72), int64_t(tn_le32(h, 68))});
+    MultiShieldV4Params tn26;
+    tn26.max_actual_timespan = 810;
+    tn26.odo_initial_bits = 0x1e0fffffu;
+    int proofs = 0, bits = 0;
+    for (std::size_t i = kMinWindow; i < chain.size(); ++i) {
+        const std::size_t depth = i;   // the parent is chain[i - 1]
+        const auto at = [&hdr, depth](std::size_t k) -> MsHeader { return hdr[depth - 1 - k]; };
+        const auto p = multialgo_block_proof(at, depth, tn26);
+        ASSERT_TRUE(p.has_value()) << i;
+        const auto delta = c2pool::dgb::work_detail::sub(hex256(cw[i + 1].c_str()), hex256(cw[i].c_str()));
+        EXPECT_TRUE(*p == delta) << "GetBlockProof at " << dgb_test::kTestnetChainBase + i;
+        ++proofs;
+        const auto next = multishield_v4_next_bits(at, depth, tn26, dgb_block_algo(hdr[i].n_version));
+        EXPECT_EQ(next, std::optional<uint32_t>(hdr[i].n_bits)) << "V4 at " << dgb_test::kTestnetChainBase + i;
+        ++bits;
+    }
+    EXPECT_EQ(proofs, 179);
+    EXPECT_EQ(bits, 179);
 }
 
 // ── The mainnet checkpoint (dgb_checkpoint.hpp): this fixture's 150 headers ──
