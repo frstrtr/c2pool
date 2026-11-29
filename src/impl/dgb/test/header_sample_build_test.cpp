@@ -123,17 +123,21 @@ TEST(MakeHeaderSample, ScryptHeaderPowHashFilled)
     EXPECT_FALSE(s.pow_hash.is_zero());
 }
 
-// A non-Scrypt header (SHA256D algo bits) is accept-by-continuity in V36; its
-// PoW gate never runs, so make_header_sample leaves pow_hash == 0 rather than
-// computing a scrypt digest nothing reads.
-TEST(MakeHeaderSample, NonScryptHeaderPowHashZero)
+// A non-Scrypt header's pow_hash is its own algo's digest (dgb_pow): for
+// SHA256D the block id; an inactive algo (GROESTL) gets the maximum, which
+// meets no target.
+TEST(MakeHeaderSample, NonScryptHeaderPowHashIsItsAlgosDigest)
 {
     BlockHeaderType h = genesis_header();
     h.m_version = ::dgb::coin::DGB_BLOCK_VERSION_SHA256D;  // 0x0200 algo bits
     ASSERT_FALSE(::dgb::coin::is_scrypt_header(static_cast<int32_t>(h.m_version)));
 
     HeaderSample s = make_header_sample(h);
-    EXPECT_TRUE(s.pow_hash.is_zero());
+    EXPECT_TRUE(s.pow_hash == s.block_hash) << "SHA256D's PoW digest is the block id";
+    h.m_version = ::dgb::coin::DGB_BLOCK_VERSION_GROESTL;
+    HeaderSample g = make_header_sample(h);
+    for (auto l : g.pow_hash.limb)
+        EXPECT_EQ(l, ~uint64_t(0));
 }
 
 } // namespace

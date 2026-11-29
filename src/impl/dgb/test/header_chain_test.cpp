@@ -41,9 +41,15 @@ static constexpr int32_t SHA256D = PRIMARY | DGB_BLOCK_VERSION_SHA256D;
 static constexpr int32_t SKEIN   = PRIMARY | DGB_BLOCK_VERSION_SKEIN;
 static constexpr int32_t UNKNOWN_ALGO = PRIMARY | (10 << 8); // not a known codepoint
 
+// The Scrypt-only chain (HeaderPolicy all_algos=false, no V4 nBits check):
+// the KATs of its semantics (continuity headers work-neutral and unchecked).
+// The all-algos chain is pinned on real headers (DgbAllAlgoHeaders).
+const c2pool::dgb::HeaderPolicy kScryptOnly{false, false};
+
 TEST(HeaderChainValidate, ScryptCreditsWorkContinuityIsNeutral)
 {
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     EXPECT_EQ(hc.validate_and_append({SCRYPT, 1000, 100}),
               IngestResult::VALIDATED_SCRYPT);
     const uint64_t after_one = hc.cumulative_work();
@@ -72,6 +78,7 @@ TEST(HeaderChainValidate, ContinuityHeaderInsideWindowSkippedFromTarget)
     // oldest..newest: S(100) , sha(cheap) , S(100) , S(100)
     // The continuity header sits between two Scrypt samples, INSIDE a window=3.
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     ASSERT_EQ(hc.validate_and_append({SCRYPT,  1000, 100}),    IngestResult::VALIDATED_SCRYPT);
     ASSERT_EQ(hc.validate_and_append({SHA256D, 1075, 999999}), IngestResult::ACCEPTED_CONTINUITY);
     ASSERT_EQ(hc.validate_and_append({SCRYPT,  1150, 100}),    IngestResult::VALIDATED_SCRYPT);
@@ -277,6 +284,7 @@ TEST(DigiShieldRetarget, ConsumesLiveScryptOnlyWindow)
 TEST(HeaderChainValidate, IngestRetargetGateDemotedToNoOpForV36)
 {
     HeaderChain hc(DigiShieldParams{80, 0}, /*retarget_window=*/1);
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
 
     // Seed a lone Scrypt tip.
     ASSERT_EQ(hc.validate_and_append({SCRYPT, 1000, 4096}),
@@ -376,12 +384,15 @@ TEST(HeaderChainValidate, IngestGateRejectsInsufficientScryptPoW)
     EXPECT_EQ(hc.validate_and_append(strong), IngestResult::VALIDATED_SCRYPT);
     EXPECT_EQ(hc.size(), 2u);
 
-    // A continuity (non-Scrypt) header never reaches the PoW check: its
-    // disposition short-circuits to ACCEPT_BY_CONTINUITY even with a huge
-    // pow_hash, confirming the gate is Scrypt-path only.
+    // A non-Scrypt header's PoW is checked too (all algos): a pow_hash above
+    // its target is refused. The Scrypt-only chain appends it by continuity
+    // without the check.
     HeaderSample cont{SHA256D, 1090, 100};
     cont.pow_hash = UINT64_MAX;
-    EXPECT_EQ(hc.validate_and_append(cont), IngestResult::ACCEPTED_CONTINUITY);
+    EXPECT_EQ(hc.validate_and_append(cont), IngestResult::REJECTED);
+    HeaderChain scrypt_only;
+    scrypt_only.set_policy(kScryptOnly);
+    EXPECT_EQ(scrypt_only.validate_and_append(cont), IngestResult::ACCEPTED_CONTINUITY);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +762,7 @@ TEST(HeaderChainMtp, ContinuityTimestampsContributeToMedian)
     // timestamp DOES enter the median window -- DGB Core's GetMedianTimePast
     // walks every block of every algo.
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     ASSERT_EQ(hc.validate_and_append({SCRYPT,  1000, 100}),
               IngestResult::VALIDATED_SCRYPT);
     // Continuity header far in the future: accepted, bypasses MTP.
@@ -773,6 +785,7 @@ TEST(HeaderChainMtp, ContinuityHeaderItselfBypassesMtp)
     // A continuity header with a time AT or BELOW the median is still accepted:
     // the gate is Scrypt-path only.
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     ASSERT_EQ(hc.validate_and_append({SCRYPT, 2000, 100}),
               IngestResult::VALIDATED_SCRYPT);
     EXPECT_EQ(hc.median_time_past(), 2000);
@@ -801,6 +814,7 @@ TEST(HeaderChainBlockHeight, EmptyChainHasNoTipHeight)
 TEST(HeaderChainBlockHeight, EveryAlgoAdvancesHeight)
 {
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     // Scrypt block at height 0.
     ASSERT_EQ(hc.validate_and_append({SCRYPT, 1000, 100}),
               IngestResult::VALIDATED_SCRYPT);
@@ -910,6 +924,7 @@ TEST(HeaderChainTipHash, ContinuityHeaderHashIsTip)
     // tip, so its block_hash (if carried) is the tip hash -- previousblockhash
     // tracks the actual newest block id regardless of algo.
     HeaderChain hc;
+    hc.set_policy(kScryptOnly);   // the Scrypt-only chain these KATs pin
     HeaderSample s1{SCRYPT, 1000, 100};
     s1.block_hash = dgb::coin::u256::from_u64(0xaaaaull);
     ASSERT_EQ(hc.validate_and_append(s1), IngestResult::VALIDATED_SCRYPT);

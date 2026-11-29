@@ -279,6 +279,9 @@ TEST(MultiShieldV4Kat, AllAlgosGolden) {
 //    target instead of 0x1d00ffff (#179).
 TEST(MultiShieldV4Kat, ScryptServedGoldenNotFabricated) {
     c2pool::dgb::HeaderChain chain;   // default-ctor: retarget gate unconfigured
+    // The fixture is the chain from a checkpoint at its first height (every
+    // algo validated; the V4 nBits check runs once its window is full).
+    chain.set_base_height(kFixture[0].height);
     int scrypt_checked = 0;
     int rejected = 0;
 

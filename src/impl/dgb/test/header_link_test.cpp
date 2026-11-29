@@ -50,6 +50,12 @@ using dgb::coin::BlockHeaderType;
 
 namespace {
 
+// These KATs pin the linking and fork logic on synthetic headers (no real
+// PoW, non-Scrypt ones work-neutral): the Scrypt-only chain. The all-algos
+// chain's links and forks are pinned on real headers and in
+// DgbHeaderLinkAllAlgos below.
+const c2pool::dgb::HeaderPolicy kScryptOnly{false, false};
+
 uint256 id_of(const BlockHeaderType& h)
 {
     auto packed = pack(h);
@@ -125,6 +131,7 @@ struct Mixed {
     HeaderChain chain{c2pool::dgb::dgb_live_header_params(false), 0};
     c2pool::dgb::ForkBuffer fork;
     std::vector<HeaderSample> a;
+    Mixed() { chain.set_policy(kScryptOnly); }
 };
 void build_mixed(Mixed& m, int n, int64_t t0 = 1790000000)
 {
@@ -160,6 +167,7 @@ std::vector<HeaderSample> wire_run(const c2pool::dgb::u256& parent, int n, uint3
 TEST(DgbHeaderLink, AppendsOnlyOntoItsParent)
 {
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     c2pool::dgb::ForkBuffer fork;
     const auto a = build(chain, fork, 5);
     // Block 1 (the header on genesis) sits at height 1.
@@ -325,6 +333,7 @@ TEST(DgbHeaderLink, BranchesWithoutMoreScryptWorkNeverMoveTheTip)
         EXPECT_EQ(*m.chain.tip_hash(), m.a[29].block_hash) << "above pow_limit: no work";
         // Without a pow_limit their work is still far below the branch's.
         HeaderChain open;
+        open.set_policy(kScryptOnly);
         c2pool::dgb::ForkBuffer fork;
         for (const auto& h : m.a)
             ASSERT_EQ(ingest_linked(open, fork, h, u_of(dgb_genesis())), LinkResult::APPENDED);
@@ -357,6 +366,7 @@ TEST(DgbHeaderLink, BranchesWithoutMoreScryptWorkNeverMoveTheTip)
     }
     {   // An empty chain takes only the header on genesis.
         HeaderChain chain(c2pool::dgb::dgb_live_header_params(false), 0);
+        chain.set_policy(kScryptOnly);
         dgb::interfaces::Node node;
         c2pool::dgb::HeaderIngestOptions opts;
         opts.genesis = u_of(dgb_genesis());
@@ -438,6 +448,7 @@ TEST(DgbHeaderLink, ANegativeOrOverflowingCompactIsRefused)
     // 0x207fffff with the sign bit dropped; refused all the same.
     const c2pool::dgb::u256 g = u_of(dgb_genesis());
     HeaderChain chain(c2pool::dgb::dgb_live_header_params(/*regtest=*/true), 0);
+    chain.set_policy(kScryptOnly);
     const auto negative = sample(1, g, 1790000000, true, 0x20ffffff);
     EXPECT_EQ(negative.target, c2pool::dgb::compact_to_target(0x207fffff));
     EXPECT_TRUE(chain.header_credit(negative).is_zero());
@@ -467,6 +478,7 @@ TEST(DgbHeaderLink, TheLocatorLeadsWithTheBufferedBranch)
               c2pool::dgb::wire_hash(m.a[9].block_hash));
     // The live ingest shares its fork buffer with the locator (main_dgb).
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     dgb::interfaces::Node node;
     c2pool::dgb::HeaderIngestOptions opts;
     opts.genesis = u_of(dgb_genesis());
@@ -489,6 +501,7 @@ TEST(DgbHeaderLink, TheLocatorLeadsWithTheBufferedBranch)
 TEST(DgbHeaderLink, TheLiveIngestLinksTheBatch)
 {
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     dgb::interfaces::Node node;
     int requests = 0;
     uint32_t published = 0;
@@ -520,6 +533,7 @@ TEST(DgbHeaderLink, TheLocatorHasCoresShape)
     uint256 genesis;
     genesis.SetHex("7497ea1b465eb39f1c8f507bc877078fe016d6fcb6dfad3a64c98dcc6e1e8496");
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     c2pool::dgb::ForkBuffer fork;
     const auto a = run_on(genesis, 40, 1790000000);
     for (const auto& h : a)
@@ -534,6 +548,7 @@ TEST(DgbHeaderLink, TheLocatorHasCoresShape)
     EXPECT_EQ(loc.back(), genesis);
     // An empty chain: genesis alone.
     HeaderChain empty;
+    empty.set_policy(kScryptOnly);
     const auto g = c2pool::dgb::getheaders_locator(empty, genesis);
     ASSERT_EQ(g.size(), 1u);
     EXPECT_EQ(g[0], genesis);
@@ -581,4 +596,52 @@ TEST(DgbHeaderLink, MainDgbSendsTheFullLocatorAndUnknownCommandsAreQuiet)
     EXPECT_NE(node.find("note_unknown_command(rmsg->m_command, rmsg->m_data.size());"), std::string::npos);
     EXPECT_EQ(node.find("LOG_ERROR << \"NodeP2P: \" << ec.what();"), std::string::npos)
         << "an ERROR line per unknown message";
+}
+
+// The all-algos chain (the default policy; V4 nBits off for these synthetic
+// bits): a header of any algo is credited its parent's multi-algo proof, so
+// a branch of SHA256D headers with more work than the tip's moves the tip
+// (the Scrypt-only chain never follows one: DgbHeaderLink above). A fork
+// header's work is taken in the fork's own context (HeaderChain::credit_on).
+TEST(DgbHeaderLinkAllAlgos, ABranchOfAnyAlgoWithMoreWorkIsFollowed)
+{
+    HeaderChain chain(c2pool::dgb::dgb_live_header_params(false), 0);
+    c2pool::dgb::HeaderPolicy policy;
+    policy.v4_bits = false;
+    chain.set_policy(policy);
+    c2pool::dgb::ForkBuffer fork;
+    const int32_t versions[] = {0x20000202, 0x20000002, 0x20000602, 0x20000802, 0x20000e02};
+    const int64_t t0 = 1790000000;
+    std::vector<HeaderSample> a;
+    c2pool::dgb::u256 prev = u_of(dgb_genesis());
+    for (int i = 0; i < 80; ++i) {
+        HeaderSample s = sample(static_cast<uint64_t>(i + 1), prev, t0 + 15 * i, true);
+        s.n_version = versions[i % 5];
+        ASSERT_EQ(ingest_linked(chain, fork, s, u_of(dgb_genesis())), LinkResult::APPENDED) << i;
+        a.push_back(s);
+        prev = s.block_hash;
+    }
+    const auto fork_point = chain.find_index(a[69].block_hash);
+    ASSERT_TRUE(fork_point.has_value());
+    const c2pool::dgb::u256 tail_work = chain.work_after(*fork_point);
+    EXPECT_FALSE(tail_work.is_zero()) << "the tip's 10 headers credit no work";
+    // A branch of SHA256D headers from a[69]: it moves the tip once its work
+    // exceeds the 10 headers above the fork point.
+    prev = a[69].block_hash;
+    int reorged_at = -1;
+    for (int j = 0; j < 15; ++j) {
+        HeaderSample s = sample(static_cast<uint64_t>(1000 + j), prev, t0 + 15 * 70 + 15 * j + 7, false);
+        const LinkResult r = ingest_linked(chain, fork, s, u_of(dgb_genesis()));
+        prev = s.block_hash;
+        if (r == LinkResult::REORGED) {
+            reorged_at = j;
+            break;
+        }
+        EXPECT_EQ(r, LinkResult::BUFFERED) << j;
+    }
+    EXPECT_GE(reorged_at, 9) << "the branch moved the tip with less work";
+    ASSERT_GE(reorged_at, 0) << "a branch of SHA256D headers with more work was not followed";
+    EXPECT_TRUE(*chain.tip_hash() == prev);
+    EXPECT_TRUE(tail_work < chain.work_after(*chain.find_index(a[69].block_hash)))
+        << "the branch the tip follows has no more work";
 }
