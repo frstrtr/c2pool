@@ -39,6 +39,37 @@ struct ShareReplyData
     std::vector<chain::RawShare> m_raw_items;
 };
 
+// Subversion capability token: "this node keeps a live link on a duplicate
+// nonce". Appended to the version subversion at send time.
+inline constexpr const char* DUPKEEP_TOKEN = "dupkeep:1/";
+
+// The endpoint (IP of `conn`, `port`) typed by its address family, so an IPv6
+// peer is an IPv6 NetService.
+inline NetService listen_endpoint(const NetService& conn, uint16_t port)
+{
+    boost::system::error_code ec;
+    const auto ip = boost::asio::ip::make_address(conn.address(), ec);
+    if (ec) return NetService(conn.address(), port);
+    return NetService(ip, port);
+}
+
+// Same IP (v4-mapped collapsed, any spelling) and same port; a name that does
+// not parse as an IP compares as text.
+inline bool same_endpoint(const NetService& a, const NetService& b)
+{
+    if (a.port() != b.port()) return false;
+    boost::system::error_code ea, eb;
+    auto ia = boost::asio::ip::make_address(a.address(), ea);
+    auto ib = boost::asio::ip::make_address(b.address(), eb);
+    if (ea || eb) return a.address() == b.address();
+    auto norm = [](boost::asio::ip::address x) {
+        if (x.is_v6() && x.to_v6().is_v4_mapped())
+            return boost::asio::ip::address(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, x.to_v6()));
+        return x;
+    };
+    return norm(ia) == norm(ib);
+}
+
 class NodeImpl : public ::pool::SharechainNode<bip110::pool::Config, bip110::pool::ShareChain, bip110::pool::Peer>
 {
 
@@ -790,6 +821,15 @@ protected:
     // True when a handshaken peer listens on `addr` (Peer::m_listen_addr): we
     // are already linked to that node, in either direction.
     bool linked_to_listen_addr(const NetService& addr) const;
+    // Called for each dial try_connect_peers makes (a KAT counts them).
+    virtual void on_dial_attempt(const NetService& /*addr*/) {}
+    // true: advertise DUPKEEP_TOKEN and keep a live link on a duplicate nonce.
+    // false: the accept-newest policy of earlier versions, no token (a switch
+    // for mixed-version tests and a kill switch).
+    bool m_dupkeep_enabled = true;
+    // A duplicate-nonce old link is stale once quiet this long: the same
+    // silence after which the peer timeout reaps it (DUP_STALE_AFTER).
+    std::chrono::seconds dup_stale_after() const { return std::chrono::seconds(PEER_TIMEOUT_TIME); }
 
     // Peer banning: maps address → ban expiry time
 

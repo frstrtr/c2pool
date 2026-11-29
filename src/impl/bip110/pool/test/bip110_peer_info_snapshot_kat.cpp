@@ -30,12 +30,18 @@
 //   (e) the node holding the link inbound dials the other's listen port
 //       anyway (the duplicate behind the live swap): on a live link both sides
 //       keep one link, the one dialed by the lower nonce, and it stays (e1);
-//       an old link quiet past PING_DELAY + 15 s is replaced by the new one (e2).
+//       an old link quiet past DUP_STALE_AFTER is replaced by the new one (e2).
 //   (f) a live link dialed by the higher nonce and a duplicate of the lower
 //       node's nonce from another IP: dropped, the live link stays.
 //   (g) a half-open old link (far side silent, no FIN): the peer's redials are
 //       dropped while it is fresh, the next one is accepted once it is quiet
-//       past PING_DELAY + 15 s; one link afterwards, no later swap.
+//       past DUP_STALE_AFTER (the peer timeout); one link afterwards, no later swap.
+//   (d') once linked, neither node dials the other's listen address again.
+//   (e3) the keep-newcomer arm: H's live outbound, then L (lower nonce) dials
+//       H from the same IP: both sides move to L's connection.
+//   (m) mixed versions: a tokenless peer gets accept-newest; a tokenless
+//       duplicate against a token link is dropped; new Y and old X swap with
+//       no gap. (a2) only the first addrme sets the listen address.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -213,6 +219,21 @@ struct LinkNode : public bip110::pool::Node
         this->m_pending_outbound.insert(a);
         this->core::Client::connect(a);
     }
+    // Dials try_connect_peers made, per target (counted on the IO thread).
+    std::map<std::string, int> dials;
+    void on_dial_attempt(const NetService& a) override { ++dials[a.to_string()]; }
+    int dials_to(const NetService& a) const
+    {
+        auto it = dials.find(a.to_string());
+        return it == dials.end() ? 0 : it->second;
+    }
+    void set_dupkeep(bool on) { this->m_dupkeep_enabled = on; }
+    std::string listen_of(uint64_t nonce) const
+    {
+        auto it = this->m_peers.find(nonce);
+        if (it == this->m_peers.end() || !it->second || !it->second->m_listen_addr) return {};
+        return it->second->m_listen_addr->to_string();
+    }
     // Make the connection carrying `nonce` look quiet for `s`.
     void quiet_for(uint64_t nonce, std::chrono::seconds s)
     {
@@ -252,6 +273,32 @@ struct PrefixCommunicator : public core::ICommunicator
     void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
     const std::vector<std::byte>& get_prefix() const override { return prefix; }
 };
+
+// A raw connection to 127.0.0.1:port (from src_ip when given), speaking the wire
+// through `comm`. local_port receives its source port. Call from the main thread.
+std::shared_ptr<core::Socket> raw_connect(boost::asio::io_context& ioc, PrefixCommunicator& comm, uint16_t port,
+                                          const char* src_ip = nullptr, uint16_t* local_port = nullptr)
+{
+    auto raw = std::make_unique<tcp::socket>(ioc);
+    boost::system::error_code ec;
+    raw->open(tcp::v4(), ec);
+    if (!ec && src_ip) raw->bind(tcp::endpoint(boost::asio::ip::make_address(src_ip), 0), ec);
+    if (!ec) raw->connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port), ec);
+    if (ec) return nullptr;
+    if (local_port) *local_port = raw->local_endpoint().port();
+    return std::make_shared<core::Socket>(std::move(raw), core::outgoing, &comm,
+                                          std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+}
+
+// A version claiming `nonce`, sent on a raw connection (run on the IO thread).
+void raw_version(const std::shared_ptr<core::Socket>& sock, uint16_t port_to, uint64_t nonce,
+                 const std::string& subver)
+{
+    sock->write(bip110::pool::message_version::make_raw(
+        bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION, 1,
+        addr_t{1, NetService("127.0.0.1", port_to)}, addr_t{1, NetService("0.0.0.0", 9337)},
+        nonce, subver, 1, uint256()));
+}
 
 std::string link_of(const std::map<uint64_t, std::string>& m, uint64_t nonce)
 {
@@ -394,12 +441,18 @@ int main()
         // 24 samples, 0.5 s apart (12 dial cycles per node).
         std::string a_prev, b_prev;
         int first = -1, a_changes = 0, b_changes = 0;
+        int a_dials0 = 0, b_dials0 = 0;   // dials to the other's listen address when the link formed
+        const NetService lB("127.0.0.1", pB), lA("127.0.0.1", pA);
         for (int i = 0; i < 24; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             const auto la = on_io(lioc, [&] { return A->links(); });
             const auto lb = on_io(lioc, [&] { return B->links(); });
             const std::string a_now = link_of(la, nB), b_now = link_of(lb, nA);
-            if (first < 0 && !a_now.empty() && !b_now.empty()) first = i;
+            if (first < 0 && !a_now.empty() && !b_now.empty()) {
+                first = i;
+                a_dials0 = on_io(lioc, [&] { return A->dials_to(lB); });
+                b_dials0 = on_io(lioc, [&] { return B->dials_to(lA); });
+            }
             if (first >= 0 && i > first) {
                 if (a_now != a_prev) ++a_changes;
                 if (b_now != b_prev) ++b_changes;
@@ -412,6 +465,14 @@ int main()
         expect_true("[d] the two nodes link within 3 s", first >= 0 && first <= 5);
         expect_true("[d] A keeps one link to B across 12 dial cycles (no swap)", first >= 0 && a_changes == 0);
         expect_true("[d] B keeps one link to A across 12 dial cycles (no swap)", first >= 0 && b_changes == 0);
+        {
+            const int a_more = on_io(lioc, [&] { return A->dials_to(lB); }) - a_dials0;
+            const int b_more = on_io(lioc, [&] { return B->dials_to(lA); }) - b_dials0;
+            std::printf("  [info] (d') dials to the other's listen address after the link formed: A=%d B=%d\n",
+                        a_more, b_more);
+            expect_true("[d'] once linked, neither node dials the other's listen address again",
+                        first >= 0 && a_more == 0 && b_more == 0);
+        }
         expect_true("[d] each node holds exactly one handshaken peer",
                     on_io(lioc, [&] { return A->links().size(); }) == 1 &&
                     on_io(lioc, [&] { return B->links().size(); }) == 1);
@@ -468,7 +529,7 @@ int main()
             expect_true("[e1] no further swap on the next dial cycles", a1b == a1 && b1b == b1);
         }
 
-        // (e2) QUIET old link (past PING_DELAY + 15 s on both sides) + the same
+        // (e2) QUIET old link (past DUP_STALE_AFTER, the 100 s peer timeout, on both sides) + the same
         //      duplicate: both sides drop the old connection and settle on one
         //      new link. (If a dial tick lands before the new inbound peer's
         //      addrme, one more dial follows and the tie-break keeps the
@@ -573,6 +634,19 @@ int main()
             expect_true("[f] L keeps the live link to H", link_of(ll, nH) == l0 && ll.size() == 1);
             expect_true("[f] H dropped the connection from 127.0.0.2",
                         on_io(fioc, [&] { return H->connection_count(); }) == 1);
+
+            // (e3) KEEP-NEWCOMER arm, deterministic: the live link is H's
+            //      outbound (H has the higher nonce); L now dials H from the same
+            //      IP: opposite directions, so both sides move to L's connection.
+            on_io(fioc, [&] { L->dial(NetService("127.0.0.1", pH)); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            const auto lh3 = on_io(fioc, [&] { return H->links(); });
+            const auto ll3 = on_io(fioc, [&] { return L->links(); });
+            const std::string h3 = link_of(lh3, nL), l3 = link_of(ll3, nH);
+            std::printf("  [info] (e3) after L dials H: H->L via %s, L->H via %s\n", h3.c_str(), l3.c_str());
+            expect_true("[e3] both sides move to the connection L (lower nonce) dialed",
+                        l3 == NetService("127.0.0.1", pH).to_string() && !h3.empty() && h3 != h0
+                        && lh3.size() == 1 && ll3.size() == 1);
         }
 
         on_io(fioc, [&] { C->shutdown(); D->shutdown(); return 0; });
@@ -583,7 +657,7 @@ int main()
     // (g) HALF-OPEN old link: Q holds a link for P's nonce whose far side went
     //     silent without a FIN (a raw connection that sends P's version once,
     //     then nothing). The real P's dial loop (1 s) redials Q: dropped while
-    //     that link heard something within PING_DELAY + 15 s; once it is quiet
+    //     that link heard something within DUP_STALE_AFTER; once it is quiet
     //     past that, the next redial is accepted within one dial cycle: one
     //     link, no later swap.
     {
@@ -650,7 +724,10 @@ int main()
                             q1 == q0 && lp.count(nQ) == 0);
             }
 
-            // The old link goes quiet past PING_DELAY + 15 s: the next redial is accepted.
+            // The old link goes quiet for 200 s, past DUP_STALE_AFTER (the 100 s peer
+            // timeout): it is closed by the timeout or by the stale arm, whichever
+            // fires first (here the stale arm: the timer runs on real time). The
+            // assertion is one link, with no later swap.
             on_io(gioc, [&] { Q->quiet_for(nP, std::chrono::seconds(200)); return 0; });
             std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // <= one dial cycle + handshake
             const auto lq = on_io(gioc, [&] { return Q->links(); });
@@ -668,6 +745,130 @@ int main()
 
         on_io(gioc, [&] { Q->shutdown(); P->shutdown(); return 0; });
         gioc.stop();
+        io.join();
+    }
+
+    // (m) MIXED VERSIONS. (m1) Two tokenless connections with one nonce (a peer
+    //     of an earlier version, which accepts the newest): Y accepts the newest
+    //     too. A tokenless duplicate against a token-advertising live link is
+    //     dropped. (m2) new Y holds an outbound link to old X (dupkeep off);
+    //     X then dials Y: both end on X's connection, and neither side's
+    //     link count is ever 0 across the swap.
+    // (a2) FORWARDED addrme: only the first addrme on a connection sets the
+    //     peer's listen address.
+    {
+        const uint16_t p1 = free_port(), p2 = free_port();
+        const auto dir1 = tmp / "node_y", dir2 = tmp / "node_x";
+        std::filesystem::create_directories(dir1, ec);
+        std::filesystem::create_directories(dir2, ec);
+        boost::asio::io_context mioc;
+        auto work = boost::asio::make_work_guard(mioc);
+        core::filesystem::set_data_dir(dir1);
+        Config cfg1;
+        auto N1 = std::make_shared<LinkNode>(&mioc, &cfg1);
+        core::filesystem::set_data_dir(dir2);
+        Config cfg2;
+        auto N2 = std::make_shared<LinkNode>(&mioc, &cfg2);
+        // Y (the rules) gets the LOWER nonce: without the token gating, Y's
+        // tie-break would then keep its own outbound while old X closes it,
+        // the case that left both sides without a link.
+        const bool n1_low = N1->own_nonce() < N2->own_nonce();
+        auto Y = n1_low ? N1 : N2;
+        auto X = n1_low ? N2 : N1;
+        const uint16_t pY = n1_low ? p1 : p2, pX = n1_low ? p2 : p1;
+        Config& cfgY = n1_low ? cfg1 : cfg2;
+        for (const auto& n : {Y, X}) {
+            n->set_lifetime(n);
+            n->set_target_outbound_peers(0);
+            n->set_seed_escalation_enabled(false);
+        }
+        X->set_dupkeep(false);   // X: an earlier version (accept-newest, no token)
+        Y->core::Server::listen(pY);
+        X->core::Server::listen(pX);
+        std::thread io([&] { mioc.run(); });
+        PrefixCommunicator comm(cfgY.m_pool.m_prefix);
+        std::vector<std::shared_ptr<core::Socket>> keep;   // raw sockets outlive the IO thread
+        const std::string tokenless = "/c2pool:0.1/";
+        const std::string with_token = std::string("/c2pool:0.1/") + bip110::pool::DUPKEEP_TOKEN;
+
+        // (m1a) tokenless X1 then tokenless X2, same nonce: Y takes X2.
+        {
+            const uint64_t nZ = 0x1111222233334444ULL;
+            uint16_t lp1 = 0, lp2 = 0;
+            auto z1 = raw_connect(mioc, comm, pY, nullptr, &lp1);
+            keep.push_back(z1);
+            on_io(mioc, [&] { if (!z1) return 0; z1->init(); raw_version(z1, pY, nZ, tokenless); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            auto z2 = raw_connect(mioc, comm, pY, nullptr, &lp2);
+            keep.push_back(z2);
+            on_io(mioc, [&] { if (!z2) return 0; z2->init(); raw_version(z2, pY, nZ, tokenless); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string yz = link_of(on_io(mioc, [&] { return Y->links(); }), nZ);
+            std::printf("  [info] (m1a) tokenless duplicate: Y->Z via %s (first :%u, second :%u)\n",
+                        yz.c_str(), lp1, lp2);
+            expect_true("[m1a] tokenless peer: Y accepts the newest connection",
+                        yz == NetService("127.0.0.1", lp2).to_string());
+        }
+        // (m1b) X3 WITH the token, then a tokenless X4 with the same nonce: X4 dropped.
+        {
+            const uint64_t nW = 0x5555666677778888ULL;
+            uint16_t lp3 = 0, lp4 = 0;
+            auto w1 = raw_connect(mioc, comm, pY, nullptr, &lp3);
+            keep.push_back(w1);
+            on_io(mioc, [&] { if (!w1) return 0; w1->init(); raw_version(w1, pY, nW, with_token); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            auto w2 = raw_connect(mioc, comm, pY, nullptr, &lp4);
+            keep.push_back(w2);
+            on_io(mioc, [&] { if (!w2) return 0; w2->init(); raw_version(w2, pY, nW, tokenless); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string yw = link_of(on_io(mioc, [&] { return Y->links(); }), nW);
+            expect_true("[m1b] tokenless duplicate against a token link: dropped, the live link stays",
+                        yw == NetService("127.0.0.1", lp3).to_string());
+        }
+        // (a2) version + its own addrme(1111) + a forwarded addrme(2222).
+        {
+            const uint64_t nR = 0x9999aaaabbbbccccULL;
+            auto r = raw_connect(mioc, comm, pY);
+            keep.push_back(r);
+            on_io(mioc, [&] {
+                if (!r) return 0;
+                r->init();
+                raw_version(r, pY, nR, with_token);
+                r->write(bip110::pool::message_addrme::make_raw(1111));
+                r->write(bip110::pool::message_addrme::make_raw(2222));
+                return 0;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string la = on_io(mioc, [&] { return Y->listen_of(nR); });
+            std::printf("  [info] (a2) listen address after addrme 1111 then 2222: %s\n", la.c_str());
+            expect_true("[a2] the first addrme sets the listen address; a forwarded one does not",
+                        la == NetService("127.0.0.1", 1111).to_string());
+        }
+        // (m2) Y dials X (Y outbound), then X dials Y: no gap, both on X's connection.
+        {
+            const uint64_t nY = Y->own_nonce(), nX = X->own_nonce();
+            on_io(mioc, [&] { Y->dial(NetService("127.0.0.1", pX)); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            const std::string y0 = link_of(on_io(mioc, [&] { return Y->links(); }), nX);
+            expect_true("[m2] Y holds the outbound link to X", y0 == NetService("127.0.0.1", pX).to_string());
+            on_io(mioc, [&] { X->dial(NetService("127.0.0.1", pY)); return 0; });
+            int gaps = 0;
+            for (int i = 0; i < 200; ++i) {   // 2 s, every 10 ms
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const bool y_has = on_io(mioc, [&] { return Y->links().count(nX) == 1; });
+                const bool x_has = on_io(mioc, [&] { return X->links().count(nY) == 1; });
+                if (!y_has || !x_has) ++gaps;
+            }
+            const std::string y1 = link_of(on_io(mioc, [&] { return Y->links(); }), nX);
+            const std::string x1 = link_of(on_io(mioc, [&] { return X->links(); }), nY);
+            std::printf("  [info] (m2) after old X dials new Y: Y->X via %s, X->Y via %s, samples without a link: %d\n",
+                        y1.c_str(), x1.c_str(), gaps);
+            expect_true("[m2] the link is never down across the swap", gaps == 0);
+            expect_true("[m2] both end on X's connection",
+                        x1 == NetService("127.0.0.1", pY).to_string() && !y1.empty() && y1 != y0);
+        }
+        on_io(mioc, [&] { Y->shutdown(); X->shutdown(); return 0; });
+        mioc.stop();
         io.join();
     }
 

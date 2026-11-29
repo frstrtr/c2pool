@@ -56,8 +56,11 @@ void Actual::HANDLER(addrme)
 {
     // The port the peer listens on (p2pool sendAdvertisement): with its IP,
     // where the dialer would reach it (try_connect_peers skips that address).
-    if (msg->m_port != 0)
-        peer->m_listen_addr = NetService{peer->addr().address(), msg->m_port};
+    // Only the FIRST addrme is the peer's own (it is sent once, at the
+    // handshake); a later one is a forwarded advertisement of another node.
+    if (!peer->m_addrme_seen && msg->m_port != 0)
+        peer->m_listen_addr = listen_endpoint(peer->addr(), msg->m_port);
+    peer->m_addrme_seen = true;
 
     if (peer->addr().address() == "127.0.0.1")
     {
