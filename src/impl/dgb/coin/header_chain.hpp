@@ -650,7 +650,9 @@ public:
     {
         MultiShieldV4Params p;
         p.odo_absent_known = m_base_height <= m_policy.all_algos_from_height;
-        p.absent_known = m_base_height == 0;
+        // From genesis, or from block 1 (the ingest's genesis sync): only a
+        // Scrypt block (genesis) can sit below a base-1 window.
+        p.absent_known = m_base_height <= 1;
         return p;
     }
 

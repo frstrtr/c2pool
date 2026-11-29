@@ -91,8 +91,11 @@ struct MultiShieldV4Params {
 
 // A window depth from which an algo absent from it has Core's V4 next target
 // at PowLimit: the target is eased x104/100 once per block of the absence
-// (pow.cpp nAdjustments < 0, capped at PowLimit), so from any target of at
-// least 2^32 PowLimit (2^236) is reached within about 3,600 blocks.
+// (pow.cpp nAdjustments < 0, capped at PowLimit). That grows a target b only
+// while floor(1.04 b) > b, b >= 25; from any prev-algo target of at least
+// 28 (after the global x690..870/750 factor) PowLimit (2^236) is reached
+// within 4,103 blocks (mainnet's hardest, about 2^194: 742). Core-equal
+// for such targets, i.e. every real one.
 inline constexpr std::size_t kMultiShieldEasedDepth = 8192;
 
 // DigiByte Core InitialDifficulty(params, algo) (pow.cpp): the next bits
