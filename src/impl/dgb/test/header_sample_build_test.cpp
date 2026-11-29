@@ -137,3 +137,142 @@ TEST(MakeHeaderSample, NonScryptHeaderPowHashZero)
 }
 
 } // namespace
+// ── Every algo's PoW and the multi-algo work, on real DigiByte headers ──────
+// 240 consecutive testnet headers (testnet_headers.hpp) through the live
+// sample builder (dgb_pow digests, testnet's 1-day Odo key) and the default
+// all-algos HeaderPolicy; testnet's min-difficulty rules are not ported, so
+// the V4 nBits check is off as main_dgb runs testnet.
+#include "testnet_headers.hpp"
+
+#include <btclibs/util/strencodings.h>
+
+namespace {
+
+BlockHeaderType testnet_header(std::size_t i)
+{
+    const std::string& hex = i < dgb_test::kTestnetChain.size() ? dgb_test::kTestnetChain[i] : dgb_test::kTestnetGroestl;
+    PackStream ps(ParseHex(hex));
+    BlockHeaderType h;
+    ps >> h;
+    return h;
+}
+
+c2pool::dgb::HeaderChain testnet_chain()
+{
+    c2pool::dgb::HeaderChain chain;
+    c2pool::dgb::HeaderPolicy p;
+    p.v4_bits = false;
+    chain.set_policy(p);
+    chain.set_base_height(dgb_test::kTestnetChainBase);
+    return chain;
+}
+
+HeaderSample testnet_sample(const BlockHeaderType& h, uint32_t interval = ::dgb::coin::kOdoShapechangeTestnet)
+{
+    return make_header_sample(h, interval);
+}
+
+} // namespace
+
+TEST(DgbAllAlgoHeaders, RealHeadersOfEveryAlgoAreValidatedAndCredited)
+{
+    auto chain = testnet_chain();
+    int per_algo[8] = {};
+    std::vector<HeaderSample> appended;
+    for (std::size_t i = 0; i < dgb_test::kTestnetChain.size(); ++i) {
+        const HeaderSample s = testnet_sample(testnet_header(i));
+        const auto algo = ::dgb::coin::dgb_block_algo(s.n_version);
+        const auto r = chain.validate_and_append(s);
+        ASSERT_EQ(r, algo == ::dgb::coin::DgbAlgo::SCRYPT ? c2pool::dgb::IngestResult::VALIDATED_SCRYPT
+                                                           : c2pool::dgb::IngestResult::VALIDATED)
+            << "header " << i << " algo " << static_cast<int>(algo);
+        ++per_algo[static_cast<int>(algo)];
+        if (i == 0) {
+            appended.push_back(s);
+            continue;
+        }
+        // Its credit: the multi-algo proof for its parent once that window is
+        // full, else its own target's work; never zero.
+        const ::dgb::coin::u256 credit = chain.work_after(chain.size() - 2);
+        EXPECT_FALSE(credit.is_zero()) << "header " << i << " credits no work";
+        if (appended.size() >= 61) {
+            const std::size_t depth = appended.size();
+            const auto at = [&appended, depth](std::size_t k) -> ::dgb::coin::MsHeader {
+                const HeaderSample& p = appended[depth - 1 - k];
+                return ::dgb::coin::MsHeader{p.n_version, p.n_bits, p.n_time};
+            };
+            const auto proof = c2pool::dgb::multialgo_block_proof(at, depth, ::dgb::coin::MultiShieldV4Params{});
+            ASSERT_TRUE(proof.has_value()) << i;
+            EXPECT_TRUE(credit == *proof) << "header " << i << " is not credited its parent's multi-algo proof";
+        } else {
+            EXPECT_TRUE(credit == c2pool::dgb::header_work(s.target)) << "header " << i << " in the window fill";
+        }
+        appended.push_back(s);
+    }
+    EXPECT_EQ(chain.size(), dgb_test::kTestnetChain.size());
+    for (auto a : {::dgb::coin::DgbAlgo::SHA256D, ::dgb::coin::DgbAlgo::SCRYPT, ::dgb::coin::DgbAlgo::SKEIN,
+                   ::dgb::coin::DgbAlgo::QUBIT, ::dgb::coin::DgbAlgo::ODO})
+        EXPECT_GT(per_algo[static_cast<int>(a)], 10) << static_cast<int>(a);
+    EXPECT_TRUE(*chain.tip_hash() == appended.back().block_hash);
+}
+
+TEST(DgbAllAlgoHeaders, AHeaderFailingItsPowOrOfAnInactiveAlgoIsRefusedAlone)
+{
+    auto chain = testnet_chain();
+    for (std::size_t i = 0; i < 100; ++i)
+        ASSERT_NE(chain.validate_and_append(testnet_sample(testnet_header(i))), c2pool::dgb::IngestResult::REJECTED) << i;
+    const auto tip = *chain.tip_hash();
+    const std::size_t size = chain.size();
+    // The next header with its nonce changed, for each non-Scrypt algo: its
+    // digest no longer meets its nBits.
+    BlockHeaderType next = testnet_header(100);
+    BlockHeaderType tampered = next;
+    tampered.m_nonce ^= 1;
+    EXPECT_EQ(chain.validate_and_append(testnet_sample(tampered)), c2pool::dgb::IngestResult::REJECTED)
+        << "a header whose PoW does not meet its nBits was taken";
+    EXPECT_EQ(chain.size(), size);
+    EXPECT_TRUE(*chain.tip_hash() == tip);
+    // An Odo header under another network's key (mainnet's 10 days) fails too.
+    // (one whose 1-day and 10-day keys differ)
+    const auto keys_differ = [](const BlockHeaderType& h) {
+        return ::dgb::coin::odo_key(h.m_timestamp, ::dgb::coin::kOdoShapechangeTestnet)
+            != ::dgb::coin::odo_key(h.m_timestamp, ::dgb::coin::kOdoShapechangeMainnet);
+    };
+    std::size_t odo = 100;
+    while (odo < dgb_test::kTestnetChain.size()
+           && (::dgb::coin::dgb_block_algo(static_cast<int32_t>(testnet_header(odo).m_version)) != ::dgb::coin::DgbAlgo::ODO
+               || !keys_differ(testnet_header(odo))))
+        ++odo;
+    ASSERT_LT(odo, dgb_test::kTestnetChain.size());
+    EXPECT_FALSE(chain.pow_ok(testnet_sample(testnet_header(odo), ::dgb::coin::kOdoShapechangeMainnet)))
+        << "an Odo header met its nBits under another key";
+    EXPECT_TRUE(chain.pow_ok(testnet_sample(testnet_header(odo))));
+    // GROESTL (inactive since the Odo fork): refused.
+    const HeaderSample g = testnet_sample(testnet_header(dgb_test::kTestnetChain.size()));
+    ASSERT_EQ(::dgb::coin::dgb_block_algo(g.n_version), ::dgb::coin::DgbAlgo::GROESTL);
+    EXPECT_FALSE(chain.pow_ok(g));
+    EXPECT_EQ(chain.disposition(g.n_version), ::dgb::coin::HeaderDisposition::REJECT);
+    // The untampered header still appends: one refusal leaves the rest.
+    EXPECT_NE(chain.validate_and_append(testnet_sample(next)), c2pool::dgb::IngestResult::REJECTED);
+    EXPECT_EQ(chain.size(), size + 1);
+}
+
+// HeaderPolicy{all_algos=false}: the earlier Scrypt-only chain, other algos
+// appended work-neutral (synthetic test chains).
+TEST(DgbAllAlgoHeaders, TheScryptOnlyPolicyKeepsTheEarlierChain)
+{
+    c2pool::dgb::HeaderChain chain;
+    c2pool::dgb::HeaderPolicy p;
+    p.all_algos = false;
+    p.v4_bits = false;
+    chain.set_policy(p);
+    chain.set_base_height(dgb_test::kTestnetChainBase);
+    for (std::size_t i = 0; i < 20; ++i) {
+        const HeaderSample s = testnet_sample(testnet_header(i));
+        const bool scrypt = ::dgb::coin::is_scrypt_header(s.n_version);
+        const auto r = chain.validate_and_append(s);
+        EXPECT_EQ(r, scrypt ? c2pool::dgb::IngestResult::VALIDATED_SCRYPT : c2pool::dgb::IngestResult::ACCEPTED_CONTINUITY);
+        if (i > 0 && !scrypt)
+            EXPECT_TRUE(chain.work_after(chain.size() - 2).is_zero()) << "a non-Scrypt header credited work";
+    }
+}
