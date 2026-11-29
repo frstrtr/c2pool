@@ -624,6 +624,13 @@ struct NMCChainParams {
     //   sentinel); live cross-check vs .140 namecoind deferred to PE item4 soak.
     int32_t aux_chain_id{static_cast<int32_t>(NMC_AUXPOW_CHAIN_ID)};                // = 0x0001; namecoin-core@6697dba src/kernel/chainparams.cpp:179/345/620/725
 
+    // segwit_height: consensus.SegwitHeight, from namecoin-core
+    // src/kernel/chainparams.cpp (mainnet 475000, testnet 232000, regtest 0).
+    // At and after it a block template activates the segwit rule, and its
+    // coinbase carries the witness commitment. -1 (unset): never.
+    int32_t segwit_height{-1};
+    bool is_segwit_active(int32_t height) const { return segwit_height >= 0 && height >= segwit_height; }
+
     int64_t difficulty_adjustment_interval() const {
         return target_timespan / target_spacing;
     }
@@ -664,6 +671,7 @@ struct NMCChainParams {
         // (src/kernel/chainparams.cpp). AuxPoW MAY appear at/after height 19200;
         // chain_id stays 1 (field default, nAuxpowChainId = 0x0001).
         p.auxpow_activation_height = 19200;
+        p.segwit_height = 475000;   // CMainParams consensus.SegwitHeight
         return p;
     }
 
@@ -692,6 +700,7 @@ struct NMCChainParams {
         // (fStrictChainId=false). AuxPoW is active from genesis on testnet, so
         // is_auxpow_active(0) must be true.
         p.auxpow_activation_height = 0;
+        p.segwit_height = 232000;   // CTestNetParams consensus.SegwitHeight
         return p;
     }
 
@@ -756,6 +765,7 @@ struct NMCChainParams {
         p.genesis_hash.SetHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
         p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
         p.auxpow_activation_height = 0;
+        p.segwit_height = 0;        // CRegTestParams consensus.SegwitHeight
         return p;
     }
 

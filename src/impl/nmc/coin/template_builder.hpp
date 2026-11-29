@@ -181,7 +181,7 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 ///   curtime           - current wall-clock timestamp
 ///   coinbasevalue     - miner subsidy + included fees in satoshis
 ///   transactions      - array with "data" (hex) and "txid" per tx
-///   rules             - ["segwit"]
+///   rules             - ["segwit"] from the params' segwit height, else []
 ///   coinbaseflags     - "" (empty)
 ///   sigoplimit        - 80000
 ///   sizelimit         - 4000000
@@ -330,8 +330,12 @@ public:
         data["curtime"]           = static_cast<int64_t>(now_ts);
         data["coinbasevalue"]     = static_cast<int64_t>(coinbasevalue);
         data["transactions"]      = std::move(tx_array);
-        // Namecoin shares Bitcoin's rule set (segwit; no MWEB).
-        data["rules"]             = nlohmann::json::array({"segwit"});
+        // The segwit rule from its activation height (the params'
+        // SegwitHeight), as getblocktemplate names it; the merged-mining
+        // manager then commits the witness (aux_witness_commitment). No MWEB.
+        data["rules"]             = chain.params().is_segwit_active(static_cast<int32_t>(next_h))
+                                        ? nlohmann::json::array({"segwit"})
+                                        : nlohmann::json::array();
         data["coinbaseflags"]     = "";
         data["sigoplimit"]        = 80000;
         data["sizelimit"]         = 4'000'000;

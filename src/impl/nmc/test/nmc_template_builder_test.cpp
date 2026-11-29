@@ -194,7 +194,8 @@ TEST(NmcTemplateBuild, SeededChainYieldsWorkData)
     // chain id 1 from bit 16, no AuxPoW flag (the aux header gets it), and
     // not the tip's version (the seeded tip is version 1).
     EXPECT_EQ(static_cast<uint32_t>(d.at("version").get<int>()), 0x00010004u);
-    EXPECT_EQ(d.at("rules"), nlohmann::json::array({"segwit"}));
+    // Height 2 is below the mainnet SegwitHeight (475000): no segwit rule.
+    EXPECT_EQ(d.at("rules"), nlohmann::json::array());
 }
 
 TEST(NmcTemplateBuild, StaleTipReportsNotSynced)
