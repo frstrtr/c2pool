@@ -26,6 +26,7 @@
 // moves); this file + rpc.cpp are additive coin-layer source on master.
 // ---------------------------------------------------------------------------
 
+#include <mutex>
 #include "block.hpp"
 #include "rpc_data.hpp"
 #include "node_interface.hpp"
@@ -78,6 +79,16 @@ private:
     std::string m_userpass;
     bool m_connected = false;
     std::unique_ptr<core::Timer> m_reconnect_timer;
+
+    // One request at a time on the one HTTP stream. Two threads call this
+    // connection: the IO thread (the stratum submitblock, the GBT tip, the
+    // block-verify getblockheader) and the sharechain compute thread, under
+    // the tracker lock, when a share is a block (won_block_dispatch
+    // submit_block_hex, then record_found_block's getblockheader). Held
+    // across a request's write and read and across every use of m_stream /
+    // m_http_request / m_connected; recursive because the connect check and
+    // a failed request's reconnect send from inside it.
+    std::recursive_mutex m_io_mutex;
 
     std::string Send(const std::string &request) override;
     nlohmann::json CallAPIMethod(const std::string& method, const jsonrpccxx::positional_parameter& params = {});
