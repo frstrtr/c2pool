@@ -35,6 +35,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
         merged_spec_test.cpp
+        nmc_aux_block_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
@@ -77,6 +78,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target rather than a new add_executable -- a new one would
     # silently report "Not Run" (see merged PR #868).
     target_link_libraries(btc_share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage btc_coin btc_stratum btclibs pool sharechain ${SECP256K1_LIBRARIES})  # OBJECT-lib SCC direct-naming (#22/#39), btc twin
+    # nmc_aux_block_test.cpp: the embedded NMC template + AuxChainEmbedded
+    # under the BTC work source (nmc_coin: the out-of-line Transaction ctors).
+    target_link_libraries(btc_share_test PRIVATE nmc_coin)
 
     # legacy_addrme_self_probe_test.cpp (#1716, sibling half of #882): drives the
     # REAL btc::Legacy / btc::Actual addrme handlers over a REAL loopback socket.

@@ -174,7 +174,7 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 /// modification.
 ///
 /// JSON fields produced:
-///   version           - derived from chain tip (BIP9 base 0x20000000 + signaling bits)
+///   version           - base version 4 | aux chain id << 16 (no AuxPoW flag)
 ///   previousblockhash - SHA256d hex of tip header (big-endian display)
 ///   bits              - compact target for next block as 8-char hex
 ///   height            - next block height
@@ -189,13 +189,23 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 ///   mintime           - tip.timestamp + 1
 class TemplateBuilder {
 public:
-    // BIP9 base version - modern blocks use 0x20000000 as the base with
-    // optional version-bit signaling. We derive the actual version from the
-    // chain tip so we automatically mirror whatever signaling bits the network
-    // is using.
-    static constexpr uint32_t BIP9_BASE_VERSION = 0x20000000u;
+    // Block version, as namecoin-core's CreateNewBlock sets it
+    // (src/node/miner.cpp: pblock->SetBaseVersion(4, nChainId)): base
+    // version 4 in the low byte, the AuxPoW chain id from bit 16
+    // (src/primitives/pureheader.cpp SetBaseVersion). The AuxPoW flag 0x100
+    // is not part of the template: the merged-mining manager sets it on the
+    // aux header it builds. A BIP9 version (0x20000000 | bits) must not be
+    // used: Namecoin reads it as chain id 0x2000 and base version 0, which
+    // CheckProofOfWork ("block does not have our chain ID") and
+    // ContextualCheckBlockHeader ("bad-version") reject.
+    static constexpr uint32_t BASE_VERSION      = 4u;
+    static constexpr uint32_t VERSION_AUXPOW    = 0x100u;
     static constexpr uint32_t MAX_BLOCK_WEIGHT  = 4'000'000u;
     static constexpr uint32_t COINBASE_RESERVE  = 2'000u;   // weight reserved for coinbase tx
+
+    static constexpr uint32_t version_for_chain(int32_t aux_chain_id) {
+        return BASE_VERSION | (static_cast<uint32_t>(aux_chain_id) << 16);
+    }
 
     /// Build a WorkData template from the current chain tip + mempool.
     /// Returns std::nullopt if the chain has no tip yet (not synced to genesis).
@@ -245,10 +255,8 @@ public:
                      << " (chain too short for retarget)";
         }
 
-        // Block version
-        uint32_t block_version = static_cast<uint32_t>(tip.header.m_version);
-        if (block_version < BIP9_BASE_VERSION)
-            block_version = BIP9_BASE_VERSION;
+        // Block version: not the tip's (see version_for_chain above).
+        const uint32_t block_version = version_for_chain(chain.params().aux_chain_id);
 
         // Subsidy
         uint64_t subsidy = get_block_subsidy(next_h);
