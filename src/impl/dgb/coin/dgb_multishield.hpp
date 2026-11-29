@@ -78,13 +78,22 @@ struct MultiShieldV4Params {
     // when set -- mainnet ODO: ~uint256(0) >> 40, compact 0x1c00ffff
     // (kernel/chainparams.cpp) -- else PowLimit (0x1e0fffff).
     uint32_t odo_initial_bits        = 0x1c00ffffu;
-    // Whether "no ODO block in the window" means the chain has none (the
-    // window reaches back to the Odo activation): then ODO's InitialDifficulty;
-    // otherwise an ODO block may sit below the window, where Core's V4 eases
-    // from it toward PowLimit, so none (unknown here). Other algos: PowLimit
-    // either way (Core's V4 from a far block eases to PowLimit too).
+    // Whether "no block of the algo in the window" means the chain has none,
+    // so Core's InitialDifficulty: absent_known for the algos of every era
+    // (the window holds the chain from genesis), odo_absent_known for ODO
+    // (the window reaches back to the Odo activation). Otherwise the algo's
+    // last block sits below the window and Core's V4 eases from it, 4% a
+    // block, up to PowLimit: PowLimit once the window is at least
+    // kMultiShieldEasedDepth deep, else none (unknown here).
+    bool     absent_known            = true;
     bool     odo_absent_known        = true;
 };
+
+// A window depth from which an algo absent from it has Core's V4 next target
+// at PowLimit: the target is eased x104/100 once per block of the absence
+// (pow.cpp nAdjustments < 0, capped at PowLimit), so from any target of at
+// least 2^32 PowLimit (2^236) is reached within about 3,600 blocks.
+inline constexpr std::size_t kMultiShieldEasedDepth = 8192;
 
 // DigiByte Core InitialDifficulty(params, algo) (pow.cpp): the next bits
 // GetNextWorkRequiredV4 returns when the chain holds no block of `algo`.
@@ -155,13 +164,17 @@ multishield_v4_next_bits(const MsAccessor& at, std::size_t depth,
     // GetNextWorkRequiredV4 returns when GetLastBlockIndexForAlgoFast finds
     // none (pow.cpp: `if (pindexPrevAlgo == nullptr ...) return
     // InitialDifficulty(params, algo)`); e.g. the first ODO block after the
-    // Odo activation. (Core searches the whole chain; this, the retained
-    // window -- up to HEADER_WINDOW_CAP headers -- the same unless an algo is
-    // absent for that long.)
+    // Odo activation. Core searches the whole chain, this the retained
+    // window: when the window does not hold the algo's whole history, its
+    // last block may sit below it, and Core's V4 eases from that block --
+    // PowLimit once the window is kMultiShieldEasedDepth deep, else unknown.
     if (!prev_k) {
-        if (algo == DgbAlgo::ODO && !params.odo_absent_known)
-            return std::nullopt;
-        return multishield_initial_bits(params, algo);
+        const bool known = algo == DgbAlgo::ODO ? params.odo_absent_known : params.absent_known;
+        if (known)
+            return multishield_initial_bits(params, algo);
+        if (depth >= kMultiShieldEasedDepth)
+            return target_to_compact(params.pow_limit);
+        return std::nullopt;
     }
 
     // nActualTimespan = MTP(tip) - MTP(pindexFirst); damped: TS + (n - TS)/4.

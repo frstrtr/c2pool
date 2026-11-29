@@ -708,3 +708,13 @@ TEST(DgbHeaderLink, AHeaderMoreThanTwoHoursAheadIsRefused)
     HeaderChain unclocked;
     EXPECT_EQ(ingest_linked(unclocked, fork, at(1, {}, 4'000'000'000)), LinkResult::APPENDED);
 }
+
+// The Odo PoW key's interval per network (main_dgb binds dgb_odo_interval):
+// mainnet and regtest 10 days, testnet 1 day.
+TEST(DgbHeaderLink, TheOdoIntervalPerNetwork)
+{
+    using c2pool::dgb::DgbNetwork;
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::MAINNET), 864000u);
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::TESTNET), 86400u);
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::REGTEST), 864000u);
+}

@@ -1043,11 +1043,13 @@ TEST(HeaderChainValidate, TheV4CheckAndTheCreditAcrossTheOdoActivation)
     }
 }
 
-// An algo with no block in a window that does not reach back to the Odo
-// activation: a block of it may sit below the window, where Core's V4 eases
-// from it toward PowLimit. ODO: no next bits (the nBits check skipped, the
-// header counted; the credit its own target's work, as for a short window);
-// any other algo: PowLimit (0x1e0fffff), Core's result too.
+// An algo with no block in a window that does not hold its whole history: a
+// block of it may sit below the window, where Core's V4 eases from it, 4% a
+// block, toward PowLimit, reached only after a long enough absence (from
+// mainnet's targets about 500 to 1,100 blocks). Below
+// kMultiShieldEasedDepth: no next bits (the nBits check skipped, the header
+// counted; the credit its own target's work, as for a short window); from
+// it: PowLimit (0x1e0fffff), Core's result there.
 TEST(HeaderChainValidate, AnAlgoAbsentFromAWindowAboveTheOdoActivation)
 {
     HeaderChain hc;   // mainnet policy
@@ -1068,7 +1070,7 @@ TEST(HeaderChainValidate, AnAlgoAbsentFromAWindowAboveTheOdoActivation)
     for (int i = 0; i < 61; ++i)
         ASSERT_NE(hc.validate_and_append(sample(no_odo[i % 4], 0x1b0404cb)), IngestResult::REJECTED) << i;
     EXPECT_FALSE(hc.next_bits(dgb::coin::DgbAlgo::ODO).has_value()) << "ODO's InitialDifficulty without knowing";
-    EXPECT_EQ(hc.next_bits(dgb::coin::DgbAlgo::GROESTL), std::optional<uint32_t>(0x1e0fffffu));
+    EXPECT_FALSE(hc.next_bits(dgb::coin::DgbAlgo::GROESTL).has_value()) << "PowLimit without knowing";
     const uint64_t unchecked = hc.bits_unchecked();
     const auto odo = sample(ODO, 0x1b0404cb);
     ASSERT_EQ(hc.validate_and_append(odo), IngestResult::VALIDATED);
@@ -1282,4 +1284,81 @@ TEST(HeaderChainValidate, AnOutdatedVersionIsRefusedFromTheBipHeights)
     EXPECT_EQ(m.size(), 0u);
     s.n_version = 4;
     EXPECT_EQ(m.validate_and_append(s), IngestResult::VALIDATED_SCRYPT);
+}
+
+// An algo absent from a window kMultiShieldEasedDepth (8192) deep: PowLimit,
+// Core's V4 eased from any block of it below; one header less: unknown. A
+// chain from genesis (base 0): InitialDifficulty from a full window.
+TEST(HeaderChainValidate, AnAlgoAbsentFromADeepWindowGetsPowLimit)
+{
+    using dgb::coin::DgbAlgo;
+    ASSERT_EQ(dgb::coin::kMultiShieldEasedDepth, 8192u);
+    const int32_t QUBIT = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_QUBIT;
+    const int32_t four[] = {SCRYPT, SHA256D, SKEIN, QUBIT};
+    HeaderPolicy p = dgb_header_policy(DgbNetwork::MAINNET);
+    p.v4_bits = false;   // the window's bits are arbitrary
+    HeaderChain hc;
+    hc.set_policy(p);
+    hc.set_base_height(20'000'000u);
+    int64_t t = 1'700'000'000;
+    for (std::size_t i = 0; i + 1 < dgb::coin::kMultiShieldEasedDepth; ++i) {
+        HeaderSample s;
+        s.n_version = four[i % 4];
+        s.n_time = (t += 15);
+        s.n_bits = 0x1b0404cbu;
+        s.target = dgb::coin::compact_to_target(s.n_bits);
+        ASSERT_NE(hc.validate_and_append(s), IngestResult::REJECTED) << i;
+    }
+    EXPECT_FALSE(hc.next_bits(DgbAlgo::ODO).has_value());
+    HeaderSample s;
+    s.n_version = SCRYPT;
+    s.n_time = (t += 15);
+    s.n_bits = 0x1b0404cbu;
+    s.target = dgb::coin::compact_to_target(s.n_bits);
+    ASSERT_EQ(hc.validate_and_append(s), IngestResult::VALIDATED_SCRYPT);
+    ASSERT_EQ(hc.size(), dgb::coin::kMultiShieldEasedDepth);
+    EXPECT_EQ(hc.next_bits(DgbAlgo::ODO), std::optional<uint32_t>(0x1e0fffffu));
+    EXPECT_TRUE(hc.next_bits(DgbAlgo::QUBIT).has_value());
+
+    // From genesis: absent means none in the chain, InitialDifficulty.
+    HeaderChain g;
+    g.set_policy(p);
+    t = 1'700'000'000;
+    for (int i = 0; i < 61; ++i) {
+        HeaderSample h;
+        h.n_version = SCRYPT;
+        h.n_time = (t += 15);
+        h.n_bits = 0x1e0fffffu;
+        h.target = dgb::coin::compact_to_target(h.n_bits);
+        ASSERT_NE(g.validate_and_append(h), IngestResult::REJECTED) << i;
+    }
+    EXPECT_EQ(g.next_bits(DgbAlgo::SHA256D), std::optional<uint32_t>(0x1e0fffffu));
+}
+
+// The nBits check runs from the all-algos height only: below it (mainnet
+// 9,112,320) a Scrypt header whose nBits are not the V4 next bits is taken
+// with the V4 window full and the check on in the policy.
+TEST(HeaderChainValidate, TheNbitsCheckStartsAtTheOdoHeight)
+{
+    HeaderChain hc;   // mainnet policy: v4_bits on
+    ASSERT_TRUE(hc.policy().v4_bits);
+    hc.set_base_height(9'000'000u);
+    int64_t t = 1'600'000'000;
+    const auto scrypt = [&](uint32_t nbits) {
+        HeaderSample s;
+        s.n_version = SCRYPT;
+        s.n_time = (t += 15);
+        s.n_bits = nbits;
+        s.target = dgb::coin::compact_to_target(nbits);
+        return s;
+    };
+    for (int i = 0; i < 70; ++i)
+        ASSERT_EQ(hc.validate_and_append(scrypt(0x1b0404cbu)), IngestResult::VALIDATED_SCRYPT) << i;
+    const auto v4 = hc.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(v4.has_value()) << "the window is full";
+    ASSERT_NE(*v4, 0x1d00ffffu);
+    EXPECT_LT(hc.next_block_height(), 9'112'320u);
+    EXPECT_EQ(hc.validate_and_append(scrypt(0x1d00ffffu)), IngestResult::VALIDATED_SCRYPT)
+        << "the V4 nBits check below the Odo height";
+    EXPECT_EQ(hc.bits_unchecked(), 0u);
 }

@@ -641,13 +641,16 @@ public:
         return multishield_v4_next_bits(at, depth, v4_params(), algo);
     }
 
-    /// The V4 params for this chain's window: ODO's InitialDifficulty only
-    /// when the window reaches back to the Odo activation (no ODO block can
-    /// sit below it).
+    /// The V4 params for this chain's window: an algo absent from it gets
+    /// InitialDifficulty only when no block of it can sit below the window
+    /// (ODO: the window reaches back to the Odo activation; the others: the
+    /// window holds genesis); else PowLimit once the window is
+    /// kMultiShieldEasedDepth deep, none before.
     MultiShieldV4Params v4_params() const
     {
         MultiShieldV4Params p;
         p.odo_absent_known = m_base_height <= m_policy.all_algos_from_height;
+        p.absent_known = m_base_height == 0;
         return p;
     }
 
@@ -972,8 +975,9 @@ public:
     // Returns nullopt when the local window is too shallow (< 61 headers: the
     // 50-back pindexFirst plus its 10-ancestor MedianTimePast) -- a TRUTHFUL
     // absence the caller turns into "hold work / wait for sync", never a
-    // fabricated target. A full window with no Scrypt header gives Core's
-    // InitialDifficulty (multishield_v4_next_bits). Distinct from the demoted parent-difficulty
+    // fabricated target. A full window with no Scrypt header: as for any
+    // algo (v4_params): InitialDifficulty from genesis, PowLimit from a
+    // window kMultiShieldEasedDepth deep, else none. Distinct from the demoted parent-difficulty
     // INGEST gate above (which stays a no-op, per p2pool-merged-v36 compat): this
     // is the forward, template-emit direction, not a per-header validation.
     std::optional<uint32_t> next_scrypt_bits() const
@@ -986,8 +990,7 @@ public:
             const HeaderSample& s = m_chain[depth - 1 - k];
             return MsHeader{ s.n_version, s.n_bits, s.n_time };
         };
-        return multishield_v4_next_bits(at, depth, MultiShieldV4Params{},
-                                        ::dgb::coin::DgbAlgo::SCRYPT);
+        return multishield_v4_next_bits(at, depth, v4_params(), ::dgb::coin::DgbAlgo::SCRYPT);
     }
 
 private:
