@@ -49,6 +49,16 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # The sharechain explorer / share page / stats views (bch::dashboard,
+    # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
+    # target CI already builds and runs covers them.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_sharechain_test.cpp)
+    # The dashboard start on a bound port keeps the WebServer the node and work
+    # source hooks hold (bch::start_dashboard), plus a source check of
+    # pool_entrypoint.hpp: same executable, same CI coverage.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_start_test.cpp)
+    target_compile_definitions(bch_dashboard_pplns_current_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../pool_entrypoint.hpp")
 
     # #1131 source-structural KAT (BCH-lane mirror of dash/btc/ltc): the think-P1
     # bad-share removal must borrow from `verified` (owns_data=false) so only the
@@ -324,8 +334,14 @@ if(BUILD_TESTING)
     # roundtrip test's main (no new executable / no #143 NOT_BUILT trap).
     # work_source_authorize_refusal_test.cpp (v35 login refusal) rides the same
     # target; it needs the BCHWorkSource this target already links.
+    # stratum_merkle_branch_test.cpp (stratum branch fold == block merkle root,
+    # N = 0..9 and 33, through BCHWorkSource and a won block) rides it too, as
+    # does ctor_real_block_kat_test.cpp (TemplateBuilder CTOR order and the
+    # fold vs real mainnet block 957699).
     add_executable(bch_g2_block_assembly_roundtrip_test
         g2_block_assembly_roundtrip_test.cpp
+        ctor_real_block_kat_test.cpp
+        stratum_merkle_branch_test.cpp
         template_topology_spend_test.cpp
         work_source_authorize_refusal_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)

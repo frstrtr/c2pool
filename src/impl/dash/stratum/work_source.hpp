@@ -328,8 +328,9 @@ public:
         const std::vector<std::string>& merkle_branches) const override;
 
     /// IWorkSource best-share feed: recompute the exact X11 pow-hash for this
-    /// accepted pseudoshare and forward (difficulty, miner, pow_hash) to the
-    /// dashboard best-share tracker via on_share_difficulty_fn_. Every accepted
+    /// accepted pseudoshare and forward (difficulty, miner, pow_hash, the job's
+    /// block nbits) to the dashboard best-share tracker via
+    /// on_share_difficulty_fn_. Every accepted
     /// pseudoshare flows here (the stratum vardiff-accept path), so the "Best
     /// Share" card populates on the DASH solo path where shares seldom mint.
     void record_best_pseudoshare(
@@ -522,16 +523,18 @@ public:
     void set_best_share_hash_fn(std::function<uint256()> fn);
 
     /// Best-share (highest-difficulty pseudoshare) reporter. Fired from
-    /// mining_submit for EVERY accepted submission with the actual PoW
-    /// difficulty of the found hash (target_to_difficulty(pow_hash)), the
-    /// submitting miner (stratum username), and the pow-hash hex. main_dash.cpp
-    /// binds this to MiningInterface::record_share_difficulty so the dashboard
-    /// "Best Share" card shows how close DASH solo shares got to net difficulty
-    /// even when no share ever mints onto the sharechain. Display only — never
-    /// touches share/target/payout logic. While unbound this is a no-op.
+    /// record_best_pseudoshare for EVERY accepted submission with the actual
+    /// PoW difficulty of the found hash (target_to_difficulty(pow_hash)), the
+    /// submitting miner (stratum username), the pow-hash and the job's block
+    /// nbits (8-char BE hex, the header's nBits: the block target the hash was
+    /// checked against). main_dash.cpp binds this to
+    /// MiningInterface::record_share_difficulty so the dashboard "Best Share"
+    /// card shows how close DASH solo shares got to net difficulty even when
+    /// no share ever mints onto the sharechain. Display only — never touches
+    /// share/target/payout logic. While unbound this is a no-op.
     using ShareDifficultyFn =
         std::function<void(double difficulty, const std::string& miner,
-                           const uint256& pow_hash)>;
+                           const uint256& pow_hash, const std::string& nbits_hex)>;
     void set_on_share_difficulty_fn(ShareDifficultyFn fn);
 
     /// Found-block reporter for the dashboard "Recent Blocks" card. Fired from
@@ -577,6 +580,45 @@ public:
     /// coinbase path is byte-unchanged (compute_dash_payouts + coinbase::build)
     /// and share-target submissions cannot mint (loud fail-closed decline).
     void set_producer_job_fn(ProducerJobFn fn);
+
+    /// The idle keepalive-notify cadence (StratumConfig::keepalive_notify_sec)
+    /// this work source configures. Named so the frozen-job registry's age and
+    /// grace (dash::mint::kFrozenJobAge, kFrozenJobGrace) are derived from it.
+    static constexpr uint32_t kKeepaliveNotifySec = 25;
+
+    /// The frozen-job registry's SAFETY BRAKE (dash::mint::FrozenJobRegistry::
+    /// brake_on): true while the registry is over its byte cap with no
+    /// evictable entry left. While it holds, the template store keeps the
+    /// cached template instead of storing a same-tip refresh that changes only
+    /// the tx set (store_brake_may_skip), and re-stamps it fresh; a tip change,
+    /// any other change and any store after an invalidate still store. Called
+    /// from whichever thread stores (io inline or the rpc_pool executor), so it
+    /// must be thread-safe. Unbound: never engaged.
+    using StoreBrakeFn = std::function<bool()>;
+    void set_store_brake_fn(StoreBrakeFn fn);
+    /// Template refreshes the brake kept out of the store, since construction.
+    uint64_t store_brake_skips() const {
+        return store_brake_skips_.load(std::memory_order_relaxed);
+    }
+    /// The brake's skip rule: `next` is a refresh of `cached` on the same coin
+    /// tip (previous block, height and bits) with another tx set, NOT at a
+    /// superblock height (governance payments are not tip state), with the
+    /// same payees in the same order and a byte-equal CbTx payload. Only the
+    /// amounts may differ (the masternode amount follows the fee total of the
+    /// tx set). `superblock_cycle` is dashcore's nSuperblockCycle.
+    static bool store_brake_may_skip(const coin::DashWorkData& cached,
+                                     const coin::DashWorkData& next,
+                                     int superblock_cycle);
+    /// nSuperblockCycle of this work source's network.
+    int superblock_cycle() const;
+
+    /// --regtest: a third network. DASH rides the testnet flag for it (regtest
+    /// reuses the testnet address bytes, so the payout-address set is the
+    /// testnet one either way), but its nSuperblockCycle is 10, not 24: the
+    /// store brake's skip rule must know it. Set once at wiring time, before
+    /// the first template is sourced.
+    void set_regtest(bool regtest) { is_regtest_ = regtest; }
+    bool is_regtest() const { return is_regtest_; }
 
     /// Drop the cached template snapshot + bump work_generation. Wired to the
     /// NodeRPC reconnect hook in main_dash.cpp (stale-payee fix, defect 3):
@@ -636,6 +678,8 @@ public:
         uint32_t serve_us_p50{0}, serve_us_p99{0}, serve_us_max{0};
         uint32_t coinbase_us_p50{0}, coinbase_us_p99{0}, coinbase_us_max{0};
         int64_t  live_hex_chars{0};   ///< coin::live_template_hex_chars() at the write
+        bool     store_brake{false};     ///< the frozen-job registry's safety brake at the write
+        uint64_t store_brake_skips{0};   ///< store_brake_skips() at the write
     };
     static std::string format_serve_timing_line(const ServeTimingSummary& s);
     /// The last summary written, and how many were written (tests).
@@ -1048,6 +1092,12 @@ private:
     // Producer-job builder (slice 3/3 run-loop mint). Empty until wired.
     mutable std::mutex          producer_job_mutex_;
     ProducerJobFn               producer_job_fn_;
+
+    // Frozen-job registry safety brake (set_store_brake_fn). Empty until wired.
+    mutable std::mutex          store_brake_mutex_;
+    StoreBrakeFn                store_brake_fn_;
+    mutable std::atomic<uint64_t> store_brake_skips_{0};
+    bool store_brake_engaged() const;
 
     // Template cache (stage 4c): the last DashWorkData sourced through the
     // embedded/fallback selector, keyed on work_generation_ + a staleness TTL
