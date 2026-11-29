@@ -372,6 +372,15 @@ void DGBWorkSource::update_stratum_worker(const std::string& session_id,
     it->second.stale         = stale;
 }
 
+void DGBWorkSource::update_stratum_worker_rtt(const std::string& session_id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(session_id);
+    if (it == workers_.end())
+        return;   // an unregistered session's: dropped, never inserted
+    it->second.rtt_ms = rtt_ms;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // IWorkSource: work generation — Stage 4c will fill these in.
 // ─────────────────────────────────────────────────────────────────────────────

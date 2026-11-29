@@ -201,6 +201,9 @@ public:
     void update_stratum_worker(const std::string& session_id,
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
+    /// A submit's round-trip time for a registered session (the dashboard's
+    /// worker RTT); an unregistered session's is dropped.
+    void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
 
     // ── IWorkSource: work generation ─────────────────────────────────────
     nlohmann::json                       get_current_work_template() const override;

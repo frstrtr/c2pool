@@ -227,6 +227,27 @@ TEST(DgbWorkSource, WorkerRegistryRoundTrip)
     SUCCEED();
 }
 
+// A submit's RTT sample (the stratum session's, per submit) refreshes the
+// registered worker's, so the dashboard shows the current one, not the one
+// sampled at authorize; a later share-stats update keeps it; an unknown
+// session's sample is dropped, never inserted.
+TEST(DgbWorkSource, WorkerRttRefreshesAfterRegistration)
+{
+    Fixture fx;
+    auto ws = fx.make();
+    core::stratum::WorkerInfo info;
+    info.username = "DGBaddr.worker1";
+    info.rtt_ms = 90.4;
+    ws->register_stratum_worker("sess-1", info);
+    core::stratum::IWorkSource& base = *ws;
+    base.update_stratum_worker_rtt("sess-1", 23.1);
+    EXPECT_DOUBLE_EQ(ws->snapshot_stratum_workers().at("sess-1").rtt_ms, 23.1);
+    ws->update_stratum_worker("sess-1", 1.0e9, 0.0, 16.0, 3, 0, 0);
+    EXPECT_DOUBLE_EQ(ws->snapshot_stratum_workers().at("sess-1").rtt_ms, 23.1) << "the stats update reset it";
+    base.update_stratum_worker_rtt("sess-unknown", 5.0);
+    EXPECT_EQ(ws->snapshot_stratum_workers().count("sess-unknown"), 0u);
+}
+
 TEST(DgbWorkSource, WorkGenStubsReturnSafeDefaults)
 {
     Fixture fx;
