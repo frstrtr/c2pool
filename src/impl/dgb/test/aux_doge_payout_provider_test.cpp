@@ -484,7 +484,10 @@ struct V35Chain {
     template <class S>
     void fill(S& s, uint64_t vote)
     {
-        s.m_hash = uint256(std::vector<unsigned char>(32, static_cast<unsigned char>(0x60 + n)));
+        std::vector<unsigned char> h(32, 0x60);   // unique per share for any n
+        h[0] = static_cast<unsigned char>(n & 0xff);
+        h[1] = static_cast<unsigned char>((n >> 8) & 0xff);
+        s.m_hash = uint256(h);
         s.m_prev_hash = best;
         s.m_bits = 0x1e0fffff;
         s.m_max_bits = 0x1e0fffff;
@@ -793,6 +796,23 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
         EXPECT_EQ(policy.mint_version_peek(), mint) << state << ": the peek is not the version minted";
         std::filesystem::remove(path);
     }
+    // A CONFIRMED ratchet on a full window the network votes 35 for follows
+    // the network: it mints V35, so the rule is on.
+    const auto path = (dir / "dgb-pre36-peek-confirmed-full.json").string();
+    {
+        std::ofstream f(path);
+        f << "{\"state\":\"confirmed\"}";
+    }
+    V35Chain full(35, std::vector<Bytes>{});
+    const std::string addr = core::script_to_address(p2pkh(h160(0x41)), "", 0x1e, 0x3f);
+    for (uint32_t i = 0; i <= dgb::PoolConfig::chain_length(); ++i)
+        full.add_v35_addr(35, addr);
+    dgb::DgbVersionPolicy policy(true, path);
+    EXPECT_EQ(policy.mint_version_peek(), 36) << "before the first job";
+    const auto [mint, vote] = policy.select(full.tracker, full.best);
+    EXPECT_EQ(mint, 35) << "a CONFIRMED ratchet on a vote-35 window";
+    EXPECT_EQ(policy.mint_version_peek(), 35);
+    std::filesystem::remove(path);
 }
 
 // A share paying the donation's own key (the combined donation P2SH: a donate
