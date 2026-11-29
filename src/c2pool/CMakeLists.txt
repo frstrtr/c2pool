@@ -546,6 +546,37 @@ target_link_libraries(bip110_m3_serving_kat
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 
+# bip110_empty_chain_work_kat: the work a miner gets with --bip110-sharechain on
+# an EMPTY share chain while mempool tx-serving is on, with and without a priced
+# tx (real Mempool + UTXO view pricing, empty ShareTracker behind the PPLNS
+# producer, a real core::StratumServer on 127.0.0.1). Network-free. Not in ctest
+# yet: its [WANT] check (a mineable job with a priced tx) fails until the
+# sharechain job stops refusing tx-bearing templates.
+add_executable(bip110_empty_chain_work_kat
+    bip110_empty_chain_work_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+)
+target_compile_definitions(bip110_empty_chain_work_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_link_libraries(bip110_empty_chain_work_kat
+    bip110_coin
+    c2pool_payout
+    c2pool_merged_mining
+    c2pool_hashrate
+    core
+    ltc
+    ltc_coin
+    pool
+    sharechain
+    c2pool_storage
+    btclibs
+    yaml-cpp::yaml-cpp
+    nlohmann_json::nlohmann_json
+    ${Boost_LIBRARIES}
+    ${SECP256K1_LIBRARIES}
+    Threads::Threads
+)
+
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
 # dedupe/cap/primary-exclude, prune_dead + backoff, submit_block_raw_all fans to
