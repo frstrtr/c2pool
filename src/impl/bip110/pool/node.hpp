@@ -767,6 +767,7 @@ protected:
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
     std::unique_ptr<core::Timer> m_connect_timer;
+    time_t m_connect_interval = 30;   // seconds between dial-maintenance ticks
     // Tick-driven, rate-limited seed-candidate refill hung off the 30s dial
     // loop (see coin/seed_bootstrapper.hpp). Constructed lazily in
     // start_outbound_connections(); seeds only ADD candidates via got_addr,
@@ -786,6 +787,7 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
 
     // Peer banning: maps address → ban expiry time
 

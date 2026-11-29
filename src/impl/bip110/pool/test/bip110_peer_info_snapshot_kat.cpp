@@ -24,6 +24,8 @@
 //       (dashboard.html loadPeers: p.address, p.version, p.incoming, p.uptime).
 //   (c) erase one + republish -> back to the remaining peer only; erase all +
 //       republish -> [] again (empty only when genuinely none).
+//   (s) a node whose bootstrap holds its own listen address: it dials itself
+//       once and never again.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -53,8 +55,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <future>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -171,6 +175,33 @@ nlohmann::json find_entry(const nlohmann::json& arr, const std::string& address)
     return nlohmann::json();
 }
 
+// ── (s) self-dial helpers ──────────────────────────────────────────────
+// SelfNode reads the IO-owned state only from the IO thread (self_on_io).
+struct SelfNode : public bip110::pool::Node
+{
+    // NodeImpl is a VIRTUAL base of Node: the most-derived class constructs it.
+    SelfNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
+        : bip110::pool::NodeImpl(ctx, cfg), bip110::pool::Node(ctx, cfg) {}
+    void set_connect_interval(time_t s) { this->m_connect_interval = s; }
+    uint64_t self_connections() const { return this->m_self_connections; }
+};
+
+template <typename F>
+auto self_on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
+{
+    std::promise<decltype(f())> p;
+    auto fut = p.get_future();
+    boost::asio::post(ioc, [&] { p.set_value(f()); });
+    return fut.get();
+}
+
+uint16_t self_free_port()
+{
+    boost::asio::io_context io;
+    tcp::acceptor a(io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    return a.local_endpoint().port();
+}
+
 } // namespace
 
 int main()
@@ -268,6 +299,38 @@ int main()
     {
         auto j = node.get_peer_info_json();
         expect_true("[c] feed is EMPTY again once all peers are gone", j.empty());
+    }
+
+    // (s) SELF-DIAL: a node whose bootstrap holds its own listen address, dial
+    //     loop every 1 s (production: 30 s). The first dial finds out it is us
+    //     (the version carries our nonce: one self-connection, two ends); the
+    //     address is never dialed again.
+    {
+        const uint16_t pS = self_free_port();
+        const auto dirS = tmp / "node_s";
+        std::filesystem::create_directories(dirS, ec);
+        boost::asio::io_context sioc;
+        auto work = boost::asio::make_work_guard(sioc);
+        core::filesystem::set_data_dir(dirS);
+        Config cfgS;
+        cfgS.m_pool.m_bootstrap_addrs = {NetService("127.0.0.1", pS)};
+        auto S = std::make_shared<SelfNode>(&sioc, &cfgS);
+        S->set_lifetime(S);
+        S->set_target_outbound_peers(1);
+        S->set_seed_escalation_enabled(false);
+        S->set_connect_interval(1);
+        S->core::Server::listen(pS);
+        std::thread io([&] { sioc.run(); });
+        self_on_io(sioc, [&] { S->start_outbound_connections(); return 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5500));   // ~5 dial cycles
+        const uint64_t n = self_on_io(sioc, [&] { return S->self_connections(); });
+        std::printf("  [info] (s) self-connection handshakes in ~5 dial cycles: %llu\n",
+                    static_cast<unsigned long long>(n));
+        expect_true("[s] the node found it dialed itself", n >= 1);
+        expect_true("[s] its own address is dialed once, not every cycle (<= 2 handshake ends)", n <= 2);
+        self_on_io(sioc, [&] { S->shutdown(); return 0; });
+        sioc.stop();
+        io.join();
     }
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
