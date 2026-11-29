@@ -146,6 +146,10 @@ public:
         });
     }
 
+    /// No more reconnecting to the current target (a peer dropped for
+    /// misbehaving); the next connect() sets a new one.
+    void stop_reconnect() { m_reconnect_enabled = false; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {

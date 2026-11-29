@@ -176,7 +176,12 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
     ASSERT_NE(set, std::string::npos) << "the standalone source keeps a misbehaving peer";
     const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
     for (const char* line : {"boost::asio::post(ioc,", "coin_peer_mgr->notify_misbehaving(peer);",
-                             "coin_p2p->disconnect();", "dial_standalone_peer();"})
+                             "coin_p2p->disconnect();", "dial_standalone_peer();",
+                             "if (peer != *standalone_current)", "coin_p2p->stop_reconnect();"})
         EXPECT_NE(body.find(line), std::string::npos) << line;
+    EXPECT_LT(body.find("coin_p2p->stop_reconnect();"), body.find("coin_p2p->disconnect();"))
+        << "the dropped peer's reconnect dials it again";
+    EXPECT_NE(s.find("header_state->new_peer();   // kept: its headers are read again"), std::string::npos)
+        << "a --coin-daemon peer's headers stay ignored after a misbehaviour";
     EXPECT_NE(s.find("header_state->new_peer();   // a new peer: its own misbehaviour score"), std::string::npos);
 }

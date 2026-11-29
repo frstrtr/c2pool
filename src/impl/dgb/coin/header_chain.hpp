@@ -725,6 +725,45 @@ public:
         return p;
     }
 
+    /// The contextual checks of a header on top of the header at
+    /// `parent_index` followed by `before` (a fork's earlier headers, oldest
+    /// first), as validate_and_append would run them there: time-too-old
+    /// over that context's median time, and bad-diffbits against its V4 next
+    /// bits for the header's algo. NONE for a continuity header (Scrypt-only
+    /// rules) or an unretained parent.
+    HeaderRefusal context_refusal(std::size_t parent_index, const std::vector<HeaderSample>& before,
+                                  const HeaderSample& h) const
+    {
+        if (parent_index >= m_chain.size())
+            return HeaderRefusal::NONE;
+        const uint32_t height = static_cast<uint32_t>(m_base_height + parent_index + 1 + before.size());
+        if (disposition(h.n_version, height) == HeaderDisposition::ACCEPT_BY_CONTINUITY)
+            return HeaderRefusal::NONE;
+        const std::size_t depth = parent_index + 1 + before.size();
+        const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {
+            const HeaderSample& s =
+                k < before.size() ? before[before.size() - 1 - k] : m_chain[parent_index - (k - before.size())];
+            return MsHeader{ s.n_version, s.n_bits, s.n_time };
+        };
+        if (m_base_height == 0 || depth >= MEDIAN_TIME_SPAN) {
+            const std::size_t n = std::min(depth, MEDIAN_TIME_SPAN);
+            std::vector<int64_t> times;
+            times.reserve(n);
+            for (std::size_t k = 0; k < n; ++k)
+                times.push_back(at(k).n_time);
+            std::sort(times.begin(), times.end());
+            if (h.n_time <= times[times.size() / 2])
+                return HeaderRefusal::TIME_TOO_OLD;
+        }
+        if (m_policy.v4_bits && all_algos_at(height)) {
+            const auto expected =
+                multishield_v4_next_bits(at, depth, v4_params(), ::dgb::coin::dgb_block_algo(h.n_version));
+            if (expected && *expected != h.n_bits)
+                return HeaderRefusal::BAD_DIFFBITS;
+        }
+        return HeaderRefusal::NONE;
+    }
+
     /// The work a header passing pow_ok would be credited with on top of the
     /// header at `parent_index` followed by `before` (a fork's earlier
     /// headers, oldest first): the multi-algo proof for that parent once its

@@ -297,13 +297,14 @@ TEST(DgbHeaderLink, ARejectedForkLeavesTheChainUnchanged)
         build_mixed(m, 20);
         auto f = branch(m.a[17].block_hash, 2, 1790000400, 1000, [](int) { return true; });
         f[0].n_time = m.a[0].n_time;   // below the fork context's median time
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
         c2pool::dgb::LinkRefusal why;
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1], 0, nullptr, &why), LinkResult::REJECTED);
-        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::TIME_TOO_OLD) << "refused at the switch";
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED)
+            << "refused where it arrives, in the fork's context";
+        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::TIME_TOO_OLD);
         EXPECT_EQ(why.height, 19u);
-        ASSERT_EQ(why.ids.size(), 2u) << "the failing fork header and the one after it";
-        EXPECT_TRUE(why.ids[0] == f[0].block_hash && why.ids[1] == f[1].block_hash);
+        ASSERT_EQ(why.ids.size(), 1u);
+        EXPECT_TRUE(why.ids[0] == f[0].block_hash);
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::UNCONNECTED);
         EXPECT_TRUE(unchanged(m));
     }
 }
@@ -741,4 +742,40 @@ TEST(DgbHeaderLink, AForkHeaderFailingItsPowIsRefusedOnArrival)
     EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_POW);
     EXPECT_EQ(why.height, 9u);
     EXPECT_TRUE(m.fork.headers.empty());
+}
+
+// A fork header's nBits in the fork's own context: refused where it arrives
+// (bad-diffbits) when they are not the V4 next bits for its algo there, as
+// Core checks every header against its own parent. On a seeded mainnet
+// chain (V4 window full) a fork from the tip's parent.
+TEST(DgbHeaderLinkCheckpoint, AForkHeaderOffItsV4BitsIsRefusedOnArrival)
+{
+    HeaderChain chain;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(chain));
+    const auto cp = c2pool::dgb::mainnet_checkpoint_samples();
+    c2pool::dgb::ForkBuffer fork;
+    const auto at = [&](uint64_t id, const c2pool::dgb::u256& prev, uint32_t bits, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = bits;
+        s.target = dgb::coin::compact_to_target(bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    const auto bits = chain.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const int64_t t = chain.median_time_past() + 30;
+    ASSERT_EQ(ingest_linked(chain, fork, at(1, cp.back().block_hash, *bits, t)), LinkResult::APPENDED);
+    // A fork on the checkpoint (the tip's parent): its V4 bits are those the
+    // tip's child had.
+    c2pool::dgb::LinkRefusal why;
+    EXPECT_EQ(ingest_linked(chain, fork, at(2, cp.back().block_hash, *bits + 1, t + 1), 0, nullptr, &why),
+              LinkResult::REJECTED);
+    EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_DIFFBITS);
+    EXPECT_TRUE(fork.headers.empty());
+    EXPECT_EQ(ingest_linked(chain, fork, at(3, cp.back().block_hash, *bits, t + 1)), LinkResult::BUFFERED);
+    EXPECT_EQ(chain.context_refusal(chain.size() - 2, {}, at(4, cp.back().block_hash, *bits + 1, t)),
+              c2pool::dgb::HeaderRefusal::BAD_DIFFBITS);
 }

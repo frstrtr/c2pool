@@ -109,7 +109,9 @@ struct LinkRefusal {
 //   - a zero parent on a non-empty chain is refused (UNCONNECTED);
 //   - a fork from below the chain's trusted checkpoint is refused
 //     (REJECTED; Core "bad-fork-prior-to-checkpoint");
-//   - a fork header failing its PoW (CheckProofOfWork) is refused (REJECTED);
+//   - a fork header failing its PoW (CheckProofOfWork), its median time or
+//     its V4 nBits in the fork's own context is refused where it arrives
+//     (REJECTED), as Core checks every header against its own parent;
 //   - a header onto any retained header starts or extends a fork branch,
 //     kept aside until that branch carries strictly more Scrypt work
 //     (HeaderChain::header_credit) than the branch above its fork point;
@@ -173,6 +175,8 @@ inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const Head
             const uint32_t height = static_cast<uint32_t>(chain.base_height() + *fp + 1 + fork.headers.size());
             if (const auto why = pow_refusal(height); why != HeaderRefusal::NONE)
                 return refuse(why, height, {s.block_hash});
+            if (const auto why = chain.context_refusal(*fp, fork.headers, s); why != HeaderRefusal::NONE)
+                return refuse(why, height, {s.block_hash});
         }
         const u256 credit = fp ? chain.credit_on(*fp, fork.headers, s) : chain.header_credit(s);
         fork.headers.push_back(s);
@@ -182,6 +186,8 @@ inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const Head
         if (!chain.fork_allowed_from(*pp))
             return refuse(HeaderRefusal::FORK_BELOW_CHECKPOINT, height, {s.block_hash});
         if (const auto why = pow_refusal(height); why != HeaderRefusal::NONE)
+            return refuse(why, height, {s.block_hash});
+        if (const auto why = chain.context_refusal(*pp, {}, s); why != HeaderRefusal::NONE)
             return refuse(why, height, {s.block_hash});
         fork.parent = s.prev_hash;
         fork.headers.assign(1, s);
@@ -278,6 +284,10 @@ struct HeaderIngestState {
     int unconnecting_msgs = 0;    // headers messages in a row whose first header does not connect
     uint64_t digests = 0;         // PoW digests computed (fill_pow_hash)
     uint64_t disconnects = 0;     // peers the ingest asked to disconnect
+    // A disconnect asked for and not done yet (the next peer not dialled):
+    // the headers still arriving from the dropped peer are ignored, so they
+    // cannot ask for a second drop, of the next peer.
+    bool drop_pending = false;
     std::set<u256> refused;
     std::deque<u256> refused_order;
 
@@ -297,25 +307,29 @@ struct HeaderIngestState {
     {
         misbehavior = 0;
         unconnecting_msgs = 0;
+        drop_pending = false;
     }
 };
 
 // The misbehaviour points a header refusal costs the peer that sent it,
-// as Core's MaybePunishNodeForBlock: an invalid header (bad PoW, target,
-// nBits, algo, version) 100; a fork from below the checkpoint 100 when Core
-// refuses it too (its height below the checkpoint's; this chain refuses one
-// height more); time-too-new (the clock) and time-too-old (stricter here
-// while fewer than 11 headers are retained) nothing.
-inline int header_refusal_points(HeaderRefusal why, uint32_t height, std::optional<uint32_t> trusted_height)
+// as Core's MaybePunishNodeForBlock: an invalid header (high-hash, a target
+// out of range, bad-diffbits, bad-algo, bad-version, time-too-old: Core's
+// BLOCK_INVALID_HEADER / BLOCK_INVALID_ALGO) 100; time-too-new (the clock;
+// BLOCK_TIME_FUTURE) nothing; a fork from below this chain's checkpoint
+// nothing: Core refuses a fork only below its own last checkpoint
+// (mainnet 23,500,000), which the retained window never reaches, so the
+// floor here is stricter than Core's (a fork between them is a side branch
+// there). time-too-old is checked only where it is Core's (a chain holding
+// genesis, or 11 headers retained below the header).
+inline int header_refusal_points(HeaderRefusal why)
 {
     switch (why) {
     case HeaderRefusal::BAD_VERSION_OR_ALGO:
     case HeaderRefusal::BAD_TARGET:
     case HeaderRefusal::BAD_POW:
     case HeaderRefusal::BAD_DIFFBITS:
+    case HeaderRefusal::TIME_TOO_OLD:
         return 100;
-    case HeaderRefusal::FORK_BELOW_CHECKPOINT:
-        return trusted_height && height < *trusted_height ? 100 : 0;
     default:
         return 0;
     }
@@ -358,7 +372,8 @@ struct HeaderIngestOptions {
 // header: an id refused before, or a child of one, refused without its PoW
 // digest (100); its place found; the checks needing no digest
 // (HeaderChain::cheap_refusal, and a fork from below the checkpoint) before
-// the digest is computed; then linked (ingest_linked). A refusal costs the
+// the digest is computed (a fork header's median time and V4 nBits in the
+// fork's own context too); then linked (ingest_linked). A refusal costs the
 // peer its points (header_refusal_points); at 100 the rest of the message is
 // dropped and on_misbehaving asked to disconnect it.
 inline std::shared_ptr<EventDisposable>
@@ -382,8 +397,10 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                     return false;
                 state->new_peer();
                 ++state->disconnects;
-                if (opts.on_misbehaving)
+                if (opts.on_misbehaving) {
+                    state->drop_pending = true;   // cleared by the next peer's new_peer()
                     opts.on_misbehaving(why);
+                }
                 return true;
             };
             // A refused header: its points; an invalid one (100) is kept
@@ -392,7 +409,7 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
             HeaderRefusal quiet_why = HeaderRefusal::NONE;
             uint32_t quiet_height = 0;
             const auto refused = [&](HeaderRefusal why, uint32_t height, const std::vector<u256>& ids) {
-                const int points = header_refusal_points(why, height, chain.trusted_height());
+                const int points = header_refusal_points(why);
                 if (points >= kDiscouragementThreshold) {
                     for (const auto& id : ids)
                         state->refuse(id);
@@ -402,6 +419,8 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                 }
                 return punish(points, std::string(header_refusal_name(why)) + " at " + std::to_string(height));
             };
+            if (state->drop_pending)
+                return;   // from the peer being dropped
             if (headers.size() > kMaxHeadersPerMessage) {
                 punish(20, "headers message size = " + std::to_string(headers.size()));
                 return;
@@ -467,6 +486,8 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                 const auto tip = chain.tip_hash();
                 uint32_t height = chain.next_block_height();
                 bool on_tip = true;
+                std::optional<std::size_t> fork_at;   // a fork header's parent position
+                bool fork_extends = false;
                 if (!tip) {
                     if (chain.size() == 0 && !opts.genesis.is_zero() && chain.base_height() == 0)
                         height = 1;
@@ -486,8 +507,11 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                             continue;
                         }
                         height = static_cast<uint32_t>(chain.base_height() + *fp + 1 + fork->headers.size());
+                        fork_at = fp;
+                        fork_extends = true;
                     } else if (const auto pp = chain.find_index(prev)) {
                         height = static_cast<uint32_t>(chain.base_height() + *pp + 1);
+                        fork_at = pp;
                         if (!chain.fork_allowed_from(*pp)) {
                             if (refused(HeaderRefusal::FORK_BELOW_CHECKPOINT, height, {block_hash}))
                                 return;
@@ -500,8 +524,12 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                 }
                 // The checks that need no digest first.
                 HeaderSample s = make_header_fields(h);
-                if (const auto why = chain.cheap_refusal(s, height, on_tip); why != HeaderRefusal::NONE) {
-                    if (refused(why, height, {block_hash}))
+                HeaderRefusal cheap = chain.cheap_refusal(s, height, on_tip);
+                if (cheap == HeaderRefusal::NONE && fork_at)
+                    cheap = fork_extends ? chain.context_refusal(*fork_at, fork->headers, s)
+                                         : chain.context_refusal(*fork_at, {}, s);
+                if (cheap != HeaderRefusal::NONE) {
+                    if (refused(cheap, height, {block_hash}))
                         return;
                     continue;
                 }

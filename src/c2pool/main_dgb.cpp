@@ -1202,11 +1202,13 @@ int run_node(const core::CoinParams& params, bool testnet,
     auto header_state = std::make_shared<c2pool::dgb::HeaderIngestState>();
     header_opts.state = header_state;
     auto coin_peer_misbehaving = std::make_shared<std::function<void(const std::string&)>>();
-    header_opts.on_misbehaving = [coin_peer_misbehaving](const std::string& why) {
-        if (*coin_peer_misbehaving)
+    header_opts.on_misbehaving = [coin_peer_misbehaving, header_state](const std::string& why) {
+        if (*coin_peer_misbehaving) {
             (*coin_peer_misbehaving)(why);
-        else
+        } else {
             LOG_WARNING << "[DGB-HEADERS] the coin peer misbehaved (" << why << "): kept (--coin-daemon)";
+            header_state->new_peer();   // kept: its headers are read again
+        }
     };
     auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);
     // Pass the fee-proof UTXO view (nullptr when the lane is disarmed) so a
@@ -1533,16 +1535,24 @@ int run_node(const core::CoinParams& params, bool testnet,
         // Initial dial now so the driver's first tick finds a handshaking peer.
         dial_standalone_peer();
         // A peer that sent invalid headers: penalised in the peer set (not
-        // dialled again for a day), disconnected, the next one dialled.
+        // dialled again for a day), disconnected and not reconnected to, the
+        // next one dialled. Only while it is still the current peer: a drop
+        // queued for a peer already replaced does not touch the next one.
         *coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,
                                   dial_standalone_peer](const std::string& why) {
             const std::string peer = *standalone_current;
-            boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, dial_standalone_peer]() {
+            boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, standalone_current,
+                                    dial_standalone_peer]() {
+                if (peer != *standalone_current)
+                    return;   // already replaced
                 LOG_WARNING << "[DGB-HEADERS] disconnecting coin peer " << peer << ": " << why;
                 if (coin_peer_mgr && !peer.empty())
                     coin_peer_mgr->notify_misbehaving(peer);
-                if (coin_p2p)
+                if (coin_p2p) {
+                    coin_p2p->stop_reconnect();   // its 30 s reconnect would dial it again
                     coin_p2p->disconnect();
+                }
+                standalone_current->clear();
                 dial_standalone_peer();
             });
         };
