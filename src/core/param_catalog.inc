@@ -193,9 +193,17 @@ C2P_PARAM("sharechain.no_p2p_relay", Sharechain, BOOL, RESTART, C_DASH|C_DGB, LI
   C2P_ALIAS("sharechain.no_p2p_relay", BIN_DASH, "--no-p2p-relay", FLAG)
   C2P_ALIAS("sharechain.no_p2p_relay", BIN_DGB, "--no-p2p-relay", FLAG)
 
+// DGB is held at V35 until a flag day (operator, 2026-11-27): the V36 share
+// ratchet runs only when the operator enables it.
+C2P_PARAM("sharechain.v36_ratchet", Sharechain, BOOL, MONEY_RESTART, C_DGB, LIT, "false", NONE, "enable the V36 share ratchet (default: shares held at V35)")
+  C2P_ALIAS("sharechain.v36_ratchet", BIN_DGB, "--v36-ratchet", FLAG)
+
 C2P_PARAM("sharechain.deferred_mint", Sharechain, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "queue a solve a busy tracker declines and mint it when the lock frees (default off; --deferred-mint enables)")
   C2P_ALIAS("sharechain.deferred_mint", BIN_DASH, "--deferred-mint", FLAG)
   C2P_ALIAS("sharechain.deferred_mint", BIN_DASH, "--no-deferred-mint", FLAG_NO_PREFIX)
+
+C2P_PARAM("sharechain.frozen_job_cap_mb", Sharechain, INT64, RESTART, C_DASH, NONE, "", NONE, "frozen-job registry byte cap in MiB (default auto: min(256 MiB, memory.max/8), floor 64 MiB; range 1 MiB - 1 TiB, i.e. 1..1048576)")
+  C2P_ALIAS("sharechain.frozen_job_cap_mb", BIN_DASH, "--frozen-job-cap-mb", VALUE)
 
 C2P_PARAM("sharechain.max_conns", Sharechain, INT64, RESTART, C_LTC, LIT, "0", NONE, "max connections")
   C2P_ALIAS("sharechain.max_conns", BIN_LTC, "--max-conns", VALUE)
@@ -369,6 +377,62 @@ C2P_PARAM("stratum.http_per_ip", Stratum, INT64, RESTART, C_ALL, LIT, "6", NONE,
   C2P_ALIAS("stratum.http_per_ip", BIN_BCH, "--stratum-http-per-ip", VALUE)
   C2P_ALIAS("stratum.http_per_ip", BIN_BIP110, "--stratum-http-per-ip", VALUE)
 
+C2P_PARAM("stratum.tls_bind", Stratum, HOSTPORT, RESTART, C_ALL, LIT, "", HOSTPORT_V, "TLS stratum listener [HOST:]PORT (stratum+ssl://): a second stratum listener on the same server, same sessions and limits; PORT alone binds the stratum listener's host; needs stratum.tls_cert and stratum.tls_key (default: off)")
+  C2P_ALIAS("stratum.tls_bind", BIN_DASH, "--stratum-tls", VALUE)
+  C2P_ALIAS("stratum.tls_bind", BIN_LTC, "--stratum-tls", VALUE)
+  C2P_ALIAS("stratum.tls_bind", BIN_BTC, "--stratum-tls", VALUE)
+  C2P_ALIAS("stratum.tls_bind", BIN_DGB, "--stratum-tls", VALUE)
+  C2P_ALIAS("stratum.tls_bind", BIN_BCH, "--stratum-tls", VALUE)
+  C2P_ALIAS("stratum.tls_bind", BIN_BIP110, "--stratum-tls", VALUE)
+
+C2P_PARAM("stratum.tls_cert", Stratum, PATH, RESTART, C_ALL, LIT, "", NONE, "PEM certificate chain (leaf first) of the TLS stratum listener; re-read with the key when either file changes and on SIGHUP")
+  C2P_ALIAS("stratum.tls_cert", BIN_DASH, "--stratum-tls-cert", VALUE)
+  C2P_ALIAS("stratum.tls_cert", BIN_LTC, "--stratum-tls-cert", VALUE)
+  C2P_ALIAS("stratum.tls_cert", BIN_BTC, "--stratum-tls-cert", VALUE)
+  C2P_ALIAS("stratum.tls_cert", BIN_DGB, "--stratum-tls-cert", VALUE)
+  C2P_ALIAS("stratum.tls_cert", BIN_BCH, "--stratum-tls-cert", VALUE)
+  C2P_ALIAS("stratum.tls_cert", BIN_BIP110, "--stratum-tls-cert", VALUE)
+
+C2P_PARAM("stratum.tls_key", Stratum, PATH, RESTART, C_ALL, LIT, "", NONE, "PEM private key of the TLS stratum listener (not passphrase-protected); re-read with the certificate when either file changes and on SIGHUP")
+  C2P_ALIAS("stratum.tls_key", BIN_DASH, "--stratum-tls-key", VALUE)
+  C2P_ALIAS("stratum.tls_key", BIN_LTC, "--stratum-tls-key", VALUE)
+  C2P_ALIAS("stratum.tls_key", BIN_BTC, "--stratum-tls-key", VALUE)
+  C2P_ALIAS("stratum.tls_key", BIN_DGB, "--stratum-tls-key", VALUE)
+  C2P_ALIAS("stratum.tls_key", BIN_BCH, "--stratum-tls-key", VALUE)
+  C2P_ALIAS("stratum.tls_key", BIN_BIP110, "--stratum-tls-key", VALUE)
+
+C2P_PARAM("stratum.tls_rate_per_ip", Stratum, DBL, RESTART, C_ALL, LIT, "5", NONE, "TLS stratum accepts a second from one address, one /64 for IPv6, before the handshake (token bucket rate; 0 = no limit)")
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_DASH, "--stratum-tls-rate-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_LTC, "--stratum-tls-rate-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_BTC, "--stratum-tls-rate-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_DGB, "--stratum-tls-rate-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_BCH, "--stratum-tls-rate-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_rate_per_ip", BIN_BIP110, "--stratum-tls-rate-per-ip", VALUE)
+
+C2P_PARAM("stratum.tls_burst_per_ip", Stratum, INT64, RESTART, C_ALL, LIT, "20", NONE, "TLS stratum accepts from one address, one /64 for IPv6, allowed back to back after a quiet spell (token bucket size)")
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_DASH, "--stratum-tls-burst-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_LTC, "--stratum-tls-burst-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_BTC, "--stratum-tls-burst-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_DGB, "--stratum-tls-burst-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_BCH, "--stratum-tls-burst-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_burst_per_ip", BIN_BIP110, "--stratum-tls-burst-per-ip", VALUE)
+
+C2P_PARAM("stratum.tls_handshakes", Stratum, INT64, RESTART, C_ALL, LIT, "32", NONE, "TLS handshakes in progress at once on the TLS stratum listener; at the limit the oldest one older than 1.5 s is evicted, else a new connection is closed (0 = no limit)")
+  C2P_ALIAS("stratum.tls_handshakes", BIN_DASH, "--stratum-tls-handshakes", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes", BIN_LTC, "--stratum-tls-handshakes", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes", BIN_BTC, "--stratum-tls-handshakes", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes", BIN_DGB, "--stratum-tls-handshakes", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes", BIN_BCH, "--stratum-tls-handshakes", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes", BIN_BIP110, "--stratum-tls-handshakes", VALUE)
+
+C2P_PARAM("stratum.tls_handshakes_per_ip", Stratum, INT64, RESTART, C_ALL, LIT, "8", NONE, "TLS handshakes in progress at once from one address, one /64 for IPv6 (0 = no limit)")
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_DASH, "--stratum-tls-handshakes-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_LTC, "--stratum-tls-handshakes-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_BTC, "--stratum-tls-handshakes-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_DGB, "--stratum-tls-handshakes-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_BCH, "--stratum-tls-handshakes-per-ip", VALUE)
+  C2P_ALIAS("stratum.tls_handshakes_per_ip", BIN_BIP110, "--stratum-tls-handshakes-per-ip", VALUE)
+
 C2P_PARAM("web.port", WebOps, UINT16, RESTART, C_ALL, FROM_POOL_CONFIG, "", PORT_RANGE, "dashboard/web bind port (0=off)")
   C2P_ALIAS("web.port", BIN_DASH, "--web-port", VALUE)
   C2P_ALIAS("web.port", BIN_DASH, "--http-port", VALUE)
@@ -403,8 +467,13 @@ C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110, NONE,
 C2P_PARAM("web.cors_origin", WebOps, STRING, LIVE, C_LTC, LIT, "", NONE, "CORS origin")
   C2P_ALIAS("web.cors_origin", BIN_LTC, "--cors-origin", VALUE)
 
-C2P_PARAM("web.analytics_id", WebOps, STRING, LIVE, C_LTC, LIT, "", NONE, "analytics id")
+C2P_PARAM("web.analytics_id", WebOps, STRING, LIVE, C_ALL, LIT, "", NONE, "Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; empty = off (default). Every HTML page the node serves then shows a consent bar; only after a visitor accepts are GA4 page views sent, with addresses and query strings stripped. The operator is responsible for the privacy notice. A value that is not a measurement ID is refused on the command line and ignored with a warning in a settings file")
+  C2P_ALIAS("web.analytics_id", BIN_DASH, "--analytics-id", VALUE)
   C2P_ALIAS("web.analytics_id", BIN_LTC, "--analytics-id", VALUE)
+  C2P_ALIAS("web.analytics_id", BIN_BTC, "--analytics-id", VALUE)
+  C2P_ALIAS("web.analytics_id", BIN_DGB, "--analytics-id", VALUE)
+  C2P_ALIAS("web.analytics_id", BIN_BCH, "--analytics-id", VALUE)
+  C2P_ALIAS("web.analytics_id", BIN_BIP110, "--analytics-id", VALUE)
 
 C2P_PARAM("global.rss_limit_mb", Global, INT64, LIVE, C_LTC, LIT, "4000", NONE, "RSS limit MB (abort over)")
   C2P_ALIAS("global.rss_limit_mb", BIN_LTC, "--rss-limit-mb", VALUE)
@@ -484,9 +553,11 @@ C2P_PARAM("money.payout_address", Money, STRING, MONEY_RESTART, C_LTC, LIT, "", 
 C2P_PARAM("money.node_owner_script", Money, HEX, MONEY_RESTART, C_LTC, LIT, "", HEX_EVEN, "node-owner output script")
   C2P_ALIAS("money.node_owner_script", BIN_LTC, "--node-owner-script", VALUE)
 
-C2P_PARAM("money.merged_operator_address", Money, STRING, MONEY_RESTART, C_LTC|C_DOGE, LIT, "", ADDR_COIN, "merged (doge) fee address")
+C2P_PARAM("money.merged_operator_address", Money, STRING, MONEY_RESTART, C_LTC|C_DOGE|C_DGB, LIT, "", ADDR_COIN, "merged (doge) fee address")
   C2P_ALIAS("money.merged_operator_address", BIN_LTC, "--node-owner-merged-address", VALUE)
   C2P_ALIAS("money.merged_operator_address", BIN_LTC, "--merged-operator-address", VALUE)
+  C2P_ALIAS("money.merged_operator_address", BIN_DGB, "--node-owner-merged-address", VALUE)
+  C2P_ALIAS("money.merged_operator_address", BIN_DGB, "--merged-operator-address", VALUE)
 
 C2P_PARAM("money.payout_pubkey_hash", Money, HEX, MONEY_RESTART, C_DASH, LIT, "", HEX_EVEN, "P2PKH for mine-block")
   C2P_ALIAS("money.payout_pubkey_hash", BIN_DASH, "--payout-pubkey-hash", VALUE)
@@ -495,7 +566,7 @@ C2P_PARAM("money.auto_detect_wallet", Money, TRISTATE_BOOL, MONEY_RESTART, C_LTC
   C2P_ALIAS("money.auto_detect_wallet", BIN_LTC, "--auto-detect-wallet", FLAG)
   C2P_ALIAS("money.auto_detect_wallet", BIN_LTC, "--no-auto-detect-wallet", FLAG_NO_PREFIX)
 
-C2P_PARAM("money.redistribute", Money, ENUM_STR, MONEY_RESTART, C_DASH|C_LTC|C_DGB, LIT, "pplns", ENUM_MEMBER, "unnamed-share redistribution")
+C2P_PARAM("money.redistribute", Money, ENUM_STR, MONEY_RESTART, C_DASH|C_LTC|C_DGB, LIT, "split", ENUM_MEMBER, "unattributable-share redistribution (split: 50% node owner / 50% donation)")
   C2P_ALIAS("money.redistribute", BIN_DASH, "--redistribute", VALUE)
   C2P_ALIAS("money.redistribute", BIN_LTC, "--redistribute", VALUE)
   C2P_ALIAS("money.redistribute", BIN_DGB, "--redistribute", VALUE)
@@ -677,6 +748,9 @@ C2P_PARAM("embedded.null_arm", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, N
 
 C2P_PARAM("embedded.include_mn_special_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "DIP special-tx superset types 1-4 (daemonless default ON)")
   C2P_ALIAS("embedded.include_mn_special_txs", BIN_DASH, "--embedded-include-mn-special-txs", FLAG_OPT_EQFALSE)
+
+C2P_PARAM("embedded.include_v24_provider_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "Dash v24 provider types 10-12 and v3 (ExtAddr) ProTx payloads, including shared registrations, with the special-tx superset (default ON; =false keeps them out, v1/v2 ProTx unaffected)")
+  C2P_ALIAS("embedded.include_v24_provider_txs", BIN_DASH, "--embedded-include-v24-provider-txs", FLAG_OPT_EQFALSE)
 
 C2P_PARAM("embedded.fresh_datum_race", Embedded, TRISTATE_BOOL, LIVE, C_DASH, NONE, "", NONE, "race freshest getmnlistd (default ON)")
   C2P_ALIAS("embedded.fresh_datum_race", BIN_DASH, "--embedded-fresh-datum-race", FLAG_OPT_EQFALSE)

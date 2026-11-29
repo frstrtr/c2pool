@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,10 +90,34 @@ public:
     // and merged addresses), decided when the job is built, as p2pool does in
     // get_work: the work source may give the job to the node operator (the
     // node fee) or redistribute a payout a share cannot carry (an empty
-    // login). The share made from the job carries exactly these. Default:
-    // unchanged.
-    virtual void decide_job_payout(std::vector<unsigned char>& /*payout_script*/,
-                                   std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged*/) const {}
+    // login). The share made from the job carries exactly these. Returns the
+    // donation the job's shares carry when the decision sets one (a split
+    // job, --redistribute split: the node owner's payout with half the
+    // share's weight to the donation); the caller passes it to
+    // build_connection_coinbase_for and keeps it with the job, so the share
+    // carries the donation its ref_hash committed to. None: the node's own.
+    // Default: unchanged, none.
+    virtual std::optional<uint16_t> decide_job_payout(
+        std::vector<unsigned char>& /*payout_script*/,
+        std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged*/) const
+    {
+        return std::nullopt;
+    }
+
+    // A payout address the coin accepts but whose shares the node cannot
+    // build (e.g. BCH v35 shares carry only a legacy P2PKH/P2SH address), or
+    // an empty login (`username` empty) on a work source that does not
+    // redistribute one (DGB): non-empty = the reason mining.authorize is
+    // refused, so the miner is told instead of hashing for shares that are
+    // never minted. Default: none.
+    virtual std::string authorize_refusal(const std::string& /*username*/) const { return {}; }
+
+    // The difficulty (INTERNAL units, as "+N" and the difficulty hint) a
+    // session starts at when its login names none: no "+N", no password
+    // "d=N", no mining.suggest_difficulty before the first authorize.
+    // Applied once, as the difficulty hint (bounded by [min, max] and the
+    // pool-share ceiling). 0 (default): the vardiff floor, as before.
+    virtual double start_difficulty(const PayoutKey& /*login_key*/) const { return 0.0; }
 
     // ── Per-connection bookkeeping ───────────────────────────────────────
     // Lifecycle: register on authorize, update each share, unregister on
@@ -112,6 +137,11 @@ public:
     // need no override; MiningInterface stores it for dashboard display.
     virtual void update_stratum_worker_rtt(const std::string& /*session_id*/,
                                            double /*rtt_ms*/) {}
+
+    // Optional: the worker's payout label changed after its authorize (case
+    // 4 from a later mining.set_merged_addresses). Default no-op.
+    virtual void update_stratum_worker_payout_warning(const std::string& /*session_id*/,
+                                                      const std::string& /*warning*/) {}
 
     // ── Work generation ──────────────────────────────────────────────────
     // Called per-job-issue (when sending mining.notify). Implementors
@@ -158,13 +188,25 @@ public:
     /// job got the easiest share the band allows, 30x easier than its miner's
     /// at the hard edge: its shares weighed 1/30 of the work behind them and
     /// it ended at its first, quick share. Sized by the login, a fee job is
-    /// the job it replaced but for its payout. Default: the plain build.
+    /// the job it replaced but for its payout. `share_donation` is the one
+    /// decide_job_payout returned for the job (none: the node's own); a work
+    /// source whose decide_job_payout sets one commits its shares to it.
+    /// `desired_share_difficulty` is the login's "/N" (none: no "/N"), read
+    /// once for the job: p2pool get_user_details' desired_share_target =
+    /// difficulty_to_target(N) (chain::difficulty_to_target), which get_work
+    /// takes in place of its per-miner caps, then clips into the chain's band
+    /// as any desired target. A work source that sizes a job's share target
+    /// per miner uses it; one that does not ignores it.
+    /// Default: the plain build (the default decide_job_payout sets none;
+    /// `desired_share_difficulty` ignored).
     virtual CoinbaseResult build_connection_coinbase_for(
         const PayoutKey& /*login_key*/,
         const uint256& prev_share_hash,
         const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
-        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        const std::optional<uint16_t>& /*share_donation*/ = std::nullopt,
+        const std::optional<double>& /*desired_share_difficulty*/ = std::nullopt) const
     {
         return build_connection_coinbase(prev_share_hash, extranonce1_hex, payout_script, merged_addrs);
     }
@@ -224,6 +266,24 @@ public:
         uint32_t version, const std::string& prevhash_hex,
         const std::string& nbits_hex,
         const std::vector<std::string>& merkle_branches) const = 0;
+
+    /// compute_share_difficulty, also handing back the header it hashed and
+    /// the digest (`pow`), so the stratum session can pass them to
+    /// mining_submit (JobSnapshot::gate_pow) instead of the same header being
+    /// hashed again there. Same difficulty as compute_share_difficulty.
+    /// Default: compute_share_difficulty, `pow` left not valid.
+    virtual double compute_share_difficulty_pow(
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches,
+        SharePow& /*pow*/) const
+    {
+        return compute_share_difficulty(coinb1, coinb2, extranonce1, extranonce2, ntime, nonce,
+                                        version, prevhash_hex, nbits_hex, merkle_branches);
+    }
 
     /// Record an ACCEPTED pseudoshare for the dashboard "Best Share" card
     /// (the highest-difficulty share seen — how close a miner got to a block).
