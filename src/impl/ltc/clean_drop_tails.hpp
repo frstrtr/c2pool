@@ -144,14 +144,14 @@ DropTailsResult drop_tails(Tracker& tracker, const Hint& supersede_hint, int32_t
             // verification silently restarts convergence (looks like the
             // original stickiness). The exemption lifts once it verifies to
             // CHAIN_LENGTH and the hint deactivates, when normal drop-tails
-            // resumes. Matched by segment id (the shared missing-parent).
-            if (supersede_hint.active) {
-                try {
-                    if (tracker.chain.contains(tail_hash) &&
-                        tracker.chain.get_last(tail_hash) == supersede_hint.target_segment_last)
-                        continue;
-                } catch (...) {}
-            }
+            // resumes. Matched by segment id (the shared missing parent):
+            // get_tails() is keyed by that missing parent, so tail_hash IS
+            // the segment id, the value compute_supersede_hint stores
+            // (chain.get_last(target_head)). The earlier guard required
+            // chain.contains(tail_hash), which a missing parent never is, so
+            // the exemption never fired.
+            if (supersede_hint.active && tail_hash == supersede_hint.target_segment_last)
+                continue;
 
             int32_t min_height = 0;  // default 0 → skip if no valid heads
             for (auto& hh : head_hashes) {

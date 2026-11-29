@@ -10,8 +10,9 @@
 // every head of the tail to the chain's end (5 heads, ~24k shares).
 //
 // Pinned here:
-//   * old_drop_tails() below is master's Step 3 verbatim (node.cpp
-//     clean_tracker, logs removed, a removal record added). Over seeded random
+//   * old_drop_tails() below is master's Step 3 (node.cpp clean_tracker, logs
+//     removed, a removal record added), with the supersede exemption as fixed
+//     (#2242: the tail key compared with the hint's segment id). Over seeded random
 //     forests (draining shapes with several tails, sibling first layers, forks
 //     below heads, segments added children first, stale heads removed and
 //     re-added; forests inserted in shuffled order with forks at every depth
@@ -23,10 +24,10 @@
 //     heights); also on a multi-tail forest that hits the 1000-layer cap, on a
 //     tail with two children each carrying its own head (remove() branch 4,
 //     then 3), and with no cache mismatch anywhere.
-//   * The restart-reorg exemption in Step 3 never fires (a tail key is a
-//     missing hash, so chain.contains(tail) is false), in master as in the new
-//     step: pinned, so the random forests' hint-on variant is not read as
-//     coverage of it.
+//   * The restart-reorg exemption (#2242): with the hint on, the tail whose key
+//     is the hint's segment id is never trimmed, so the challenger keeps its
+//     full depth, while every other tail trims as before. The old guard
+//     (chain.contains(tail), false for every tail key) never fired.
 //   * The safety net: a tracker change the cache does not model (a removed
 //     share re-added mid-pass) is caught at the end of the call and switches
 //     the cache off for the process.
@@ -127,13 +128,8 @@ void old_drop_tails(ltc::ShareTracker& tracker, const ltc::SupersedeHint& hint, 
         auto tails_copy = tracker.chain.get_tails();
         for (auto& [tail_hash, head_hashes] : tails_copy)
         {
-            if (hint.active) {
-                try {
-                    if (tracker.chain.contains(tail_hash) &&
-                        tracker.chain.get_last(tail_hash) == hint.target_segment_last)
-                        continue;
-                } catch (...) {}
-            }
+            if (hint.active && tail_hash == hint.target_segment_last)
+                continue;
 
             int32_t min_height = 0;  // default 0 → skip if no valid heads
             for (auto& hh : head_hashes) {
@@ -609,9 +605,8 @@ TEST_F(LtcCleanDropTails, RandomForestsCachedRemovesWhatTheMasterLoopRemoves)
             const auto uc = grow(c);
             ASSERT_EQ(snapshot(a.chain, ua), snapshot(b.chain, ub)) << "seed " << seed;
             // Variant 2 runs with the supersede hint on, naming one of the
-            // forest's tails; the exemption cannot fire in Step 3 (see
-            // SupersedeExemptionIsDeadInStep3), so this checks only that an
-            // active hint changes nothing.
+            // forest's tails: that tail is exempt (#2242), in the reference
+            // as in the cached step, and the cache stays exact around it.
             std::mt19937_64 ra(seed * 31 + variant), rb(seed * 31 + variant), rc(seed * 31 + variant);
             const ltc::SupersedeHint ha = hint_for(a, variant == 2, ra);
             const ltc::SupersedeHint hb = hint_for(b, variant == 2, rb);
@@ -745,11 +740,13 @@ TEST_F(LtcCleanDropTails, TwoChildrenEachWithItsOwnHeadDrainIndependently)
     EXPECT_EQ(b.chain.get_tails().size(), 2u);
 }
 
-// Pre-existing, in master as in the new step: Step 3's restart-reorg
-// exemption cannot fire. A tail key is a missing hash, so
-// chain.contains(tail_hash) is false for every tail; a hint naming the only
-// tail (exactly what compute_supersede_hint stores) exempts nothing.
-TEST_F(LtcCleanDropTails, SupersedeExemptionIsDeadInStep3)
+// #2242: Step 3's restart-reorg exemption fires. A tail key is the
+// segment's missing parent, the value compute_supersede_hint stores as
+// target_segment_last; with the hint on, that segment is never trimmed.
+// (Before the fix the guard required chain.contains(tail_hash), false for
+// every tail key, so a hint naming the only tail exempted nothing and the
+// segment drained.)
+TEST_F(LtcCleanDropTails, SupersedeExemptionKeepsChallengerSegment)
 {
     QuietLog quiet;
     auto build = [](ltc::ShareTracker& t) {
@@ -761,18 +758,74 @@ TEST_F(LtcCleanDropTails, SupersedeExemptionIsDeadInStep3)
         }
         return p;
     };
-    ltc::ShareTracker a, b;
+    ltc::ShareTracker a, b, c;
     const uint256 tip_a = build(a);
     build(b);
+    build(c);
     ltc::SupersedeHint hint;
     hint.active = true;
     hint.target_segment_last = a.chain.get_last(tip_a);
     ASSERT_EQ(hint.target_segment_last, make_hash(0x77, 0xffffff));
-    std::vector<uint256> rem_old, rem_new;
+    std::vector<uint256> rem_old, rem_new, rem_off;
     old_drop_tails(a, hint, /*CL=*/5, &rem_old);
-    ltc::drop_tails(b, hint, /*CL=*/5, false, &rem_new);
-    EXPECT_GT(rem_old.size(), 0u) << "master's loop exempted the tail: the exemption does fire";
+    const auto res = ltc::drop_tails(b, hint, /*CL=*/5, false, &rem_new);
+    EXPECT_TRUE(rem_new.empty()) << "the challenger segment was trimmed";
     EXPECT_EQ(rem_new, rem_old);
+    EXPECT_FALSE(res.cache_mismatch);
+    EXPECT_EQ(b.chain.size(), 60u) << "full depth kept";
+    // The same segment with the hint off drains as before.
+    ltc::drop_tails(c, ltc::SupersedeHint{}, /*CL=*/5, false, &rem_off);
+    EXPECT_GT(rem_off.size(), 0u);
+}
+
+// #2242: two segments, each past the threshold; the hint names one. The
+// challenger keeps its full depth and the sibling segment is trimmed exactly
+// as with no hint (reference loop, cache on and off agree).
+TEST_F(LtcCleanDropTails, ChallengerSurvivesTrimSiblingTrimmed)
+{
+    QuietLog quiet;
+    const int32_t CL = 5;
+    auto build = [](ltc::ShareTracker& t, unsigned char tag, int n) {
+        uint256 p = make_hash(tag, 0xffffff);
+        for (int i = 0; i < n; ++i) {
+            const uint256 h = make_hash(tag, static_cast<uint64_t>(i));
+            t.add(make_share(h, p, 0x1e0fffff));
+            p = h;
+        }
+        return p;
+    };
+    ltc::ShareTracker a, b, c, nohint;
+    for (auto* t : {&a, &b, &c, &nohint}) {
+        build(*t, 0x71, 60);   // challenger
+        build(*t, 0x72, 45);   // sibling
+    }
+    ltc::SupersedeHint hint;
+    hint.active = true;
+    hint.target_segment_last = make_hash(0x71, 0xffffff);
+    std::vector<uint256> rem_old, rem_new, rem_uncached, rem_nohint;
+    old_drop_tails(a, hint, CL, &rem_old);
+    const auto res = ltc::drop_tails(b, hint, CL, false, &rem_new);
+    {
+        CacheOff off;
+        ltc::drop_tails(c, hint, CL, false, &rem_uncached);
+    }
+    ltc::drop_tails(nohint, ltc::SupersedeHint{}, CL, false, &rem_nohint);
+    ASSERT_FALSE(res.cache_mismatch);
+    EXPECT_EQ(rem_new, rem_old);
+    EXPECT_EQ(rem_uncached, rem_old);
+    ASSERT_FALSE(rem_new.empty()) << "the sibling must trim";
+    std::set<uint256> sibling;
+    for (int i = 0; i < 45; ++i)
+        sibling.insert(make_hash(0x72, static_cast<uint64_t>(i)));
+    for (const auto& h : rem_new)
+        EXPECT_TRUE(sibling.count(h)) << "only sibling shares are removed";
+    for (int i = 0; i < 60; ++i)
+        EXPECT_TRUE(b.chain.contains(make_hash(0x71, static_cast<uint64_t>(i)))) << "challenger share " << i;
+    std::vector<uint256> sibling_nohint;
+    for (const auto& h : rem_nohint)
+        if (sibling.count(h))
+            sibling_nohint.push_back(h);
+    EXPECT_EQ(rem_new, sibling_nohint) << "the sibling trims exactly as with no hint";
 }
 
 // Forests inserted in shuffled, reversed or block-shuffled order, with trunks
