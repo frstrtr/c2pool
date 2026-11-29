@@ -3325,13 +3325,12 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
                 merged_addrs.push_back({chain_id, std::move(script)});
         }
 
-        // No payout a share can carry (an empty login, a P2WSH / P2TR one),
-        // on a lane whose work source pays it (StratumConfig::
-        // case4_from_login_given): case 4's parent from the addresses this
-        // login named itself, as update_case4_parent; none named: the payout
-        // is left to the work source.
-        if (!payout_unusable_ && mining_interface_->get_stratum_config().case4_from_login_given
-            && !core::merged_addr::share_carries(payout_script)) {
+        // No payout (an accepted empty login) on a lane whose work source
+        // pays it (StratumConfig::case4_from_login_given): case 4's parent
+        // from the addresses this login named itself, as update_case4_parent;
+        // none named: the payout is left to the work source.
+        if (!payout_unusable_ && authorized_ && payout_script.empty()
+            && mining_interface_->get_stratum_config().case4_from_login_given) {
             auto c4 = core::merged_addr::case4_parent(login_given_, merged_table(), [this](uint32_t id) {
                 return mining_interface_ && mining_interface_->has_merged_chain(id);
             });

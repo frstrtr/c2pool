@@ -182,13 +182,11 @@ public:
     /// Whether a --redistribute policy pays the jobs with no payout (split,
     /// or a fallback picker).
     bool payout_policy_bound() const;
-    /// Why the bound policy cannot pay a login with no payout now (no split
-    /// owner, and set_fallback_refusal_fn's reason); empty: it can.
-    std::string policy_refusal() const;
-    // An empty login, or a DGB address a V35 share cannot carry (P2WSH,
-    // P2TR: told once per address), with no --redistribute policy bound, or
-    // one that can pay nobody now (policy_refusal): refused at authorize,
-    // with the reason (else its work is the policy's).
+
+    // An empty login with no --redistribute policy bound (with one, its work
+    // is the policy's), or a DGB address no share carries (P2WSH, P2TR:
+    // whatever the policy, never redirected): refused at authorize, with the
+    // reason.
     std::string                         authorize_refusal(const std::string& username) const override;
 
     // ── IWorkSource: per-connection bookkeeping ──────────────────────────
@@ -316,16 +314,12 @@ public:
     void set_mint_share_fn(MintShareFn fn);
 
     /// Optional node-local fallback payout selector (Redistribute V2, #307):
-    /// the --redistribute policy's pick (pplns, fee, boost, donate) for a job
-    /// with no payout a share can carry, made when the job is built
-    /// (decide_job_payout); an empty script: no pick now, the job held. Empty
+    /// the --redistribute policy's pick (pplns, fee, boost, donate; no pick:
+    /// the donation) for an empty-login job, made when the job is built
+    /// (decide_job_payout); an empty script: none now, the job held. Empty
     /// until bound. Consensus-safe: chooses only this node's own stamp.
     using FallbackPayoutFn = std::function<std::vector<unsigned char>()>;
     void set_fallback_payout_fn(FallbackPayoutFn fn);
-    /// Why that policy cannot pay anyone now (authorize_refusal's reason for
-    /// a login with no payout); empty: it can. Unbound: never refused.
-    using FallbackRefusalFn = std::function<std::string()>;
-    void set_fallback_refusal_fn(FallbackRefusalFn fn);
 
     /// Producer seam for the per-connection coinbase (Phase B live-wire).
     /// Given the share-chain tip a miner builds ON TOP OF, plus this session's
@@ -569,14 +563,10 @@ private:
 
     // Node-local --redistribute fallback payout selector (#307). Empty until
     // bound in main_dgb; consumed when a job with no payout is built
-    // (decide_job_payout), and its refusal at authorize.
+    // (decide_job_payout).
     mutable std::mutex          fallback_payout_mutex_;
     FallbackPayoutFn            fallback_payout_fn_;
-    FallbackRefusalFn           fallback_refusal_fn_;       // under fallback_payout_mutex_
     std::vector<unsigned char>  split_owner_script_;   // --redistribute split (under fallback_payout_mutex_)
-    // The uncarriable payout scripts already told about (once each, at most
-    // 4096 kept).
-    mutable std::set<std::vector<unsigned char>> uncarried_logged_;   // under fallback_payout_mutex_
 
     // Node-owner fee (p2pool -f/--fee). Guarded by node_owner_fee_mutex_.
     // Default off (pct 0, empty script) => effective_payout_script returns the

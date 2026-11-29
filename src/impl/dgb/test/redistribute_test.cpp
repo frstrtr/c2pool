@@ -450,7 +450,10 @@ TEST(DgbRedistribute, APickPaysTheShapeItWasReadFrom)
     std::vector<unsigned char> wsh{0x00, 0x20};
     wsh.insert(wsh.end(), 32, 0x5a);
     std::vector<unsigned char> mangle(sh.begin(), sh.end() - 1);   // a914<20>, no 87
-    for (const auto& spk : {wsh, mangle, std::vector<unsigned char>{}})
+    std::vector<unsigned char> zero{0x76, 0xa9, 0x14};
+    zero.insert(zero.end(), 20, 0x00);
+    zero.insert(zero.end(), {0x88, 0xac});   // a valid shape, the zero key: never paid
+    for (const auto& spk : {wsh, mangle, zero, std::vector<unsigned char>{}})
         EXPECT_FALSE(dgb::redistribute_pick_of(spk).has_value());
     dgb::RedistributeResult odd = *dgb::redistribute_pick_of(pkh);
     odd.pubkey_type = 3;
@@ -515,41 +518,60 @@ TEST(DgbRedistribute, TheV35WindowPaysEachRecipientItsOwnScript)
     EXPECT_EQ(paid, (std::set<std::vector<unsigned char>>{pkh, sh, wpkh}));
 }
 
-// A term that can pay nobody now (fee without the owner's identity, pplns on
-// an empty window without it) gives its turn to the spec's other terms; a
-// spec none of whose terms can ever pay is said by can_ever_pay.
-TEST(DgbRedistribute, ATermThatCanPayNobodyYieldsToTheOthers)
+// No pick pays the donation, as LTC (main_ltc.cpp pick_locked): the script
+// python p2pool-dgb pays the donation weight to for the share version. V35:
+// the P2PKH of the forrestv DONATION_SCRIPT key, whose weight is merged into
+// that P2PK output (v35_donation_address, pplns_payout_split.hpp); V36: the
+// COMBINED_DONATION_SCRIPT P2SH. Fee without an owner, pplns on an empty
+// window without one, donate, and a pick of a type no share carries all pay
+// it; a rolled term never passes its turn to another.
+TEST(DgbRedistribute, ANoPickPaysTheDonationAsLtc)
 {
-    dgb::ShareTracker t;
+    const auto& p2pk = dgb::PoolConfig::DONATION_SCRIPT;
+    const std::vector<unsigned char> p2pk_v(p2pk.begin(), p2pk.end());
+    const auto v35 = dgb::donation_pick_for(35);
+    EXPECT_EQ(v35.pubkey_type, 0);
+    const auto v35_script = dgb::redistribute_script_of(v35);
+    ASSERT_EQ(v35_script.size(), 25u);
+    const auto net = dgb::v35_address_net(false);
+    EXPECT_EQ(dgb::v35_script_to_address(v35_script, net), dgb::v35_donation_address(p2pk_v, net))
+        << "the V35 donation pick is not the address python merges into DONATION_SCRIPT";
+    const std::vector<unsigned char> combined(dgb::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
+                                              dgb::PoolConfig::COMBINED_DONATION_SCRIPT.end());
+    EXPECT_EQ(dgb::redistribute_script_of(dgb::donation_pick_for(36)), combined);
+
+    dgb::ShareTracker t;   // empty: the tip's version is V35's
     uint256 best;
-    uint160 don;
-    std::memset(don.data(), 0xBB, 20);
-    for (const char* spec : {"fee:50,donate:50", "pplns:90,donate:10"}) {
+    for (const char* spec : {"pplns", "boost", "fee", "donate", "fee:50,donate:50", "fee:50,pplns:50"}) {
         dgb::Redistributor r;
         r.set_hybrid_weights(dgb::parse_redistribute_spec(spec));
-        r.set_donation_identity(don, 2);
-        EXPECT_TRUE(r.can_ever_pay()) << spec;
-        EXPECT_TRUE(r.pays_without_window()) << spec;
-        for (int i = 0; i < 60; ++i) {
-            const auto res = r.pick(t, best);
-            EXPECT_EQ(res.pubkey_hash, don) << spec;
-            EXPECT_EQ(res.pubkey_type, 2) << spec;
-        }
+        for (int i = 0; i < 20; ++i)
+            EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), v35_script) << spec;
     }
-    dgb::Redistributor fee_only;
-    fee_only.set_hybrid_weights(dgb::parse_redistribute_spec("fee"));
-    EXPECT_FALSE(fee_only.can_ever_pay());
-    EXPECT_TRUE(fee_only.pick(t, best).pubkey_hash.IsNull());
     uint160 op;
     std::memset(op.data(), 0xAA, 20);
+    {
+        dgb::Redistributor r;
+        r.set_mode(dgb::RedistributeMode::FEE);
+        r.set_operator_identity(op, 3);   // a type no share carries
+        EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), v35_script);
+        r.set_operator_identity(op, 0);
+        std::vector<unsigned char> owner{0x76, 0xa9, 0x14};
+        owner.insert(owner.end(), 20, 0xAA);
+        owner.insert(owner.end(), {0x88, 0xac});
+        EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), owner) << "fee with an owner pays the owner";
+    }
+    dgb::Redistributor fee_only;
+    fee_only.set_hybrid_weights(dgb::parse_redistribute_spec("fee:60,donate:40"));
+    EXPECT_FALSE(fee_only.pays_besides_donation());
     fee_only.set_operator_identity(op, 0);
-    EXPECT_TRUE(fee_only.can_ever_pay());
+    EXPECT_TRUE(fee_only.pays_besides_donation());
     dgb::Redistributor pplns;
     pplns.set_mode(dgb::RedistributeMode::PPLNS);
-    EXPECT_TRUE(pplns.can_ever_pay());
-    EXPECT_FALSE(pplns.pays_without_window());
+    EXPECT_TRUE(pplns.pays_besides_donation());
+    EXPECT_TRUE(pplns.picks_the_window());
     EXPECT_FALSE(pplns.has_operator_identity());
-    EXPECT_TRUE(pplns.pick(t, best).pubkey_hash.IsNull()) << "an empty window, no owner: no pick";
+    EXPECT_TRUE(pplns.pick(t, best).pubkey_hash.IsNull()) << "the rolled term's own pick: none";
 }
 
 } // namespace
