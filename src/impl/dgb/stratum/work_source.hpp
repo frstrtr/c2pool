@@ -415,6 +415,11 @@ public:
     void publish_gbt(const GbtTip& tip);
     void set_gbt_poller_bound(bool on) { gbt_poller_bound_.store(on); }
     static constexpr int64_t kGbtBodyFreshSec = 4;   // two 2 s poll periods
+    /// Published template changes that move the work (the work generation):
+    /// another block (prevhash, height, bits, coinbasevalue) at once; another
+    /// transaction set at most once per kGbtTxRefreshSec (python's work
+    /// refresh, about every 15 s).
+    static constexpr int64_t kGbtTxRefreshSec = 15;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -639,11 +644,7 @@ private:
     TemplateView current_template(bool with_tx_json) const;
     /// Parse `tip.transactions` into `tip.parsed` unless already done.
     static void attach_parsed(GbtTip& tip);
-    /// Published template changes that move the work: the block
-    /// (prevhash, height) at once; the transaction set at most once per
-    /// kGbtTxRefreshSec (python's work refresh, about every 15 s).
-    static constexpr int64_t kGbtTxRefreshSec = 15;
-    int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_
+    int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_ (kGbtTxRefreshSec)
     core::stratum::CoinbaseResult build_coinbase(
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
