@@ -194,23 +194,37 @@ TEST(HeaderIngest, RejectedHeaderIsNotAppended)
 }
 // 5. A headers message of more than 20000 (DigiByte Core v9.26.7
 //    MAX_HEADERS_RESULTS, a full getheaders answer) is ignored whole; one of
-//    20000 is ingested.
+//    20000, a chain of parents, is ingested. (SHA256D headers: below the
+//    Odo height they extend the chain by continuity, no PoW digest.)
 TEST(HeaderIngest, AMessageOfMoreThan20000HeadersIsIgnored)
 {
-    const BlockHeaderType h = satisfiable_scrypt_header(0, 1231006505u);
+    std::vector<BlockHeaderType> run;
+    uint256 prev;
+    for (uint32_t i = 0; i < 20001; ++i) {
+        BlockHeaderType h;
+        h.m_version = 0x20000202;   // SHA256D
+        h.m_previous_block = prev;
+        h.m_timestamp = 1600000000u + 15u * i;
+        h.m_bits = 0x1b0404cbu;
+        h.m_nonce = i;
+        run.push_back(h);
+        auto packed = pack(h);
+        prev = Hash(packed.get_span());
+    }
     {
         HeaderChain chain;
         dgb::interfaces::Node node;
         auto sub = wire_header_ingest(node, chain);
-        node.new_headers.happened(std::vector<BlockHeaderType>(20001, h));
+        node.new_headers.happened(run);
         EXPECT_FALSE(chain.tip_height().has_value());
     }
     {
         HeaderChain chain;
         dgb::interfaces::Node node;
         auto sub = wire_header_ingest(node, chain);
-        node.new_headers.happened(std::vector<BlockHeaderType>(20000, h));   // the first appended, the rest unconnected
-        EXPECT_EQ(chain.size(), 1u);
+        run.pop_back();
+        node.new_headers.happened(run);
+        EXPECT_EQ(chain.tip_height(), std::optional<uint32_t>(19999u));
     }
     EXPECT_EQ(c2pool::dgb::kMaxHeadersPerMessage, 20000u);
 }
