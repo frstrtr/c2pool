@@ -1,24 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // KAT: the pool-mode body policy and restart persistence of the embedded BCH
-// daemon (network-free; synthetic headers on top of the BCHN anchor record).
+// daemon, through the real P2P paths (NodeP2P::handle for "headers" and
+// "block", the download window, emit_full_block's merkle check).
 //
-//   1. no body during header IBD: while the header tip is more than
-//      AblaBackfill::MAX_HEADERS_BEHIND behind the peer, no tip-follow body is
-//      wanted and the backfill plans nothing;
-//   2. after header IBD: only best-chain tip bodies above the ABLA cursor are
-//      tip-followed; never a body at or below the anchor; the backfill plans
-//      at most MAX_OUTSTANDING heights, all above the cursor;
-//   3. the policy is bound on the P2P transport the pool path starts;
-//   4. restart: headers and the ABLA cursor reload from <state_dir>, and no
-//      body at or below the reloaded cursor is requested again.
+//   1. header IBD (tip time old): a headers batch queues no body at all;
+//   2. synced: the bodies of the top MAX_HEADERS_BEHIND+1 heights are queued
+//      at the front of the window (tip-follow), whatever height the peer
+//      reports; nothing at or below the cursor / root;
+//   3. backfill: only from a NODE_NETWORK peer, at most MAX_OUTSTANDING
+//      bodies in the window, behind every tip-follow body, never above
+//      tip - MAX_HEADERS_BEHIND;
+//   4. a body passes emit_full_block's merkle check before it is folded; a
+//      body whose txs do not match its merkle root is dropped;
+//   5. restart: headers, the root's time and the ABLA cursor reload from
+//      <state_dir>; no body at or below the cursor is requested again; a
+//      cursor file on a stale index row above the tip, or with a State
+//      outside the ABLA bounds, is ignored.
+//
+// Headers are synthetic and mined on TEST-ONLY params (an anchored root with
+// minable PoW, EmbeddedDaemon::TestChainParams); no chain data is read.
+//
+// Rides the allowlisted bch_embedded_daemon_assembly_test executable (its
+// main() calls run_cold_start_restart_checks()): a new add_executable is not
+// in build.yml's --target list, so CI would never build it.
 
-// Rides the allowlisted bch_embedded_daemon_assembly_test executable (its main() calls
-// run_cold_start_restart_checks()): a new add_executable is not in build.yml's --target
-// list, so CI would never build it.
-
+#include <algorithm>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -26,7 +36,9 @@
 #include <unistd.h>
 
 #include <boost/asio/io_context.hpp>
+#include <nlohmann/json.hpp>
 
+#include <core/leveldb_store.hpp>
 #include <core/netaddress.hpp>
 #include "../coin/abla_backfill.hpp"
 #include "../coin/bchn_anchor_record.hpp"
@@ -37,7 +49,7 @@ namespace {
 
 int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { \
-    std::cerr << "FAIL: " #cond " @ line " << __LINE__ << "\n"; ++failures; } } while (0)
+    std::cerr << "FAIL: " #cond " @ cold_start_restart_kat_test.cpp:" << __LINE__ << "\n"; ++failures; } } while (0)
 
 struct TestConfig {
     bool m_testnet = false;
@@ -50,156 +62,241 @@ struct TestConfig {
 
 using Daemon = bch::coin::EmbeddedDaemon<TestConfig>;
 using bch::coin::AblaBackfill;
+using bch::test::SynthBlock;
 using Rec = bch::coin::BchnAnchorRecord;
+namespace p2pm = bch::coin::p2p;
 
 const uint256 kAnchor = uint256S(std::string(Rec::hash));
+constexpr uint32_t kSpacing = 600;
 
-// n synthetic headers on the anchor, the last one `last_age_s` seconds old.
-std::vector<bch::test::SynthBlock> add_headers(Daemon& d, uint32_t n, uint32_t last_age_s) {
-    const uint32_t first_time = static_cast<uint32_t>(std::time(nullptr)) - last_age_s - (n - 1) * 600;
-    // Parent = the anchor block (its real time); the run starts near now.
-    auto blocks = bch::test::synth_chain(bch::coin::BCHChainParams::mainnet(), Rec::height,
-                                         kAnchor, Rec::time, n, 600, /*salt=*/7, first_time);
-    d.chain().set_peer_tip_height(Rec::height + 100000);   // synthetic PoW: fast-sync rule
-    d.chain().add_headers(bch::test::headers_of(blocks));
-    return blocks;
+Daemon::TestChainParams test_params() {
+    return {bch::test::minable_params(Rec::height, kAnchor, Rec::time, Rec::mediantime)};
 }
 
-uint64_t now_ms() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+uint32_t now_s() { return static_cast<uint32_t>(std::time(nullptr)); }
+
+// n mined blocks (one coinbase each) on `parent`, the last `last_age_s` old.
+std::vector<SynthBlock> mined(uint32_t parent_h, const uint256& parent, uint32_t parent_time,
+                              uint32_t n, uint32_t last_age_s, uint32_t salt) {
+    const uint32_t first = now_s() - last_age_s - (n - 1) * kSpacing;
+    return bch::test::synth_chain<true>(test_params().params, parent_h, parent, parent_time,
+                                        n, kSpacing, salt, first);
 }
 
-void no_body_during_header_ibd_then_tip_follow_only() {
-    boost::asio::io_context ioc;
+void send_headers(Daemon& d, const std::vector<SynthBlock>& blocks) {
+    std::vector<bch::coin::BlockType> hs;
+    for (const auto& b : blocks) {
+        bch::coin::BlockType h;
+        static_cast<bch::coin::BlockHeaderType&>(h) = static_cast<const bch::coin::BlockHeaderType&>(b.block);
+        hs.push_back(h);
+    }
+    d.node().p2p()->handle(p2pm::message_headers::make_raw(hs, std::vector<uint8_t>{}), NetService());
+}
+
+void send_block(Daemon& d, const bch::coin::BlockType& b) {
+    d.node().p2p()->handle(p2pm::message_block::make_raw(b, std::vector<uint8_t>{}), NetService());
+}
+
+std::vector<uint256> queued(Daemon& d) { return d.node().p2p()->block_window().queued_order(); }
+
+std::size_t count_in(const std::vector<uint256>& v, const std::vector<uint256>& of) {
+    std::size_t n = 0;
+    for (const auto& h : v)
+        if (std::find(of.begin(), of.end(), h) != of.end()) ++n;
+    return n;
+}
+
+void policy_through_the_p2p_paths() {
+    boost::asio::io_context ioc;   // never run: the dial never completes
     TestConfig cfg;
-    Daemon d(&ioc, &cfg, 0);
-    CHECK(!d.arm_p2p_no_rpc());
-    const auto blocks = add_headers(d, 20, /*last_age_s=*/60);
-    const uint32_t tip = Rec::height + 20;
+    cfg.m_coin.m_p2p.address = NetService(std::string("127.0.0.1"), 1);
+    Daemon d(&ioc, &cfg, 0, test_params());
+    CHECK(d.arm_p2p_no_rpc());
+    CHECK(d.node().has_p2p() && d.node().p2p()->has_body_filter());
+    CHECK(d.chain().height() == Rec::height);
+
+    // 1. Header IBD: 30 headers, tip three days old.
+    const auto old = mined(Rec::height, kAnchor, Rec::time, 30, 3 * 24 * 3600, /*salt=*/1);
+    send_headers(d, old);
+    CHECK(d.chain().height() == Rec::height + 30);
+    CHECK(!d.chain().is_synced());
+    CHECK(queued(d).empty());
+
+    // 2. Synced: 20 more, tip one minute old -> the top 7 heights, at the front.
+    const auto fresh = mined(old.back().height, old.back().hash, old.back().block.m_timestamp,
+                             20, 60, /*salt=*/2);
+    send_headers(d, fresh);
+    const uint32_t tip = Rec::height + 50;
     CHECK(d.chain().height() == tip);
     CHECK(d.chain().is_synced());
+    auto q = queued(d);
+    CHECK(q.size() == AblaBackfill::MAX_HEADERS_BEHIND + 1);
+    for (std::size_t i = 0; i < q.size() && i + 13 < fresh.size(); ++i)
+        CHECK(q[i] == fresh[13 + i].hash);                              // heights tip-6 .. tip
 
-    // 1. Header IBD: the peer is 7 ahead.
-    d.chain().set_peer_tip_height(tip + AblaBackfill::MAX_HEADERS_BEHIND + 1);
-    for (const auto& b : blocks)
-        CHECK(!d.wants_tip_body(b.hash));
-    CHECK(d.backfill_plan(now_ms(), d.chain().is_synced(), d.chain().peer_tip_height()).empty());
+    // A peer height far above the tip does not change tip-follow.
+    d.chain().set_peer_tip_height(tip + 100000);
+    const auto t1 = mined(tip, fresh.back().hash, fresh.back().block.m_timestamp, 1, 30, /*salt=*/3);
+    send_headers(d, t1);
+    q = queued(d);
+    CHECK(!q.empty() && q.front() == t1[0].hash);
+    d.chain().set_peer_tip_height(0);
 
-    // 2. Caught up.
-    d.chain().set_peer_tip_height(tip);
-    CHECK(d.wants_tip_body(blocks.back().hash));                 // the tip: tip-follow
-    CHECK(d.wants_tip_body(blocks[20 - 1 - AblaBackfill::MAX_HEADERS_BEHIND].hash));
-    CHECK(!d.wants_tip_body(blocks[20 - 2 - AblaBackfill::MAX_HEADERS_BEHIND].hash)); // older: backfill's
-    CHECK(!d.wants_tip_body(kAnchor));                           // never at/below the anchor
-    const auto plan = d.backfill_plan(now_ms(), true, tip);
-    CHECK(plan.size() == AblaBackfill::MAX_OUTSTANDING);
-    for (uint32_t h : plan)
-        CHECK(h > Rec::height && h > d.abla().tracker().cursor_height());
+    // 3. Backfill: none from a peer without NODE_NETWORK; from one, <= 2,
+    //    behind the tip-follow bodies, below tip - 6.
+    const uint64_t now = Daemon::monotonic_ms();
+    CHECK(d.headers_caught_up());
+    // Heights H+1 .. H+43: below every tip-follow body queued so far (the
+    // fresh batch tip-followed H+44 .. H+50).
+    std::vector<uint256> lower;
+    for (const auto& b : old) lower.push_back(b.hash);
+    for (std::size_t i = 0; i < 13; ++i) lower.push_back(fresh[i].hash);
+    d.backfill_round(now, true, /*peer_services=*/0);           // the tip sweep only
+    const std::size_t before = queued(d).size();
+    d.backfill_round(now, true, /*peer_services=*/0);           // no NODE_NETWORK: no backfill
+    CHECK(queued(d).size() == before);
+    for (int round = 0; round < 4; ++round)
+        d.backfill_round(now + round, true, Daemon::NODE_NETWORK);
+    q = queued(d);
+    CHECK(count_in(q, lower) == AblaBackfill::MAX_OUTSTANDING);
+    CHECK(q.size() == before + AblaBackfill::MAX_OUTSTANDING);
+    CHECK(q.size() >= before + 2 && q[before] == old[0].hash && q[before + 1] == old[1].hash);
+    // A new tip body goes in front of both.
+    const auto t2 = mined(tip + 1, t1[0].hash, t1[0].block.m_timestamp, 1, 10, /*salt=*/4);
+    send_headers(d, t2);
+    q = queued(d);
+    CHECK(!q.empty() && q.front() == t2[0].hash);
+    CHECK(count_in(q, lower) <= AblaBackfill::MAX_OUTSTANDING);
 
-    // Fold three bodies: the cursor moves, those heights are no longer wanted.
-    for (int i = 0; i < 3; ++i)
-        d.node().full_block.happened(blocks[i].block);
-    CHECK(d.abla().tracker().cursor_height() == Rec::height + 3);
-    const auto plan2 = d.backfill_plan(now_ms(), true, tip);
-    CHECK(!plan2.empty() && plan2.front() == Rec::height + 4);
-
-    // A testnet-style unknown hash is never wanted.
-    uint256 unknown;
-    unknown.SetHex("1234");
-    CHECK(!d.wants_tip_body(unknown));
-
-    // A body that arrives before its header (inv / unsolicited): the block
-    // connector indexes the header first, so the ABLA feed holds the body
-    // instead of dropping it (no second download by the backfill).
-    const auto next = bch::test::synth_chain(bch::coin::BCHChainParams::mainnet(), tip,
-                                             blocks.back().hash, blocks.back().block.m_timestamp,
-                                             1, 600, /*salt=*/8);
-    d.chain().set_peer_tip_height(Rec::height + 100000);   // synthetic PoW
-    d.node().full_block.happened(next[0].block);
-    CHECK(d.chain().height() == tip + 1);
-    CHECK(d.abla().feed().has_pending(tip + 1));
-}
-
-void policy_is_bound_on_the_pool_transport() {
-    boost::asio::io_context ioc;
-    TestConfig cfg;
-    cfg.m_coin.m_p2p.address = NetService(std::string("127.0.0.1"), 1);  // never dialed: ioc not run
-    Daemon d(&ioc, &cfg, 0);
-    CHECK(d.arm_p2p_no_rpc());
-    CHECK(d.node().has_p2p());
-    CHECK(d.node().p2p()->has_body_filter());
+    // 4. Bodies through emit_full_block: H+1 folds; a body whose txs do not
+    //    match its merkle root is dropped; then the right one folds.
+    send_block(d, old[0].block);
+    CHECK(d.abla().tracker().cursor_height() == Rec::height + 1);
+    auto tampered = old[1].block;
+    tampered.m_txs.push_back(bch::test::synth_coinbase(99, 99));
+    send_block(d, tampered);
+    CHECK(d.abla().tracker().cursor_height() == Rec::height + 1);
+    send_block(d, old[1].block);
+    CHECK(d.abla().tracker().cursor_height() == Rec::height + 2);
+    CHECK(!d.wants_tip_body(kAnchor));
+    CHECK(!d.wants_tip_body(old[0].hash));
     d.stop();
 }
 
+nlohmann::json read_json(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    return nlohmann::json::parse(f);
+}
+
+void write_json(const std::filesystem::path& p, const nlohmann::json& j) {
+    std::ofstream f(p, std::ios::trunc);
+    f << j.dump();
+}
+
+std::string height_key(uint32_t h) {
+    std::string k = "i";
+    k.push_back(static_cast<char>((h >> 24) & 0xFF));
+    k.push_back(static_cast<char>((h >> 16) & 0xFF));
+    k.push_back(static_cast<char>((h >> 8) & 0xFF));
+    k.push_back(static_cast<char>(h & 0xFF));
+    return k;
+}
+
 void restart_reloads_headers_and_cursor() {
-    const auto dir = std::filesystem::temp_directory_path()
-                   / ("bch_cold_start_restart_kat_" + std::to_string(::getpid()));
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
-    std::vector<bch::test::SynthBlock> blocks;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path()
+                       / ("bch_cold_start_restart_kat_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto blocks = mined(Rec::height, kAnchor, Rec::time, 20, 60, /*salt=*/5);
     {
         boost::asio::io_context ioc;
         TestConfig cfg;
-        Daemon d(&ioc, &cfg, 0, false, dir.string());
+        Daemon d(&ioc, &cfg, 0, test_params(), dir.string());
         CHECK(!d.arm_p2p_no_rpc());
-        CHECK(d.chain().height() == Rec::height);                // fresh store: the anchor
-        blocks = add_headers(d, 20, 60);
+        CHECK(d.chain().height() == Rec::height);                // fresh store: the root
+        CHECK(d.chain().add_headers(bch::test::headers_of(blocks)) == 20);
         for (int i = 0; i < 12; ++i)
             d.node().full_block.happened(blocks[i].block);
         CHECK(d.abla().tracker().cursor_height() == Rec::height + 12);
         d.stop();                                                // saves the cursor
     }
-    CHECK(std::filesystem::exists(dir / "abla_cursor.json"));
-    CHECK(std::filesystem::exists(dir / "embedded_headers"));
+    CHECK(fs::exists(dir / "abla_cursor.json"));
+    CHECK(fs::exists(dir / "embedded_headers"));
+    const auto saved = read_json(dir / "abla_cursor.json");
     {
         boost::asio::io_context ioc;
         TestConfig cfg;
-        Daemon d(&ioc, &cfg, 0, false, dir.string());
+        Daemon d(&ioc, &cfg, 0, test_params(), dir.string());
         CHECK(!d.arm_p2p_no_rpc());
         CHECK(d.chain().height() == Rec::height + 20);           // headers reloaded
-        const auto tip = d.chain().tip();
-        CHECK(tip && tip->block_hash == blocks.back().hash);
-        CHECK(d.abla().tracker().cursor_height() == Rec::height + 12);  // cursor reloaded
+        CHECK(d.chain().tip() && d.chain().tip()->block_hash == blocks.back().hash);
+        const auto root = d.chain().get_header_by_height(Rec::height);
+        CHECK(root && root->header.m_timestamp == Rec::time);    // the root's time reloaded
+        CHECK(d.abla().tracker().cursor_height() == Rec::height + 12);
         CHECK(d.abla().tracker().cursor_hash() == blocks[11].hash);
-        d.chain().set_peer_tip_height(Rec::height + 20);
-        // Zero bodies at or below the reloaded cursor.
         for (int i = 0; i < 12; ++i)
-            CHECK(!d.wants_tip_body(blocks[i].hash));
-        const auto plan = d.backfill_plan(now_ms(), true, Rec::height + 20);
+            CHECK(!d.wants_tip_body(blocks[i].hash));            // nothing at/below the cursor
+        const auto plan = d.backfill_plan(Daemon::monotonic_ms(), true);
         CHECK(!plan.empty() && plan.front() == Rec::height + 13);
         for (uint32_t h : plan)
-            CHECK(h > Rec::height + 12);
-        // Re-delivering an old body changes nothing.
-        d.node().full_block.happened(blocks[5].block);
+            CHECK(h > Rec::height + 12 && h <= Rec::height + 20 - AblaBackfill::MAX_HEADERS_BEHIND);
+        d.node().full_block.happened(blocks[5].block);           // an old body: no change
         CHECK(d.abla().tracker().cursor_height() == Rec::height + 12);
+        d.stop();
     }
-    {
-        // A cursor file that is not on the stored chain is ignored (record pin stays).
+    {   // A cursor file on a stale index row above the tip is ignored.
+        {
+            core::LevelDBOptions o;
+            core::LevelDBStore s((dir / "embedded_headers").string(), o);
+            CHECK(s.open());
+            uint256 x;
+            x.SetHex("77");
+            std::vector<uint8_t> v(x.data(), x.data() + 32);
+            CHECK(s.put(height_key(Rec::height + 21), v));
+            s.close();
+            auto j = saved;
+            j["height"] = Rec::height + 21;
+            j["hash"] = x.GetHex();
+            write_json(dir / "abla_cursor.json", j);
+        }
         boost::asio::io_context ioc;
         TestConfig cfg;
-        const auto other = std::filesystem::temp_directory_path()
-                         / ("bch_cold_start_restart_kat_other_" + std::to_string(::getpid()));
-        std::filesystem::remove_all(other);
-        std::filesystem::create_directories(other);
-        std::filesystem::copy_file(dir / "abla_cursor.json", other / "abla_cursor.json");
-        Daemon d(&ioc, &cfg, 0, false, other.string());
+        Daemon d(&ioc, &cfg, 0, test_params(), dir.string());
         CHECK(!d.arm_p2p_no_rpc());
-        CHECK(d.chain().height() == Rec::height);
-        CHECK(d.abla().tracker().cursor_height() == Rec::height);
-        CHECK(d.abla().tracker().cursor_hash() == kAnchor);
+        CHECK(d.chain().height() == Rec::height + 20);
+        CHECK(!d.chain().get_header_by_height(Rec::height + 21).has_value());
+        CHECK(d.abla().tracker().cursor_height() == Rec::height);  // the record pin stays
         d.stop();
-        std::filesystem::remove_all(other);
     }
-    std::filesystem::remove_all(dir);
+    {   // A State outside the ABLA bounds is ignored.
+        auto j = saved;
+        j["control_block_size"] = bch::coin::abla::mainnet_config().epsilon0 - 1;
+        write_json(dir / "abla_cursor.json", j);
+        boost::asio::io_context ioc;
+        TestConfig cfg;
+        Daemon d(&ioc, &cfg, 0, test_params(), dir.string());
+        CHECK(!d.arm_p2p_no_rpc());
+        CHECK(d.abla().tracker().cursor_height() == Rec::height);
+        d.stop();
+    }
+    {   // The untampered file restores.
+        write_json(dir / "abla_cursor.json", saved);
+        boost::asio::io_context ioc;
+        TestConfig cfg;
+        Daemon d(&ioc, &cfg, 0, test_params(), dir.string());
+        CHECK(!d.arm_p2p_no_rpc());
+        CHECK(d.abla().tracker().cursor_height() == Rec::height + 12);
+        d.stop();
+    }
+    fs::remove_all(dir);
 }
 
 } // namespace
 
 int run_cold_start_restart_checks() {
     failures = 0;
-    no_body_during_header_ibd_then_tip_follow_only();
-    policy_is_bound_on_the_pool_transport();
+    policy_through_the_p2p_paths();
     restart_reloads_headers_and_cursor();
     if (failures == 0)
         std::cout << "cold_start_restart_kat_test: ALL PASS\n";

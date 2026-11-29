@@ -169,6 +169,15 @@ public:
         return &m_cursor;
     }
 
+    /// As above, and the cursor must sit on the tip block itself: nullptr when
+    /// the cursor has a hash and it is not `tip_hash`.
+    const abla::State* state_for_tip(uint32_t tip_height, const uint256& tip_hash) const {
+        const abla::State* s = state_for_tip(tip_height);
+        if (s && !m_cursor_hash.IsNull() && m_cursor_hash != tip_hash)
+            return nullptr;
+        return s;
+    }
+
     /// The dynamic build budget the builder would use right now for `tip_height`
     /// -- the live ABLA limit when the feed is current, else the floor. This is
     /// the SAME value build_template computes from state_for_tip(); exposed for

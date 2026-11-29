@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// KAT: the first header above a time-carrying anchor seed is held to its ASERT
-// bits (pure, network-free; synthetic headers).
+// KAT: header rules on the mainnet anchored root (pure, network-free).
 //
-// The pool-mode header origin is the operator-approved BCHN anchor record. The
-// record carries the anchor block's timestamp, and ASERT needs only the
-// parent's height and time, so the header at anchor+1 is checked like every
-// other header. A seed given only {height, hash} (time unknown) keeps the
-// one-block trust it always had. The check is added; nothing is relaxed.
+// On real mainnet params (anchored_mainnet_params, the production root):
+//   * aserti3-2d from the anchor {955700, 1781698703} at 1781699382 gives
+//     0x18025820, and the real header of block 955701 (fixed vector, chain
+//     metadata) is accepted: PoW, ASERT bits, time > MTP, time <= now + 2 h;
+//   * the root entry carries the record's time, nBits and chain work; the
+//     MTP at the root is the record's median time;
+//   * a header that fails PoW is rejected;
+//   * a child of genesis is rejected, and so is the genesis block itself.
+// On minable params rooted at the record's height, hash, time and median time:
+//   * the header on the root with time <= 1781697829 is rejected, with
+//     1781697830 it is accepted;
+//   * a header more than 7200 s ahead of now is rejected; 7200 s is accepted.
 //
 // Rides the allowlisted bch_asert_kat_test executable (its main() calls
 // run_seed_time_asert_checks()): a new add_executable is not in build.yml's
 // --target list, so CI would never build it.
 
 #include <cstdint>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "../coin/anchored_params.hpp"
 #include "../coin/bchn_anchor_record.hpp"
 #include "../coin/header_chain.hpp"
 #include "synthetic_chain.hpp"
@@ -25,7 +33,7 @@ namespace {
 
 int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { \
-    std::cerr << "FAIL: " #cond " @ line " << __LINE__ << "\n"; ++failures; } } while (0)
+    std::cerr << "FAIL: " #cond " @ seed_time_asert_kat_test.cpp:" << __LINE__ << "\n"; ++failures; } } while (0)
 
 using bch::coin::BCHChainParams;
 using bch::coin::HeaderChain;
@@ -33,59 +41,100 @@ using Rec = bch::coin::BchnAnchorRecord;
 
 const uint256 kAnchor = uint256S(std::string(Rec::hash));
 
-// One header on the anchor, its bits off by `bits_delta` from ASERT's.
-bch::coin::BlockHeaderType first_header(int32_t bits_delta) {
-    auto run = bch::test::synth_chain(BCHChainParams::mainnet(), Rec::height, kAnchor,
-                                      Rec::time, 1, 600, /*salt=*/5);
-    bch::coin::BlockHeaderType h = run[0].block;
-    h.m_bits = static_cast<uint32_t>(static_cast<int64_t>(h.m_bits) + bits_delta);
+// Block 955701 (chain metadata): 2026-06-17 12:29:42 UTC, nBits 0x18025820.
+constexpr uint32_t kTime955701 = 1781699382u;
+constexpr uint32_t kBits955701 = 0x18025820u;
+
+bch::coin::BlockHeaderType header_955701() {
+    bch::coin::BlockHeaderType h;
+    h.m_version = 0x20400000;
+    h.m_previous_block = kAnchor;
+    h.m_merkle_root.SetHex("5e03c832dcac5fe1a762b7d2b6585c5af6a15f25f4a34156df7a8c7d60870867");
+    h.m_timestamp = kTime955701;
+    h.m_bits = kBits955701;
+    h.m_nonce = 2711633929u;
     return h;
 }
 
-uint32_t try_add(bool seed_with_time, int32_t bits_delta) {
-    HeaderChain chain(BCHChainParams::mainnet());
+void mainnet_root_and_the_real_next_header() {
+    CHECK(bch::coin::get_next_work_required(Rec::height, Rec::time, kTime955701,
+                                            BCHChainParams::mainnet()) == kBits955701);
+    HeaderChain chain(bch::coin::anchored_mainnet_params());
     CHECK(chain.init());
-    if (seed_with_time)
-        chain.set_dynamic_checkpoint(Rec::height, kAnchor, Rec::time, Rec::bits);
-    else
-        chain.set_dynamic_checkpoint(Rec::height, kAnchor);
     CHECK(chain.height() == Rec::height);
-    chain.set_peer_tip_height(Rec::height + 100000);   // synthetic PoW: fast-sync rule
-    chain.add_headers({first_header(bits_delta)});
+    const auto root = chain.tip();
+    CHECK(root && root->block_hash == kAnchor);
+    CHECK(root && root->header.m_timestamp == Rec::time);
+    CHECK(root && root->header.m_bits == Rec::bits);
+    CHECK(root && root->chain_work == uint256S(std::string(Rec::chainwork)));
+    CHECK(chain.median_time_past(kAnchor) == static_cast<int64_t>(Rec::mediantime));
+
+    const auto h = header_955701();
+    CHECK(bch::coin::block_hash(h).GetHex()
+          == "00000000000000000024baea7c79c7b84f9fc71e5aeb046c4b4aeb5d72e64a54");
+    CHECK(chain.add_headers({h}) == 1);
+    CHECK(chain.height() == Rec::height + 1);
+
+    // A header that fails PoW (ASERT bits, not mined) is rejected.
+    auto bad = bch::test::synth_chain(BCHChainParams::mainnet(), Rec::height + 1,
+                                      chain.tip()->block_hash, kTime955701, 1, 600, /*salt=*/1);
+    CHECK(chain.add_headers(bch::test::headers_of(bad)) == 0);
+    CHECK(chain.height() == Rec::height + 1);
+}
+
+void nothing_below_the_root() {
+    HeaderChain chain(bch::coin::anchored_mainnet_params());
+    CHECK(chain.init());
+    // The genesis block itself (BTC/BCH shared genesis header).
+    bch::coin::BlockHeaderType g;
+    g.m_version = 1;
+    g.m_merkle_root.SetHex("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
+    g.m_timestamp = 1231006505;
+    g.m_bits = 0x1d00ffff;
+    g.m_nonce = 2083236893;
+    CHECK(bch::coin::block_hash(g) == BCHChainParams::mainnet().genesis_hash);
+    CHECK(chain.add_headers({g}) == 0);
+    // Block 1 (a child of genesis, real PoW).
+    bch::coin::BlockHeaderType b1;
+    b1.m_version = 1;
+    b1.m_previous_block = BCHChainParams::mainnet().genesis_hash;
+    b1.m_merkle_root.SetHex("0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098");
+    b1.m_timestamp = 1231469665;
+    b1.m_bits = 0x1d00ffff;
+    b1.m_nonce = 2573394689u;
+    CHECK(bch::coin::block_hash(b1).GetHex()
+          == "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048");
+    CHECK(chain.add_headers({b1}) == 0);
+    CHECK(chain.height() == Rec::height);
+    CHECK(!chain.get_header_by_height(0).has_value());
+    CHECK(!chain.get_header_by_height(1).has_value());
+}
+
+uint32_t add_on_root(uint32_t first_time) {
+    HeaderChain chain(bch::test::minable_params(Rec::height, kAnchor, Rec::time, Rec::mediantime));
+    CHECK(chain.init());
+    const auto run = bch::test::synth_chain(chain.params(), Rec::height, kAnchor, Rec::time,
+                                            1, 600, /*salt=*/2, first_time);
+    chain.add_headers(bch::test::headers_of(run));
     return chain.height();
 }
 
-// Fixed vector (chain metadata, no network): block 955701 is stamped
-// 2026-06-17 12:29:42 UTC and its nBits is 0x18025820; aserti3-2d from the
-// anchor's {height, time} must give exactly that, or a real sync would stop at
-// the anchor.
-constexpr uint32_t kTime955701 = 1781699382u;
-constexpr uint32_t kBits955701 = 0x18025820u;
+void time_rules() {
+    CHECK(add_on_root(Rec::mediantime) == Rec::height);              // == MTP: rejected
+    CHECK(add_on_root(Rec::mediantime - 1) == Rec::height);
+    CHECK(add_on_root(Rec::mediantime + 1) == Rec::height + 1);      // 1781697830: passes
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    CHECK(add_on_root(now + 7200 + 60) == Rec::height);              // too far ahead
+    CHECK(add_on_root(now + 7200 - 60) == Rec::height + 1);
+}
 
 } // namespace
 
 int run_seed_time_asert_checks() {
     failures = 0;
-    CHECK(bch::coin::get_next_work_required(Rec::height, Rec::time, kTime955701,
-                                            BCHChainParams::mainnet()) == kBits955701);
-    {
-        HeaderChain chain(BCHChainParams::mainnet());
-        CHECK(chain.init());
-        chain.set_dynamic_checkpoint(Rec::height, kAnchor, Rec::time, Rec::bits);
-        const auto tip = chain.tip();
-        CHECK(tip && tip->header.m_timestamp == Rec::time);   // the seed carries the time
-        CHECK(tip && tip->header.m_bits == Rec::bits);        // and the nBits
-    }
-    // Time-carrying seed: ASERT bits accepted, any other bits rejected.
-    CHECK(try_add(true, 0) == Rec::height + 1);
-    CHECK(try_add(true, +1) == Rec::height);
-    CHECK(try_add(true, -1) == Rec::height);
-    // {height, hash} seed: the one-block trust is unchanged.
-    CHECK(try_add(false, 0) == Rec::height + 1);
-    CHECK(try_add(false, +1) == Rec::height + 1);
-    // The seed keeps its time across a store round-trip is covered by
-    // cold_start_restart_kat_test (the stored seed reloads, headers above it
-    // follow).
+    mainnet_root_and_the_real_next_header();
+    nothing_below_the_root();
+    time_rules();
     if (failures == 0)
         std::cout << "seed_time_asert_kat_test: ALL PASS\n";
     else

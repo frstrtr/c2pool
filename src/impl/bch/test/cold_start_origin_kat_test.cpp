@@ -9,7 +9,10 @@
 // network-free) and asserts:
 //   * mainnet: header tip == BchnAnchorRecord {height, hash}, ABLA cursor at
 //     the same height (a fresh start syncs anchor -> tip, ~24k headers);
-//   * testnet3 / testnet4: no anchor record -> the network's genesis origin.
+//   * testnet3 / testnet4: no anchor record -> the network's genesis origin;
+//   * the production constructor builds the real mainnet params: the anchor
+//     record as the only root (time, nBits, chain work, median time), the real
+//     powLimit, retargeting on, min-difficulty off.
 // Also pins the record's own consensus fields: nBits is 0x18025987 (it was
 // once the hex digits written as a decimal), and the seed uses exactly the
 // record's height and hash.
@@ -68,6 +71,26 @@ void mainnet_origin_is_the_anchor() {
     CHECK(tip && tip->header.m_bits == Rec::bits);        // ...and its nBits
     CHECK(daemon.abla().tracker().cursor_height() == Rec::height);
     CHECK(daemon.abla().tracker().budget_for_tip(Rec::height) == Rec::abla_blocksizelimit);
+
+    // The production path's params are the real ones.
+    const auto& p = daemon.chain().params();
+    const auto real = bch::coin::BCHChainParams::mainnet();
+    CHECK(p.pow_limit == real.pow_limit);
+    CHECK(!p.no_retargeting);
+    CHECK(!p.allow_min_difficulty);
+    CHECK(p.asert.anchor.height == real.asert.anchor.height);
+    CHECK(p.genesis_hash == real.genesis_hash);
+    CHECK(p.fast_start_checkpoint.has_value());
+    if (p.fast_start_checkpoint) {
+        const auto& cp = *p.fast_start_checkpoint;
+        CHECK(cp.height == Rec::height);
+        CHECK(cp.hash == uint256S(std::string(Rec::hash)));
+        CHECK(cp.time == Rec::time);
+        CHECK(cp.bits == Rec::bits);
+        CHECK(cp.chain_work == uint256S(std::string(Rec::chainwork)));
+        CHECK(cp.median_time == Rec::mediantime);
+    }
+    CHECK(p.root_height() == Rec::height);
 }
 
 void testnets_keep_genesis(bool testnet4) {

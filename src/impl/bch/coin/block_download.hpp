@@ -107,6 +107,21 @@ public:
         return enqueue(hashes);
     }
 
+    /// True while `h` is queued or in flight.
+    bool is_pending(const uint256& h) const
+    {
+        if (m_in_flight.count(h)) return true;
+        return std::find(m_queue.begin(), m_queue.end(), h) != m_queue.end();
+    }
+
+    /// The in-flight hashes (any order). Test/diagnostic view.
+    std::vector<uint256> in_flight_hashes() const
+    {
+        std::vector<uint256> out;
+        for (const auto& [h, t] : m_in_flight) { (void)t; out.push_back(h); }
+        return out;
+    }
+
     /// The queued (not yet issued) hashes, in the order they will be issued.
     /// Test/diagnostic view.
     std::vector<uint256> queued_order() const

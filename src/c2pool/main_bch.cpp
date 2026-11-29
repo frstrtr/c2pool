@@ -156,7 +156,8 @@ void print_banner(const char* argv0)
         << "  --abla-backfill-kbps N    cap (KiB/s) of the one-time block-body catch-up\n"
         << "                            between the ABLA anchor and the tip, after header\n"
         << "                            sync; never delays new tip blocks (default 1024,\n"
-        << "                            0 = off: templates keep the 32 MB floor)\n"
+        << "                            0 = off: templates keep the 32 MB floor;\n"
+        << "                            at most 1048576)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
@@ -713,6 +714,16 @@ static std::vector<std::byte> bch_magic_bytes(bool testnet, bool testnet4, bool 
     return ParseHexBytes(hex);
 }
 
+// --abla-backfill-kbps / embedded.abla_backfill_kbps: clamped to
+// [0, AblaBackfill::MAX_KBPS] (0 = off).
+static uint32_t clamp_backfill_kbps(long long v)
+{
+    if (v < 0) return 0;
+    if (v > static_cast<long long>(bch::coin::AblaBackfill::MAX_KBPS))
+        return bch::coin::AblaBackfill::MAX_KBPS;
+    return static_cast<uint32_t>(v);
+}
+
 int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              bool testnet4, bool regtest, uint32_t anchor_height,
              const std::string& stratum_addr, uint16_t stratum_port,
@@ -919,7 +930,7 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--anchor") == 0 && i + 1 < argc)
             anchor_height = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
-            abla_backfill_kbps = static_cast<uint32_t>(std::stoul(argv[++i]));
+            abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             std::string sp = argv[++i];
             const auto c = sp.rfind(char(58));  // ASCII colon
@@ -1105,7 +1116,8 @@ int main(int argc, char** argv)
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
         if (rc.file_set("embedded.abla_backfill_kbps"))
-            abla_backfill_kbps = static_cast<uint32_t>(rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
+            abla_backfill_kbps = clamp_backfill_kbps(
+                rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);

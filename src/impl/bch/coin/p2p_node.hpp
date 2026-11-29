@@ -487,6 +487,20 @@ public:
         drain_block_window();
     }
 
+    /// Tip-follow lane: queue these bodies ahead of everything queued (deduped
+    /// against anything queued, in flight or received) and top the window up.
+    void request_tip_bodies(const std::vector<uint256>& hashes)
+    {
+        if (hashes.empty()) return;
+        m_block_dl.enqueue_front(hashes);
+        drain_block_window();
+    }
+
+    /// True while a body is queued or in flight in the download window.
+    bool is_block_pending(const uint256& h) const { return m_block_dl.is_pending(h); }
+    /// The download window (test/diagnostic view).
+    const block_download::BlockDownloadWindow& block_window() const { return m_block_dl; }
+
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     void request_block(const uint256& block_hash)
     {
@@ -950,8 +964,10 @@ private:
         // ReplyMatcher may throw if nobody registered a pending request for
         // this block (e.g., unsolicited block or getdata-triggered response).
         // Catch to ensure full_block event always fires.
-        try { m_peer->get_block(blockhash, block); } catch (...) {}
-        try { m_peer->get_header(blockhash, header); } catch (...) {}
+        if (m_peer) {
+            try { m_peer->get_block(blockhash, block); } catch (...) {}
+            try { m_peer->get_header(blockhash, header); } catch (...) {}
+        }
         LOG_INFO << "[" << m_chain_label << "] Full block received: "
                  << blockhash.GetHex().substr(0, 16) << "..."
                  << " txs=" << block.m_txs.size();
@@ -984,9 +1000,11 @@ private:
             auto header = (BlockHeaderType)block;
             auto packed_header = pack(header);
             auto blockhash = Hash(packed_header.get_span());
-            try {
-                m_peer->get_header(blockhash, header);
-            } catch (const std::invalid_argument&) {}
+            if (m_peer) {
+                try {
+                    m_peer->get_header(blockhash, header);
+                } catch (const std::invalid_argument&) {}
+            }
             vheaders.push_back(header);
         }
 
@@ -1110,12 +1128,17 @@ private:
             case inventory_type::block:
                 // Complete the ReplyMatcher with a default (empty) response
                 // so we don't wait for the 15s timeout.
-                try {
-                    m_peer->get_block(inv.m_hash, BlockType{});
-                } catch (...) {}
-                try {
-                    m_peer->get_header(inv.m_hash, BlockHeaderType{});
-                } catch (...) {}
+                if (m_peer) {
+                    try {
+                        m_peer->get_block(inv.m_hash, BlockType{});
+                    } catch (...) {}
+                    try {
+                        m_peer->get_header(inv.m_hash, BlockHeaderType{});
+                    } catch (...) {}
+                }
+                // A body the peer does not have frees its window slot and
+                // counts as a rejected body (requeued, bounded retries).
+                m_block_dl.on_block_rejected(inv.m_hash);
                 break;
             default:
                 break;
@@ -1124,6 +1147,7 @@ private:
                             << static_cast<uint32_t>(inv.m_type) << std::dec
                             << " " << inv.m_hash.GetHex();
         }
+        drain_block_window();
     }
 
     ADD_P2P_HANDLER(feefilter)

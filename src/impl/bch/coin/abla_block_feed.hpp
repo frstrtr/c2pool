@@ -136,7 +136,7 @@ public:
 
         reconcile();
         if (entry->height > m_tracker.cursor_height())
-            hold(entry->height, hash, serialized_size);
+            hold(entry->height, hash, block.m_previous_block, serialized_size);
         drain();
 
         LOG_DEBUG_COIND << "[EMB-BCH] ABLA feed: height=" << entry->height
@@ -154,14 +154,16 @@ public:
 
     /// Detect a reorg below the cursor and repair the tracker: rewind to the
     /// newest remembered position on the best chain, else reanchor at the base
-    /// anchor (the bodies above it are then fetched again). No-op while the
-    /// cursor has no hash or the header chain has not reached the cursor.
+    /// anchor (the bodies above it are then fetched again). The cursor is off
+    /// the best chain when the best chain's block at its height differs, or
+    /// when the best chain is now shorter than the cursor. No-op while the
+    /// cursor has no hash.
     void reconcile() {
         const uint256 ch = m_tracker.cursor_hash();
         if (ch.IsNull())
             return;
         const auto best = m_chain.get_header_by_height(m_tracker.cursor_height());
-        if (!best || best->block_hash == ch)
+        if (best && best->block_hash == ch)
             return;
         const uint32_t old_cursor = m_tracker.cursor_height();
         if (m_tracker.rewind([this](uint32_t h) -> std::optional<uint256> {
@@ -199,20 +201,21 @@ public:
     ~AblaBlockFeed() { detach(); }
 
 private:
-    struct Held { uint256 hash; uint64_t size; };
+    struct Held { uint256 hash; uint256 prev; uint64_t size; };
 
     bool on_best_chain(uint32_t height, const uint256& hash) const {
         const auto best = m_chain.get_header_by_height(height);
         return best && best->block_hash == hash;
     }
 
-    void hold(uint32_t height, const uint256& hash, uint64_t size) {
-        m_pending[height] = Held{hash, size};
+    void hold(uint32_t height, const uint256& hash, const uint256& prev, uint64_t size) {
+        m_pending[height] = Held{hash, prev, size};
         while (m_pending.size() > MAX_PENDING)
             m_pending.erase(std::prev(m_pending.end()));
     }
 
-    // Fold every held body that is next in line and still on the best chain.
+    // Fold every held body that is next in line, still on the best chain, and
+    // whose parent is the cursor block (when the cursor has a hash).
     void drain() {
         drop_folded();
         for (;;) {
@@ -222,8 +225,9 @@ private:
                 break;
             const Held held = it->second;
             m_pending.erase(it);
-            if (!on_best_chain(next, held.hash)) {
-                ++m_off_best;   // reorged away while held: fetched again
+            if (!on_best_chain(next, held.hash)
+                    || (!m_tracker.cursor_hash().IsNull() && held.prev != m_tracker.cursor_hash())) {
+                ++m_off_best;   // not on the cursor's chain: fetched again
                 break;
             }
             m_tracker.record_block(next, held.hash, held.size);

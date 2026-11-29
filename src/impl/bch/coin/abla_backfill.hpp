@@ -11,19 +11,24 @@
 // the tip the template builder uses the 32 MB floor, which ABLA never goes
 // below, so blocks built meanwhile are always consensus-valid. The backfill
 // therefore yields to everything else:
-//   * it never runs during header IBD: only once the header chain is synced
-//     and its tip is at most MAX_HEADERS_BEHIND blocks behind the peer's;
-//   * at most MAX_OUTSTANDING backfill bodies are queued or in flight at once,
-//     so a tip-follow body (queued at the front of the download window) never
-//     waits behind more than that many backfill bodies;
-//   * its bytes are capped by a token bucket (--abla-backfill-kbps, 0 = off);
-//     a body larger than the bucket is allowed and leaves the bucket in debt.
+//   * it never runs during header IBD (coin::headers_caught_up, header_ibd.hpp);
+//   * it covers cursor+1 .. tip-MAX_HEADERS_BEHIND; the top blocks are the
+//     tip-follow lane's;
+//   * at most MAX_OUTSTANDING backfill bodies are queued or in flight in the
+//     download window at once (the window is the source of truth), so a
+//     tip-follow body (queued at the front of the window) never waits behind
+//     more than that many backfill bodies;
+//   * its bytes are capped by a token bucket (--abla-backfill-kbps, 0 = off,
+//     at most MAX_KBPS); a body larger than the bucket is allowed and leaves
+//     the bucket in debt.
 //
 // Pure scheduling: no I/O, no clock of its own (the caller passes now_ms), so
 // every rule is unit-testable. The daemon maps the planned heights to hashes
 // and routes them through the P2P download window.
 // p2pool-merged-v36 SURFACE: NONE (local block-size budget only).
 // ---------------------------------------------------------------------------
+
+#include "header_ibd.hpp"   // MAX_HEADERS_BEHIND
 
 #include <core/uint256.hpp>
 
@@ -37,15 +42,17 @@ namespace coin {
 
 class AblaBackfill {
 public:
-    static constexpr uint32_t    DEFAULT_KBPS       = 1024;   // 1 MB/s
-    static constexpr uint32_t    MAX_HEADERS_BEHIND = 6;      // header tip vs peer tip
-    static constexpr std::size_t MAX_OUTSTANDING    = 2;      // backfill bodies at once
-    static constexpr uint64_t    REQUEST_TIMEOUT_MS = 120000; // then requested again
+    static constexpr uint32_t    DEFAULT_KBPS       = 1024;      // 1 MiB/s
+    static constexpr uint32_t    MAX_KBPS           = 1048576;   // 1 GiB/s
+    static constexpr uint32_t    MAX_HEADERS_BEHIND = coin::MAX_HEADERS_BEHIND;
+    static constexpr std::size_t MAX_OUTSTANDING    = 2;         // backfill bodies at once
+    static constexpr uint64_t    MAX_REFILL_MS      = 60000;     // refill step bound
 
     explicit AblaBackfill(uint32_t kbps = DEFAULT_KBPS) { set_rate_kbps(kbps); }
 
-    /// Byte cap in KiB/s; 0 turns the backfill off.
+    /// Byte cap in KiB/s, clamped to MAX_KBPS; 0 turns the backfill off.
     void set_rate_kbps(uint32_t kbps) {
+        if (kbps > MAX_KBPS) kbps = MAX_KBPS;
         m_kbps   = kbps;
         m_rate   = static_cast<int64_t>(kbps) * 1024;
         m_tokens = burst();
@@ -54,27 +61,26 @@ public:
     uint32_t rate_kbps() const { return m_kbps; }
     bool     enabled()   const { return m_rate > 0; }
 
-    /// Header IBD is over: the chain is synced (tip time recent) and its tip is
-    /// at most MAX_HEADERS_BEHIND below the best height the peer reported.
-    static bool headers_caught_up(bool synced, uint32_t header_tip, uint32_t peer_tip) {
-        return synced && peer_tip <= header_tip + MAX_HEADERS_BEHIND;
-    }
-
-    /// Heights to request now, oldest first: cursor+1 upward, up to the header
-    /// tip, skipping heights already held (`held(h)`) or outstanding. Empty while
-    /// disabled, during header IBD, with MAX_OUTSTANDING requests out, or while
-    /// the byte bucket is empty. Call on_requested() for each height actually
-    /// sent.
-    template <typename Held>
-    std::vector<uint32_t> plan(uint64_t now_ms, bool synced, uint32_t header_tip,
-                               uint32_t peer_tip, uint32_t cursor, Held&& held) {
+    /// Heights to request now, oldest first: cursor+1 upward, up to
+    /// header_tip - MAX_HEADERS_BEHIND, skipping heights already held
+    /// (`held(h)`) or outstanding. An outstanding request the download window
+    /// no longer holds (`in_window(hash)` false) is dropped first. Empty while
+    /// disabled, before header IBD is over (`caught_up` false), with
+    /// MAX_OUTSTANDING requests out, or while the byte bucket is empty. Call
+    /// on_requested() for each height actually sent.
+    template <typename Held, typename InWindow>
+    std::vector<uint32_t> plan(uint64_t now_ms, bool caught_up, uint32_t header_tip,
+                               uint32_t cursor, Held&& held, InWindow&& in_window) {
         std::vector<uint32_t> out;
-        expire(now_ms);
+        m_out.erase(std::remove_if(m_out.begin(), m_out.end(),
+                                   [&](const Outstanding& o) { return !in_window(o.hash); }),
+                    m_out.end());
         refill(now_ms);
-        if (!enabled() || !headers_caught_up(synced, header_tip, peer_tip))
+        if (!enabled() || !caught_up || header_tip <= MAX_HEADERS_BEHIND)
             return out;
+        const uint32_t upper = header_tip - MAX_HEADERS_BEHIND;
         for (uint32_t h = cursor + 1;
-             h <= header_tip && h > cursor
+             h <= upper && h > cursor
              && m_out.size() + out.size() < MAX_OUTSTANDING && m_tokens > 0;
              ++h) {
             if (held(h) || is_outstanding_height(h))
@@ -84,8 +90,8 @@ public:
         return out;
     }
 
-    void on_requested(uint32_t height, const uint256& hash, uint64_t now_ms) {
-        m_out.push_back(Outstanding{height, hash, now_ms});
+    void on_requested(uint32_t height, const uint256& hash) {
+        m_out.push_back(Outstanding{height, hash});
         ++m_requested;
     }
 
@@ -117,25 +123,17 @@ public:
     int64_t     tokens()         const { return m_tokens; }
 
 private:
-    struct Outstanding { uint32_t height; uint256 hash; uint64_t sent_ms; };
+    struct Outstanding { uint32_t height; uint256 hash; };
 
     int64_t burst() const { return std::max<int64_t>(m_rate, 64 * 1024); }
 
     void refill(uint64_t now_ms) {
         if (m_last_refill_ms != 0 && now_ms > m_last_refill_ms) {
-            const uint64_t dt = now_ms - m_last_refill_ms;
+            const uint64_t dt = std::min<uint64_t>(now_ms - m_last_refill_ms, MAX_REFILL_MS);
             m_tokens = std::min<int64_t>(
                 burst(), m_tokens + static_cast<int64_t>(dt) * m_rate / 1000);
         }
         m_last_refill_ms = now_ms;
-    }
-
-    void expire(uint64_t now_ms) {
-        m_out.erase(std::remove_if(m_out.begin(), m_out.end(),
-                                   [&](const Outstanding& o) {
-                                       return now_ms >= o.sent_ms + REQUEST_TIMEOUT_MS;
-                                   }),
-                    m_out.end());
     }
 
     bool is_outstanding_height(uint32_t h) const {
