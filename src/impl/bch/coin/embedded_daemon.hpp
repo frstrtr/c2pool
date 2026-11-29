@@ -675,6 +675,15 @@ public:
     /// NOT a multi-peer getpeerinfo table (acceptance #2: name the datum the
     /// lane cannot supply rather than render a placeholder). p2pool-merged-v36
     /// surface: NONE (dashboard reporting, not share/PPLNS/coinbase bytes).
+    /// The coin peer the embedded transport is connected to (handshake
+    /// complete), or nullopt while dialing / disconnected / RPC-only.
+    std::optional<NetService> connected_peer() {
+        auto* p2p = m_node.p2p();
+        if (!p2p || !p2p->is_handshake_complete())
+            return std::nullopt;
+        return p2p->target_address();
+    }
+
     nlohmann::json dashboard_topology() {
         const bool     emb_p2p  = m_node.has_p2p();
         const bool     ext_rpc  = (m_coin_node && m_coin_node->has_rpc());
@@ -687,7 +696,9 @@ public:
             {"synced_height", synced},
             {"peer_tip_height", peer_tip},
             {"sync_pct", (peer_tip > 0 ? 100.0 * synced / peer_tip : 0.0)},
-            {"embedded_peers", emb_p2p ? 1 : 0},   // single-peer embedded transport
+            // single-peer embedded transport: 1 only once its handshake is
+            // complete (a transport object that is still dialing is 0)
+            {"embedded_peers", connected_peer() ? 1 : 0},
             {"broadcast_route", broadcast_route()},
         };
     }
