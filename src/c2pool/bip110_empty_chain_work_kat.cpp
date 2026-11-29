@@ -16,12 +16,12 @@
 //
 //   [A] nothing priced in the mempool: the miner gets a mineable job.
 //   [B] one priced tx in the mempool: what build_connection_coinbase returns on
-//       the sharechain path, and what the miner receives. The work source sets
-//       require_job_snapshot, so the core suppresses a refused job (no stub
-//       coinbase is sent) and retries it every second.
+//       the sharechain path, and what the miner receives. (Were the job refused,
+//       require_job_snapshot would make the core suppress it, with no stub
+//       coinbase, and retry every second: the miner would get no job.)
 //   [WANT] the property the lane needs: with a priced tx in the mempool the
-//       miner still gets a mineable job. These checks FAIL while the
-//       sharechain job refuses tx-bearing templates.
+//       miner still gets a mineable, coinbase-only job (the sharechain job
+//       selects no txs).
 
 #include <impl/bip110/coin/header_chain.hpp>
 #include <impl/bip110/coin/mempool.hpp>

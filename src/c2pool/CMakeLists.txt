@@ -549,9 +549,8 @@ add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 # bip110_empty_chain_work_kat: the work a miner gets with --bip110-sharechain on
 # an EMPTY share chain while mempool tx-serving is on, with and without a priced
 # tx (real Mempool + UTXO view pricing, empty ShareTracker behind the PPLNS
-# producer, a real core::StratumServer on 127.0.0.1). Network-free. Not in ctest
-# yet: its [WANT] check (a mineable job with a priced tx) fails until the
-# sharechain job stops refusing tx-bearing templates.
+# producer, a real core::StratumServer on 127.0.0.1). Network-free. With the
+# share chain on, the job is coinbase-only and never refused for carrying txs.
 add_executable(bip110_empty_chain_work_kat
     bip110_empty_chain_work_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
@@ -576,6 +575,7 @@ target_link_libraries(bip110_empty_chain_work_kat
     ${SECP256K1_LIBRARIES}
     Threads::Threads
 )
+add_test(NAME bip110_empty_chain_work_kat COMMAND bip110_empty_chain_work_kat)
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
