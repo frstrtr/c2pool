@@ -1277,6 +1277,8 @@ TEST(DgbMintRoundTrip, JobsOnOneTemplateShareItsBody)
     ASSERT_TRUE(a.snapshot.tx_data && b.snapshot.tx_data);
     EXPECT_EQ(a.snapshot.tx_data.get(), b.snapshot.tx_data.get()) << "each job parsed the template again";
     EXPECT_EQ(a.snapshot.tx_data->size(), dgb_test::kOracleTxs.size());
+}
+
 // A login "/N" (python get_user_details' desired_share_target =
 // difficulty_to_target(N)) is the job's desired share target in place of the
 // per-login 1.67% cap (get_work runs the cap only when no "/N" is given), and
