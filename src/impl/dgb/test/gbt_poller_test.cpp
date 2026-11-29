@@ -248,6 +248,48 @@ TEST(DgbGbtPoller, StartAfterStopCyclesCleanly)
     srv.answer = true;
 }
 
+// A stop() during a request (its read pending) leaves the operation to
+// complete, aborted, on the next run -- the next start()'s: its handler
+// owns what it touches (the stream, the request, the buffer), so the next
+// start serves again (under ASan: no read of a returned call's stack).
+TEST(DgbGbtPoller, AStopDuringARequestLeavesNothingForTheNextStart)
+{
+    FakeGbt srv;
+    srv.result = sample_result(std::string(56, '0') + "0badf00d", 24200000);
+    srv.answer = false;   // the first request hangs
+    srv.start();
+    std::mutex mu;
+    int published = 0;
+    dgb::coin::GbtPoller poller(fast_config(srv.port()), [&](std::shared_ptr<const dgb::coin::GbtBody>) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++published;
+    });
+    for (int round = 0; round < 3; ++round) {
+        const int before = srv.requests.load();
+        srv.answer = false;
+        poller.start();
+        for (int i = 0; i < 2000 && srv.requests.load() == before; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_GT(srv.requests.load(), before) << "no request in flight";
+        poller.stop();   // its read is pending
+        srv.answer = true;
+        int had;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            had = published;
+        }
+        poller.start();
+        bool got = false;
+        for (int i = 0; i < 300 && !got; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::lock_guard<std::mutex> lk(mu);
+            got = published > had;
+        }
+        EXPECT_TRUE(got) << "round " << round << ": nothing served after the stopped request";
+        poller.stop();
+    }
+}
+
 TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
 {
     c2pool::dgb::HeaderChain chain;

@@ -86,7 +86,12 @@ private:
     Publish publish_;
     std::string authorization_;
     boost::asio::io_context ioc_;
-    std::unique_ptr<boost::beast::tcp_stream> stream_;
+    // Shared with the operations started on it: a connect, write or read
+    // that stop() interrupts (ioc_.stop()) completes later, on the next
+    // run, aborted; its handler holds the stream and the request's own
+    // state (GbtPoller.cpp Exchange), never the stack of the call that
+    // started it.
+    std::shared_ptr<boost::beast::tcp_stream> stream_;
     std::mutex stream_mutex_;        // stream_ against stop()'s cancel
     std::thread thread_;
     std::mutex wait_mutex_;

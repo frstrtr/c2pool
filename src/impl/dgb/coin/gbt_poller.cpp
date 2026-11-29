@@ -94,6 +94,24 @@ void GbtPoller::close_stream()
     }
 }
 
+namespace {
+// What one async operation's handler owns: the stream and the outcome. An
+// operation stop() interrupts completes on a later run, after the call
+// that started it returned, so nothing of that call's stack is touched.
+struct Connect {
+    std::shared_ptr<beast::tcp_stream> stream;
+    bool ok = false;
+};
+struct Exchange {
+    std::shared_ptr<beast::tcp_stream> stream;
+    http::request<http::string_body> req;
+    beast::flat_buffer buf;
+    http::response_parser<http::string_body> parser;
+    bool wrote = false;
+    bool read = false;
+};
+} // namespace
+
 bool GbtPoller::ensure_connected()
 {
     {
@@ -106,18 +124,17 @@ bool GbtPoller::ensure_connected()
     const auto results = resolver.resolve(cfg_.host, std::to_string(cfg_.port), ec);
     if (ec || results.empty())
         return false;
-    auto stream = std::make_unique<beast::tcp_stream>(ioc_);
-    beast::tcp_stream* s = stream.get();
+    auto c = std::make_shared<Connect>();
+    c->stream = std::make_shared<beast::tcp_stream>(ioc_);
     {
         std::lock_guard<std::mutex> lk(stream_mutex_);
-        stream_ = std::move(stream);
+        stream_ = c->stream;
     }
-    s->expires_after(cfg_.connect_timeout);
-    bool ok = false;
-    s->async_connect(results, [&ok](beast::error_code e, const asio::ip::tcp::endpoint&) { ok = !e; });
+    c->stream->expires_after(cfg_.connect_timeout);
+    c->stream->async_connect(results, [c](beast::error_code e, const asio::ip::tcp::endpoint&) { c->ok = !e; });
     ioc_.restart();
     ioc_.run();
-    if (!ok || stopping_) {
+    if (!c->ok || stopping_) {
         close_stream();
         return false;
     }
@@ -130,16 +147,21 @@ std::optional<GbtBody> GbtPoller::fetch_once()
         ++failures_;
         return std::nullopt;
     }
-    beast::tcp_stream* s = nullptr;
+    auto x = std::make_shared<Exchange>();
     {
         std::lock_guard<std::mutex> lk(stream_mutex_);
-        s = stream_.get();
+        x->stream = stream_;
+    }
+    if (!x->stream) {
+        ++failures_;
+        return std::nullopt;
     }
     nlohmann::json req_body = {{"jsonrpc", "1.0"},
                                {"id", ++request_id_},
                                {"method", "getblocktemplate"},
                                {"params", make_gbt_params(cfg_.rules)}};
-    http::request<http::string_body> req{http::verb::post, "/", 11};
+    http::request<http::string_body>& req = x->req;
+    req = http::request<http::string_body>{http::verb::post, "/", 11};
     req.set(http::field::host, cfg_.host);
     req.set(http::field::content_type, "application/json");
     req.set(http::field::authorization, authorization_);
@@ -147,29 +169,27 @@ std::optional<GbtBody> GbtPoller::fetch_once()
     req.body() = req_body.dump();
     req.prepare_payload();
 
-    beast::flat_buffer buf;
     // A full template is up to 4 MB of transactions, hex-encoded with their
     // fields: the body limit is kGbtResponseLimit (beast's default is 8 MB).
-    http::response_parser<http::string_body> parser;
-    parser.body_limit(kGbtResponseLimit);
-    bool wrote = false, read = false;
-    s->expires_after(cfg_.io_timeout);
-    http::async_write(*s, req, [&](beast::error_code e, std::size_t) {
+    x->parser.body_limit(kGbtResponseLimit);
+    const std::chrono::milliseconds io_timeout = cfg_.io_timeout;
+    x->stream->expires_after(io_timeout);
+    http::async_write(*x->stream, x->req, [x, io_timeout](beast::error_code e, std::size_t) {
         if (e)
             return;
-        wrote = true;
-        s->expires_after(cfg_.io_timeout);
-        http::async_read(*s, buf, parser, [&](beast::error_code e2, std::size_t) { read = !e2; });
+        x->wrote = true;
+        x->stream->expires_after(io_timeout);
+        http::async_read(*x->stream, x->buf, x->parser, [x](beast::error_code e2, std::size_t) { x->read = !e2; });
     });
     ioc_.restart();
     ioc_.run();
-    if (!wrote || !read || stopping_) {
+    if (!x->wrote || !x->read || stopping_) {
         close_stream();
         ++failures_;
         return std::nullopt;
     }
-    s->expires_never();
-    http::response<http::string_body> res = parser.release();
+    x->stream->expires_never();
+    http::response<http::string_body> res = x->parser.release();
     nlohmann::json reply = nlohmann::json::parse(res.body(), nullptr, false);
     std::optional<GbtBody> body;
     if (reply.is_object() && reply.contains("result") && (!reply.contains("error") || reply["error"].is_null()))
