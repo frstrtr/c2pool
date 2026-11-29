@@ -22,6 +22,8 @@
 #include <sstream>
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <chrono>
 
 namespace io = boost::asio;
@@ -2937,17 +2939,19 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     wtxids.push_back(uint256());
     if (tmpl.contains("transactions") && tmpl["transactions"].is_array()) {
         for (const auto& tx : tmpl["transactions"]) {
+            // The wtxid: the template's "hash", else SHA256d of "data" (the
+            // witness serialization the block carries: for a transaction
+            // without witness that is its txid), else the txid.
             uint256 h;
             const std::string w = tx.value("hash", std::string());
+            const std::string d = tx.value("data", std::string());
             const std::string t = tx.value("txid", std::string());
             if (!w.empty())
                 h.SetHex(w);
-            else if (!t.empty())
-                h.SetHex(t);   // no witness: the wtxid is the txid
-            else {
-                const auto raw = from_hex(tx.value("data", std::string()));
-                h = Hash(raw);
-            }
+            else if (!d.empty())
+                h = Hash(from_hex(d));
+            else
+                h.SetHex(t);
             wtxids.push_back(h);
         }
     }
@@ -2962,12 +2966,21 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     if (tmpl.contains("default_witness_commitment") && tmpl["default_witness_commitment"].is_string()) {
         const auto daemon = from_hex(tmpl["default_witness_commitment"].get<std::string>());
         if (daemon != std::vector<uint8_t>(script.begin(), script.end())) {
-            // Logged at most once a minute: the same template is judged on
-            // every rebuild and every find.
-            static std::atomic<int64_t> s_last_log{0};
+            // Logged at most once a minute per chain: the same template is
+            // judged on every rebuild and every find.
+            static std::mutex s_log_mu;
+            static std::map<uint32_t, int64_t> s_last_log;
             const int64_t now = static_cast<int64_t>(std::time(nullptr));
-            int64_t last = s_last_log.load();
-            if (now - last >= 60 && s_last_log.compare_exchange_strong(last, now))
+            bool log_now = false;
+            {
+                std::lock_guard<std::mutex> lk(s_log_mu);
+                auto& last = s_last_log[chain_id];
+                if (last == 0 || now - last >= 60) {
+                    last = now;
+                    log_now = true;
+                }
+            }
+            if (log_now)
                 LOG_ERROR << "[MM:chain_" << chain_id << "] witness commitment "
                           << to_hex(std::vector<uint8_t>(script.begin(), script.end()))
                           << " != the template's default_witness_commitment "
