@@ -332,6 +332,7 @@ public:
     const EpochTable& epoch_table() const noexcept { return table_; }
     std::size_t size() const noexcept { return index_.size(); }
     std::size_t waiting() const noexcept { return waiting_keys_.size(); }
+    bool is_waiting(const Hash32& id) const { return waiting_on_any(id); }  // a frame of id waits on its parent
     const CarrierNode& genesis() const noexcept { return nodes_[0]; }
     const CarrierNode& best() const noexcept { return nodes_[best_]; }
 
@@ -609,22 +610,29 @@ public:
         return rt_wide::u128_sub(find(tip)->cum_work, find(fork)->cum_work);
     }
 
-    // Headers-first: the side headers after `fork` (chain order) with their
-    // retarget d as work. pow_ok(header, d) is the caller's PoW check. Headers
-    // after the first failed one are marked failed. nullopt: fork not held.
-    // A header carries no carried bodies: no receipts_root fold and no S here;
-    // both are checked when the carrier is placed with its carried list.
-    template <class PowCheck>
-    std::optional<std::vector<SideHeader>> check_side_headers(const Hash32& fork,
-                                                              std::span<const CarrierAnnounce> headers,
-                                                              PowCheck&& pow_ok) const {
+    // The carried state of a side-header check: the retarget window after the
+    // last checked header, its id and record height.
+    struct SideFold {
+        RetargetWindow window;
+        Hash32 prev{};
+        std::uint64_t record = 0;
+    };
+    // The state at a held `fork`; nullopt: not held, or its window leaves the
+    // held prefix of a joined tree.
+    std::optional<SideFold> side_fold_at(const Hash32& fork) const {
         const auto fi = index_.find(fork);
         if (fi == index_.end()) return std::nullopt;
-        const std::optional<RetargetWindow> w0 = window_after_index(fi->second);
-        if (!w0) return std::nullopt;  // the window leaves the held prefix of a joined tree
-        RetargetWindow w = *w0;
-        Hash32 prev = fork;
-        std::uint64_t prev_record = nodes_[fi->second].H;
+        std::optional<RetargetWindow> w0 = window_after_index(fi->second);
+        if (!w0) return std::nullopt;
+        return SideFold{std::move(*w0), fork, nodes_[fi->second].H};
+    }
+    // The side headers after the state `f` (chain order) with their retarget
+    // d as work; `f` advances over the headers that pass. pow_ok(header, d)
+    // is the caller's PoW check. Headers after the first failed one are
+    // marked failed.
+    template <class PowCheck>
+    static std::vector<SideHeader> step_side_headers(SideFold& f, std::span<const CarrierAnnounce> headers,
+                                                     PowCheck&& pow_ok) {
         bool failed = false;
         std::vector<SideHeader> out;
         out.reserve(headers.size());
@@ -636,18 +644,31 @@ public:
                 out.push_back(s);
                 continue;
             }
-            s.work = w.next_difficulty();
-            if (hdr.parent != prev || !carrier_height_admissible(prev_record, hdr.h) || !pow_ok(hdr, s.work)) {
+            s.work = f.window.next_difficulty();
+            if (hdr.parent != f.prev || !carrier_height_admissible(f.record, hdr.h) || !pow_ok(hdr, s.work)) {
                 s.check = HeaderCheck::Failed;
                 failed = true;
             } else {
-                prev_record = record_height(prev_record, hdr.h);
-                w.push(RetargetEntry{s.work, prev_record});
-                prev = hdr.id;
+                f.record = record_height(f.record, hdr.h);
+                f.window.push(RetargetEntry{s.work, f.record});
+                f.prev = hdr.id;
             }
             out.push_back(s);
         }
         return out;
+    }
+    // Headers-first: the side headers after `fork` (chain order) with their
+    // retarget d as work. pow_ok(header, d) is the caller's PoW check. Headers
+    // after the first failed one are marked failed. nullopt: fork not held.
+    // A header carries no carried bodies: no receipts_root fold and no S here;
+    // both are checked when the carrier is placed with its carried list.
+    template <class PowCheck>
+    std::optional<std::vector<SideHeader>> check_side_headers(const Hash32& fork,
+                                                              std::span<const CarrierAnnounce> headers,
+                                                              PowCheck&& pow_ok) const {
+        std::optional<SideFold> f = side_fold_at(fork);
+        if (!f) return std::nullopt;
+        return step_side_headers(*f, headers, std::forward<PowCheck>(pow_ok));
     }
 
     // decide_side_branch against the best tip, for side headers after `fork`.
@@ -676,6 +697,39 @@ public:
         plan.verdict = j.verdict_for(plan.fork_position);
         plan.apply = *path(plan.fork, best().id);
         return plan;
+    }
+
+    // A side carrier restored from its stored values (a K_PSIDE row written once its delta had left the BinStore, so
+    // without its placements) under a held parent, unmarked (the caller marks it): its position, record height and
+    // cumulative work follow from the parent and are checked; d, S as stored. false: not restored.
+    bool restore_side(const RestoredNode& r) {
+        if (index_.count(r.id) != 0) return false;
+        const auto pit = index_.find(r.parent);
+        if (pit == index_.end()) return false;
+        const std::size_t pi = pit->second;
+        const CarrierNode& p = nodes_[pi];
+        if (r.pos != p.pos + 1 || !carrier_height_admissible(p.H, r.h) || r.H != record_height(p.H, r.h) ||
+            !(r.cum_work == ::c2pool::xmr::native::u128_add(p.cum_work, ::c2pool::xmr::native::U128{r.d, 0})))
+            return false;
+        CarrierNode n;
+        n.id = r.id;
+        n.parent = r.parent;
+        n.pos = r.pos;
+        n.h = r.h;
+        n.H = r.H;
+        n.d = r.d;
+        n.cum_work = r.cum_work;
+        n.receipts_root = r.receipts_root;
+        n.ballot = r.ballot;
+        n.rs = r.rs;
+        n.below_root = p.below_root;
+        n.pre_fork_H = p.pre_fork_H;
+        n.parent_index = pi;
+        const std::size_t idx = nodes_.size();
+        nodes_.push_back(std::move(n));
+        nodes_[pi].children.push_back(idx);
+        index_.emplace(r.id, idx);
+        return true;
     }
 
 private:

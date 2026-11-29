@@ -151,6 +151,12 @@ private:
     std::optional<Entry> last_;
 };
 
+// The coinbase rows' node-internal alarms: rows 10, 26 and 27.
+inline std::uint64_t coinbase_internal_count(const AlarmSink& s) {
+    return s.count_of(RowId::R10, Missing::NodeInternal) + s.count_of(RowId::R26, Missing::NodeInternal)
+           + s.count_of(RowId::R27, Missing::NodeInternal);
+}
+
 struct AdmitResult {
     AdmitVerdict verdict = AdmitVerdict::Defer;
     RowId row = RowId::None;
@@ -1475,14 +1481,8 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
     for (std::size_t k = 0; k < bodies.size(); ++k) {
         const Body& b = bodies[k];
         const std::uint64_t p_own = b.tip->pos + 1;  // p(r) = pos(t) + 1
+        // row 31 on every basis: a dead placement is placed with weight 0 (ruling 62, E-195)
         const bool is_live = live(b.h, q, p_own, [&](std::uint64_t x) { return pv.record(x); });
-        // row 31 on a claim basis (C-8): a dead placement is ClaimAlarm
-        const Basis bl = basis_of(env.claims, RowClass::Live, b.tip->id, p_own);
-        if (!is_live && is_claim_basis(bl)) {
-            AdmitResult r = claim_alarm(env, RowId::R31, bl, b.id, k + 1);
-            r.randomx_called = rx;
-            return r;
-        }
         out.placements.push_back(CarriedPlacement{b.id, b.r->side.t_origin, b.r->side.ballot, is_live});
         out.store_placements.push_back(placement_of(*b.r, b.id, b.h, p_own));
     }
@@ -1711,15 +1711,52 @@ public:
         return it == frames_.end() ? nullptr : &it->second;
     }
     bool holds(const Hash32& digest) const { return frames_.count(digest) != 0; }
+    // A frame of carrier `id` is stored (any cause).
+    bool holds_id(const Hash32& id) const {
+        for (const auto& [d, f] : frames_)
+            if (f.id == id) return true;
+        return false;
+    }
+    // The digests of every stored frame.
+    std::vector<Hash32> digests() const {
+        std::vector<Hash32> out;
+        out.reserve(frames_.size());
+        for (const auto& [d, f] : frames_) out.push_back(d);
+        return out;
+    }
+    // The carrier ids of every stored frame.
+    std::set<Hash32> ids() const {
+        std::set<Hash32> out;
+        for (const auto& [d, f] : frames_) out.insert(f.id);
+        return out;
+    }
+    // Every waiting key's claimed parent with the peers of its stored frames, the oldest frame's first (no repeats).
+    std::vector<std::pair<Hash32, std::vector<std::uint64_t>>> waiting_parents() const {
+        std::vector<std::pair<Hash32, std::vector<std::uint64_t>>> out;
+        for (const auto& [k, ds] : keys_) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> by_seq;  // (seq, peer)
+            for (const Hash32& d : ds)
+                if (const auto it = frames_.find(d); it != frames_.end()) by_seq.emplace_back(it->second.seq, it->second.peer);
+            if (by_seq.empty()) continue;
+            std::sort(by_seq.begin(), by_seq.end());
+            std::vector<std::uint64_t> peers;
+            for (const auto& [q, p] : by_seq)
+                if (std::find(peers.begin(), peers.end(), p) == peers.end()) peers.push_back(p);
+            out.emplace_back(k.second, std::move(peers));
+        }
+        return out;
+    }
 
     // Parks a DEFERred frame (by its digest). ParentUnknown: the waiting entry
     // (id, claimed parent) is registered in the tree. Returns false when the
-    // digest is held already.
+    // digest is held already, or for ParentUnknown when the carrier or its
+    // parent is held (the caller runs such a frame again).
     bool park(CarrierTree& tree, ParkedFrame f) {
         if (frames_.count(f.digest) != 0) return false;
         f.seq = ++seq_;
         if (f.cause == Missing::ParentUnknown) {
-            if (tree.find(f.id) != nullptr) return false;  // placed already
+            if (tree.find(f.id) != nullptr) return false;      // placed already
+            if (tree.find(f.parent) != nullptr) return false;  // its parent is held: no waiting entry (none discarded)
             const PlaceVerdict v = tree.place(CarrierAnnounce{f.id, f.parent, 0, Hash32{}, 0}, {}).verdict;
             if (v != PlaceVerdict::Deferred && v != PlaceVerdict::Duplicate) return false;
             keys_[WaitKey{f.id, f.parent}].insert(f.digest);
@@ -1962,6 +1999,7 @@ enum class HeaderBind : std::uint8_t { Match, Mismatch, Wait };
 struct HeaderBindResult {
     HeaderBind bind = HeaderBind::Wait;
     AdmitVerdict word = AdmitVerdict::Defer;  // Mismatch: the computed word (BAN at #9, STRIKE at #2 / #7 / #8)
+    RowId row = RowId::None;                  // Mismatch: the deciding row
 };
 
 // A header variant's own S1.3 #3-#9 at this node (its claimed parent placed; role Closure).
@@ -1973,7 +2011,7 @@ inline HeaderBindResult bind_header(const AdmitEnv& env, const HeaderVariant& y)
             admit_detail::own_rows(env, y.header.own, encoded_length(y.header.own), y.id, CarrierRole::Closure, own);
     if (!r) return own.not_carrier ? HeaderBindResult{} : HeaderBindResult{HeaderBind::Match, AdmitVerdict::AdmitCarrier};
     if ((r->verdict == AdmitVerdict::Ban || r->verdict == AdmitVerdict::Strike) && r->row != RowId::R5)
-        return HeaderBindResult{HeaderBind::Mismatch, r->verdict};
+        return HeaderBindResult{HeaderBind::Mismatch, r->verdict, r->row};
     return {};
 }
 

@@ -11,12 +11,16 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <cctype>
 #include <map>
 #include <set>
+#include <atomic>
 #include <thread>
 #include <chrono>
 #include <csignal>
 #include <ctime>
+#include <optional>
+#include <mutex>
 #include <memory>
 #include <vector>
 #ifndef _WIN32
@@ -28,19 +32,24 @@
 #include <sstream>
 
 // Core includes
+#include <core/view_block_hashes.hpp>   // core::found_block_hashes_in (block_hashes of a view)
 #include <core/settings.hpp>
 #include <core/fileconfig.hpp>
 #include <core/core_util.hpp>
 #include <core/coinbase_builder.hpp>
 #include <c2pool/storage/the_checkpoint.hpp>
 #include <core/pack.hpp>
+#include <core/worker_pools.hpp>
+#include <core/host_port.hpp>
 #include <core/filesystem.hpp>
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/ltc/catalog_defaults.hpp>  // M0b L0 compiled defaults
+#include <impl/ltc/stratum_defaults.hpp>  // LTC StratumConfig before CLI/YAML (zombie protections)
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+#include <core/analytics_tag.hpp>         // --analytics-id / web.analytics_id
 #include <core/hash.hpp>
 #include <core/address_utils.hpp>
 #include <core/config.hpp>
@@ -54,7 +63,11 @@
 // LTC implementation
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
+#include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
+#include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
+#include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
+#include <impl/ltc/solo_payouts.hpp>
 #include <impl/ltc/share_messages.hpp>
 #include <impl/ltc/coin/block.hpp>
 #include <impl/ltc/node.hpp>
@@ -79,6 +92,7 @@
 
 // UTXO bootstrap pipeline (ordered block download for cold-start sync)
 #include <core/coin/block_bootstrapper.hpp>
+#include <core/coin/block_download.hpp>
 
 // Enhanced C2Pool components
 #include <c2pool/node/enhanced_node.hpp>
@@ -86,6 +100,7 @@
 #include <c2pool/difficulty/adjustment_engine.hpp>
 #include <c2pool/storage/sharechain_storage.hpp>
 #include <c2pool/storage/found_block_store.hpp>
+#include <c2pool/storage/found_block_record_map.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 
 // --- Platform-specific crash handler ---
@@ -269,13 +284,37 @@ static void segfault_handler(int sig) {
 
 // Integrated merged mining
 #include <c2pool/merged/merged_mining.hpp>
+#include <c2pool/merged/aux_chain_params.hpp>
+#include <c2pool/merged/aux_found_verdict.hpp>
+#include <c2pool/merged/payout_source.hpp>
+#include <c2pool/merged/merged_donation.hpp>
 #include <c2pool/merged/coin_broadcaster.hpp>
+#include <impl/ltc/coin/mweb_fetch_retry.hpp>
+#include <impl/ltc/coin/mweb_ext_poller.hpp>
+#include <impl/ltc/coin/utxo_order.hpp>
+#include <impl/ltc/coin/utxo_view_stats.hpp>
+#include <impl/ltc/coin/found_block_verify.hpp>
+#include <impl/ltc/coin/header_sync.hpp>
+#include <impl/ltc/coin/cold_start_tick.hpp>
 // Phase 5: Embedded DOGE node for daemonless merged mining
 #include <impl/doge/coin/chain_params.hpp>
 #include <impl/doge/coin/header_chain.hpp>
 #include <impl/doge/coin/template_builder.hpp>
 #include <impl/doge/coin/aux_chain_embedded.hpp>
 #include <impl/doge/coin/auxpow_header.hpp>
+#include <impl/doge/coin/utxo_lane.hpp>
+#include <impl/doge/coin/hash_schedule.hpp>
+#include <impl/doge/coin/utxo_full_state.hpp>
+#include <impl/doge/coin/process_memory.hpp>
+#include <impl/doge/coin/store_fds.hpp>
+#include <core/coin/utxo_full_state.hpp>
+#include <core/coin/utxo_lane.hpp>
+#include <impl/doge/coin/header_sync.hpp>
+#include <impl/doge/coin/range_sync.hpp>
+#include <impl/doge/coin/schedule_anchors.hpp>
+#include <impl/doge/coin/schedule_dispatch.hpp>
+#include <core/coin/utxo_digest.hpp>
+#include <core/coin/utxo_stats.hpp>
 // 2b-ii: embedded NMC merged-mining backend (host activation)
 #include <impl/nmc/coin/aux_chain_embedded.hpp>
 // #980: embedded NMC P2P AuxPoW header-feed (seeds + wire parser)
@@ -290,6 +329,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/pool_monitor.hpp>
 #include <impl/ltc/whale_departure.hpp>
 #include <impl/ltc/redistribute.hpp>
+#include <core/author_fee.hpp>   // kSplitShareDonation (--redistribute split)
 
 // Coin daemon RPC
 #include <impl/ltc/coin/rpc.hpp>
@@ -304,6 +344,7 @@ static void segfault_handler(int sig) {
 #include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
 #include <btclibs/util/strencodings.h>
+#include <core/sha256_init.hpp>
 
 // Bring the address validation types into scope
 using Blockchain = c2pool::address::Blockchain;
@@ -337,12 +378,98 @@ static nlohmann::json doge_block_detail_json(const c2pool::merged::DiscoveredMer
     return o;
 }
 
-// Global signal handling
-static bool g_shutdown_requested = false;
+// The height our found-block record holds for `hash_hex` (the height it was
+// mined at, known even when peers never relayed its header back); nullopt
+// when there is no record or its height is unknown.
+static std::optional<uint32_t> found_block_height(const core::MiningInterface& mi,
+                                                  const std::string& hash_hex)
+{
+    for (const auto& b : mi.get_found_blocks())
+        if (b.hash == hash_hex && b.height > 0)
+            return static_cast<uint32_t>(b.height);
+    return std::nullopt;
+}
 
+// A block body's serialized size, estimated from its parts (the cold-start
+// downloads' buffer bound; LTC and DOGE bodies alike).
+static size_t estimate_block_bytes(const ltc::coin::BlockType& b)
+{
+    size_t n = 80 + 9 + b.m_mweb_raw.size();
+    for (const auto& tx : b.m_txs) {
+        n += 4 + 4 + 9 + 9;
+        for (const auto& in : tx.vin) {
+            n += 32 + 4 + 4 + 9 + in.scriptSig.m_data.size();
+            for (const auto& w : in.scriptWitness.stack)
+                n += 1 + w.size();
+        }
+        for (const auto& out : tx.vout)
+            n += 8 + 9 + out.scriptPubKey.m_data.size();
+    }
+    return n;
+}
+
+// Global signal handling
+static std::atomic<bool> g_shutdown_requested{false};
+static std::atomic<int> g_shutdown_signal{0};
+
+// Async-signal-safe only: flags, write(2), _Exit. The main thread logs the
+// signal (log_shutdown_signal) when its loop sees the flag.
 void signal_handler(int signal) {
-    LOG_INFO << "Received signal " << signal << ", initiating shutdown...";
-    g_shutdown_requested = true;
+    if (g_shutdown_requested.exchange(true)) {
+        // A second SIGINT/SIGTERM while the shutdown runs: exit now, as
+        // Core does on a repeated interrupt.
+        static const char msg[] = "c2pool: second signal during shutdown: exiting now\n";
+#ifndef _WIN32
+        (void)!::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+#endif
+        std::_Exit(128 + signal);
+    }
+    g_shutdown_signal = signal;
+}
+
+static void log_shutdown_signal()
+{
+    static std::atomic<bool> logged{false};
+    if (g_shutdown_requested && !logged.exchange(true))
+        LOG_INFO << "Received signal " << g_shutdown_signal.load() << ", initiating shutdown...";
+}
+
+// The shutdown's watchdog: started when the main loop ends. If the process
+// is still running SHUTDOWN_DEADLINE later (a join that never returns, a
+// destructor blocked behind a worker), it exits: status 0 once every store
+// was closed (only the exit-time teardown hung), 1 before.
+static std::atomic<bool> g_shutdown_stores_closed{false};
+static constexpr auto SHUTDOWN_DEADLINE = std::chrono::seconds(20);
+static void start_shutdown_watchdog()
+{
+    std::thread([]() {
+        const auto until = std::chrono::steady_clock::now() + SHUTDOWN_DEADLINE;
+        while (std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const bool closed = g_shutdown_stores_closed.load();
+        LOG_ERROR << "Shutdown still running after "
+                  << std::chrono::duration_cast<std::chrono::seconds>(SHUTDOWN_DEADLINE).count()
+                  << " s (" << (closed ? "stores closed; exit-time teardown blocked" : "stores not closed")
+                  << "): exiting now";
+        std::_Exit(closed ? 0 : 1);
+    }).detach();
+}
+
+/// --ltc-connect / --doge-connect: each HOST[:PORT] (`port` when absent) as
+/// a connect-only dial target (c2pool::merged::PeerManagerConfig::connect_only).
+static std::vector<NetService> connect_only_peers(const std::vector<std::string>& specs, uint16_t port,
+                                                  const char* coin)
+{
+    std::vector<NetService> out;
+    for (const auto& spec : specs) {
+        const auto hp = core::parse_host_port(spec);
+        if (hp.host.empty()) {
+            LOG_ERROR << "[" << coin << "] connect-only peer without a host: '" << spec << "' (ignored)";
+            continue;
+        }
+        out.emplace_back(hp.host, hp.port.value_or(port));
+    }
+    return out;
 }
 
 // C2Pool configuration
@@ -412,6 +539,7 @@ void print_help() {
     std::cout << "COMMAND LINE OPTIONS:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
     std::cout << "  --help, -h                Show this help message and exit\n";
+    std::cout << "  --version                 Print \"c2pool-ltc <version> tls=on|off embedded=<coins>\" and exit\n";
     std::cout << "  --data-dir PATH           Root all per-instance state here (default: ~/.c2pool)\n";
     std::cout << "                            (isolates co-located instances)\n";
     std::cout << "  --testnet                 Use testnet instead of mainnet\n";
@@ -433,13 +561,38 @@ void print_help() {
     std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.1%)\n";
     std::cout << "  -f / --fee PERCENT        Node owner fee (alias: --node-owner-fee; default: 0%)\n";
     std::cout << "  --node-owner-address ADDR Node owner payout address\n";
-    std::cout << "  --redistribute MODE       Redistribution mode: pplns, fee, boost, donate\n\n";
+    std::cout << "  --redistribute MODE       Where work with no usable payout address goes: split (default:\n";
+    std::cout << "                            50% node owner / 50% donation; pplns without an owner address),\n";
+    std::cout << "                            pplns, fee, boost, donate\n\n";
     
     std::cout << "PORT CONFIGURATION:\n";
     std::cout << "  --p2pool-port PORT        P2P sharechain port (alias: --p2p-port; default: 9326)\n";
     std::cout << "  -w / --worker-port PORT   Stratum/worker port (alias: --stratum-port; default: 9327)\n";
     std::cout << "  --web-port PORT           Web dashboard / JSON-RPC API port (alias: --http-port; default: 8080)\n";
     std::cout << "  --http-host HOST          HTTP server bind address (default: 0.0.0.0)\n";
+    std::cout << "  --stratum-http[=true|false|auto]  Also answer the web API (GET/HEAD, read-only) on the\n";
+    std::cout << "                            stratum port, as python p2pool did on its worker port; trackers\n";
+    std::cout << "                            poll http://host:<worker port>/global_stats (default: false;\n";
+    std::cout << "                            auto = on when the web server binds a non-loopback address)\n";
+    std::cout << "  --stratum-http-budget N   HTTP requests in progress on the stratum port at once: at most N\n";
+    std::cout << "                            and at most max_stratum_connections - 1; others are answered 503\n";
+    std::cout << "                            (default 16; 0 = every HTTP request on the stratum port is\n";
+    std::cout << "                            answered 503)\n";
+    std::cout << "  --stratum-http-per-ip N   HTTP requests in progress on the stratum port at once from one\n";
+    std::cout << "                            address, one /64 for IPv6: at most N; others are answered 503\n";
+    std::cout << "                            (default 6; 0 = no limit below --stratum-http-budget)\n";
+    std::cout << "  --stratum-tls [HOST:]PORT A second stratum listener speaking TLS (stratum+ssl://), so miners\n";
+    std::cout << "                            can verify the pool's certificate; PORT alone binds --http-host.\n";
+    std::cout << "                            Same sessions, limits and miner list as the plain port; TLS 1.2+,\n";
+    std::cout << "                            no client certificates (default: off; needs the two flags below)\n";
+    std::cout << "  --stratum-tls-cert FILE   PEM certificate chain (leaf first) for --stratum-tls; with the key,\n";
+    std::cout << "                            re-read when either file changes and on SIGHUP (renewals)\n";
+    std::cout << "  --stratum-tls-key FILE    PEM private key for --stratum-tls (not passphrase-protected)\n";
+    std::cout << "  --stratum-tls-rate-per-ip R / --stratum-tls-burst-per-ip N  TLS accepts a second from one\n";
+    std::cout << "                            address (IPv6: one /64) and how many back to back (default 5 and 20;\n";
+    std::cout << "                            0 = no limit)\n";
+    std::cout << "  --stratum-tls-handshakes N / --stratum-tls-handshakes-per-ip N  TLS handshakes in progress\n";
+    std::cout << "                            at once, in total and from one address (default 32 and 8; 0 = no limit)\n";
     std::cout << "  --external-ip ADDR        Public IP or domain for stratum URL display (default: auto-detect)\n\n";
 
     std::cout << "PARENT COIN DAEMON:\n";
@@ -462,7 +615,14 @@ void print_help() {
     std::cout << "MERGED MINING (c2pool spec format — alternative):\n";
     std::cout << "  --merged SPEC             SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]\n";
     std::cout << "                            Example: DOGE:98:192.168.86.29:22555:user:pass\n";
-    std::cout << "                            Can be specified multiple times\n\n";
+    std::cout << "                            Can be specified multiple times\n";
+    std::cout << "  --merged-payout-address SYMBOL:ADDRESS\n";
+    std::cout << "                            Address of that chain given to its daemon's createauxblock\n";
+    std::cout << "                            (the merged coinbase itself pays PPLNS). Required for every\n";
+    std::cout << "                            aux chain with an RPC daemon except DOGE (built-in); checked\n";
+    std::cout << "                            against the chain's own address versions, and a chain without\n";
+    std::cout << "                            a valid one is not mined.\n";
+    std::cout << "                            Can be specified multiple times (YAML: merged_payout_addresses)\n\n";
 
     std::cout << "NETWORK TUNING (accepted for p2pool compatibility):\n";
     std::cout << "  --max-conns N             Max outgoing P2P connections\n";
@@ -475,7 +635,10 @@ void print_help() {
     std::cout << "  --stratum-target-time N   Target seconds per pseudoshare (default: 3)\n";
     std::cout << "  --no-vardiff              Disable automatic difficulty adjustment\n";
     std::cout << "  --max-coinbase-outputs N  Max coinbase outputs per block (default: 4000, matches p2pool)\n";
-    std::cout << "  --max-stratum-connections N  Max concurrent miners on this node (default: 100, 0 = unlimited)\n\n";
+    std::cout << "  --max-stratum-connections N  Max concurrent miners on this node (default: 100, 0 = unlimited)\n";
+    std::cout << "  --max-stratum-connections-per-ip N  Max concurrent miners from one IP address, one /64 for IPv6\n";
+    std::cout << "                            (default: 0 = unlimited). Rigs behind one NAT share an address:\n";
+    std::cout << "                            set N to at least the most rigs behind any one address.\n\n";
 
     std::cout << "EMBEDDED NODE OPTIONS:\n";
     std::cout << "  --embedded-ltc            Use embedded LTC SPV node (no daemon needed)\n";
@@ -484,7 +647,56 @@ void print_help() {
     std::cout << "  --doge-p2p-address HOST   Direct DOGE P2P peer address (e.g. your dogecoind)\n";
     std::cout << "  --doge-p2p-port PORT      Direct DOGE P2P peer port (overrides auto-detect)\n";
     std::cout << "  --header-checkpoint H:HASH  LTC header chain starting point\n";
-    std::cout << "  --doge-header-checkpoint H:HASH  DOGE header chain starting point\n\n";
+    std::cout << "  --doge-header-checkpoint H:HASH  DOGE header chain starting point\n";
+    std::cout << "  --no-doge-utxo-full       Keep the DOGE UTXO set an accrual view (no full set from\n";
+    std::cout << "                            genesis; YAML doge_utxo_full: false)\n";
+    std::cout << "  --doge-utxo-full-dir PATH The full DOGE UTXO set's LevelDB\n";
+    std::cout << "  --ltc-utxo-full           Build the LTC UTXO set from genesis (strictly connected; the\n";
+    std::cout << "                            templates price against it once it reaches the tip, the\n";
+    std::cout << "                            accrual view until then). Its header chain starts at genesis\n";
+    std::cout << "                            (<data>/litecoin/embedded_headers_full; --header-checkpoint\n";
+    std::cout << "                            is not applied). YAML ltc_utxo_full (default off)\n";
+    std::cout << "  --ltc-utxo-full-dir PATH  The full LTC UTXO set's LevelDB\n";
+    std::cout << "                            (default: <data>/dogecoin/utxo_full_leveldb)\n";
+    std::cout << "  --dump-doge-schedule-anchors DIR [OUT]  Write the DOGE hash schedule's anchors (the .inc\n";
+    std::cout << "                            for src/impl/doge/coin/doge_schedule_anchors.inc) from the DOGE\n";
+    std::cout << "                            header LevelDB at DIR (<data>/dogecoin/embedded_headers; not\n";
+    std::cout << "                            open in a running node: use a copy) and exit; the schedule must\n";
+    std::cout << "                            be complete into the configured --doge-header-checkpoint\n";
+    std::cout << "  --utxo-digest DIR         Print the digest of the UTXO LevelDB at DIR (SHA256 over\n";
+    std::cout << "                            its coins, sync state and best block) and exit\n";
+    std::cout << "  --utxo-stats DIR          Print gettxoutsetinfo for the UTXO LevelDB at DIR (Dogecoin\n";
+    std::cout << "                            Core 1.14.9's fields and hash_serialized) and exit\n";
+    std::cout << "  --ltc-utxo-stats DIR      Print gettxoutsetinfo for the UTXO LevelDB at DIR (Litecoin\n";
+    std::cout << "                            Core 0.21.4's fields and hash_serialized_2) and exit\n";
+    std::cout << "  --import-found-blocks FILE  Restore the pool's found-block history (Recent Blocks,\n";
+    std::cout << "                            luck, effort) from FILE: another node's /recent_blocks or\n";
+    std::cout << "                            /recent_merged_blocks JSON, or block hashes one per line.\n";
+    std::cout << "                            Repeatable or FILE,FILE; imported in order, e.g.\n";
+    std::cout << "                              curl http://NODE:WEBPORT/recent_blocks > blocks.json\n";
+    std::cout << "                              curl http://NODE:WEBPORT/recent_merged_blocks > merged.json\n";
+    std::cout << "                              --import-found-blocks blocks.json --import-found-blocks merged.json\n";
+    std::cout << "                            Each block is validated against this node's own header chain\n";
+    std::cout << "                            for its chain (LTC, DOGE) once it is synced; rows already held\n";
+    std::cout << "                            only gain missing fields. A row's effort measured by the\n";
+    std::cout << "                            source over more of its round than this node's own history\n";
+    std::cout << "                            covers is kept with it (effort_method \"imported\"); a\n";
+    std::cout << "                            second import of the same file fills it on rows a build\n";
+    std::cout << "                            without it imported. YAML import_found_blocks (a path\n";
+    std::cout << "                            or a list)\n";
+    std::cout << "  --ltc-connect IP[:PORT]   Dial only this LTC peer (repeatable): no peer DB, DNS /\n";
+    std::cout << "                            fixed / HTTP seeds or addr gossip (Core's -connect)\n";
+    std::cout << "  --doge-connect IP[:PORT]  Dial only this DOGE peer (repeatable), as --ltc-connect\n";
+    std::cout << "  --no-ltc-cmpct-v3         Do not ask LTC peers for v3 (MWEB) compact blocks\n";
+    std::cout << "  --ltc-cmpct-hb-peers N    LTC peers asked to push compact blocks (default: 0 = all)\n";
+    std::cout << "  --no-ltc-mweb-fetch-retry Fetch each announced LTC block from every announcing peer\n";
+    std::cout << "                            (pre-retry behaviour) instead of the tip's block once\n";
+    std::cout << "  --ltc-mweb-cmpct-provisional  Reserved; not implemented in this build\n";
+    std::cout << "  --template-tx-check MODE  LTC template transaction check: strict (refuse /\n";
+    std::cout << "                            HOLD, default) or warn (log and count only)\n";
+    std::cout << "  --ltc-mweb-ext MODE       LTC MWEB extension: none (default: empty body, no daemon)\n";
+    std::cout << "                            or litecoind (the local litecoind's mw::Block, HogEx and\n";
+    std::cout << "                            peg-ins, checked; needs --rpcuser / --rpcpassword)\n\n";
 
     std::cout << "COINBASE CUSTOMIZATION:\n";
     std::cout << "  --coinbase-text TEXT       Custom text in coinbase scriptSig (replaces /c2pool/ tag)\n";
@@ -493,6 +705,9 @@ void print_help() {
 
     std::cout << "PRIVATE SHARECHAIN:\n";
     std::cout << "  --network-id ID           Private network identifier (hex, e.g. DEADBEEF)\n";
+    std::cout << "  --v3601-activation-time T Share version 3601 flag day, unix time (testnet or a\n";
+    std::cout << "                            private --network-id chain only; mainnet uses the\n";
+    std::cout << "                            compiled time)\n";
     std::cout << "                            Default: 0 (public p2pool network)\n";
     std::cout << "                            Nonzero: creates a private sharechain. P2P prefix\n";
     std::cout << "                            and THE metadata will carry this ID on the blockchain.\n";
@@ -523,7 +738,10 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
-    std::cout << "  --analytics-id ID         Google Analytics measurement ID (e.g. G-XXXXXXXXXX)\n\n";
+    std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
+    std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
+    std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
+    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n\n";
 
     std::cout << "BLOCKCHAIN SUPPORT:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
@@ -568,7 +786,112 @@ void print_help() {
     std::cout << "Report issues at: https://github.com/frstrtr/c2pool/issues\n";
 }
 
+/// `--dump-doge-schedule-anchors DIR [OUT]`: the .inc of the DOGE hash
+/// schedule's anchors (doge::coin::ScheduleAnchors) from the header LevelDB
+/// at DIR, whose schedule completed into `checkpoint` ("height:hash").
+static int dump_doge_schedule_anchors(const std::string& dir, const std::string& out_path,
+                                      const std::string& checkpoint)
+{
+    if (!std::filesystem::exists(std::filesystem::path(dir) / "CURRENT")) {
+        std::cerr << "dump-doge-schedule-anchors: no LevelDB at " << dir << "\n";
+        return 1;
+    }
+    const auto colon = checkpoint.find(':');
+    if (colon == std::string::npos) {
+        std::cerr << "dump-doge-schedule-anchors: bad checkpoint " << checkpoint << "\n";
+        return 1;
+    }
+    const uint32_t cp_height = static_cast<uint32_t>(std::stoul(checkpoint.substr(0, colon)));
+    uint256 cp_hash;
+    cp_hash.SetHex(checkpoint.substr(colon + 1));
+    core::LevelDBStore db(dir, core::LevelDBOptions{});
+    if (!db.open()) {
+        std::cerr << "dump-doge-schedule-anchors: cannot open " << dir
+                  << " (in use by a running node? dump from a copy)\n";
+        return 1;
+    }
+    const auto st = doge::coin::HashSchedule::read_state(db);
+    if (!st) {
+        std::cerr << "dump-doge-schedule-anchors: no hash schedule in " << dir << "\n";
+        return 1;
+    }
+    if (st->cp_height != cp_height || st->cp_hash != cp_hash) {
+        std::cerr << "dump-doge-schedule-anchors: the schedule is for checkpoint " << st->cp_height << ":"
+                  << st->cp_hash.GetHex() << ", the configured one is " << checkpoint << "\n";
+        return 1;
+    }
+    doge::coin::HashSchedule sched(db, st->cp_height, st->cp_hash, st->genesis);
+    sched.load();
+    std::string err;
+    const auto anchors = doge::coin::anchors_from_schedule(sched, &err);
+    if (!anchors) {
+        std::cerr << "dump-doge-schedule-anchors: not dumped: " << err << "\n";
+        return 1;
+    }
+    const std::time_t now = std::time(nullptr);
+    std::tm now_tm{};
+#ifdef _WIN32
+    gmtime_s(&now_tm, &now);
+#else
+    gmtime_r(&now, &now_tm);
+#endif
+    char date[32];
+    std::strftime(date, sizeof(date), "%Y-%m-%d %H:%MZ", &now_tm);
+    const std::vector<std::string> header = {
+        "c2pool DOGE hash-schedule anchors -- generated, do not hand-edit.",
+        "tool        c2pool --dump-doge-schedule-anchors (read from a copy of the header DB)",
+        "source      " + dir,
+        "checkpoint  " + std::to_string(st->cp_height) + " " + st->cp_hash.GetHex(),
+        "genesis     " + st->genesis.GetHex(),
+        "anchors     " + std::to_string(anchors->hashes.size()) + " (every "
+            + std::to_string(doge::coin::ScheduleAnchors::STEP) + "th height, genesis first, the checkpoint last)",
+        "digest      sha256 " + anchors->digest_hex() + " (over the 32-byte hashes, in order)",
+        "generated   " + std::string(date),
+        "check       tools/doge-anchor-check.py against two independent sources before shipping",
+    };
+    const std::string inc = anchors->to_inc(header);
+    if (out_path.empty()) {
+        std::cout << inc;
+    } else {
+        std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+        f << inc;
+        if (!f) {
+            std::cerr << "dump-doge-schedule-anchors: cannot write " << out_path << "\n";
+            return 1;
+        }
+    }
+    std::cerr << "dump-doge-schedule-anchors: " << anchors->hashes.size() << " anchors to h=" << st->cp_height
+              << ", digest " << anchors->digest_hex() << (out_path.empty() ? "" : ", written to " + out_path)
+              << "\n";
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
+    // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
+    // self-tested, before any thread starts: core/sha256_init.hpp.
+    core::init_sha256();
+    // --version: a pure query, answered before anything else runs (data dir,
+    // crash handlers, logger, the RLIMIT notice, settings, network), so stdout
+    // carries exactly this one line on every platform. Same shape as
+    // c2pool-dash's `c2pool-dash <version> bls=<backend>`: the version, then a
+    // build-feature token, last so `--version | grep -oE 'embedded=[a-z,]+'`
+    // reads it. embedded= names the coins with an embedded (daemonless) node
+    // compiled into this binary: the LTC parent and the DOGE and NMC
+    // merged-mining aux chains.
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            // tls= (the TLS stratum listener is built in) before embedded=.
+            const char* tls = core::stratum_tls_supported() ? "on" : "off";
+#ifdef C2POOL_VERSION
+            std::cout << "c2pool-ltc " << C2POOL_VERSION << " tls=" << tls << " embedded=ltc,doge,nmc\n";
+#else
+            std::cout << "c2pool-ltc dev tls=" << tls << " embedded=ltc,doge,nmc\n";
+#endif
+            return 0;
+        }
+    }
+
     // Pre-scan for --data-dir BEFORE anything reads config_path() — the
     // Settings ctor (Fileconfig captures its path at construction) and the
     // file-log sink both resolve through it. Redirecting the chokepoint here
@@ -602,8 +925,12 @@ int main(int argc, char* argv[]) {
     // Interim hardening fix #4: raise RLIMIT_NOFILE to 65536 at startup.
     // One fd per stratum session + HTTP + RPC + P2P + LevelDB — distro-default
     // 1024 starves the accept loop under miner churn. Log the effective limit.
+    // The raise is capped by the hard limit (and on macOS by
+    // kern.maxfilesperproc); a refused raise asks again for half as much.
     {
-        const uint64_t nofile = core::raise_nofile_limit(65536);
+        const core::NofileLimit lim = core::raise_nofile_limit_report(65536);
+        const uint64_t nofile = lim.after;
+        const auto num = [](uint64_t v) { return v == UINT64_MAX ? std::string("unlimited") : std::to_string(v); };
         if (nofile == 0)
 #ifdef _WIN32
             // Windows has no RLIMIT_NOFILE; emit on stdout so the --help smoke
@@ -614,10 +941,12 @@ int main(int argc, char* argv[]) {
             LOG_WARNING << "RLIMIT_NOFILE: unsupported on this platform (or query failed)";
 #endif
         else if (nofile < 65536)
-            LOG_WARNING << "RLIMIT_NOFILE soft limit is " << nofile
-                        << " (< 65536; hard limit too low — raise with ulimit -Hn / limits.conf)";
+            LOG_WARNING << "RLIMIT_NOFILE soft limit is " << num(nofile) << " (was " << num(lim.before)
+                        << "; hard " << num(lim.hard) << ", highest admitted " << num(lim.ceiling)
+                        << "; < 65536: raise with ulimit -Hn / limits.conf / launchctl limit maxfiles)";
         else
-            LOG_INFO << "RLIMIT_NOFILE soft limit: " << nofile;
+            LOG_INFO << "RLIMIT_NOFILE soft limit: " << num(nofile) << " (was " << num(lim.before)
+                     << ", hard " << num(lim.hard) << ")";
     }
 
 
@@ -669,7 +998,56 @@ int main(int argc, char* argv[]) {
     std::string header_checkpoint_str       = "3088000:4a7fc8d4668c69db4f40fcdeb99ad3dbd85545b742b48e1529ebbec641e547d1";
     std::string doge_header_checkpoint_str  = "6160000:51efd04daebddba43ae403662098524d99abf3edad3bddc3ea7b2938c6799939";
     std::string doge_p2p_address;            // --doge-p2p-address HOST
+    // The DOGE UTXO set built from genesis and strictly connected (the
+    // templates price against it once it reaches the tip; until then the
+    // accrual set keeps doing so):
+    //   doge_utxo_full      true (default) / false: the accrual set only (rollback)
+    //   doge_utxo_full_dir  its LevelDB (default <data>/dogecoin/utxo_full_leveldb)
+    bool        doge_utxo_full = true;
+    std::string doge_utxo_full_dir;
+    // The LTC UTXO set built from genesis and strictly connected (#2137 S2),
+    // the same lane and dual-DB transition as DOGE's (core/coin/utxo_lane.hpp):
+    //   ltc_utxo_full      false (default) / true
+    //   ltc_utxo_full_dir  its LevelDB (default <data>/litecoin/utxo_full_leveldb)
+    bool        ltc_utxo_full = false;
+    std::string ltc_utxo_full_dir;
+    // Core's -connect for the coin P2P: the LTC / DOGE peers to dial and no
+    // other (no peer DB, DNS / fixed / HTTP seeds, addr gossip). HOST[:PORT].
+    std::vector<std::string> ltc_connect;
+    std::vector<std::string> doge_connect;
+    // --import-found-blocks FILE[,FILE...] (repeatable; YAML import_found_blocks:
+    // a path, a comma list or a list): a one-shot import of found-block
+    // history (core/found_block_import.hpp), the files in order, run once
+    // the header chains are wired. Holds CANONICAL paths only
+    // (core::found_block_import::open_import_file).
+    std::vector<std::string> import_found_blocks_paths;
     int doge_p2p_port = 0;                   // --doge-p2p-port PORT
+    // Embedded LTC block relay (MWEB state at block announce):
+    //   ltc_cmpct_v3          announce sendcmpct (true,3) then (false,2): MWEB peers
+    //                         push v3 compact blocks carrying the HogEx + mw::Block.
+    //                         false = (false,2) only (rollback).
+    //   ltc_cmpct_hb_peers    how many LTC peers are asked for high-bandwidth pushes
+    //                         (0 = all).
+    //   ltc_mweb_fetch_retry  fetch the tip's full block once (retry driver) instead
+    //                         of from every peer that announces it. false = rollback.
+    //   ltc_mweb_cmpct_provisional  reserved (MWEB state from an unverified compact
+    //                         block); not implemented, must stay false.
+    bool     ltc_cmpct_v3 = true;
+    uint32_t ltc_cmpct_hb_peers = 0;
+    bool     ltc_mweb_fetch_retry = true;
+    bool     ltc_mweb_cmpct_provisional = false;
+    // Litecoin template-tx check (core::coin::check_template_txs) at template
+    // ingress, block assembly and in the embedded template builder:
+    // "strict" refuses (HOLD at ingress, no block at assembly), "warn" logs
+    // and counts only (rollback should litecoind's own template trip a rule).
+    std::string template_tx_check = "strict";  // --template-tx-check MODE
+    // Where the embedded LTC template's MWEB extension comes from (#2137 S3):
+    // "none" (default): the empty body, c2pool's own HogEx -- daemonless;
+    // "litecoind": the local litecoind's getblocktemplate extension (its
+    // mw::Block, HogEx and peg-ins), checked against c2pool's own MWEB state
+    // and replaced by the empty body on any mismatch. Needs the LTC RPC
+    // settings (--rpcuser / --rpcpassword, ltc_rpc_user / ltc_rpc_password).
+    std::string ltc_mweb_ext = "none";         // --ltc-mweb-ext MODE
     Blockchain blockchain = Blockchain::LITECOIN;  // Default to Litecoin
     std::string blockchain_label = "ltc";  // Raw coin string -> web layer node_symbol() fallback (config-driven labeling)
 
@@ -681,6 +1059,10 @@ int main(int argc, char* argv[]) {
     // p2pool-style: --merged-coind-address, --merged-coind-rpc-port, etc.
     // c2pool-style: --merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]
     std::vector<std::string> merged_chain_specs;
+    // --merged-payout-address SYMBOL:ADDRESS: the address each aux chain's
+    // createauxblock gets (its PPLNS coinbase is c2pool's own; the daemon
+    // only needs an address of its chain). Keyed by upper-case symbol.
+    std::map<std::string, std::string> merged_payout_addresses;
     // p2pool-style merged chain flags (assembled into spec at the end)
     std::string merged_coind_address;
     int         merged_coind_rpc_port = 0;
@@ -698,19 +1080,17 @@ int main(int argc, char* argv[]) {
     bool max_outgoing_conns_set = false;
 
     // Redistribute mode for shares from unnamed/broken miners
-    std::string redistribute_mode_str = "pplns";
+    std::string redistribute_mode_str = ltc::kDefaultRedistributeMode;   // --redistribute (split)
 
-    // Stratum tuning (configurable via CLI or YAML)
-    core::StratumConfig stratum_config;  // defaults: min=0.0005, max=65536, target=3.0s, vardiff=true
-    stratum_config.coin_symbol = "LTC";  // runtime coin tag for coin-agnostic core log lines
-    // Idle keepalive-notify (cross-coin reuse of DASH's D9 mitigation): many
-    // ASIC/proxy clients drop a pool connection that receives no mining.notify
-    // within ~60 s (LTC/DOGE ~2.5 min block cadence gives long idle gaps at high
-    // fixed diff). 25 s is safely under any reasonable client watchdog and kept
-    // identical to the other coins for consistency. Re-notify the CURRENT job
-    // (non-clean, so no ASIC work reset and NO work-generation bump); this is
-    // transport/liveness only -- ZERO wire-byte and consensus change.
-    stratum_config.keepalive_notify_sec = 25;
+    // Stratum tuning (configurable via CLI or YAML). The compiled defaults --
+    // coin tag, idle keepalive-notify, and the zombie-session protections
+    // (TCP keepalive, authorize deadline, idle reaper, write backlog cap) --
+    // come from impl/ltc/stratum_defaults.hpp, which the KATs read too.
+    core::StratumConfig stratum_config = ltc::default_stratum_config();
+    // --stratum-http: the web API on the stratum port too (core/stratum_http.hpp)
+    core::StratumHttpMode stratum_http_mode = core::StratumHttpMode::Off;
+    // --stratum-http-budget / --stratum-http-per-ip (defaults 16 and 6)
+    core::StratumHttpLimits stratum_http_limits;
 
     // Operational tuning (configurable via CLI or YAML)
     std::string log_file;                        // empty = default "debug.log"
@@ -752,6 +1132,7 @@ int main(int argc, char* argv[]) {
 
     // Private sharechain
     uint64_t network_id = 0;        // 0 = public p2pool network, nonzero = private (full 8 bytes)
+    std::optional<uint64_t> v3601_activation_time;   // testnet / private chain only
     std::string prefix_override_hex; // explicit --prefix; empty = compiled per-network default
 
     // Startup mode: wait (default, p2pool persist=true), genesis, auto
@@ -851,85 +1232,152 @@ int main(int argc, char* argv[]) {
         return {};  // unknown chain — P2P broadcast disabled
     };
     
+    // --import-found-blocks FILE[,FILE...]: taken out of argv here, with a
+    // cursor of its own, before the main parse loop (which skips the values
+    // taken). Every value is refused or canonicalized now, before anything
+    // starts, through core::found_block_import::open_import_file: a missing
+    // value must not swallow the next option (--import-found-blocks
+    // --testnet would start a MAINNET node), a missing / non-regular /
+    // over-cap file must not surface only after the header sync, and a
+    // second file given without its own flag must not fall through to the
+    // positional RPC user. Only the canonical paths are kept.
+    std::vector<bool> import_found_blocks_value_at(static_cast<size_t>(argc > 0 ? argc : 0), false);
+    {
+        int cur = 1;
+        while (cur < argc) {
+            if (std::string(argv[cur]) != "--import-found-blocks") {
+                ++cur;
+                continue;
+            }
+            const std::string value = cur + 1 < argc ? argv[cur + 1] : "";
+            if (value.empty() || value[0] == '-') {
+                LOG_ERROR << "--import-found-blocks needs a FILE (or FILE,FILE), got "
+                          << (value.empty() ? std::string("nothing") : "'" + value + "'");
+                return 1;
+            }
+            import_found_blocks_value_at[static_cast<size_t>(cur + 1)] = true;
+            const auto paths = core::found_block_import::split_paths(value);
+            if (paths.empty()) {
+                LOG_ERROR << "--import-found-blocks '" << value << "': no file named";
+                return 1;
+            }
+            for (const auto& p : paths) {
+                const auto file = core::found_block_import::open_import_file(p);
+                if (!file.error.empty()) {
+                    LOG_ERROR << "--import-found-blocks " << p << ": " << file.error;
+                    return 1;
+                }
+                import_found_blocks_paths.push_back(file.path);
+            }
+            const int after = cur + 2;
+            if (after < argc && argv[after][0] != '-'
+                && core::found_block_import::open_import_file(argv[after]).error.empty()) {
+                LOG_ERROR << "--import-found-blocks takes one FILE (or FILE,FILE): give "
+                          << argv[after] << " its own --import-found-blocks";
+                return 1;
+            }
+            cur = after;
+        }
+    }
+
     // Parse command line arguments
+    // Each flag is an independent check that ends in `continue` (or returns):
+    // one else-if chain over all of them nests deeper than MSVC allows (C1061,
+    // "blocks nested too deeply"). The checks run in order and the first match
+    // handles the argument, as a chain would; an argument no check takes
+    // reaches the unknown-argument check and then the positional arguments.
     for (int i = 1; i < argc; ++i) {
+        if (import_found_blocks_value_at[static_cast<size_t>(i)])
+            continue;   // an --import-found-blocks value (the pass above)
         std::string arg = argv[i];
         
         if (arg == "--help" || arg == "-h") {
             print_help();
             return 0;
         }
-        else if (arg == "--data-dir" && i + 1 < argc) {
+        if (arg == "--data-dir" && i + 1 < argc) {
             // Root ALL per-instance on-disk state (sharechain LevelDB, addr
             // store, whitelist, logs, ratchet, found-blocks db, ...) under
             // this path so co-located instances never contend the LevelDB
             // LOCK. Default (unset) keeps ~/.c2pool — see issue #722.
             core::filesystem::set_data_dir(argv[++i]);
+            continue;
         }
-        else if (arg == "--testnet") {
+        if (arg == "--testnet") {
             settings->m_testnet = true;
             cli_explicit.insert("testnet");
+            continue;
         }
         // Log level (p2pool: --debug; c2pool extends with standard levels)
-        else if (arg == "--loglevel-trace")    { cli_log_level = "trace"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-debug" || arg == "--debug")
-                                              { cli_log_level = "debug"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-info")     { cli_log_level = "info"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-warning")  { cli_log_level = "warning"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-error")    { cli_log_level = "error"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-critical") { cli_log_level = "fatal"; cli_explicit.insert("log_level"); }
+        if (arg == "--loglevel-trace")    { cli_log_level = "trace"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-debug" || arg == "--debug")
+                                          { cli_log_level = "debug"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-info")     { cli_log_level = "info"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-warning")  { cli_log_level = "warning"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-error")    { cli_log_level = "error"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-critical") { cli_log_level = "fatal"; cli_explicit.insert("log_level"); continue; }
         // Network / blockchain selection (p2pool: --net)
-        else if ((arg == "--net" || arg == "--blockchain") && i + 1 < argc) {
+        if ((arg == "--net" || arg == "--blockchain") && i + 1 < argc) {
             blockchain_label = argv[++i];
             blockchain = parse_blockchain(blockchain_label);
             cli_explicit.insert("blockchain");
+            continue;
         }
         // P2Pool P2P sharechain port (p2pool: --p2pool-port)
-        else if ((arg == "--p2pool-port" || arg == "--p2p-port") && i + 1 < argc) {
+        if ((arg == "--p2pool-port" || arg == "--p2p-port") && i + 1 < argc) {
             p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_port");
+            continue;
         }
         // Worker/Stratum port (p2pool: -w / --worker-port)
-        else if ((arg == "--worker-port" || arg == "-w" || arg == "--stratum-port") && i + 1 < argc) {
+        if ((arg == "--worker-port" || arg == "-w" || arg == "--stratum-port") && i + 1 < argc) {
             stratum_port = std::stoi(argv[++i]);
             cli_explicit.insert("stratum_port");
+            continue;
         }
         // Web dashboard / JSON-RPC API port
-        else if ((arg == "--http-port" || arg == "--web-port") && i + 1 < argc) {
+        if ((arg == "--http-port" || arg == "--web-port") && i + 1 < argc) {
             http_port = std::stoi(argv[++i]);
             cli_explicit.insert("http_port");
+            continue;
         }
-        else if (arg == "--http-host" && i + 1 < argc) {
+        if (arg == "--http-host" && i + 1 < argc) {
             http_host = argv[++i];
             cli_explicit.insert("http_host");
+            continue;
         }
-        else if (arg == "--external-ip" && i + 1 < argc) {
+        if (arg == "--external-ip" && i + 1 < argc) {
             external_ip = argv[++i];
             cli_explicit.insert("external_ip");
+            continue;
         }
-        else if (arg == "--integrated") {
+        if (arg == "--integrated") {
             integrated_mode = true;
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--solo") {
+        if (arg == "--solo") {
             solo_mode = true;
             integrated_mode = true;  // solo is a variant of integrated
             cli_explicit.insert("solo");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--custodial") {
+        if (arg == "--custodial") {
             custodial_mode = true;
             integrated_mode = true;  // custodial is a variant of integrated
             cli_explicit.insert("custodial");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--sharechain") {
+        if (arg == "--sharechain") {
             sharechain_mode = true;
             integrated_mode = false;
             cli_explicit.insert("sharechain");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--standalone") {
+        if (arg == "--standalone") {
             // Legacy solo mode: minimal stratum + RPC daemon, no embedded SPV
             integrated_mode = false;
             embedded_ltc = false;
@@ -937,292 +1385,663 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("integrated");
             cli_explicit.insert("embedded_ltc");
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--embedded-ltc") {
+        if (arg == "--embedded-ltc") {
             embedded_ltc = true;
             cli_explicit.insert("embedded_ltc");
+            continue;
         }
-        else if (arg == "--no-embedded-ltc") {
+        if (arg == "--no-embedded-ltc") {
             embedded_ltc = false;
             cli_explicit.insert("embedded_ltc");
+            continue;
         }
-        else if (arg == "--embedded-doge") {
+        if (arg == "--embedded-doge") {
             embedded_doge = true;
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--no-embedded-doge") {
+        if (arg == "--no-embedded-doge") {
             embedded_doge = false;
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--doge-testnet4alpha") {
+        if (arg == "--doge-testnet4alpha") {
             doge_testnet4alpha = true;
             cli_explicit.insert("doge_testnet4alpha");
+            continue;
         }
-        else if (arg == "--header-checkpoint" && i + 1 < argc) {
+        if (arg == "--header-checkpoint" && i + 1 < argc) {
             header_checkpoint_str = argv[++i];
             cli_explicit.insert("header_checkpoint");
+            continue;
         }
-        else if (arg == "--doge-header-checkpoint" && i + 1 < argc) {
+        if (arg == "--doge-header-checkpoint" && i + 1 < argc) {
             doge_header_checkpoint_str = argv[++i];
             cli_explicit.insert("doge_header_checkpoint");
+            continue;
         }
-        else if (arg == "--doge-p2p-address" && i + 1 < argc) {
+        if (arg == "--ltc-cmpct-v3") {
+            ltc_cmpct_v3 = true;
+            cli_explicit.insert("ltc_cmpct_v3");
+            continue;
+        }
+        if (arg == "--no-ltc-cmpct-v3") {
+            ltc_cmpct_v3 = false;
+            cli_explicit.insert("ltc_cmpct_v3");
+            continue;
+        }
+        if (arg == "--ltc-cmpct-hb-peers" && i + 1 < argc) {
+            ltc_cmpct_hb_peers = static_cast<uint32_t>(std::stoul(argv[++i]));
+            cli_explicit.insert("ltc_cmpct_hb_peers");
+            continue;
+        }
+        if (arg == "--ltc-mweb-fetch-retry") {
+            ltc_mweb_fetch_retry = true;
+            cli_explicit.insert("ltc_mweb_fetch_retry");
+            continue;
+        }
+        if (arg == "--no-ltc-mweb-fetch-retry") {
+            ltc_mweb_fetch_retry = false;
+            cli_explicit.insert("ltc_mweb_fetch_retry");
+            continue;
+        }
+        if (arg == "--ltc-mweb-cmpct-provisional") {
+            ltc_mweb_cmpct_provisional = true;
+            cli_explicit.insert("ltc_mweb_cmpct_provisional");
+            continue;
+        }
+        if (arg == "--template-tx-check" && i + 1 < argc) {
+            template_tx_check = argv[++i];
+            cli_explicit.insert("template_tx_check");
+            continue;
+        }
+        if (arg == "--ltc-mweb-ext" && i + 1 < argc) {
+            ltc_mweb_ext = argv[++i];
+            cli_explicit.insert("ltc_mweb_ext");
+            continue;
+        }
+        if (arg == "--doge-p2p-address" && i + 1 < argc) {
             doge_p2p_address = argv[++i];
             cli_explicit.insert("doge_p2p_address");
+            continue;
         }
-        else if (arg == "--doge-p2p-port" && i + 1 < argc) {
+        if (arg == "--doge-p2p-port" && i + 1 < argc) {
             doge_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("doge_p2p_port");
+            continue;
         }
-        else if (arg == "--config" && i + 1 < argc) {
+        if (arg == "--doge-utxo-full") {
+            doge_utxo_full = true;
+            cli_explicit.insert("doge_utxo_full");
+            continue;
+        }
+        if (arg == "--no-doge-utxo-full") {
+            doge_utxo_full = false;
+            cli_explicit.insert("doge_utxo_full");
+            continue;
+        }
+        if (arg == "--doge-utxo-full-dir" && i + 1 < argc) {
+            doge_utxo_full_dir = argv[++i];
+            cli_explicit.insert("doge_utxo_full_dir");
+            continue;
+        }
+        if (arg == "--ltc-utxo-full") {
+            ltc_utxo_full = true;
+            cli_explicit.insert("ltc_utxo_full");
+            continue;
+        }
+        if (arg == "--no-ltc-utxo-full") {
+            ltc_utxo_full = false;
+            cli_explicit.insert("ltc_utxo_full");
+            continue;
+        }
+        if (arg == "--ltc-utxo-full-dir" && i + 1 < argc) {
+            ltc_utxo_full_dir = argv[++i];
+            cli_explicit.insert("ltc_utxo_full_dir");
+            continue;
+        }
+        if (arg == "--ltc-connect" && i + 1 < argc) {
+            ltc_connect.push_back(argv[++i]);
+            cli_explicit.insert("ltc_connect");
+            continue;
+        }
+        if (arg == "--doge-connect" && i + 1 < argc) {
+            doge_connect.push_back(argv[++i]);
+            cli_explicit.insert("doge_connect");
+            continue;
+        }
+        if (arg == "--import-found-blocks") {
+            // Taken, checked and canonicalized by the pass before this loop
+            // (its value is skipped above).
+            cli_explicit.insert("import_found_blocks");
+            continue;
+        }
+        if (arg == "--dump-doge-schedule-anchors" && i + 1 < argc) {
+            // The anchors of a complete hash schedule (no node is started);
+            // the checkpoint is the configured one (a --doge-header-checkpoint
+            // given before this option, else the built-in).
+            const std::string dir = argv[++i];
+            std::string out_path;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                out_path = argv[++i];
+            return dump_doge_schedule_anchors(dir, out_path, doge_header_checkpoint_str);
+        }
+        if (arg == "--utxo-digest" && i + 1 < argc) {
+            // Digest a UTXO LevelDB (no node is started). The DB must not be
+            // open in a running node (LevelDB's lock).
+            const std::string dir = argv[++i];
+            if (!std::filesystem::exists(std::filesystem::path(dir) / "CURRENT")) {
+                std::cerr << "utxo-digest: no LevelDB at " << dir << "\n";
+                return 1;
+            }
+            core::coin::UTXOViewDB db(dir);
+            if (!db.open()) {
+                std::cerr << "utxo-digest: cannot open " << dir << " (in use by a running node?)\n";
+                return 1;
+            }
+            const auto d = core::coin::utxo_digest(db);
+            if (!d.ok) {
+                std::cerr << "utxo-digest: scan error in " << dir << "\n";
+                return 1;
+            }
+            std::cout << "utxo-digest " << dir << "\n"
+                      << "  sha256        " << d.sha256_hex << "\n"
+                      << "  coins         " << d.coins << "\n"
+                      << "  coin_bytes    " << d.record_bytes << " (keys + values)\n"
+                      << "  best          h=" << d.best_height << " " << d.best_block.GetHex() << "\n";
+            if (d.sync.tracked())
+                std::cout << "  sync          anchor=" << d.sync.anchor_height << " strict=" << int(d.sync.strict)
+                          << " synced=" << int(d.sync.synced) << " coins=" << d.sync.coins << "\n";
+            else
+                std::cout << "  sync          none (an accrual view: anchor unknown)\n";
+            return 0;
+        }
+        if (arg == "--utxo-stats" && i + 1 < argc) {
+            // gettxoutsetinfo of a UTXO LevelDB, Dogecoin Core 1.14.9's
+            // GetUTXOStats (no node is started; the DB must not be open in a
+            // running node: LevelDB's lock).
+            const std::string dir = argv[++i];
+            if (!std::filesystem::exists(std::filesystem::path(dir) / "CURRENT")) {
+                std::cerr << "utxo-stats: no LevelDB at " << dir << "\n";
+                return 1;
+            }
+            core::coin::UTXOViewDB db(dir);
+            if (!db.open()) {
+                std::cerr << "utxo-stats: cannot open " << dir << " (in use by a running node?)\n";
+                return 1;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto st = core::coin::utxo_stats(db, [&t0](uint64_t records) {
+                const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                std::cerr << "utxo-stats: " << records << " records scanned (" << secs << " s)\n";
+            });
+            if (!st.ok) {
+                std::cerr << "utxo-stats: scan error in " << dir << "\n";
+                return 1;
+            }
+            const std::string total = core::coin::format_coin_amount(st.total_amount);
+            std::cout << "utxo-stats " << dir << "\n"
+                      << "  height            " << st.best_height << "\n"
+                      << "  bestblock         " << st.best_block.GetHex() << "\n"
+                      << "  transactions      " << st.transactions << "\n"
+                      << "  txouts            " << st.txouts << "\n"
+                      << "  bytes_serialized  " << st.bytes_serialized << " (tx version counted as 1 byte)\n"
+                      << "  hash_serialized   " << st.hash_serialized.GetHex() << "\n"
+                      << "  total_amount      " << total << " (" << core::coin::u128_to_string(st.total_amount) << " koinu)\n";
+            if (st.sync.tracked())
+                std::cout << "  sync              anchor=" << st.sync.anchor_height << " strict=" << int(st.sync.strict)
+                          << " synced=" << int(st.sync.synced) << " coins=" << st.sync.coins << "\n";
+            else
+                std::cout << "  sync              none (an accrual view: anchor unknown)\n";
+            if (st.unspendable_skipped)
+                std::cout << "  WARNING           " << st.unspendable_skipped
+                          << " unspendable records skipped (Core never stores one)\n";
+            // The gettxoutsetinfo JSON (total_amount a number, as Core's).
+            std::cout << "{\"height\":" << st.best_height << ",\"bestblock\":\"" << st.best_block.GetHex()
+                      << "\",\"transactions\":" << st.transactions << ",\"txouts\":" << st.txouts
+                      << ",\"bytes_serialized\":" << st.bytes_serialized << ",\"hash_serialized\":\""
+                      << st.hash_serialized.GetHex() << "\",\"total_amount\":" << total << "}\n";
+            return 0;
+        }
+        if (arg == "--ltc-utxo-stats" && i + 1 < argc) {
+            // gettxoutsetinfo of a UTXO LevelDB, Litecoin Core 0.21.4's
+            // GetUTXOStats (hash_serialized_2; #2137): the LTC full set
+            // against litecoind at the same best block. No node is started.
+            const std::string dir = argv[++i];
+            if (!std::filesystem::exists(std::filesystem::path(dir) / "CURRENT")) {
+                std::cerr << "ltc-utxo-stats: no LevelDB at " << dir << "\n";
+                return 1;
+            }
+            core::coin::UTXOViewDB db(dir);
+            if (!db.open()) {
+                std::cerr << "ltc-utxo-stats: cannot open " << dir << " (in use by a running node?)\n";
+                return 1;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto st = core::coin::utxo_stats_ltc(db, [&t0](uint64_t records) {
+                const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                std::cerr << "ltc-utxo-stats: " << records << " records scanned (" << secs << " s)\n";
+            });
+            if (!st.ok) {
+                std::cerr << "ltc-utxo-stats: scan error in " << dir << "\n";
+                return 1;
+            }
+            const std::string total = core::coin::format_coin_amount(st.total_amount);
+            std::cout << "ltc-utxo-stats " << dir << "\n"
+                      << "  height             " << st.best_height << "\n"
+                      << "  bestblock          " << st.best_block.GetHex() << "\n"
+                      << "  transactions       " << st.transactions << "\n"
+                      << "  txouts             " << st.txouts << "\n"
+                      << "  bogosize           " << st.bogosize << "\n"
+                      << "  hash_serialized_2  " << st.hash_serialized.GetHex() << "\n"
+                      << "  total_amount       " << total << "\n";
+            if (st.sync.tracked())
+                std::cout << "  sync               anchor=" << st.sync.anchor_height << " strict=" << int(st.sync.strict)
+                          << " synced=" << int(st.sync.synced) << " coins=" << st.sync.coins << "\n";
+            else
+                std::cout << "  sync               none (an accrual view: anchor unknown)\n";
+            if (st.unspendable_skipped)
+                std::cout << "  WARNING            " << st.unspendable_skipped
+                          << " unspendable records skipped (Core never stores one)\n";
+            std::cout << "{\"height\":" << st.best_height << ",\"bestblock\":\"" << st.best_block.GetHex()
+                      << "\",\"transactions\":" << st.transactions << ",\"txouts\":" << st.txouts
+                      << ",\"bogosize\":" << st.bogosize << ",\"hash_serialized_2\":\""
+                      << st.hash_serialized.GetHex() << "\",\"total_amount\":" << total << "}\n";
+            return 0;
+        }
+        if (arg == "--config" && i + 1 < argc) {
             config_file = argv[++i];
+            continue;
         }
         // Payout address (p2pool: --address)
-        else if ((arg == "--address" || arg == "--solo-address") && i + 1 < argc) {
+        if ((arg == "--address" || arg == "--solo-address") && i + 1 < argc) {
             payout_address = argv[++i];
             solo_address = payout_address;  // legacy compat
             cli_explicit.insert("solo_address");
             cli_explicit.insert("address");
+            continue;
         }
         // Donation (p2pool: --give-author)
-        else if ((arg == "--give-author" || arg == "--dev-donation") && i + 1 < argc) {
+        if ((arg == "--give-author" || arg == "--dev-donation") && i + 1 < argc) {
             dev_donation = std::stod(argv[++i]);
             cli_explicit.insert("dev_donation");
+            continue;
         }
         // Node owner fee (p2pool: -f / --fee)
-        else if ((arg == "-f" || arg == "--fee" || arg == "--node-owner-fee") && i + 1 < argc) {
+        if ((arg == "-f" || arg == "--fee" || arg == "--node-owner-fee") && i + 1 < argc) {
             node_owner_fee = std::stod(argv[++i]);
             cli_explicit.insert("node_owner_fee");
+            continue;
         }
-        else if (arg == "--node-owner-address" && i + 1 < argc) {
+        if (arg == "--node-owner-address" && i + 1 < argc) {
             node_owner_address = argv[++i];
             cli_explicit.insert("node_owner_address");
+            continue;
         }
-        else if ((arg == "--node-owner-merged-address" || arg == "--merged-operator-address") && i + 1 < argc) {
+        if ((arg == "--node-owner-merged-address" || arg == "--merged-operator-address") && i + 1 < argc) {
             node_owner_merged_address = argv[++i];
             cli_explicit.insert("node_owner_merged_address");
+            continue;
         }
-        else if (arg == "--node-owner-script" && i + 1 < argc) {
+        if (arg == "--node-owner-script" && i + 1 < argc) {
             node_owner_script = argv[++i];
             cli_explicit.insert("node_owner_script");
+            continue;
         }
-        else if (arg == "--auto-detect-wallet") {
+        if (arg == "--auto-detect-wallet") {
             auto_detect_wallet = true;
             cli_explicit.insert("auto_detect_wallet");
+            continue;
         }
-        else if (arg == "--no-auto-detect-wallet") {
+        if (arg == "--no-auto-detect-wallet") {
             auto_detect_wallet = false;
             cli_explicit.insert("auto_detect_wallet");
+            continue;
         }
         // Parent coin daemon RPC (p2pool: --coind-address, --coind-rpc-port)
-        else if ((arg == "--coind-address" || arg == "--rpchost" || arg == "--bitcoind-address") && i + 1 < argc) {
+        if ((arg == "--coind-address" || arg == "--rpchost" || arg == "--bitcoind-address") && i + 1 < argc) {
             rpc_host = argv[++i];
             cli_explicit.insert("rpc_host");
+            continue;
         }
-        else if ((arg == "--coind-rpc-port" || arg == "--rpcport" || arg == "--bitcoind-rpc-port") && i + 1 < argc) {
+        if ((arg == "--coind-rpc-port" || arg == "--rpcport" || arg == "--bitcoind-rpc-port") && i + 1 < argc) {
             rpc_port = std::stoi(argv[++i]);
             cli_explicit.insert("rpc_port");
+            continue;
         }
-        else if ((arg == "--rpcuser") && i + 1 < argc) {
+        if ((arg == "--rpcuser") && i + 1 < argc) {
             rpc_user = argv[++i];
             cli_explicit.insert("rpc_user");
+            continue;
         }
-        else if ((arg == "--rpcpassword") && i + 1 < argc) {
+        if ((arg == "--rpcpassword") && i + 1 < argc) {
             rpc_pass = argv[++i];
             cli_explicit.insert("rpc_pass");
+            continue;
         }
         // c2pool-style merged (colon-separated spec)
-        else if (arg == "--merged" && i + 1 < argc) {
+        if (arg == "--merged" && i + 1 < argc) {
             merged_chain_specs.push_back(argv[++i]);
             cli_explicit.insert("merged");
+            continue;
+        }
+        if (arg == "--merged-payout-address" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            const auto colon = v.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 == v.size()) {
+                std::cerr << "--merged-payout-address expects SYMBOL:ADDRESS, got: " << v << std::endl;
+                return 1;
+            }
+            std::string sym = v.substr(0, colon);
+            for (auto& c : sym) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            merged_payout_addresses[sym] = v.substr(colon + 1);
+            cli_explicit.insert("merged_payout_addresses");
+            continue;
         }
         // p2pool-style merged chain flags
-        else if (arg == "--merged-coind-address" && i + 1 < argc) {
+        if (arg == "--merged-coind-address" && i + 1 < argc) {
             merged_coind_address = argv[++i];
             cli_explicit.insert("merged_coind_address");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-port" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-port" && i + 1 < argc) {
             merged_coind_rpc_port = std::stoi(argv[++i]);
             cli_explicit.insert("merged_coind_rpc_port");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-user" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-user" && i + 1 < argc) {
             merged_coind_rpc_user = argv[++i];
             cli_explicit.insert("merged_coind_rpc_user");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-password" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-password" && i + 1 < argc) {
             merged_coind_rpc_pass = argv[++i];
             cli_explicit.insert("merged_coind_rpc_pass");
+            continue;
         }
-        else if (arg == "--merged-coind-p2p-port" && i + 1 < argc) {
+        if (arg == "--merged-coind-p2p-port" && i + 1 < argc) {
             merged_coind_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("merged_coind_p2p_port");
+            continue;
         }
-        else if (arg == "--merged-coind-p2p-address" && i + 1 < argc) {
+        if (arg == "--merged-coind-p2p-address" && i + 1 < argc) {
             merged_coind_p2p_address = argv[++i];
             cli_explicit.insert("merged_coind_p2p_address");
+            continue;
         }
         // Parent coin daemon P2P (p2pool: --coind-p2p-port / --bitcoind-p2p-port)
-        else if ((arg == "--coind-p2p-port" || arg == "--bitcoind-p2p-port") && i + 1 < argc) {
+        if ((arg == "--coind-p2p-port" || arg == "--bitcoind-p2p-port") && i + 1 < argc) {
             coind_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("coind_p2p_port");
+            continue;
         }
-        else if (arg == "--coind-p2p-address" && i + 1 < argc) {
+        if (arg == "--coind-p2p-address" && i + 1 < argc) {
             coind_p2p_address = argv[++i];
             cli_explicit.insert("coind_p2p_address");
+            continue;
         }
         // Connection limits (p2pool: --max-conns, --outgoing-conns, --disable-upnp)
-        else if (arg == "--max-conns" && i + 1 < argc) {
+        if (arg == "--max-conns" && i + 1 < argc) {
             max_outgoing_conns = std::stoi(argv[++i]);
             max_outgoing_conns_set = true;
+            continue;
         }
-        else if (arg == "--outgoing-conns" && i + 1 < argc) {
+        if (arg == "--outgoing-conns" && i + 1 < argc) {
             max_outgoing_conns = std::stoi(argv[++i]);
             max_outgoing_conns_set = true;
+            continue;
         }
-        else if (arg == "--disable-upnp") {
+        if (arg == "--disable-upnp") {
             /* no-op, c2pool doesn't use UPnP */
+            continue;
         }
-        else if (arg == "--message-blob-hex" && i + 1 < argc) {
+        if (arg == "--message-blob-hex" && i + 1 < argc) {
             operator_message_blob_hex = argv[++i];
             cli_explicit.insert("message_blob_hex");
+            continue;
         }
-        else if (arg == "--coinbase-text" && i + 1 < argc) {
+        if (arg == "--coinbase-text" && i + 1 < argc) {
             coinbase_text = argv[++i];
             cli_explicit.insert("coinbase_text");
+            continue;
         }
-        else if ((arg == "--network-id" || arg == "--chain-id") && i + 1 < argc) {
+        if (arg == "--v3601-activation-time" && i + 1 < argc) {
+            v3601_activation_time = std::stoull(argv[++i]);
+            cli_explicit.insert("v3601_activation_time");
+            continue;
+        }
+        if ((arg == "--network-id" || arg == "--chain-id") && i + 1 < argc) {
             // Full 8-byte identifier: parse as 64-bit, never truncate to 32 bits
             network_id = std::stoull(argv[++i], nullptr, 16);
             cli_explicit.insert("network_id");
+            continue;
         }
-        else if (arg == "--prefix" && i + 1 < argc) {
+        if (arg == "--prefix" && i + 1 < argc) {
             prefix_override_hex = argv[++i];
             cli_explicit.insert("prefix");
+            continue;
         }
-        else if (arg == "--startup-mode" && i + 1 < argc) {
+        if (arg == "--startup-mode" && i + 1 < argc) {
             std::string mode = argv[++i];
             if (mode == "genesis") startup_mode = StartupMode::GENESIS;
             else if (mode == "wait") startup_mode = StartupMode::WAIT;
             else startup_mode = StartupMode::AUTO;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--genesis") {
+        if (arg == "--genesis") {
             startup_mode = StartupMode::GENESIS;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--wait-for-peers") {
+        if (arg == "--wait-for-peers") {
             startup_mode = StartupMode::WAIT;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--startup-timeout" && i + 1 < argc) {
+        if (arg == "--startup-timeout" && i + 1 < argc) {
             startup_timeout = std::stoi(argv[++i]);
             cli_explicit.insert("startup_timeout");
+            continue;
         }
         // Legacy support for old --port option
-        else if (arg == "--port" && i + 1 < argc) {
+        if (arg == "--port" && i + 1 < argc) {
             p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_port");
             LOG_WARNING << "--port is deprecated, use --p2pool-port instead";
+            continue;
         }
         // Redistribute mode for empty/broken miner addresses
-        else if (arg == "--redistribute" && i + 1 < argc) {
+        if (arg == "--redistribute" && i + 1 < argc) {
             redistribute_mode_str = argv[++i];
             cli_explicit.insert("redistribute");
+            continue;
         }
         // Stratum tuning
-        else if (arg == "--stratum-min-diff" && i + 1 < argc) {
+        if (arg == "--stratum-min-diff" && i + 1 < argc) {
             stratum_config.min_difficulty = std::stod(argv[++i]);
             cli_explicit.insert("stratum_min_diff");
+            continue;
         }
-        else if (arg == "--stratum-max-diff" && i + 1 < argc) {
+        if (arg == "--stratum-max-diff" && i + 1 < argc) {
             stratum_config.max_difficulty = std::stod(argv[++i]);
             cli_explicit.insert("stratum_max_diff");
+            continue;
         }
-        else if (arg == "--stratum-target-time" && i + 1 < argc) {
+        if (arg == "--stratum-target-time" && i + 1 < argc) {
             stratum_config.target_time = std::stod(argv[++i]);
             cli_explicit.insert("stratum_target_time");
+            continue;
         }
-        else if (arg == "--no-vardiff") {
+        if (arg == "--no-vardiff") {
             stratum_config.vardiff_enabled = false;
             cli_explicit.insert("vardiff_enabled");
+            continue;
         }
-        else if (arg == "--max-coinbase-outputs" && i + 1 < argc) {
+        if (arg == "--max-coinbase-outputs" && i + 1 < argc) {
             stratum_config.max_coinbase_outputs = static_cast<size_t>(std::stoul(argv[++i]));
             cli_explicit.insert("max_coinbase_outputs");
+            continue;
         }
-        else if (arg == "--max-stratum-connections" && i + 1 < argc) {
+        if (arg == "--max-stratum-connections" && i + 1 < argc) {
             stratum_config.max_stratum_connections = static_cast<size_t>(std::stoul(argv[++i]));
             cli_explicit.insert("max_stratum_connections");
+            continue;
+        }
+        if (arg == "--max-stratum-connections-per-ip" && i + 1 < argc) {
+            stratum_config.max_stratum_connections_per_ip = static_cast<size_t>(std::stoul(argv[++i]));
+            cli_explicit.insert("max_stratum_connections_per_ip");
+            continue;
+        }
+        if (arg == "--stratum-http" || arg.rfind("--stratum-http=", 0) == 0) {
+            if (!core::parse_stratum_http_flag(arg, stratum_http_mode)) {
+                LOG_ERROR << "Bad value: " << arg << " (expected --stratum-http=true, false or auto)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http");
+            continue;
+        }
+        if (arg == "--stratum-http-budget" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], stratum_http_limits.budget)) {
+                LOG_ERROR << "Bad value: --stratum-http-budget " << argv[i] << " (expected a count)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http_budget");
+            continue;
+        }
+        if (arg == "--stratum-http-per-ip" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], stratum_http_limits.per_ip)) {
+                LOG_ERROR << "Bad value: --stratum-http-per-ip " << argv[i] << " (expected a count)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http_per_ip");
+            continue;
+        }
+        // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
+        // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
+        // every flag and setting is read (check_stratum_tls_settings).
+        if (arg == "--stratum-tls" && i + 1 < argc) {
+            core::stratum_tls_setting().bind = argv[++i];
+            cli_explicit.insert("stratum_tls");
+            continue;
+        }
+        if (arg == "--stratum-tls-cert" && i + 1 < argc) {
+            core::stratum_tls_setting().cert = argv[++i];
+            cli_explicit.insert("stratum_tls_cert");
+            continue;
+        }
+        if (arg == "--stratum-tls-key" && i + 1 < argc) {
+            core::stratum_tls_setting().key = argv[++i];
+            cli_explicit.insert("stratum_tls_key");
+            continue;
+        }
+        if ((arg == "--stratum-tls-rate-per-ip" || arg == "--stratum-tls-burst-per-ip"
+             || arg == "--stratum-tls-handshakes" || arg == "--stratum-tls-handshakes-per-ip")
+            && i + 1 < argc) {
+            std::string err;
+            if (!core::parse_stratum_tls_limit_flag(arg, argv[++i], core::stratum_tls_setting(), err)) {
+                LOG_ERROR << err;
+                return 1;
+            }
+            std::string key = arg.substr(2);   // "stratum_tls_handshakes", the YAML key
+            std::replace(key.begin(), key.end(), '-', '_');
+            cli_explicit.insert(key);
+            continue;
         }
         // Operational tuning
-        else if (arg == "--log-file" && i + 1 < argc) {
+        if (arg == "--log-file" && i + 1 < argc) {
             log_file = argv[++i];
             cli_explicit.insert("log_file");
+            continue;
         }
-        else if (arg == "--log-rotation-mb" && i + 1 < argc) {
+        if (arg == "--log-rotation-mb" && i + 1 < argc) {
             log_rotation_size_mb = std::stoi(argv[++i]);
             cli_explicit.insert("log_rotation_size_mb");
+            continue;
         }
-        else if (arg == "--log-max-mb" && i + 1 < argc) {
+        if (arg == "--log-max-mb" && i + 1 < argc) {
             log_max_total_mb = std::stoi(argv[++i]);
             cli_explicit.insert("log_max_total_mb");
+            continue;
         }
-        else if (arg == "--log-level" && i + 1 < argc) {
+        if (arg == "--log-level" && i + 1 < argc) {
             log_level_str = argv[++i];
             cli_explicit.insert("log_level");
+            continue;
         }
-        else if (arg == "--p2p-max-peers" && i + 1 < argc) {
+        if (arg == "--p2p-max-peers" && i + 1 < argc) {
             p2p_max_peers = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_max_peers");
+            continue;
         }
-        else if (arg == "--ban-duration" && i + 1 < argc) {
+        if (arg == "--ban-duration" && i + 1 < argc) {
             p2p_ban_duration = std::stoi(argv[++i]);
             cli_explicit.insert("ban_duration");
+            continue;
         }
-        else if (arg == "--rss-limit-mb" && i + 1 < argc) {
+        if (arg == "--rss-limit-mb" && i + 1 < argc) {
             rss_limit_mb = std::stol(argv[++i]);
             cli_explicit.insert("rss_limit_mb");
+            continue;
         }
-        else if (arg == "--cors-origin" && i + 1 < argc) {
+        if (arg == "--cors-origin" && i + 1 < argc) {
             http_cors_origin = argv[++i];
             cli_explicit.insert("cors_origin");
+            continue;
         }
-        else if (arg == "--payout-window" && i + 1 < argc) {
+        if (arg == "--payout-window" && i + 1 < argc) {
             payout_window_seconds = std::stoi(argv[++i]);
             cli_explicit.insert("payout_window_seconds");
+            continue;
         }
-        else if (arg == "--storage-save-interval" && i + 1 < argc) {
+        if (arg == "--storage-save-interval" && i + 1 < argc) {
             storage_save_interval = std::stoi(argv[++i]);
             cli_explicit.insert("storage_save_interval");
+            continue;
         }
-        else if (arg == "--dashboard-dir" && i + 1 < argc) {
+        if (arg == "--dashboard-dir" && i + 1 < argc) {
             dashboard_dir = argv[++i];
             cli_explicit.insert("dashboard_dir");
+            continue;
         }
-        else if (arg == "--analytics-id" && i + 1 < argc) {
-            analytics_id = argv[++i];
+        if (arg == "--analytics-id" && i + 1 < argc) {
+            if (!core::parse_analytics_id(argv[++i], analytics_id)) {
+                LOG_ERROR << "Bad value: --analytics-id " << argv[i]
+                          << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)";
+                return 1;
+            }
             cli_explicit.insert("analytics_id");
+            continue;
         }
         // Seed node: -n HOST:PORT (p2pool compat)
-        else if (arg == "-n" && i + 1 < argc) {
+        if (arg == "-n" && i + 1 < argc) {
             seed_nodes.push_back(argv[++i]);
+            continue;
         }
         // Flags accepted but ignored (p2pool compat)
-        else if (arg == "--no-console") {
+        if (arg == "--no-console") {
             // c2pool has no interactive console — silently accept
+            continue;
         }
         // Control-plane (M0b)
-        else if (arg == "--settings" && i + 1 < argc) {
+        if (arg == "--settings" && i + 1 < argc) {
             settings_path = argv[++i];
             cli_explicit.insert("settings_path");
+            continue;
         }
-        else if (arg == "--dump-resolved-config") {
+        if (arg == "--dump-resolved-config") {
             want_dump_config = true;
+            continue;
         }
-        else if (arg == "--ack-money-settings") {
+        if (arg == "--ack-money-settings") {
             want_ack_money = true;
+            continue;
         }
-        else if (arg[0] == '-') {
+        if (arg[0] == '-') {
             LOG_ERROR << "Unknown argument: " << arg;
             return 1;
         }
@@ -1329,12 +2148,63 @@ int main(int argc, char* argv[]) {
                 for (const auto& item : cfg["merged"])
                     merged_chain_specs.push_back(item.as<std::string>());
             }
+            // merged_payout_addresses: {PEP: <address>, ...} (CLI replaces)
+            if (!cli_explicit.count("merged_payout_addresses") && cfg["merged_payout_addresses"]
+                && cfg["merged_payout_addresses"].IsMap()) {
+                for (const auto& kv : cfg["merged_payout_addresses"]) {
+                    std::string sym = kv.first.as<std::string>();
+                    for (auto& c : sym) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    merged_payout_addresses[sym] = kv.second.as<std::string>();
+                }
+            }
 
             // Embedded SPV checkpoints
             if (!cli_explicit.count("header_checkpoint") && cfg["header_checkpoint"])
                 header_checkpoint_str = cfg["header_checkpoint"].as<std::string>();
             if (!cli_explicit.count("doge_header_checkpoint") && cfg["doge_header_checkpoint"])
                 doge_header_checkpoint_str = cfg["doge_header_checkpoint"].as<std::string>();
+            if (!cli_explicit.count("doge_utxo_full") && cfg["doge_utxo_full"])
+                doge_utxo_full = cfg["doge_utxo_full"].as<bool>();
+            if (!cli_explicit.count("doge_utxo_full_dir") && cfg["doge_utxo_full_dir"])
+                doge_utxo_full_dir = cfg["doge_utxo_full_dir"].as<std::string>();
+            if (!cli_explicit.count("ltc_utxo_full") && cfg["ltc_utxo_full"])
+                ltc_utxo_full = cfg["ltc_utxo_full"].as<bool>();
+            if (!cli_explicit.count("ltc_utxo_full_dir") && cfg["ltc_utxo_full_dir"])
+                ltc_utxo_full_dir = cfg["ltc_utxo_full_dir"].as<std::string>();
+            if (!cli_explicit.count("import_found_blocks") && cfg["import_found_blocks"]) {
+                const auto node = cfg["import_found_blocks"];
+                std::vector<std::string> items;
+                if (node.IsSequence())
+                    for (const auto& e : node) items.push_back(e.as<std::string>());
+                else
+                    items.push_back(node.as<std::string>());
+                for (const auto& item : items)
+                    for (const auto& p : core::found_block_import::split_paths(item)) {
+                        const auto file = core::found_block_import::open_import_file(p);
+                        if (!file.error.empty()) {
+                            LOG_ERROR << "import_found_blocks " << p << ": " << file.error;
+                            return 1;
+                        }
+                        import_found_blocks_paths.push_back(file.path);   // canonical
+                    }
+            }
+
+            // Embedded LTC block relay (see the declarations)
+            if (!cli_explicit.count("ltc_cmpct_v3") && cfg["ltc_cmpct_v3"])
+                ltc_cmpct_v3 = cfg["ltc_cmpct_v3"].as<bool>();
+            if (!cli_explicit.count("ltc_cmpct_hb_peers") && cfg["ltc_cmpct_hb_peers"])
+                ltc_cmpct_hb_peers = cfg["ltc_cmpct_hb_peers"].as<uint32_t>();
+            if (!cli_explicit.count("ltc_mweb_fetch_retry") && cfg["ltc_mweb_fetch_retry"])
+                ltc_mweb_fetch_retry = cfg["ltc_mweb_fetch_retry"].as<bool>();
+            if (!cli_explicit.count("ltc_mweb_cmpct_provisional") && cfg["ltc_mweb_cmpct_provisional"])
+                ltc_mweb_cmpct_provisional = cfg["ltc_mweb_cmpct_provisional"].as<bool>();
+
+            // Template-tx check mode (see the declaration)
+            if (!cli_explicit.count("template_tx_check") && cfg["template_tx_check"])
+                template_tx_check = cfg["template_tx_check"].as<std::string>();
+            // MWEB extension source (see the declaration)
+            if (!cli_explicit.count("ltc_mweb_ext") && cfg["ltc_mweb_ext"])
+                ltc_mweb_ext = cfg["ltc_mweb_ext"].as<std::string>();
 
             // Coin daemon P2P broadcaster
             if (!cli_explicit.count("coind_p2p_port") && cfg["coind_p2p_port"])
@@ -1343,6 +2213,12 @@ int main(int argc, char* argv[]) {
                 coind_p2p_address = cfg["coind_p2p_address"].as<std::string>();
 
             // Sharechain seed nodes (appends to -n CLI nodes)
+            for (auto [key, list] : {std::pair<const char*, std::vector<std::string>*>{"ltc_connect", &ltc_connect},
+                                     std::pair<const char*, std::vector<std::string>*>{"doge_connect", &doge_connect}}) {
+                if (!cli_explicit.count(key) && cfg[key] && cfg[key].IsSequence())
+                    for (const auto& item : cfg[key])
+                        list->push_back(item.as<std::string>());
+            }
             if (cfg["seed_nodes"] && cfg["seed_nodes"].IsSequence()) {
                 for (const auto& item : cfg["seed_nodes"])
                     seed_nodes.push_back(item.as<std::string>());
@@ -1363,6 +2239,10 @@ int main(int argc, char* argv[]) {
             // Private sharechain identifier, hex (CLI --network-id/--chain-id takes precedence)
             if (!cli_explicit.count("network_id") && cfg["network_id"])
                 network_id = std::stoull(cfg["network_id"].as<std::string>(), nullptr, 16);
+            // Share version 3601 flag day (testnet / private chain only; the
+            // mainnet refusal below applies whatever the source)
+            if (!cli_explicit.count("v3601_activation_time") && cfg["v3601_activation_time"])
+                v3601_activation_time = cfg["v3601_activation_time"].as<uint64_t>();
 
             // Stratum tuning
             if (!cli_explicit.count("stratum_min_diff") && cfg["min_difficulty"])
@@ -1377,6 +2257,33 @@ int main(int argc, char* argv[]) {
                 stratum_config.max_coinbase_outputs = cfg["max_coinbase_outputs"].as<size_t>();
             if (!cli_explicit.count("max_stratum_connections") && cfg["max_stratum_connections"])
                 stratum_config.max_stratum_connections = cfg["max_stratum_connections"].as<size_t>();
+            if (!cli_explicit.count("max_stratum_connections_per_ip") && cfg["max_stratum_connections_per_ip"])
+                stratum_config.max_stratum_connections_per_ip = cfg["max_stratum_connections_per_ip"].as<size_t>();
+            if (!cli_explicit.count("stratum_http") && cfg["stratum_http"])
+                core::apply_stratum_http_setting(cfg["stratum_http"].as<std::string>(), stratum_http_mode);
+            if (!cli_explicit.count("stratum_http_budget") && cfg["stratum_http_budget"])
+                core::apply_stratum_http_count_setting("stratum_http_budget", cfg["stratum_http_budget"].as<int64_t>(),
+                                                       stratum_http_limits.budget);
+            if (!cli_explicit.count("stratum_http_per_ip") && cfg["stratum_http_per_ip"])
+                core::apply_stratum_http_count_setting("stratum_http_per_ip", cfg["stratum_http_per_ip"].as<int64_t>(),
+                                                       stratum_http_limits.per_ip);
+            if (!cli_explicit.count("stratum_tls") && cfg["stratum_tls"])
+                core::stratum_tls_setting().bind = cfg["stratum_tls"].as<std::string>();
+            if (!cli_explicit.count("stratum_tls_cert") && cfg["stratum_tls_cert"])
+                core::stratum_tls_setting().cert = cfg["stratum_tls_cert"].as<std::string>();
+            if (!cli_explicit.count("stratum_tls_key") && cfg["stratum_tls_key"])
+                core::stratum_tls_setting().key = cfg["stratum_tls_key"].as<std::string>();
+            for (const char* k : {"stratum_tls_rate_per_ip", "stratum_tls_burst_per_ip",
+                                  "stratum_tls_handshakes", "stratum_tls_handshakes_per_ip"}) {
+                if (cli_explicit.count(k) || !cfg[k])
+                    continue;
+                std::string flag = std::string("--") + k;
+                std::replace(flag.begin(), flag.end(), '_', '-');
+                std::string err;
+                if (!core::parse_stratum_tls_limit_flag(flag, cfg[k].as<std::string>(),
+                                                        core::stratum_tls_setting(), err))
+                    LOG_WARNING << "config: " << k << " ignored: " << err;
+            }
 
             // Operational tuning
             if (!cli_explicit.count("log_file") && cfg["log_file"])
@@ -1402,7 +2309,8 @@ int main(int argc, char* argv[]) {
             if (!cli_explicit.count("dashboard_dir") && cfg["dashboard_dir"])
                 dashboard_dir = cfg["dashboard_dir"].as<std::string>();
             if (!cli_explicit.count("analytics_id") && cfg["analytics_id"])
-                analytics_id = cfg["analytics_id"].as<std::string>();
+                core::apply_analytics_id_setting("analytics_id", cfg["analytics_id"].as<std::string>(),
+                                                 analytics_id);
             if (cfg["explorer"])
                 explorer_enabled = cfg["explorer"].as<bool>();
             if (cfg["explorer_url"])
@@ -1426,6 +2334,61 @@ int main(int argc, char* argv[]) {
 
         } catch (const YAML::Exception& e) {
             LOG_ERROR << "Failed to load config file '" << config_file << "': " << e.what();
+            return 1;
+        }
+    }
+
+    // --ltc-connect / --doge-connect take IP literals. A name would need a DNS
+    // query (the LAN-only runs allow none), and one the peer manager could not
+    // read was dropped with a warning, leaving connect-only with no target at
+    // all (VERIFY10 2.3). Refused here, before anything starts.
+    for (auto [flag, list] : {std::pair<const char*, const std::vector<std::string>*>{"--ltc-connect", &ltc_connect},
+                              std::pair<const char*, const std::vector<std::string>*>{"--doge-connect", &doge_connect}}) {
+        for (const auto& spec : *list) {
+            const auto hp = core::parse_host_port(spec);
+            boost::system::error_code ec;
+            boost::asio::ip::make_address(hp.host, ec);
+            if (hp.host.empty() || ec) {
+                const std::string msg = std::string(flag) + " " + spec
+                    + ": not an IP address (an IPv4 or IPv6 literal, [:PORT]; a name is not resolved)";
+                LOG_ERROR << msg;
+                std::cerr << "c2pool: " << msg << std::endl;
+                return 1;
+            }
+        }
+    }
+
+    // ltc_mweb_ext: none | litecoind. litecoind needs the LTC RPC settings
+    // (the user and password; the host defaults to 127.0.0.1 and the port to
+    // the network's). Refused here, before anything starts.
+    if (ltc_mweb_ext != "none" && ltc_mweb_ext != "litecoind") {
+        const std::string msg = "ltc_mweb_ext \"" + ltc_mweb_ext + "\": must be none or litecoind";
+        LOG_ERROR << msg;
+        std::cerr << "c2pool: " << msg << std::endl;
+        return 1;
+    }
+    if (ltc_mweb_ext == "litecoind" && (rpc_user.empty() || rpc_pass.empty())) {
+        const std::string msg = "ltc_mweb_ext litecoind needs the LTC RPC settings: --rpcuser and"
+                                " --rpcpassword (config ltc_rpc_user / ltc_rpc_password), and --rpchost /"
+                                " --rpcport unless litecoind listens on 127.0.0.1 at the network's port";
+        LOG_ERROR << msg;
+        std::cerr << "c2pool: " << msg << std::endl;
+        return 1;
+    }
+    // Its getblocktemplate poller connects to an IP address: a name would
+    // need a DNS query no timeout bounds (the LAN-only runs allow none).
+    // "localhost" is 127.0.0.1. Only the embedded node runs the poller: in
+    // RPC mode --rpchost is used as before, a name included.
+    if (ltc_mweb_ext == "litecoind" && embedded_ltc) {
+        if (rpc_host == "localhost")
+            rpc_host = "127.0.0.1";
+        boost::system::error_code ec;
+        boost::asio::ip::make_address(rpc_host, ec);
+        if (ec) {
+            const std::string msg = "ltc_mweb_ext litecoind: --rpchost " + rpc_host
+                + " is not an IP address (an IPv4 or IPv6 literal; a name is not resolved)";
+            LOG_ERROR << msg;
+            std::cerr << "c2pool: " << msg << std::endl;
             return 1;
         }
     }
@@ -1473,6 +2436,19 @@ int main(int argc, char* argv[]) {
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))         http_port  = static_cast<int>(rc.get_u16("web.port").value_or(static_cast<uint16_t>(http_port)));
         if (rc.file_set("web.host"))         http_host  = rc.get_string("web.host").value_or(http_host);
+        if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
+            core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
+                                             analytics_id);
+        if (rc.file_set("stratum.http") && !cli_explicit.count("stratum_http"))   // true / false / auto
+            core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""), stratum_http_mode);
+        if (rc.file_set("stratum.http_budget") && !cli_explicit.count("stratum_http_budget"))
+            core::apply_stratum_http_count_setting("stratum.http_budget", rc.get_i64("stratum.http_budget"),
+                                                   stratum_http_limits.budget);
+        if (rc.file_set("stratum.http_per_ip") && !cli_explicit.count("stratum_http_per_ip"))
+            core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
+                                                   stratum_http_limits.per_ip);
+        // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
+        core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("stratum.bind")) {
             std::string v = rc.get_string("stratum.bind").value_or("");
             auto colon = v.rfind(':'); std::string p = (colon == std::string::npos) ? v : v.substr(colon + 1);
@@ -1482,7 +2458,22 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("money.give_author_pct"))    dev_donation   = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
         if (rc.file_set("money.payout_address"))     payout_address = rc.get_string("money.payout_address").value_or(payout_address);
+        if (rc.file_set("sharechain.v3601_activation_time") && !cli_explicit.count("v3601_activation_time")) {
+            if (const auto v = rc.get_i64("sharechain.v3601_activation_time"); v && *v >= 0)
+                v3601_activation_time = static_cast<uint64_t>(*v);
+        }
     }
+
+    // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line,
+    // YAML, settings file): a complete set this build supports, whose
+    // certificate and key load; else refused here, before anything starts.
+    if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
+        LOG_ERROR << *why;
+        std::cerr << "c2pool: " << *why << std::endl;
+        return 1;
+    }
+    if (sharechain_mode && core::stratum_tls_setting().any_set())
+        LOG_WARNING << "--stratum-tls has no effect with --sharechain (no stratum listener)";
 
     // WAIT mode: block genesis share creation until peers deliver the
     // sharechain.  GENESIS/AUTO start unlocked.  Set to true after
@@ -1620,9 +2611,68 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // The fd limit split between the stores and the sockets
+    // (doge::coin::FdPlan): under a tight limit (a hard limit near macOS's
+    // 256) the stores' tables are mapped, then the peer, stratum and HTTP
+    // caps lowered, so that no store or accept runs out of fds at run time.
+    const uint64_t fd_limit = core::raise_nofile_limit(65536);   // already raised: the limit in effect
+    const bool fd_limit_known = fd_limit != 0 && fd_limit != UINT64_MAX;
+    doge::coin::FdPlan fd_plan;
+    {
+        doge::coin::FdWants w;
+        w.doge_headers = embedded_doge;
+        w.doge_full = embedded_doge && doge_utxo_full;
+        w.ltc_full = embedded_ltc && ltc_utxo_full;
+        int other_merged = 0;
+        for (const auto& spec : merged_chain_specs)
+            if (spec.substr(0, 4) != "DOGE" && spec.substr(0, 4) != "doge")
+                ++other_merged;
+        // The sharechain and found-block stores; LTC's header store and
+        // accrual set; DOGE's accrual set; a header store per other merged chain.
+        w.other_dbs = 2 + (embedded_ltc ? 2 : 0) + (embedded_doge ? 1 : 0) + other_merged;
+        w.merged_chains = static_cast<int>(merged_chain_specs.size());
+        w.sharechain_peers = p2p_max_peers;
+        w.stratum = stratum_config.max_stratum_connections;
+        fd_plan = doge::coin::FdPlan::make(fd_limit, w);
+        if (fd_limit_known) {
+            if (!fd_plan.fits) {
+                LOG_ERROR << "RLIMIT_NOFILE soft limit " << fd_limit << " cannot hold the stores (" << fd_plan.stores
+                          << " fds at most) and the fewest sockets the node runs with (" << fd_plan.sockets
+                          << "): raise it (ulimit -n; launchctl limit maxfiles on macOS)";
+                return 1;
+            }
+            if (fd_plan.mapped)
+                LOG_WARNING << "RLIMIT_NOFILE " << fd_limit << ": tables mapped (no fd kept per table, more"
+                            << " resident memory): DOGE header store " << (fd_plan.doge_headers.mmap_reads ? "yes" : "no")
+                            << ", DOGE full set " << (fd_plan.doge_full.mmap_reads ? "yes" : "no")
+                            << ", LTC full set " << (fd_plan.ltc_full.mmap_reads ? "yes" : "no");
+            if (fd_plan.trimmed)
+                LOG_WARNING << "RLIMIT_NOFILE " << fd_limit << " is too low for the configured socket caps beside the"
+                            << " stores (" << fd_plan.stores << " fds at most): LTC peers " << w.ltc_peers << " -> "
+                            << fd_plan.ltc_peers << ", merged peers " << w.merged_peers << " -> " << fd_plan.merged_peers
+                            << " per chain, sharechain peers " << w.sharechain_peers << " -> " << fd_plan.sharechain_peers
+                            << ", max_stratum_connections " << w.stratum << " -> " << fd_plan.stratum
+                            << ", HTTP sessions " << fd_plan.http << "; raise the limit (ulimit -n) for the full caps";
+            stratum_config.max_stratum_connections = fd_plan.stratum;
+            p2p_max_peers = fd_plan.sharechain_peers;
+        }
+    }
+
     // If --address was given without --node-owner-address, use it for node owner too
     if (!payout_address.empty() && node_owner_address.empty() && node_owner_fee > 0.0)
         node_owner_address = payout_address;
+
+    // --solo / --custodial build their jobs on the global coinbase, which has
+    // no extranonce slot without a ref_hash: the miners' 8 extranonce bytes
+    // land after the last output and every block they find is invalid
+    // (bad-txnmrklroot; shares are still accepted, so nothing shows it).
+    // Refused until that is fixed, before anything binds.
+    if (solo_mode || custodial_mode) {
+        const char* msg = "--solo/--custodial are not supported in this release: blocks would be invalid; use pool mode";
+        LOG_ERROR << msg;
+        std::cerr << msg << std::endl;
+        return 1;
+    }
 
     // Guard against port conflicts between stratum and web dashboard
     if (stratum_port == http_port) {
@@ -1743,13 +2793,50 @@ int main(int argc, char* argv[]) {
 
             // Phase 4 embedded objects (alive for the duration of integrated mode)
             std::unique_ptr<ltc::coin::HeaderChain>     embedded_chain;
+            // Head scoring's block-solution credit reads the header chain
+            // through this oracle (the tracker's m_expected_block_bits).
+            // Declared after embedded_chain, so it is destroyed first: it
+            // detaches under the oracle's mutex, after which a think() cycle
+            // gets nullopt (no credit) instead of reading freed headers; a
+            // call in flight finishes before the detach.
+            struct BlockBitsOracle {
+                std::mutex m;
+                const ltc::coin::HeaderChain* hc{nullptr};
+            };
+            struct BlockBitsOracleDetach {
+                std::shared_ptr<BlockBitsOracle> oracle = std::make_shared<BlockBitsOracle>();
+                ~BlockBitsOracleDetach()
+                {
+                    std::lock_guard<std::mutex> lk(oracle->m);
+                    oracle->hc = nullptr;
+                }
+            } block_bits_oracle;
             std::unique_ptr<ltc::coin::Mempool>         embedded_pool;
             std::unique_ptr<c2pool::merged::CoinBroadcaster> embedded_broadcaster;
+            // The MWEB extension's source and its getblocktemplate poller
+            // (ltc_mweb_ext, #2137 S3). The source exists in every mode (its
+            // /local_stats block); the poller only with litecoind, and the
+            // ordered shutdown stops it first. Declared before the embedded
+            // node, which holds the source: it outlives the node.
+            auto ltc_mweb_ext_src = std::make_unique<ltc::coin::mweb_ext::MwebExtSource>(ltc_mweb_ext);
+            std::unique_ptr<ltc::coin::mweb_ext::MwebExtPoller> ltc_mweb_ext_poller;
+            auto ltc_mweb_ext_alive = std::make_shared<std::atomic<bool>>(true);
             std::unique_ptr<ltc::coin::MWEBTracker>     mweb_tracker;
             std::unique_ptr<ltc::coin::EmbeddedCoinNode> embedded_node;
+            // The header-validation pools (LTC, DOGE, NMC): their tasks use the
+            // header chains and the DOGE schedule, and callbacks keep them alive
+            // past those; the shutdown below joins them first (core::WorkerPools).
+            core::WorkerPools worker_pools;
             // UTXO set for fee computation (block reward + mempool tx fees)
             std::unique_ptr<core::coin::UTXOViewDB>     ltc_utxo_db;
             std::unique_ptr<core::coin::UTXOViewCache>  ltc_utxo_cache;
+            // The full LTC UTXO set (--ltc-utxo-full, #2137 S2): its DB, its
+            // cache, its lane's thread and the state shared with its handlers.
+            std::unique_ptr<core::coin::UTXOViewDB>     ltc_full_db;
+            std::unique_ptr<core::coin::UTXOViewCache>  ltc_full_cache;
+            std::shared_ptr<boost::asio::thread_pool>   ltc_full_pool;
+            std::shared_ptr<core::coin::UtxoLane>       ltc_full_lane;
+            auto ltc_full = std::make_shared<core::coin::UtxoFullState>();
 
             // ── Timer heartbeat tracking ────────────────────────────────
             // Each recurring timer stores its last-fired timestamp (ms).
@@ -1770,6 +2857,94 @@ int main(int argc, char* argv[]) {
             // during SPV header sync and share loading.
             core::WebServer web_server(ioc, http_host, static_cast<uint16_t>(http_port),
                                      settings->m_testnet, enhanced_node, blockchain);
+
+            // ── The ordered shutdown, on every way out of this scope ────────
+            // The stores (the DOGE sets, the header chains) close when this
+            // scope ends. Every worker that uses them is stopped and joined
+            // first: the header pools and the DOGE full lane's pool are kept
+            // alive by callbacks past the stores, and the sharechain's compute
+            // thread calls this scope's lambdas. A task running on a closed
+            // store aborted the process or hung it for hours (10-31), and the
+            // early return of the sync wait skipped all of this (VERIFY10
+            // MUST-FIX 1: ASan heap-use-after-free, the LTC header pool in
+            // persist_header on a HeaderChain the scope had freed). It runs
+            // once: at the normal end, before each early return, and from the
+            // guards below when an exception leaves the scope. Objects made
+            // further down register their part through these hooks.
+            constexpr auto POOLS_DEADLINE = std::chrono::seconds(3);
+            constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);
+            std::function<void()> shutdown_stop_merged;  // merged peers, the MM poll, the DOGE lanes' stopping
+            std::function<bool(std::chrono::milliseconds)> shutdown_join_lane;     // the DOGE full lane's pool
+            std::function<bool(std::chrono::milliseconds)> shutdown_join_compute;  // the sharechain compute thread
+            std::function<void()> shutdown_flush;        // the full set's height, the sharechain's flush
+            bool shutdown_ran = false;
+            auto ordered_shutdown = [&]() {
+                if (shutdown_ran)
+                    return;
+                shutdown_ran = true;
+                log_shutdown_signal();
+                start_shutdown_watchdog();
+                // 1. No new work: the HTTP API and stratum, the coin peers (no
+                //    more blocks, headers or txs), the merged-mining poll, the
+                //    MWEB extension's getblocktemplate poller.
+                ltc_mweb_ext_alive->store(false);
+                if (ltc_mweb_ext_poller)
+                    ltc_mweb_ext_poller->stop();
+                web_server.stop();
+                // The mining interface's background threads run this scope's
+                // callbacks (the PPLNS walk: a detached thread read a freed
+                // MiningInterface at teardown, r16 live harness).
+                web_server.get_mining_interface()->stop_background();
+                if (embedded_broadcaster)
+                    embedded_broadcaster->stop();
+                if (shutdown_stop_merged)
+                    shutdown_stop_merged();
+                ltc_full->stopping = true;
+                // 2. The workers: the header pools and the DOGE full lane's
+                //    pool drop their queued tasks and are joined (the lanes end
+                //    a drain after the block being connected, each flushed when
+                //    connected); then the compute thread, whose think+clean
+                //    cycle takes seconds.
+                std::vector<std::string> still_running = worker_pools.stop_and_join(POOLS_DEADLINE);
+                if (shutdown_join_lane && !shutdown_join_lane(POOLS_DEADLINE))
+                    still_running.push_back("DOGE full set");
+                if (ltc_full_pool && !core::stop_and_join_within(ltc_full_pool, POOLS_DEADLINE))
+                    still_running.push_back("LTC full set");
+                if (shutdown_join_compute && !shutdown_join_compute(COMPUTE_DEADLINE))
+                    still_running.push_back("sharechain compute");
+                if (!still_running.empty()) {
+                    std::string names;
+                    for (const auto& n : still_running)
+                        names += (names.empty() ? "" : ", ") + n;
+                    // Closing the stores under a running worker is what this
+                    // order prevents: exit with them at their last flush.
+                    LOG_ERROR << "Shutdown: worker(s) still running past their deadline: " << names
+                              << "; exiting without closing the stores";
+                    std::_Exit(1);
+                }
+                // 3. Flush, then the scope closes the stores.
+                web_server.get_mining_interface()->save_stat_log();
+                if (ltc_full_db)
+                    LOG_INFO << "[EMB-LTC] Full UTXO set at h=" << ltc_full_db->get_best_height()
+                             << " on shutdown (a restart resumes there)";
+                if (shutdown_flush)
+                    shutdown_flush();
+                enhanced_node->shutdown();
+            };
+            // Runs `fn` when the scope unwinds (an exception): declared after
+            // the objects it protects, so it runs before they are destroyed.
+            struct ShutdownOnUnwind {
+                std::function<void()> fn;
+                ~ShutdownOnUnwind()
+                {
+                    try {
+                        if (fn)
+                            fn();
+                    } catch (...) {
+                    }
+                }
+            };
+            ShutdownOnUnwind shutdown_guard_ltc{ordered_shutdown};
             // #961: publish the running coin's REGISTRY-SOURCED payout-address
             // acceptance (LTC on the active network) so the core stratum server
             // validates each per-job coinbase payout against LTC's own version
@@ -1782,8 +2957,120 @@ int main(int argc, char* argv[]) {
                 stratum_config.payout_p2pkh_versions = acc.p2pkh_versions;
                 stratum_config.payout_p2sh_versions  = acc.p2sh_versions;
                 stratum_config.payout_bech32_hrps    = acc.bech32_hrps;
+                // LTC's versions on every network: a login address LTC could
+                // own is never identified as a merged chain's.
+                for (bool tn : {false, true}) {
+                    const auto a = ltc::address_acceptance(tn);
+                    for (const auto* vs : {&a.p2pkh_versions, &a.p2sh_versions})
+                        for (auto v : *vs)
+                            if (std::find(stratum_config.merged_parent_versions.begin(),
+                                          stratum_config.merged_parent_versions.end(), v)
+                                == stratum_config.merged_parent_versions.end())
+                                stratum_config.merged_parent_versions.push_back(v);
+                }
+            }
+            stratum_config.merged_chains_expected = !merged_chain_specs.empty();
+            // A login without a usable payout address is redistributed
+            // (--redistribute), as p2pool does, not refused.
+            stratum_config.redistribute_unusable_logins = true;
+            // The merged addresses of the operator's own shares (node-fee
+            // shares, redistributed shares landing on the operator's key,
+            // split shares): p2pool's --merged-operator-address cascade, per
+            // merged chain.
+            // `donation`: the merged donation the cascade pays when the owner's
+            // key is not converted (the node fee: the combined P2SH, which the
+            // aux coinbase folds into its donation; split: the aux coinbase's
+            // donation key, c2pool::merged::merged_donation_script()).
+            const auto owner_merged_scripts = [&](const std::string& owner_address, const std::string& payout_what,
+                                                  const std::string& shares_what, bool p2sh_key_pays_donation,
+                                                  const std::vector<unsigned char>& donation) {
+                std::map<uint32_t, std::vector<unsigned char>> op_scripts;
+                for (const auto& spec : merged_chain_specs) {
+                    const auto c1 = spec.find(':');
+                    if (c1 == std::string::npos)
+                        continue;
+                    std::string sym = spec.substr(0, c1);
+                    for (auto& c : sym) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    uint32_t cid = 0;
+                    try { cid = static_cast<uint32_t>(std::stoul(spec.substr(c1 + 1))); } catch (...) { continue; }
+                    const auto ov = merged_payout_addresses.find(sym);
+                    const auto o = c2pool::merged::resolve_operator_merged_script(
+                        sym, settings->m_testnet ? c2pool::merged::AuxNetwork::testnet
+                                                 : c2pool::merged::AuxNetwork::mainnet,
+                        owner_address, node_owner_merged_address,
+                        ov != merged_payout_addresses.end() ? ov->second : std::string(), donation,
+                        p2sh_key_pays_donation);
+                    if (!o.warning.empty())
+                        LOG_WARNING << "[MM:" << sym << "] " << o.warning << ": the " << payout_what << "'s " << sym
+                                    << " payout uses " << o.source;
+                    LOG_INFO << "[MM:" << sym << "] " << shares_what << " shares pay " << sym << " to the operator ("
+                             << o.source << ")";
+                    op_scripts[cid] = o.script;
+                }
+                return op_scripts;
+            };
+            if (node_owner_fee > 0.0 && !node_owner_address.empty() && !merged_chain_specs.empty())
+                web_server.get_mining_interface()->set_operator_merged_scripts(
+                    owner_merged_scripts(node_owner_address, "node fee", "node-fee", false,
+                                         std::vector<unsigned char>(ltc::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
+                                                                    ltc::PoolConfig::COMBINED_DONATION_SCRIPT.end())));
+            // --redistribute split (the default): work the node cannot
+            // attribute to a payout address (no usable login address, a payout
+            // a share cannot carry with no DOGE address given, the job built
+            // before the login) pays the node owner and the donation half and
+            // half: the share pays the owner with donation
+            // core::kSplitShareDonation (32768 of 65535), on LTC and on every
+            // merged chain (a P2SH owner without its merged address: that
+            // chain's half to the donation). The owner is the node fee's:
+            // --node-owner-address, else --address. None usable on LTC: the
+            // owner half cannot be paid, and this node runs the spec's other
+            // terms, or pplns (logged once, here).
+            {
+                // The split shares' merged donation: the aux coinbase's
+                // donation key (merged_donation.hpp).
+                const std::vector<unsigned char>& merged_donation = c2pool::merged::merged_donation_script();
+                const auto split = ltc::setup_split_owner(
+                    *web_server.get_mining_interface(), redistribute_mode_str, node_owner_address, payout_address,
+                    ltc::address_acceptance(settings->m_testnet),
+                    [&](const std::string& owner) {
+                        return merged_chain_specs.empty()
+                                   ? std::map<uint32_t, std::vector<unsigned char>>{}
+                                   : owner_merged_scripts(owner, "split owner", "split", true, merged_donation);
+                    },
+                    merged_donation);
+                if (split.selected && split.hybrid)
+                    LOG_WARNING << "--redistribute " << redistribute_mode_str << ": split is not a hybrid weight"
+                                << " (it pays every such share half and half, not some of them): "
+                                << (split.owner_set ? "using split" : "without an owner, the other terms run");
+                if (split.owner_set)
+                    LOG_INFO << "Redistribute split: unattributable work pays the node owner " << split.owner
+                             << " and the donation half and half (share donation " << core::kSplitShareDonation
+                             << "/65535 instead of --give-author's), LTC and merged chains";
+                else if (split.selected)
+                    LOG_WARNING << "--redistribute split: "
+                                << (split.owner.empty()
+                                        ? std::string("no node-owner address (--node-owner-address or --address)")
+                                        : "the node-owner address " + split.owner
+                                              + " is not an LTC P2PKH/P2SH/P2WPKH address of this network")
+                                << ": the owner half cannot be paid; unattributable work falls back to "
+                                << ltc::format_hybrid_weights(ltc::split_fallback_weights(
+                                       ltc::parse_redistribute_spec(redistribute_mode_str)))
+                                << " on this node";
             }
             web_server.get_mining_interface()->set_stratum_config(stratum_config);
+            if (fd_limit_known)
+                web_server.set_max_http_connections(fd_plan.http);
+            // Template-tx check mode (template ingress and block assembly).
+            if (template_tx_check != "strict" && template_tx_check != "warn") {
+                LOG_WARNING << "[Config] template_tx_check \"" << template_tx_check
+                            << "\" is neither strict nor warn: using strict";
+                template_tx_check = "strict";
+            }
+            const bool template_tx_check_strict = template_tx_check == "strict";
+            web_server.get_mining_interface()->set_template_tx_check_strict(template_tx_check_strict);
+            if (!template_tx_check_strict)
+                LOG_WARNING << "[Config] template_tx_check=warn: template transaction refusals are"
+                            << " logged and counted only; templates and blocks are not refused";
             // Control-plane M1 (SAFE): install the READ-ONLY config endpoints
             // (lambdas read the immutable snapshot published in main()). POST
             // /api/config/apply stays inert (503); runtime mutation not armed.
@@ -1816,6 +3103,9 @@ int main(int argc, char* argv[]) {
                     address_explorer_prefix, block_explorer_prefix, tx_explorer_prefix);
             // Set stratum port BEFORE start() — start() launches the stratum listener.
             web_server.set_stratum_port(static_cast<uint16_t>(stratum_port));
+            web_server.set_stratum_http_mode(stratum_http_mode);
+            web_server.set_stratum_http_limits(stratum_http_limits);
+            web_server.set_stratum_tls(core::stratum_tls_setting());   // --stratum-tls
             // Start HTTP server immediately so loading page is served during sync.
             // Stratum won't have valid work yet, but that's fine — miners retry.
             web_server.start();
@@ -1834,9 +3124,12 @@ int main(int argc, char* argv[]) {
 
                 // LevelDB-backed header chain for persistence across restarts
                 // Use absolute path under ~/.c2pool/ (matches sharechain + found_blocks)
+                // The full UTXO set (--ltc-utxo-full) places every height from
+                // genesis by the header chain: its own store, from genesis (no
+                // checkpoint), so turning it off returns to the checkpointed one.
                 std::string chain_db_path = (core::filesystem::config_path()
                     / (settings->m_testnet ? "litecoin_testnet" : "litecoin")
-                    / "embedded_headers").string();
+                    / (ltc_utxo_full ? "embedded_headers_full" : "embedded_headers")).string();
                 LOG_INFO << "[EMB-LTC] Creating HeaderChain with DB at " << chain_db_path;
                 embedded_chain = std::make_unique<ltc::coin::HeaderChain>(ltc_params, chain_db_path);
                 // Retry init up to 5 times (previous process may still hold LevelDB lock)
@@ -1870,22 +3163,25 @@ int main(int argc, char* argv[]) {
                 constexpr uint32_t LTC_BLOCK_PERIOD = 150; // seconds
                 uint32_t score_backlog = 5 * ltc::PoolConfig::share_period()
                     * ltc::PoolConfig::chain_length() / LTC_BLOCK_PERIOD;
-                if (!header_checkpoint_str.empty()) {
-                    auto colon = header_checkpoint_str.find(':');
-                    if (colon != std::string::npos) {
-                        uint32_t cp_height = static_cast<uint32_t>(std::stoul(header_checkpoint_str.substr(0, colon)));
-                        uint256 cp_hash;
-                        cp_hash.SetHex(header_checkpoint_str.substr(colon + 1));
-                        if (!cp_hash.IsNull()) {
-                            embedded_chain->set_dynamic_checkpoint(cp_height, cp_hash);
-                            // Warn if checkpoint doesn't provide enough backlog
-                            // for accurate share chain scoring.  Operators should
-                            // set the checkpoint at least score_backlog blocks
-                            // before the current network tip.
-                            LOG_INFO << "[EMB-LTC] Score backlog needed: " << score_backlog
-                                     << " blocks before network tip"
-                                     << " (checkpoint at height " << cp_height << ")";
-                        }
+                // After init() (which loaded the store and verified the PoW of
+                // any header it held unverified): the checkpoint. Full mode
+                // starts at genesis (every header's PoW verified, on the header
+                // threads) and pins it without seeding it; otherwise it is
+                // pinned and seeded as the root when above the tip.
+                if (const auto cp = ltc::coin::parse_header_checkpoint(header_checkpoint_str)) {
+                    if (ltc_utxo_full) {
+                        embedded_chain->pin_checkpoint(cp->first, cp->second);
+                        LOG_INFO << "[EMB-LTC] Full UTXO set: the header chain starts at genesis; checkpoint "
+                                 << cp->first << " pinned (not seeded)";
+                    } else {
+                        embedded_chain->set_dynamic_checkpoint(cp->first, cp->second);
+                        // Warn if checkpoint doesn't provide enough backlog
+                        // for accurate share chain scoring.  Operators should
+                        // set the checkpoint at least score_backlog blocks
+                        // before the current network tip.
+                        LOG_INFO << "[EMB-LTC] Score backlog needed: " << score_backlog
+                                 << " blocks before network tip"
+                                 << " (checkpoint at height " << cp->first << ")";
                     }
                 }
 
@@ -1941,25 +3237,214 @@ int main(int argc, char* argv[]) {
                             embedded_pool->set_utxo(ltc_utxo_cache.get());
                             LOG_INFO << "[EMB-LTC] UTXO set opened: best_height=" << ltc_utxo_db->get_best_height()
                                      << " best_block=" << ltc_utxo_db->get_best_block().GetHex().substr(0, 16);
+                            // Undo records written before #2059 cannot restore
+                            // spent coins; a reorg reaching one rebuilds the set.
+                            // A format-2 record next to a legacy one is older
+                            // than it (an older binary ran in between): dropped.
+                            constexpr uint32_t KEEP = core::coin::LTC_MIN_BLOCKS_TO_KEEP;
+                            const uint32_t best = ltc_utxo_db->get_best_height();
+                            if (best > 0) {
+                                const uint32_t lo = best > KEEP ? best - KEEP : 0;
+                                const uint32_t dropped = ltc_utxo_db->drop_shadowed_undo(lo, best);
+                                if (dropped > 0)
+                                    LOG_WARNING << "[EMB-LTC] UTXO: dropped " << dropped << " undo records"
+                                                << " older than the legacy record at their height"
+                                                << " (an older c2pool ran on this data dir)";
+                                const uint32_t n = ltc_utxo_db->count_legacy_undo(lo, best);
+                                if (n > 0)
+                                    LOG_INFO << "[EMB-LTC] UTXO: " << n << " legacy undo records (pre-#2059)"
+                                             << " within the " << KEEP << "-block window; a reorg reaching"
+                                             << " them triggers a one-time UTXO rebuild; they age out within "
+                                             << KEEP + 1 << " blocks";
+                            }
                         } else {
                             LOG_WARNING << "[EMB-LTC] UTXO DB failed to open after 5 attempts — fees will be unknown";
                         }
                     }
                 }
+                // The full LTC UTXO set (--ltc-utxo-full, #2137 S2), DOGE's dual DB:
+                // built from genesis and strictly connected by its own lane (below).
+                // At a start where it is built from genesis, synced and no more
+                // than LTC_MIN_BLOCKS_TO_KEEP behind the header tip it prices the
+                // templates at once; otherwise the accrual set prices while it
+                // catches up, and the pool switches when it completes. It places
+                // every height by the header chain, which therefore starts at
+                // genesis in this mode (embedded_headers_full).
+                if (ltc_utxo_full && !embedded_chain->get_header_by_height(0)) {
+                    LOG_ERROR << "[EMB-LTC] Full UTXO set: the header chain does not start at genesis"
+                              << " (its store holds a checkpointed chain) — the full set is off";
+                } else if (ltc_utxo_full) {
+                    const std::string full_path = !ltc_utxo_full_dir.empty()
+                        ? ltc_utxo_full_dir
+                        : (core::filesystem::config_path()
+                           / (settings->m_testnet ? "litecoin_testnet" : "litecoin")
+                           / "utxo_full_leveldb").string();
+                    // DOGE's full-set options: written once per block for millions
+                    // of blocks; tables read with pread in 32 MB files, one fd per
+                    // open table, drawn from the raised soft limit
+                    // (doge::coin::StoreFds); malloc arenas limited.
+                    core::LevelDBOptions full_opts;
+                    full_opts.write_buffer_size = 64 * 1024 * 1024;
+                    full_opts.block_cache_size = 128 * 1024 * 1024;
+                    // Its own share of the fd budget beside DOGE's header store and
+                    // full set (StoreFds::ltc_full_set, as FdPlan planned it): pread
+                    // while it fits, else mapped tables (no fd kept per table).
+                    const auto fd_share = fd_plan.ltc_full;
+                    full_opts.max_open_files = fd_share.max_open_files;
+                    full_opts.max_file_size = 32 * 1024 * 1024;
+                    full_opts.mmap_reads = fd_share.mmap_reads;
+                    if (fd_share.mmap_reads)
+                        LOG_WARNING << "[EMB-LTC] Full UTXO set: the fd limit leaves no table budget beside DOGE's"
+                                    << " stores; its tables are mapped (no fd kept per table, more resident memory)";
+                    doge::coin::ProcessMemory::limit_arenas();
+                    // A set another c2pool holds is waited for, 5 x 2 s; still
+                    // held, this node exits (the templates would otherwise price
+                    // against the accrual set for the whole run).
+                    for (int attempt = 1;; ++attempt) {
+                        ltc_full_db = std::make_unique<core::coin::UTXOViewDB>(full_path, full_opts);
+                        if (ltc_full_db->open())
+                            break;
+                        ltc_full_db.reset();
+                        core::LevelDBStore probe(full_path, full_opts);
+                        const bool held = !probe.open() && probe.lock_held();
+                        probe.close();
+                        if (!held)
+                            break;
+                        if (attempt >= 5) {
+                            const std::string msg = "the LTC full UTXO set " + full_path
+                                + " is held by another c2pool; " + core::LevelDBStore::held_advice() + ". Exiting";
+                            LOG_ERROR << "[EMB-LTC] " << msg;
+                            std::cerr << "c2pool: " << msg << std::endl;
+                            std::_Exit(EXIT_FAILURE);
+                        }
+                        LOG_WARNING << "[EMB-LTC] Full UTXO set at " << full_path << " is held by another open"
+                                    << " (attempt " << attempt << "/5): again in 2 s";
+                        std::this_thread::sleep_for(std::chrono::seconds(2));
+                    }
+                    if (ltc_full_db) {
+                        ltc_full_cache = std::make_unique<core::coin::UTXOViewCache>(ltc_full_db.get());
+                        const auto full_ss = ltc_full_db->get_sync_state();
+                        const bool live = core::coin::UtxoFullState::start_live(
+                            full_ss, ltc_full_db->get_best_height(), embedded_chain->height(),
+                            core::coin::LTC_MIN_BLOCKS_TO_KEEP);
+                        ltc_full->schedule_ready.store(true);  // a header chain from genesis
+                        LOG_INFO << "[EMB-LTC] Full UTXO set at " << full_path << ": best_height="
+                                 << ltc_full_db->get_best_height() << " anchor="
+                                 << (full_ss.tracked() ? std::to_string(full_ss.anchor_height) : std::string("none"))
+                                 << " synced=" << int(full_ss.synced) << " coins=" << full_ss.coins
+                                 << " header_height=" << embedded_chain->height()
+                                 << (live ? " — the templates price against it"
+                                          : " — catching up; the accrual set prices meanwhile");
+                        if (live) {
+                            ltc_full->live.store(true);
+                            embedded_pool->set_utxo(ltc_full_cache.get());
+                        }
+                    } else {
+                        LOG_ERROR << "[EMB-LTC] Full UTXO set DB failed to open at " << full_path
+                                  << " — accrual set only";
+                    }
+                }
                 mweb_tracker    = std::make_unique<ltc::coin::MWEBTracker>();
                 embedded_node   = std::make_unique<ltc::coin::EmbeddedCoinNode>(
                     *embedded_chain, *embedded_pool, settings->m_testnet, mweb_tracker.get());
+                embedded_node->set_template_tx_check_strict(template_tx_check_strict);
+                // ltc_mweb_ext litecoind (#2137 S3): the templates take the
+                // local litecoind's MWEB extension when it checks out against
+                // the tip's MWEB state. Its getblocktemplate is polled on a
+                // worker thread (every tip change, every 5 s while it is for
+                // the tip, 3 s timeout); the builder reads only the last one.
+                if (ltc_mweb_ext_src->enabled()) {
+                    embedded_node->set_mweb_ext(ltc_mweb_ext_src.get());
+                    const int ext_rpc_port = rpc_port > 0 ? rpc_port : (settings->m_testnet ? 19332 : 9332);
+                    const ltc::coin::mweb_ext::RpcEndpoint ext_ep{
+                        rpc_host, static_cast<uint16_t>(ext_rpc_port), rpc_user + ":" + rpc_pass};
+                    // Worker-thread state of the deliver callback.
+                    struct ExtDeliverState {
+                        std::pair<uint256, uint256> last_key;  // (prev, HogEx txid) of the last G
+                        bool failing{false};
+                        std::chrono::steady_clock::time_point last_warn{};
+                    };
+                    auto ext_state = std::make_shared<ExtDeliverState>();
+                    ltc_mweb_ext_poller = std::make_unique<ltc::coin::mweb_ext::MwebExtPoller>(
+                        [ext_ep]() {
+                            return ltc::coin::mweb_ext::fetch_gbt(ext_ep, std::chrono::milliseconds(3000));
+                        },
+                        [src = ltc_mweb_ext_src.get(), ext_state, alive = ltc_mweb_ext_alive,
+                         chain = embedded_chain.get(), ext_ep, &web_server, &ioc](
+                            ltc::coin::mweb_ext::FetchResult&& r, const uint256&) {
+                            src->note_fetch(r.ok, r.timeout, r.ms, r.error);
+                            const auto now = std::chrono::steady_clock::now();
+                            if (!r.ok) {
+                                if (!ext_state->failing || now - ext_state->last_warn > std::chrono::minutes(5)) {
+                                    LOG_WARNING << "[EMB-LTC] MWEB extension: getblocktemplate from litecoind at "
+                                                << ext_ep.host << ":" << ext_ep.port << " failed ("
+                                                << (r.timeout ? "timeout: " : "") << r.error << ", " << r.ms
+                                                << " ms); templates keep the last G only while it is for the tip";
+                                    ext_state->last_warn = now;
+                                }
+                                ext_state->failing = true;
+                                return;
+                            }
+                            if (ext_state->failing)
+                                LOG_INFO << "[EMB-LTC] MWEB extension: litecoind answers again (" << r.ms << " ms)";
+                            ext_state->failing = false;
+                            auto parsed = ltc::coin::mweb_ext::parse_extension(r.result);
+                            bool changed = false;
+                            uint256 prev;
+                            if (parsed.bundle) {
+                                const std::pair<uint256, uint256> key{parsed.bundle->prev, parsed.bundle->hogex.txid};
+                                changed = key != ext_state->last_key;
+                                ext_state->last_key = key;
+                                prev = parsed.bundle->prev;
+                            } else {
+                                // The stored G is now the failure: the next good
+                                // one is a change, whatever came before.
+                                ext_state->last_key = {};
+                            }
+                            src->set_parsed(std::move(parsed), r.at);
+                            if (!changed)
+                                return;
+                            // A new extension for the tip: rebuild (paced like a
+                            // tx refresh, no clean_jobs).
+                            boost::asio::post(ioc, [alive, chain, prev, &web_server]() {
+                                if (!alive->load())
+                                    return;
+                                const auto t = chain->tip();
+                                if (t && t->block_hash == prev)
+                                    web_server.trigger_work_refresh_mempool();
+                            });
+                        });
+                    if (auto t = embedded_chain->tip())
+                        ltc_mweb_ext_poller->notify_tip(t->block_hash);
+                    ltc_mweb_ext_poller->start();
+                    LOG_INFO << "[EMB-LTC] MWEB extension: litecoind at " << ext_ep.host << ":" << ext_ep.port
+                             << " (ltc_mweb_ext=litecoind: getblocktemplate on every tip change and every 5 s,"
+                             << " 3 s timeout; checked against c2pool's MWEB state, empty body on any mismatch)";
+                } else {
+                    LOG_INFO << "[EMB-LTC] MWEB extension: none (empty MWEB body, c2pool's own HogEx)";
+                }
+                // Leave room for the PPLNS coinbase the web server builds on
+                // each template (up to max_coinbase_outputs outputs): the
+                // last one's weight plus a margin, not a fixed 2,000.
+                embedded_node->set_coinbase_reserve_fn(
+                    [mi = web_server.get_mining_interface()]() { return mi->coinbase_weight_reserve(); });
+                // And the coinbase's sigops, for the block's sigop limit.
+                embedded_node->set_coinbase_sigop_reserve_fn(
+                    [mi = web_server.get_mining_interface()]() { return mi->coinbase_sigop_reserve(); });
                 // Gate mining until UTXO has coinbase maturity depth (100 blocks for LTC).
                 // Without this, block templates may include TXs spending immature coinbase outputs.
                 // Reference: litecoin/src/consensus/consensus.h COINBASE_MATURITY = 100
-                if (ltc_utxo_cache) {
-                    auto* cache_ptr = ltc_utxo_cache.get();
+                // The view the pool prices against (the accrual set, or the full
+                // set once it completed).
+                if (ltc_utxo_cache || ltc_full_cache) {
+                    auto* pool_ptr = embedded_pool.get();
                     // Mining gate: coinbase_maturity + reorg_buffer
                     // LTC: 100 + 6 (pegout maturity) = 106
                     // Reference: litecoin/src/consensus/consensus.h
                     constexpr uint32_t LTC_GATE = core::coin::LTC_MINING_GATE_DEPTH; // 106
-                    embedded_node->set_utxo_ready_fn([cache_ptr, LTC_GATE]() {
-                        auto connected = cache_ptr->blocks_connected();
+                    embedded_node->set_utxo_ready_fn([pool_ptr, LTC_GATE]() {
+                        const auto* view = pool_ptr->utxo();
+                        auto connected = view ? view->blocks_connected() : 0u;
                         bool ready = connected >= LTC_GATE;
                         if (!ready) {
                             static int s_log_ctr = 0;
@@ -2001,11 +3486,18 @@ int main(int argc, char* argv[]) {
                                    << " — falling back to seed-only mode";
                     }
                 }
+                c2pool::merged::PeerManagerConfig ltc_pm_cfg;
+                ltc_pm_cfg.max_peers = fd_plan.ltc_peers;   // FdPlan: 20 unless the fd limit is tight
+                ltc_pm_cfg.min_peers = std::min(ltc_pm_cfg.min_peers, ltc_pm_cfg.max_peers);
+                ltc_pm_cfg.connect_only = connect_only_peers(
+                    ltc_connect, static_cast<uint16_t>(coind_p2p_port > 0 ? coind_p2p_port : 9333), "EMB-LTC");
                 embedded_broadcaster = std::make_unique<c2pool::merged::CoinBroadcaster>(
                     ioc, parent_symbol, p2p_prefix,
                     std::move(ltc_local_daemon),
-                    pm_data_dir, c2pool::merged::PeerManagerConfig{});
-                LOG_INFO << "[EMB-LTC] Broadcaster: " << ltc_daemon_str;
+                    pm_data_dir, ltc_pm_cfg);
+                LOG_INFO << "[EMB-LTC] Broadcaster: " << ltc_daemon_str
+                         << (ltc_pm_cfg.connect_only.empty() ? std::string()
+                             : " connect-only (" + std::to_string(ltc_pm_cfg.connect_only.size()) + " peer(s))");
 
                 // Wire DNS seeds + fixed seed fallback into peer manager
                 auto& pm = embedded_broadcaster->peer_manager();
@@ -2016,27 +3508,79 @@ int main(int argc, char* argv[]) {
 
                 // Feed mempool transactions into Mempool
                 LOG_INFO << "[EMB-LTC] Wiring P2P tx → Mempool callback";
+                // Admission refuses what an embedded block can never carry
+                // (Mempool::admit: txs with an MWEB part, pegin outputs
+                // without a kernel, empty vin/vout, a loose HogEx) and what is
+                // not final in the next block. An admission that priced a tx
+                // (it, a child waiting for it, an orphan it resolved) asks for
+                // a template rebuild, paced to one a second (#2137 S1): the
+                // share-driven refreshes left templates tens of seconds old.
                 embedded_broadcaster->set_on_new_tx(
                     [pool = embedded_pool.get(),
-                     utxo = ltc_utxo_cache.get()](const std::string& peer_key,
-                                                   const ltc::coin::Transaction& tx) {
+                     utxo = ltc_utxo_cache.get(),
+                     &web_server](const std::string& peer_key,
+                                  const ltc::coin::Transaction& tx) {
                         ltc::coin::MutableTransaction mtx(tx);
-                        bool added = pool->add_tx(mtx, utxo);
-                        if (added) {
+                        const uint64_t priced_before = pool->priced_changes();
+                        // Against the view the pool prices against (the full set
+                        // once it completed: an unknown input is an orphan there).
+                        (void)utxo;
+                        auto reject = pool->admit(mtx, pool->utxo());
+                        if (pool->priced_changes() != priced_before)
+                            web_server.trigger_work_refresh_mempool();
+                        if (!reject) {
                             LOG_DEBUG_COIND << "[EMB-LTC] TX from " << peer_key
                                       << " added to mempool (size=" << pool->size() << ")";
+                            return;
+                        }
+                        if (reject->code == ltc::coin::Mempool::Reject::duplicate)
+                            return;
+                        LOG_DEBUG_COIND << "[EMB-LTC] TX from " << peer_key << " refused: "
+                                        << ltc::coin::Mempool::reject_code_name(reject->code)
+                                        << " txid=" << reject->txid.GetHex()
+                                        << (reject->kernel_id.IsNull() ? std::string()
+                                            : " kernel=" + HexStr(std::span<const unsigned char>(
+                                                  reject->kernel_id.data(), 32)))
+                                        << " mweb_fee=" << reject->mweb_fee
+                                        << " pegins=" << reject->n_pegins;
+                        static uint64_t refused = 0;  // ioc thread only
+                        if (++refused % 100 == 0) {
+                            const auto st = pool->reject_stats_json();
+                            LOG_INFO << "[EMB-LTC] Mempool: " << refused << " txs refused at admission"
+                                     << " (by code " << st["rejected"].dump()
+                                     << ", MWEB txs " << st["mweb_txs_seen"].get<uint64_t>()
+                                     << ", kernel fees given up " << st["mweb_fee_skipped_sat"].get<uint64_t>()
+                                     << " sat)";
                         }
                     });
 
-                // Wire peer height callback for fast-sync: skip scrypt PoW on old headers.
-                // No anchor checkpoint needed — header sync is fast (headers are 80 bytes,
-                // old ones skip scrypt PoW). Use --header-checkpoint as optional speedup.
+                // A peer's reported tip height: the sync progress line and the
+                // header batch sizing only (core::coin::PeerHeightGate). Every
+                // header above the checkpoint has its proof of work verified
+                // regardless of it.
                 embedded_broadcaster->set_on_peer_height(
                     [chain = embedded_chain.get()](uint32_t h) {
                         chain->set_peer_tip_height(h);
-                        LOG_INFO << "[LTC] Peer reports chain height " << h
-                                 << " — fast-sync: scrypt skip below " << (h > 2100 ? h - 2100 : 0);
+                        LOG_INFO << "[LTC] Peer reports chain height " << h;
                     });
+
+                // Block relay (set before start(): applied per connection).
+                //  - the mempool feeds BIP 152 reconstruction (short ids by wtxid);
+                //  - v3 asks MWEB peers to push compact blocks carrying the HogEx
+                //    and the mw::Block, so the tip's MWEB state arrives with the
+                //    announcement instead of a getdata round trip later;
+                //  - with the fetch retry the tip's block is fetched once by the
+                //    driver below, not from every peer that announces it.
+                embedded_broadcaster->set_mempool(embedded_pool.get());
+                embedded_broadcaster->set_cmpct_announce(ltc_cmpct_v3 ? 3 : 2, ltc_cmpct_hb_peers);
+                embedded_broadcaster->set_fetch_announced_blocks(!ltc_mweb_fetch_retry);
+                LOG_INFO << "[EMB-LTC] Block relay: cmpct_v3=" << ltc_cmpct_v3
+                         << " hb_peers=" << (ltc_cmpct_hb_peers ? std::to_string(ltc_cmpct_hb_peers) : std::string("all"))
+                         << " mweb_fetch_retry=" << ltc_mweb_fetch_retry;
+                if (ltc_mweb_cmpct_provisional) {
+                    LOG_WARNING << "[EMB-LTC] ltc_mweb_cmpct_provisional is reserved and not implemented"
+                                << " in this build — ignored: MWEB state comes only from verified blocks";
+                }
 
                 embedded_broadcaster->start();
                 LOG_INFO << "[LTC] Embedded broadcaster started, daemon=" << ltc_daemon_str
@@ -2046,6 +3590,9 @@ int main(int argc, char* argv[]) {
 
             } else {
                 // Legacy RPC mode
+                if (ltc_mweb_ext == "litecoind")
+                    LOG_INFO << "[LTC] ltc_mweb_ext=litecoind has no effect in RPC mode: the whole template"
+                             << " comes from litecoind";
                 node_rpc = std::make_unique<ltc::coin::NodeRPC>(&ioc, &coin_node, settings->m_testnet);
 
                 // Adjust default RPC port based on testnet flag when user didn't override
@@ -2093,7 +3640,11 @@ int main(int argc, char* argv[]) {
                      << " target_time=" << stratum_config.target_time << "s"
                      << " vardiff=" << (stratum_config.vardiff_enabled ? "on" : "off")
                      << " max_cb_outputs=" << stratum_config.max_coinbase_outputs
-                     << " max_stratum_connections=" << stratum_config.max_stratum_connections;
+                     << " max_stratum_connections=" << stratum_config.max_stratum_connections
+                     << " per_ip=" << stratum_config.max_stratum_connections_per_ip
+                     << " keepalive=" << (stratum_config.tcp_keepalive_enabled ? "on" : "off")
+                     << " handshake_timeout=" << stratum_config.handshake_timeout_sec << "s"
+                     << " idle_timeout=" << stratum_config.session_idle_timeout_sec << "s";
             LOG_INFO << "Operational config: p2p_max_peers=" << p2p_max_peers
                      << " ban_duration=" << p2p_ban_duration << "s"
                      << " rss_limit=" << rss_limit_mb << "MB"
@@ -2127,62 +3678,21 @@ int main(int argc, char* argv[]) {
                     using MI = core::MiningInterface;
                     mi->set_found_block_persistence(
                         [fblk_store, fblk_leveldb](const MI::FoundBlock& blk) -> bool {
-                            c2pool::storage::FoundBlockRecord rec;
-                            rec.chain = blk.chain;
-                            rec.height = blk.height;
-                            rec.block_hash = blk.hash;
-                            rec.timestamp = blk.ts;
-                            rec.status = static_cast<uint8_t>(blk.status);
-                            rec.check_count = blk.check_count;
-                            rec.confirmations = blk.confirmations;
-                            rec.last_checked = static_cast<uint64_t>(std::time(nullptr));
-                            // #159: persist dashboard-enrichment fields so a
-                            // restored row keeps its full detail after a restart.
-                            rec.finder_address = blk.miner;
-                            rec.reward_satoshis = blk.subsidy;
-                            rec.network_difficulty = blk.network_difficulty;
-                            rec.share_difficulty = blk.share_difficulty;
-                            rec.pool_hashrate = blk.pool_hashrate;
-                            rec.share_hash = blk.share_hash;
-                            rec.authorship = static_cast<uint8_t>(blk.authorship);
-                            // #946: explorer fields (fblk v3).
-                            rec.coinbase_txid = blk.coinbase_txid;
-                            rec.tx_count = blk.tx_count;
-                            // #946: DOGE parent (fblk v4); set_found_block_parent
-                            // re-persists the row, so it survives a restart.
-                            rec.parent_hash = blk.parent_hash;
-                            rec.parent_height = blk.parent_height;
-                            return fblk_store->store(rec);
+                            // Every persisted field (#159 enrichment, #946
+                            // explorer + DOGE parent, the extension byte and
+                            // the imported-effort tail):
+                            // c2pool/storage/found_block_record_map.hpp.
+                            const auto rec = c2pool::storage::found_block_record_of(
+                                blk, static_cast<uint64_t>(std::time(nullptr)));
+                            // A corrected height names the key it moved from.
+                            return fblk_store->store(rec, blk.replaced_height);
                         },
                         [fblk_store, fblk_leveldb]() -> std::vector<MI::FoundBlock> {
                             auto records = fblk_store->load_all();
                             std::vector<MI::FoundBlock> result;
                             result.reserve(records.size());
-                            for (const auto& rec : records) {
-                                MI::FoundBlock blk;
-                                blk.height = rec.height;
-                                blk.hash = rec.block_hash;
-                                blk.ts = rec.timestamp;
-                                blk.status = static_cast<MI::BlockStatus>(rec.status);
-                                blk.check_count = rec.check_count;
-                                blk.chain = rec.chain;
-                                blk.confirmations = rec.confirmations;
-                                // #159: restore enrichment (v1 records => 0).
-                                blk.miner = rec.finder_address;
-                                blk.subsidy = rec.reward_satoshis;
-                                blk.network_difficulty = rec.network_difficulty;
-                                blk.share_difficulty = rec.share_difficulty;
-                                blk.pool_hashrate = rec.pool_hashrate;
-                                blk.share_hash = rec.share_hash;
-                                blk.authorship = static_cast<MI::BlockAuthorship>(rec.authorship);
-                                // #946: v1/v2 records leave these unknown (null).
-                                blk.coinbase_txid = rec.coinbase_txid;
-                                blk.tx_count = rec.tx_count;
-                                // #946: v1-v3 records leave the parent unknown (null).
-                                blk.parent_hash = rec.parent_hash;
-                                blk.parent_height = rec.parent_height;
-                                result.push_back(std::move(blk));
-                            }
+                            for (const auto& rec : records)
+                                result.push_back(c2pool::storage::found_block_of<MI::FoundBlock>(rec));
                             return result;
                         }
                     );
@@ -2275,86 +3785,680 @@ int main(int argc, char* argv[]) {
                     /*embedded*/embedded_node.get(), /*rpc*/node_rpc.get());
                 web_server.set_coin_node(coin_iface.get());
 
-                // Wire block verification for embedded mode
+                // Wire block verification for embedded mode: the verdict
+                // (ltc::coin::found_block::parent_verdict) over the embedded
+                // header chain, at the height our found-block record holds.
                 auto* mi = web_server.get_mining_interface();
                 mi->set_block_verify_fn(
-                    [chain = embedded_chain.get()](const std::string& hash_hex) -> int {
+                    [chain = embedded_chain.get(), mi](const std::string& hash_hex) -> int {
                         uint256 h;
                         h.SetHex(hash_hex);
-                        auto entry = chain->get_header(h);
-                        if (!entry.has_value())
-                            return 0;  // not in our chain — still pending
-                        // Return actual confirmation count (tip_height - block_height + 1)
-                        int32_t tip_h = static_cast<int32_t>(chain->height());
-                        int32_t blk_h = static_cast<int32_t>(entry->height);
-                        return std::max(1, tip_h - blk_h + 1);
+                        ltc::coin::found_block::ChainView view;
+                        view.height_of = [chain](const uint256& hh) -> std::optional<uint32_t> {
+                            auto e = chain->get_header(hh);
+                            if (!e)
+                                return std::nullopt;
+                            return e->height;
+                        };
+                        view.hash_at = [chain](uint32_t hh) -> std::optional<uint256> {
+                            auto e = chain->get_header_by_height(hh);
+                            if (!e)
+                                return std::nullopt;
+                            return e->block_hash;
+                        };
+                        view.tip_height = [chain]() { return chain->height(); };
+                        view.has_tip = [chain]() { return chain->tip().has_value(); };
+                        return ltc::coin::found_block::parent_verdict(view, h, found_block_height(*mi, hash_hex));
                     });
 
                 // Header validation thread pool (1 thread) — keeps scrypt off io_context.
                 // Shared_ptr so it stays alive for the lifetime of the callbacks.
-                auto hdr_pool = std::make_shared<boost::asio::thread_pool>(1);
+                auto hdr_pool = worker_pools.make(1, "LTC headers");
 
-                // Header sync: self-propelling chain catch-up.
-                // add_headers() runs scrypt for each header (~20ms each), so we offload
-                // it to a background thread and post the follow-up back to ioc.
+                // Header sync (ltc/coin/header_sync.hpp): the batches go to the
+                // header thread (add_headers runs scrypt near the tip), the
+                // follow-up getheaders and the poll go out on ioc.
+                std::shared_ptr<ltc::coin::HeaderSync> ltc_hdr_sync;
+                {
+                    ltc::coin::HeaderSyncHost hs;
+                    auto* chain = embedded_chain.get();
+                    auto* bcaster = embedded_broadcaster.get();
+                    hs.has_header = [chain](const uint256& h) { return chain->has_header(h); };
+                    hs.add_headers = [chain](const std::vector<ltc::coin::BlockHeaderType>& batch) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        int accepted = chain->add_headers(batch);
+                        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        if (accepted > 0)
+                            LOG_INFO << "[EMB-LTC] Processed batch: " << batch.size() << " headers"
+                                     << " accepted=" << accepted
+                                     << " chain_height=" << chain->height()
+                                     << " elapsed=" << elapsed << "ms";
+                        else
+                            LOG_DEBUG_COIND << "[EMB-LTC] No new headers accepted (all known), batch=" << batch.size();
+                        return accepted;
+                    };
+                    hs.post_worker = [hdr_pool](std::function<void()> fn) {
+                        boost::asio::post(*hdr_pool, std::move(fn));
+                    };
+                    hs.post_io = [&ioc](std::function<void()> fn) {
+                        boost::asio::post(ioc, [fn = std::move(fn)]() {
+                            try {
+                                fn();
+                            } catch (const std::exception& e) {
+                                LOG_WARNING << "[EMB-LTC] Header post-process error: " << e.what();
+                            }
+                        });
+                    };
+                    hs.locator = [chain]() { return chain->get_locator(); };
+                    hs.synced = [chain]() { return chain->is_synced(); };
+                    hs.height = [chain]() { return chain->height(); };
+                    hs.ask_one = [bcaster](const std::vector<uint256>& locator, size_t rr, const std::string& peer) {
+                        return bcaster->request_headers_targeted(locator, uint256::ZERO, rr, peer);
+                    };
+                    hs.ask_all = [bcaster](const std::vector<uint256>& locator) {
+                        bcaster->request_headers(locator, uint256::ZERO);
+                    };
+                    hs.accepted = [&web_server](int) {
+                        LOG_INFO << "[EMB-LTC] Triggering work refresh (new headers)";
+                        web_server.trigger_work_refresh_debounced(core::RefreshCause::block);
+                    };
+                    ltc_hdr_sync = std::make_shared<ltc::coin::HeaderSync>(std::move(hs));
+                }
                 LOG_INFO << "[EMB-LTC] Wiring on_new_headers callback (background thread pool)";
                 embedded_broadcaster->set_on_new_headers(
-                    [chain = embedded_chain.get(), bcaster = embedded_broadcaster.get(),
-                     &web_server, &ioc, hdr_pool](
-                        const std::string& peer_key,
-                        const std::vector<ltc::coin::BlockHeaderType>& hdrs) {
+                    [ltc_hdr_sync](const std::string& peer_key,
+                                   const std::vector<ltc::coin::BlockHeaderType>& hdrs) {
                         LOG_INFO << "[EMB-LTC] Received " << hdrs.size() << " headers from " << peer_key;
-                        // Copy batch — caller's vector may be freed after return
-                        auto batch = std::make_shared<std::vector<ltc::coin::BlockHeaderType>>(hdrs);
-                        boost::asio::post(*hdr_pool,
-                            [batch, chain, bcaster, &web_server, &ioc]() {
-                                auto t0 = std::chrono::steady_clock::now();
-                                int accepted = chain->add_headers(*batch);
-                                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now() - t0).count();
-                                if (accepted > 0)
-                                    LOG_INFO << "[EMB-LTC] Processed batch: " << batch->size() << " headers"
-                                             << " accepted=" << accepted
-                                             << " chain_height=" << chain->height()
-                                             << " elapsed=" << elapsed << "ms";
-                                // Always use the LAST header in the batch as locator for the
-                                // next getheaders — this advances past known-but-duplicate
-                                // headers loaded from LevelDB.  The peer recognises the hash
-                                // (it sent it) and continues from there.
-                                uint256 last_hash;
-                                if (!batch->empty()) {
-                                    auto& last_hdr = batch->back();
-                                    auto packed = pack(last_hdr);
-                                    last_hash = Hash(packed.get_span());
-                                }
-                                bool full_batch = (batch->size() >= 2000);
-                                if (accepted > 0 || full_batch) {
-                                    boost::asio::post(ioc, [accepted, last_hash, chain, bcaster, &web_server]() {
-                                      try {
-                                        if (accepted > 0) {
-                                            LOG_INFO << "[EMB-LTC] Triggering work refresh (new headers)";
-                                            web_server.trigger_work_refresh_debounced();
-                                            // New headers accepted — use last_hash to continue
-                                            if (!last_hash.IsNull()) {
-                                                bcaster->request_headers({last_hash}, uint256::ZERO);
-                                            } else {
-                                                bcaster->request_headers(chain->get_locator(), uint256::ZERO);
-                                            }
-                                        } else {
-                                            // Full batch but all duplicates — use chain tip locator
-                                            // to skip past known headers and find new ones
-                                            bcaster->request_headers(chain->get_locator(), uint256::ZERO);
-                                        }
-                                      } catch (const std::exception& e) {
-                                        LOG_WARNING << "[EMB-LTC] Header post-process error: " << e.what();
-                                      }
-                                    });
-                                } else {
-                                    LOG_DEBUG_COIND << "[EMB-LTC] No new headers accepted (all known), batch=" << batch->size();
-                                }
-                            });
+                        ltc_hdr_sync->on_headers(peer_key, hdrs);
                     });
                 LOG_INFO << "[EMB-LTC] Embedded coin node wired to web server";
+
+                // ── MWEB state at block announce: shared by the handlers below ──
+                //   mweb_retry     fetch the tip's full block until its MWEB state
+                //                  is in (one peer first, then all; never gives up);
+                //   mweb_stats     tip-change -> state-for-tip window and the relay
+                //                  counters (/local_stats "ltc_mweb");
+                //   seen_blocks    blocks already processed: later copies (other
+                //                  high-bandwidth peers, retries) skip the UTXO /
+                //                  mempool / explorer passes;
+                //   cmpct_inflight compact blocks being turned into full blocks:
+                //                  cross-peer dedup, and the tip-change fetch waits
+                //                  a second for one that is mid-flight.
+                // MWEB state is only ever derived from a full block or a compact
+                // block reconstructed into one: header in the chain (PoW,
+                // difficulty, connects), Merkle root checked, then the HogEx /
+                // MWEB header commitment in MWEBTracker::update.
+                auto mweb_retry  = std::make_shared<ltc::coin::MwebFetchRetry>();
+                auto mweb_stats  = std::make_shared<ltc::coin::MwebWindowStats>();
+                auto seen_blocks = std::make_shared<ltc::coin::SeenBlocks>(64);
+                struct CmpctInflight {
+                    std::chrono::steady_clock::time_point since;
+                    bool fetching_full{false};      // its peer was asked for the full block
+                    bool awaiting_blocktxn{false};  // getblocktxn sent
+                };
+                auto cmpct_inflight = std::make_shared<std::map<uint256, CmpctInflight>>();
+                auto cmpct_headers_req = std::make_shared<std::chrono::steady_clock::time_point>();
+                const uint32_t ltc_mweb_activation = embedded_chain->params().mweb_activation_height;
+                // Bootstrap state: ordered block download pipeline for cold-start sync.
+                // On a fresh install, the tip block arrives first and sets best_height
+                // high — all bootstrap blocks below it silently fail the height > best
+                // guard. This pipeline buffers blocks and processes in height order.
+                // (Declared here: the MWEB fetch driver defers to it.)
+                auto ltc_bs = std::make_shared<
+                    core::coin::BlockBootstrapState<ltc::coin::BlockType>>();
+                // Round-robin counter for targeted gap / reorg fill requests.
+                auto fill_rr = std::make_shared<size_t>(0);
+                // The one deliberate jump: a cold-start bootstrap over a UTXO set
+                // too far behind starts its partial view at the window's first
+                // height; that first block is allowed past the next-height /
+                // parent checks. 0 = none.
+                auto utxo_jump_from = std::make_shared<uint32_t>(0);
+                // The first height this process connected into an empty UTXO
+                // set (a cold start, a re-anchor): the view's anchor, which an
+                // accrual set does not record (/local_stats ltc_utxo). 0 = none.
+                auto ltc_view_anchor = std::make_shared<std::atomic<uint32_t>>(0);
+                // Cold start (utxo_order.hpp cold_start_plan): decided once, by
+                // the 1-s tick below, when the header chain is synced; over the
+                // tip's last score-backlog heights (5 * SHARE_PERIOD *
+                // CHAIN_LENGTH / BLOCK_PERIOD = 4,320, the blocks the share
+                // chain's scoring reaches back to). Until then the UTXO set
+                // takes no block.
+                const uint32_t ltc_cold_blocks = 5 * ltc::PoolConfig::share_period()
+                    * ltc::PoolConfig::chain_length() / 150;
+                auto ltc_cold_decided = std::make_shared<bool>(false);
+                auto ltc_synced_since = std::make_shared<std::chrono::steady_clock::time_point>();
+                // The Bootstrap's block download: one peer per height
+                // (core/coin/block_download.hpp), NODE_NETWORK peers first.
+                std::shared_ptr<core::coin::BlockDownload> ltc_dl;
+                {
+                    core::coin::BlockDownload::Host dh;
+                    auto* chain = embedded_chain.get();
+                    auto* bcaster = embedded_broadcaster.get();
+                    dh.peers = [bcaster]() {
+                        constexpr uint64_t NODE_NETWORK = 1;
+                        auto p = bcaster->ready_peers(NODE_NETWORK);
+                        return p.empty() ? bcaster->ready_peers(0) : p;
+                    };
+                    dh.request_from = [chain, bcaster](const std::string& peer, uint32_t h) {
+                        auto e = chain->get_header_by_height(h);
+                        return e && bcaster->request_full_block_from(peer, e->block_hash);
+                    };
+                    dh.request_all = [chain, bcaster](uint32_t h) {
+                        if (auto e = chain->get_header_by_height(h))
+                            bcaster->request_full_block_peers(
+                                e->block_hash, core::coin::block_request_services(chain->height(), h));
+                    };
+                    ltc_dl = std::make_shared<core::coin::BlockDownload>(
+                        std::move(dh), "[EMB-LTC] Bootstrap:", 64u * 1024 * 1024);
+                }
+                // The fill's 30-s stall timer: the Bootstrap asks another peer
+                // (every peer on the third stall of a height); the gap / reorg /
+                // rebuild fills ask every peer.
+                auto ltc_stall_request = std::make_shared<std::function<void(uint32_t)>>(
+                    [ltc_bs, ltc_dl, chain = embedded_chain.get(),
+                     bcaster = embedded_broadcaster.get()](uint32_t h) {
+                        if (ltc::coin::fill_ask(ltc_bs->phase) == ltc::coin::FillAsk::Download) {
+                            ltc_dl->on_fill_stall(*ltc_bs, h);
+                            return;
+                        }
+                        auto e = chain->get_header_by_height(h);
+                        if (e && bcaster)
+                            bcaster->request_full_block_peers(
+                                e->block_hash, core::coin::block_request_services(chain->height(), h));
+                    });
+
+                // Bring the UTXO set back onto the best chain: walk its best back by
+                // height (undo data, at most LTC_KEEP blocks) until its block is the
+                // header chain's block at that height, flush, then connect the best
+                // chain from there in order (the ordered pipeline, from the UTXO
+                // set's real best to target_height). Used by the reorg handler, by
+                // both connect points on a parent mismatch (e.g. a crash between a
+                // reorg's persisted tip and its UTXO disconnect: no tip change on
+                // restart), and once at startup. Startup re-arms only when something
+                // was disconnected; Reorg always (the pipeline may hold old-branch
+                // blocks); ParentMismatch fails when nothing was disconnected, since
+                // refilling the same range would hit the same mismatch. When the
+                // walk cannot bring the set back for good (undo record missing,
+                // legacy pre-#2059 record, record of another block, deeper than
+                // LTC_KEEP, the set's block lost from the header chain) the set
+                // is wiped and the last LTC_KEEP blocks of the best chain are
+                // connected into the empty set, as a cold start does; returns
+                // true. Returns false when it cannot be brought back now (a
+                // height the header chain cannot judge).
+                enum class UtxoHeal { Startup, Reorg, ParentMismatch };
+                using UtxoHealFn = std::function<bool(UtxoHeal, uint32_t)>;
+                auto utxo_heal = std::make_shared<UtxoHealFn>(
+                    [chain = embedded_chain.get(), utxo = ltc_utxo_cache.get(),
+                     utxo_db = ltc_utxo_db.get(), bcaster = embedded_broadcaster.get(),
+                     pool = embedded_pool.get(),
+                     ltc_bs, fill_rr, utxo_jump_from, ltc_dl, ltc_stall_request, &ioc](
+                        UtxoHeal kind, uint32_t target_height) -> bool {
+                        if (!chain || !utxo || !utxo_db)
+                            return false;
+                        const char* reason = kind == UtxoHeal::Startup ? "startup"
+                            : kind == UtxoHeal::Reorg ? "reorg" : "parent mismatch";
+                        const uint32_t before = utxo->get_best_height();
+                        // Undo records go only after the flush: a crash mid-walk
+                        // leaves the DB at its old best with its undo intact.
+                        std::vector<uint32_t> undone;
+                        const auto rw = ltc::coin::rewind_to_best_chain(
+                            core::coin::LTC_MIN_BLOCKS_TO_KEEP, chain->height(), before,
+                            utxo->get_best_block(),
+                            [&](uint32_t h) {
+                                auto e = chain->get_header_by_height(h);
+                                return e ? e->block_hash : uint256();
+                            },
+                            [&](const uint256& hh) -> std::optional<uint256> {
+                                auto e = chain->get_header(hh);
+                                if (!e)
+                                    return std::nullopt;
+                                return e->prev_hash;
+                            },
+                            [&](uint32_t h, const uint256& hh) {
+                                const auto w = ltc::coin::disconnect_with_undo(*utxo_db, *utxo, h, hh);
+                                if (w == ltc::coin::RewindResult::Why::None)
+                                    undone.push_back(h);
+                                return w;
+                            });
+                        if (rw.disconnected > 0) {
+                            if (!utxo->flush(rw.hash, rw.height)) {
+                                LOG_ERROR << "[EMB-LTC] UTXO flush failed after disconnecting "
+                                          << rw.disconnected << " blocks (" << reason
+                                          << "); undo data kept, UTXO DB still at h=" << before;
+                                return false;
+                            }
+                            for (uint32_t h : undone)
+                                utxo_db->remove_block_undo(h);
+                            // The pool judges maturity at the set's height:
+                            // follow it down (#2136).
+                            if (pool)
+                                pool->set_tip_height(rw.height);
+                            LOG_WARNING << "[EMB-LTC] UTXO rewound to the best chain (" << reason
+                                        << "): disconnected " << rw.disconnected << " blocks (h="
+                                        << before << "→" << rw.height << ") best="
+                                        << rw.hash.GetHex().substr(0, 16);
+                        }
+                        if (rw.permanent()) {
+                            // The walk can never get further: wipe the set and
+                            // connect the best chain's last LTC_KEEP blocks into
+                            // the empty set, as a cold start does (the mining gate
+                            // closes until LTC_MINING_GATE_DEPTH have reconnected).
+                            const uint32_t tip = chain->height();
+                            const uint32_t from = ltc::coin::utxo_rebuild_from(
+                                tip, core::coin::LTC_MIN_BLOCKS_TO_KEEP);
+                            const uint32_t to = std::max(target_height, tip);
+                            LOG_ERROR << "[EMB-LTC] UTXO set cannot be brought back to the best chain ("
+                                      << reason << ": " << ltc::coin::rewind_why_name(rw.why)
+                                      << " at h=" << rw.height << "); re-anchoring: wiping the UTXO set"
+                                      << " and rebuilding " << from << ".." << to << " from the best chain";
+                            if (!utxo->reanchor()) {
+                                LOG_ERROR << "[EMB-LTC] UTXO re-anchor failed (DB wipe); set left at h="
+                                          << utxo->get_best_height();
+                                return false;
+                            }
+                            // The mempool's priced txs: their inputs come back as
+                            // the set refills; each drain's revalidate_inputs would
+                            // evict them meanwhile (and nothing refetches them).
+                            // Quarantined, they are re-priced by recompute_unknown_fees.
+                            // (Only while the pool prices against this set.)
+                            if (pool && pool->utxo() == utxo) {
+                                const int requarantined = pool->requarantine_all();
+                                LOG_INFO << "[EMB-LTC] UTXO rebuild: " << requarantined
+                                         << " priced mempool txs quarantined until their inputs reconnect";
+                            }
+                            ltc::coin::ordered_arm(*ltc_bs, from, to);
+                            ltc_bs->phase = "UTXO rebuild";
+                            ltc_bs->window = ltc_bs->WINDOW_SIZE;
+                            *utxo_jump_from = from;
+                            ltc_dl->reset();
+                            if (bcaster) {
+                                ltc::coin::ordered_refill(*ltc_bs, [&](uint32_t rh) {
+                                    auto e = chain->get_header_by_height(rh);
+                                    if (!e)
+                                        return;
+                                    if (!bcaster->request_full_block_targeted(e->block_hash, (*fill_rr)++))
+                                        bcaster->request_full_block(e->block_hash);
+                                });
+                                ltc_bs->start_stall_timer(ioc,
+                                    [ltc_stall_request](uint32_t h) { (*ltc_stall_request)(h); }, "EMB-LTC");
+                            }
+                            return true;
+                        }
+                        if (!rw.ok) {
+                            LOG_ERROR << "[EMB-LTC] UTXO set cannot be brought back to the best chain ("
+                                      << reason << ": " << ltc::coin::rewind_why_name(rw.why)
+                                      << "): stuck at h=" << rw.height << " "
+                                      << rw.hash.GetHex().substr(0, 16) << "...";
+                            return false;
+                        }
+                        if (rw.disconnected == 0 && kind == UtxoHeal::ParentMismatch) {
+                            LOG_WARNING << "[EMB-LTC] Parent mismatch at h=" << before + 1
+                                        << " but the UTXO set's best is on the best chain; not refilling";
+                            return false;
+                        }
+                        if (rw.disconnected == 0 && kind == UtxoHeal::Startup)
+                            return true;
+                        // Connect the best chain in order from the UTXO set's REAL
+                        // best, whatever the pipeline was doing (it may have drained
+                        // past the fork and may hold old-branch blocks). An empty
+                        // UTXO set (cold-start bootstrap, nothing drained yet)
+                        // restarts at the bootstrap's own start instead.
+                        const bool empty_utxo = utxo->get_best_block().IsNull()
+                            || (ltc_bs->active && *utxo_jump_from != 0);
+                        const bool was_cold_start = ltc_bs->active && ltc_bs->phase == "Bootstrap";
+                        const uint32_t best_now = empty_utxo
+                            ? (ltc_bs->active && ltc_bs->next_height > 0 ? ltc_bs->next_height - 1 : 0)
+                            : utxo->get_best_height();
+                        if (bcaster && (!empty_utxo || ltc_bs->active)
+                            && ltc::coin::ordered_rearm_after_reorg(*ltc_bs, best_now, target_height)) {
+                            if (!was_cold_start) {
+                                ltc_bs->phase = "UTXO reorg fill";
+                                ltc_bs->window = ltc_bs->WINDOW_SIZE;
+                                *utxo_jump_from = 0;
+                            }
+                            LOG_WARNING << "[EMB-LTC] UTXO reorg fill (" << reason << "): connecting "
+                                        << best_now + 1 << ".." << target_height << " in order";
+                            ltc_dl->reset();
+                            if (ltc::coin::fill_ask(ltc_bs->phase) == ltc::coin::FillAsk::Download) {
+                                // A reorg during the cold start: its download goes on
+                                // from the set's real next height.
+                                ltc_dl->refill(*ltc_bs);
+                            } else {
+                                ltc::coin::ordered_refill(*ltc_bs, [&](uint32_t rh) {
+                                    auto e = chain->get_header_by_height(rh);
+                                    if (!e)
+                                        return;
+                                    if (!bcaster->request_full_block_targeted(e->block_hash, (*fill_rr)++))
+                                        bcaster->request_full_block(e->block_hash);
+                                });
+                            }
+                            ltc_bs->start_stall_timer(ioc,
+                                [ltc_stall_request](uint32_t h) { (*ltc_stall_request)(h); }, "EMB-LTC");
+                        }
+                        return true;
+                    });
+                // Once at startup: a reorg whose tip was persisted but whose UTXO
+                // disconnect never ran (crash in between) fires no tip change.
+                boost::asio::post(ioc, [utxo_heal, chain = embedded_chain.get()]() {
+                    try {
+                        if (chain && chain->tip())
+                            (*utxo_heal)(UtxoHeal::Startup, chain->height());
+                    } catch (const std::exception& e) {
+                        LOG_WARNING << "[EMB-LTC] UTXO startup check error: " << e.what();
+                    }
+                });
+
+                auto log_mweb_window = [](const ltc::coin::MwebWindowStats::Closed& c) {
+                    LOG_INFO << "[EMB-LTC] MWEB window closed h=" << c.height
+                             << " tip=" << c.tip.GetHex().substr(0, 16)
+                             << " ms=" << c.ms
+                             << " source=" << ltc::coin::MwebWindowStats::source_name(c.source)
+                             << " attempts=" << c.attempts;
+                };
+                // MWEB state for `hash` was accepted: stop its fetch, close its window.
+                auto on_mweb_state = [mweb_retry, mweb_stats, log_mweb_window](
+                        const uint256& hash, ltc::coin::MwebWindowStats::Source src) {
+                    const uint32_t attempts = mweb_retry->attempts_for(hash);
+                    mweb_retry->on_state(hash);
+                    if (auto closed = mweb_stats->note_state(hash, src, attempts,
+                                                             std::chrono::steady_clock::now()))
+                        log_mweb_window(*closed);
+                };
+
+                // Compact blocks: coin-side decision before reconstruction.
+                embedded_broadcaster->set_on_cmpct_block(
+                    [chain = embedded_chain.get(), tracker = mweb_tracker.get(),
+                     ltc_hdr_sync,
+                     mweb_stats, seen_blocks, cmpct_inflight, cmpct_headers_req,
+                     ltc_mweb_activation](const std::string& peer,
+                                          const ltc::coin::CompactBlock& cb) {
+                        using ltc::coin::CmpctAction;
+                        mweb_stats->cmpct_received.fetch_add(1, std::memory_order_relaxed);
+                        if (cb.cmpct_version >= 3 && !cb.mweb_raw.empty())
+                            mweb_stats->cmpct_v3_with_mweb.fetch_add(1, std::memory_order_relaxed);
+                        const uint256 hash = ltc::coin::block_hash(cb.header);
+                        const auto now = std::chrono::steady_clock::now();
+                        for (auto it = cmpct_inflight->begin(); it != cmpct_inflight->end();) {
+                            if (now - it->second.since > std::chrono::seconds(10))
+                                it = cmpct_inflight->erase(it);
+                            else
+                                ++it;
+                        }
+                        // The same block from the other high-bandwidth peers.
+                        if (seen_blocks->contains(hash) || cmpct_inflight->count(hash)) {
+                            mweb_stats->cmpct_dup.fetch_add(1, std::memory_order_relaxed);
+                            return CmpctAction::Drop;
+                        }
+                        // Height unknown, nothing to validate against: catch up on
+                        // headers first (litecoind does the same), at most once a second.
+                        auto prev = chain->get_header(cb.header.m_previous_block);
+                        if (!prev) {
+                            mweb_stats->note_cmpct_rejected("prev-unknown");
+                            if (now - *cmpct_headers_req > std::chrono::seconds(1)) {
+                                *cmpct_headers_req = now;
+                                LOG_INFO << "[EMB-LTC] Compact block " << hash.GetHex().substr(0, 16)
+                                         << "... from " << peer
+                                         << " does not connect (parent unknown) — requesting headers";
+                                ltc_hdr_sync->on_unconnected(peer);
+                            }
+                            return CmpctAction::Drop;
+                        }
+                        // PoW and difficulty before any work: a header that merely
+                        // names our tip as its parent must not cost a mempool
+                        // gather and a getblocktxn round trip.
+                        if (!chain->check_header(cb.header)) {
+                            mweb_stats->note_cmpct_rejected("bad-header");
+                            LOG_WARNING << "[EMB-LTC] Compact block " << hash.GetHex().substr(0, 16)
+                                        << "... from " << peer << " fails PoW/difficulty — dropped";
+                            return CmpctAction::Drop;
+                        }
+                        const bool mweb_active = tracker
+                            && tracker->mweb_active_at(prev->height + 1, ltc_mweb_activation);
+                        const auto verdict = ltc::coin::cmpct_mweb_verdict(cb, mweb_active);
+                        if (verdict.fallback == ltc::coin::CmpctFallback::FullBlock) {
+                            mweb_stats->cmpct_no_hogex.fetch_add(1, std::memory_order_relaxed);
+                            mweb_stats->note_cmpct_fallback(verdict.reason);
+                            LOG_INFO << "[EMB-LTC] Compact block " << hash.GetHex().substr(0, 16)
+                                     << "... (h=" << prev->height + 1 << ") from " << peer
+                                     << " cannot carry the MWEB state (" << verdict.reason
+                                     << ") — fetching the full block from that peer";
+                            (*cmpct_inflight)[hash] = CmpctInflight{now, true, false};
+                            return CmpctAction::FetchFull;
+                        }
+                        (*cmpct_inflight)[hash] = CmpctInflight{now, false, false};
+                        return CmpctAction::Reconstruct;
+                    });
+                embedded_broadcaster->set_on_cmpct_outcome(
+                    [mweb_stats, cmpct_inflight](const std::string& /*peer*/, const uint256& hash,
+                                                 ltc::coin::CmpctOutcome outcome) {
+                        using ltc::coin::CmpctOutcome;
+                        auto it = cmpct_inflight->find(hash);
+                        switch (outcome) {
+                        case CmpctOutcome::Reconstructed:
+                        case CmpctOutcome::BlocktxnCompleted:
+                            // Delivered as a full block next; seen_blocks takes over.
+                            if (it != cmpct_inflight->end()) cmpct_inflight->erase(it);
+                            break;
+                        case CmpctOutcome::AwaitingBlocktxn:
+                            if (it != cmpct_inflight->end()) it->second.awaiting_blocktxn = true;
+                            break;
+                        case CmpctOutcome::MerkleMismatch:
+                        case CmpctOutcome::Invalid:
+                            mweb_stats->note_cmpct_rejected(
+                                outcome == CmpctOutcome::Invalid ? "invalid" : "merkle-mismatch");
+                            if (it != cmpct_inflight->end()) it->second.fetching_full = true;
+                            break;
+                        }
+                    });
+
+                // The full LTC UTXO set's lane (--ltc-utxo-full; core::coin::UtxoLane,
+                // Mode::Full, #2137 S2) on its own thread: its IBD (every block
+                // from height 1, strictly connected) never runs on the io_context.
+                // The accrual set keeps its lane and keeps pricing until the full
+                // set reaches the header tip; then host.completed swaps the pool's
+                // view (UtxoFullState::adopt) and the templates price against it.
+                // The accrual handlers stay on the block feed (MWEB state, the
+                // pool's cleanup, the explorer) and price against the pool's view.
+                if (ltc_full_cache && ltc_full_db && embedded_broadcaster) {
+                    ltc_full_pool = std::make_shared<boost::asio::thread_pool>(1);
+                    auto* fpool = ltc_full_pool.get();
+                    auto* lc = embedded_chain.get();
+                    auto* lb = embedded_broadcaster.get();
+                    auto* lp = embedded_pool.get();
+                    auto full = ltc_full;
+                    constexpr uint32_t LTC_KEEP = core::coin::LTC_MIN_BLOCKS_TO_KEEP;
+                    core::coin::UtxoLaneHost host;
+                    host.stopping = [full]() { return full->stopping.load(); };
+                    host.chain_height = [lc]() { return lc->height(); };
+                    host.chain_hash_at = [lc](uint32_t h) {
+                        auto e = lc->get_header_by_height(h);
+                        return e ? e->block_hash : uint256();
+                    };
+                    host.prev_of = [lc](const uint256& hh) -> std::optional<uint256> {
+                        auto e = lc->get_header(hh);
+                        if (!e)
+                            return std::nullopt;
+                        return e->prev_hash;
+                    };
+                    // Every request is recorded (hash -> height); every copy of
+                    // the answer is placed by it (UtxoFullState::place).
+                    host.request = [hash_at = host.chain_hash_at, chain_height = host.chain_height, lb, full,
+                                    rr = std::make_shared<size_t>(0)](uint32_t h, core::coin::UtxoAsk how) {
+                        const uint256 hash = hash_at(h);
+                        if (hash.IsNull()) {
+                            LOG_ERROR << "[EMB-LTC] [full] No best-chain hash for h=" << h << ": not requested";
+                            return;
+                        }
+                        full->note_request(hash, h);
+                        if (how != core::coin::UtxoAsk::Broadcast && lb->request_full_block_targeted(hash, (*rr)++))
+                            return;
+                        lb->request_full_block_peers(hash, core::coin::block_request_services(chain_height(), h));
+                    };
+                    // Block download (Core's): several blocks in flight per peer,
+                    // from peers that serve every block (NODE_NETWORK).
+                    host.download_peers = [lb]() { return lb->ready_peers(1 /* NODE_NETWORK */); };
+                    host.request_from = [hash_at = host.chain_hash_at, lb, full](const std::string& peer, uint32_t h) {
+                        const uint256 hash = hash_at(h);
+                        if (hash.IsNull())
+                            return false;
+                        full->note_request(hash, h);
+                        return lb->request_full_block_from(peer, hash);
+                    };
+                    host.wiped = [lp, full]() {
+                        if (!full->live.load())
+                            return;
+                        const int n = lp->requarantine_all();
+                        LOG_WARNING << "[EMB-LTC] UTXO rebuild of the full set: " << n
+                                    << " priced mempool txs quarantined until it completes";
+                    };
+                    // The set reached the header tip, built from genesis: the pool
+                    // prices against it from now on (every tx re-priced; one with an
+                    // input the set does not hold becomes an orphan).
+                    host.completed = [lp, full, full_cache = ltc_full_cache.get(), full_db = ltc_full_db.get(),
+                                      &ioc, &web_server]() {
+                        const auto a = full->adopt(*lp, full_cache, full_db);
+                        LOG_INFO << "[EMB-LTC] The LTC templates price against the full UTXO set ("
+                                 << a.requarantined << " txs re-priced: " << a.priced << " priced, " << a.evicted
+                                 << " evicted, " << a.orphans << " orphans)";
+                        boost::asio::post(ioc, [&web_server]() { web_server.trigger_work_refresh_debounced(); });
+                    };
+                    // The 30 s last resort (every peer asked), through host.request
+                    // so the answers are placed.
+                    host.fill_started = [fpool, req = host.request](core::coin::UtxoLaneHost::Fill& f) {
+                        f.start_stall_timer_on(fpool->get_executor(),
+                            [req](uint32_t h) { req(h, core::coin::UtxoAsk::Broadcast); }, "EMB-LTC full");
+                    };
+                    host.fill_stopped = [](core::coin::UtxoLaneHost::Fill& f) { f.stop_stall_timer(); };
+                    // A tip body that never came is asked again.
+                    host.chase_tip = [lc]() { return lc->is_synced(); };
+                    ltc_full_lane = std::make_shared<core::coin::UtxoLane>(
+                        *ltc_full_cache, *ltc_full_db, std::move(host), LTC_KEEP, core::coin::UtxoLaneMode::Full, 0,
+                        core::coin::LTC_UTXO_LANE);
+
+                    // The block download's clock (stalls, request timeouts, the
+                    // window refill, the rate) every second, and malloc pages given
+                    // back to the kernel, both on the lane's thread.
+                    auto tick_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                    auto tick_timer = std::make_shared<boost::asio::steady_timer>(fpool->get_executor());
+                    *tick_fn = [tick_fn, tick_timer, lane = std::weak_ptr<core::coin::UtxoLane>(ltc_full_lane)](
+                                   boost::system::error_code ec) {
+                        if (ec)
+                            return;
+                        tick_timer->expires_after(std::chrono::seconds(1));
+                        tick_timer->async_wait(*tick_fn);
+                        auto l = lane.lock();
+                        if (!l)
+                            return;
+                        try {
+                            l->tick();
+                        } catch (const std::exception& e) {
+                            LOG_WARNING << "[EMB-LTC] Full UTXO lane tick error: " << e.what();
+                        }
+                    };
+                    tick_timer->expires_after(std::chrono::seconds(1));
+                    tick_timer->async_wait(*tick_fn);
+                    auto trim_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                    auto trim_timer = std::make_shared<boost::asio::steady_timer>(fpool->get_executor());
+                    *trim_fn = [trim_fn, trim_timer, full](boost::system::error_code ec) {
+                        if (ec)
+                            return;
+                        trim_timer->expires_after(doge::coin::ProcessMemory::TRIM_EVERY);
+                        trim_timer->async_wait(*trim_fn);
+                        if (doge::coin::ProcessMemory::trim())
+                            full->malloc_trims.fetch_add(1, std::memory_order_relaxed);
+                    };
+                    trim_timer->expires_after(doge::coin::ProcessMemory::TRIM_EVERY);
+                    trim_timer->async_wait(*trim_fn);
+
+                    // Once at startup (a reorg persisted without its UTXO side, a
+                    // set to resume): the lane's startup check, on its thread.
+                    boost::asio::post(*fpool, [lane = ltc_full_lane]() {
+                        try {
+                            lane->startup();
+                        } catch (const std::exception& e) {
+                            LOG_WARNING << "[EMB-LTC] Full UTXO set startup check error: " << e.what();
+                        }
+                    });
+                    // The IBD's historical bodies are logged at DEBUG.
+                    lb->set_block_log_quiet([full, lc](const uint256& hash) {
+                        const auto h = full->requested_height(hash);
+                        return h && *h + core::coin::LTC_MIN_BLOCKS_TO_KEEP < lc->height();
+                    });
+                }
+
+                // Coin-side metrics in /local_stats: "ltc_mweb" (the MWEB state
+                // window and relay counters, plus state_kernels: the kernel count
+                // of the block the MWEB state came from -- templates after a block
+                // with kernels are where the next header's per-block fields
+                // matter) and "ltc_mempool" (admission: refusals by code, MWEB txs
+                // seen, kernel fees given up, template drops, the last block the
+                // pool was cleaned for).
+                // "ltc_utxo" is the depth of the UTXO view the template prices
+                // against and what it cannot price (utxo_view_stats.hpp).
+                // "ltc_mweb_ext" is the MWEB extension's source (#2137 S3): its
+                // mode, what the last template imported, the fallbacks by
+                // reason, the age of litecoind's last template.
+                mi->set_coin_metrics_fn(
+                    [mweb_stats, ltc_cmpct_v3, ltc_cmpct_hb_peers, ltc_mweb_fetch_retry, ltc_hdr_sync, ltc_dl,
+                     pool = embedded_pool.get(), tracker = mweb_tracker.get(),
+                     utxo = ltc_utxo_cache.get(), chain = embedded_chain.get(), ltc_view_anchor,
+                     full_lane = std::weak_ptr<core::coin::UtxoLane>(ltc_full_lane),
+                     full_cache = ltc_full_cache.get(), full = ltc_full,
+                     ext = ltc_mweb_ext_src.get()]() {
+                        nlohmann::json j = mweb_stats->to_json();
+                        j["config"] = {
+                            {"cmpct_v3", ltc_cmpct_v3},
+                            {"cmpct_hb_peers", ltc_cmpct_hb_peers},
+                            {"mweb_fetch_retry", ltc_mweb_fetch_retry},
+                        };
+                        auto st = tracker ? tracker->get_state() : std::nullopt;
+                        j["state_kernels"] = st ? nlohmann::json(st->prev_header.kernel_mmr_size)
+                                                : nlohmann::json(nullptr);
+                        nlohmann::json mp = pool->reject_stats_json();
+                        mp["last_block_hash"] = pool->last_block_hash().GetHex();
+                        const time_t cleaned = pool->last_cleaned_time();
+                        mp["last_cleaned_ago_s"] = cleaned
+                            ? nlohmann::json(static_cast<int64_t>(std::time(nullptr) - cleaned))
+                            : nlohmann::json(nullptr);
+                        const auto tip = chain ? chain->tip() : std::nullopt;
+                        // The view the template prices against: the full set once it
+                        // completed ("full", anchor 0), else the accrual set.
+                        const auto* view = pool->utxo();
+                        const bool full_view = full_cache && view == full_cache;
+                        nlohmann::json u = ltc::coin::utxo_view_json(
+                            view, full_view ? 0u : ltc_view_anchor->load(std::memory_order_relaxed),
+                            tip ? tip->height : 0, tip ? tip->block_hash : uint256(), pool);
+                        u["mode"] = full_view ? "full" : "accrual";
+                        // The full set while it builds (or once it prices): its lane's
+                        // IBD counters, its best height and how far behind the tip.
+                        if (auto f = full_lane.lock(); f && full_cache) {
+                            nlohmann::json d = f->stats().to_json();
+                            const uint32_t best = full_cache->get_best_height();
+                            const uint32_t th = tip ? tip->height : 0;
+                            const auto ss = full_cache->sync_state();
+                            d["best_height"] = best;
+                            d["behind"] = th > best ? th - best : 0;
+                            d["blocks_connected"] = full_cache->blocks_connected();
+                            d["anchor_height"] = ss.tracked() ? nlohmann::json(ss.anchor_height)
+                                                              : nlohmann::json(nullptr);
+                            d["complete"] = tip && full_cache->complete(th, tip->block_hash);
+                            d["synced"] = ss.synced != 0;
+                            d["coins"] = ss.coins;
+                            d["stuck"] = f->stuck();
+                            d["live"] = full->live.load();
+                            d["adoptions"] = full->adoptions.load();
+                            d["queued_bytes"] = full->queued_bytes.load();
+                            d["queue_dropped"] = full->queue_dropped.load();
+                            d["malloc_trims"] = full->malloc_trims.load();
+                            u["full"] = std::move(d);
+                        }
+                        return nlohmann::json{{"ltc_mweb", j}, {"ltc_mempool", std::move(mp)},
+                                              {"ltc_utxo", std::move(u)},
+                                              {"ltc_mweb_ext", ext->to_json()},
+                                              {"ltc_headers", ltc_hdr_sync->to_json()},
+                                              {"ltc_bootstrap", ltc_dl->to_json()}};
+                    });
 
                 // Full block handler: MWEB state extraction + mempool cleanup.
                 // When a full block arrives via P2P, remove confirmed txs from
@@ -2362,13 +4466,14 @@ int main(int argc, char* argv[]) {
                 // extract HogEx state for template construction.
                 {
                     LOG_INFO << "[EMB-LTC] Wiring full block handler (MWEB + mempool cleanup)";
-                    // Bootstrap state: ordered block download pipeline for cold-start sync.
-                    // On a fresh install, the tip block arrives first and sets best_height
-                    // high — all bootstrap blocks below it silently fail the height > best
-                    // guard. This pipeline buffers blocks and processes in height order.
-                    auto ltc_bs = std::make_shared<
-                        core::coin::BlockBootstrapState<ltc::coin::BlockType>>();
-                    embedded_broadcaster->set_on_full_block(
+                    // A std::function so the handler can re-post itself (see the
+                    // reorg case below). header_checked: the header was already
+                    // added by an earlier pass of this handler.
+                    using FullBlockFn = std::function<void(const std::string&,
+                                                           const ltc::coin::BlockType&,
+                                                           ltc::coin::BlockSource, bool)>;
+                    auto full_block_fn = std::make_shared<FullBlockFn>();
+                    *full_block_fn =
                         [tracker = mweb_tracker.get(),
                          chain = embedded_chain.get(),
                          pool = embedded_pool.get(),
@@ -2378,14 +4483,61 @@ int main(int argc, char* argv[]) {
                          coinbase_maturity = core::coin::LTC_LIMITS.coinbase_maturity,
                          explorer_enabled, explorer_depth_ltc,
                          pending_merged_resolve, on_full_block_merged,
-                         ltc_bs, &ioc, &web_server](
+                         ltc_bs, mweb_retry, mweb_stats, seen_blocks, on_mweb_state, fill_rr,
+                         utxo_jump_from, utxo_heal, ltc_dl, ltc_cold_decided, ltc_stall_request,
+                         ltc_view_anchor,
+                         ltc_mweb_activation, self = std::weak_ptr<FullBlockFn>(full_block_fn),
+                         full_lane = ltc_full_lane, fpool = ltc_full_pool.get(), full = ltc_full,
+                         &ioc, &web_server](
                             const std::string& peer,
-                            const ltc::coin::BlockType& block) {
+                            const ltc::coin::BlockType& block,
+                            ltc::coin::BlockSource src,
+                            bool header_checked) {
+                            using MwebSource = ltc::coin::MwebWindowStats::Source;
+                            if (!header_checked)
+                                mweb_stats->full_blocks_received.fetch_add(1, std::memory_order_relaxed);
                             // Determine block height from header chain
                             auto packed_hdr = pack(static_cast<const ltc::coin::BlockHeaderType&>(block));
                             auto block_hash = Hash(packed_hdr.get_span());
                             uint32_t height = 0;
                             auto entry = chain->get_header(block_hash);
+                            if (!entry && !header_checked
+                                && chain->has_header(block.m_previous_block)) {
+                                // The header must pass the header chain (PoW,
+                                // difficulty, connects) before MWEB state is derived
+                                // from this block. A compact block's header is also
+                                // queued on the header thread; whichever runs first
+                                // adds it, the other is a no-op.
+                                const auto tip_before = chain->tip();
+                                chain->add_header(static_cast<const ltc::coin::BlockHeaderType&>(block));
+                                entry = chain->get_header(block_hash);
+                                const auto tip_after = chain->tip();
+                                // That header switched the chain to another branch (an
+                                // equal-work sibling, or a heavier side branch). The tip
+                                // change has posted the reorg handler, which disconnects
+                                // the old branch from the UTXO set; this block must be
+                                // processed after it, or it is checked against the old
+                                // branch and never connected.
+                                if (entry && tip_before && tip_after
+                                    && tip_after->block_hash != tip_before->block_hash
+                                    && ltc::coin::tip_change_is_reorg(
+                                           tip_before->block_hash, tip_before->height,
+                                           tip_after->height,
+                                           [&](uint32_t h) {
+                                               auto e = chain->get_header_by_height(h);
+                                               return e ? e->block_hash : uint256();
+                                           })) {
+                                    if (auto fn = self.lock()) {
+                                        LOG_INFO << "[EMB-LTC] Block " << block_hash.GetHex().substr(0, 16)
+                                                 << "... (h=" << entry->height << ") switched the chain"
+                                                 << " to its branch — processing it after the reorg";
+                                        boost::asio::post(ioc, [fn, peer, block, src]() {
+                                            (*fn)(peer, block, src, true);
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
                             if (entry)
                                 height = entry->height;
                             else {
@@ -2393,96 +4545,159 @@ int main(int argc, char* argv[]) {
                                 if (prev_entry)
                                     height = prev_entry->height + 1;
                             }
+                            // MWEB state comes only from a block on the best chain
+                            // at its height (a late sibling never replaces the tip's).
+                            bool on_best_chain = false;
+                            if (entry) {
+                                auto at = chain->get_header_by_height(entry->height);
+                                on_best_chain = at && at->block_hash == block_hash;
+                            }
+                            // The full UTXO set's lane (--ltc-utxo-full), on its own
+                            // thread: every body, placed by the header chain (or by
+                            // the lane's request); the queue to it is bounded
+                            // (UtxoFullState::enqueue). A body only it asked for (deep,
+                            // not the tip's) runs none of the passes below. Once the
+                            // set prices the pool, a body it connected re-prices the
+                            // pool against it and rebuilds the template (the template
+                            // gate waits for the pool's view to reach the tip).
+                            if (full_lane && fpool) {
+                                uint256 tip_hash;
+                                if (const auto t = chain->tip())
+                                    tip_hash = t->block_hash;
+                                const auto placed = full->place(block_hash, height, chain->height(), tip_hash,
+                                                                core::coin::LTC_MIN_BLOCKS_TO_KEEP);
+                                const uint64_t body_bytes = core::coin::estimate_body_bytes(block);
+                                if (full->enqueue(placed, body_bytes)) {
+                                    boost::asio::post(*fpool, [full_lane, block, block_hash, at = placed.height, peer,
+                                                               pool, full, body_bytes, &web_server, &ioc]() {
+                                        full->dequeued(block_hash, body_bytes);
+                                        try {
+                                            const auto fed = full_lane->on_block(block, block_hash, at, peer);
+                                            if (!full->live.load() || fed.connected == 0)
+                                                return;
+                                            if (auto* view = pool->utxo()) {
+                                                pool->recompute_unknown_fees(view);
+                                                pool->revalidate_inputs(view);
+                                            }
+                                            boost::asio::post(ioc, [&web_server]() {
+                                                web_server.trigger_work_refresh_debounced();
+                                            });
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-LTC] Full UTXO lane error: " << e.what();
+                                        }
+                                    });
+                                }
+                                if (placed.full_only)
+                                    return;
+                            }
+                            auto state_source = [&]() {
+                                switch (src) {
+                                case ltc::coin::BlockSource::CmpctReconstructed:
+                                    return MwebSource::CmpctV3Reconstructed;
+                                case ltc::coin::BlockSource::CmpctBlocktxn:
+                                    return MwebSource::CmpctV3Blocktxn;
+                                case ltc::coin::BlockSource::Block:
+                                    break;
+                                }
+                                return mweb_retry->last_was_broadcast(block_hash)
+                                    ? MwebSource::FullBlockBroadcast
+                                    : MwebSource::FullBlockTargeted;
+                            };
+                            // The check at every UTXO connect point (utxo_order.hpp):
+                            // next height, best chain's block, builds on the UTXO best.
+                            auto connect_check = [&](const ltc::coin::BlockType& b, const uint256& bh,
+                                                     uint32_t h) {
+                                auto at = chain->get_header_by_height(h);
+                                auto c = ltc::coin::utxo_connect_check(
+                                    utxo->get_best_height(), utxo->get_best_block(), h, bh,
+                                    b.m_previous_block, at ? at->block_hash : uint256());
+                                if (*utxo_jump_from != 0 && h == *utxo_jump_from
+                                    && (c == ltc::coin::ConnectCheck::NotNext
+                                        || c == ltc::coin::ConnectCheck::ParentMismatch))
+                                    c = ltc::coin::ConnectCheck::Ok;
+                                return c;
+                            };
+                            // Fill request by height: the peer that delivered this
+                            // block first (it has its parents), else one peer
+                            // round-robin, else all. The stall timer broadcasts.
+                            auto fill_request = [&](uint32_t rh, bool from_this_peer) {
+                                auto e = chain->get_header_by_height(rh);
+                                if (!e || !bcaster)
+                                    return;
+                                if (from_this_peer && bcaster->request_full_block_from(peer, e->block_hash))
+                                    return;
+                                if (!bcaster->request_full_block_targeted(e->block_hash, (*fill_rr)++))
+                                    bcaster->request_full_block(e->block_hash);
+                            };
+                            auto start_fill_stall_timer = [&]() {
+                                ltc_bs->start_stall_timer(ioc,
+                                    [ltc_stall_request](uint32_t h) { (*ltc_stall_request)(h); }, "EMB-LTC");
+                            };
 
                             auto txid_fn = [](const ltc::coin::MutableTransaction& tx) {
                                 return ltc::coin::compute_txid(tx);
                             };
                             static bool mempool_requested = false;
-                            static bool ltc_bootstrap_done = false;
                             constexpr uint32_t LTC_KEEP = core::coin::LTC_MIN_BLOCKS_TO_KEEP;
+                            if (height > 0)
+                                ltc_dl->delivered(height, peer);
+                            // The cold start is decided once the header chain is
+                            // synced (the 1-s tick): until then the UTXO set takes
+                            // no block (MWEB state, mempool and explorer still do).
+                            const bool utxo_waits = !*ltc_cold_decided && !ltc_bs->active;
 
                             // ═══ BOOTSTRAP PIPELINE ═══════════════════════════════════
                             // Buffers blocks and processes in strict height order.
-                            // Single-peer targeting with round-robin eliminates 20x
-                            // duplicate bandwidth. Sliding window of 16 in-flight
-                            // requests hides latency. Stall detection re-requests from
-                            // all peers if a block doesn't arrive within 30s.
+                            // The cold start downloads one peer per height
+                            // (core/coin/block_download.hpp); gap / reorg fills ask
+                            // one peer round robin. Sliding window of 16 in-flight
+                            // requests hides latency. A height stalled for 30 s goes
+                            // to another peer (the cold start: every peer on its
+                            // third stall; the other fills: every peer).
 
-                            if (utxo && utxo_db) {
-                                // 1. Bootstrap trigger — fires BEFORE connecting first
-                                //    block so best_height isn't set prematurely.
-                                if (!ltc_bootstrap_done && !ltc_bs->active &&
-                                    chain && bcaster && height > LTC_KEEP) {
-                                    ltc_bootstrap_done = true;
-                                    uint32_t utxo_best = utxo->get_best_height();
-                                    uint32_t start_from =
-                                        (utxo_best > 0 && utxo_best >= height - LTC_KEEP)
-                                        ? utxo_best + 1 : height - LTC_KEEP;
-
-                                    if (start_from < height) {
-                                        ltc_bs->active = true;
-                                        ltc_bs->next_height = start_from;
-                                        ltc_bs->end_height = height;
-                                        ltc_bs->next_request = start_from;
-                                        ltc_bs->total = height - start_from + 1;
-                                        ltc_bs->buffer[height] = {block, block_hash};
-                                        ltc_bs->last_drain_time =
-                                            std::chrono::steady_clock::now();
-
-                                        // Request initial window via broadcast (all peers)
-                                        // to guarantee responses. Targeted requests are
-                                        // used for window refill after drain starts.
-                                        int requested = 0;
-                                        while (ltc_bs->next_request <= ltc_bs->end_height &&
-                                               (ltc_bs->next_request - ltc_bs->next_height)
-                                                   < ltc_bs->WINDOW_SIZE) {
-                                            if (!ltc_bs->buffer.count(ltc_bs->next_request)) {
-                                                auto e = chain->get_header_by_height(
-                                                    ltc_bs->next_request);
-                                                if (e) {
-                                                    bcaster->request_full_block(
-                                                        e->block_hash);
-                                                    ++requested;
-                                                }
-                                            }
-                                            ++ltc_bs->next_request;
-                                        }
-                                        LOG_INFO << "[EMB-LTC] Bootstrap pipeline: "
-                                                 << ltc_bs->total << " blocks ["
-                                                 << start_from << ".." << height << "]"
-                                                 << " window=" << ltc_bs->WINDOW_SIZE
-                                                 << " requests=" << requested
-                                                 << " peers=" << bcaster->peer_count();
-                                        // Timer-based stall detection
-                                        ltc_bs->start_stall_timer(ioc,
-                                            [chain, bcaster](uint32_t h) {
-                                                auto e = chain->get_header_by_height(h);
-                                                if (e && bcaster)
-                                                    bcaster->request_full_block(e->block_hash);
-                                            }, "EMB-LTC");
-                                        return;
-                                    } else {
-                                        LOG_INFO << "[EMB-LTC] UTXO warm restart: best="
-                                                 << utxo_best << " — no bootstrap needed";
-                                    }
-                                }
-
+                            if (utxo && utxo_db && !utxo_waits) {
                                 // 2. Bootstrap active: buffer → drain → refill window
                                 if (ltc_bs->active) {
-                                    if (height >= ltc_bs->next_height &&
-                                        height <= ltc_bs->end_height) {
-                                        ltc_bs->buffer.try_emplace(
-                                            height, std::make_pair(block, block_hash));
-                                    } else if (height > ltc_bs->end_height) {
-                                        // New block mined during bootstrap — extend range
-                                        ltc_bs->end_height = height;
-                                        ltc_bs->total = ltc_bs->processed
-                                            + (ltc_bs->end_height - ltc_bs->next_height + 1);
-                                        ltc_bs->buffer.try_emplace(
-                                            height, std::make_pair(block, block_hash));
+                                    const bool cold_start =
+                                        ltc::coin::fill_ask(ltc_bs->phase) == ltc::coin::FillAsk::Download;
+                                    // Only the best chain's block for a height is
+                                    // buffered (a late copy from another branch would
+                                    // otherwise be connected in its place). A block past
+                                    // the range extends it (mined meanwhile). The cold
+                                    // start keeps only its window, within the download's
+                                    // byte bound (a block further ahead is asked in order).
+                                    if (on_best_chain && cold_start) {
+                                        ltc::coin::ordered_buffer_bounded(*ltc_bs, *ltc_dl, height, block,
+                                                                          block_hash, estimate_block_bytes(block));
+                                    } else if (on_best_chain) {
+                                        ltc::coin::ordered_buffer(*ltc_bs, height, block, block_hash);
+                                    }
+                                    // The tip's block arriving mid-fill: its MWEB state
+                                    // and mempool cleanup do not depend on the UTXO set,
+                                    // so a stalled fill does not hold templates on stale
+                                    // state or on transactions this block confirmed.
+                                    // With the tip's MWEB state the template is
+                                    // coinbase + HogEx on the tip until the drain
+                                    // brings the UTXO set to the tip (the pool's txs
+                                    // need a view at the tip, #2136; the drain's
+                                    // completion refreshes). The pool's height follows
+                                    // the drain, which sets it as it reaches each height.
+                                    if (ltc_bs->phase != "Bootstrap" && on_best_chain) {
+                                        auto tip_now = chain->tip();
+                                        if (tip_now && tip_now->block_hash == block_hash) {
+                                            if (pool)
+                                                pool->remove_for_block(block);
+                                            if (tracker && tracker->state_hash() != block_hash
+                                                && tracker->update(block, height, block.m_mweb_raw)) {
+                                                on_mweb_state(block_hash, state_source());
+                                                web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                                            }
+                                        }
                                     }
 
-                                    // Stall detection: re-request from all peers if stuck
+                                    // Stall detection: the cold start asks another peer
+                                    // (every peer on the third stall of a height), the
+                                    // other fills every peer.
                                     auto now = std::chrono::steady_clock::now();
                                     auto stall = std::chrono::duration_cast<
                                         std::chrono::seconds>(
@@ -2491,25 +4706,28 @@ int main(int argc, char* argv[]) {
                                         auto e = chain->get_header_by_height(
                                             ltc_bs->next_height);
                                         if (e) {
-                                            LOG_WARNING << "[EMB-LTC] Bootstrap stall h="
+                                            LOG_WARNING << "[EMB-LTC] " << ltc_bs->phase << " stall h="
                                                 << ltc_bs->next_height << " (" << stall
-                                                << "s) — broadcast fallback";
-                                            bcaster->request_full_block(e->block_hash);
+                                                << (cold_start ? "s)" : "s) — broadcast fallback");
+                                            (*ltc_stall_request)(ltc_bs->next_height);
                                         }
                                         ltc_bs->last_drain_time = now;
                                     }
 
-                                    // Drain consecutive blocks in height order
-                                    while (ltc_bs->buffer.count(ltc_bs->next_height)) {
-                                        auto node =
-                                            ltc_bs->buffer.extract(ltc_bs->next_height);
-                                        auto& [b, bh] = node.mapped();
-                                        uint32_t h = ltc_bs->next_height;
-
-                                        auto undo = utxo->connect_block(b, h, txid_fn);
+                                    // Drain consecutive blocks in height order, each
+                                    // through the connect-point check.
+                                    const auto drained = ltc::coin::ordered_drain(*ltc_bs, connect_check, [&](
+                                            const ltc::coin::BlockType& b, const uint256& bh,
+                                            uint32_t h) {
+                                        if (h == *utxo_jump_from)
+                                            *utxo_jump_from = 0;
+                                        const bool into_empty_set = utxo->get_best_block().IsNull();
+                                        auto undo = utxo->connect_block(b, h, txid_fn, bh);
                                         utxo_db->put_block_undo(h, undo);
                                         utxo->flush(bh, h);
                                         utxo->prune_undo(h, LTC_KEEP);
+                                        if (into_empty_set)
+                                            ltc_view_anchor->store(h, std::memory_order_relaxed);
 
                                         if (explorer_enabled) {
                                             PackStream ps;
@@ -2530,8 +4748,10 @@ int main(int argc, char* argv[]) {
                                             pool->remove_for_block(b);
                                         }
 
-                                        if (tracker)
-                                            tracker->update(b, h, b.m_mweb_raw);
+                                        if (tracker && tracker->state_hash() != bh
+                                            && tracker->update(b, h, b.m_mweb_raw))
+                                            on_mweb_state(bh, MwebSource::Bootstrap);
+                                        seen_blocks->insert(bh);
 
                                         auto pit = pending_merged_resolve->find(bh);
                                         if (pit != pending_merged_resolve->end()
@@ -2545,53 +4765,192 @@ int main(int argc, char* argv[]) {
                                             bcaster->enable_mempool_request();
                                             mempool_requested = true;
                                         }
-
-                                        ++ltc_bs->next_height;
-                                        ++ltc_bs->processed;
-                                        ltc_bs->last_drain_time =
-                                            std::chrono::steady_clock::now();
+                                    });
+                                    if (drained.refused != ltc::coin::ConnectCheck::Ok) {
+                                        // A stale entry (old branch, or a height the UTXO
+                                        // set is not at): drop it and restart the fill at
+                                        // the UTXO set's real next height.
+                                        LOG_WARNING << "[EMB-LTC] " << ltc_bs->phase << ": block h="
+                                                    << drained.refused_height << " not connected ("
+                                                    << ltc::coin::connect_check_name(drained.refused)
+                                                    << "), UTXO at h=" << utxo->get_best_height();
+                                        // Restart at the UTXO set's next height, or at the
+                                        // pipeline's own start while the UTXO set is empty /
+                                        // before the bootstrap's deliberate jump.
+                                        const bool from_pipeline = utxo->get_best_block().IsNull()
+                                            || *utxo_jump_from != 0;
+                                        const uint32_t recover_base = from_pipeline
+                                            ? (ltc_bs->next_height > 0 ? ltc_bs->next_height - 1 : 0)
+                                            : utxo->get_best_height();
+                                        if (drained.refused == ltc::coin::ConnectCheck::ParentMismatch) {
+                                            // The UTXO set itself is on another branch: walk
+                                            // it back to the best chain and refill from there.
+                                            if (!(*utxo_heal)(UtxoHeal::ParentMismatch, chain->height())) {
+                                                ltc_bs->active = false;
+                                                ltc_bs->buffer.clear();
+                                                ltc_bs->stop_stall_timer();
+                                                *utxo_jump_from = 0;
+                                            }
+                                        } else if (ltc::coin::ordered_recover(*ltc_bs, drained.refused,
+                                                                              recover_base,
+                                                                              chain->height())) {
+                                            ltc_dl->reset();
+                                            if (cold_start) {
+                                                ltc_dl->refill(*ltc_bs);
+                                            } else {
+                                                ltc::coin::ordered_refill(*ltc_bs, [&](uint32_t rh) {
+                                                    fill_request(rh, false);
+                                                });
+                                            }
+                                        } else {
+                                            ltc_bs->stop_stall_timer();
+                                            *utxo_jump_from = 0;
+                                            LOG_ERROR << "[EMB-LTC] " << ltc_bs->phase << " stopped at h="
+                                                      << utxo->get_best_height() << " ("
+                                                      << ltc::coin::connect_check_name(drained.refused) << ")";
+                                        }
+                                    }
+                                    if (cold_start && drained.connected > 0)
+                                        ltc_dl->drained(drained.connected);
+                                    // Fees and inputs once per drain, as the normal path does.
+                                    // A mempool change: the paced rebuild (the debounced
+                                    // one drops its trailing call on an unchanged sharechain).
+                                    // Against the pool's view (the full set once it priced).
+                                    if (drained.connected > 0 && pool && pool->utxo()) {
+                                        int resolved = pool->recompute_unknown_fees(pool->utxo());
+                                        int evicted = pool->revalidate_inputs(pool->utxo());
+                                        if (resolved > 0 || evicted > 0)
+                                            web_server.trigger_work_refresh_mempool();
                                     }
 
                                     // Progress log
                                     static int bs_log = 0;
                                     if (++bs_log % 20 == 0 ||
                                         ltc_bs->next_height > ltc_bs->end_height) {
-                                        LOG_INFO << "[EMB-LTC] Bootstrap: "
+                                        LOG_INFO << "[EMB-LTC] " << ltc_bs->phase << ": "
                                                  << ltc_bs->processed << "/"
                                                  << ltc_bs->total
                                                  << " buf=" << ltc_bs->buffer.size();
                                     }
 
-                                    // Refill sliding window (broadcast to all peers)
-                                    if (chain && bcaster) {
-                                        while (ltc_bs->next_request <= ltc_bs->end_height
-                                               && (ltc_bs->next_request - ltc_bs->next_height)
-                                                   < ltc_bs->WINDOW_SIZE) {
-                                            if (!ltc_bs->buffer.count(
-                                                    ltc_bs->next_request)) {
-                                                auto e = chain->get_header_by_height(
-                                                    ltc_bs->next_request);
-                                                if (e)
-                                                    bcaster->request_full_block(
-                                                        e->block_hash);
-                                            }
-                                            ++ltc_bs->next_request;
+                                    // Refill sliding window: the cold start's download
+                                    // (one peer per height), one peer at a time for gap /
+                                    // reorg fills.
+                                    if (chain && bcaster && ltc_bs->active) {
+                                        if (ltc::coin::fill_ask(ltc_bs->phase) == ltc::coin::FillAsk::Download) {
+                                            ltc_dl->refill(*ltc_bs);
+                                        } else {
+                                            ltc::coin::ordered_refill(*ltc_bs, [&](uint32_t rh) {
+                                                fill_request(rh, false);
+                                            });
                                         }
                                     }
 
-                                    if (ltc_bs->next_height > ltc_bs->end_height) {
+                                    if (ltc_bs->active && ltc::coin::ordered_done(*ltc_bs)) {
                                         ltc_bs->active = false;
                                         ltc_bs->stop_stall_timer();
-                                        LOG_INFO << "[EMB-LTC] Bootstrap complete: "
+                                        ltc_bs->window = ltc_bs->WINDOW_SIZE;
+                                        ltc_dl->reset();
+                                        LOG_INFO << "[EMB-LTC] " << ltc_bs->phase << " complete: "
                                                  << ltc_bs->processed << " blocks";
+                                        // The drain fed MWEB state up to the tip: end
+                                        // a degraded start / HOLD now (immediate, see
+                                        // the normal-path update below).
+                                        web_server.trigger_work_refresh();
                                     }
                                     return;
                                 }
+                            }
 
-                                // 3. Normal processing (after bootstrap or warm restart)
-                                if (height > utxo->get_best_height()) {
+                            // A block already processed (another high-bandwidth peer,
+                            // a retry, a leftover full copy): only what may still be
+                            // missing — MWEB state for it (e.g. a reorg back to it)
+                            // and a merged resolve waiting on it. A block the UTXO set
+                            // has not connected yet is processed in full.
+                            if (seen_blocks->contains(block_hash)
+                                && !(utxo && height > utxo->get_best_height())) {
+                                mweb_stats->block_dups.fetch_add(1, std::memory_order_relaxed);
+                                if (tracker && on_best_chain && tracker->state_hash() != block_hash
+                                    && tracker->update(block, height, block.m_mweb_raw)) {
+                                    LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
+                                             << " h=" << height << " (repeat delivery)";
+                                    on_mweb_state(block_hash, state_source());
+                                    web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                                }
+                                auto pit = pending_merged_resolve->find(block_hash);
+                                if (pit != pending_merged_resolve->end()
+                                    && *on_full_block_merged) {
+                                    auto ctx = pit->second;
+                                    pending_merged_resolve->erase(pit);
+                                    (*on_full_block_merged)(block_hash, ctx, block);
+                                }
+                                return;
+                            }
+
+                            if (utxo && utxo_db && !utxo_waits) {
+                                // 3. Normal processing (after bootstrap or warm restart):
+                                // strictly in order. connect_block has no continuity
+                                // check, so a block is connected only as best + 1; one
+                                // further ahead (its parent still in flight: a compact
+                                // block waiting on getblocktxn, a lost getdata) is
+                                // buffered and the missing heights are fetched in order.
+                                const uint32_t utxo_best = utxo->get_best_height();
+                                const auto act = on_best_chain
+                                    ? ltc::coin::utxo_connect_action(utxo_best, height)
+                                    : ltc::coin::UtxoConnect::Skip;
+                                if (act == ltc::coin::UtxoConnect::Gap && chain && bcaster) {
+                                    LOG_WARNING << "[EMB-LTC] UTXO gap: block h=" << height
+                                                << " arrived with the UTXO set at h=" << utxo_best
+                                                << " — buffering it and fetching " << utxo_best + 1
+                                                << ".." << height - 1 << " in order";
+                                    // Its MWEB state and mempool cleanup do not depend
+                                    // on the UTXO set: do them now. Until the fill
+                                    // brings the UTXO set to this block the template
+                                    // is coinbase + HogEx on it (the pool's txs need a
+                                    // view at the tip, #2136), and the pool's height
+                                    // stays the set's until the drain reaches it.
+                                    if (pool)
+                                        pool->remove_for_block(block);
+                                    if (tracker && tracker->update(block, height, block.m_mweb_raw)) {
+                                        on_mweb_state(block_hash, state_source());
+                                        web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                                    }
+                                    ltc::coin::ordered_arm(*ltc_bs, utxo_best + 1, height);
+                                    ltc_bs->phase = "UTXO gap fill";
+                                    ltc_bs->window = ltc_bs->WINDOW_SIZE;
+                                    *utxo_jump_from = 0;
+                                    ltc::coin::ordered_buffer(*ltc_bs, height, block, block_hash);
+                                    ltc::coin::ordered_refill(*ltc_bs, [&](uint32_t rh) {
+                                        fill_request(rh, true);
+                                    });
+                                    start_fill_stall_timer();
+                                    return;
+                                }
+                                const auto check = act == ltc::coin::UtxoConnect::Connect
+                                    ? connect_check(block, block_hash, height)
+                                    : ltc::coin::ConnectCheck::Ok;
+                                if (act == ltc::coin::UtxoConnect::Connect
+                                    && check != ltc::coin::ConnectCheck::Ok) {
+                                    // NotBestChain here is the benign race between the
+                                    // on_best_chain look-up and the check (the index moved).
+                                    LOG_WARNING << "[EMB-LTC] Block h=" << height << " "
+                                                << block_hash.GetHex().substr(0, 16)
+                                                << "... not connected to the UTXO set ("
+                                                << ltc::coin::connect_check_name(check)
+                                                << "), UTXO at h=" << utxo_best << " "
+                                                << utxo->get_best_block().GetHex().substr(0, 16) << "...";
+                                    if (check == ltc::coin::ConnectCheck::ParentMismatch
+                                        && (*utxo_heal)(UtxoHeal::ParentMismatch, chain->height())
+                                        && ltc_bs->active) {
+                                        // Keep this block for the refill: the drain uses it
+                                        // without waiting for the heal's own request.
+                                        ltc::coin::ordered_buffer(*ltc_bs, height, block, block_hash);
+                                    }
+                                }
+                                if (act == ltc::coin::UtxoConnect::Connect
+                                    && check == ltc::coin::ConnectCheck::Ok) {
                                     auto undo = utxo->connect_block(
-                                        block, height, txid_fn);
+                                        block, height, txid_fn, block_hash);
                                     utxo_db->put_block_undo(height, undo);
                                     utxo->flush(block_hash, height);
                                     utxo->prune_undo(height, LTC_KEEP);
@@ -2628,21 +4987,40 @@ int main(int argc, char* argv[]) {
                             }
 
                             if (pool) {
-                                pool->set_tip_height(height);
+                                // The pool judges maturity at the UTXO set's height,
+                                // never at a block's the set has not connected (a side
+                                // branch's, an older copy's).
+                                pool->set_tip_height(utxo ? utxo->get_best_height() : height);
                                 pool->remove_for_block(block);
-                                if (utxo) {
-                                    int resolved = pool->recompute_unknown_fees(utxo);
-                                    int evicted = pool->revalidate_inputs(utxo);
+                                if (auto* view = pool->utxo()) {
+                                    int resolved = pool->recompute_unknown_fees(view);
+                                    int evicted = pool->revalidate_inputs(view);
                                     if (resolved > 0 || evicted > 0)
-                                        web_server.trigger_work_refresh_debounced();
+                                        web_server.trigger_work_refresh_mempool();
                                 }
                             }
 
-                            if (tracker && tracker->update(block, height, block.m_mweb_raw)) {
+                            if (tracker && on_best_chain
+                                && tracker->update(block, height, block.m_mweb_raw)) {
                                 LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
                                          << " h=" << height
                                          << " mweb=" << block.m_mweb_raw.size() << "B";
+                                on_mweb_state(block_hash, state_source());
+                                // MWEB state for the tip is what an MWEB HOLD (or a
+                                // degraded start) waits for: rebuild the template now.
+                                // Immediate, like the new-block path: the debounced
+                                // refresh coalesces calls within 300 ms and gates its
+                                // trailing edge on a sharechain change, so a call
+                                // right after the tip-change refresh would be dropped.
+                                // Main ioc; the tracker mutex is already released.
+                                web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                            } else if (tracker && on_best_chain
+                                       && !tracker->mweb_active_at(height, ltc_mweb_activation)) {
+                                // Before MWEB the block itself is what the fetch waits for.
+                                mweb_retry->on_state(block_hash);
                             }
+                            if (entry)
+                                seen_blocks->insert(block_hash);
 
                             auto pit = pending_merged_resolve->find(block_hash);
                             if (pit != pending_merged_resolve->end()
@@ -2651,96 +5029,254 @@ int main(int argc, char* argv[]) {
                                 pending_merged_resolve->erase(pit);
                                 (*on_full_block_merged)(block_hash, ctx, block);
                             }
+                        };
+                    embedded_broadcaster->set_on_full_block_with_source(
+                        [full_block_fn](const std::string& peer, const ltc::coin::BlockType& block,
+                                        ltc::coin::BlockSource src) {
+                            (*full_block_fn)(peer, block, src, false);
                         });
                 }
+
+                // MWEB fetch step (ioc thread): while the tip's MWEB state (or,
+                // before MWEB, the tip's block) is missing, keep the retry driver
+                // armed for the tip and send whatever request is due. Called from
+                // the tip-change handler (attempt 0 at once) and every 250 ms.
+                auto mweb_fetch_rr = std::make_shared<size_t>(0);
+                // UTXO catch-up: the next height the UTXO set needs while it is
+                // more than one block behind the tip (e.g. the retry moved on to
+                // N+1 before N's block ever arrived).
+                struct UtxoCatchup {
+                    uint32_t height{0};
+                    std::chrono::steady_clock::time_point since{};
+                    std::chrono::steady_clock::time_point last{};
+                    uint32_t tries{0};
+                };
+                auto utxo_catchup = std::make_shared<UtxoCatchup>();
+                auto mweb_fetch_step = std::make_shared<std::function<void()>>(
+                    [chain = embedded_chain.get(), tracker = mweb_tracker.get(),
+                     bcaster = embedded_broadcaster.get(), utxo = ltc_utxo_cache.get(),
+                     mweb_retry, mweb_stats, seen_blocks, cmpct_inflight, ltc_bs,
+                     mweb_fetch_rr, utxo_catchup, ltc_mweb_activation]() {
+                        auto tip = chain->tip();
+                        if (!tip || !tracker || !bcaster)
+                            return;
+                        // Initial header sync, or the cold-start bootstrap is
+                        // fetching blocks in height order (it feeds the tracker).
+                        if (!chain->is_synced()
+                            || (ltc_bs->active && ltc_bs->phase == "Bootstrap")) {
+                            mweb_retry->disarm();
+                            return;
+                        }
+                        const auto step_now = std::chrono::steady_clock::now();
+                        // Keep the UTXO set chasing its next block even when the
+                        // tip fetch has moved on: after a second of lag, ask for
+                        // utxo_best + 1 (one peer three times, then every peer), every 2 s.
+                        if (utxo) {
+                            const uint32_t best = utxo->get_best_height();
+                            if (best > 0 && best + 1 < tip->height) {
+                                if (utxo_catchup->height != best + 1) {
+                                    *utxo_catchup = UtxoCatchup{best + 1, step_now, {}, 0};
+                                } else if (step_now - utxo_catchup->since >= std::chrono::seconds(1)
+                                           && step_now - utxo_catchup->last >= std::chrono::seconds(2)) {
+                                    if (auto e = chain->get_header_by_height(best + 1)) {
+                                        const bool all = utxo_catchup->tries >= 3;
+                                        if (all || !bcaster->request_full_block_targeted(
+                                                       e->block_hash, (*mweb_fetch_rr)++))
+                                            bcaster->request_full_block_peers(
+                                                e->block_hash,
+                                                core::coin::block_request_services(tip->height, best + 1));
+                                        LOG_INFO << "[EMB-LTC] UTXO behind the tip (h=" << best
+                                                 << ", tip h=" << tip->height << ") — requesting h="
+                                                 << best + 1 << (all ? " from all peers" : "");
+                                        ++utxo_catchup->tries;
+                                        utxo_catchup->last = step_now;
+                                    }
+                                }
+                            } else {
+                                utxo_catchup->height = 0;
+                            }
+                        }
+                        // A gap / reorg fill is running: it fetches up to the tip and
+                        // takes the tip's MWEB state as soon as its block arrives.
+                        if (ltc_bs->active) {
+                            mweb_retry->disarm();
+                            return;
+                        }
+                        const uint256& h = tip->block_hash;
+                        const bool satisfied = tracker->mweb_active_at(tip->height, ltc_mweb_activation)
+                            ? tracker->state_hash() == h
+                            : seen_blocks->contains(h);
+                        if (satisfied) {
+                            mweb_retry->disarm();
+                            return;
+                        }
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!mweb_retry->armed() || mweb_retry->armed_hash() != h) {
+                            // A compact block for the tip is mid-flight (getblocktxn
+                            // sent, or its peer asked for the full block): give it a
+                            // second before asking anyone else.
+                            auto it = cmpct_inflight->find(h);
+                            const bool in_flight = it != cmpct_inflight->end()
+                                && now - it->second.since < std::chrono::seconds(2)
+                                && (it->second.awaiting_blocktxn || it->second.fetching_full);
+                            mweb_retry->arm(h, now, in_flight ? std::chrono::seconds(1)
+                                                              : std::chrono::seconds(0));
+                        }
+                        if (auto a = mweb_retry->due(now)) {
+                            if (a->attempt > 0)
+                                mweb_stats->fetch_retries.fetch_add(1, std::memory_order_relaxed);
+                            if (a->gave_up) {
+                                mweb_stats->fetch_gave_up.fetch_add(1, std::memory_order_relaxed);
+                                LOG_ERROR << "[EMB-LTC] MWEB state for the tip h=" << tip->height
+                                          << " " << h.GetHex().substr(0, 16) << "... still missing after "
+                                          << ltc::coin::MwebFetchRetry::GIVE_UP_AFTER.count()
+                                          << "s (" << a->attempt << " requests) — templates HOLD;"
+                                          << " asking every peer once a minute";
+                            }
+                            bool sent = false;
+                            if (!a->broadcast)
+                                sent = bcaster->request_full_block_targeted(h, (*mweb_fetch_rr)++);
+                            if (!sent)
+                                bcaster->request_full_block(h);
+                            if (a->attempt > 0) {
+                                LOG_INFO << "[EMB-LTC] MWEB fetch retry #" << a->attempt
+                                         << " for h=" << tip->height << " " << h.GetHex().substr(0, 16)
+                                         << "... (" << (a->broadcast || !sent ? "all peers" : "one peer") << ")";
+                            }
+                        }
+                    });
 
                 // Tip-change handler: invalidate MWEB, request new full block.
                 // Mempool cleanup is handled by remove_for_block() in the
                 // full_block callback above — same as Litecoin Core, which
                 // runs removeForBlock() identically for both normal advances
                 // and reorgs (no clear()).
+                // Admission's finality and BIP68 checks
+                // (Mempool::set_lock_time_cutoff): the next block after the
+                // header tip, set now and on every tip change below.
+                auto set_ltc_lock_time_cutoff = [](ltc::coin::Mempool* pool, const ltc::coin::HeaderChain* chain,
+                                                   const uint256& tip_hash) {
+                    if (!pool || !chain)
+                        return;
+                    if (auto e = chain->get_header(tip_hash))
+                        pool->set_lock_time_cutoff(
+                            e->height + 1, ltc::coin::TemplateBuilder::median_time_past(*chain, *e),
+                            [chain](uint32_t h) { return ltc::coin::TemplateBuilder::median_time_past_at(*chain, h); });
+                };
+                if (auto t = embedded_chain->tip())
+                    set_ltc_lock_time_cutoff(embedded_pool.get(), embedded_chain.get(), t->block_hash);
                 embedded_chain->set_on_tip_changed(
                     [tracker = mweb_tracker.get(),
+                     ext_poller = ltc_mweb_ext_poller.get(),
                      bcaster = embedded_broadcaster.get(),
                      chain = embedded_chain.get(),
                      utxo = ltc_utxo_cache.get(),
                      utxo_db = ltc_utxo_db.get(),
+                     pool = embedded_pool.get(), set_ltc_lock_time_cutoff,
+                     mweb_stats, mweb_fetch_step, log_mweb_window, ltc_bs, utxo_heal,
+                     ltc_mweb_activation, ltc_mweb_fetch_retry,
+                     full_lane = ltc_full_lane, fpool = ltc_full_pool.get(),
                      &web_server, &ioc](
                         const uint256& old_tip, uint32_t old_height,
                         const uint256& new_tip, uint32_t new_height) {
-                        // This callback fires on the hdr_pool thread.
+                        // This callback fires on the hdr_pool thread (or on ioc
+                        // when a full block's header is added there).
                         // Post all work to ioc to avoid cross-thread access to
                         // bcaster/web_server/UTXO which are ioc-thread objects.
+                        const auto tip_seen_at = std::chrono::steady_clock::now();
+                        // litecoind's template for the new tip (thread-safe).
+                        if (ext_poller)
+                            ext_poller->notify_tip(new_tip);
                         boost::asio::post(ioc,
-                            [tracker, bcaster, chain, utxo, utxo_db, &web_server,
+                            [tracker, bcaster, chain, utxo, utxo_db, pool, set_ltc_lock_time_cutoff,
+                             &web_server, &ioc,
+                             mweb_stats, mweb_fetch_step, log_mweb_window, ltc_bs, utxo_heal,
+                             ltc_mweb_activation, ltc_mweb_fetch_retry, tip_seen_at, full_lane, fpool,
                              old_tip, old_height, new_tip, new_height]() {
                       try {
-                        bool is_reorg = (new_height <= old_height);
+                        // The full UTXO set's lane sees every tip change (on its
+                        // thread): a reorg walks it back by its undo records.
+                        if (full_lane && fpool)
+                            boost::asio::post(*fpool, [full_lane, old_tip, old_height, new_tip, new_height]() {
+                                try {
+                                    full_lane->on_tip_changed(old_tip, old_height, new_tip, new_height);
+                                } catch (const std::exception& e) {
+                                    LOG_WARNING << "[EMB-LTC] Full UTXO lane tip error: " << e.what();
+                                }
+                            });
+                        // Relayed txs must be final in the block after this tip.
+                        set_ltc_lock_time_cutoff(pool, chain, new_tip);
+                        // A reorg is any switch to a tip that does not descend from
+                        // the old one: a sibling or shorter branch, and also a heavier
+                        // side branch that ends higher than the old tip.
+                        // The ancestor is found by walking back from THIS new tip
+                        // (not the live height index, which may already reflect a
+                        // later tip change still queued behind this handler).
+                        bool is_reorg = ltc::coin::tip_change_is_reorg(
+                            old_tip, old_height, new_height, [chain, new_tip, new_height](uint32_t h) {
+                                if (!chain || h > new_height)
+                                    return uint256();
+                                uint256 cur = new_tip;
+                                for (uint32_t at = new_height; at > h; --at) {
+                                    auto e = chain->get_header(cur);
+                                    if (!e)
+                                        return uint256();
+                                    cur = e->prev_hash;
+                                }
+                                return cur;
+                            });
                         LOG_WARNING << "[EMB-LTC] Chain tip changed: "
                                     << old_tip.GetHex().substr(0, 16) << " (h=" << old_height << ") → "
                                     << new_tip.GetHex().substr(0, 16) << " (h=" << new_height << ")"
                                     << (is_reorg ? " [REORG]" : "");
 
                         // Disconnect old fork blocks from UTXO during reorg.
-                        // Uses undo data (added_outpoints + spent_coins) so full blocks
-                        // are NOT needed for the old fork.
+                        // Uses undo data (spent coins with their outpoints +
+                        // added_outpoints) so full blocks are NOT needed for the
+                        // old fork.
                         if (is_reorg && utxo && utxo_db && chain) {
-                            // Find fork point: walk old_tip backward until we find
-                            // a hash that's an ancestor of new_tip
-                            std::set<uint256> new_ancestors;
-                            {
-                                uint256 cur = new_tip;
-                                while (!cur.IsNull()) {
-                                    new_ancestors.insert(cur);
-                                    auto e = chain->get_header(cur);
-                                    if (!e) break;
-                                    cur = e->prev_hash;
-                                }
-                            }
-                            uint256 fork_hash;
-                            uint32_t fork_height = 0;
-                            {
-                                uint256 cur = old_tip;
-                                while (!cur.IsNull()) {
-                                    if (new_ancestors.count(cur)) {
-                                        fork_hash = cur;
-                                        auto e = chain->get_header(cur);
-                                        if (e) fork_height = e->height;
-                                        break;
-                                    }
-                                    auto e = chain->get_header(cur);
-                                    if (!e) break;
-                                    cur = e->prev_hash;
-                                }
-                            }
-
-                            if (!fork_hash.IsNull() && fork_height < old_height) {
-                                int disconnected = 0;
-                                for (uint32_t h = old_height; h > fork_height; --h) {
-                                    core::coin::BlockUndo undo;
-                                    if (utxo_db->get_block_undo(h, undo)) {
-                                        utxo->disconnect_from_undo(undo);
-                                        utxo_db->remove_block_undo(h);
-                                        ++disconnected;
-                                    }
-                                }
-                                utxo->flush(fork_hash, fork_height);
-                                LOG_WARNING << "[EMB-LTC] UTXO reorg: disconnected " << disconnected
-                                            << " blocks (h=" << old_height << "→" << fork_height
-                                            << ") fork=" << fork_hash.GetHex().substr(0, 16);
-                            }
+                            // Walk the UTXO set back to the (new) best chain — what it
+                            // actually connected above the fork, never moving its best
+                            // up to a fork it had not reached — then connect the new
+                            // branch in order from there, whatever the pipeline was
+                            // doing. Blocks of the new branch already delivered
+                            // (dropped as copies, or checked against the old branch)
+                            // are fetched again.
+                            (*utxo_heal)(UtxoHeal::Reorg, new_height);
                         }
 
-                        // Invalidate stale MWEB state — HogEx prev_txid is from the old fork
+                        // Drop MWEB state that is not the new tip's (its HogEx is
+                        // spent by the new tip, or it is from the old fork). State
+                        // already captured for the new tip — a compact block
+                        // reconstructed before this handler ran — is kept.
+                        // Steady state = header chain synced and no bootstrap
+                        // pipeline running; only then is the window measured and
+                        // the fetch left to the retry driver.
+                        const bool steady = chain && chain->is_synced() && !ltc_bs->active;
                         if (tracker) {
-                            tracker->invalidate();
+                            tracker->invalidate_unless(new_tip);
+                            if (steady && tracker->mweb_active_at(new_height, ltc_mweb_activation)) {
+                                if (auto closed = mweb_stats->open(new_tip, new_height, tip_seen_at))
+                                    log_mweb_window(*closed);
+                            }
                         }
-                        // Request the new tip's full block for MWEB state + mempool cleanup
-                        if (bcaster) {
+                        // Fetch the new tip's full block for MWEB state + mempool
+                        // cleanup: once (retry driver, attempt 0 now). Nothing
+                        // during the initial header sync (no body is of use before
+                        // the cold start, which waits for the synced chain) nor
+                        // while the cold start runs (its download takes the new tip
+                        // in order: the 1-s tick extends its range). During a gap /
+                        // reorg fill (a new tip extends its range), or with the
+                        // retry off, from every peer as before.
+                        const bool cold_start_runs = ltc_bs->active && ltc_bs->phase == "Bootstrap";
+                        if (!chain->is_synced() || cold_start_runs) {
+                        } else if (ltc_mweb_fetch_retry && steady) {
+                            (*mweb_fetch_step)();
+                        } else if (bcaster) {
                             bcaster->request_full_block(new_tip);
                         }
                         // Trigger work refresh so stratum miners get the new tip
-                        web_server.trigger_work_refresh_debounced();
+                        web_server.trigger_work_refresh_debounced(core::RefreshCause::block);
                       } catch (const std::exception& e) {
                         LOG_ERROR << "[EMB-LTC] Reorg handler error: " << e.what();
                       }
@@ -2748,22 +5284,22 @@ int main(int argc, char* argv[]) {
                     });
                 LOG_INFO << "[EMB-LTC] Chain reorg handler registered";
 
-                // Periodic fallback: re-request headers every 60s even if no batch arrived.
+                // Periodic getheaders (HeaderSync::poll), also when no batch arrived.
                 // Uses shared_ptr self-capture so the lambda stays alive for the run duration.
                 auto sync_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
                 auto sync_timer = std::make_shared<boost::asio::steady_timer>(ioc);
-                *sync_fn = [sync_fn, sync_timer, now_ms, hb_ltc_sync,
+                *sync_fn = [sync_fn, sync_timer, now_ms, hb_ltc_sync, ltc_hdr_sync,
                             chain   = embedded_chain.get(),
                             bcaster = embedded_broadcaster.get()](boost::system::error_code ec) {
                     if (ec) return; // cancelled (ioc stopped)
                     hb_ltc_sync->store(now_ms());
-                    sync_timer->expires_after(std::chrono::seconds(60));
+                    sync_timer->expires_after(ltc_hdr_sync->poll_interval());
                     sync_timer->async_wait(*sync_fn);
                     try {
                         LOG_DEBUG_COIND << "[EMB-LTC] Periodic header sync: height=" << chain->height()
                                   << " synced=" << chain->is_synced()
                                   << " peers=" << bcaster->connected_count();
-                        bcaster->request_headers(chain->get_locator(), uint256::ZERO);
+                        ltc_hdr_sync->poll();
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[EMB-LTC] Header sync error: " << e.what();
                     }
@@ -2774,6 +5310,121 @@ int main(int argc, char* argv[]) {
                 sync_timer->expires_after(std::chrono::seconds(3));
                 sync_timer->async_wait(*sync_fn);
                 LOG_INFO << "Embedded header sync timer started (60s interval)";
+
+                // Cold start (1 s tick): once the header chain is synced, decide
+                // it (utxo_order.hpp cold_start_plan: the tip's last
+                // score_backlog heights, a warm restart's catch-up, or none);
+                // while it runs, take new tips into its range, arm it again
+                // when it falls more than score_backlog + its window behind the
+                // tip, and keep its download moving (request timeouts, the
+                // stalling peer).
+                {
+                    auto cold_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                    auto cold_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                    *cold_fn = [cold_fn, cold_timer, ltc_bs, ltc_dl, ltc_cold_decided, ltc_cold_blocks,
+                                ltc_synced_since, ltc_stall_request, utxo_jump_from,
+                                chain = embedded_chain.get(), bcaster = embedded_broadcaster.get(),
+                                utxo = ltc_utxo_cache.get(), utxo_db = ltc_utxo_db.get(),
+                                pool = embedded_pool.get(), &ioc](boost::system::error_code ec) {
+                        if (ec) return; // cancelled (ioc stopped)
+                        cold_timer->expires_after(std::chrono::seconds(1));
+                        cold_timer->async_wait(*cold_fn);
+                        try {
+                            if (!chain || !bcaster || !utxo || !utxo_db)
+                                return;
+                            auto arm = [&](uint32_t from, uint32_t to, uint32_t jump_from) {
+                                ltc::coin::cold_start_arm(*ltc_bs, from, to);
+                                *utxo_jump_from = jump_from;
+                                ltc_dl->reset();
+                                const uint32_t asked = ltc_dl->refill(*ltc_bs);
+                                LOG_INFO << "[EMB-LTC] Bootstrap pipeline: " << ltc_bs->total << " blocks ["
+                                         << from << ".." << to << "] window=" << ltc_bs->window
+                                         << " requests=" << asked << " peers=" << bcaster->peer_count()
+                                         << " (one peer per block)";
+                                ltc_bs->start_stall_timer(ioc,
+                                    [ltc_stall_request](uint32_t h) { (*ltc_stall_request)(h); }, "EMB-LTC");
+                            };
+                            if (!*ltc_cold_decided) {
+                                // Synced and caught up (cold_start_ready).
+                                const auto now = std::chrono::steady_clock::now();
+                                if (!chain->is_synced()) {
+                                    *ltc_synced_since = {};
+                                    return;
+                                }
+                                if (*ltc_synced_since == std::chrono::steady_clock::time_point{})
+                                    *ltc_synced_since = now;
+                                const auto tip_e = chain->tip();
+                                const int64_t tip_age = tip_e
+                                    ? int64_t(std::time(nullptr)) - int64_t(tip_e->header.m_timestamp) : 0;
+                                const int64_t synced_for = std::chrono::duration_cast<std::chrono::seconds>(
+                                    now - *ltc_synced_since).count();
+                                if (!ltc::coin::cold_start_ready(true, tip_age, synced_for))
+                                    return;
+                                *ltc_cold_decided = true;
+                                if (ltc_bs->active) {
+                                    LOG_INFO << "[EMB-LTC] UTXO " << ltc_bs->phase << " running at h="
+                                             << ltc_bs->next_height << " — no cold start";
+                                    return;
+                                }
+                                const uint32_t best = utxo->get_best_height();
+                                const auto plan = ltc::coin::cold_start_plan(
+                                    ltc_cold_blocks, true, chain->height(), best);
+                                if (plan.action != ltc::coin::ColdStart::Action::Arm) {
+                                    LOG_INFO << "[EMB-LTC] UTXO warm restart: best=" << best
+                                             << " — no bootstrap needed";
+                                    return;
+                                }
+                                arm(plan.from, plan.to, plan.jump_from);
+                                return;
+                            }
+                            if (!ltc_bs->active || ltc_bs->phase != "Bootstrap")
+                                return;
+                            const uint32_t tip = chain->height();
+                            if (auto r = ltc::coin::cold_start_rearm(*ltc_bs, tip, ltc_cold_blocks)) {
+                                LOG_WARNING << "[EMB-LTC] Bootstrap at h=" << ltc_bs->next_height << " is "
+                                            << tip - ltc_bs->next_height << " blocks behind the tip h=" << tip
+                                            << ": arming it again at [" << r->first << ".." << r->second << "]";
+                                if (!utxo->get_best_block().IsNull()) {
+                                    if (!utxo->reanchor()) {
+                                        LOG_ERROR << "[EMB-LTC] UTXO wipe for the Bootstrap failed; set left at h="
+                                                  << utxo->get_best_height();
+                                        return;
+                                    }
+                                    if (pool && pool->utxo() == utxo)
+                                        pool->requarantine_all();
+                                }
+                                arm(r->first, r->second, 0);
+                                return;
+                            }
+                            ltc::coin::ordered_extend(*ltc_bs, tip);
+                            ltc_dl->tick(*ltc_bs);
+                        } catch (const std::exception& e) {
+                            LOG_WARNING << "[EMB-LTC] Cold start tick error: " << e.what();
+                        }
+                    };
+                    cold_timer->expires_after(std::chrono::seconds(1));
+                    cold_timer->async_wait(*cold_fn);
+                }
+
+                // MWEB fetch retry driver: 250 ms tick (same shared_ptr pattern).
+                if (ltc_mweb_fetch_retry) {
+                    auto mweb_fetch_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                    auto mweb_fetch_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                    *mweb_fetch_fn = [mweb_fetch_fn, mweb_fetch_timer, mweb_fetch_step](
+                                         boost::system::error_code ec) {
+                        if (ec) return; // cancelled (ioc stopped)
+                        mweb_fetch_timer->expires_after(std::chrono::milliseconds(250));
+                        mweb_fetch_timer->async_wait(*mweb_fetch_fn);
+                        try {
+                            (*mweb_fetch_step)();
+                        } catch (const std::exception& e) {
+                            LOG_WARNING << "[EMB-LTC] MWEB fetch driver error: " << e.what();
+                        }
+                    };
+                    mweb_fetch_timer->expires_after(std::chrono::seconds(1));
+                    mweb_fetch_timer->async_wait(*mweb_fetch_fn);
+                    LOG_INFO << "[EMB-LTC] MWEB fetch retry driver started (250ms tick)";
+                }
 
                 // Periodic mempool cleanup: evict expired txs every 5 minutes.
                 auto mempool_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
@@ -2811,6 +5462,31 @@ int main(int argc, char* argv[]) {
 
             // Set testnet flag for runtime constant selection (SHARE_PERIOD, CHAIN_LENGTH, etc.)
             ltc::PoolConfig::is_testnet = settings->m_testnet;
+
+            // Share version 3601 flag day: compiled, except on testnet or a
+            // private chain (every node of a network must use the same time).
+            if (v3601_activation_time) {
+                if (!settings->m_testnet && network_id == 0) {
+                    const std::string msg = "v3601_activation_time (--v3601-activation-time or the settings "
+                                            "file) is for testnet or a private --network-id chain only: on "
+                                            "mainnet every node uses the compiled flag day";
+                    LOG_ERROR << msg;
+                    std::cerr << "c2pool: " << msg << std::endl;
+                    return 1;
+                }
+                if (*v3601_activation_time > 0xFFFFFFFFull) {
+                    LOG_ERROR << "v3601_activation_time " << *v3601_activation_time << " is not a 32-bit unix time";
+                    return 1;
+                }
+                ltc::PoolConfig::v3601_activation_time_override = static_cast<uint32_t>(*v3601_activation_time);
+            }
+            if (ltc::PoolConfig::v3601_activation_time() == 0xFFFFFFFFu)
+                LOG_INFO << "[Sharechain] share version 3601 flag day: not scheduled";
+            else
+                LOG_INFO << "[Sharechain] share version 3601 flag day: " << ltc::PoolConfig::v3601_activation_time()
+                         << (v3601_activation_time ? " (v3601_activation_time)" : " (compiled)")
+                         << "; peers below protocol " << ltc::PoolConfig::V3601_PROTOCOL_VERSION
+                         << " are disconnected from then on";
 
             // Private chain: override IDENTIFIER and PREFIX before any P2P or share ops
             if (network_id != 0) {
@@ -2853,6 +5529,7 @@ int main(int argc, char* argv[]) {
                 p2p_node = std::make_shared<ltc::Node>(&ioc, ltc_p2p_config.get());
                 p2p_node->set_lifetime(p2p_node);
                 assert(p2p_node->lifetime_armed() && "LTC sharechain node dial/accept lifetime failed to arm");
+                shutdown_join_compute = [node = p2p_node](std::chrono::milliseconds d) { return node->stop_compute(d); };
             } // P2P node creation
             if (p2p_node) {
 #ifdef C2POOL_VERSION
@@ -2898,6 +5575,12 @@ int main(int argc, char* argv[]) {
                 assert(coin_p2p->lifetime_armed() && "LTC parent-coin P2P dial lifetime failed to arm");
                 coin_p2p->connect(NetService(p2p_host, static_cast<uint16_t>(coind_p2p_port)));
                 LOG_INFO << "Parent coin P2P broadcaster connecting to " << p2p_host << ":" << coind_p2p_port;
+                // A new block the daemon's P2P link announces refreshes the
+                // template at once (besides the 2 s getblocktemplate poll and
+                // the sharechain peers' bestblock).
+                coin_node.new_block.subscribe([&web_server](const uint256& block_hash) {
+                    web_server.refresh_on_parent_block(block_hash);
+                });
             }
 
             // Phase 1c: Whale departure detector (needs to be visible to ref_hash lambda)
@@ -2940,6 +5623,26 @@ int main(int argc, char* argv[]) {
                             return 0; // RPC error or not found — safe default
                         });
                 }
+
+                // Head scoring credits a block-solution share only when its
+                // header bits are the network target for its parent block, as
+                // the embedded LTC header chain computes it (Litecoin retarget
+                // over a complete window on our best chain), and that parent is
+                // at most BLOCK_CREDIT_MAX_PARENT_DEPTH below our tip. Without an
+                // embedded header chain (--no-embedded-ltc: litecoind RPC) the
+                // oracle stays empty: no block-solution credit.
+                if (embedded_ltc) {
+                    std::lock_guard<std::mutex> lk(block_bits_oracle.oracle->m);
+                    block_bits_oracle.oracle->hc = embedded_chain.get();
+                }
+                p2p_node->tracker().m_expected_block_bits =
+                    [oracle = block_bits_oracle.oracle](const uint256& prev_block, int64_t block_time)
+                        -> std::optional<uint32_t> {
+                        std::lock_guard<std::mutex> lk(oracle->m);
+                        if (!oracle->hc) return std::nullopt;
+                        return oracle->hc->expected_bits_after(prev_block, block_time,
+                                                               ltc::BLOCK_CREDIT_MAX_PARENT_DEPTH);
+                    };
 
                 // Begin actively connecting to outbound peers from bootstrap list / addr store
                 p2p_node->start_outbound_connections();
@@ -3161,7 +5864,7 @@ int main(int argc, char* argv[]) {
                 // up in the header chain — this gives the ACTUAL block height, not the
                 // live template height (which changes rapidly during sync).
                 uint256 block_hash = Hash(ParseHex(header_hex.substr(0, 160)));
-                uint64_t height = 0;
+                uint64_t chain_height = 0;
                 {
                     // prev_block is at bytes 4..36 of the 80-byte header (LE uint256)
                     auto hdr_bytes = ParseHex(header_hex.substr(0, 160));
@@ -3171,36 +5874,65 @@ int main(int argc, char* argv[]) {
                         if (embedded_chain_ptr) {
                             auto entry = embedded_chain_ptr->get_header(prev_block);
                             if (entry.has_value())
-                                height = entry->height + 1;
+                                chain_height = entry->height + 1;
                         }
                     }
-                    // Fallback to template height if header chain lookup fails
-                    if (height == 0) {
-                        auto tmpl = web_server.get_mining_interface()->get_current_work_template();
-                        if (!tmpl.is_null() && tmpl.contains("height"))
-                            height = tmpl["height"].get<uint64_t>();
-                    }
                 }
-                // Capture enriched data for dashboard /recent_blocks
+                // The row every peer derives from the gossiped share
+                // (ltc::dashboard::row_from_share): the stratum submit that
+                // minted the share hands over its hash (== this block's hash),
+                // payout address, BIP34 height and committed coinbase value.
+                // The sharechain BEST share was recorded here before -- the
+                // winner's PARENT, the new share not being best yet -- and the
+                // node's own --address as the miner ("" on a node without one).
                 auto* mi = web_server.get_mining_interface();
-                double net_diff = mi->get_network_difficulty();
-                double pool_hr = mi->get_local_hashrate();
-                uint64_t block_subsidy = 0;
-                {
+                auto row = ltc::dashboard::row_from_submit(
+                    block_hash, hdr.m_timestamp, chain_height,
+                    core::MiningInterface::found_block_submit_context(), is_testnet);
+                // The header chain's prev + 1 or the share's BIP34 push: the
+                // block's own height (the template's below is not).
+                const bool height_from_block = row.height != 0;
+                if (row.height == 0) {
+                    // Last resort: the live template (it may build on a newer tip).
+                    auto tmpl = mi->get_current_work_template();
+                    if (!tmpl.is_null() && tmpl.contains("height"))
+                        row.height = tmpl["height"].get<uint64_t>();
+                }
+                // No stratum context (a JSON-RPC submitblock from a GBT miner):
+                // the block pays this node's template, i.e. its own address.
+                if (row.miner.empty())
+                    row.miner = mi->get_payout_address();
+                if (row.subsidy == 0) {
                     auto tmpl = mi->get_current_work_template();
                     if (!tmpl.is_null() && tmpl.contains("coinbasevalue"))
-                        block_subsidy = tmpl["coinbasevalue"].get<uint64_t>();
+                        row.subsidy = tmpl["coinbasevalue"].get<uint64_t>();
                 }
-                std::string miner_addr = mi->get_payout_address();
-                std::string share_h;
-                if (auto fn = mi->get_best_share_hash_fn())
-                    share_h = fn().GetHex();
+                const uint64_t height = row.height;
+                // The block's own difficulty: the bits of the header it was
+                // found with (the live reading only if those are absent).
+                row.network_difficulty = ltc::dashboard::difficulty_from_bits(hdr.m_bits);
+                // Pool hashrate 0 -> record_found_block reads the sharechain
+                // pool estimator, the rate a peer records the same block with
+                // (this node's own stratum rate gave the finder and its peers
+                // luck values ~300x apart). No sharechain: the local rate.
                 mi->record_found_block(
-                    height, block_hash, 0, is_testnet ? "tLTC" : "LTC",
-                    miner_addr, share_h, net_diff, 0, pool_hr, block_subsidy);
-                // Schedule async verification at +10s, +30s, +120s
-                if (stale_info == 0)
-                    web_server.get_mining_interface()->schedule_block_verification(block_hash.GetHex());
+                    height, block_hash, row.timestamp, row.chain,
+                    row.miner, row.share_hash,
+                    ltc::dashboard::network_difficulty_at_find(
+                        row.network_difficulty, mi->get_network_difficulty()),
+                    row.share_difficulty,
+                    /*pool_hashrate=*/p2p_node ? 0.0 : mi->get_local_hashrate(),
+                    row.subsidy,
+                    // Local dispatch: THIS node built the template and submitted
+                    // the block. Authorship only climbs, so the sharechain hook
+                    // (sharechain_peer, when the winning share verifies here)
+                    // can never downgrade it.
+                    core::MiningInterface::BlockAuthorship::this_node,
+                    height_from_block);
+                // Verify every found block against the best chain, a stale
+                // or refused one too: it is orphaned once the chain is 6 deep
+                // from its height, never left pending.
+                web_server.get_mining_interface()->schedule_block_verification(block_hash.GetHex());
 
                 const char* stale_str = (stale_info == 253) ? " [ORPHAN — stale prev]"
                                       : (stale_info == 254) ? " [DOA — daemon rejected]"
@@ -3380,8 +6112,16 @@ int main(int argc, char* argv[]) {
             // V35's gentx_before_refhash expects DONATION_SCRIPT (67 bytes),
             // causing p2pool to reject the share as PoW-invalid.
             {
-                auto [initial_ver, initial_desired] = auto_ratchet->get_share_version(
-                    p2p_node->tracker(), uint256());
+                // --solo / --custodial run no sharechain (no p2p_node): the
+                // V36 donation, as before the ratchet read (p2p_node->tracker()
+                // on a null node crashed them at startup).
+                int64_t initial_ver = 36;
+                if (p2p_node) {
+                    auto [ver, desired] = auto_ratchet->get_share_version(p2p_node->tracker(), uint256());
+                    initial_ver = ver;
+                }
+                // Past the 3601 flag day the version is 3601, not the ratchet's.
+                initial_ver = ltc::flag_day_share_version(initial_ver, static_cast<uint32_t>(std::time(nullptr)));
                 auto donation_script = ltc::PoolConfig::get_donation_script(initial_ver);
                 web_server.get_mining_interface()->set_donation_script(donation_script);
                 web_server.get_mining_interface()->set_cached_share_version(initial_ver);
@@ -3394,6 +6134,7 @@ int main(int argc, char* argv[]) {
             if (!operator_message_blob_hex.empty()) {
                 if (operator_message_blob_hex.size() % 2 != 0) {
                     LOG_ERROR << "--message-blob-hex must have even length";
+                    ordered_shutdown();
                     return 1;
                 }
                 std::vector<unsigned char> blob;
@@ -3401,11 +6142,13 @@ int main(int argc, char* argv[]) {
                     blob = ParseHex(operator_message_blob_hex);
                 } catch (const std::exception& e) {
                     LOG_ERROR << "Invalid --message-blob-hex: " << e.what();
+                    ordered_shutdown();
                     return 1;
                 }
                 auto err = ltc::validate_message_data(blob);
                 if (!err.empty()) {
                     LOG_ERROR << "Rejected --message-blob-hex: " << err;
+                    ordered_shutdown();
                     return 1;
                 }
                 web_server.get_mining_interface()->set_operator_message_blob(blob);
@@ -3435,6 +6178,7 @@ int main(int argc, char* argv[]) {
                     LOG_ERROR << "--coinbase-text too long: " << coinbase_text.size()
                               << " bytes (max " << max_len << " with"
                               << (has_mm ? "" : "out") << " merged mining)";
+                    ordered_shutdown();
                     return 1;
                 }
                 web_server.get_mining_interface()->set_coinbase_text(coinbase_text);
@@ -3642,7 +6386,9 @@ int main(int argc, char* argv[]) {
                     }
                     return rh;
                 };
-                uint256 verified_best_stat = p2p_node->best_share_hash();
+                // The guard above holds the tracker lock: elect under it
+                // (best_share_hash() would take the shared lock again).
+                uint256 verified_best_stat = p2p_node->best_share_hash(guard);
                 sharechain::PoolRateHead stat_vhead;
                 bool stat_vpresent = false;
                 if (!verified_best_stat.IsNull() && chain.contains(verified_best_stat)) {
@@ -3692,6 +6438,10 @@ int main(int argc, char* argv[]) {
                 int v36_contiguous_from_tip = 0;
                 bool contiguous = true;
                 int full_walk = std::min(chain_ht, chain_len);
+                // Window share-target difficulties for the Best Share card's
+                // median row (p2pool web.py best_share median_pct).
+                std::vector<double> window_diffs;
+                window_diffs.reserve(static_cast<size_t>(std::max(full_walk, 0)));
                 {
                     uint256 pos = best;
                     for (int i = 0; i < full_walk && !pos.IsNull(); ++i) {
@@ -3700,6 +6450,8 @@ int main(int argc, char* argv[]) {
                         try {
                             auto& cd = chain.get(pos);
                             cd.share.invoke([&](auto* s) {
+                                window_diffs.push_back(chain::target_to_difficulty(
+                                    chain::bits_to_target(s->m_bits)));
                                 if (static_cast<int>(s->m_desired_version) >= 36) {
                                     deepest_v36_pos = i + 1;
                                     if (contiguous) v36_contiguous_from_tip = i + 1;
@@ -3711,6 +6463,8 @@ int main(int argc, char* argv[]) {
                         } catch (...) { break; }
                     }
                 }
+                result["median_difficulty"] =
+                    core::MiningInterface::median_share_difficulty(std::move(window_diffs));
                 result["deepest_v36_position"] = deepest_v36_pos;
                 result["v36_contiguous_from_tip"] = v36_contiguous_from_tip;
 
@@ -4145,13 +6899,24 @@ int main(int argc, char* argv[]) {
 
                 // LTC found blocks — use is_block_solution flag (above), but also keep
                 // share hashes from persistence for blocks found before restart
+                // `blocks` keeps the 16-hex short hashes (display, older
+                // dashboards); `block_hashes` the full ones of the blocks whose
+                // shares are in this window (core::found_block_hashes_in), which
+                // the explorer matches a share's full hash H against.
                 nlohmann::json blocks_arr = nlohmann::json::array();
+                std::vector<std::string> found_full;
                 if (mi) {
                     for (const auto& fb : mi->get_found_blocks()) {
-                        if (!fb.share_hash.empty())
-                            blocks_arr.push_back(fb.share_hash.substr(0, 16));
+                        // found_block_share_hash: a pre-fix finder row names
+                        // the winner's PARENT share; it marks nothing.
+                        const std::string sh = mi->found_block_share_hash(fb);
+                        if (!sh.empty()) {
+                            blocks_arr.push_back(sh.substr(0, 16));
+                            found_full.push_back(sh);
+                        }
                     }
                 }
+                nlohmann::json block_hashes_arr = core::found_block_hashes_in(shares_arr, found_full);
 
                 // DOGE discovered blocks — keyed by parent (LTC) block hash.
                 // doge_arr keeps the legacy 16-char marker strings; doge_detail
@@ -4172,6 +6937,7 @@ int main(int argc, char* argv[]) {
                 result["shares"] = std::move(shares_arr);
                 result["heads"] = std::move(heads_arr);
                 result["blocks"] = std::move(blocks_arr);
+                result["block_hashes"] = std::move(block_hashes_arr);
                 result["doge_blocks"] = std::move(doge_arr);
                 result["doge_blocks_detail"] = std::move(doge_detail);
                 result["total"] = static_cast<int>(chain.size());
@@ -4325,10 +7091,19 @@ int main(int argc, char* argv[]) {
                     heads_arr.push_back(hh.GetHex().substr(0, 16));
 
                 nlohmann::json blocks_arr = nlohmann::json::array();
+                std::vector<std::string> found_full;
                 if (mi) {
-                    for (const auto& fb : mi->get_found_blocks())
-                        if (!fb.share_hash.empty()) blocks_arr.push_back(fb.share_hash.substr(0, 16));
+                    for (const auto& fb : mi->get_found_blocks()) {
+                        const std::string sh = mi->found_block_share_hash(fb);
+                        if (!sh.empty()) {
+                            blocks_arr.push_back(sh.substr(0, 16));
+                            found_full.push_back(sh);
+                        }
+                    }
                 }
+                // Only the found blocks among this delta's new shares; omitted
+                // when there are none (the client accumulates them).
+                nlohmann::json block_hashes_arr = core::found_block_hashes_in(shares_arr, found_full);
                 nlohmann::json doge_arr = nlohmann::json::array();
                 nlohmann::json doge_detail = nlohmann::json::array();
                 if (mi) {
@@ -4344,6 +7119,8 @@ int main(int argc, char* argv[]) {
                 result["tip"] = best.IsNull() ? "" : best.GetHex().substr(0, 16);
                 result["heads"] = std::move(heads_arr);
                 result["blocks"] = std::move(blocks_arr);
+                if (!block_hashes_arr.empty())
+                    result["block_hashes"] = std::move(block_hashes_arr);
                 result["doge_blocks"] = std::move(doge_arr);
                 result["doge_blocks_detail"] = std::move(doge_detail);
 
@@ -4408,7 +7185,12 @@ int main(int argc, char* argv[]) {
                         }
                     }
                     if (is_ltc_block) {
+                        // The LTC row only: a merged (DOGE) row names this
+                        // share as its share too, and sorts first (higher
+                        // height), so the finder answered the DOGE height and
+                        // confirmations here.
                         for (const auto& fb : mi->get_found_blocks()) {
+                            if (!mi->is_primary_found_block(fb)) continue;
                             if (fb.hash == hash.GetHex() ||
                                 (!fb.share_hash.empty() && fb.share_hash == hash.GetHex())) {
                                 result["ltc_block_height"] = fb.height;
@@ -4461,17 +7243,43 @@ int main(int argc, char* argv[]) {
                     sd["min_difficulty"] = max_target_diff;
                     result["share_data"] = sd;
 
-                    // Block header
+                    // Block header. gentx hash and merkle root are derived
+                    // from the share itself, exactly as share_check.hpp does
+                    // (derive_gentx_hash + check_merkle_link over the txid
+                    // merkle link). Read-only, no tracker mutation. On a
+                    // derivation failure the fields are null with a reason,
+                    // never a fake empty string (#1142 item 3).
+                    nlohmann::json gentx_hash_j = nullptr;
+                    nlohmann::json merkle_root_j = nullptr;
+                    std::string forensics_err;
+                    try {
+                        using ShareT = std::remove_cvref_t<decltype(*obj)>;
+                        uint256 gentx_hash = ltc::derive_gentx_hash(*obj, p2p_node->coin_params());
+                        gentx_hash_j = gentx_hash.GetHex();
+                        uint256 merkle_root = ltc::check_merkle_link(gentx_hash, obj->m_merkle_link);
+                        if constexpr (ShareT::version >= ltc::SEGWIT_ACTIVATION_VERSION) {
+                            if constexpr (requires { obj->m_segwit_data; }) {
+                                if (obj->m_segwit_data.has_value())
+                                    merkle_root = ltc::check_merkle_link(
+                                        gentx_hash, obj->m_segwit_data->m_txid_merkle_link);
+                            }
+                        }
+                        merkle_root_j = merkle_root.GetHex();
+                    } catch (const std::exception& e) {
+                        forensics_err = e.what();
+                    }
                     auto& hdr = obj->m_min_header;
                     nlohmann::json hdr_j;
                     hdr_j["version"] = hdr.m_version;
                     hdr_j["previous_block"] = hdr.m_previous_block.GetHex();
-                    hdr_j["merkle_root"] = "";
+                    hdr_j["merkle_root"] = merkle_root_j;
                     hdr_j["timestamp"] = hdr.m_timestamp;
                     hdr_j["target"] = hdr.m_bits;
                     hdr_j["nonce"] = hdr.m_nonce;
                     nlohmann::json gentx_j;
-                    gentx_j["hash"] = "";
+                    gentx_j["hash"] = gentx_hash_j;
+                    if (!forensics_err.empty())
+                        gentx_j["derive_error"] = forensics_err;
                     gentx_j["coinbase"] = HexStr(obj->m_coinbase.m_data);
                     gentx_j["value"] = static_cast<double>(obj->m_subsidy) / 1e8;
                     gentx_j["last_txout_nonce"] = obj->m_last_txout_nonce;
@@ -4479,12 +7287,24 @@ int main(int argc, char* argv[]) {
                     block_j["hash"] = hash.GetHex();
                     block_j["header"] = hdr_j;
                     block_j["gentx"] = gentx_j;
-                    block_j["other_transaction_hashes"] = nlohmann::json::array();
+                    // V34+ shares carry no transaction list (only the merkle
+                    // link), so the honest value is null + a label, not [].
+                    block_j["other_transaction_hashes"] = nullptr;
+                    block_j["other_transaction_hashes_note"] =
+                        "not carried by v34+ shares (merkle link only)";
                     result["block"] = block_j;
 
                     // Children (shares whose parent is this hash)
+                    // Children: shares whose prev_hash is this share, from the
+                    // tracker reverse index (p2pool tracker.reverse parity).
                     nlohmann::json children_arr = nlohmann::json::array();
-                    // (would need reverse index — skip for now)
+                    {
+                        const auto& rev = chain.get_reverse();
+                        auto it = rev.find(hash);
+                        if (it != rev.end())
+                            for (const auto& child : it->second)
+                                children_arr.push_back(child.GetHex());
+                    }
                     result["children"] = children_arr;
 
                     // V36 metadata
@@ -4526,31 +7346,38 @@ int main(int argc, char* argv[]) {
                 if (!chain.contains(share_hash)) return;
 
                 chain.get(share_hash).share.invoke([&](auto* s) {
-                    uint64_t height = s->m_absheight;
-                    uint256 block_hash = s->m_hash;  // share hash = block header hash
-                    double net_diff = mi->get_network_difficulty();
-                    double share_diff = chain::target_to_difficulty(chain::bits_to_target(s->m_bits));
-                    double pool_hr = mi->get_local_hashrate();
-
-                    std::string miner_addr;
-                    if constexpr (requires { s->m_address; })
-                        miner_addr = HexStr(s->m_address.m_data);
-                    else if constexpr (requires { s->m_pubkey_hash; })
-                        miner_addr = s->m_pubkey_hash.GetHex();
+                    // The finder records the same block from its stratum
+                    // submit (row_from_submit); both rows come from the share's
+                    // own fields, so every node shows the same facts. This site
+                    // recorded the sharechain ABSHEIGHT as the block height and
+                    // the raw pubkey-hash hex (byte-reversed) as the miner.
+                    const auto row = ltc::dashboard::row_from_share(share_hash, *s, is_testnet);
+                    const uint256& block_hash = row.block_hash;  // share hash = block header hash
 
                     LOG_INFO << "GOT BLOCK FROM PEER! share=" << share_hash.GetHex().substr(0,16)
-                             << " miner=" << miner_addr.substr(0,16)
-                             << " height=" << height;
+                             << " miner=" << row.miner
+                             << " height=" << row.height
+                             << " (share absheight " << s->m_absheight << ")";
 
                     // sharechain_peer: this hook fires for ANY verified share
                     // meeting the block target. For our own find the submit
                     // path records this_node and authorship only climbs, so
                     // labelling peer here can never downgrade a local record.
+                    // Pool hashrate 0 -> the sharechain pool estimator, the
+                    // same rate the finder records with.
+                    // The block's own difficulty: the share's header is
+                    // the block's, so its bits are exact even for a block
+                    // recorded long after it was found.
                     mi->record_found_block(
-                        height, block_hash, s->m_min_header.m_timestamp,
-                        is_testnet ? "tLTC" : "LTC",
-                        miner_addr, share_hash.GetHex(), net_diff, share_diff, pool_hr, 0,
-                        core::MiningInterface::BlockAuthorship::sharechain_peer);
+                        row.height, block_hash, row.timestamp, row.chain,
+                        row.miner, row.share_hash,
+                        ltc::dashboard::network_difficulty_at_find(
+                            row.network_difficulty, mi->get_network_difficulty()),
+                        row.share_difficulty, /*pool_hashrate=*/0.0, row.subsidy,
+                        core::MiningInterface::BlockAuthorship::sharechain_peer,
+                        // BIP34 off the share's coinbase: it corrects a
+                        // pre-fix row stored at the share absheight.
+                        /*height_from_block=*/row.height != 0);
                     // coinbase_txid = the gentx hash the share commits to.
                     // tx_count stays null: v34+ shares carry no tx list.
                     try {
@@ -4564,14 +7391,16 @@ int main(int argc, char* argv[]) {
                 });
             };
 
-            // Wire share difficulty tracking for best share dashboard display.
-            // Every verified share reports its difficulty — both LTC and DOGE use
-            // the same share difficulty (scrypt PoW), just compared against different
-            // network targets for the percentage display.
+            // Every verified share (any pool miner, incl. startup re-verify)
+            // reports its share TARGET difficulty: feed the per-miner hashrate
+            // ring + share stats only. The Best Share card is fed by local
+            // stratum pseudoshares with their achieved scrypt difficulty
+            // (MiningInterface::record_best_pseudoshare, p2pool work.py:4132/
+            // 4182); a peer's share target is not a "best share" of this node.
             p2p_node->tracker().m_on_share_difficulty = [&web_server](double diff, const std::string& miner) {
                 auto mi = web_server.get_mining_interface();
-                mi->record_share_difficulty(diff, miner);
-                mi->record_merged_share_difficulty(diff, miner);
+                mi->record_share_difficulty(diff, miner, /*share_hash=*/"",
+                                            /*update_best=*/false);
             };
 
             // Wire merged block detection for peer shares.
@@ -4644,6 +7473,17 @@ int main(int argc, char* argv[]) {
                             blk.accepted = true;
                             blk.coinbase_value = entry.m_coinbase_value;
                             blk.miner = miner_addr;
+                            // The aux chain's own difficulty, off the aux
+                            // header's bits (display: the block's luck).
+                            blk.difficulty = chain::target_to_difficulty(target);
+                            // The pool rate at find (display: the block's
+                            // pool_hashrate_at_find and single-sample luck):
+                            // the live estimator for a share relayed as it
+                            // is found, none for one the startup scan of the
+                            // share chain meets long after.
+                            blk.pool_hashrate = mi->gross_pool_hashrate_at(
+                                static_cast<double>(share_ts),
+                                static_cast<double>(std::time(nullptr)));
                             // Get real LTC block height from header chain
                             if (ltc_header_chain) {
                                 auto ltc_entry = ltc_header_chain->get_header(share_hash);
@@ -4662,6 +7502,9 @@ int main(int argc, char* argv[]) {
                                 rec.accepted = blk.accepted; rec.coinbase_value = blk.coinbase_value;
                                 rec.is_local = blk.is_local; rec.parent_height = blk.parent_height;
                                 rec.miner = blk.miner;
+                                rec.difficulty = blk.difficulty;
+                                // A held rate is kept (MergedBlockStore::store).
+                                rec.pool_hashrate = blk.pool_hashrate;
                                 ms->store(rec);
                             }
                         }
@@ -4751,11 +7594,25 @@ int main(int argc, char* argv[]) {
                     const uint256& best_hash, const uint256& block_target,
                     uint64_t subsidy, const std::vector<unsigned char>& /*donation_script*/)
                     -> std::map<std::vector<unsigned char>, double> {
+                // An empty sharechain: no split here; refresh_work and the
+                // stratum jobs apply p2pool's genesis rule (the whole subsidy
+                // to the donation script).
+                if (best_hash.IsNull()) return {};
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return {};
 
                 auto [share_version, desired_ver] = auto_ratchet->get_share_version(
                     *guard, best_hash);
+                // Past the 3601 flag day the jobs build 3601 shares (V36
+                // PPLNS), whatever the ratchet says: the job timestamp is at
+                // least now and the tip's + 1 (ref_hash_fn decides it exactly).
+                {
+                    std::optional<uint32_t> tip_ts;
+                    if (!best_hash.IsNull() && guard->chain.contains(best_hash))
+                        guard->chain.get(best_hash).share.invoke([&](auto* tip) { tip_ts = tip->m_timestamp; });
+                    share_version = ltc::job_share_version(share_version, static_cast<uint32_t>(std::time(nullptr)),
+                                                           tip_ts);
+                }
                 // Update donation script + cached version so refresh_work() and
                 // build_connection_coinbase() use the correct one.
                 auto correct_donation = ltc::PoolConfig::get_donation_script(share_version);
@@ -4794,11 +7651,14 @@ int main(int argc, char* argv[]) {
                     const uint256& frozen_prev_share,
                     const std::vector<unsigned char>& coinbase_scriptSig,
                     const std::vector<unsigned char>& payout_script,
+                    const core::stratum::PayoutKey& rate_key,
                     uint64_t subsidy, uint32_t bits, uint32_t timestamp,
                     bool segwit_active, const std::string& witness_commitment_hex,
                     const uint256& witness_root,
                     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-                    const std::vector<uint256>& merkle_branches)
+                    const std::vector<uint256>& merkle_branches,
+                    const std::optional<uint16_t>& share_donation,
+                    const std::optional<double>& desired_share_difficulty)
                     -> core::MiningInterface::RefHashResult
                 {
                     auto guard = p2p_node->read_tracker();
@@ -4809,6 +7669,22 @@ int main(int argc, char* argv[]) {
                     // AutoRatchet: determine share version from network state
                     auto [share_version, desired_ver] = auto_ratchet->get_share_version(
                         *guard, frozen_prev_share);
+                    // The 3601 flag day: the version follows from this share's
+                    // timestamp (ntime clipped to the parent's + 1, as below),
+                    // not from the ratchet. 3601 shares vote as the ratchet
+                    // does (desired_version 36).
+                    {
+                        std::optional<uint32_t> parent_ts;
+                        if (!frozen_prev_share.IsNull() && guard->chain.contains(frozen_prev_share))
+                            guard->chain.get(frozen_prev_share).share.invoke([&](auto* prev) {
+                                parent_ts = prev->m_timestamp;
+                            });
+                        const int64_t v = ltc::job_share_version(share_version, timestamp, parent_ts);
+                        if (v != share_version) {
+                            share_version = v;
+                            desired_ver = std::max<int64_t>(desired_ver, 36);
+                        }
+                    }
                     {
                         static int rv_log = 0;
                         if (rv_log++ < 5 || rv_log % 100 == 0)
@@ -4825,87 +7701,58 @@ int main(int argc, char* argv[]) {
                     params.subsidy = subsidy;
                     // donation = round(65535 * percentage / 100)
                     // Matches p2pool: math.perfect_round(65535*self.donation_percentage/100)
-                    params.donation = static_cast<uint16_t>(std::round(65535.0 * dev_donation / 100.0));
+                    // A split job (decide_job_payout, --redistribute split)
+                    // carries its own: the share's donation, not added to it.
+                    params.donation = core::job_share_donation(share_donation, dev_donation);
                     params.desired_version = desired_ver;
 
-                    // Per-miner desired_target — matches p2pool work.py:2490-2505.
-                    // 1) Start with 2^256-1 (easiest possible)
-                    // 2) Cap to 1.67% of pool shares by local hashrate
-                    // 3) Dust threshold: if expected payout < DUST, use block-proportional target
-                    // Result: clips to [pre_target3/30, pre_target3] in compute_share_target.
-                    auto desired_target = uint256S("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-
-                    // Extract pubkey_hash from payout_script for hashrate lookup
-                    std::array<uint8_t, 20> miner_pubkey{};
-                    if (payout_script.size() == 25 && payout_script[0] == 0x76) {
-                        std::copy(payout_script.begin() + 3, payout_script.begin() + 23, miner_pubkey.begin());
-                    } else if (payout_script.size() == 23 && payout_script[0] == 0xa9) {
-                        std::copy(payout_script.begin() + 2, payout_script.begin() + 22, miner_pubkey.begin());
-                    } else if (payout_script.size() == 22 && payout_script[0] == 0x00) {
-                        std::copy(payout_script.begin() + 2, payout_script.begin() + 22, miner_pubkey.begin());
-                    }
-
-                    // p2pool work.py:2488-2505: per-miner desired_target computation
+                    // Per-miner desired_target (p2pool-merged-v36 work.py get_work
+                    // 3013-3028): Cap 1 (1.67% of pool shares) and Cap 2 (dust)
+                    // from the local rate of the miner the job is for, then
+                    // compute_share_target clips it into [pre_target3/30,
+                    // pre_target3]. The miner is rate_key (IWorkSource::
+                    // build_connection_coinbase_for): the stratum connection's
+                    // login key, NOT the key of payout_script, which
+                    // decide_job_payout replaces with the operator's on a
+                    // node-fee job. The operator's key has no
+                    // local rate: a fee job sized by it got the easiest share
+                    // target (pre_target3, 30x easier than its miner's at the
+                    // hard edge), its shares weighed 1/30 of their work and it
+                    // ended at its first, quick share, so the operator got a
+                    // fraction of the fee. A login "/N" replaces both caps
+                    // (get_work: desired_share_target from get_user_details),
+                    // the band clip unchanged.
                     LOG_TRACE << "[ref_hash_fn] getting local_addr_rates...";
                     auto local_addr_rates = web_server.get_local_addr_rates();
                     LOG_TRACE << "[ref_hash_fn] got " << local_addr_rates.size() << " addr rates";
-                    double local_hash_rate = 0.0;
-                    {
-                        auto rate_it = local_addr_rates.find(miner_pubkey);
-                        if (rate_it != local_addr_rates.end())
-                            local_hash_rate = rate_it->second;
-                    }
+                    const double local_hash_rate = ltc::stratum::job_local_hash_rate(local_addr_rates, rate_key);
 
-                    // Cap 1: limit to 1.67% of pool shares (work.py:2492-2495)
-                    // desired_target = min(desired_target,
-                    //   average_attempts_to_target(local_hash_rate * SHARE_PERIOD / 0.0167))
-                    if (local_hash_rate > 0.0) {
-                        double avg_attempts = local_hash_rate * ltc::PoolConfig::share_period() / 0.0167;
-                        if (avg_attempts > 1.0) {
-                            // #859: saturating narrowing (ltc::stratum helper) --
-                            // avoids UB / a "Division by zero" throw for avg >= 2^64.
-                            uint256 cap_target = ltc::stratum::average_attempts_to_target(avg_attempts);
-                            if (cap_target < desired_target)
-                                desired_target = cap_target;
-                        }
-                    }
-
-                    // Cap 2: dust threshold (work.py:2497-2505)
-                    // If expected payout per block < DUST_THRESHOLD, ease the target
-                    // so small miners still get meaningful payouts.
+                    ltc::stratum::JobTargetInputs target_in;
+                    target_in.local_hash_rate = local_hash_rate;
+                    target_in.share_period = ltc::PoolConfig::share_period();
+                    target_in.subsidy = subsidy;
+                    target_in.donation_percent = core::job_share_donation_pct(share_donation, dev_donation);
+                    target_in.dust_threshold = ltc::PoolConfig::dust_threshold();
+                    target_in.spread = ltc::PoolConfig::SPREAD;
+                    target_in.block_bits = bits;
+                    target_in.share_difficulty = desired_share_difficulty;
+                    // Cap 2's pool rate: over the last hour of shares at the
+                    // prev share, once the chain is that deep; whatever the
+                    // job's local rate (p2pool applies the dust rule at no
+                    // rate too: its expected payout, 0, is below DUST).
                     {
                         auto& trk = *guard;
                         if (!frozen_prev_share.IsNull() && trk.chain.contains(frozen_prev_share)) {
                             int32_t lookbehind = 3600 / ltc::PoolConfig::share_period();
                             auto height = trk.chain.get_acc_height(frozen_prev_share);
-                            if (height > lookbehind && local_hash_rate > 0.0) {
+                            if (height > lookbehind) {
                                 auto pool_aps = trk.get_pool_attempts_per_second(
                                     frozen_prev_share, lookbehind, /*min_work=*/false);
-                                double pool_aps_d = static_cast<double>(pool_aps.GetLow64());
-                                if (pool_aps_d > 0.0) {
-                                    double expected_payout = (local_hash_rate / pool_aps_d)
-                                        * subsidy * (1.0 - dev_donation / 100.0);
-                                    if (expected_payout < ltc::PoolConfig::dust_threshold()) {
-                                        // p2pool: average_attempts_to_target(
-                                        //   target_to_average_attempts(block_target) * SPREAD * DUST / subsidy)
-                                        uint256 block_target = chain::bits_to_target(bits);
-                                        uint288 block_aps = chain::target_to_average_attempts(block_target);
-                                        // Use double arithmetic to avoid uint288 overflow
-                                        double dust_avg = static_cast<double>(block_aps.GetLow64())
-                                            * ltc::PoolConfig::SPREAD
-                                            * ltc::PoolConfig::dust_threshold()
-                                            / static_cast<double>(subsidy);
-                                        if (dust_avg > 1.0) {
-                                            // #859 sibling: same saturating helper.
-                                            uint256 dust_target = ltc::stratum::average_attempts_to_target(dust_avg);
-                                            if (dust_target < desired_target)
-                                                desired_target = dust_target;
-                                        }
-                                    }
-                                }
+                                target_in.pool_aps = static_cast<double>(pool_aps.GetLow64());
                             }
                         }
                     }
+                    const uint256 desired_target = ltc::stratum::job_desired_share_target(target_in);
                     // With fork shares excluded from verified, best_share (= frozen_prev)
                     // is always the main chain head. CST walks the main chain directly.
                     LOG_TRACE << "[ref_hash_fn] calling compute_share_target...";
@@ -4933,6 +7780,9 @@ int main(int argc, char* argv[]) {
                                  << " max_bits=" << share_max_bits << std::dec
                                  << " share_diff=" << sd << " max_diff=" << md
                                  << " local_hr=" << local_hash_rate
+                                 << (desired_share_difficulty
+                                         ? " login_share_diff=" + std::to_string(*desired_share_difficulty)
+                                         : std::string())
                                  << " desired=" << desired_target.GetHex().substr(0, 16);
                     }
 
@@ -4994,62 +7844,8 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
-                    // Chain position from tracker
-                    LOG_TRACE << "[ref_hash_fn] looking up chain position...";
-                    auto& tracker = *guard;
-                    if (!params.prev_share.IsNull() && tracker.chain.contains(params.prev_share)) {
-                        // Timestamp: clip to at least previous_share.timestamp + 1 (matches Python)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            params.absheight = prev->m_absheight + 1;
-                            if (params.timestamp <= prev->m_timestamp)
-                                params.timestamp = prev->m_timestamp + 1;
-                        });
-
-                        // Recompute share target with the clipped timestamp
-                        // Must use same desired_target as the initial computation
-                        {
-                            auto [sm, sb] = tracker.compute_share_target(
-                                params.prev_share, params.timestamp, desired_target);
-                            params.max_bits = sm;
-                            params.bits = sb;
-                        }
-
-                        // abswork: prev_abswork + target_to_average_attempts(THIS share's bits)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            auto attempts = chain::target_to_average_attempts(
-                                chain::bits_to_target(params.bits));
-                            params.abswork = prev->m_abswork + uint128(attempts.GetLow64());
-                        });
-
-                        // far_share_hash: 99th ancestor (matches Python: get_nth_parent_hash(prev, 99))
-                        LOG_TRACE << "[ref_hash_fn] getting far_share (99th parent)...";
-                        {
-                            auto [prev_height, last] = tracker.chain.get_height_and_last(params.prev_share);
-                            if (prev_height < 99) {
-                                // Chain too short (cold-start, fragmented) — no 99th ancestor
-                                params.far_share_hash = uint256();
-                            } else {
-                                try {
-                                    params.far_share_hash = tracker.chain.get_nth_parent_key(params.prev_share, 99);
-                                } catch (const std::exception&) {
-                                    params.far_share_hash = uint256();
-                                }
-                            }
-                        }
-
-                        // Merged payout hash: deterministic V36 PPLNS commitment (V36 only).
-                        if (share_version >= 36) {
-                            LOG_TRACE << "[ref_hash_fn] computing merged_payout_hash...";
-                            params.merged_payout_hash = tracker.compute_merged_payout_hash(
-                                params.prev_share, chain::bits_to_target(bits));
-                            LOG_TRACE << "[ref_hash_fn] merged_payout_hash done";
-                        }
-                    } else {
-                        // Genesis: p2pool always does (0 + 1) for absheight, (0 + aps) for abswork
-                        params.absheight = 1;
-                        params.abswork = uint128(chain::target_to_average_attempts(
-                            chain::bits_to_target(params.bits)).GetLow64());
-                    }
+                    // Chain position from tracker (ref_hash_chain_position.hpp)
+                    ltc::ref_hash_chain_position(*guard, params, desired_target, bits, share_version);
 
                     LOG_TRACE << "[ref_hash_fn] chain position done, collecting MM coinbase info...";
                     // V36: Collect merged coinbase info from MM manager.
@@ -5244,7 +8040,9 @@ int main(int argc, char* argv[]) {
                         prev_share,
                         p.merkle_branches,
                         p.payout_script,
-                        static_cast<uint16_t>(std::round(65535.0 * dev_donation / 100.0)),  // donation from --give-author
+                        // The job's donation (a split job), else --give-author's:
+                        // the one its ref_hash committed to.
+                        core::job_share_donation(p.share_donation, dev_donation),
                         merged_addrs,
                         stale,
                         p.segwit_active,
@@ -5271,6 +8069,11 @@ int main(int argc, char* argv[]) {
                         ++s_pow_failed;
                         return uint256();  // share failed PoW or validation; don't broadcast
                     }
+                    // Into LevelDB like a received share (a restart then
+                    // reloads our own shares too).
+                    if (!p2p_node->persist_local_share(share_hash))
+                        LOG_DEBUG_POOL << "[Pool] local share " << share_hash.GetHex().substr(0, 16)
+                                       << " not stored (no LevelDB)";
                     ++s_created;
 
                     // Compute the GOT SHARE! prev-age WHILE we still hold the
@@ -5341,12 +8144,14 @@ int main(int argc, char* argv[]) {
 
             if (payout_address.empty()) {
                 LOG_ERROR << "--custodial requires --address (node operator payout address)";
+                ordered_shutdown();
                 return 1;
             }
 
             auto owner_script = core::address_to_script(payout_address);
             if (owner_script.empty()) {
                 LOG_ERROR << "--custodial: invalid --address: " << payout_address;
+                ordered_shutdown();
                 return 1;
             }
 
@@ -5389,52 +8194,21 @@ int main(int argc, char* argv[]) {
                     uint64_t subsidy, const std::vector<unsigned char>& donation_script)
                     -> std::map<std::vector<unsigned char>, double> {
 
-                std::map<std::vector<unsigned char>, double> result;
-
-                auto rates = web_server.get_local_addr_rates();
-                double total_rate = 0;
-                for (auto& [_, rate] : rates) total_rate += rate;
-
-                // Node owner fee
-                uint64_t owner_fee_amount = 0;
-                if (node_owner_fee > 0 && !payout_address.empty()) {
-                    owner_fee_amount = static_cast<uint64_t>(subsidy * node_owner_fee / 100.0);
-                    auto owner_script = core::address_to_script(payout_address);
-                    if (!owner_script.empty())
-                        result[owner_script] = static_cast<double>(owner_fee_amount);
+                // Each login's hashrate, paid to the login's own script
+                // (P2PKH, P2SH, P2WPKH, P2WSH, P2TR). By pubkey hash, a P2SH
+                // miner was paid P2PKH(<script hash>) and a P2WSH / P2TR one
+                // the zero key. A login with no script is not paid (the door
+                // refuses those).
+                ltc::SoloMinerRates miners;
+                for (auto& [login, rate] : web_server.get_local_user_rates()) {
+                    auto script = core::address_to_script(login);
+                    if (!script.empty() && rate > 0)
+                        miners.emplace_back(std::move(script), rate);
                 }
-
-                // Donation (dev_donation% or 1 satoshi marker when 0%)
-                uint64_t donation_amount = (dev_donation > 0)
-                    ? static_cast<uint64_t>(subsidy * dev_donation / 100.0)
-                    : 1;  // 1 satoshi marker
-                result[donation_script] += static_cast<double>(donation_amount);
-
-                uint64_t miner_pool = subsidy - owner_fee_amount - donation_amount;
-
-                if (total_rate > 0 && !rates.empty()) {
-                    // Proportional split by hashrate
-                    for (auto& [pubkey_hash, rate] : rates) {
-                        double fraction = rate / total_rate;
-                        uint64_t amount = static_cast<uint64_t>(miner_pool * fraction);
-                        if (amount == 0) continue;
-                        // Convert pubkey_hash to P2PKH script: OP_DUP OP_HASH160 <20> <hash> OP_EQUALVERIFY OP_CHECKSIG
-                        std::vector<unsigned char> script = {0x76, 0xa9, 0x14};
-                        script.insert(script.end(), pubkey_hash.begin(), pubkey_hash.end());
-                        script.push_back(0x88);
-                        script.push_back(0xac);
-                        result[script] += static_cast<double>(amount);
-                    }
-                } else {
-                    // No miners connected — all to payout address or donation
-                    if (!payout_address.empty()) {
-                        auto pa_script = core::address_to_script(payout_address);
-                        if (!pa_script.empty())
-                            result[pa_script] = static_cast<double>(miner_pool);
-                    } else {
-                        result[donation_script] += static_cast<double>(miner_pool);
-                    }
-                }
+                const auto owner_script = payout_address.empty()
+                    ? std::vector<unsigned char>{} : core::address_to_script(payout_address);
+                auto result = ltc::solo_payouts(subsidy, miners, owner_script, node_owner_fee,
+                                                donation_script, dev_donation);
                 return result;
             });
 
@@ -5467,6 +8241,40 @@ int main(int argc, char* argv[]) {
             // DOGE UTXO set for fee computation (no segwit/MWEB — simplified)
             std::unique_ptr<core::coin::UTXOViewDB>    doge_utxo_db;
             std::unique_ptr<core::coin::UTXOViewCache> doge_utxo_cache;
+            // The full DOGE UTXO set (from genesis, strictly connected), the
+            // hash schedule below the header checkpoint it is fetched by, and
+            // the thread pool its lane runs on. Declared after the sets: the
+            // pool is joined (destroyed) before them.
+            std::unique_ptr<core::coin::UTXOViewDB>    doge_full_db;
+            std::unique_ptr<core::coin::UTXOViewCache> doge_full_cache;
+            std::unique_ptr<doge::coin::HashSchedule>  doge_hash_schedule;
+            std::unique_ptr<doge::coin::HashScheduleSync> doge_sched_sync;
+            std::unique_ptr<doge::coin::RangeSync>        doge_range_sync;
+            std::shared_ptr<boost::asio::thread_pool>  doge_full_pool;
+            // Shared with the lanes' callbacks: whether the pool prices against
+            // the full set, which bodies the full lane asked for, whether its
+            // lane can run. The DB the explorer reads DOGE blocks from follows
+            // the set (doge::coin::UtxoFullState).
+            auto doge_full = std::make_shared<doge::coin::UtxoFullState>();
+            shutdown_stop_merged = [&merged_broadcasters, &mm_manager, doge_full]() {
+                for (auto& [chain_id, b] : merged_broadcasters)
+                    if (b)
+                        b->stop();
+                if (mm_manager)
+                    mm_manager->stop();
+                doge_full->stopping = true;
+            };
+            shutdown_join_lane = [&doge_full_pool](std::chrono::milliseconds d) {
+                return !doge_full_pool || core::stop_and_join_within(doge_full_pool, d);
+            };
+            shutdown_flush = [&doge_full_db, &p2p_node]() {
+                if (doge_full_db)
+                    LOG_INFO << "[EMB-DOGE] Full UTXO set at h=" << doge_full_db->get_best_height()
+                             << " on shutdown (a restart resumes there)";
+                if (p2p_node)
+                    p2p_node->shutdown();
+            };
+            ShutdownOnUnwind shutdown_guard_merged{ordered_shutdown};
 
             if (!merged_chain_specs.empty()) {
                 mm_manager = std::make_unique<c2pool::merged::MergedMiningManager>(ioc);
@@ -5489,25 +8297,74 @@ int main(int argc, char* argv[]) {
                     if (parts.size() >= 6) cfg.rpc_userpass = parts[4] + ":" + parts[5];
                     cfg.multiaddress = true;  // V36: canonical PPLNS coinbase for merged chains
 
-                    // Fallback payout address for createauxblock RPC.
-                    // Used when no per-miner address is available for a chain.
-                    // PPLNS payouts override this in multiaddress mode.
-                    if (cfg.symbol == "DOGE" && settings->m_testnet)
-                        cfg.aux_payout_address = "nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt";
-                    else if (cfg.symbol == "DOGE")
-                        cfg.aux_payout_address = "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr";
-                    else if (cfg.symbol == "PEP")
-                        cfg.aux_payout_address = "PSimbaxxxxxxxxxxxxxxxxxxxxUMbTDw";
-                    else if (cfg.symbol == "BELLS")
-                        cfg.aux_payout_address = solo_address;  // no well-known burn; use operator address
-                    else if (cfg.symbol == "LKY")
-                        cfg.aux_payout_address = solo_address;
-                    else if (cfg.symbol == "JKC")
-                        cfg.aux_payout_address = solo_address;
-                    else if (cfg.symbol == "SHIC")
-                        cfg.aux_payout_address = solo_address;
-                    else if (cfg.symbol == "DINGO")
-                        cfg.aux_payout_address = solo_address;
+                    // The address createauxblock gets: the operator's
+                    // (--merged-payout-address), else the built-in one (DOGE
+                    // only), checked against the chain's own address versions
+                    // (aux_chain_params.hpp): on mainnet exactly, on testnet
+                    // against its testnet and regtest ones, and against the
+                    // daemon's own network once it answers (check_payout_address).
+                    // The daemon refuses an address of another chain or network
+                    // (-8 / -5 "Invalid coinbase payout address"), so a chain
+                    // reached over RPC only is not registered without a valid one;
+                    // a chain with an embedded backend (DOGE, NMC, DGB), which
+                    // never calls createauxblock, keeps mining without its RPC
+                    // fallback. multiaddress mode: the PPLNS coinbase is c2pool's
+                    // own; this address is never paid.
+                    bool rpc_address_ok = false;
+                    std::string rpc_address_error;
+                    {
+                        std::string sym_up = cfg.symbol;
+                        for (auto& c : sym_up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                        const auto ov = merged_payout_addresses.find(sym_up);
+                        const auto pa = c2pool::merged::resolve_aux_payout_address(
+                            cfg.symbol,
+                            settings->m_testnet ? c2pool::merged::AuxNetwork::testnet
+                                                : c2pool::merged::AuxNetwork::mainnet,
+                            ov != merged_payout_addresses.end() ? ov->second : std::string());
+                        rpc_address_ok = pa.ok;
+                        rpc_address_error = pa.error;
+                        // A chain c2pool has no address parameters for (e.g. DGB as
+                        // an aux chain) and no configured address: as before, its
+                        // backends are kept and createauxblock gets no address.
+                        if (!pa.ok && pa.address.empty() && !c2pool::merged::find_aux_chain_params(cfg.symbol)) {
+                            rpc_address_ok = true;
+                            LOG_WARNING << "[MM:" << cfg.symbol << "] no address parameters for this chain and no "
+                                           "--merged-payout-address " << cfg.symbol << ":<address>: createauxblock "
+                                           "gets none (as before)";
+                        }
+                        if (pa.ok) {
+                            cfg.aux_payout_address = pa.address;
+                            cfg.check_payout_address = [sym = cfg.symbol, addr = pa.address](const std::string& chain) {
+                                return c2pool::merged::check_aux_address_on_chain(sym, chain, addr);
+                            };
+                            LOG_INFO << "[MM:" << cfg.symbol << "] createauxblock payout address " << pa.address
+                                     << " (" << pa.source << ")";
+                        } else if (!pa.address.empty()) {
+                            LOG_ERROR << "[MM:" << cfg.symbol << "] " << pa.error;
+                        }
+                        if (const auto* cp = c2pool::merged::find_aux_chain_params(cfg.symbol)) {
+                            const auto& v = settings->m_testnet ? cp->test : cp->main;
+                            if (!v.p2pkh.empty()) cfg.address_version = v.p2pkh.front();
+                            if (!v.p2sh.empty()) cfg.p2sh_version = v.p2sh.front();
+                        }
+                    }
+                    // A chain reached over RPC only, without a valid address: not mined.
+                    const auto refuse_rpc_only = [&]() {
+                        const std::string msg = "merged chain " + cfg.symbol + " (chain_id "
+                            + std::to_string(cfg.chain_id) + ") DISABLED: " + rpc_address_error;
+                        LOG_ERROR << "[MM:" << cfg.symbol << "] " << msg;
+                        std::cerr << "c2pool: " << msg << std::endl;
+                    };
+                    // An embedded chain without a valid address: no RPC fallback.
+                    const auto rpc_fallback_ok = [&]() {
+                        if (cfg.rpc_port == 0 || cfg.rpc_userpass.empty())
+                            return false;
+                        if (!rpc_address_ok)
+                            LOG_WARNING << "[MM:" << cfg.symbol << "] RPC fallback at " << cfg.rpc_host << ":"
+                                        << cfg.rpc_port << " NOT used (" << rpc_address_error
+                                        << "); the embedded backend keeps mining";
+                        return rpc_address_ok;
+                    };
 
                     // P2P port: explicit (7th field) or auto-detected from symbol
                     if (parts.size() >= 7 && !parts[6].empty()) {
@@ -5532,6 +8389,16 @@ int main(int argc, char* argv[]) {
                         cfg.p2p_port = static_cast<uint16_t>(doge_p2p_port);
                         LOG_INFO << "DOGE P2P port overridden via --doge-p2p-port: " << doge_p2p_port;
                     }
+                    // --no-embedded-doge: no DOGE networking of its own at all
+                    // (no header chain, no P2P peers, no DNS seeds), even with a
+                    // P2P port in the --merged spec: the daemon over RPC only.
+                    {
+                        const uint16_t port = c2pool::merged::merged_p2p_port(cfg.symbol, embedded_doge, cfg.p2p_port);
+                        if (port != cfg.p2p_port)
+                            LOG_INFO << "[MM:" << cfg.symbol << "] --no-embedded-doge: no DOGE P2P / DNS ("
+                                     << "the daemon at " << cfg.rpc_host << ":" << cfg.rpc_port << " over RPC only)";
+                        cfg.p2p_port = port;
+                    }
 
                     // Create DOGE HeaderChain when embedded OR P2P is available.
                     // Even in RPC-primary mode, the HeaderChain enables live header sync
@@ -5555,6 +8422,7 @@ int main(int argc, char* argv[]) {
                         std::string doge_db = (core::filesystem::config_path()
                             / doge_net_dir / "embedded_headers").string();
                         doge_chain = std::make_unique<doge::coin::HeaderChain>(*doge_params_ptr, doge_db);
+                        doge_chain->set_store_share(fd_plan.doge_headers);
                         {
                             bool doge_ok = false;
                             for (int attempt = 1; attempt <= 5; ++attempt) {
@@ -5563,60 +8431,116 @@ int main(int argc, char* argv[]) {
                                             << attempt << "/5) — retrying in 2s...";
                                 std::this_thread::sleep_for(std::chrono::seconds(2));
                                 doge_chain = std::make_unique<doge::coin::HeaderChain>(*doge_params_ptr, doge_db);
+                                doge_chain->set_store_share(fd_plan.doge_headers);
                             }
                             if (!doge_ok)
                                 LOG_WARNING << "DOGE HeaderChain LevelDB init failed after 5 attempts — in-memory only";
                         }
 
-                        // Apply DOGE checkpoint if provided
-                        if (!doge_header_checkpoint_str.empty()) {
-                            auto colon = doge_header_checkpoint_str.find(':');
-                            if (colon != std::string::npos) {
-                                uint32_t cp_h = static_cast<uint32_t>(std::stoul(
-                                    doge_header_checkpoint_str.substr(0, colon)));
-                                uint256 cp_hash;
-                                cp_hash.SetHex(doge_header_checkpoint_str.substr(colon + 1));
-                                if (!cp_hash.IsNull())
-                                    doge_chain->set_dynamic_checkpoint(cp_h, cp_hash);
-                            }
-                        }
-
-                        // Seed genesis if empty (same pattern as LTC genesis seeding).
-                        // Reference: dogecoin/src/chainparams.cpp CreateGenesisBlock()
-                        //   All networks: merkle_root=5b2a3f53..., version=1, bits=0x1e0ffff0
-                        //   Mainnet:       nTime=1386325540, nNonce=99943
-                        //   Testnet:       nTime=1391503289, nNonce=997879
-                        //   Testnet4alpha: nTime=1737907200, nNonce=1812121
-                        if (doge_chain->size() == 0) {
-                            ltc::coin::BlockHeaderType genesis;
-                            genesis.m_previous_block.SetNull();
-                            genesis.m_version = 1;
-                            genesis.m_merkle_root.SetHex("5b2a3f53f605d62c53e62932dac6925e3d74afa5a4b459745c36d42d0ed26a69");
-                            genesis.m_bits = 0x1e0ffff0;
-                            if (doge_testnet4alpha) {
-                                genesis.m_timestamp = 1737907200;
-                                genesis.m_nonce     = 1812121;
-                            } else if (settings->m_testnet) {
-                                genesis.m_timestamp = 1391503289;
-                                genesis.m_nonce     = 997879;
-                            } else {
-                                genesis.m_timestamp = 1386325540;
-                                genesis.m_nonce     = 99943;
-                            }
-                            if (doge_chain->add_header(genesis))
-                                LOG_INFO << "[DOGE] HeaderChain: genesis block seeded (height 0)";
-                            else
-                                LOG_WARNING << "[DOGE] HeaderChain: genesis seed rejected — wrong genesis hash?";
-                        } else {
-                            LOG_INFO << "DOGE HeaderChain: loaded " << doge_chain->size()
-                                     << " headers (height=" << doge_chain->height() << ")";
-                        }
+                        // The checkpoint applied (pinned; the root when above the
+                        // tip), then genesis when empty: the same start the tests
+                        // drive (doge::coin::start_doge_chain). init() above has
+                        // already re-rooted an older store format.
+                        doge::coin::start_doge_chain(*doge_chain, doge_header_checkpoint_str,
+                                                     doge::coin::doge_genesis_header(settings->m_testnet, doge_testnet4alpha));
 
                         if (!doge_pool)
                             doge_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
 
-                        // DOGE UTXO set (simplified — no segwit/MWEB)
-                        if (!doge_utxo_db) {
+                        // The full DOGE UTXO set, built from genesis and strictly
+                        // connected. Once it has reached the header tip (synced),
+                        // and at a start no more than a day's blocks behind it, it is
+                        // the set the pool prices against and the accrual set is not
+                        // opened; otherwise (building, a long downtime, a rebuild cut
+                        // short by a restart) the accrual set keeps pricing as before
+                        // while the full set catches up (dual DB), and the pool
+                        // switches when it completes.
+                        bool doge_full_live = false;
+                        if (doge_utxo_full && !doge_full_db) {
+                            const std::string full_path = !doge_utxo_full_dir.empty()
+                                ? doge_utxo_full_dir
+                                : (core::filesystem::config_path()
+                                   / (settings->m_testnet ? "dogecoin_testnet" : "dogecoin")
+                                   / "utxo_full_leveldb").string();
+                            // IBD tuning: the set is written once per block for millions
+                            // of blocks (defaults 4 MB / 8 MB / 1000). Its tables are read
+                            // with pread in 32 MB files (Core's chainstate size): through
+                            // mmap every page read stayed in RSS (809 MB of 2.5 GB at 14.6 M
+                            // coins, doge::coin::ProcessMemory); one fd per open table.
+                            // With pread every open table holds an fd: drawn from the
+                            // process's soft limit (raised at start) with the DOGE header
+                            // store's (doge::coin::StoreFds; VERIFY7 B3, VERIFY8 C2).
+                            core::LevelDBOptions full_opts;
+                            full_opts.write_buffer_size = 64 * 1024 * 1024;
+                            full_opts.block_cache_size = 128 * 1024 * 1024;
+                            // The share the node planned (FdPlan): pread, or mapped tables
+                            // under a tight fd limit.
+                            full_opts.max_open_files = fd_plan.doge_full.max_open_files;
+                            full_opts.max_file_size = 32 * 1024 * 1024;
+                            full_opts.mmap_reads = fd_plan.doge_full.mmap_reads;
+                            // malloc's thread arenas (813 MB of anonymous mappings there).
+                            doge::coin::ProcessMemory::limit_arenas();
+                            // A set another c2pool holds (the same --data-dir) is waited
+                            // for, 5 x 2 s (a restart overlapping the process it replaces);
+                            // still held, this node exits: without it the templates would
+                            // price against the accrual set for the whole run (VERIFY-LOCK
+                            // A3). Any other failure: the accrual set only, as before.
+                            auto open_full = [&]() {
+                                for (int attempt = 1;; ++attempt) {
+                                    doge_full_db = std::make_unique<core::coin::UTXOViewDB>(full_path, full_opts);
+                                    if (doge_full_db->open())
+                                        return true;
+                                    doge_full_db.reset();
+                                    core::LevelDBStore probe(full_path, full_opts);
+                                    const bool held = !probe.open() && probe.lock_held();
+                                    probe.close();
+                                    if (!held)
+                                        return false;
+                                    if (attempt >= 5) {
+                                        const std::string msg = "the DOGE full UTXO set " + full_path
+                                            + " is held by another c2pool; " + core::LevelDBStore::held_advice()
+                                            + ". Exiting";
+                                        LOG_ERROR << "[EMB-DOGE] " << msg;
+                                        std::cerr << "c2pool: " << msg << std::endl;
+                                        // _Exit, not exit: the PPLNS precompute thread and the
+                                        // header pool run; static destructors under them can
+                                        // turn status 1 into a crash (VERIFY8 C5).
+                                        std::_Exit(EXIT_FAILURE);
+                                    }
+                                    LOG_WARNING << "[EMB-DOGE] Full UTXO set at " << full_path
+                                                << " is held by another open (attempt " << attempt
+                                                << "/5): again in 2 s (if not, " << core::LevelDBStore::held_advice()
+                                                << ")";
+                                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                                }
+                            };
+                            if (open_full()) {
+                                doge_full_cache = std::make_unique<core::coin::UTXOViewCache>(doge_full_db.get());
+                                const auto full_ss = doge_full_db->get_sync_state();
+                                doge_full_live = doge::coin::UtxoFullState::start_live(
+                                    full_ss, doge_full_db->get_best_height(), doge_chain->height());
+                                LOG_INFO << "[EMB-DOGE] Full UTXO set at " << full_path << ": best_height="
+                                         << doge_full_db->get_best_height() << " anchor="
+                                         << (full_ss.tracked() ? std::to_string(full_ss.anchor_height) : std::string("none"))
+                                         << " synced=" << int(full_ss.synced) << " coins=" << full_ss.coins
+                                         << " header_height=" << doge_chain->height()
+                                         << (doge_full_live ? " — the templates price against it"
+                                                            : " — catching up; the accrual set prices meanwhile");
+                            } else {
+                                LOG_ERROR << "[EMB-DOGE] Full UTXO set DB failed to open at " << full_path
+                                          << " — accrual set only";
+                                doge_full_db.reset();
+                            }
+                        }
+                        if (doge_full_live) {
+                            doge_full->live.store(true);
+                            doge_pool->set_utxo(doge_full_cache.get());
+                            doge_utxo_ptr = doge_full_cache.get();  // wire SPV progress
+                            doge_full->explorer_db.store(doge_full_db.get());
+                        }
+
+                        // DOGE UTXO set (simplified — no segwit/MWEB): the accrual set
+                        if (!doge_utxo_db && !doge_full_live) {
                             auto utxo_path = (core::filesystem::config_path()
                                 / (settings->m_testnet ? "dogecoin_testnet" : "dogecoin")
                                 / "utxo_leveldb").string();
@@ -5636,6 +8560,7 @@ int main(int argc, char* argv[]) {
                                     doge_utxo_cache = std::make_unique<core::coin::UTXOViewCache>(doge_utxo_db.get());
                                     doge_utxo_ptr = doge_utxo_cache.get();  // wire SPV progress
                                     if (doge_pool) doge_pool->set_utxo(doge_utxo_cache.get());
+                                    doge_full->explorer_db.store(doge_utxo_db.get());
                                     LOG_INFO << "[EMB-DOGE] UTXO set opened: best_height=" << doge_utxo_db->get_best_height();
                                 } else {
                                     LOG_WARNING << "[EMB-DOGE] UTXO DB failed to open after 5 attempts — fees will be unknown";
@@ -5643,38 +8568,80 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
+                        // The hash schedule: the full set needs every body from
+                        // height 1, and a header chain rooted at a fast-start
+                        // checkpoint knows no hash below it.
+                        if (doge_full_cache && !doge_hash_schedule) {
+                            const uint32_t root = doge_chain->lowest_height();
+                            const auto root_entry = doge_chain->get_header_by_height(root);
+                            if (root == 0) {
+                                doge_full->schedule_ready.store(true);
+                            } else if (doge_chain->store() && root_entry) {
+                                doge_hash_schedule = std::make_unique<doge::coin::HashSchedule>(
+                                    *doge_chain->store(), root, root_entry->block_hash, doge_params_ptr->genesis_hash);
+                                doge_hash_schedule->load();
+                                // The anchored ranges (doge::coin::RangeSync): parallel and
+                                // exact below the checkpoint; the sequential sync is their
+                                // fallback (no anchors in this build, refused anchors) and
+                                // fetches the tail past anchors for an older checkpoint.
+                                if (!doge_hash_schedule->complete())
+                                    doge_range_sync = std::make_unique<doge::coin::RangeSync>(
+                                        *doge_hash_schedule, doge::coin::ScheduleAnchors::builtin());
+                                // A set already past the checkpoint needs no schedule to
+                                // run (a header DB reset under a synced set); the
+                                // schedule still resumes from its frontier, for a rebuild.
+                                doge_full->schedule_ready.store(doge::coin::UtxoFullState::schedule_ready_for(
+                                    doge_hash_schedule->complete(), root, doge_full_db->get_best_height()));
+                                if (!doge_hash_schedule->complete()) {
+                                    doge_sched_sync = std::make_unique<doge::coin::HashScheduleSync>(*doge_hash_schedule);
+                                    doge_sched_sync->set_floor(doge_range_sync ? doge_range_sync->floor() : 0);
+                                }
+                                LOG_INFO << "[EMB-DOGE] Hash schedule below the header checkpoint " << root << ": "
+                                         << (doge_hash_schedule->complete()
+                                                 ? std::string("complete")
+                                                 : "at h=" + std::to_string(doge_hash_schedule->frontier_height())
+                                                       + ", " + (doge_range_sync
+                                                                     ? doge::coin::RangeSync::mode_name(doge_range_sync->mode())
+                                                                     : "sequential"))
+                                         << (doge_full->schedule_ready.load() ? "; the full lane runs" : "");
+                            } else if (!doge_full_live) {
+                                LOG_ERROR << "[EMB-DOGE] No header DB for the hash schedule below the checkpoint "
+                                          << root << ": the full UTXO set cannot be built (accrual set only)";
+                                doge_full_cache.reset();
+                                doge_full_db.reset();
+                            } else {
+                                LOG_ERROR << "[EMB-DOGE] No header DB for the hash schedule below the checkpoint "
+                                          << root << ": the full UTXO set follows the tip but cannot be rebuilt";
+                            }
+                        }
+
                         // Embedded is always primary for DOGE when HeaderChain is available.
                         // --embedded-doge or having P2P both trigger this path.
                         // RPC becomes the fallback (auto-switch if embedded fails).
-                        {
+                        // Never without a UTXO set: with no view nothing can be shown
+                        // unspent (the template would carry nothing); the RPC path is
+                        // used instead.
+                        if (!doge_pool->utxo()) {
+                            LOG_ERROR << "[EMB-DOGE] No DOGE UTXO set: embedded DOGE backend not installed"
+                                      << (cfg.rpc_port > 0 ? " — using the RPC path" : "");
+                            if (!rpc_address_ok) {
+                                refuse_rpc_only();
+                                continue;
+                            }
+                            mm_manager->add_chain(cfg);
+                        } else {
                             auto backend = std::make_unique<doge::coin::AuxChainEmbedded>(
                                 *doge_chain, *doge_pool, *doge_params_ptr, cfg);
-                            // Gate mining until UTXO has coinbase maturity depth (240 blocks for DOGE).
-                            // Without this, block templates may include TXs spending immature coinbase outputs.
-                            // Reference: dogecoin/src/chainparams.cpp digishieldConsensus.nCoinbaseMaturity = 240
-                            if (doge_utxo_cache) {
-                                auto* cache_ptr = doge_utxo_cache.get();
-                                // Mining gate: coinbase_maturity + reorg_buffer
-                                // DOGE: 240 + 10 (reorg safety) = 250
-                                // Reference: dogecoin/src/chainparams.cpp digishieldConsensus
-                                constexpr uint32_t DOGE_GATE = core::coin::DOGE_MINING_GATE_DEPTH; // 250
-                                backend->embedded_node().set_utxo_ready_fn([cache_ptr, DOGE_GATE]() {
-                                    auto connected = cache_ptr->blocks_connected();
-                                    bool ready = connected >= DOGE_GATE;
-                                    if (!ready) {
-                                        static int s_log_ctr = 0;
-                                        if (s_log_ctr++ % 20 == 0)
-                                            LOG_INFO << "[EMB-DOGE] UTXO maturity gate: blocks_connected="
-                                                     << connected << " need>=" << DOGE_GATE;
-                                    }
-                                    return ready;
-                                });
-                            }
+                            // Mining gate on the set the pool prices against
+                            // (doge::coin::utxo_mining_gate): the accrual set's
+                            // coinbase maturity depth (240 + 10) during the transition,
+                            // then the full set built from genesis and synced.
+                            backend->embedded_node().gate_on_pool_view();
                             mm_manager->add_chain(cfg, std::move(backend));
                             LOG_INFO << "Merged mining: DOGE embedded (primary) chain_id=" << cfg.chain_id;
 
                             // Set RPC as fallback if connection details are available
-                            if (cfg.rpc_port > 0 && !cfg.rpc_userpass.empty()) {
+                            if (rpc_fallback_ok()) {
                                 auto rpc_fallback = std::make_unique<c2pool::merged::AuxChainRPC>(ioc, cfg);
                                 mm_manager->set_fallback_backend(cfg.chain_id, std::move(rpc_fallback));
                                 LOG_INFO << "Merged mining: DOGE RPC fallback at "
@@ -5727,7 +8694,7 @@ int main(int argc, char* argv[]) {
                                 });
                             mm_manager->add_chain(cfg, std::move(backend));
                             LOG_INFO << "Merged mining: NMC embedded (primary) chain_id=" << cfg.chain_id;
-                            if (cfg.rpc_port > 0 && !cfg.rpc_userpass.empty()) {
+                            if (rpc_fallback_ok()) {
                                 auto rpc_fallback = std::make_unique<c2pool::merged::AuxChainRPC>(ioc, cfg);
                                 mm_manager->set_fallback_backend(cfg.chain_id, std::move(rpc_fallback));
                                 LOG_INFO << "Merged mining: NMC RPC fallback at "
@@ -5759,7 +8726,7 @@ int main(int argc, char* argv[]) {
                             mm_manager->add_chain(cfg, std::move(backend));
                             LOG_INFO << "Merged mining: DGB embedded (primary) chain_id=" << cfg.chain_id;
                             // digibyted RPC fallback (embedded primary persists).
-                            if (cfg.rpc_port > 0 && !cfg.rpc_userpass.empty()) {
+                            if (rpc_fallback_ok()) {
                                 auto rpc_fallback = std::make_unique<c2pool::merged::AuxChainRPC>(ioc, cfg);
                                 mm_manager->set_fallback_backend(cfg.chain_id, std::move(rpc_fallback));
                                 LOG_INFO << "Merged mining: DGB RPC fallback at "
@@ -5770,11 +8737,19 @@ int main(int argc, char* argv[]) {
                         // Without -DAUX_DOGE the DGB embedded backend is absent;
                         // fall through to the standard RPC path so the seam is a
                         // no-op rather than a broken reference.
+                        if (!rpc_address_ok) {
+                            refuse_rpc_only();
+                            continue;
+                        }
                         mm_manager->add_chain(cfg);
                         LOG_INFO << "Merged mining: added DGB via RPC (AUX_DOGE off) chain_id=" << cfg.chain_id;
 #endif // AUX_DOGE
                     } else {
                         // Non-DOGE chain or no P2P — standard RPC path
+                        if (!rpc_address_ok) {
+                            refuse_rpc_only();
+                            continue;
+                        }
                         mm_manager->add_chain(cfg);
                         LOG_INFO << "Merged mining: added " << cfg.symbol
                                  << " (chain_id=" << cfg.chain_id << ") at "
@@ -5797,9 +8772,12 @@ int main(int argc, char* argv[]) {
                                 pm_cfg.min_peers = 1;
                                 pm_cfg.disable_discovery = true;
                             } else {
-                                pm_cfg.max_peers = 20;
-                                pm_cfg.min_peers = 4;
+                                pm_cfg.max_peers = fd_plan.merged_peers;   // FdPlan: 20 unless the fd limit is tight
+                                pm_cfg.min_peers = std::min(4, pm_cfg.max_peers);
                             }
+                            if (cfg.symbol == "DOGE" || cfg.symbol == "doge")
+                                pm_cfg.connect_only = connect_only_peers(
+                                    doge_connect, static_cast<uint16_t>(cfg.p2p_port), "EMB-DOGE");
                             // Populate valid ports for this chain
                             if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
                                 pm_cfg.valid_ports = {22556, 44556, 44557};
@@ -5858,22 +8836,40 @@ int main(int argc, char* argv[]) {
                                     return rpc_ptr->getpeerinfo();
                                 });
                             }
-                            // Phase 5.8: wire AuxPoW header parser for DOGE P2P
-                            if (cfg.symbol == "DOGE") {
-                                broadcaster->set_raw_headers_parser(
-                                    doge::coin::parse_doge_headers_message);
-                                broadcaster->set_raw_block_parser(
-                                    doge::coin::parse_doge_block);
+                            // Phase 5.8: wire the AuxPoW header/block parser for
+                            // DOGE P2P. A 'headers' message's proofs go with its
+                            // headers (message_proofs_slot -> on_doge_headers ->
+                            // HeaderChain::add_headers), and the chain checks each
+                            // header against its own copy (CAuxPow::check) on the
+                            // DOGE header pool, not here on the io thread. A block's
+                            // proof is checked as it is parsed.
+                            if (cfg.symbol == "DOGE" && doge_chain) {
+                                const auto rules = doge::coin::auxpow_rules(*doge_params_ptr);
+                                broadcaster->set_raw_headers_parser([](const uint8_t* d, size_t n) {
+                                    return doge::coin::parse_doge_headers_message_with_proofs(d, n);
+                                });
+                                broadcaster->set_raw_block_parser([rules](const uint8_t* d, size_t n) {
+                                    return doge::coin::parse_doge_block(d, n, &rules);
+                                });
                             }
 
                             // Step 4: wire DOGE header sync via AuxPoW parser.
                             // Always active when HeaderChain + broadcaster exist
                             // (not gated on --embedded-doge anymore).
                             if (cfg.symbol == "DOGE" && doge_chain) {
-                                auto doge_hdr_pool = std::make_shared<boost::asio::thread_pool>(1);
+                                auto doge_hdr_pool = worker_pools.make(1, "DOGE headers");
                                 auto* bcaster_ptr = broadcaster.get();
+                                // A block announced by inv or a small headers message is not
+                                // fetched from its announcer at once (every announcer sent the
+                                // body: 18-22 copies of each tip, FRESH-IMPL-NOTES item 9): the
+                                // tip-change handler asks the announcer, then one peer; the
+                                // UTXO lane's gap fill takes a body that never came.
+                                broadcaster->set_fetch_announced_blocks(false);
+                                // The peer whose headers move the tip (the tip handler asks it).
+                                auto doge_hdr_from = std::make_shared<doge::coin::HeadersFrom>();
 
-                                // Wire peer tip height for fast-sync scrypt skip
+                                // A peer's reported tip height: progress and batch
+                                // sizing only; every header's proof is verified.
                                 broadcaster->set_on_peer_height(
                                     [dc = doge_chain.get()](uint32_t h) {
                                         dc->set_peer_tip_height(h);
@@ -5883,11 +8879,12 @@ int main(int argc, char* argv[]) {
                                 // Wire DOGE mempool: feed P2P transactions into the template builder's pool
                                 if (doge_pool) {
                                     broadcaster->set_on_new_tx(
-                                        [pool = doge_pool.get(),
-                                         utxo = doge_utxo_cache.get()](const std::string& peer_key,
-                                                                        const ltc::coin::Transaction& tx) {
+                                        [pool = doge_pool.get()](const std::string& peer_key,
+                                                                 const ltc::coin::Transaction& tx) {
                                             ltc::coin::MutableTransaction mtx(tx);
-                                            bool added = pool->add_tx(mtx, utxo);
+                                            // Priced against the set the pool prices against
+                                            // (the full set once it is live).
+                                            bool added = pool->add_tx(mtx, pool->utxo());
                                             if (added) {
                                                 auto txid = ltc::coin::compute_txid(mtx);
                                                 LOG_INFO << "[EMB-DOGE] Mempool: tx=" << txid.GetHex().substr(0, 16)
@@ -5899,58 +8896,197 @@ int main(int argc, char* argv[]) {
                                     LOG_INFO << "DOGE mempool wired via P2P broadcaster";
                                 }
 
+                                // The header chain's getheaders per peer (inv: the announcing
+                                // peer only, one unanswered request per peer).
+                                auto doge_hdr_asks = std::make_shared<doge::coin::HeaderAsks>();
+
                                 // Wire headers: parse AuxPoW extended format → base headers → HeaderChain
-                                broadcaster->set_on_new_headers(
-                                    [dc = doge_chain.get(), doge_hdr_pool, bcaster_ptr, &ioc](
-                                        const std::string& /*key*/,
-                                        const std::vector<ltc::coin::BlockHeaderType>& hdrs) {
-                                        // The broadcaster's on_new_headers gives us raw BlockHeaderType
-                                        // from the standard parser. For DOGE AuxPoW, the P2P message
-                                        // handler in NodeP2P already parses the headers using the
-                                        // standard 80+1 byte format. AuxPoW blocks have the AuxPoW
-                                        // data INSIDE the block, not the header in 'headers' message.
-                                        //
-                                        // NOTE: Dogecoin's P2P 'headers' message DOES include AuxPoW
-                                        // data. However, our NodeP2P handler parses each header as
-                                        // 80 bytes + tx_count. If the DOGE peer sends AuxPoW headers,
-                                        // the parser will fail on the variable-length data.
-                                        //
-                                        // For testnet4alpha (all AuxPoW from genesis), we may need
-                                        // the dedicated AuxPoW parser. For now, pass through directly
-                                        // and handle parse errors gracefully.
-                                        LOG_INFO << "[EMB-DOGE] Received " << hdrs.size()
-                                                 << " headers from P2P";
+                                // The hash schedule below the header checkpoint (full UTXO
+                                // set), synced by doge::coin::HashScheduleSync: getheaders
+                                // from genesis to one peer at a time (two after a stall),
+                                // only answers to its own getheaders fed, the next asked as
+                                // soon as one is taken; a turn that does not move the
+                                // frontier for 30 s goes to other peers.
+                                auto* sched = doge_hash_schedule.get();
+                                auto* sched_sync = doge_sched_sync.get();
+                                auto* range_sync = doge_range_sync.get();
+                                auto send_sched_ask = [sched_sync, bcaster_ptr](
+                                                          const doge::coin::HashScheduleSync::Ask& a) {
+                                    const auto now = std::chrono::steady_clock::now();
+                                    if (!a.peer.empty()) {
+                                        const std::string peer = bcaster_ptr->request_headers_targeted(
+                                            a.locator, uint256::ZERO, a.peer_idx, a.peer);
+                                        sched_sync->asked(peer, now);
+                                        return;
+                                    }
+                                    // New peers: round robin, never one whose run was cut.
+                                    const auto picked = sched_sync->pick(bcaster_ptr->ready_peers(0), a);
+                                    bool first = true;
+                                    for (const auto& p : picked) {
+                                        const std::string peer = bcaster_ptr->request_headers_targeted(
+                                            a.locator, uint256::ZERO, 0, p);
+                                        if (peer != p)
+                                            continue;  // gone meanwhile
+                                        sched_sync->asked(peer, now, /*hedge=*/!first);
+                                        first = false;
+                                    }
+                                    if (first)
+                                        sched_sync->asked(std::string(), now);
+                                };
+                                if (sched_sync && sched && !sched->complete()) {
+                                    auto sched_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                                    auto sched_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                                    *sched_fn = [sched_fn, sched_timer, sched, sched_sync, range_sync,
+                                                 send_sched_ask](boost::system::error_code ec) {
+                                        if (ec || sched->complete())
+                                            return;
+                                        sched_timer->expires_after(std::chrono::seconds(5));
+                                        sched_timer->async_wait(*sched_fn);
+                                        // While the anchored ranges run, the sequential sync waits;
+                                        // as their fallback or tail it never cuts below them.
+                                        if (range_sync) {
+                                            if (!range_sync->sequential())
+                                                return;
+                                            sched_sync->set_floor(range_sync->floor());
+                                        }
+                                        try {
+                                            if (auto a = sched_sync->due(std::chrono::steady_clock::now()))
+                                                send_sched_ask(*a);
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Hash schedule ask error: " << e.what();
+                                        }
+                                    };
+                                    sched_timer->expires_after(std::chrono::seconds(15));
+                                    sched_timer->async_wait(*sched_fn);
+                                }
+                                // The anchored ranges: a 1-s tick (time out, fill the window).
+                                if (range_sync && range_sync->mode() == doge::coin::RangeSync::Mode::Anchored) {
+                                    auto range_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                                    auto range_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                                    *range_fn = [range_fn, range_timer, range_sync, bcaster_ptr, doge_hdr_asks,
+                                                 full = doge_full](boost::system::error_code ec) {
+                                        if (ec || range_sync->mode() != doge::coin::RangeSync::Mode::Anchored)
+                                            return;
+                                        range_timer->expires_after(std::chrono::seconds(1));
+                                        range_timer->async_wait(*range_fn);
+                                        try {
+                                            // Not the header chain's sync peers nor the block
+                                            // downloads' peers, while others are connected: a peer
+                                            // serves its requests in order (FRESH-NODE §4.2).
+                                            const auto now = std::chrono::steady_clock::now();
+                                            auto avoid = doge_hdr_asks->busy(now);
+                                            for (const auto& p : full->body_peers())
+                                                avoid.insert(p);
+                                            const auto reqs = range_sync->tick(bcaster_ptr->ready_peers(0), now, avoid);
+                                            for (const auto& r : reqs)
+                                                if (bcaster_ptr->request_headers_targeted(r.locator, r.stop, 0, r.peer) != r.peer)
+                                                    range_sync->unsent(r.range, r.peer);
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Hash schedule range error: " << e.what();
+                                        }
+                                    };
+                                    range_timer->expires_after(std::chrono::seconds(10));
+                                    range_timer->async_wait(*range_fn);
+                                }
+
+                                // Every DOGE headers batch, as the AuxPoW parser
+                                // (doge::coin::parse_doge_headers_message) read it: from
+                                // on_new_headers, or from on_headers_truncated when it stopped
+                                // at an entry it could not read (`truncated_at`: the headers
+                                // are the ones before it) -- a strike for the schedule, never
+                                // a cut.
+                                auto on_doge_headers =
+                                    [dc = doge_chain.get(), doge_hdr_pool, bcaster_ptr, &ioc, sched, sched_sync, range_sync,
+                                     send_sched_ask, full = doge_full, doge_hdr_asks, doge_hdr_from](
+                                        const std::string& key,
+                                        const std::vector<ltc::coin::BlockHeaderType>& hdrs,
+                                        std::optional<size_t> truncated_at) {
+                                        if (truncated_at)
+                                            LOG_INFO << "[EMB-DOGE] Received " << hdrs.size() << " headers from " << key
+                                                     << " (the message does not parse past entry " << *truncated_at << ")";
+                                        else
+                                            LOG_INFO << "[EMB-DOGE] Received " << hdrs.size()
+                                                     << " headers from P2P";
                                         auto batch = std::make_shared<std::vector<ltc::coin::BlockHeaderType>>(hdrs);
+                                        // This message's own AuxPoW proofs, aligned with
+                                        // its headers (taken here, in the same call as the
+                                        // parse, before the batch leaves the io thread).
+                                        auto proofs = std::make_shared<std::vector<std::optional<doge::coin::CAuxPow<>>>>(
+                                            doge::coin::take_message_proofs(hdrs.size()));
                                         boost::asio::post(*doge_hdr_pool,
-                                            [batch, dc, bcaster_ptr, &ioc]() {
-                                                int accepted = dc->add_headers(*batch);
+                                            [batch, proofs, dc, bcaster_ptr, &ioc, sched, sched_sync, range_sync, send_sched_ask,
+                                             full, key, doge_hdr_asks, doge_hdr_from, truncated_at]() {
+                                                // Below the checkpoint: an anchored range, or the
+                                                // sequential schedule's batch (doge::coin::route_headers);
+                                                // only the rest answers the header chain's getheaders.
+                                                using Taken = doge::coin::HeadersRoute::Taken;
+                                                using Feed = doge::coin::HashSchedule::Feed;
+                                                using Answer = doge::coin::RangeSync::Answer;
+                                                auto route = doge::coin::route_headers(range_sync, sched_sync, sched, *doge_hdr_asks,
+                                                                                       key, *batch, std::chrono::steady_clock::now(),
+                                                                                       truncated_at);
+                                                const bool completed = (route.taken == Taken::Range && route.range == Answer::Complete)
+                                                                    || (route.taken == Taken::Schedule && route.feed == Feed::Complete);
+                                                if (completed && !full->schedule_ready.exchange(true) && full->on_schedule_ready)
+                                                    full->on_schedule_ready();
+                                                if (route.taken == Taken::Range) {
+                                                    if (route.range == Answer::Stored && sched->ranges_done() % 100 == 0)
+                                                        LOG_INFO << "[EMB-DOGE] Hash schedule: " << sched->ranges_done() << "/"
+                                                                 << sched->ranges_total() << " ranges, prefix h=" << sched->frontier_height();
+                                                    return;
+                                                }
+                                                if (route.taken == Taken::Schedule) {
+                                                    const Feed fr = route.feed;
+                                                    if (fr != Feed::Complete && fr != Feed::Extended) {
+                                                        LOG_WARNING << "[EMB-DOGE] Hash schedule: batch from " << key << " "
+                                                                    << doge::coin::HashSchedule::feed_name(fr)
+                                                                    << "; asking another peer";
+                                                    } else if (fr == Feed::Extended && sched->frontier_height() % 200000 < batch->size()) {
+                                                        LOG_INFO << "[EMB-DOGE] Hash schedule h=" << sched->frontier_height()
+                                                                 << "/" << sched->checkpoint_height();
+                                                    }
+                                                    if (route.next)
+                                                        boost::asio::post(ioc, [send_sched_ask, a = *route.next]() {
+                                                            send_sched_ask(a);
+                                                        });
+                                                    return;
+                                                }
+                                                doge_hdr_from->set(key);
+                                                int accepted = dc->add_headers(*batch, proofs.get());
+                                                doge_hdr_from->clear();
                                                 if (accepted > 0)
                                                     LOG_INFO << "[EMB-DOGE] add_headers: "
                                                              << accepted << "/" << batch->size()
                                                              << " accepted, chain height="
                                                              << dc->height();
 
-                                                // Pipeline: immediate follow-up getheaders for fast sync
-                                                uint256 last_hash;
-                                                if (!batch->empty()) {
-                                                    auto packed = pack(batch->back());
-                                                    last_hash = Hash(packed.get_span());
-                                                }
-                                                bool full_batch = (batch->size() >= 2000);
-                                                if (accepted > 0 || full_batch) {
-                                                    boost::asio::post(ioc, [accepted, last_hash, dc, bcaster_ptr]() {
+                                                // Follow-up getheaders as Core asks them
+                                                // (doge::coin::headers_follow_up): only to the peer
+                                                // that sent new headers, from the chain's locator;
+                                                // nothing for a batch with nothing new.
+                                                if (doge::coin::headers_follow_up(accepted)
+                                                    == doge::coin::HeadersFollowUp::AskSender) {
+                                                    boost::asio::post(ioc, [dc, bcaster_ptr, key, doge_hdr_asks]() {
                                                       try {
-                                                        if (accepted > 0 && !last_hash.IsNull()) {
-                                                            bcaster_ptr->request_headers({last_hash}, uint256::ZERO);
-                                                        } else {
-                                                            bcaster_ptr->request_headers(dc->get_locator(), uint256::ZERO);
-                                                        }
+                                                        doge_hdr_asks->sent(bcaster_ptr->request_headers_targeted(
+                                                            dc->get_locator(), uint256::ZERO, 0, key),
+                                                            std::chrono::steady_clock::now());
                                                       } catch (const std::exception& e) {
                                                         LOG_WARNING << "[EMB-DOGE] Header post-process error: " << e.what();
                                                       }
                                                     });
                                                 }
                                             });
+                                    };
+                                broadcaster->set_on_new_headers(
+                                    [on_doge_headers](const std::string& key,
+                                                      const std::vector<ltc::coin::BlockHeaderType>& hdrs) {
+                                        on_doge_headers(key, hdrs, std::nullopt);
+                                    });
+                                broadcaster->set_on_headers_truncated(
+                                    [on_doge_headers](const std::string& key,
+                                                      const std::vector<ltc::coin::BlockHeaderType>& hdrs, uint64_t) {
+                                        on_doge_headers(key, hdrs, hdrs.size());
                                     });
 
                                 // Periodic DOGE header sync (every 60s)
@@ -5958,16 +9094,24 @@ int main(int argc, char* argv[]) {
                                 auto doge_sync_timer = std::make_shared<boost::asio::steady_timer>(ioc);
                                 *doge_sync_fn = [doge_sync_fn, doge_sync_timer, now_ms, hb_doge_sync,
                                                  dc = doge_chain.get(),
-                                                 bcaster_ptr](boost::system::error_code ec) {
+                                                 bcaster_ptr, doge_hdr_asks, rr = std::make_shared<size_t>(0)](boost::system::error_code ec) {
                                     if (ec) return;
                                     hb_doge_sync->store(now_ms());
                                     // Fast poll during sync (5s), slow when caught up (60s)
-                                    int interval = dc->is_synced() ? 60 : 5;
+                                    const bool synced = dc->is_synced();
+                                    int interval = synced ? 60 : 5;
                                     doge_sync_timer->expires_after(std::chrono::seconds(interval));
                                     doge_sync_timer->async_wait(*doge_sync_fn);
                                     try {
                                         auto locator = dc->get_locator();
-                                        bcaster_ptr->request_headers(locator, uint256::ZERO);
+                                        // Catching up: one peer per tick (the follow-ups go to
+                                        // the peer that answered); synced: every peer.
+                                        if (doge::coin::headers_poll(synced) == doge::coin::HeadersPoll::OnePeer)
+                                            doge_hdr_asks->sent(bcaster_ptr->request_headers_targeted(
+                                                                    locator, uint256::ZERO, (*rr)++),
+                                                                std::chrono::steady_clock::now());
+                                        else
+                                            bcaster_ptr->request_headers(locator, uint256::ZERO);
                                     } catch (const std::exception& e) {
                                         LOG_WARNING << "[EMB-DOGE] Header sync error: " << e.what();
                                     }
@@ -5977,21 +9121,587 @@ int main(int argc, char* argv[]) {
                                 doge_sync_timer->async_wait(*doge_sync_fn);
                                 LOG_INFO << "DOGE embedded header sync wired via P2P";
 
-                                // Wire full-block handler: UTXO bootstrap + mempool cleanup.
-                                // Same bootstrap pipeline as LTC — see EMB-LTC handler.
-                                {
-                                auto doge_bs = std::make_shared<
-                                    core::coin::BlockBootstrapState<ltc::coin::BlockType>>();
+                                // Wire full-block handler: UTXO feed + mempool cleanup.
+                                // The UTXO feed is doge::coin::UtxoLane
+                                // (impl/doge/coin/utxo_lane.hpp): strictly in height
+                                // order, reorgs by ancestry, heal / rebuild (#2070).
+                                // The tip-change handler below shares it.
+                                auto doge_mempool_requested = std::make_shared<bool>(false);
+                                // Headers now, not at the next periodic getheaders (60 s once
+                                // synced): a body arrived whose parent the header chain does
+                                // not know. From `peer` (it has the parents), else one peer
+                                // round robin; at most once a second.
+                                auto doge_last_hdr_req = std::make_shared<std::atomic<int64_t>>(0);
+                                auto doge_hdr_rr = std::make_shared<std::atomic<size_t>>(0);
+                                auto request_doge_headers =
+                                    [dc = doge_chain.get(), bcaster_ptr, doge_last_hdr_req, doge_hdr_rr,
+                                     doge_hdr_asks](const std::string& peer) {
+                                        const auto now = std::chrono::steady_clock::now();
+                                        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                               now.time_since_epoch()).count();
+                                        int64_t last = doge_last_hdr_req->load();
+                                        if (ms - last < 1000 || !doge_last_hdr_req->compare_exchange_strong(last, ms))
+                                            return;
+                                        try {
+                                            doge_hdr_asks->sent(bcaster_ptr->request_headers_targeted(
+                                                                    dc->get_locator(), uint256::ZERO,
+                                                                    doge_hdr_rr->fetch_add(1), peer),
+                                                                now);
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Header request error: " << e.what();
+                                        }
+                                    };
+                                // A block announcement: the announcing peer is asked at once
+                                // (doge::coin::HeaderAsks: not while it has a getheaders
+                                // unanswered; while catching up, one announcer per block).
+                                broadcaster->set_on_new_block(
+                                    [dc = doge_chain.get(), bcaster_ptr, doge_hdr_asks](
+                                        const std::string& peer, const uint256& hash) {
+                                        if (dc->has_header(hash))
+                                            return;
+                                        const auto now = std::chrono::steady_clock::now();
+                                        if (!doge_hdr_asks->on_inv(peer, hash, dc->is_synced(), now))
+                                            return;
+                                        try {
+                                            const std::string sent = bcaster_ptr->request_headers_targeted(
+                                                dc->get_locator(), uint256::ZERO, 0, peer);
+                                            if (sent != peer)
+                                                doge_hdr_asks->sent(sent, now);  // the announcer is gone
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Header request error: " << e.what();
+                                        }
+                                    });
+                                // Round-robin counter for one-peer fill requests, and
+                                // the peer whose block is being handled (a gap fill
+                                // asks it first: it has the block's parents).
+                                auto doge_fill_rr = std::make_shared<size_t>(0);
+                                auto doge_cur_peer = std::make_shared<std::string>();
+                                std::shared_ptr<doge::coin::UtxoLane> doge_lane;
+                                if (doge_utxo_cache && doge_utxo_db) {
+                                    doge::coin::UtxoLaneHost host;
+                                    auto* dc = doge_chain.get();
+                                    host.stopping = [full = doge_full]() { return full->stopping.load(); };
+                                    host.chain_height = [dc]() { return dc->height(); };
+                                    host.chain_hash_at = [dc](uint32_t h) {
+                                        auto e = dc->get_header_by_height(h);
+                                        return e ? e->block_hash : uint256();
+                                    };
+                                    host.prev_of = [dc](const uint256& hh) -> std::optional<uint256> {
+                                        auto e = dc->get_header(hh);
+                                        if (!e)
+                                            return std::nullopt;
+                                        return e->prev_hash;
+                                    };
+                                    // A body about to move the tip (its header taken from it): the
+                                    // txs it confirmed leave the pool first, so no template built on
+                                    // the new tip can carry them.
+                                    host.clean_before_header =
+                                        [pool = doge_pool.get()](const ltc::coin::BlockType& b, uint32_t h) {
+                                            if (!pool)
+                                                return;
+                                            pool->set_tip_height(h);
+                                            pool->remove_for_block(b);
+                                        };
+                                    host.add_header = [dc](const ltc::coin::BlockType& b) {
+                                        const auto& hdr = static_cast<const ltc::coin::BlockHeaderType&>(b);
+                                        if (!dc->has_header(b.m_previous_block))
+                                            return false;
+                                        if (dc->has_header(Hash(pack(hdr).get_span())))
+                                            return false;
+                                        return dc->add_header(hdr);
+                                    };
+                                    host.headers_needed = [request_doge_headers, doge_cur_peer]() {
+                                        request_doge_headers(*doge_cur_peer);
+                                    };
+                                    host.request = [dc, bcaster_ptr, doge_fill_rr, doge_cur_peer](
+                                                       uint32_t h, doge::coin::UtxoAsk how) {
+                                        auto e = dc->get_header_by_height(h);
+                                        if (!e)
+                                            return;
+                                        switch (how) {
+                                        case doge::coin::UtxoAsk::FromPeer:
+                                            if (!doge_cur_peer->empty()
+                                                && bcaster_ptr->request_full_block_from(*doge_cur_peer, e->block_hash))
+                                                return;
+                                            [[fallthrough]];
+                                        case doge::coin::UtxoAsk::Targeted:
+                                            if (bcaster_ptr->request_full_block_targeted(e->block_hash, (*doge_fill_rr)++))
+                                                return;
+                                            [[fallthrough]];
+                                        case doge::coin::UtxoAsk::Broadcast:
+                                            // A deep block only from the peers that serve it.
+                                            bcaster_ptr->request_full_block_peers(
+                                                e->block_hash, core::coin::block_request_services(dc->height(), h));
+                                            break;
+                                        }
+                                    };
+                                    // The Bootstrap window (the last `keep` blocks of a set far
+                                    // behind) through the lane's block download: one peer that
+                                    // serves every block (NODE_NETWORK) per block, per-request
+                                    // timeouts and reassignment, not every peer for every block.
+                                    // While the anchored ranges run, at most BODY_PEERS of them (the
+                                    // ranges ask the others first: a peer serves its requests in
+                                    // order, FRESH-NODE §6.4).
+                                    host.download_peers = [bcaster_ptr, range_sync]() {
+                                        constexpr size_t BODY_PEERS = 4;
+                                        auto peers = bcaster_ptr->ready_peers(1 /* NODE_NETWORK */);
+                                        if (range_sync && range_sync->mode() == doge::coin::RangeSync::Mode::Anchored
+                                            && peers.size() > BODY_PEERS)
+                                            peers.resize(BODY_PEERS);
+                                        return peers;
+                                    };
+                                    host.request_from = [dc, bcaster_ptr](const std::string& peer, uint32_t h) {
+                                        auto e = dc->get_header_by_height(h);
+                                        return e && bcaster_ptr->request_full_block_from(peer, e->block_hash);
+                                    };
+                                    host.connected =
+                                        [pool = doge_pool.get(), utxo_db = doge_utxo_db.get(),
+                                         explorer_enabled, explorer_depth_doge,
+                                         mm_ptr = mm_manager.get(), bcaster_ptr,
+                                         doge_mempool_requested, dc](
+                                            const ltc::coin::BlockType& b, const uint256& bh,
+                                            uint32_t h, bool drained) {
+                                        if (drained) {
+                                            if (explorer_enabled) {
+                                                PackStream ps;
+                                                ps << b;
+                                                auto span = ps.get_span();
+                                                std::vector<uint8_t> raw(
+                                                    reinterpret_cast<const uint8_t*>(span.data()),
+                                                    reinterpret_cast<const uint8_t*>(span.data())
+                                                        + span.size());
+                                                utxo_db->put_raw_block(h, raw);
+                                                utxo_db->prune_raw_blocks(h, explorer_depth_doge);
+                                            }
+                                            if (pool) {
+                                                if (h == dc->height())
+                                                    pool->set_tip_height(h);
+                                                pool->remove_for_block(b);
+                                            }
+                                            if (mm_ptr && !b.m_txs.empty()) {
+                                                uint64_t cb_total = 0;
+                                                for (const auto& out : b.m_txs[0].vout)
+                                                    cb_total += out.value;
+                                                if (cb_total > 0)
+                                                    mm_ptr->update_block_coinbase(bh.GetHex(), cb_total);
+                                            }
+                                        }
+                                        if (!*doge_mempool_requested && bcaster_ptr) {
+                                            bcaster_ptr->enable_mempool_request();
+                                            *doge_mempool_requested = true;
+                                            LOG_INFO << "[EMB-DOGE] Mempool relay active";
+                                        }
+                                    };
+                                    // A rebuild wipes the set: the mempool's priced txs
+                                    // keep their place, quarantined until their inputs
+                                    // reconnect (each drain re-prices them), instead of
+                                    // being evicted as spent while the set refills.
+                                    host.wiped = [pool = doge_pool.get()]() {
+                                        if (!pool)
+                                            return;
+                                        const int n = pool->requarantine_all();
+                                        LOG_INFO << "[EMB-DOGE] UTXO rebuild: " << n
+                                                 << " priced mempool txs quarantined until their inputs reconnect";
+                                    };
+                                    // A stalled fill: one peer, every peer only on the third stall
+                                    // of a height, and for a deep block only the peers that serve it
+                                    // (NODE_NETWORK) (FRESH-IMPL-NOTES §7 rule 4, §8.4 commit 18).
+                                    host.fill_started =
+                                        [dc, bcaster_ptr, &ioc, doge_fill_rr](doge::coin::UtxoLaneHost::Fill& f) {
+                                        auto stalls = std::make_shared<std::pair<uint32_t, uint32_t>>(0, 0);
+                                        f.start_stall_timer(ioc,
+                                            [dc, bcaster_ptr, doge_fill_rr, stalls](uint32_t h) {
+                                                auto e = dc->get_header_by_height(h);
+                                                if (!e || !bcaster_ptr)
+                                                    return;
+                                                if (stalls->first != h)
+                                                    *stalls = {h, 0};
+                                                if (++stalls->second < 3
+                                                    && bcaster_ptr->request_full_block_targeted(e->block_hash, (*doge_fill_rr)++))
+                                                    return;
+                                                bcaster_ptr->request_full_block_peers(
+                                                    e->block_hash, core::coin::block_request_services(dc->height(), h));
+                                            }, "EMB-DOGE");
+                                    };
+                                    host.fill_stopped = [](doge::coin::UtxoLaneHost::Fill& f) {
+                                        f.stop_stall_timer();
+                                    };
+                                    // Bodies wait for headers (Core's ordering, FRESH-NODE §6.4):
+                                    // the Bootstrap asks nothing while the anchored ranges run
+                                    // and the header chain is not synced.
+                                    host.bodies_wait = [dc, range_sync]() {
+                                        return range_sync && range_sync->mode() == doge::coin::RangeSync::Mode::Anchored
+                                            && !dc->is_synced();
+                                    };
+                                    // A tip body that never came is asked again (VERIFY7 B2),
+                                    // while this set prices the templates.
+                                    host.chase_tip = [dc, full = doge_full]() {
+                                        return dc->is_synced() && !full->live.load();
+                                    };
+                                    // The cold start waits for a caught-up header chain
+                                    // (FRESH-IMPL-NOTES §7 rule 1).
+                                    host.chain_synced = [dc]() { return dc->is_synced(); };
+                                    host.tip_age_s = [dc]() -> int64_t {
+                                        const auto t = dc->tip();
+                                        return t ? int64_t(std::time(nullptr)) - int64_t(t->header.m_timestamp)
+                                                 : std::numeric_limits<int64_t>::max();
+                                    };
+                                    doge_lane = std::make_shared<doge::coin::UtxoLane>(
+                                        *doge_utxo_cache, *doge_utxo_db, std::move(host));
+                                    doge_full->add_body_peers([lane = std::weak_ptr<doge::coin::UtxoLane>(doge_lane)]() {
+                                        auto l = lane.lock();
+                                        return l ? l->peers_in_use() : std::set<std::string>();
+                                    });
+                                    // Its download's clock (the Bootstrap): timeouts, the
+                                    // stalling-peer rule and the refill, every second on the
+                                    // io_context, where the lane runs.
+                                    auto acc_tick_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                                    auto acc_tick_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                                    *acc_tick_fn = [acc_tick_fn, acc_tick_timer,
+                                                    lane = std::weak_ptr<doge::coin::UtxoLane>(doge_lane)](
+                                                       boost::system::error_code ec) {
+                                        if (ec)
+                                            return;
+                                        acc_tick_timer->expires_after(std::chrono::seconds(1));
+                                        acc_tick_timer->async_wait(*acc_tick_fn);
+                                        auto l = lane.lock();
+                                        if (!l)
+                                            return;
+                                        try {
+                                            l->tick();
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] UTXO lane tick error: " << e.what();
+                                        }
+                                    };
+                                    acc_tick_timer->expires_after(std::chrono::seconds(1));
+                                    acc_tick_timer->async_wait(*acc_tick_fn);
+                                }
+
+                                // The full set's lane (doge::coin::UtxoLane, Mode::Full) on
+                                // its own thread: its IBD (every block from height 1) never
+                                // runs on the io_context. Until the set reaches the tip the
+                                // accrual lane keeps the pool, the explorer and the header
+                                // chain's body duties; then host.completed swaps the pool's
+                                // view and the full lane takes them over.
+                                std::shared_ptr<doge::coin::UtxoLane> doge_full_lane;
+                                if (doge_full_cache && doge_full_db) {
+                                    doge_full_pool = std::make_shared<boost::asio::thread_pool>(1);
+                                    auto* fpool = doge_full_pool.get();
+                                    auto* dc = doge_chain.get();
+                                    auto full = doge_full;
+                                    auto* pool = doge_pool.get();
+                                    doge::coin::UtxoLaneHost host;
+                                    host.stopping = [full]() { return full->stopping.load(); };
+                                    host.chain_height = [dc]() { return dc->height(); };
+                                    // Below the header chain's root the hash schedule names
+                                    // the best chain's block.
+                                    host.chain_hash_at = [dc, sched](uint32_t h) {
+                                        if (sched && h < sched->checkpoint_height())
+                                            return sched->hash_at(h);
+                                        auto e = dc->get_header_by_height(h);
+                                        return e ? e->block_hash : uint256();
+                                    };
+                                    host.prev_of = [dc](const uint256& hh) -> std::optional<uint256> {
+                                        auto e = dc->get_header(hh);
+                                        if (!e)
+                                            return std::nullopt;
+                                        return e->prev_hash;
+                                    };
+                                    host.clean_before_header =
+                                        [pool, full](const ltc::coin::BlockType& b, uint32_t h) {
+                                            if (!full->live.load())
+                                                return;
+                                            pool->set_tip_height(h);
+                                            pool->remove_for_block(b);
+                                        };
+                                    host.add_header = [dc, full](const ltc::coin::BlockType& b) {
+                                        if (!full->live.load())
+                                            return false;
+                                        const auto& hdr = static_cast<const ltc::coin::BlockHeaderType&>(b);
+                                        if (!dc->has_header(b.m_previous_block))
+                                            return false;
+                                        if (dc->has_header(Hash(pack(hdr).get_span())))
+                                            return false;
+                                        return dc->add_header(hdr);
+                                    };
+                                    host.headers_needed = [full, &ioc, request_doge_headers]() {
+                                        if (full->live.load())
+                                            boost::asio::post(ioc, [request_doge_headers]() {
+                                                request_doge_headers(std::string());
+                                            });
+                                    };
+                                    // Every request is recorded (hash -> height), every copy
+                                    // of the answer placed by it (UtxoFullState::place).
+                                    host.request = [hash_at = host.chain_hash_at, chain_height = host.chain_height, bcaster_ptr, full,
+                                                    rr = std::make_shared<size_t>(0)](uint32_t h, doge::coin::UtxoAsk how) {
+                                        const uint256 hash = hash_at(h);
+                                        if (hash.IsNull()) {
+                                            LOG_ERROR << "[EMB-DOGE] [full] No best-chain hash for h=" << h
+                                                      << ": not requested";
+                                            return;
+                                        }
+                                        full->note_request(hash, h);
+                                        if (how != doge::coin::UtxoAsk::Broadcast
+                                            && bcaster_ptr->request_full_block_targeted(hash, (*rr)++))
+                                            return;
+                                        // A deep block only from the peers that serve it.
+                                        bcaster_ptr->request_full_block_peers(
+                                            hash, core::coin::block_request_services(chain_height(), h));
+                                    };
+                                    // Block download (Core's): several blocks in flight per
+                                    // peer, from peers that serve every block (NODE_NETWORK).
+                                    host.download_peers = [bcaster_ptr]() {
+                                        return bcaster_ptr->ready_peers(1 /* NODE_NETWORK */);
+                                    };
+                                    host.request_from = [hash_at = host.chain_hash_at, bcaster_ptr, full](
+                                                            const std::string& peer, uint32_t h) {
+                                        const uint256 hash = hash_at(h);
+                                        if (hash.IsNull())
+                                            return false;
+                                        full->note_request(hash, h);
+                                        return bcaster_ptr->request_full_block_from(peer, hash);
+                                    };
+                                    host.connected =
+                                        [pool, full, full_db = doge_full_db.get(), dc, explorer_enabled,
+                                         explorer_depth_doge, mm_ptr = mm_manager.get()](
+                                            const ltc::coin::BlockType& b, const uint256& bh, uint32_t h, bool drained) {
+                                            if (!full->live.load() || !drained)
+                                                return;
+                                            if (explorer_enabled && h + explorer_depth_doge >= dc->height()) {
+                                                PackStream ps;
+                                                ps << b;
+                                                auto span = ps.get_span();
+                                                std::vector<uint8_t> raw(
+                                                    reinterpret_cast<const uint8_t*>(span.data()),
+                                                    reinterpret_cast<const uint8_t*>(span.data()) + span.size());
+                                                full_db->put_raw_block(h, raw);
+                                                full_db->prune_raw_blocks(h, explorer_depth_doge);
+                                            }
+                                            if (h == dc->height())
+                                                pool->set_tip_height(h);
+                                            pool->remove_for_block(b);
+                                            if (mm_ptr && !b.m_txs.empty()) {
+                                                uint64_t cb_total = 0;
+                                                for (const auto& out : b.m_txs[0].vout)
+                                                    cb_total += out.value;
+                                                if (cb_total > 0)
+                                                    mm_ptr->update_block_coinbase(bh.GetHex(), cb_total);
+                                            }
+                                        };
+                                    host.wiped = [pool, full]() {
+                                        if (!full->live.load())
+                                            return;
+                                        const int n = pool->requarantine_all();
+                                        LOG_WARNING << "[EMB-DOGE] UTXO rebuild of the full set: " << n
+                                                    << " priced mempool txs quarantined; DOGE templates are coinbase-only"
+                                                    << " until it completes (a restart lets the accrual set price meanwhile)";
+                                    };
+                                    // The set reached the header tip, built from genesis: the
+                                    // pool prices against it from now on (every tx re-priced;
+                                    // one with an input the set does not hold becomes an
+                                    // orphan), the explorer reads its blocks, the accrual lane
+                                    // leaves the block feed.
+                                    // On every completion (the first, and after a rebuild).
+                                    host.completed =
+                                        [pool, full, full_cache = doge_full_cache.get(), full_db = doge_full_db.get(),
+                                         bcaster_ptr, mm_ptr = mm_manager.get(), &ioc, &web_server]() {
+                                            const auto a = full->adopt(*pool, full_cache, full_db);
+                                            LOG_INFO << "[EMB-DOGE] The DOGE templates price against the full UTXO set ("
+                                                     << a.requarantined << " txs re-priced: " << a.priced << " priced, "
+                                                     << a.evicted << " evicted, " << a.orphans << " orphans)"
+                                                     << (a.first ? "; the accrual set is off the block feed" : "");
+                                            boost::asio::post(ioc, [bcaster_ptr, mm_ptr, &web_server]() {
+                                                bcaster_ptr->enable_mempool_request();
+                                                if (mm_ptr)
+                                                    mm_ptr->request_refresh();
+                                                web_server.trigger_work_refresh_debounced();
+                                            });
+                                        };
+                                    // The 30 s last resort (every peer asked), through
+                                    // host.request so the answers are placed.
+                                    host.fill_started = [fpool, req = host.request](doge::coin::UtxoLaneHost::Fill& f) {
+                                        f.start_stall_timer_on(fpool->get_executor(),
+                                            [req](uint32_t h) { req(h, doge::coin::UtxoAsk::Broadcast); },
+                                            "EMB-DOGE full");
+                                    };
+                                    host.fill_stopped = [](doge::coin::UtxoLaneHost::Fill& f) {
+                                        f.stop_stall_timer();
+                                    };
+                                    // A tip body that never came is asked again (VERIFY7 B2).
+                                    host.chase_tip = [dc]() { return dc->is_synced(); };
+                                    doge_full_lane = std::make_shared<doge::coin::UtxoLane>(
+                                        *doge_full_cache, *doge_full_db, std::move(host),
+                                        core::coin::DOGE_MIN_BLOCKS_TO_KEEP, doge::coin::UtxoLaneMode::Full);
+                                    doge_full->add_body_peers(
+                                        [lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane)]() {
+                                            auto l = lane.lock();
+                                            return l ? l->peers_in_use() : std::set<std::string>();
+                                        });
+                                    if (doge_full->live.load())
+                                        boost::asio::post(ioc, [bcaster_ptr]() { bcaster_ptr->enable_mempool_request(); });
+
+                                    // The block download's clock: stalls, request timeouts, the
+                                    // window refill and the rate, every second on the lane's
+                                    // own thread.
+                                    auto tick_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                                    auto tick_timer = std::make_shared<boost::asio::steady_timer>(fpool->get_executor());
+                                    *tick_fn = [tick_fn, tick_timer, lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane),
+                                                full](boost::system::error_code ec) {
+                                        if (ec)
+                                            return;
+                                        tick_timer->expires_after(std::chrono::seconds(1));
+                                        tick_timer->async_wait(*tick_fn);
+                                        auto l = lane.lock();
+                                        if (!l || !full->schedule_ready.load())
+                                            return;
+                                        try {
+                                            l->tick();
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Full UTXO lane tick error: " << e.what();
+                                        }
+                                    };
+                                    tick_timer->expires_after(std::chrono::seconds(1));
+                                    tick_timer->async_wait(*tick_fn);
+
+                                    // Free malloc pages back to the kernel (doge::coin::ProcessMemory),
+                                    // on the lane's thread.
+                                    auto trim_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                                    auto trim_timer = std::make_shared<boost::asio::steady_timer>(fpool->get_executor());
+                                    *trim_fn = [trim_fn, trim_timer, full](boost::system::error_code ec) {
+                                        if (ec)
+                                            return;
+                                        trim_timer->expires_after(doge::coin::ProcessMemory::TRIM_EVERY);
+                                        trim_timer->async_wait(*trim_fn);
+                                        if (doge::coin::ProcessMemory::trim())
+                                            full->malloc_trims.fetch_add(1, std::memory_order_relaxed);
+                                    };
+                                    trim_timer->expires_after(doge::coin::ProcessMemory::TRIM_EVERY);
+                                    trim_timer->async_wait(*trim_fn);
+
+                                    // The hash schedule completes during the run: the full
+                                    // lane's startup check, then the next tip body arms it.
+                                    doge_full->on_schedule_ready = [fpool, lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane)]() {
+                                        boost::asio::post(*fpool, [lane]() {
+                                            if (auto l = lane.lock()) {
+                                                try {
+                                                    l->startup();
+                                                } catch (const std::exception& e) {
+                                                    LOG_WARNING << "[EMB-DOGE] Full UTXO set startup check error: " << e.what();
+                                                }
+                                            }
+                                        });
+                                    };
+
+                                    // The IBD's historical bodies are logged at DEBUG (the
+                                    // 10,000-block progress lines stay at INFO).
+                                    bcaster_ptr->set_block_log_quiet([full, dc](const uint256& hash) {
+                                        const auto h = full->requested_height(hash);
+                                        return h && *h + core::coin::DOGE_MIN_BLOCKS_TO_KEEP < dc->height();
+                                    });
+                                }
+
+                                // /local_stats "doge_utxo": the set the full lane builds (mode
+                                // "full": anchor, complete, coins, IBD progress, strict
+                                // refusals) with the accrual set's figures under "accrual"
+                                // while it still runs; mode "accrual" without the full set.
+                                // Added next to the coin metrics already wired (LTC's).
+                                if (doge_lane || doge_full_lane) {
+                                    auto* mi = web_server.get_mining_interface();
+                                    auto prev_metrics = mi->coin_metrics_fn();
+                                    mi->set_coin_metrics_fn(
+                                        [prev_metrics, accrual = std::weak_ptr<doge::coin::UtxoLane>(doge_lane),
+                                         full_lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane),
+                                         acc_utxo = doge_utxo_cache.get(), full_utxo = doge_full_cache.get(),
+                                         dc = doge_chain.get(), full = doge_full, sched, sched_sync, range_sync]() {
+                                            nlohmann::json j = prev_metrics ? prev_metrics() : nlohmann::json::object();
+                                            if (!j.is_object())
+                                                j = nlohmann::json::object();
+                                            const uint32_t tip = dc->height();
+                                            auto describe = [tip](const doge::coin::UtxoLane& l,
+                                                                  const core::coin::UTXOViewCache* u) {
+                                                nlohmann::json d = l.stats().to_json();
+                                                const uint32_t best = u->get_best_height();
+                                                d["utxo_best_height"] = best;
+                                                d["chain_height"] = tip;
+                                                d["behind"] = tip > best ? tip - best : 0;
+                                                d["blocks_connected"] = u->blocks_connected();
+                                                return d;
+                                            };
+                                            auto f = full_lane.lock();
+                                            auto a = accrual.lock();
+                                            nlohmann::json d;
+                                            if (f && full_utxo) {
+                                                d = describe(*f, full_utxo);
+                                                const auto ss = full_utxo->sync_state();
+                                                d["mode"] = "full";
+                                                d["anchor_height"] = ss.tracked() ? nlohmann::json(ss.anchor_height)
+                                                                                  : nlohmann::json(nullptr);
+                                                const auto tip_entry = dc->tip();
+                                                d["complete"] = full_utxo->complete(tip, tip_entry ? tip_entry->block_hash : uint256());
+                                                d["synced"] = ss.synced != 0;
+                                                d["coins"] = ss.coins;
+                                                d["stuck"] = f->stuck();
+                                                d["pricing"] = full->live.load() ? "full" : "accrual";
+                                                d["schedule_ready"] = full->schedule_ready.load();
+                                                d["adoptions"] = full->adoptions.load();
+                                                d["queued_bytes"] = full->queued_bytes.load();
+                                                d["queue_dropped"] = full->queue_dropped.load();
+                                                const auto mem = doge::coin::ProcessMemory::read();
+                                                d["memory"] = {{"rss_mb", mem.rss_kb / 1024},
+                                                               {"rss_anon_mb", mem.anon_kb / 1024},
+                                                               {"rss_file_mb", mem.file_kb / 1024},
+                                                               {"malloc_trims", full->malloc_trims.load()}};
+                                                if (sched) {
+                                                    d["schedule"] = {{"frontier", sched->frontier_height()},
+                                                                     {"checkpoint", sched->checkpoint_height()},
+                                                                     {"complete", sched->complete()},
+                                                                     {"peer", sched_sync ? sched_sync->peer() : std::string()},
+                                                                     {"stalls", sched_sync ? sched_sync->stalls() : 0},
+                                                                     {"truncations", sched_sync ? sched_sync->truncations() : 0},
+                                                                     {"mode", range_sync ? std::string(doge::coin::RangeSync::mode_name(
+                                                                                               range_sync->mode()))
+                                                                                         : std::string(sched->complete() ? "complete"
+                                                                                                                         : "sequential-fallback")}};
+                                                    if (range_sync) {
+                                                        const auto rs = range_sync->stats(std::chrono::steady_clock::now());
+                                                        d["schedule"]["ranges_done"] = rs.ranges_done;
+                                                        d["schedule"]["ranges_total"] = rs.ranges_total;
+                                                        d["schedule"]["inflight"] = rs.inflight;
+                                                        d["schedule"]["peers_used"] = rs.peers_used;
+                                                        d["schedule"]["timeouts"] = rs.timeouts;
+                                                        d["schedule"]["excluded"] = rs.excluded;
+                                                        d["schedule"]["short_parses"] = rs.short_parses;
+                                                        d["schedule"]["bad_parses"] = rs.bad_parses;
+                                                        d["schedule"]["strikes"] = rs.strikes;
+                                                        d["schedule"]["budget"] = rs.budget;
+                                                        d["schedule"]["link_waits"] = rs.link_waits;
+                                                        d["schedule"]["rate_hps"] = rs.rate_hps;
+                                                    }
+                                                }
+                                                if (a && acc_utxo && !full->live.load())
+                                                    d["accrual"] = describe(*a, acc_utxo);
+                                            } else if (a && acc_utxo) {
+                                                d = describe(*a, acc_utxo);
+                                                d["mode"] = "accrual";
+                                                d["anchor_height"] = nullptr;
+                                                d["complete"] = false;
+                                                d["pricing"] = "accrual";
+                                            } else {
+                                                return j;
+                                            }
+                                            j["doge_utxo"] = std::move(d);
+                                            return j;
+                                        });
+                                }
                                 broadcaster->set_on_full_block(
                                     [pool = doge_pool.get(),
                                      chain = doge_chain.get(),
-                                     utxo = doge_utxo_cache.get(),
                                      utxo_db = doge_utxo_db.get(),
-                                     bcaster_ptr = broadcaster.get(),
-                                     coinbase_maturity = core::coin::DOGE_LIMITS.coinbase_maturity,
+                                     full_db = doge_full_db.get(),
                                      explorer_enabled, explorer_depth_doge,
                                      mm_ptr = mm_manager.get(),
-                                     doge_bs, &ioc, &web_server](
+                                     doge_lane, doge_full_lane, fpool = doge_full_pool.get(), full = doge_full,
+                                     doge_cur_peer, &web_server, &ioc](
                                         const std::string& peer,
                                         const ltc::coin::BlockType& block) {
                                         auto packed_hdr = pack(static_cast<const ltc::coin::BlockHeaderType&>(block));
@@ -6002,207 +9712,150 @@ int main(int argc, char* argv[]) {
                                             if (entry) height = entry->height;
                                             else { auto prev = chain->get_header(block.m_previous_block); if (prev) height = prev->height + 1; }
                                         }
+                                        // A body the full set's lane asked for: below the header
+                                        // checkpoint its request places it (every copy: the
+                                        // record is kept); one that is not the tip's goes to the
+                                        // full lane only (a deep body must not move the pool's tip
+                                        // height or run its passes).
+                                        bool full_only = false;
+                                        doge::coin::UtxoFullState::Placement placed;
+                                        if (doge_full_lane) {
+                                            uint256 tip_hash;
+                                            if (chain)
+                                                if (const auto t = chain->tip())
+                                                    tip_hash = t->block_hash;
+                                            placed = full->place(block_hash, height, chain ? chain->height() : 0, tip_hash);
+                                            height = placed.height;
+                                            full_only = placed.full_only;
+                                        }
 
-                                        auto txid_fn = [](const ltc::coin::MutableTransaction& tx) {
-                                            return ltc::coin::compute_txid(tx);
-                                        };
-                                        static bool doge_mempool_requested = false;
-                                        static bool doge_bootstrap_done = false;
-                                        constexpr uint32_t DOGE_KEEP = core::coin::DOGE_MIN_BLOCKS_TO_KEEP;
-
-                                        // ═══ BOOTSTRAP PIPELINE (same as LTC) ═════════
-                                        if (utxo && utxo_db) {
-                                            // 1. Bootstrap trigger
-                                            if (!doge_bootstrap_done && !doge_bs->active &&
-                                                chain && bcaster_ptr && height > DOGE_KEEP) {
-                                                doge_bootstrap_done = true;
-                                                uint32_t utxo_best = utxo->get_best_height();
-                                                uint32_t start_from =
-                                                    (utxo_best > 0 && utxo_best >= height - DOGE_KEEP)
-                                                    ? utxo_best + 1 : height - DOGE_KEEP;
-
-                                                if (start_from < height) {
-                                                    doge_bs->active = true;
-                                                    doge_bs->next_height = start_from;
-                                                    doge_bs->end_height = height;
-                                                    doge_bs->next_request = start_from;
-                                                    doge_bs->total = height - start_from + 1;
-                                                    doge_bs->buffer[height] = {block, block_hash};
-                                                    doge_bs->last_drain_time =
-                                                        std::chrono::steady_clock::now();
-
-                                                    int requested = 0;
-                                                    while (doge_bs->next_request <= doge_bs->end_height &&
-                                                           (doge_bs->next_request - doge_bs->next_height)
-                                                               < doge_bs->WINDOW_SIZE) {
-                                                        if (!doge_bs->buffer.count(doge_bs->next_request)) {
-                                                            auto e = chain->get_header_by_height(
-                                                                doge_bs->next_request);
-                                                            if (e) {
-                                                                bcaster_ptr->request_full_block(
-                                                                    e->block_hash);
-                                                                ++requested;
-                                                            }
-                                                        }
-                                                        ++doge_bs->next_request;
-                                                    }
-                                                    LOG_INFO << "[EMB-DOGE] Bootstrap pipeline: "
-                                                             << doge_bs->total << " blocks ["
-                                                             << start_from << ".." << height << "]"
-                                                             << " window=" << doge_bs->WINDOW_SIZE
-                                                             << " requests=" << requested
-                                                             << " peers=" << bcaster_ptr->peer_count();
-                                                    doge_bs->start_stall_timer(ioc,
-                                                        [chain, bcaster_ptr](uint32_t h) {
-                                                            auto e = chain->get_header_by_height(h);
-                                                            if (e && bcaster_ptr)
-                                                                bcaster_ptr->request_full_block(e->block_hash);
-                                                        }, "EMB-DOGE");
+                                        // The full set's lane, on its own pool. Once live it
+                                        // serves the pool as the accrual lane did (the same
+                                        // passes, against the full set). The queue to it is
+                                        // bounded (UtxoFullState::enqueue): a body that cannot
+                                        // be placed is not queued while the full set is not
+                                        // live, a deep one is dropped while the queue is full.
+                                        const uint64_t body_bytes = doge_full_lane ? doge::coin::estimate_body_bytes(block) : 0;
+                                        if (doge_full_lane && fpool && full->schedule_ready.load()
+                                            && full->enqueue(placed, body_bytes)) {
+                                            boost::asio::post(*fpool,
+                                                [doge_full_lane, block, block_hash, height, peer, pool, chain, full, full_db,
+                                                 explorer_enabled, explorer_depth_doge, body_bytes, &web_server, &ioc]() {
+                                              full->dequeued(block_hash, body_bytes);
+                                              try {
+                                                const auto fed = doge_full_lane->on_block(block, block_hash, height, peer);
+                                                if (!full->live.load())
                                                     return;
-                                                } else {
-                                                    LOG_INFO << "[EMB-DOGE] UTXO warm restart: best="
-                                                             << utxo_best << " — no bootstrap needed";
-                                                }
-                                            }
-
-                                            // 2. Bootstrap active: buffer → drain → refill
-                                            if (doge_bs->active) {
-                                                if (height >= doge_bs->next_height &&
-                                                    height <= doge_bs->end_height) {
-                                                    doge_bs->buffer.try_emplace(
-                                                        height, std::make_pair(block, block_hash));
-                                                } else if (height > doge_bs->end_height) {
-                                                    doge_bs->end_height = height;
-                                                    doge_bs->total = doge_bs->processed
-                                                        + (doge_bs->end_height - doge_bs->next_height + 1);
-                                                    doge_bs->buffer.try_emplace(
-                                                        height, std::make_pair(block, block_hash));
-                                                }
-
-                                                auto now = std::chrono::steady_clock::now();
-                                                auto stall = std::chrono::duration_cast<
-                                                    std::chrono::seconds>(
-                                                    now - doge_bs->last_drain_time).count();
-                                                if (stall >= doge_bs->STALL_TIMEOUT_SEC && chain && bcaster_ptr) {
-                                                    auto e = chain->get_header_by_height(
-                                                        doge_bs->next_height);
-                                                    if (e) {
-                                                        LOG_WARNING << "[EMB-DOGE] Bootstrap stall h="
-                                                            << doge_bs->next_height << " (" << stall
-                                                            << "s) — broadcast fallback";
-                                                        bcaster_ptr->request_full_block(e->block_hash);
+                                                auto* utxo = pool->utxo();
+                                                bool changed = false;
+                                                if (fed.fed == doge::coin::UtxoLane::Fed::Pipeline) {
+                                                    if (fed.on_best_chain) {
+                                                        if (chain && chain->height() == height)
+                                                            pool->set_tip_height(height);
+                                                        pool->remove_for_block(block);
                                                     }
-                                                    doge_bs->last_drain_time = now;
-                                                }
-
-                                                // Drain consecutive blocks
-                                                while (doge_bs->buffer.count(doge_bs->next_height)) {
-                                                    auto node =
-                                                        doge_bs->buffer.extract(doge_bs->next_height);
-                                                    auto& [b, bh] = node.mapped();
-                                                    uint32_t h = doge_bs->next_height;
-
-                                                    auto undo = utxo->connect_block(b, h, txid_fn);
-                                                    utxo_db->put_block_undo(h, undo);
-                                                    utxo->flush(bh, h);
-                                                    utxo->prune_undo(h, DOGE_KEEP);
-
-                                                    if (explorer_enabled) {
+                                                    if (utxo && fed.connected > 0) {
+                                                        changed = pool->recompute_unknown_fees(utxo) > 0;
+                                                        changed = pool->revalidate_inputs(utxo) > 0 || changed;
+                                                    }
+                                                } else {
+                                                    if (explorer_enabled && full_db && height > 0
+                                                        && fed.fed == doge::coin::UtxoLane::Fed::Connected) {
                                                         PackStream ps;
-                                                        ps << b;
+                                                        ps << block;
                                                         auto span = ps.get_span();
                                                         std::vector<uint8_t> raw(
-                                                            reinterpret_cast<const uint8_t*>(
-                                                                span.data()),
-                                                            reinterpret_cast<const uint8_t*>(
-                                                                span.data()) + span.size());
-                                                        utxo_db->put_raw_block(h, raw);
-                                                        utxo_db->prune_raw_blocks(
-                                                            h, explorer_depth_doge);
+                                                            reinterpret_cast<const uint8_t*>(span.data()),
+                                                            reinterpret_cast<const uint8_t*>(span.data()) + span.size());
+                                                        full_db->put_raw_block(height, raw);
+                                                        full_db->prune_raw_blocks(height, explorer_depth_doge);
                                                     }
-
-                                                    if (pool) {
-                                                        pool->set_tip_height(h);
-                                                        pool->remove_for_block(b);
-                                                    }
-
-                                                    if (mm_ptr && !b.m_txs.empty()) {
-                                                        uint64_t cb_total = 0;
-                                                        for (const auto& out : b.m_txs[0].vout)
-                                                            cb_total += out.value;
-                                                        if (cb_total > 0)
-                                                            mm_ptr->update_block_coinbase(
-                                                                bh.GetHex(), cb_total);
-                                                    }
-
-                                                    if (!doge_mempool_requested && bcaster_ptr) {
-                                                        bcaster_ptr->enable_mempool_request();
-                                                        doge_mempool_requested = true;
-                                                    }
-
-                                                    ++doge_bs->next_height;
-                                                    ++doge_bs->processed;
-                                                    doge_bs->last_drain_time =
-                                                        std::chrono::steady_clock::now();
-                                                }
-
-                                                static int dbs_log = 0;
-                                                if (++dbs_log % 50 == 0 ||
-                                                    doge_bs->next_height > doge_bs->end_height) {
-                                                    LOG_INFO << "[EMB-DOGE] Bootstrap: "
-                                                             << doge_bs->processed << "/"
-                                                             << doge_bs->total
-                                                             << " buf=" << doge_bs->buffer.size();
-                                                }
-
-                                                if (chain && bcaster_ptr) {
-                                                    while (doge_bs->next_request <= doge_bs->end_height
-                                                           && (doge_bs->next_request - doge_bs->next_height)
-                                                               < doge_bs->WINDOW_SIZE) {
-                                                        if (!doge_bs->buffer.count(
-                                                                doge_bs->next_request)) {
-                                                            auto e = chain->get_header_by_height(
-                                                                doge_bs->next_request);
-                                                            if (e)
-                                                                bcaster_ptr->request_full_block(
-                                                                    e->block_hash);
-                                                        }
-                                                        ++doge_bs->next_request;
+                                                    // A body that cannot be placed runs no pass; nor
+                                                    // does an old one (a late copy) that connected
+                                                    // nothing; only the tip's moves the tip height.
+                                                    if (height == 0)
+                                                        return;
+                                                    if (fed.fed != doge::coin::UtxoLane::Fed::Connected
+                                                        && (!chain || height + 1 < chain->height()))
+                                                        return;
+                                                    if (chain && height == chain->height())
+                                                        pool->set_tip_height(height);
+                                                    pool->remove_for_block(block);
+                                                    if (utxo) {
+                                                        changed = pool->recompute_unknown_fees(utxo) > 0;
+                                                        changed = pool->revalidate_inputs(utxo) > 0 || changed;
                                                     }
                                                 }
+                                                if (changed)
+                                                    boost::asio::post(ioc, [&web_server]() {
+                                                        web_server.trigger_work_refresh_debounced();
+                                                    });
+                                              } catch (const std::exception& e) {
+                                                LOG_WARNING << "[EMB-DOGE] Full UTXO lane error: " << e.what();
+                                              }
+                                            });
+                                        }
+                                        if (full_only)
+                                            return;
 
-                                                if (doge_bs->next_height > doge_bs->end_height) {
-                                                    doge_bs->active = false;
-                                                    doge_bs->stop_stall_timer();
-                                                    LOG_INFO << "[EMB-DOGE] Bootstrap complete: "
-                                                             << doge_bs->processed << " blocks";
-                                                }
+                                        // The block's coinbase value for a found block's
+                                        // record (merged-mining manager + block store).
+                                        auto record_coinbase = [&]() {
+                                            if (!mm_ptr || block.m_txs.empty())
                                                 return;
+                                            uint64_t cb_total = 0;
+                                            for (const auto& out : block.m_txs[0].vout)
+                                                cb_total += out.value;
+                                            if (cb_total == 0)
+                                                return;
+                                            mm_ptr->update_block_coinbase(block_hash.GetHex(), cb_total);
+                                            auto sp = web_server.get_mining_interface()->get_merged_block_store();
+                                            if (sp) {
+                                                auto* ms = static_cast<c2pool::storage::MergedBlockStore*>(sp.get());
+                                                ms->update_coinbase(block_hash.GetHex(), 98, cb_total);
                                             }
+                                        };
 
-                                            // 3. Normal processing
-                                            if (height > utxo->get_best_height()) {
-                                                auto undo = utxo->connect_block(
-                                                    block, height, txid_fn);
-                                                utxo_db->put_block_undo(height, undo);
-                                                utxo->flush(block_hash, height);
-                                                utxo->prune_undo(height, DOGE_KEEP);
+                                        // The full set is live: its lane serves the pool.
+                                        if (full->live.load()) {
+                                            record_coinbase();
+                                            return;
+                                        }
+                                        // The set the pool prices against (the accrual set
+                                        // until the full set completes).
+                                        auto* utxo = pool ? pool->utxo() : nullptr;
 
-                                                LOG_INFO << "[EMB-DOGE] UTXO: block " << height
-                                                         << " hash="
-                                                         << block_hash.GetHex().substr(0, 16)
-                                                         << " txs=" << block.m_txs.size()
-                                                         << " cache=" << utxo->cache_size();
-
-                                                if (!doge_mempool_requested && bcaster_ptr) {
-                                                    bcaster_ptr->enable_mempool_request();
-                                                    doge_mempool_requested = true;
-                                                    LOG_INFO << "[EMB-DOGE] Mempool relay active";
+                                        // UTXO feed: strictly in height order (doge::coin::UtxoLane)
+                                        bool connected_now = false;
+                                        if (doge_lane) {
+                                            *doge_cur_peer = peer;
+                                            const auto fed = doge_lane->on_block(block, block_hash, height);
+                                            doge_cur_peer->clear();
+                                            connected_now = fed.fed == doge::coin::UtxoLane::Fed::Connected;
+                                            if (fed.fed == doge::coin::UtxoLane::Fed::Pipeline) {
+                                                // The ordered pipeline holds the block (drained blocks
+                                                // had their passes in connected()). Mempool cleanup does
+                                                // not depend on the UTXO set: a best-chain block's txs
+                                                // leave the pool now, so no template carries an already
+                                                // confirmed tx while the fill catches up.
+                                                if (pool && fed.on_best_chain) {
+                                                    if (chain && chain->height() == height)
+                                                        pool->set_tip_height(height);
+                                                    pool->remove_for_block(block);
                                                 }
+                                                // Fees and inputs once per drain, as the normal path does.
+                                                if (pool && utxo && fed.connected > 0) {
+                                                    int resolved = pool->recompute_unknown_fees(utxo);
+                                                    int evicted = pool->revalidate_inputs(utxo);
+                                                    if (resolved > 0 || evicted > 0)
+                                                        web_server.trigger_work_refresh_debounced();
+                                                }
+                                                record_coinbase();
+                                                return;
                                             }
                                         }
 
-                                        // Normal mode processing (after bootstrap)
+                                        // Normal mode: explorer, mempool, coinbase value.
                                         if (explorer_enabled && utxo_db && height > 0) {
                                             PackStream ps;
                                             ps << block;
@@ -6214,8 +9867,19 @@ int main(int argc, char* argv[]) {
                                             utxo_db->put_raw_block(height, raw);
                                             utxo_db->prune_raw_blocks(height, explorer_depth_doge);
                                         }
-                                        if (pool) {
-                                            pool->set_tip_height(height);
+                                        // A body that cannot be placed (height 0: no header,
+                                        // no request) runs no pass; only the tip's body moves
+                                        // the pool's tip height (a late copy of an older block
+                                        // must not lower it).
+                                        // With the UTXO lane, an old body (a late copy, a block
+                                        // the full lane asked for near the tip) that connected
+                                        // nothing runs no pass: it would only push the tip out of
+                                        // the pool's cleaned-for list.
+                                        const bool current = !doge_lane || connected_now
+                                                             || (chain && height + 1 >= chain->height());
+                                        if (pool && height > 0 && current) {
+                                            if (chain && height == chain->height())
+                                                pool->set_tip_height(height);
                                             pool->remove_for_block(block);
                                             if (utxo) {
                                                 int resolved = pool->recompute_unknown_fees(utxo);
@@ -6224,26 +9888,8 @@ int main(int argc, char* argv[]) {
                                                     web_server.trigger_work_refresh_debounced();
                                             }
                                         }
-                                        if (mm_ptr && !block.m_txs.empty()) {
-                                            uint64_t cb_total = 0;
-                                            for (const auto& out : block.m_txs[0].vout)
-                                                cb_total += out.value;
-                                            if (cb_total > 0) {
-                                                mm_ptr->update_block_coinbase(
-                                                    block_hash.GetHex(), cb_total);
-                                                auto sp = web_server.get_mining_interface()
-                                                    ->get_merged_block_store();
-                                                if (sp) {
-                                                    auto* ms = static_cast<
-                                                        c2pool::storage::MergedBlockStore*>(
-                                                        sp.get());
-                                                    ms->update_coinbase(
-                                                        block_hash.GetHex(), 98, cb_total);
-                                                }
-                                            }
-                                        }
+                                        record_coinbase();
                                     });
-                                } // doge_bs scope
 
                                 // Tip-changed handler: trigger work refresh so stratum miners
                                 // get updated merged mining targets immediately.
@@ -6259,50 +9905,67 @@ int main(int argc, char* argv[]) {
                                 doge_chain->set_on_tip_changed(
                                     [bcaster_ptr, &web_server, &ioc,
                                      chain = doge_chain.get(),
-                                     utxo = doge_utxo_cache.get(),
-                                     utxo_db = doge_utxo_db.get()](
+                                     pool = doge_pool.get(),
+                                     mm_ptr = mm_manager.get(),
+                                     doge_lane, doge_full_lane, fpool = doge_full_pool.get(), full = doge_full,
+                                     doge_hdr_from, tip_rr = std::make_shared<size_t>(0)](
                                         const uint256& old_tip, uint32_t old_height,
                                         const uint256& new_tip, uint32_t new_height) {
+                                        // Fired inside add_headers: the batch's sender announced it.
+                                        const std::string announcer = doge_hdr_from->get();
                                         boost::asio::post(ioc,
-                                            [bcaster_ptr, &web_server, chain, utxo, utxo_db,
+                                            [bcaster_ptr, &web_server, chain, pool, mm_ptr, doge_lane,
+                                             doge_full_lane, fpool, full, announcer, tip_rr,
                                              old_tip, old_height, new_tip, new_height]() {
                                       try {
-                                        bool is_reorg = (new_height <= old_height);
-                                        LOG_WARNING << "[EMB-DOGE] Chain tip changed: "
-                                                    << old_tip.GetHex().substr(0, 16) << " (h=" << old_height << ") → "
-                                                    << new_tip.GetHex().substr(0, 16) << " (h=" << new_height << ")"
-                                                    << (is_reorg ? " [REORG]" : "");
-
-                                        // Disconnect old fork UTXO during reorg
-                                        if (is_reorg && utxo && utxo_db && chain) {
-                                            std::set<uint256> new_anc;
-                                            { uint256 c = new_tip; while (!c.IsNull()) { new_anc.insert(c); auto e = chain->get_header(c); if (!e) break; c = e->prev_hash; } }
-                                            uint256 fork_h; uint32_t fork_ht = 0;
-                                            { uint256 c = old_tip; while (!c.IsNull()) { if (new_anc.count(c)) { fork_h = c; auto e = chain->get_header(c); if (e) fork_ht = e->height; break; } auto e = chain->get_header(c); if (!e) break; c = e->prev_hash; } }
-                                            if (!fork_h.IsNull() && fork_ht < old_height) {
-                                                int disc = 0;
-                                                for (uint32_t h = old_height; h > fork_ht; --h) {
-                                                    core::coin::BlockUndo undo;
-                                                    if (utxo_db->get_block_undo(h, undo)) { utxo->disconnect_from_undo(undo); utxo_db->remove_block_undo(h); ++disc; }
+                                        // The full set's lane sees every tip change (on its pool).
+                                        if (doge_full_lane && fpool && full->schedule_ready.load()) {
+                                            boost::asio::post(*fpool, [doge_full_lane, old_tip, old_height, new_tip,
+                                                                       new_height]() {
+                                                try {
+                                                    doge_full_lane->on_tip_changed(old_tip, old_height, new_tip,
+                                                                                   new_height);
+                                                } catch (const std::exception& e) {
+                                                    LOG_WARNING << "[EMB-DOGE] Full UTXO lane tip error: " << e.what();
                                                 }
-                                                utxo->flush(fork_h, fork_ht);
-                                                LOG_WARNING << "[EMB-DOGE] UTXO reorg: disconnected " << disc << " blocks";
-                                            }
+                                            });
+                                        }
+                                        // The set the pool prices against.
+                                        auto* utxo = pool ? pool->utxo() : nullptr;
+                                        // Reorg and the UTXO side: doge::coin::UtxoLane.
+                                        if (doge_lane && !full->live.load()) {
+                                            doge_lane->on_tip_changed(old_tip, old_height, new_tip, new_height);
+                                        } else if (!doge_full_lane) {
+                                            LOG_WARNING << "[EMB-DOGE] Chain tip changed: "
+                                                        << old_tip.GetHex().substr(0, 16) << " (h=" << old_height << ") → "
+                                                        << new_tip.GetHex().substr(0, 16) << " (h=" << new_height << ")"
+                                                        << (new_height <= old_height ? " [REORG]" : "");
                                         }
 
-                                        // Request the new tip's full block for UTXO build + mempool cleanup.
-                                        // Always fires during sync — the block body drives UTXO construction.
-                                        if (bcaster_ptr)
-                                            bcaster_ptr->request_full_block(new_tip);
+                                        // Request the new tip's full block for UTXO build + mempool cleanup,
+                                        // unless the UTXO set already has it: its body moved the tip (the
+                                        // header came from the body), was connected and cleaned the pool.
+                                        // Once: from the peer whose headers brought the tip, else one
+                                        // peer, else every peer (a body that never comes is the UTXO
+                                        // lane's gap fill at the next tip); nothing during the initial
+                                        // header sync (no body is of use before the synced tip). Before,
+                                        // every peer for every tip, and every announcer again.
+                                        if (bcaster_ptr && chain->is_synced() && !(utxo && utxo->get_best_block() == new_tip)) {
+                                            if (announcer.empty() || !bcaster_ptr->request_full_block_from(announcer, new_tip))
+                                                if (!bcaster_ptr->request_full_block_targeted(new_tip, (*tip_rr)++))
+                                                    bcaster_ptr->request_full_block(new_tip);
+                                        }
 
                                         // Merged-mining readiness gate.  aux_chain_embedded's
                                         // get_work_template() would return empty AuxWork until
                                         // both conditions below hold, so firing work refresh
                                         // earlier is wasted on every 2000-header batch.
-                                        bool doge_ready = chain->is_synced()
-                                            && utxo
-                                            && utxo->blocks_connected() >= core::coin::DOGE_MINING_GATE_DEPTH;
+                                        bool doge_ready = chain->is_synced() && doge::coin::utxo_mining_gate(utxo);
                                         if (doge_ready) {
+                                            // The DOGE template on the new tip now, not at the
+                                            // merged-mining poll's next tick.
+                                            if (mm_ptr)
+                                                mm_ptr->request_refresh();
                                             web_server.trigger_work_refresh_debounced();
                                         } else {
                                             LOG_DEBUG_COIND << "[EMB-DOGE] Skipping work refresh at h="
@@ -6320,6 +9983,27 @@ int main(int argc, char* argv[]) {
                                             }); // end post(ioc)
                                     });
                                 LOG_INFO << "[EMB-DOGE] Chain reorg handler registered";
+                                // Once at startup: a reorg whose tip was persisted but
+                                // whose UTXO side never ran (crash in between) fires no
+                                // tip change.
+                                if (doge_lane && !doge_full->live.load()) {
+                                    boost::asio::post(ioc, [doge_lane]() {
+                                        try {
+                                            doge_lane->startup();
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] UTXO startup check error: " << e.what();
+                                        }
+                                    });
+                                }
+                                if (doge_full_lane && doge_full->schedule_ready.load()) {
+                                    boost::asio::post(*doge_full_pool, [doge_full_lane]() {
+                                        try {
+                                            doge_full_lane->startup();
+                                        } catch (const std::exception& e) {
+                                            LOG_WARNING << "[EMB-DOGE] Full UTXO set startup check error: " << e.what();
+                                        }
+                                    });
+                                }
 
                                 // Periodic mempool cleanup: evict expired txs every 5 minutes.
                                 auto doge_mempool_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
@@ -6349,7 +10033,7 @@ int main(int argc, char* argv[]) {
                             // is structurally insufficient for a chain that has been
                             // AuxPoW since 2014). Mirrors the DOGE header-sync block.
                             if (cfg.symbol == "NMC" && nmc_chain) {
-                                auto nmc_hdr_pool = std::make_shared<boost::asio::thread_pool>(1);
+                                auto nmc_hdr_pool = worker_pools.make(1, "NMC headers");
                                 auto* bcaster_ptr = broadcaster.get();
                                 auto* nc = nmc_chain.get();
 
@@ -6538,12 +10222,14 @@ int main(int argc, char* argv[]) {
                 // Solo: proportional split by stratum hashrates.
                 auto owner_script_mm = core::address_to_script(payout_address);
                 mm_manager->set_payout_provider(
-                    [&web_server, mi, custodial_mode, owner_script_mm,
+                    [&web_server, custodial_mode, owner_script_mm,
                      dev_donation, node_owner_fee, &payout_address](
                         uint32_t chain_id, uint64_t coinbase_value)
                     -> std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
                 {
-                    auto& donation_script = mi->get_donation_script();
+                    // The aux coinbase's donation (merged_donation.hpp), not
+                    // the parent coinbase's (MiningInterface's donation script).
+                    const auto& donation_script = c2pool::merged::merged_donation_script();
 
                     // Donation (dev_donation% or 1 satoshi marker)
                     uint64_t donation_amount = (dev_donation > 0)
@@ -6600,62 +10286,132 @@ int main(int argc, char* argv[]) {
                     return result;
                 });
               } else {
-                // P2P mode: PPLNS weights from the share tracker
-                // Build operator LTC script for merged address override (p2pool --merged-operator-address)
-                auto operator_ltc_script = node_owner_address.empty()
-                    ? std::vector<unsigned char>{}
-                    : core::address_to_script(node_owner_address);
-                auto operator_merged_script = node_owner_merged_address.empty()
-                    ? std::vector<unsigned char>{}
-                    : core::address_to_script(node_owner_merged_address);
-                if (!node_owner_merged_address.empty()) {
-                    LOG_INFO << "Merged operator address override: " << node_owner_merged_address
-                             << " (script " << operator_merged_script.size() << " bytes)";
+                // P2P mode: PPLNS weights from the share tracker, exactly as
+                // p2pool derives them (no node-local redirect: the operator's
+                // merged address reaches the payouts as the merged address of
+                // the operator's own shares, see set_operator_merged_scripts).
+                // The tracker lock is often busy (the compute thread holds it
+                // exclusively while it processes shares, for tens of seconds
+                // at a stretch): the compute thread publishes the PPLNS
+                // weights of every best share it chooses while it holds the
+                // lock, and a rebuild derives the amounts for its coinbase
+                // value from them without the lock
+                // (c2pool/merged/payout_source.hpp). Only ever for the best
+                // share the jobs build on: V36 peers re-derive the payouts
+                // from the share's prev share.
+                auto merged_payout_source = mm_manager->payout_source();
+                const std::vector<unsigned char> merged_donation = c2pool::merged::merged_donation_script();
+                // The weights of `best` for a merged chain, as a payout
+                // source entry. The merged chains' donation and PPLNS
+                // remainder go to the aux coinbase's donation script, the
+                // single P2PKH key, whatever the share version
+                // (merged_donation.hpp); the parent chain uses the
+                // version-dependent donation.
+                auto merged_weights = [merged_donation](
+                    ltc::ShareTracker& tracker, const uint256& best, uint32_t chain_id)
+                    -> c2pool::merged::MergedPayoutSource::Weights
+                {
+                    c2pool::merged::MergedPayoutSource::Weights out;
+                    out.best = best;
+                    out.chain_id = chain_id;
+                    if (best.IsNull() || !tracker.chain.contains(best))
+                        return out;   // no derive: no payouts
+                    auto w = std::make_shared<const ltc::MergedPayoutWeights>(
+                        tracker.get_merged_payout_weights(best, chain_id));
+                    out.chain_len = w->chain_len;
+                    out.derive = [w, merged_donation](uint64_t coinbase_value) {
+                        return ltc::ShareTracker::merged_payout_outputs(*w, coinbase_value,
+                                                                         merged_donation);
+                    };
+                    out.origins = [w]() { return ltc::ShareTracker::merged_payout_origins(*w); };
+                    return out;
+                };
+
+                // Published on the compute thread, under the exclusive tracker
+                // lock, after each best-share decision (and when the window
+                // under the same best share deepens).
+                {
+                    std::vector<uint32_t> merged_chain_ids;
+                    for (const auto& ci : mm_manager->get_chain_infos())
+                        merged_chain_ids.push_back(ci.chain_id);
+                    auto published = std::make_shared<std::map<uint32_t, std::pair<uint256, int32_t>>>();
+                    p2p_node->set_locked_best_hook(
+                        [merged_payout_source, merged_weights, merged_chain_ids, published](
+                            ltc::ShareTracker& tracker, const uint256& best) {
+                            if (best.IsNull() || !tracker.chain.contains(best))
+                                return;
+                            const int32_t chain_len = std::min(
+                                tracker.chain.get_height(best),
+                                static_cast<int32_t>(ltc::PoolConfig::real_chain_length()));
+                            for (uint32_t chain_id : merged_chain_ids) {
+                                auto& last = (*published)[chain_id];
+                                if (last.first == best && last.second == chain_len)
+                                    continue;
+                                merged_payout_source->publish(merged_weights(tracker, best, chain_id));
+                                last = {best, chain_len};
+                            }
+                        });
                 }
+
                 mm_manager->set_payout_provider(
-                    [&p2p_node, mi, operator_ltc_script, operator_merged_script](
+                    [&p2p_node, merged_payout_source, merged_weights](
                         uint32_t chain_id, uint64_t coinbase_value)
                     -> std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
+                {
+                    using Payouts = c2pool::merged::MergedPayoutSource::Payouts;
+                    auto best = p2p_node->best_share_hash();
+                    if (best.IsNull()) {
+                        c2pool::merged::MergedMiningManager::note_payout_miss("no_best_share");
+                        return {};
+                    }
+                    // The payouts are split at exactly this best share (never
+                    // another one's weights): the jobs whose LTC share has it
+                    // as prev share are the ones that may carry the block.
+                    c2pool::merged::MergedMiningManager::note_payout_basis(best);
+
+                    std::string miss;
+                    Payouts result = merged_payout_source->get(
+                        best, chain_id, coinbase_value,
+                        c2pool::merged::MergedMiningManager::on_rpc_thread(),
+                        [&]() -> std::optional<c2pool::merged::MergedPayoutSource::Weights> {
+                            auto guard = p2p_node->read_tracker();
+                            if (!guard)
+                                return std::nullopt;
+                            return merged_weights(*guard, best, chain_id);
+                        },
+                        miss);
+                    LOG_DEBUG_DIAG << "[MM-payout] chain_id=" << chain_id
+                             << " coinbase_value=" << coinbase_value
+                             << " payouts=" << result.size()
+                             << (miss.empty() ? "" : " miss=" + miss);
+                    if (result.empty())
+                        c2pool::merged::MergedMiningManager::note_payout_miss(miss.empty() ? "empty" : miss);
+                    return result;
+                });
+
+                // The same payouts with their origins (from the same weights),
+                // for the web payouts view: which parent address each merged
+                // output is paid for, and whether the shares gave the merged
+                // address or it is derived from the parent key. Never waits
+                // for the tracker lock.
+                mm_manager->set_payout_detail_provider(
+                    [&p2p_node, merged_payout_source, merged_weights](
+                        uint32_t chain_id, uint64_t coinbase_value)
+                    -> c2pool::merged::MergedPayoutDetail
                 {
                     auto best = p2p_node->best_share_hash();
                     if (best.IsNull())
                         return {};
-
-                    auto guard = p2p_node->read_tracker();
-                    if (!guard) return {};
-
-                    // Use block target (from min_header.bits), not share target.
-                    // Matches p2pool: block_target = self.header['bits'].target
-                    uint256 block_target;
-                    guard->chain.get(best).share.invoke([&](auto* s) {
-                        block_target = chain::bits_to_target(s->m_min_header.m_bits);
-                    });
-
-                    // Merged chains always use COMBINED_DONATION_SCRIPT (P2SH)
-                    // regardless of share version — p2pool data.py line 303.
-                    // The parent chain uses version-dependent donation (P2PK for V35).
-                    auto combined_donation = std::vector<unsigned char>(
-                        ltc::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
-                        ltc::PoolConfig::COMBINED_DONATION_SCRIPT.end());
-                    auto payouts_map = guard->get_merged_expected_payouts(
-                        best, block_target, coinbase_value, chain_id, combined_donation,
-                        operator_ltc_script, operator_merged_script);
-
-                    LOG_DEBUG_DIAG << "[MM-payout] chain_id=" << chain_id
-                             << " coinbase_value=" << coinbase_value
-                             << " payouts_map_size=" << payouts_map.size()
-                             << " chain_height=" << guard->chain.get_height(best)
-                             << " block_target=" << block_target.GetHex().substr(0,16);
-
-                    // Convert map → sorted vector for coinbase construction
-                    std::vector<std::pair<std::vector<unsigned char>, uint64_t>> result;
-                    result.reserve(payouts_map.size());
-                    for (auto& [script, amount] : payouts_map) {
-                        if (amount >= 1)
-                            result.emplace_back(script, amount);
-                    }
-                    std::sort(result.begin(), result.end());
-                    return result;
+                    std::string miss;
+                    return merged_payout_source->get_detail(
+                        best, chain_id, coinbase_value, /*may_wait=*/false,
+                        [&]() -> std::optional<c2pool::merged::MergedPayoutSource::Weights> {
+                            auto guard = p2p_node->read_tracker();
+                            if (!guard)
+                                return std::nullopt;
+                            return merged_weights(*guard, best, chain_id);
+                        },
+                        miss);
                 });
               } // end MM payout provider
 
@@ -6680,7 +10436,14 @@ int main(int argc, char* argv[]) {
                             if (it == merged_broadcasters.end()) return;
                             try {
                                 auto block_bytes = ParseHex(block_hex);
-                                it->second->submit_block_raw(block_bytes);
+                                const size_t peers = it->second->submit_block_raw(block_bytes);
+                                if (peers == 0)
+                                    LOG_WARNING << "[MM:" << it->second->symbol()
+                                                << "] found block relayed to NO peers ("
+                                                << block_bytes.size() << " bytes)";
+                                else
+                                    LOG_INFO << "[MM:" << it->second->symbol() << "] found block relayed to "
+                                             << peers << " peers (" << block_bytes.size() << " bytes)";
                             } catch (const std::exception& e) {
                                 LOG_WARNING << "[" << it->second->symbol()
                                             << "] Merged P2P relay failed: " << e.what();
@@ -6705,11 +10468,32 @@ int main(int argc, char* argv[]) {
                         web_server.trigger_work_refresh_debounced();
                     });
 
-                    // Wire DOGE block verifier.
-                    // Note: the aux block hash from createauxblock is NOT the chain
-                    // block hash. After submitauxblock, the actual block gets a
-                    // different hash (includes AuxPoW proof). We verify by checking
-                    // if the daemon's best block height >= our block height.
+                    // Wire the merged found-block verifiers: our block against
+                    // the aux chain's best chain at the height it was mined at
+                    // (aux_verdict). DOGE and NMC read their embedded header
+                    // chains when present; any other chain its daemon's best
+                    // chain (getblockcount / getblockhash / getblockheader):
+                    // a daemon that merely answers is not a confirmation, and
+                    // a block it took as "inconclusive" is confirmed only if
+                    // its chain ends up with it.
+                    auto header_view = [](const auto* hc) {
+                        ltc::coin::found_block::ChainView view;
+                        view.height_of = [hc](const uint256& hh) -> std::optional<uint32_t> {
+                            auto e = hc->get_header(hh);
+                            if (!e)
+                                return std::nullopt;
+                            return e->height;
+                        };
+                        view.hash_at = [hc](uint32_t hh) -> std::optional<uint256> {
+                            auto e = hc->get_header_by_height(hh);
+                            if (!e)
+                                return std::nullopt;
+                            return e->block_hash;
+                        };
+                        view.tip_height = [hc]() { return hc->height(); };
+                        view.has_tip = [hc]() { return hc->tip().has_value(); };
+                        return view;
+                    };
                     for (auto& chain : merged_chain_specs) {
                         auto parts_check = std::vector<std::string>();
                         { std::istringstream ss(chain); std::string t;
@@ -6719,16 +10503,43 @@ int main(int argc, char* argv[]) {
                             uint32_t cid = static_cast<uint32_t>(std::stoul(parts_check[1]));
                             auto* rpc_backend = mm_manager->get_chain_rpc(cid);
                             if (rpc_backend) {
+                                std::optional<ltc::coin::found_block::ChainView> embedded_view;
+                                if (cid == 98 && doge_chain)
+                                    embedded_view = header_view(doge_chain.get());
+                                else if (cid == 1 && nmc_chain)
+                                    embedded_view = header_view(nmc_chain.get());
+                                // The aux block's own difficulty, off its
+                                // header's bits: the luck of a merged block
+                                // runs against the AUX chain's difficulty. It
+                                // fills the rows already held (stored with
+                                // the parent's) and later ones.
+                                auto header_difficulty = [](const auto* hc) {
+                                    return [hc](const std::string& hash_hex) -> double {
+                                        uint256 h;
+                                        h.SetHex(hash_hex);
+                                        auto e = hc->get_header(h);
+                                        if (!e) return 0.0;
+                                        return chain::target_to_difficulty(
+                                            chain::bits_to_target(e->header.m_bits));
+                                    };
+                                };
+                                if (cid == 98 && doge_chain)
+                                    mi_ptr->add_chain_block_difficulty_lookup(
+                                        sym, header_difficulty(doge_chain.get()));
+                                else if (cid == 1 && nmc_chain)
+                                    mi_ptr->add_chain_block_difficulty_lookup(
+                                        sym, header_difficulty(nmc_chain.get()));
                                 mi_ptr->add_chain_verify_fn(sym,
-                                    [rpc_backend](const std::string& /*hash_hex*/) -> int {
-                                        // For merged blocks, submitauxblock returning success
-                                        // means the daemon accepted it. The block IS in the chain.
-                                        // We verify by checking the daemon is still responsive.
+                                    [rpc_backend, mi_ptr, embedded_view](const std::string& hash_hex) -> int {
+                                        uint256 h;
+                                        h.SetHex(hash_hex);
+                                        const auto found_height = found_block_height(*mi_ptr, hash_hex);
+                                        if (embedded_view)
+                                            return ltc::coin::found_block::aux_verdict(*embedded_view, h, found_height);
                                         try {
-                                            auto tip = rpc_backend->get_best_block_hash();
-                                            return tip.empty() ? 0 : 1; // daemon alive = confirmed
+                                            return c2pool::merged::aux_backend_verdict(*rpc_backend, h, found_height);
                                         } catch (...) {
-                                            return 0; // daemon unreachable — can't verify
+                                            return 0;  // cannot tell: pending
                                         }
                                     });
                             }
@@ -6743,14 +10554,20 @@ int main(int argc, char* argv[]) {
             auto pool_monitor = std::make_unique<ltc::PoolMonitor>();
 
             // Redistribute mode for invalid/empty miner addresses (V2: hybrid support)
-            auto hybrid_weights = ltc::parse_redistribute_spec(redistribute_mode_str);
+            // split: decided by the MiningInterface (set_split_owner above);
+            // the Redistributor runs the spec's other terms (pplns for split
+            // alone), used only when no owner could be set.
+            auto hybrid_weights = ltc::split_fallback_weights(ltc::parse_redistribute_spec(redistribute_mode_str));
             auto redistributor = std::make_unique<ltc::Redistributor>();
             redistributor->set_hybrid_weights(hybrid_weights);
-            LOG_INFO << "Redistribute mode: " << ltc::format_hybrid_weights(hybrid_weights);
+            LOG_INFO << "Redistribute mode: "
+                     << (web_server.get_mining_interface()->has_split_owner()
+                             ? std::string("split") : ltc::format_hybrid_weights(hybrid_weights));
 
             // Set operator identity for "fee" and "boost" modes.
-            // get_node_fee_hash160() extracts the hash160 from the P2PKH fee scriptPubKey
-            // that was set earlier via set_node_fee_from_address().
+            // get_node_fee_hash160() extracts the hash160 from the fee scriptPubKey
+            // that was set earlier via set_node_fee_from_address(); the type is
+            // the operator address's own (P2SH paid as P2PKH would pay nobody).
             {
                 auto op_h160 = web_server.get_mining_interface()->get_node_fee_hash160();
                 if (op_h160.size() == 40) {
@@ -6758,7 +10575,11 @@ int main(int argc, char* argv[]) {
                     for (int i = 0; i < 20; ++i)
                         op_hash.data()[i] = static_cast<uint8_t>(
                             std::stoul(op_h160.substr(i * 2, 2), nullptr, 16));
-                    redistributor->set_operator_identity(op_hash, 0); // P2PKH
+                    // The operator's own script type (p2pool: my_pubkey_type).
+                    std::string op_atype;
+                    core::address_to_hash160(node_owner_address, op_atype);
+                    const uint8_t op_type = op_atype == "p2sh" ? 2 : op_atype == "p2wpkh" ? 1 : 0;
+                    redistributor->set_operator_identity(op_hash, op_type);
                 }
             }
 
@@ -6778,26 +10599,57 @@ int main(int argc, char* argv[]) {
             if (p2p_node) {
                 auto* redistributor_ptr = redistributor.get();
                 auto* node_ptr = p2p_node.get();
+                // The pick reads the tracker: only under its read lock (a
+                // try-lock from the stratum thread; when the compute thread
+                // holds it, the operator / donation identity instead). The
+                // callbacks are published under MiningInterface's mutex: the
+                // HTTP thread can build a payout too (mining_submit).
+                const auto hex160 = [](const uint160& h) {
+                    static const char* HEX = "0123456789abcdef";
+                    std::string out;
+                    out.reserve(40);
+                    const unsigned char* bytes = h.data();
+                    for (int i = 0; i < 20; ++i) {
+                        out += HEX[bytes[i] >> 4];
+                        out += HEX[bytes[i] & 0x0f];
+                    }
+                    return out;
+                };
+                const auto pick_locked = [redistributor_ptr, node_ptr]() {
+                    auto guard = node_ptr->read_tracker();
+                    auto result = redistributor_ptr->pick_if_locked(guard, *guard, node_ptr->best_share_hash());
+                    // No recipient (no operator identity set, nothing in the
+                    // window) or a type a share cannot carry: the combined
+                    // donation (P2SH), never the zero key.
+                    if (result.pubkey_hash.IsNull() || result.pubkey_type > 2) {
+                        std::memcpy(result.pubkey_hash.data(),
+                                    ltc::PoolConfig::COMBINED_DONATION_SCRIPT.data() + 2, 20);
+                        result.pubkey_type = 2;
+                    }
+                    return result;
+                };
+                // The pick with its pubkey type (P2SH donation, a P2SH / P2WPKH
+                // miner): decide_job_payout pays the recipient's own script type.
+                web_server.get_mining_interface()->set_redistribute_fn(
+                    [pick_locked, hex160]() -> std::pair<std::string, uint8_t> {
+                        const auto result = pick_locked();
+                        return {hex160(result.pubkey_hash), result.pubkey_type};
+                    });
                 web_server.get_mining_interface()->set_address_fallback_fn(
-                    [redistributor_ptr, node_ptr](const std::string& /*bad_addr*/) -> std::string {
-                        auto best = node_ptr->best_share_hash();
-                        auto result = redistributor_ptr->pick(node_ptr->tracker(), best);
-                        static const char* HEX = "0123456789abcdef";
-                        std::string h160;
-                        h160.reserve(40);
-                        const unsigned char* bytes = result.pubkey_hash.data();
-                        for (int i = 0; i < 20; ++i) {
-                            h160 += HEX[bytes[i] >> 4];
-                            h160 += HEX[bytes[i] & 0x0f];
-                        }
-                        return h160;
+                    [pick_locked, hex160](const std::string& /*bad_addr*/) -> std::pair<std::string, uint8_t> {
+                        const auto result = pick_locked();
+                        return {hex160(result.pubkey_hash), result.pubkey_type};
                     });
             } else if (!payout_address.empty()) {
                 // Solo/custodial: invalid miner address → use node operator address
+                // (with its own type; a P2WSH / P2TR one cannot be a share's).
                 web_server.get_mining_interface()->set_address_fallback_fn(
-                    [&payout_address](const std::string& /*bad_addr*/) -> std::string {
+                    [&payout_address](const std::string& /*bad_addr*/) -> std::pair<std::string, uint8_t> {
                         std::string atype;
-                        return core::address_to_hash160(payout_address, atype);
+                        auto h160 = core::address_to_hash160(payout_address, atype);
+                        if (h160.size() != 40 || (atype != "p2pkh" && atype != "p2sh" && atype != "p2wpkh"))
+                            return {std::string(), 0};
+                        return {h160, static_cast<uint8_t>(atype == "p2sh" ? 2 : atype == "p2wpkh" ? 1 : 0)};
                     });
             }
             // Keep redistributor alive for the lifetime of the pool
@@ -6910,11 +10762,24 @@ int main(int argc, char* argv[]) {
                 }
                 if (g_shutdown_requested) {
                     LOG_INFO << "Shutdown requested during sync — exiting";
+                    ordered_shutdown();
                     return 0;
                 }
                 LOG_INFO << "[EMB-LTC] Synced: headers=" << embedded_chain->height()
                          << " utxo_blocks=" << (ltc_utxo_cache ? ltc_utxo_cache->blocks_connected() : 0)
                          << " — starting Stratum";
+                // Warm start: with the UTXO already at the tip no bootstrap block
+                // is fetched, and MWEB state is not persisted. Ask for the tip's
+                // full block once so the degraded start ends without waiting for
+                // the next LTC block.
+                if (mweb_tracker && !mweb_tracker->has_state() && embedded_broadcaster) {
+                    if (auto tip = embedded_chain->tip()) {
+                        LOG_INFO << "[EMB-LTC] No MWEB state yet — requesting the tip's full block "
+                                 << tip->block_hash.GetHex().substr(0, 16)
+                                 << " (h=" << tip->height << ")";
+                        embedded_broadcaster->request_full_block(tip->block_hash);
+                    }
+                }
             }
 
             // ── Explorer API callbacks ────────────────────────────────────────
@@ -6923,7 +10788,9 @@ int main(int argc, char* argv[]) {
                 auto* ltc_chain = embedded_chain.get();
                 auto* ltc_udb = ltc_utxo_db.get();
                 auto* dg_chain = doge_chain.get();
-                auto* dg_udb = doge_utxo_db.get();
+                // The DOGE blocks live in the DB of the lane that writes them
+                // (the accrual set's, the full set's once it is live).
+                auto dg_full = doge_full;
                 bool testnet = settings->m_testnet;
 
                 // getblockchaininfo
@@ -6979,9 +10846,10 @@ int main(int argc, char* argv[]) {
 
                 // getblock — deserialize raw block from LevelDB, run block_to_explorer_json
                 mi->set_explorer_getblock_fn(
-                    [ltc_chain, ltc_udb, dg_chain, dg_udb, testnet,
+                    [ltc_chain, ltc_udb, dg_chain, dg_full, testnet,
                      explorer_depth_ltc, explorer_depth_doge]
                     (const std::string& hash_hex, const std::string& chain) -> nlohmann::json {
+                        auto* dg_udb = dg_full->explorer_db.load();
                         // Resolve hash to height via HeaderChain
                         uint256 blk_hash;
                         blk_hash.SetHex(hash_hex);
@@ -7244,6 +11112,7 @@ int main(int argc, char* argv[]) {
 
             if (!web_server.start()) {
                 LOG_ERROR << "Failed to start integrated mining pool";
+                ordered_shutdown();
                 return 1;
             }
             
@@ -7416,6 +11285,14 @@ int main(int argc, char* argv[]) {
                         : static_cast<int64_t>(std::time(nullptr));
                     blk.accepted = true;
                     blk.miner = ctx.miner;
+                    // The DOGE block's own difficulty (display: its luck).
+                    blk.difficulty = chain::target_to_difficulty(doge_target);
+                    // The pool rate at find, when the share is this recent
+                    // (MiningInterface::gross_pool_hashrate_at).
+                    if (ctx.share_ts > 0)
+                        blk.pool_hashrate = mi_ptr_for_merge->gross_pool_hashrate_at(
+                            static_cast<double>(ctx.share_ts),
+                            static_cast<double>(std::time(nullptr)));
                     // Request full DOGE block from P2P to get exact coinbase_value.
                     // The block arrives async — we set coinbase_value=0 now and update
                     // when the DOGE block arrives via the full_block callback.
@@ -7440,6 +11317,8 @@ int main(int argc, char* argv[]) {
                         rec.accepted = blk.accepted; rec.coinbase_value = blk.coinbase_value;
                         rec.is_local = blk.is_local; rec.parent_height = blk.parent_height;
                         rec.miner = blk.miner;
+                        rec.difficulty = blk.difficulty;
+                        rec.pool_hashrate = blk.pool_hashrate;   // a held one is kept
                         ms->store(rec);
                     }
 
@@ -7517,6 +11396,46 @@ int main(int argc, char* argv[]) {
                 // runs, whose luck point the one-shot backfill can never reach.
                 web_server.get_mining_interface()->set_block_field_lookups(
                     diff_lookup, ts_lookup);
+                // The height of each row's block in the header chain: fills a
+                // row stored at height 0 and corrects one the header chain
+                // contradicts. Pre-fix peer rows hold the share ABSHEIGHT
+                // (27707625 for LTC block 3211872), which also left them
+                // "pending" forever: the verdict waited for the chain to reach
+                // that height. Runs before the re-verification below.
+                auto height_lookup = [hc](const std::string& block_hash_hex) -> uint64_t {
+                    uint256 h;
+                    h.SetHex(block_hash_hex);
+                    auto entry = hc->get_header(h);
+                    return entry ? static_cast<uint64_t>(entry->height) : 0;
+                };
+                web_server.get_mining_interface()->backfill_found_block_heights(height_lookup);
+                // Kept for a row recorded at height 0 after this backfill:
+                // it learns its height when its block confirms.
+                web_server.get_mining_interface()->set_block_height_lookup(height_lookup);
+                // The stretch of time the header chain holds. With it the
+                // confirm lane can tell a pending block the chain does NOT
+                // hold -- the finds stored at the share absheight that never
+                // reached the chain: their hash is unknown although the
+                // chain spans their time -- from one it merely cannot judge
+                // (a chain rooted at a later checkpoint, or still syncing).
+                // A fast-start checkpoint is a root without a header: the
+                // first header above it dates the chain's start then.
+                web_server.get_mining_interface()->set_block_chain_span_fn(
+                    [hc]() -> std::pair<uint64_t, uint64_t> {
+                        const auto tip = hc->tip();
+                        const uint32_t low = hc->lowest_height();
+                        auto first = hc->get_header_by_height(low);
+                        if (!first || first->header.m_timestamp == 0)
+                            first = hc->get_header_by_height(low + 1);
+                        if (!tip || !first)
+                            return {0, 0};
+                        return {first->header.m_timestamp, tip->header.m_timestamp};
+                    });
+                // Only heights above the tip (no LTC block can sit there) are
+                // corrected: a header chain on a wrong checkpoint must not
+                // rewrite correct ones.
+                web_server.get_mining_interface()->correct_found_block_heights(
+                    height_lookup, static_cast<uint64_t>(hc->height()));
             }
 
             // #159 (G2): re-verify any found block that was still pending at the
@@ -7524,6 +11443,36 @@ int main(int argc, char* argv[]) {
             // so a restored pending row now gets confirm/orphan checks instead
             // of staying "pending" on the dashboard forever.
             web_server.get_mining_interface()->reverify_pending_found_blocks();
+
+            // --import-found-blocks: the pool's found-block history from another
+            // node (core/found_block_import.hpp). Every block is validated
+            // against the embedded header chains wired above, once they are
+            // synced; rows the ledger holds only gain missing fields.
+            if (!import_found_blocks_paths.empty()) {
+                namespace fbi = core::found_block_import;
+                fbi::Source src;
+                src.primary_chain = ltc::dashboard::chain_label(settings->m_testnet);
+                src.primary = fbi::header_chain_lookup(embedded_chain.get());
+                if (doge_chain)
+                    src.aux["DOGE"] = fbi::header_chain_lookup(doge_chain.get());
+                if (explorer_enabled && embedded_chain && ltc_utxo_db)
+                    src.pays_pool = ltc::found_block::raw_block_pool_check(
+                        embedded_chain.get(), ltc_utxo_db.get());
+                if (!embedded_chain)
+                    LOG_ERROR << "[Pool] --import-found-blocks validates every block against"
+                                 " the embedded LTC header chain, which this node does not run"
+                                 " (--no-embedded-ltc): nothing can be imported";
+                std::vector<fbi::File> files;
+                for (const auto& path : import_found_blocks_paths) {
+                    fbi::File f{path, fbi::read_file(path)};
+                    LOG_INFO << "[Pool] found-block import from " << path << ": "
+                             << f.parsed.rows.size() << " rows ("
+                             << (f.parsed.format.empty() ? "unreadable" : f.parsed.format) << ")";
+                    files.push_back(std::move(f));
+                }
+                web_server.get_mining_interface()->start_found_block_import(
+                    std::move(files), std::move(src));
+            }
 
             // Load persisted merged blocks into mm_manager BEFORE block scan.
             {
@@ -7546,6 +11495,8 @@ int main(int argc, char* argv[]) {
                         blk.is_local = rec.is_local;
                         blk.parent_height = rec.parent_height;
                         blk.miner = rec.miner;
+                        blk.difficulty = rec.difficulty;   // 0 on an older record
+                        blk.pool_hashrate = rec.pool_hashrate;   // 0: not known
                         mm->add_discovered_block(blk);  // dedup handles duplicates
                         ++loaded;
                     }
@@ -7599,8 +11550,10 @@ int main(int argc, char* argv[]) {
                         LOG_INFO << "[BLOCK-SCAN] Scanning " << scan_depth << " shares from "
                                  << heads.size() << " head(s) (latest block ts=" << latest_block_ts
                                  << ", existing=" << existing.size() << ")";
+                        // Through the node: the hooks read under this guard
+                        // (no second shared lock on this thread).
                         for (const auto& [head_hash, _] : heads)
-                            guard->scan_chain_for_blocks(head_hash, scan_depth);
+                            p2p_node->scan_chain_for_blocks(guard, head_hash, scan_depth);
                     }
                     } // guard
                 }
@@ -7738,8 +11691,15 @@ int main(int argc, char* argv[]) {
                                       rss_limit_mb]() {
                 constexpr int CHECK_SEC = 10;
                 constexpr int FREEZE_SEC = 30;
+                // Sleeps that end at the shutdown: the main thread joins this
+                // thread first thing after its loop (it waited up to 30 s).
+                auto nap = [](int sec) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(sec);
+                    while (!g_shutdown_requested && std::chrono::steady_clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                };
                 // Grace period: let the event loop start up before monitoring
-                std::this_thread::sleep_for(std::chrono::seconds(FREEZE_SEC));
+                nap(FREEZE_SEC);
 
                 // RSS reader (works on Linux via /proc, returns 0 elsewhere)
                 auto read_rss_mb = []() -> long {
@@ -7762,7 +11722,7 @@ int main(int argc, char* argv[]) {
                 };
 
                 while (!g_shutdown_requested) {
-                    std::this_thread::sleep_for(std::chrono::seconds(CHECK_SEC));
+                    nap(CHECK_SEC);
                     if (g_shutdown_requested) break;
 
                     // RSS limit check — catch memory leaks before OOM killer
@@ -7873,12 +11833,7 @@ int main(int argc, char* argv[]) {
             // Stop external watchdog thread (g_shutdown_requested is already true)
             if (ext_watchdog.joinable())
                 ext_watchdog.join();
-
-            // Save stats on shutdown
-            mi_ptr->save_stat_log();
-
-            if (p2p_node) p2p_node->shutdown();
-            enhanced_node->shutdown();
+            ordered_shutdown();
         }
         else if (sharechain_mode) {
             LOG_INFO << "Starting enhanced C2Pool sharechain node...";
@@ -7916,6 +11871,7 @@ int main(int argc, char* argv[]) {
                 }
             }
             work_guard.reset();
+            log_shutdown_signal();
 
             enhanced_node->shutdown();
         }
@@ -7968,6 +11924,9 @@ int main(int argc, char* argv[]) {
             // Configure for solo mining mode
             solo_server.set_solo_mode(true);
             solo_server.set_stratum_port(static_cast<uint16_t>(stratum_port));  // Set the correct Stratum port
+            solo_server.set_stratum_http_mode(stratum_http_mode);   // no web server here: auto = off
+            solo_server.set_stratum_http_limits(stratum_http_limits);
+            solo_server.set_stratum_tls(core::stratum_tls_setting());   // --stratum-tls
             solo_server.get_mining_interface()->set_stratum_config(stratum_config);
             if (!solo_address.empty()) {
                 solo_server.set_solo_address(solo_address);
@@ -8007,8 +11966,10 @@ int main(int argc, char* argv[]) {
                 }
             }
             work_guard.reset();
+            log_shutdown_signal();
         }
         
+        g_shutdown_stores_closed = true;
         LOG_INFO << "c2pool shutdown complete";
         
     } catch (const std::exception& e) {

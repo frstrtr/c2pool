@@ -88,6 +88,9 @@
 #                                    the job, re-pend, restart, HOLD, the timers; the relay node
 #                                    (pathb_relay_node.hpp): tokens per frame, a join over the
 #                                    relay, two relay nodes over loopback TCP
+#   v37_xmr_pathb_ref_identity_kat   payee and owner key references held under their own
+#                                    identity: the node's map, a join attempt's map, the
+#                                    load's map
 #
 # DRIFT-GUARD: this tree is outside the glob of
 # tools/ci/check_test_target_allowlist.py, so every target below is listed by
@@ -96,6 +99,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 if (BUILD_TESTING)
+    # Registered as shards and a gather below.
+    set(_pathb_sharded v37_xmr_joiner_kat v37_xmr_pathb_node_join_kat v37_xmr_pathb_node_kat)
     foreach(_pathb_kat
             v37_xmr_side_data_v3_kat
             v37_xmr_pathb_body_v3_kat
@@ -148,11 +153,12 @@ if (BUILD_TESTING)
             v37_xmr_relay_family_c_kat
             v37_xmr_pathb_store_kat
             v37_xmr_pathb_node_kat
-            v37_xmr_pathb_node_join_kat)
+            v37_xmr_pathb_node_join_kat
+            v37_xmr_pathb_ref_identity_kat)
         add_executable(${_pathb_kat} ${_pathb_kat}.cpp)
         target_include_directories(${_pathb_kat} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_link_libraries(${_pathb_kat} PRIVATE xmr_pathb)
-        if (NOT _pathb_kat STREQUAL "v37_xmr_joiner_kat")
+        if (NOT _pathb_kat IN_LIST _pathb_sharded)
             add_test(NAME ${_pathb_kat} COMMAND ${_pathb_kat})
         endif()
     endforeach()
@@ -178,17 +184,46 @@ if (BUILD_TESTING)
         add_test(NAME v37_xmr_joiner_kat_s${_joiner_shard}
                 COMMAND v37_xmr_joiner_kat --shard=${_joiner_shard}/${_joiner_n} --out=${_joiner_out})
         set_tests_properties(v37_xmr_joiner_kat_s${_joiner_shard} PROPERTIES
-                LABELS slow FIXTURES_SETUP v37_xmr_joiner_kat_shards)
+                LABELS slow COST 307 FIXTURES_SETUP v37_xmr_joiner_kat_shards)
     endforeach()
     add_test(NAME v37_xmr_joiner_kat COMMAND v37_xmr_joiner_kat --gather=${_joiner_n} --out=${_joiner_out})
     set_tests_properties(v37_xmr_joiner_kat PROPERTIES
             LABELS slow FIXTURES_REQUIRED v37_xmr_joiner_kat_shards)
-    # v37_xmr_pathb_node_join_kat joins chains of 4,700+ carriers through PathbNode.
-    set_tests_properties(v37_xmr_pathb_node_join_kat PROPERTIES TIMEOUT 3000)
+    # v37_xmr_pathb_node_join_kat runs as the shards v37_xmr_pathb_node_join_kat_s0 .. _s4 (--shard=i/5); the
+    # test v37_xmr_pathb_node_join_kat gathers their results (--gather=5) and requires them as a fixture.
+    set(_node_join_shards 0 1 2 3 4)
+    list(LENGTH _node_join_shards _node_join_n)
+    set(_node_join_out ${CMAKE_CURRENT_BINARY_DIR}/v37_xmr_pathb_node_join_kat.result)
+    foreach(_node_join_shard IN LISTS _node_join_shards)
+        add_test(NAME v37_xmr_pathb_node_join_kat_s${_node_join_shard}
+                COMMAND v37_xmr_pathb_node_join_kat --shard=${_node_join_shard}/${_node_join_n} --out=${_node_join_out})
+        set_tests_properties(v37_xmr_pathb_node_join_kat_s${_node_join_shard} PROPERTIES
+                LABELS slow COST 216 FIXTURES_SETUP v37_xmr_pathb_node_join_kat_shards)
+    endforeach()
+    add_test(NAME v37_xmr_pathb_node_join_kat
+            COMMAND v37_xmr_pathb_node_join_kat --gather=${_node_join_n} --out=${_node_join_out})
+    set_tests_properties(v37_xmr_pathb_node_join_kat PROPERTIES
+            LABELS slow FIXTURES_REQUIRED v37_xmr_pathb_node_join_kat_shards)
+    # v37_xmr_pathb_node_kat runs as the shards v37_xmr_pathb_node_kat_s0 .. _s3 (--shard=i/4); the test
+    # v37_xmr_pathb_node_kat gathers their results (--gather=4) and requires them as a fixture.
+    set(_node_shards 0 1 2 3)
+    list(LENGTH _node_shards _node_n)
+    set(_node_out ${CMAKE_CURRENT_BINARY_DIR}/v37_xmr_pathb_node_kat.result)
+    foreach(_node_shard IN LISTS _node_shards)
+        add_test(NAME v37_xmr_pathb_node_kat_s${_node_shard}
+                COMMAND v37_xmr_pathb_node_kat --shard=${_node_shard}/${_node_n} --out=${_node_out})
+        set_tests_properties(v37_xmr_pathb_node_kat_s${_node_shard} PROPERTIES
+                LABELS slow COST 390 FIXTURES_SETUP v37_xmr_pathb_node_kat_shards)
+    endforeach()
+    add_test(NAME v37_xmr_pathb_node_kat COMMAND v37_xmr_pathb_node_kat --gather=${_node_n} --out=${_node_out})
+    set_tests_properties(v37_xmr_pathb_node_kat PROPERTIES
+            LABELS slow FIXTURES_REQUIRED v37_xmr_pathb_node_kat_shards)
     # v37_xmr_pathb_node_kat runs the relay node and its threads; deferfound submits a found block through the monerod
     # arm (xmr_node: the RPC bodies).
     find_package(Threads REQUIRED)
     target_link_libraries(v37_xmr_pathb_node_kat PRIVATE xmr_node Threads::Threads)
     # v37_xmr_pathb_node_join_kat drives a restarted joined node through the relay node as well.
     target_link_libraries(v37_xmr_pathb_node_join_kat PRIVATE Threads::Threads)
+    # v37_xmr_pathb_ref_identity_kat runs relay nodes in manual mode.
+    target_link_libraries(v37_xmr_pathb_ref_identity_kat PRIVATE Threads::Threads)
 endif()

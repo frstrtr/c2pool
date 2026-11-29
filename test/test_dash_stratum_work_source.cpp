@@ -16,8 +16,11 @@
 // allowlist, or it becomes a #143-style NOT_BUILT sentinel that reds master.
 
 #include <impl/dash/stratum/work_source.hpp>
+#include <impl/dash/coin/vendor/bls_mode_guard.hpp>  // DashBlsModeGuard
 
 #include <impl/dash/stratum/submit_payee_guard.hpp>  // check_submit_payee (stale-payee fix)
+#include <impl/dash/stratum/won_block_record.hpp>    // won_block_height (stale-job block height)
+#include <impl/dash/coin/block_confirm.hpp>         // resolve_status (confirm/orphan verdict)
 #include <impl/dash/coinbase_builder.hpp>     // compute_dash_payouts, build, split_coinb, be_hex_u32
 #include <impl/dash/coin/block_producer.hpp>  // coinbase_txid, compute_merkle_root, serialize_header80, target_from_nbits
 #include <impl/dash/coin/zmq_tip_notify.hpp>  // dash::coin::TipHashDedup, zmq_hashblock_frame_to_hex (ZMQ hashblock instant tip-notify)
@@ -48,8 +51,10 @@
 #include <functional>
 #include <sstream>
 #include <stdexcept>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -225,6 +230,12 @@ TEST(DashStratumWorkSource, ConfigDefaultsMatchStratumConfigWithX11Overrides)
     EXPECT_DOUBLE_EQ(cfg.set_difficulty_multiplier, 1.0);
     // Runtime coin tag for the coin-agnostic core log lines (#732).
     EXPECT_EQ(cfg.coin_symbol, "DASH");
+    // Dash Core v24: version bits 13 (v24) and 14 (evo_shares) are never
+    // rollable; BIP320's default 0x1fffe000 would let a miner flip them.
+    EXPECT_EQ(cfg.version_rolling_pool_mask, 0x1fff8000u);
+    EXPECT_EQ(cfg.version_rolling_pool_mask & 0x6000u, 0u);
+    EXPECT_EQ(core::stratum::StratumConfig{}.version_rolling_pool_mask, 0x1fffe000u)
+        << "every other coin keeps the BIP320 default";
 }
 
 TEST(DashStratumWorkSource, WorkGenerationStartsZeroAndBumps)
@@ -598,6 +609,50 @@ TEST(DashStratumWorkSource, MiningSubmitRejectsLowDifficulty)
     EXPECT_FALSE(result[0].get<bool>());
     EXPECT_EQ(result[1][0].get<int>(), 23);   // Low difficulty share
     EXPECT_FALSE(rig.fx.submit_called);
+}
+
+// The DASH registry stamps when a session's accepted counter last moved, so the
+// dashboard's share age and stalled state are exact.
+TEST(DashStratumWorkSource, UpdateStratumWorkerStampsLastAccepted)
+{
+    SubmitRig rig;
+    core::stratum::WorkerInfo w;
+    w.username = "XfixtureMinerAddress";
+    rig.ws->register_stratum_worker("s", w);
+    rig.ws->update_stratum_worker("s", 1e9, 0.0, 1.0, 0, 1, 0);
+    EXPECT_EQ(rig.ws->get_stratum_workers().at("s").last_accepted_at,
+              std::chrono::steady_clock::time_point{});
+    const auto before = std::chrono::steady_clock::now();
+    rig.ws->update_stratum_worker("s", 1e9, 0.0, 1.0, 3, 1, 0);
+    EXPECT_GE(rig.ws->get_stratum_workers().at("s").last_accepted_at, before);
+}
+
+// The per-session counters belong to the stratum session (update_stratum_worker
+// by session id). mining_submit must not credit another session of the same
+// address: a rig's idle failover connection would then read as hashing.
+TEST(DashStratumWorkSource, MiningSubmitLeavesSessionCountersToTheSession)
+{
+    SubmitRig rig;
+    core::stratum::WorkerInfo idle;
+    idle.username = "XfixtureMinerAddress";
+    idle.worker_name = "rig1";
+    rig.ws->register_stratum_worker("a-failover", idle);   // sorts first
+    core::stratum::WorkerInfo live = idle;
+    rig.ws->register_stratum_worker("b-hashing", live);
+
+    // A low-difficulty reject, then a share accept, from the same address.
+    rig.job.share_bits  = 0x1c00ffffu;
+    rig.job.block_nbits = "1c00ffff";
+    const uint256 hard_target = dash::coin::target_from_nbits(0x1c00ffffu);
+    auto r1 = rig.submit(rig.find_nonce([&](const uint256& pow) { return pow > hard_target; }));
+    ASSERT_TRUE(r1.is_array());
+
+    const auto w = rig.ws->get_stratum_workers();
+    EXPECT_EQ(w.at("a-failover").accepted, 0u);
+    EXPECT_EQ(w.at("a-failover").rejected, 0u)
+        << "the failover session was credited a sibling's submit";
+    EXPECT_EQ(w.at("b-hashing").rejected, 0u)
+        << "mining_submit writes no registry counters";
 }
 
 TEST(DashStratumWorkSource, MiningSubmitWonBlockAssemblesAndBroadcasts)
@@ -1664,6 +1719,205 @@ TEST(DashStratumWorkSource, WonBlockAcrossTipMoveIsSubmittedAsHeightRace)
     EXPECT_TRUE(result.get<bool>());          // the miner's work was honest
     EXPECT_TRUE(rig.fx.submit_called);        // ...and the race block IS dispatched
     EXPECT_TRUE(rig.fx.submit_height_race);   // ...flagged HeightRace -> RPC-first dispatch
+}
+
+// ── A block solved on a STALE job is recorded at the JOB's height ───────────
+//
+// 2026-10-25 18:52:21Z, private DASH v36 primary: the --bestcl-policy freshness
+// gate declined new templates for 376 s, the rigs kept the last job (prev =
+// 2561315) and solved it while the network was at 2561318. The won-block arm
+// took the height from cached_work() -- empty at that moment -- so the node
+// logged height~=0, stored the /recent_blocks row at height 0, the confirm lane
+// asked which block won height 0 and left the row pending forever, and the
+// hashrate chart drew it as a green "Block Found!" with Height "?". The reserve
+// read the height from the block's own coinbase (BIP34) and got 2561316 /
+// orphaned. These KATs pin the finder's stratum arm to the same answer.
+
+namespace {
+
+// Won-block rig: trivial block target, nonce mined in-test (as above).
+uint32_t won_nonce(SubmitRig& rig)
+{
+    rig.job.share_bits  = 0x207fffffu;
+    rig.job.block_nbits = "207fffff";
+    const uint256 block_target = dash::coin::target_from_nbits(0x207fffffu);
+    return rig.find_nonce([&](const uint256& pow) { return pow <= block_target; });
+}
+
+struct FoundCapture {
+    bool     called = false;
+    uint32_t height = 0;
+    uint64_t subsidy = 0;
+    uint256  hash;
+};
+
+void capture_found(SubmitRig& rig, FoundCapture& out)
+{
+    rig.ws->set_on_found_block_fn(
+        [&out](uint32_t height, const uint256& block_hash, const std::string&,
+               bool, uint64_t subsidy) {
+            out.called  = true;
+            out.height  = height;
+            out.subsidy = subsidy;
+            out.hash    = block_hash;
+        });
+}
+
+}  // namespace
+
+// The job's height and subsidy, not the cache's, when the cached template has
+// moved on to the next height between job issue and the solve.
+TEST(DashStratumWorkSource, WonBlockOnMovedTemplateRecordsTheJobsHeight)
+{
+    SubmitRig rig;                              // job cut at h=424242
+    const uint32_t nonce = won_nonce(rig);
+    FoundCapture found;
+    capture_found(rig, found);
+
+    rig.fx.fallback_work = rotated_work();      // cache moves to h=424243
+    rig.fx.fallback_work.m_coinbase_value = kCoinbaseValue + 5555;
+    rig.ws->bump_work_generation();
+
+    auto result = rig.submit(nonce);
+    ASSERT_TRUE(result.is_boolean());
+    EXPECT_TRUE(result.get<bool>());
+    ASSERT_TRUE(rig.fx.submit_called);
+    EXPECT_EQ(rig.fx.submit_height, 424242u)
+        << "the broadcaster must be told the block's own height, not the cache's";
+    ASSERT_TRUE(found.called);
+    EXPECT_EQ(found.height, 424242u)
+        << "the dashboard record must carry the job's height (cache is at 424243)";
+    EXPECT_EQ(found.subsidy, kCoinbaseValue)
+        << "the record must carry the job's frozen subsidy, not the cache's";
+    EXPECT_EQ(found.hash, rig.pow_for(nonce));
+}
+
+// The incident shape: nothing cached at all when the solve arrives (the serve
+// gate declining, a set-gap). Before the fix the height was 0.
+TEST(DashStratumWorkSource, WonBlockOnEmptyCacheRecordsTheJobsHeight)
+{
+    SubmitRig rig;                              // job cut at h=424242
+    const uint32_t nonce = won_nonce(rig);
+    FoundCapture found;
+    capture_found(rig, found);
+
+    rig.fx.fallback_work = dash::coin::DashWorkData{};   // set-gap: no template
+    rig.ws->invalidate_template_cache("kat: serve gate declining");
+    ASSERT_TRUE(rig.ws->get_current_work_template().empty())
+        << "precondition: the cache must be empty when the solve arrives";
+
+    auto result = rig.submit(nonce);
+    ASSERT_TRUE(result.is_boolean());
+    EXPECT_TRUE(result.get<bool>());
+    ASSERT_TRUE(rig.fx.submit_called);
+    EXPECT_EQ(rig.fx.submit_height, 424242u);
+    ASSERT_TRUE(found.called);
+    EXPECT_EQ(found.height, 424242u) << "an empty cache must not record height 0";
+    EXPECT_EQ(found.subsidy, kCoinbaseValue);
+}
+
+// End to end, the way main_dash wires it: the stale-job block lands in
+// /recent_blocks at its real height, the confirm/orphan lane (the daemonless
+// resolve_status verdict main_dash arms) sees a different block on the best
+// chain at that height and flips the row to orphaned, and the row the
+// dashboard's hashrate chart reads carries that height and status.
+TEST(DashStratumWorkSource, StaleJobBlockResolvesOrphanedOnTheDashboard)
+{
+    SubmitRig rig;                              // job cut at h=424242
+    const uint32_t nonce = won_nonce(rig);
+
+    core::MiningInterface mi(/*testnet=*/false, nullptr,
+                             c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4294967296.0; });
+    // An earlier block of ours, so the stale one is not the pool's first.
+    uint256 earlier;
+    earlier.SetHex("00000000000000aa000000000000000000000000000000000000000000000001");
+    mi.record_found_block(424100, earlier, 1751000000u, "DASH", "XfixtureMinerAddress",
+                          earlier.GetHex(), 1.0, 0.0, 0.0, kCoinbaseValue,
+                          core::MiningInterface::BlockAuthorship::this_node);
+
+    rig.ws->set_on_found_block_fn(
+        [&mi](uint32_t height, const uint256& block_hash, const std::string& miner,
+              bool, uint64_t subsidy) {
+            mi.record_found_block(height, block_hash, 1751000600u, "DASH", miner,
+                                  block_hash.GetHex(), 1.0, 0.0, 0.0, subsidy,
+                                  core::MiningInterface::BlockAuthorship::this_node);
+        });
+
+    rig.fx.fallback_work = dash::coin::DashWorkData{};   // the incident: no template
+    rig.ws->invalidate_template_cache("kat: serve gate declining");
+
+    auto result = rig.submit(nonce);
+    ASSERT_TRUE(result.is_boolean());
+    ASSERT_TRUE(result.get<bool>());
+    const uint256 ours = rig.pow_for(nonce);
+
+    // The network moved on: a competitor holds 424242 and the tip is 424245.
+    uint256 competitor;
+    competitor.SetHex("00000000000000bb000000000000000000000000000000000000000000000002");
+    std::map<uint32_t, uint256> best = {{424242u, competitor}};
+    const uint32_t tip = 424245u;
+    mi.set_block_verify_fn([&mi, &best, tip](const std::string& hash_hex) -> int {
+        uint256 h; h.SetHex(hash_hex);
+        uint32_t found_height = 0;
+        for (const auto& b : mi.get_found_blocks())
+            if (b.hash == hash_hex) { found_height = static_cast<uint32_t>(b.height); break; }
+        return dash::coin::block_confirm::resolve_status(
+            [&best](uint32_t hh) -> std::optional<uint256> {
+                auto it = best.find(hh);
+                if (it == best.end()) return std::nullopt;
+                return it->second;
+            },
+            tip, h, found_height);
+    });
+    EXPECT_LT(mi.run_block_verification_now(ours.GetHex()), 0)
+        << "a block replaced at its height must resolve orphaned, not stay pending";
+
+    nlohmann::json row;
+    for (const auto& b : mi.rest_recent_blocks())
+        if (b.value("hash", "") == ours.GetHex()) row = b;
+    ASSERT_TRUE(row.is_object()) << "the stale-job block must be in /recent_blocks";
+    EXPECT_EQ(row["height"].get<uint64_t>(), 424242u);
+    EXPECT_EQ(row["number"].get<uint64_t>(), 424242u);
+    EXPECT_EQ(row["status"].get<std::string>(), "orphaned");
+    EXPECT_EQ(row["subsidy"].get<uint64_t>(), kCoinbaseValue);
+    EXPECT_NE(row["luck_method"].get<std::string>(), "first_block");
+    // Newest first by height: the stale block heads the list the table shows.
+    EXPECT_EQ(mi.rest_recent_blocks()[0].value("hash", ""), ours.GetHex());
+}
+
+// The pure derivation behind the three KATs above.
+TEST(DashWonBlockRecord, HeightComesFromTheCoinbaseBip34Push)
+{
+    SubmitRig rig;                              // job cut at h=424242
+    const auto coinbase = reassemble(rig.job.coinb1, rig.en1, rig.en2, rig.job.coinb2);
+    EXPECT_EQ(dash::stratum::coinbase_bip34_height(coinbase), 424242u);
+
+    // A mainnet-scale height round-trips through the real coinbase builder.
+    Fixture fx(true);
+    fx.fallback_work.m_height = 2561316u;
+    auto ws = fx.make();
+    auto cbr = ws->build_connection_coinbase(uint256::ZERO, "00000000",
+                                             fixture_miner_script(), {});
+    ASSERT_FALSE(cbr.coinb1.empty());
+    EXPECT_EQ(dash::stratum::coinbase_bip34_height(
+                  reassemble(cbr.coinb1, "00000000", "00000000", cbr.coinb2)),
+              2561316u);
+
+    // The cache is consulted only when it IS the job's template.
+    const auto moved = rotated_work();
+    const auto same  = rich_work();
+    EXPECT_EQ(dash::stratum::won_block_height(coinbase, kPrevHashHex, &moved), 424242u);
+    EXPECT_EQ(dash::stratum::won_block_height(coinbase, kPrevHashHex, nullptr), 424242u);
+    const std::vector<unsigned char> garbage = {0x01, 0x02, 0x03};
+    EXPECT_EQ(dash::stratum::coinbase_bip34_height(garbage), 0u);
+    EXPECT_EQ(dash::stratum::won_block_height(garbage, kPrevHashHex, &same), 424242u);
+    EXPECT_EQ(dash::stratum::won_block_height(garbage, kPrevHashHex, &moved), 0u)
+        << "another height's template must never stand in for the job's";
+    EXPECT_EQ(dash::stratum::won_block_height(garbage, kPrevHashHex, nullptr), 0u);
+    EXPECT_TRUE(dash::stratum::template_is_jobs(&same, kPrevHashHex));
+    EXPECT_FALSE(dash::stratum::template_is_jobs(&moved, kPrevHashHex));
+    EXPECT_FALSE(dash::stratum::template_is_jobs(nullptr, kPrevHashHex));
 }
 
 // ── Dashboard stats seam (issue: /local_stats hashrate under-reported) ───────
@@ -4332,4 +4586,153 @@ TEST(DashStratumDashboardSeams, MainDashWiresLocalRatesFromItsStratumServer)
     EXPECT_LT(getter - local_seam, 200u) << "the seam is fed by this StratumServer";
     EXPECT_LT(local_seam - hashrate_seam, 2000u)
         << "wired in the same block as the other stratum dashboard seams";
+}
+
+// ── PoSe oracle re-source (race after a tip change) ─────────────────────────
+//
+// On the hotel reserve (mainnet, daemonless) every stage=oracle-not-at-tip
+// refusal of a punishing quorum commitment came 37-60 ms before the oracle
+// folded the parent: the header tip change re-sourced the template first. The
+// height was then served only when something unrelated re-sourced it, once
+// as late as the next block (h=2566523). The oracle's block handler now
+// re-sources the refused height as soon as it stands on the parent.
+
+namespace {
+std::string code_without_comments(const char* path)
+{
+    std::ifstream in(path);
+    EXPECT_TRUE(in.good()) << "cannot open " << path;
+    std::stringstream buf; buf << in.rdbuf();
+    std::string src = buf.str();
+    for (auto b = src.find("/*"); b != std::string::npos; b = src.find("/*", b)) {
+        const auto e = src.find("*/", b + 2);
+        src.erase(b, e == std::string::npos ? std::string::npos : e + 2 - b);
+    }
+    std::string code;
+    std::istringstream lines(src);
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    return code;
+}
+} // namespace
+
+TEST(DashPoseOracleRefresh, DueOnlyWhenTheOracleFoldedTheRefusedHeightsParent)
+{
+    using WS = dash::stratum::DASHWorkSource;
+    constexpr uint32_t H = 2'566'523;
+    EXPECT_TRUE(WS::pose_oracle_refresh_due(H, H - 1))
+        << "the oracle now stands on the parent of the refused template";
+    EXPECT_FALSE(WS::pose_oracle_refresh_due(0, H - 1)) << "no PoSe refusal open";
+    EXPECT_FALSE(WS::pose_oracle_refresh_due(H, H))
+        << "the refused height itself connected: the tip change re-sources";
+    EXPECT_FALSE(WS::pose_oracle_refresh_due(H, H - 2))
+        << "a catch-up fold below the parent is not the tip the template needs";
+    static_assert(WS::pose_oracle_refresh_due(5, 4), "usable at compile time");
+}
+
+TEST(DashPoseOracleRefresh, FreshWorkSourceHasNoPosePassRefusal)
+{
+    dash::coin::NodeCoinState cs;
+    dash::stratum::DASHWorkSource ws(cs, [] { return dash::coin::DashWorkData{}; });
+    EXPECT_EQ(ws.pose_pass_decline_height(), 0u);
+}
+
+TEST(DashPoseOracleRefresh, ArmDecisionRecordsOnlyAPosePassRefusal)
+{
+    const std::string code = code_without_comments(DASH_WORK_SOURCE_SRC);
+    const auto set = code.find("last_decline_      = served_embedded ?");
+    ASSERT_NE(set, std::string::npos);
+    const auto rec = code.find("pose_pass_decline_height_.store(", set);
+    ASSERT_NE(rec, std::string::npos);
+    EXPECT_LT(rec - set, 200u) << "recorded from the same decision as last_decline_";
+    const auto cond = code.find("why.cause == \"qc-real-pose-unfolded\"", rec);
+    ASSERT_NE(cond, std::string::npos);
+    EXPECT_LT(cond - rec, 200u) << "only the PoSe-pass cause records a height";
+    const auto idle = code.find("observe_ready_idle(now_sec);");
+    ASSERT_NE(idle, std::string::npos);
+    const auto clr = code.find("pose_pass_decline_height_.store(0,", idle);
+    ASSERT_NE(clr, std::string::npos);
+    EXPECT_LT(clr - idle, 200u) << "a ready-idle arm clears it";
+}
+
+TEST(DashPoseOracleRefresh, MainDashReSourcesFromTheOracleBlockHandler)
+{
+    const std::string code = code_without_comments(DASH_MAIN_SRC);
+    const auto fold = code.find("po->on_block(bc.block, bc.height);");
+    ASSERT_NE(fold, std::string::npos);
+    const auto due = code.find("pose_oracle_refresh_due(", fold);
+    ASSERT_NE(due, std::string::npos);
+    EXPECT_LT(due - fold, 600u) << "decided right after the oracle folds";
+    const auto at_tip = code.find("cur->first == bc.height", fold);
+    ASSERT_NE(at_tip, std::string::npos);
+    EXPECT_LT(at_tip, due) << "only when the fold actually advanced the oracle";
+    const auto inv = code.find("ws->invalidate_template_cache(", due);
+    const auto gen = code.find("ws->bump_work_generation();", due);
+    const auto ntf = code.find("stratum_server->notify_all();", due);
+    ASSERT_NE(inv, std::string::npos);
+    ASSERT_NE(gen, std::string::npos);
+    ASSERT_NE(ntf, std::string::npos);
+    EXPECT_LT(ntf - due, 900u) << "the same invalidate + bump + notify as a tip change";
+}
+
+// One BLS mode per binary (vendor/bls_mode_guard.hpp): work_source.cpp
+// (dash_stratum) inlines the BLS-dependent provider-tx checks and template
+// builder, so it must be compiled in the same mode as every other TU of the
+// binary. With the backend in the build (C2POOL_DASH_BLS_EXPECTED), that mode
+// is the backend: a dash_stratum compiled without C2POOL_DASH_BLS fails here
+// (and c2pool-dash refuses to start).
+TEST(DashBlsModeGuard, StratumObjectsShareTheBuildsBlsMode)
+{
+    using namespace dash::coin::vendor;
+    EXPECT_FALSE(bls_mode_mixed()) << "modes seen: " << bls_modes();
+#if defined(C2POOL_DASH_BLS_EXPECTED)
+    EXPECT_EQ(bls_modes(), kBlsModeBackend) << "a translation unit was compiled without C2POOL_DASH_BLS";
+#else
+    EXPECT_EQ(bls_modes(), kBlsModeStub);
+#endif
+}
+
+// The Best Share feed carries the job's block nbits: record_best_pseudoshare
+// forwards the nbits the stratum session passed (the header's nBits, the
+// block target the hash was checked against), so the dashboard measures the
+// record against the difficulty of that job, not the node's difficulty when
+// the submit is processed (one retarget off for a share of an older job).
+TEST(DashStratumWorkSource, BestPseudoshareForwardsTheJobsBlockBits)
+{
+    Fixture f;
+    auto ws = f.make();
+    int calls = 0;
+    double got_diff = 0.0;
+    std::string got_miner, got_bits;
+    core::MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                             c2pool::address::Blockchain::DASH);
+    ws->set_on_share_difficulty_fn(
+        [&](double diff, const std::string& miner, const uint256& pow_hash,
+            const std::string& nbits_hex) {
+            ++calls;
+            got_diff = diff;
+            got_miner = miner;
+            got_bits = nbits_hex;
+            // As main_dash.cpp binds it.
+            mi.record_share_difficulty(diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                                       core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
+        });
+    const std::string job_bits = "1b0404cb";
+    const double job_diff = chain::target_to_difficulty(chain::bits_to_target(0x1b0404cbu));
+    ASSERT_GT(job_diff, 0.0);
+    mi.update_network_difficulty(job_diff * 2.0, "test");   // the template moved on
+
+    ws->record_best_pseudoshare(1234.5, "Xminer", "", "", "", "", "", "", 0, "", job_bits, {});
+    ASSERT_EQ(calls, 1);
+    EXPECT_DOUBLE_EQ(got_diff, 1234.5);
+    EXPECT_EQ(got_miner, "Xminer");
+    EXPECT_EQ(got_bits, job_bits);
+
+    const auto bs = mi.rest_best_share();
+    EXPECT_DOUBLE_EQ(bs["round"]["network_difficulty_at_share"].get<double>(), job_diff);
+    EXPECT_DOUBLE_EQ(bs["round"]["pct_of_block"].get<double>(), 1234.5 / job_diff * 100.0);
+    EXPECT_EQ(bs["round"]["pct_basis"].get<std::string>(), "at_share");
+    EXPECT_DOUBLE_EQ(bs["network_difficulty"].get<double>(), job_diff * 2.0);
 }
