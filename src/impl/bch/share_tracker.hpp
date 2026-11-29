@@ -73,6 +73,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -526,9 +527,9 @@ public:
             ++cnt;
             if (cnt <= 3 || cnt % 10 == 0)
                 LOG_WARNING << "attempt_verify FAILED (" << cnt
-                            << ") for " << share_hash.ToString().substr(0,16)
+                            << ") for " << share_hash.ToString()
                             << " acc_height=" << acc_height
-                            << " last=" << (last.IsNull() ? "null" : last.ToString().substr(0,16))
+                            << " last=" << (last.IsNull() ? "null" : last.ToString())
                             << " error: " << e.what();
             return false;
         }
@@ -1276,8 +1277,15 @@ public:
         if (start.IsNull())
             return {};
 
-        ensure_weights_skiplist();
-        auto sl_result = m_weights_skiplist->query(start, max_shares, desired_weight);
+        // The lock covers the lazy skip list only; its own mutex serializes
+        // the walk (see m_weights_cache_mutex).
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            ensure_weights_skiplist();
+            sl = &*m_weights_skiplist;
+        }
+        auto sl_result = sl->query(start, max_shares, desired_weight);
         return CumulativeWeights{
             std::move(sl_result.weights),
             sl_result.total_weight,
@@ -1299,6 +1307,9 @@ public:
     {
         if (start.IsNull())
             return {};
+
+        // The result cache below is read here and written at the end.
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
 
         // Cache: keyed by (start_hash, max_shares, desired_weight).
         // Same inputs always produce same outputs (deterministic walk).
@@ -1530,16 +1541,26 @@ public:
         std::map<std::vector<unsigned char>, double> result;
         uint64_t sum = 0;
 
+        // The weights are keyed by address (python share.address). Each
+        // address gets its own floor-rounded amount, as python pays it; two
+        // addresses for one script are summed here because this map is keyed
+        // by script (what that script receives). An address equal to python's
+        // donation_address is paid inside the donation output.
+        const auto& net = pool_v35_net();
+        const std::vector<unsigned char> donation_key(net.donation_address.begin(),
+                                                      net.donation_address.end());
         if (!total_weight.IsNull())
         {
-            for (const auto& [script, weight] : weights)
+            for (const auto& [key, weight] : weights)
             {
                 // V35: 99.5% to PPLNS — subsidy * 199 * weight / (200 * total_weight)
                 // Reference: data.py line 924
                 uint64_t amount = (uint288(subsidy) * uint288(199) * weight / (uint288(200) * total_weight)).GetLow64();
-                if (amount > 0)
+                if (amount > 0 && key != donation_key)
                 {
-                    result[script] = static_cast<double>(amount);
+                    auto script = v35_address_to_script(
+                        std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), net);
+                    result[script] += static_cast<double>(amount);
                     sum += amount;
                 }
             }
@@ -1585,6 +1606,7 @@ private:
     // skiplists (standalone SHA256d parent). Wired to chain.on_removed in ctor.
     void invalidate_weight_caches(const uint256& hash)
     {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         if (m_weights_skiplist) m_weights_skiplist->forget(hash);
         m_decayed_cache_valid = false; // chain changed — decayed cache stale
     }
@@ -1596,6 +1618,7 @@ private:
     void prime_pplns_cache(const uint256& start, int32_t max_shares,
                            const CumulativeWeights& weights)
     {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         m_decayed_cache_start = start;
         m_decayed_cache_shares = max_shares;
         // Verification always uses an unlimited desired_weight.
@@ -1628,8 +1651,9 @@ private:
                     auto att = chain::target_to_average_attempts(target);
                     delta.total_weight = att * 65535;
                     delta.total_donation_weight = att * static_cast<uint32_t>(obj->m_donation);
-                    auto addr_bytes = get_share_script(obj);
-                    delta.weights[addr_bytes] = att * static_cast<uint32_t>(65535 - obj->m_donation);
+                    // Pre-v36 (flat) PPLNS is keyed by python's share.address,
+                    // not by script: two strings for one script stay two keys.
+                    delta.weights[v35_pplns_key(obj)] = att * static_cast<uint32_t>(65535 - obj->m_donation);
                 });
                 return delta;
             },
@@ -1643,6 +1667,31 @@ private:
     // BCH is a standalone parent so m_merged_coinbase_info is empty at runtime and these
     // never get a real chain_id; carried so verify_merged_coinbase_commitment compiles.
     std::unordered_map<uint32_t, chain::WeightsSkipList> m_merged_skiplists;
+
+    // -- Lock for the lazily-filled weight caches --
+    // The skip lists above and the decayed-walk result cache below are memo
+    // caches that READERS fill: get_cumulative_weights,
+    // get_v36_decayed_cumulative_weights, get_merged_cumulative_weights and
+    // get_v36_merged_weights (with everything built on them: the merged payout
+    // weights, compute_merged_payout_hash's per-chain log, the expected
+    // payouts) are called under the SHARED tracker lock (read_tracker), so two
+    // threads can fill the same cache at once -- the merged-mining RPC thread
+    // rebuilding the merged block and the IO thread caching the tip payouts,
+    // both in get_merged_payout_weights (SIGSEGV in WeightsSkipList::query on
+    // the LTC+DOGE canary, 2026-11-06). Every access to these caches holds
+    // m_weights_cache_mutex; writers (forget on removal, the skip-list reset
+    // on a new merged address, the cache priming) take it as well. A walk
+    // (WeightsSkipList::query) runs under the skip list's OWN mutex only, so
+    // a cold walk of one skip list does not hold up a warm query of another:
+    // the reader takes the skip list's address under m_weights_cache_mutex
+    // and keeps it valid by holding the tracker lock, because a skip list is
+    // only ever dropped (try_register_merged_addr, under add) while the
+    // tracker lock is held exclusively. The decayed cache's walk stays under
+    // m_weights_cache_mutex (one entry, read at the top, written at the end).
+    // Lock order: tracker lock -> m_weights_cache_mutex -> the skip list's own
+    // mutex. The skip lists' delta / previous callbacks read the chain only
+    // and never take it; no function holding it calls another that does.
+    mutable std::mutex m_weights_cache_mutex;
 
     // -- Decayed weights result cache --
     // Avoids recomputing the O(chain_length) walk when the same
@@ -2093,8 +2142,12 @@ public:
         if (start.IsNull())
             return {};
 
-        auto& sl = ensure_merged_skiplist(target_chain_id);
-        auto result = sl.query(start, max_shares, desired_weight);
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            sl = &ensure_merged_skiplist(target_chain_id);
+        }
+        auto result = sl->query(start, max_shares, desired_weight);
         return {std::move(result.weights), result.total_weight, result.total_donation_weight};
     }
 
@@ -2226,9 +2279,9 @@ public:
         auto hash_result = Hash(span);
 
         {
-            static int32_t s_last_log_height = -1;
-            if (static_cast<int32_t>(height) != s_last_log_height) {
-                s_last_log_height = static_cast<int32_t>(height);
+            static std::atomic<int32_t> s_last_log_height{-1};
+            if (s_last_log_height.exchange(static_cast<int32_t>(height))
+                != static_cast<int32_t>(height)) {
                 LOG_INFO << "[MERGED-PPLNS] height=" << height
                          << " chain_len=" << chain_len
                          << " addrs=" << sorted_by_script.size()

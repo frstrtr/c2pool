@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "merged_chain_addr.hpp"
+#include "stratum_http.hpp"
+#include "stratum_refusal_log.hpp"
+#include "stratum_tls.hpp"
+#include "stratum_username.hpp"
 
 #include <memory>
 #include <string>
@@ -8,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <iomanip>
 #include <sstream>
 #include <ctime>
@@ -102,7 +108,9 @@ public:
     static constexpr std::size_t kMaxStratumLineBytes = 16384;
 
 private:
-    tcp::socket socket_;
+    // The connection: the accepted socket, or a TLS stream over it on the TLS
+    // listener (core/stratum_tls.hpp). Everything below is the same for both.
+    StratumStream socket_;
     // Bounded line buffer: a peer whose line runs past kMaxStratumLineBytes
     // without a '\n' is dropped (see read_message()).
     boost::asio::streambuf buffer_{kMaxStratumLineBytes + 1};
@@ -167,6 +175,11 @@ private:
         uint32_t frozen_timestamp{0};
         uint256  frozen_merged_payout_hash;
         uint256  frozen_witness_root;                  // wtxid_merkle_root at template time
+        // The ref the job's coinbase committed to (its OP_RETURN) and that
+        // coinbase's last_txout_nonce, for work sources that check or rebuild
+        // the share at submit (DGB). Carried as built; no lane rewrites them.
+        uint256  frozen_ref_hash;
+        uint64_t frozen_last_txout_nonce{0};
         bool     has_frozen{false};
         int64_t  share_version{36};    // AutoRatchet-determined share version at template time
         uint64_t desired_version{36};  // Version vote
@@ -181,6 +194,19 @@ private:
         // of p2pool-dash work.py:477 grace (p2pool judges each share by its own
         // job's target). 0.0 = unset ⇒ gate falls back to the live vardiff.
         double issued_difficulty{0.0};
+        // The payout and merged scripts this job's ref_hash committed to: the
+        // share made from it carries these, whatever the session's login is
+        // by the time the miner submits.
+        bool has_payout{false};
+        std::vector<unsigned char> payout_script;
+        std::map<uint32_t, std::vector<unsigned char>> merged_scripts;
+        // The (extranonce2, ntime, nonce, version) submissions seen on this
+        // job (StratumConfig::reject_duplicate_submits); shared so the per-
+        // submit job copy stays cheap. Lives as long as the job.
+        std::shared_ptr<std::unordered_set<std::string>> submitted;
+        // The donation its ref_hash committed to, when decide_job_payout set
+        // one (a split job); none: the node's own.
+        std::optional<uint16_t> share_donation;
     };
     std::unordered_map<std::string, JobEntry> active_jobs_;
     // Insertion-order companion to active_jobs_ (interim hardening fix #1).
@@ -231,6 +257,14 @@ private:
     // to connected_at_.
     std::chrono::steady_clock::time_point last_notify_at_;
     std::string session_id_;
+    // The first inbound line has been read: only that one is checked for an
+    // HTTP request line (try_http_handoff). Empty lines before it are skipped
+    // while HTTP is on (RFC 9112 2.2), at most 4.
+    bool first_line_seen_ = false;
+    int blank_lines_skipped_ = 0;
+    // Remote address, read once at construction (the socket is connected
+    // then; remote_endpoint() fails after close). Keys the per-IP cap.
+    boost::asio::ip::address peer_address_;
 
     // Reject-reason diagnostics throttle: emit the low-diff (P5) and
     // malformed-params (P1) reject lines at most once per REJECT_LOG_INTERVAL
@@ -238,9 +272,42 @@ private:
     std::chrono::steady_clock::time_point last_lowdiff_log_{};
     std::chrono::steady_clock::time_point last_badparams_log_{};
     static constexpr std::chrono::seconds REJECT_LOG_INTERVAL{5};
+    // The extranonce2 size mining.subscribe announces, in bytes.
+    static constexpr int EXTRANONCE2_SIZE = 4;
 
     // Merged mining: per-chain payout addresses set by the miner.
     std::map<uint32_t, std::string> merged_addresses_;
+    // The ones sent with mining.set_merged_addresses: the only entries that
+    // outlive a re-authorize (the login's own are resolved again from it).
+    std::map<uint32_t, std::string> set_merged_addresses_;
+    // The last successful login's primary and the merged addresses it gave
+    // itself (not set_merged_addresses, not auto-derived): kept by a
+    // re-authorize with the same primary.
+    std::string login_primary_;
+    std::map<uint32_t, std::string> login_given_;
+    // The login has no payout address a share can carry (empty, invalid,
+    // another coin's: unusable; P2WSH / P2TR: uncarried) and the work source
+    // redistributes it: the jobs carry parent_script_ (p2pool's case 4,
+    // update_case4_parent) or an empty payout.
+    bool payout_unusable_{false};
+    bool payout_uncarried_{false};
+    std::vector<unsigned char> parent_script_;
+    // mining.set_merged_addresses received before the first authorize of a
+    // connection: the first accepted login's own, for the chains it names no
+    // address for (folded into its login_given_, then cleared).
+    std::map<uint32_t, std::string> pre_auth_merged_;
+    bool ever_authorized_{false};   // a login was accepted on this connection
+    // Returns whether the payout changed (see stratum_server.cpp).
+    bool update_case4_parent(bool at_authorize);
+    std::string payout_warning_;   // shown with the worker ("address invalid → redistributed")
+    // The scriptPubKey a merged entry pays on its chain
+    // (core::merged_addr::merged_payout_script).
+    std::vector<unsigned char> merged_script_for(uint32_t chain_id, const std::string& addr) const;
+    bool testnet_network() const;
+    // The merged-chain identification table (built once per session).
+    const std::vector<core::merged_addr::ChainAddrInfo>& merged_table() const;
+    mutable std::vector<core::merged_addr::ChainAddrInfo> merged_table_;
+    mutable bool merged_table_built_{false};
 
     // BIP 310 version-rolling (ASICBoost) state
     static constexpr uint32_t POOL_VERSION_MASK = 0x1fffe000;
@@ -252,11 +319,25 @@ private:
 
     // Suggested difficulty from miner (mining.suggest_difficulty)
     double suggested_difficulty_ = 0.0;
+    bool   start_difficulty_applied_ = false;   // IWorkSource::start_difficulty, first authorize only
 
     // Per-miner SHARE difficulty from a colon-less "ADDR/<diff>" login token
-    // (p2pool desired_share_target). Unset when absent or not a finite
-    // value > 0. Parsed here only; consumers wire it per coin.
+    // (p2pool desired_share_target), set by every authorize. Unset when absent
+    // or not a finite value > 0. Each job hands it to the work source
+    // (IWorkSource::build_connection_coinbase_for desired_share_difficulty);
+    // a lane that sizes a job's share target per miner uses it.
     std::optional<double> share_difficulty_override_;
+
+    // Difficulty last sent with mining.set_difficulty (internal units; 0 =
+    // none yet). send_notify_work() sends set_difficulty ahead of any job
+    // whose issued difficulty differs from it, so the miner hashes every job
+    // at the difficulty the job is judged and credited at.
+    double advertised_difficulty_ = 0.0;
+    // "d=N" in the mining.authorize password: the session's start difficulty,
+    // taken from the first successful authorize only; a bad value is logged
+    // once per session.
+    bool password_diff_applied_ = false;
+    bool password_diff_logged_ = false;
 
     // Periodic work-push timer — member (not shared_ptr) so RAII guarantees
     // the timer outlives all its callbacks.  Matches p2pool Twisted semantics
@@ -274,12 +355,62 @@ private:
     // never authorizes (half-open / probe) is dropped when it fires.
     boost::asio::steady_timer handshake_timer_;
 
+    // TLS connections only: the TLS handshake runs before the first read and
+    // is bounded by the server's TLS handshake timeout (start_tls_handshake).
+    boost::asio::steady_timer tls_handshake_timer_;
+    bool tls_handshake_done_ = false;
+    bool tls_handshake_timed_out_ = false;
+    bool tls_handshake_evicted_ = false;    // closed by the gate for a newcomer
+    uint64_t tls_timer_generation_ = 0;     // bumped by each arm and at the end
+    bool tls_waiting_first_byte_ = false;   // no ClientHello byte yet
+    std::chrono::steady_clock::time_point tls_handshake_deadline_{};
+    // The TLS listener's in-flight handshake slot (StratumTlsHandshakeGate):
+    // held from the accept until the handshake ends.
+    std::shared_ptr<StratumTlsHandshakeGate::Slot> tls_handshake_slot_;
+
+    // A held job (CoinbaseResult::held): one pending retry per session, for
+    // at most StratumConfig::job_hold_limit_sec since the hold began; past it
+    // the session stops retrying (the miner keeps its last valid job) until
+    // the next notify. hold_retry_clean_: a notify held meanwhile asked for
+    // clean jobs, so the next job sent does (the retry's, or one built first
+    // by another notify), also after the limit ended the retries.
+    bool hold_retry_pending_ = false;
+    bool hold_retry_clean_ = false;
+    std::chrono::steady_clock::time_point hold_since_{};
+    uint64_t hold_retries_ = 0;
+
+    // Work not ready (no template, a template without difficulty bits, or a
+    // job suppressed for want of an atomic snapshot / a real prevhash): one
+    // pending 1 s retry per session, however many notifies arrive meanwhile
+    // (template_retry_pending_ is set while its timer is armed and cleared
+    // only by its handler). template_waiting_: a wait is active (set by each
+    // not-ready exit, cleared once the work is ready); a retry that finds the
+    // wait over and nothing owed sends nothing. template_retry_clean_: a
+    // clean request is owed (made during the wait, or carried by a call that
+    // ended without a job), so the next job sent carries clean_jobs=true —
+    // the retry's, or one sent first by any other notify.
+    bool template_retry_pending_ = false;
+    bool template_waiting_ = false;
+    bool template_retry_clean_ = false;
+
 public:
+    /// `tls` non-null: a connection from the TLS listener, served over TLS
+    /// with that certificate (the TLS handshake runs first, in start()).
     explicit StratumSession(tcp::socket socket, std::shared_ptr<IWorkSource> mining_interface,
-                            StratumServer* server = nullptr);
+                            StratumServer* server = nullptr,
+                            std::shared_ptr<StratumTlsContext> tls = nullptr);
     void start();
 
     bool is_connected() const { return socket_.is_open(); }
+    bool is_tls() const { return socket_.is_tls(); }
+    /// The TLS listener's in-flight handshake slot for this connection: held
+    /// until the TLS handshake ends (whatever the outcome) or the session
+    /// goes; the gate may evict it (evict_tls_handshake). Set before start(),
+    /// with the session owned by a shared_ptr.
+    void hold_tls_handshake_slot(std::shared_ptr<StratumTlsHandshakeGate::Slot> slot);
+    /// The gate needs this handshake's slot: close it (counted as a failed
+    /// handshake). No-op once the handshake is done or the session closed.
+    void evict_tls_handshake();
     bool is_subscribed() const { return subscribed_; }
     bool is_authorized() const { return authorized_; }
     // Seconds since the last inbound stratum line (zombie-session reaper).
@@ -292,6 +423,23 @@ public:
         return std::chrono::duration<double>(
                    std::chrono::steady_clock::now() - last_notify_at_).count();
     }
+    // Seconds since the TCP connection was accepted (handshake deadline).
+    double seconds_since_connect() const {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - connected_at_).count();
+    }
+    const boost::asio::ip::address& peer_address() const { return peer_address_; }
+    // The idle reaper's rule (StratumConfig::session_idle_timeout_sec): no
+    // INBOUND line for more than timeout s (notifies sent to the miner do not
+    // count). With OS TCP keepalive on, an authorized session is never idle-
+    // reaped: keepalive is the liveness authority, and a rig on a high fixed
+    // difficulty can legitimately stay quiet past the window. 0 = off.
+    bool idle_reapable(uint32_t timeout, bool keepalive_on) const;
+    // Why this session may be closed now under cfg's hygiene knobs: past the
+    // handshake deadline without an authorize, or idle_reapable. nullptr =
+    // keep it. The miner cap uses it to free a slot at the moment a new
+    // connection would be refused (between reaper sweeps and timer firings).
+    const char* reclaim_reason(const core::stratum::StratumConfig& cfg) const;
     // Reap a stale/zombie session: cancel timers + close the socket. The pending
     // async_read then fails and runs the normal disconnect path. Idempotent.
     void drop_stale(const char* reason);
@@ -308,6 +456,29 @@ private:
     std::string generate_subscription_id();
     void read_message();
     void process_message(std::size_t bytes_read);
+    // HTTP on the stratum port (core/stratum_http.hpp): when the first line
+    // (bytes_read bytes at the front of buffer_) is an HTTP request line and
+    // the server has it on, leave the miner sessions, take an HTTP slot under
+    // the caps, and hand the socket plus everything buffered to the server's
+    // HTTP handler within the hand-off budget; answer 503 over the budget or
+    // the per-address share (busy), or when there is no handler or it
+    // declines (not served). true: the connection is no longer this
+    // session's -- stop reading.
+    bool try_http_handoff(std::size_t bytes_read);
+    // The first line so far is an empty line (CRLF / LF) and HTTP is on:
+    // consume it and keep looking for the request line. true: skipped.
+    bool skip_leading_blank_line(std::size_t bytes_read);
+    // The stratum side's 503 for an HTTP connection (`kind` picks the body),
+    // written on req->socket's io_context, then the close; the write is
+    // closed at min(req->deadline, write start +
+    // kStratumHttpUnavailableWriteTimeout). `req` (and its slot) is released
+    // when both the write and its deadline have completed.
+    static void answer_http_unavailable(std::shared_ptr<StratumHttpRequest> req,
+                                        const std::string& method, const std::string& target,
+                                        StratumHttpUnavailable kind);
+    // Test access (core_test).
+    friend struct StratumSessionTestAccess;
+
 
     nlohmann::json handle_subscribe(const nlohmann::json& params, const nlohmann::json& request_id);
     nlohmann::json handle_authorize(const nlohmann::json& params, const nlohmann::json& request_id);
@@ -335,17 +506,41 @@ public:
     // async handlers reference half-destroyed state when the io_context dies.
     void shutdown() { cancel_timers(); }
 private:
+    // The work is not ready: remember a clean request and arm the session's
+    // single 1 s retry unless one is already pending.
+    void retry_notify_when_work_ready(bool force_clean);
     void start_periodic_work_push();
     void schedule_work_push_timer();
     void cancel_timers();
+    // TLS connections: wait for the first byte, then the server side of the
+    // TLS handshake, then read_message(); closed when it fails, misses a
+    // deadline or is evicted.
+    void start_tls_handshake();
+    void arm_tls_handshake_timer(std::chrono::steady_clock::time_point at);
+    void finish_tls_handshake(const boost::system::error_code& ec);
     // Zombie-session fixes (all no-op unless the DASH-set StratumConfig knobs
     // enable them): apply OS TCP keepalive, arm the authorize deadline.
     void apply_socket_keepalive();
     void arm_handshake_timer();
 
     std::string generate_extranonce1();
-    void parse_address_separators(std::string& username, std::string& merged_addr_raw);
+    void parse_address_separators(std::string& username, std::string& merged_addr_raw,
+                                  const stratum_username::SlashParse& slash, size_t sep_pos,
+                                  std::set<uint32_t>* slash_chains = nullptr);
 };
+
+/// OS TCP liveness for one accepted stratum socket under cfg; a no-op unless
+/// cfg.tcp_keepalive_enabled. SO_KEEPALIVE everywhere; on Linux also the probe
+/// timing (TCP_KEEPIDLE/INTVL/CNT) and TCP_USER_TIMEOUT
+/// (StratumConfig::tcp_user_timeout_sec). Best-effort: an option the OS
+/// refuses is logged and skipped.
+void apply_stratum_tcp_liveness(tcp::socket& socket, const core::stratum::StratumConfig& cfg);
+
+/// What the per-IP cap (StratumConfig::max_stratum_connections_per_ip) counts
+/// by: the IPv4 address (an IPv4-mapped IPv6 address counts as its IPv4
+/// address), or the /64 of an IPv6 address -- one host is handed a whole /64
+/// and could otherwise rotate through it.
+boost::asio::ip::address per_ip_cap_key(const boost::asio::ip::address& a);
 
 /// Stratum Server — accepts TCP connections and spawns StratumSession per miner.
 class StratumServer
@@ -364,6 +559,9 @@ class StratumServer
     // STRICT per-node miner cap (interim hardening fix #5): connections refused
     // because sessions_.size() >= StratumConfig::max_stratum_connections.
     std::atomic<uint64_t> refused_connections_{0};
+    // Connections refused by StratumConfig::max_stratum_connections_per_ip
+    // (one remote address already holds that many live sessions).
+    std::atomic<uint64_t> refused_per_ip_{0};
 
     // Drain-mode admission gate (#866 action 2). Default true = the legacy
     // accept path, unchanged. false refuses every new connection regardless of
@@ -374,6 +572,21 @@ class StratumServer
     // Sessions dropped because an inbound line exceeded
     // StratumSession::kMaxStratumLineBytes without a '\n'.
     std::atomic<uint64_t> oversized_line_drops_{0};
+
+    // HTTP on the stratum port (core/stratum_http.hpp). Off until set_http().
+    // http_state_ counts the live HTTP connections (total and per cap key;
+    // the connection caps count them) and rate-limits their log lines; it is
+    // shared with each connection's slot.
+    struct HttpState;
+    std::shared_ptr<HttpState> http_state_;
+    mutable std::mutex http_mutex_;
+    bool http_on_ = false;
+    StratumHttpHandler http_handler_;
+    StratumHttpLimits http_limits_;
+    // HTTP requests answered 503 because the hand-off budget, or the
+    // per-address share, was in use.
+    std::atomic<uint64_t> refused_http_budget_{0};
+    std::atomic<uint64_t> refused_http_share_{0};
 
     // p2pool RateMonitor pair (work.py:223-226):
     //   local_rate_monitor: per-user hashrate (for get_local_rates)
@@ -394,6 +607,23 @@ class StratumServer
     // Disarmed (never scheduled) when the timeout is 0 -> legacy no-op.
     boost::asio::steady_timer idle_reap_timer_;
     void start_idle_reaper();
+
+    // Rate-limited refusal WARN lines (StratumConfig::refusal_log_interval_sec):
+    // one limiter per cap; the timer emits a pending summary when its window
+    // ends even if no further refusal arrives. io-thread state.
+    RefusalLogLimiter cap_refusal_log_;
+    RefusalLogLimiter per_ip_refusal_log_;
+    RefusalLogLimiter http_budget_refusal_log_;
+    RefusalLogLimiter http_share_refusal_log_;
+    RefusalLogLimiter tls_refusal_log_;   // TLS accepts over the rate / handshake limits
+    boost::asio::steady_timer refusal_log_timer_;
+    std::optional<RefusalLogLimiter::clock::time_point> refusal_log_timer_due_;   // armed for
+    std::atomic<uint64_t> refusal_lines_logged_{0};
+    void log_refusal(RefusalLogLimiter& lim, const std::string& peer_ip,
+                     const std::string& peer, const std::string& detail,
+                     const char* total_name, uint64_t total);
+    void flush_refusal_logs();
+    void arm_refusal_log_timer();
 
 public:
     StratumServer(net::io_context& ioc, const std::string& address, uint16_t port, std::shared_ptr<IWorkSource> mining_interface);
@@ -443,11 +673,82 @@ public:
 
     /// Connections refused by the strict per-node miner cap (fix #5).
     uint64_t get_refused_connections() const { return refused_connections_.load(); }
+    /// Connections refused by the per-source-IP cap.
+    uint64_t get_refused_per_ip() const { return refused_per_ip_.load(); }
+    /// Refusal WARN lines written (full + summary), both caps: rate-limited,
+    /// unlike the refusal counters.
+    uint64_t get_refusal_lines_logged() const { return refusal_lines_logged_.load(); }
     /// Sessions dropped for an over-length line (no '\n' within the cap).
     uint64_t get_oversized_line_drops() const { return oversized_line_drops_.load(); }
     void record_oversized_line_drop() { oversized_line_drops_.fetch_add(1); }
     /// Live session count (dead sessions pruned lazily — see notify_all()).
+    /// Miner sessions only: an HTTP request on the stratum port leaves the
+    /// sessions once its first line is read (get_http_connection_count).
     size_t get_session_count() const;
+
+    /// HTTP on the stratum port (core/stratum_http.hpp). on=false (the
+    /// default) keeps the legacy behaviour: an HTTP request line is just an
+    /// invalid stratum line. on=true with a handler hands HTTP connections to
+    /// it, within the hand-off budget of `limits` (stratum_http_budget); over
+    /// it, and with no handler (or one that declines), they are answered 503.
+    /// Any thread; applies to connections whose first line arrives after.
+    void set_http(bool on, StratumHttpHandler handler, StratumHttpLimits limits = {});
+    bool http_on() const;
+    struct HttpConfig {
+        bool on = false;
+        StratumHttpHandler handler;
+        StratumHttpLimits limits;
+    };
+    /// The switch, handler and limits as of now (sessions read them on the io
+    /// thread).
+    HttpConfig http_config() const;
+    /// max_stratum_connections as of now (0: no cap).
+    std::size_t connection_cap() const;
+    /// Live HTTP connections taken from this port (they count toward
+    /// max_stratum_connections and the per-IP cap, never as sessions).
+    size_t get_http_connection_count() const;
+    /// HTTP connections handed over (or answered 503) since start.
+    uint64_t get_http_requests() const;
+    /// HTTP log lines written (rate-limited: full + summary).
+    uint64_t get_http_log_lines() const;
+    /// Failed-request warning lines written (rate-limited: full + summary).
+    uint64_t get_http_error_log_lines() const;
+    /// One HTTP connection's place under the caps; a hand-off slot also holds
+    /// one unit of the hand-off budget, in total and for its per_ip_cap_key.
+    /// Released when its last owner drops it.
+    struct HttpSlot;
+    /// A slot for one HTTP connection from `peer` under the caps; released
+    /// when the returned pointer's last copy goes.
+    std::shared_ptr<void> acquire_http_slot(const boost::asio::ip::address& peer);
+    enum class HttpRefusal { None, Budget, Share };
+    struct HttpHandoff {
+        std::shared_ptr<void> slot;              // null when refused
+        HttpRefusal refusal = HttpRefusal::None;
+    };
+    /// One step under one lock: a hand-off slot for `peer` when fewer than
+    /// stratum_http_budget(cap, ...).handoffs hand-offs are in progress and
+    /// fewer than .per_key from per_ip_cap_key(peer); else the refusal kind
+    /// and no slot. A granted slot counts one request.
+    HttpHandoff try_acquire_http_handoff(const boost::asio::ip::address& peer, std::size_t cap,
+                                         const StratumHttpLimits& limits);
+    /// Count and log (rate-limited) one HTTP request answered 503 for
+    /// `refusal`. Call on the io thread.
+    void record_http_refusal(HttpRefusal refusal, const std::string& peer_ip, std::size_t cap,
+                             const StratumHttpLimits& limits);
+    /// HTTP requests answered 503 for the hand-off budget / the per-address
+    /// share since start.
+    uint64_t get_http_refused_budget() const { return refused_http_budget_.load(); }
+    uint64_t get_http_refused_share() const { return refused_http_share_.load(); }
+    /// Hand-offs in progress; the most at once since start; keys with one or
+    /// more in progress.
+    size_t get_http_handoffs() const;
+    size_t get_http_handoffs_peak() const;
+    size_t get_http_handoff_keys() const;
+    /// The per-request log callback for an HTTP connection from `peer_ip`.
+    std::function<void(const std::string&, const std::string&, unsigned)>
+    http_response_logger(const std::string& peer_ip) const;
+    /// The failed-request log callback for an HTTP connection from `peer_ip`.
+    std::function<void(const std::string&)> http_error_logger(const std::string& peer_ip) const;
 
     /// Drain-mode hooks (#866 action 2). Default-inert: while accepting is true
     /// (the default) nothing changes. set_accepting(false) closes each new
@@ -470,9 +771,106 @@ public:
     uint16_t get_port() const { return port_; }
     bool is_running() const { return running_; }
 
+    /// The TLS stratum listener (core/stratum_tls.hpp): a second acceptor on
+    /// this server. Its connections are TLS on the wire and otherwise the
+    /// same sessions as the plain listener's: the same caps (counted
+    /// together), refusal log, drain gate, worker registry and dashboard rows.
+    struct TlsOptions {
+        std::string bind_address;   // empty: this server's bind address
+        uint16_t port = 0;          // 0: a free port (tests)
+        std::string cert_file;      // PEM, the full chain
+        std::string key_file;       // PEM
+        std::chrono::milliseconds handshake_timeout = kStratumTlsHandshakeTimeout;
+        std::chrono::milliseconds first_byte_timeout = kStratumTlsFirstByteTimeout;
+        std::chrono::milliseconds evict_after = kStratumTlsHandshakeEvictAfter;
+        // Accepts before the handshake (StratumTlsAcceptLimiter,
+        // StratumTlsHandshakeGate); 0 = no limit.
+        double accept_rate = kStratumTlsAcceptRate;
+        double accept_burst = kStratumTlsAcceptBurst;
+        double accept_rate_per_ip = kStratumTlsAcceptRatePerIp;
+        double accept_burst_per_ip = kStratumTlsAcceptBurstPerIp;
+        std::size_t max_handshakes = kStratumTlsMaxHandshakes;
+        std::size_t max_handshakes_per_ip = kStratumTlsMaxHandshakesPerIp;
+    };
+    /// Open the TLS listener. Call after start(), on the io thread or before
+    /// it runs, at most once. false and `error` set when this build has no
+    /// TLS, the certificate or key do not load, the address and port are the
+    /// plain listener's, or the bind fails. While it is open, SIGHUP (POSIX)
+    /// re-reads the certificate and key, as does a change to either file seen
+    /// at an accept.
+    bool start_tls(const TlsOptions& options, std::string* error = nullptr);
+    bool is_tls_running() const;
+    std::string get_tls_bind_address() const;
+    /// The port the TLS listener is bound to (0 when it is not open).
+    uint16_t get_tls_port() const;
+    /// Re-read the certificate and key now (what SIGHUP does). true: they
+    /// loaded and new connections use them; false (`error` set): the last
+    /// good pair stays in use. Any thread.
+    bool reload_tls(std::string* error = nullptr);
+    /// Successful re-reads after the first load / re-reads that failed.
+    uint64_t get_tls_reloads() const;
+    uint64_t get_tls_reload_failures() const;
+    /// TLS handshakes completed / failed (or timed out) since start_tls().
+    /// A connection closed by stop() or reaped during its handshake is
+    /// neither.
+    uint64_t get_tls_handshakes() const;
+    uint64_t get_tls_handshake_failures() const;
+    /// Failed-handshake log lines written (one per minute at most, full or
+    /// summary).
+    uint64_t get_tls_handshake_log_lines() const;
+    /// TLS accepts closed before the handshake: over the accept rate, over
+    /// one address's accept rate, over the handshakes in progress (total or
+    /// one address's).
+    uint64_t get_tls_refused_rate() const;
+    uint64_t get_tls_refused_rate_per_ip() const;
+    uint64_t get_tls_refused_handshakes() const;
+    /// Handshakes in progress evicted for a newcomer at the handshake bound.
+    uint64_t get_tls_handshake_evictions() const;
+    std::chrono::milliseconds tls_first_byte_timeout() const;
+    /// The options the TLS listener was opened with (defaults when it is not).
+    TlsOptions get_tls_options() const;
+    /// TLS handshakes in progress now.
+    std::size_t get_tls_handshakes_in_progress() const;
+    std::chrono::milliseconds tls_handshake_timeout() const;
+    /// The certificate new TLS connections get ("subject /CN=..., valid until
+    /// ..."; "" when the listener is not open).
+    std::string get_tls_certificate_summary() const;
+    /// "expired" / "not yet valid" for that certificate; nullopt when it is
+    /// within its validity period (or the listener is not open).
+    std::optional<std::string> get_tls_certificate_validity_problem() const;
+    /// A session's TLS handshake ended: counted; a failure is logged at most
+    /// once a minute (the others are counted into the next line). Call on the
+    /// io thread.
+    /// `peer_key`: per_ip_cap_key of the peer (what the log counts by),
+    /// `peer_ip`: its address (shown).
+    void record_tls_handshake(bool ok, const std::string& peer_key, const std::string& peer_ip,
+                              const std::string& what);
+
 private:
     void accept_connections();
     void handle_accept(boost::system::error_code ec, tcp::socket socket);
+    // The admission path both listeners share (drain gate, node cap, per-IP
+    // cap); `tls` non-null makes the session a TLS one.
+    // admit() would take a connection from `peer` now (drain gate, node cap,
+    // per-IP cap; read only).
+    bool would_admit(const boost::asio::ip::address& peer) const;
+    void admit(boost::system::error_code ec, tcp::socket socket,
+               std::shared_ptr<StratumTlsContext> tls,
+               std::shared_ptr<StratumTlsHandshakeGate::Slot> tls_slot = nullptr);
+
+    struct TlsListener;
+    std::unique_ptr<TlsListener> tls_;
+    void accept_tls_connections();
+    void handle_tls_accept(boost::system::error_code ec, tcp::socket socket);
+    void arm_tls_reload_signal();
+    void stop_tls_listener();
 };
+
+/// Start the TLS listener on `stratum` for the flags `s` and log the outcome
+/// ("stratum TLS: listening on 0.0.0.0:3334 ..."). Nothing happens and
+/// nothing is logged when --stratum-tls is not set. `stratum` null (the
+/// stratum listener is disabled or did not start): logged, not started. PORT
+/// alone binds the stratum listener's address. Returns whether it listens.
+bool configure_stratum_tls(StratumServer* stratum, const StratumTlsSettings& s);
 
 } // namespace core
