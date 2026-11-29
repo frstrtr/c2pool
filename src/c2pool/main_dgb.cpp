@@ -2196,8 +2196,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         };
+        // Held from the start: no work before a template is first servable
+        // (the header chain at its tip, or digibyted's GBT), so a restart on
+        // a stale tip serves no job on an old prevhash.
         auto gate = std::make_shared<dgb::WorkGateState>();
-        gate->last_contact = steady_sec();
+        dgb::work_gate_start(*work_source);
         stop_work_gate = dgb::start_periodic(ioc, dgb::kWorkGateTick,
             [&p2p_node, &coin_p2p, srv, ws = work_source.get(), cell = stratum_best_share, require_peers,
              steady_sec, gate]() {
