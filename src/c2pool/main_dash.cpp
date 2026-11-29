@@ -53,6 +53,7 @@
 #include <impl/dash/coin/utxo_adapter.hpp>   // must precede subsidy.hpp (dash_txid in scope)
 #include <impl/dash/coin/subsidy.hpp>
 #include <btclibs/crypto/sha256.h>   // SHA256AutoDetect (CPU-dispatched SIMD/SHA-NI transform)
+#include <core/sha256_init.hpp>      // core::init_sha256 (implementation choice + self-test + C2POOL_SHA256)
 
 #include <core/coin_params.hpp>
 #include <core/coinbase_builder.hpp>       // c2pool::MAX_OPERATOR_TEXT_SOLO (--coinbase-text budget SSOT)
@@ -65,6 +66,7 @@
 #include <impl/dash/coin/rpc_conf.hpp>     // dash.conf creds resolution (rpcpassword off argv)
 #include <impl/dash/coin/node_interface.hpp>
 #include <impl/dash/coin/p2p_client.hpp>   // dash::coin::p2p::CoinClient — OPT-IN coin-network dial (E1, --coin-p2p-connect)
+#include <impl/dash/coin/compact_mempool_provider.hpp> // dash::coin::CompactMempoolBinding — #968a cmpctblock short ids vs the embedded mempool
 #include <impl/dash/coin/coin_peer_manager.hpp> // dash::coin::DashCoinPeerManager — DASH-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
 #include <impl/dash/coin/chain_seeds.hpp>  // dash::coin::dash_dns_seeds / dash_fixed_seeds — DASH mainnet/testnet seed bootstrap
 #include <impl/dash/coin/won_block_dispatch.hpp> // dash::coin::broadcast_won_block — S8 dual-path won-block dispatcher (embedded P2P primary + submitblock RPC backup)
@@ -75,6 +77,7 @@
 #include <impl/dash/coin/node_coin_state.hpp>  // dash::coin::NodeCoinState (embedded work bundle)
 #include <impl/dash/coin/fold_live_controller.hpp>  // dash::coin::FoldLiveController (PR-C1 live tip-tracking fold)
 #include <impl/dash/coin/vendor/dashscript/c2pool_scriptcheck.h>  // PR-C4 consensus-exact CheckInputScripts C API
+#include <impl/dash/coin/checkscripts_policy.hpp>  // S3a: the script check defaults ON with a view
 #include <impl/dash/coin/arm_resolution.hpp>   // dash::coin::resolve_embedded_arm (#738 arm decision, one place)
 #include <impl/dash/coin/good_citizen_defaults.hpp>   // dash::coin::resolve_good_citizen_tx_serve — daemonless FULL-MEMPOOL default
 #include <impl/dash/coin/embedded_startup_invariant.hpp>  // C-startup-invariant: embedded fresh-gate => body-first serve tip
@@ -88,9 +91,15 @@
 #include <impl/dash/coin/llmq_type_reconciler.hpp>  // negative-capable enabled_llmqs backstop
 #include <impl/dash/coin/quorum_member_source.hpp>  // E1 Phase-L: daemonless member-set sourcing (the provider)
 #include <impl/dash/coin/utxo_lane.hpp>    // dash::coin::UtxoLane — embedded UTXO/fee lane (E2b, #738)
+#include <impl/dash/coin/utxo_snapshot_import.hpp>  // S2: the full UTXO set from a pinned dumptxoutset snapshot
+#include <impl/dash/coin/utxo_status.hpp>            // S2: /local_stats utxo + [EMBED-STATUS] utxo=
+#include <impl/dash/coin/utxo_scan.hpp>              // N1: GET /api/utxo/scan (full-set script scan)
+#include <impl/dash/coin/mempool_probe_json.hpp>     // GET /mempool_entry (fee-parity shadow probe)
+#include <impl/dash/coin/inject_validate.hpp>        // N3: POST /api/tx-inject/validate reply
 #include <impl/dash/coin/header_chain.hpp>       // dash::coin::HeaderChain — SPV header/tip authority (E2a)
 #include <impl/dash/coin/block_confirm.hpp>      // dash::coin::block_confirm — post-broadcast confirm/orphan verdict
 #include <impl/dash/coin/chain_rpc.hpp>          // dash::coin::chain_rpc — daemonless getbestblockhash/getblockhash/getblockchaininfo
+#include <impl/dash/coin/chainlock_obs_json.hpp> // dash::coin::add_best_chainlock (S4 bestchainlock on getblockchaininfo)
 #include <impl/dash/coin/block_json.hpp>         // dash::coin::block_to_explorer_json — /api/explorer getblock body decode
 #include <impl/dash/alert_service.hpp>            // D-MINER.7 miner-offline alert relay over the sharechain p2p (non-consensus)
 #include <impl/dash/coin/bestblock_diag.hpp>     // #1046 bestblock out=0 diagnostic classifier (RpcNotString/BadHexLen/Ok)
@@ -98,8 +107,14 @@
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
 #include <impl/dash/coin/credit_pool_db.hpp>     // dash::coin::CreditPoolDb — credit-pool tip persistence (E2 restart resume)
 #include <impl/dash/coin/live_feed.hpp>          // E2a live-feed bridge (raw wire events -> derived ingest events)
+#include <impl/dash/coin/payee_fold_feeder.hpp>  // ordered connect for the payee + UTXO lanes
 #include <impl/dash/coin/mempool_ingest.hpp>     // wire_mempool_ingest (leg 1)
 #include <impl/dash/coin/tip_ingest.hpp>         // wire_tip_ingest (leg 2)
+#include <impl/dash/coin/deployment_status.hpp>  // Dash Core v24 deployment tracking (EHF + versionbits)
+#include <impl/dash/coin/v24_activation_wire.hpp>  // the v24 activation height cross-check into the folds
+#include <impl/dash/coin/mnhf_node_env.hpp>      // Dash Core CheckMNHFTx inputs from the node
+#include <impl/dash/coin/credit_pool_lane.hpp>   // Dash Core v24 credit-pool follower (UnlockLimitV24, unlock admission)
+#include <impl/dash/coin/protx_ecdsa.hpp>        // CHashSigner::VerifyHash for the provider-tx checks
 #include <impl/dash/coin/embedded_oracle_shadow.hpp> // dash::coin::EmbeddedOracleShadow — per-block dashd cross-check (OBSERVE-only)
 #include <impl/dash/coin/embedded_shadow_compare.hpp> // dash::coin::EmbeddedShadowCompare — serve-vs-dashd template diff (OBSERVE-only, NOT a gate)
 #include <impl/dash/coin/mempool_validity_gate.hpp>   // dash::coin::MempoolValidityGate — THE --embedded-serve-mempool-txs arming condition
@@ -119,6 +134,7 @@
 #include <impl/dash/coin/mn_checkpoint_dump.hpp> // self-derived MN-set checkpoint dump (--dump-mn-checkpoint)
 #include <impl/dash/coin/replay_fold_consumer.hpp> // W5: bulk lane -> W1 DML fold + per-block root check
 #include <impl/dash/coin/replay_quorum_bridge.hpp> // SEAM: W4 quorum lane <-> W1 MembersFn
+#include <impl/dash/coin/pose_oracle_feeder.hpp>   // PoSe penalty oracle: bridge fold engine kept at tip
 #include <impl/dash/coin/historical_sml.hpp> // authenticate_historical_snapshot (DIP-4 R3, straddle-seed)
 #include <impl/dash/coin/replay_payee_publish.hpp> // SEAM: W1 fold -> the PAYEE queue that gates serving
 #include <impl/dash/coin/mn_diff_store.hpp>      // dashd evodb dmn_D4/dmn_S3 port: per-block MN list diffs + snapshots
@@ -145,12 +161,14 @@
 #include <core/stratum_server.hpp>             // core::StratumServer — miner-facing accept-loop (run-path caller)
 #include <impl/dash/stratum/work_source.hpp>   // dash::stratum::DASHWorkSource — concrete core::stratum::IWorkSource
 #include <impl/dash/mint_runloop.hpp>          // dash::mint — run-loop share minting (slice 3/3)
-#include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: dashd templates only)
+#include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
 #include <impl/dash/local_mint_ledger.hpp>     // dash::mint::LocalMintLedger — display-only local orphan/sibling gauge
+#include <impl/dash/deferred_mint_dash.hpp>    // dash::mint::DeferredSolve / mint_solve_once — deferred-mint queue binding
 #include <impl/dash/share_messages.hpp>        // dash::validate_message_data — operator message-blob validation (EMIT side, mirrors main_ltc.cpp)
 #include <c2pool/storage/found_block_store.hpp>  // FoundBlockStore/Record + LevelDBStore + MergedBlockStore (persistence, main_ltc parity)
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
+#include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
 #include <impl/dash/enhanced_node.hpp>         // dash::EnhancedDashNode — core::IMiningNode the WebServer ctor takes
 #include <impl/dash/share_messages.hpp>        // dash::unpack_share_messages — signed transitional-blob DISPLAY+VERIFY feed
@@ -175,8 +193,10 @@
 #include <utility>      // std::as_const (qc-plan lambda: read-only qmgr access)
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <map>
+#include <set>          // PoSe oracle consultation log (one line per tip x MN)
 #include <memory>
 #include <string>
 #include <thread>       // the serve-staleness sentinel's DEDICATED poller
@@ -187,6 +207,23 @@
 #endif
 
 namespace {
+
+// --dash-v24-activation-height N: emergency pin of the Dash Core v24
+// activation height (operator decision O7). Validated against the network in
+// run_node; see coin/deployment_status.hpp for how it combines with the
+// computed state.
+std::optional<uint32_t> g_v24_activation_pin;
+// --header-dgw-log-only: the coin header chain logs a header whose bits are
+// not the DGW bits of its own window and ACCEPTS it, instead of refusing it
+// (the mainnet default). An escape hatch, not a mode to run in.
+bool g_header_dgw_log_only = false;
+// --embedded-credit-pool-seed: seed the credit-pool follower from the v20
+// floor (every block since v20 over coin P2P, mainnet ~580k blocks, kept in
+// <net>/credit_pool_idx). The only seed that admits asset unlocks: Dash Core
+// refuses a duplicate unlock index against every unlock since v20. Off (the
+// default): a window seed (~584 blocks) tracks the balance history and the
+// Dash Core v24 limit, and every unlock stays excluded.
+bool g_credit_pool_seed = false;
 
 // -- Sharechain (pool-to-pool) peering CONTRACT (launcher-peering-cli slice) --
 // The DASH dual-pool G2 ratchet (LIVE rows C1-C4) needs main_dash to accept the
@@ -201,7 +238,8 @@ struct PeeringConfig {
     uint16_t    listen_port = 0;           // 0 => sharechain SSOT default (8999/18999; 8998 under --net dash-v36)
     bool        listen_set  = false;
     std::vector<NetService> addnodes;      // --addnode HOST:PORT (persistent outbound)
-    std::vector<NetService> connects;      // --connect HOST:PORT (connect-only; no listen/discovery)
+    std::vector<NetService> connects;      // --connect HOST:PORT: outbound dials ONLY the configured peers
+                                           // (no addr-gossip dialing); no inbound listener unless --listen
 };
 
 // Parse "HOST:PORT" (PORT mandatory; IPv4/hostname single-colon form).
@@ -266,6 +304,41 @@ const char* const kDashMnCheckpointTestnet =
 // afterwards.
 uint32_t g_mn_bridge_max_blocks =
     dash::coin::MnCheckpointLane::kDefaultMaxBridgeBlocks;
+
+// S2 (DASH full UTXO set from a pinned snapshot). File scope for the same
+// reason as g_mn_bridge_max_blocks: written once while parsing argv, read in
+// run_node.
+struct UtxoSnapshotCli {
+    std::string file;                 // --embedded-utxo-snapshot / --utxo-snapshot FILE
+    std::string pin_file;             // --embedded-utxo-snapshot-pin PINFILE
+    bool        full_off{false};      // --embedded-utxo-full=false: open the accrual view
+    std::string import_file;          // --utxo-import FILE: import into the full-set dir and exit
+};
+UtxoSnapshotCli g_utxo_snapshot;
+
+// --mempool-entry-probe: wire GET /mempool_entry (fee-parity shadow tooling).
+// DEFAULT OFF: an unwired node answers 404, so a production node exposes
+// nothing new. Even on, the route answers only a direct local request.
+// File scope like g_utxo_snapshot: written once while parsing argv.
+bool g_mempool_entry_probe = false;
+
+// --deferred-mint / --no-deferred-mint: the deferred-mint queue
+// (core/deferred_mint.hpp). ON, a solve the busy tracker declines is queued and
+// minted at the next point the lock is free instead of being lost. OFF (the
+// default until a soak and a canary have measured it) is the old single
+// try-and-decline, exactly.
+bool g_deferred_mint = dash::mint::kDeferredMintDefault;
+
+// --frozen-job-cap-mb N: override the frozen-job registry's byte cap (MiB, at
+// least 1). Unset (0) = the cgroup rule, min(256 MiB, memory.max / 8) with a
+// floor of 64 MiB (dash::mint::frozen_registry_cap_from_cgroup). For shadow
+// runs that exercise the eviction tiers and the safety brake on real traffic.
+uint64_t g_frozen_job_cap_mb = 0;
+
+// --regtest: DASH rides the testnet identity for it (testnet = true), and this
+// remembers that it is regtest, for what differs: the work source's superblock
+// cycle (10, not testnet's 24), which the store brake's skip rule reads.
+bool g_regtest = false;
 
 // --embedded-mn-bridge-no-cursor (#91): DISABLE the bridge's resumable replay
 // cursor, so every process start replays the whole window from the pinned
@@ -367,9 +440,17 @@ struct AlertRelayCli {
     std::vector<std::string> to, accept;
     int64_t offline_after = 300, online_after = 60, min_interval = 600;
     int64_t startup_grace = 600, stall_after = 900, retry_every = 60, retry_max = 60;
+    int64_t serve_stall_after = 300;   // node-level WORK_STALLED threshold (0 = off)
+    double  hashrate_min = 0;          // per-worker HASHRATE_LOW threshold, H/s (0 = off)
+    int64_t hashrate_window = 900;     // seconds of shares per hashrate evaluation
     bool any() const { return origin || telegram || forward; }
 };
 AlertRelayCli g_alert_relay;
+
+// --embedded-fold-checkscripts=false (S3a): opt out of the consensus-exact
+// script check that is now armed by default whenever a view exists. Same
+// file-scope posture as g_mn_bridge_max_blocks.
+bool g_embedded_fold_checkscripts_off = false;
 
 // Strict non-negative integer parse for the --alert-relay-* numeric knobs.
 static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
@@ -383,6 +464,57 @@ static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
     }
     out = static_cast<int64_t>(v);
     return true;
+}
+
+// The body POST /api/tx-inject/submit and /api/tx-inject/validate share:
+// {raw_tx, flags?, expiry_height?, max_fee?}. A bad body answers its 400
+// reply (returned); nullopt = parsed into `out`.
+struct TxInjectBody {
+    dash::coin::MutableTransaction tx;
+    uint32_t flags{0};
+    int32_t  expiry{0};
+    uint64_t max_fee{0};
+};
+static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& body, TxInjectBody& out)
+{
+    nlohmann::json req = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
+    if (!req.is_object() || !req.contains("raw_tx") || !req["raw_tx"].is_string())
+        return nlohmann::json{{"ok", false}, {"cause", "missing raw_tx hex"},
+                              {"http_status", 400}};
+    std::string hex = req["raw_tx"].get<std::string>();
+    hex.erase(std::remove_if(hex.begin(), hex.end(),
+                  [](unsigned char c) { return std::isspace(c); }), hex.end());
+    if (hex.empty() || hex.size() % 2 != 0 ||
+        !std::all_of(hex.begin(), hex.end(),
+                     [](unsigned char c) { return std::isxdigit(c) != 0; }))
+        return nlohmann::json{{"ok", false}, {"cause", "raw_tx must be even-length hex"},
+                              {"http_status", 400}};
+    out.flags  = 0;
+    out.expiry = 0;
+    if (req.contains("flags") && req["flags"].is_number_unsigned())
+        out.flags = req["flags"].get<uint32_t>();
+    if (req.contains("expiry_height") && req["expiry_height"].is_number_integer())
+        out.expiry = req["expiry_height"].get<int32_t>();
+    // S2: the fee the operator allows (duffs). Default 0: the
+    // zero-fee sweep; a fee-paying tx the operator did not ask for
+    // refuses inject-fee-above-max.
+    out.max_fee = 0;
+    if (req.contains("max_fee")) {
+        if (!req["max_fee"].is_number_unsigned())
+            return nlohmann::json{{"ok", false}, {"cause", "max_fee must be an unsigned integer (duffs)"},
+                                  {"http_status", 400}};
+        out.max_fee = req["max_fee"].get<uint64_t>();
+    }
+    try {
+        auto raw = ParseHex(hex);
+        PackStream ps(raw);
+        ps >> out.tx;
+    } catch (const std::exception& e) {
+        return nlohmann::json{{"ok", false},
+                              {"cause", std::string("tx parse failed: ") + e.what()},
+                              {"http_status", 400}};
+    }
+    return std::nullopt;
 }
 
 // ── PR-2 FORWARD: mined-commitment index arming flags ─────────────────────
@@ -484,7 +616,8 @@ void report_peering(const PeeringConfig& peer, bool testnet)
     const uint16_t bind = peer.listen_port ? peer.listen_port : ssot;
     if (!peer.connects.empty() && !peer.listen_set) {
         std::cout << "[run] sharechain peering: --connect mode ("
-                  << peer.connects.size() << " peer[s]); listen + discovery suppressed\n";
+                  << peer.connects.size() << " peer[s]); outbound dials ONLY the configured"
+                     " peers (no addr-gossip dialing); inbound listener suppressed\n";
     } else {
         std::cout << "[run] sharechain peering: listen " << peer.listen_host << ":" << bind
                   << (peer.listen_set ? " (--listen)\n" : " (sharechain SSOT default)\n");
@@ -515,21 +648,54 @@ void print_banner(const char* argv0)
         << "           [--network-id HEX [--prefix HEX]]  (private sharechain identity)\n"
         << "           [--stratum [HOST:]PORT] [--coin-p2p-connect HOST:PORT]... [--coin-p2p-discover]\n"
         << "           [--web-port PORT] [--web-host ADDR] [--dashboard-dir PATH]\n"
+        << "           [--analytics-id ID]\n"
+        << "           [--stratum-http[=true|false|auto]]\n"
+        << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
+        << "           [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
+        << "           [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
+        << "           [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "           [--external-ip ADDR]\n"
+        << "           [--header-dgw-log-only]  (log, do not refuse, a header off its DGW bits)\n"
         << "           [--embedded-utxo[=false]] [--embedded-mainnet[=false]] [--embedded-null-arm[=false]]\n"
         << "           [--embedded-superblock[=false]] [--embedded-include-mn-special-txs[=false]]\n"
+        << "           [--embedded-include-v24-provider-txs[=false]]  (Dash v24 types 10-12 and v3\n"
+        << "              (ExtAddr) ProTx payloads, including shared registrations, with the special-tx\n"
+        << "              superset; default ON; =false keeps them out, v1/v2 ProTx unaffected)\n"
+        << "           [--embedded-superblock-unfunded-mainnet]  (TEST/SOAK ONLY — MUST NEVER be set on a\n"
+        << "              production MAINNET node: serves a superblock height with a normal coinbase when\n"
+        << "              the node believes no trigger is funded; a wrong belief loses the block. Default\n"
+        << "              OFF = refuse, master's behaviour; testnet serves the unfunded verdict without it)\n"
         << "           [--embedded-accrue-asset-locks[=false]] [--embedded-mn-bridge-max N]\n"
         << "           [--embedded-asn-diversity]\n"
         << "           [--embedded-mn-bridge-no-cursor]\n"
         << "           [--embedded-utxo-immature-serve-empty] [--embedded-serve-mempool-txs[=false]]\n"
+        << "           [--embedded-utxo-snapshot FILE] [--embedded-utxo-snapshot-pin PINFILE]\n"
+        << "           [--embedded-utxo-full=false]\n"
+        << "       " << argv0 << " --utxo-import FILE[,PART...] [--embedded-utxo-snapshot-pin PINFILE]\n"
+        << "             (import into <datadir>/<net>/utxo_full_leveldb and exit; safe beside a\n"
+        << "              running node that is not using that set; the next start opens it)\n"
+        << "             (full UTXO set: import a pinned dumptxoutset into <net>/utxo_full_leveldb\n"
+        << "              at start, then connect strictly from its base; alias --utxo-snapshot)\n"
+        << "           [--deferred-mint | --no-deferred-mint]\n"
+        << "             (queue a solve the busy tracker cannot take and mint it at the next\n"
+        << "              free lock instead of declining it; default off: --no-deferred-mint\n"
+        << "              is the old single try-and-decline)\n"
+        << "           [--frozen-job-cap-mb N]\n"
+        << "             (frozen-job registry byte cap in MiB; default min(256, cgroup\n"
+        << "              memory.max / 8), at least 64; for shadow runs)\n"
+        << "           [--mempool-entry-probe]\n"
+        << "             (wire the direct-local GET /mempool_entry?txid= probe for the fee-parity\n"
+        << "              shadow; default off)\n"
         << "           [--embedded-tx-serve-own-set[=false]]\n"
         << "             (ALL embedded serving levers default ON when NO dashd arm is given —\n"
         << "              bare `--run` = daemonless, serves the FULL mempool + special txs (DIP\n"
         << "              types 1-4) + funded superblocks, reward-safe; =false opts each out)\n"
         << "           [--embedded-fresh-datum-race] [--embedded-fresh-datum-race-k N]\n"
         << "           [--embedded-getmnlistd-tracker]\n"
+        << "           [--embedded-compact-blocks[=false]]  (BIP 152 compact-block receive for new\n"
+        << "              tip bodies, default ON; =false fetches every body whole)\n"
         << "           [--embedded-fold-live PATH] [--embedded-fold-live-expect HASH]\n"
-        << "           [--embedded-fold-checkscripts]\n"
+        << "           [--embedded-fold-checkscripts[=false]]\n"
         << "           [--embedded-tx-inject] [--embedded-tx-inject-hex FILE]\n"
         << "           [--control-plane-token-file FILE]\n"
         << "           [--alert-relay-origin --alert-relay-to PUBHEX... [--alert-relay-label STR]]\n"
@@ -539,16 +705,26 @@ void print_banner(const char* argv0)
         << "           [--alert-relay-offline-after S] [--alert-relay-online-after S] [--alert-relay-min-interval S]\n"
         << "           [--alert-relay-startup-grace S] [--alert-relay-stall-after S]\n"
         << "           [--alert-relay-retry-every S] [--alert-relay-retry-max N]\n"
+        << "           [--alert-relay-serve-stall-after S]  (origin: no work handed to hashing miners\n"
+        << "              this long => WORK_STALLED, then WORK_RESUMED; default 300, 0 = off)\n"
+        << "           [--alert-relay-hashrate-min RATE [--alert-relay-hashrate-window S]]  (origin: a\n"
+        << "              worker hashing below RATE => HASHRATE_LOW, then HASHRATE_OK above 1.1x RATE.\n"
+        << "              RATE ~ 0.8x the slowest healthy rig and >= 1.1x a rig with one failed board,\n"
+        << "              e.g. 1.35T for 1.64-2.02 TH/s rigs (also 1350G, 1.35TH/s; plain number = H/s);\n"
+        << "              one worker name per rig; window default 900; default off)\n"
         << "             (miner-offline alerts relayed over the sharechain p2p to a Telegram-capable\n"
         << "              node; non-consensus, all OFF by default -- docs/design/d-miner-7-p2p-alert-relay.md)\n"
         << "           [--embedded-accrue-asset-locks] [--embedded-accrue-asset-unlocks]\n"
         << "           [--embedded-ingest-isdlock] [--embedded-ingest-dstx]\n"
         << "           [--embedded-proactive-rotate]\n"
+        << "           [--dash-v24-activation-height N]  (emergency pin of the Dash Core v24\n"
+        << "             activation height; a window boundary; decides only where the\n"
+        << "             EHF/versionbits tracker cannot, and fails closed where it disagrees)\n"
         << "           [--embedded-utxo-fold-fees DBPATH --embedded-utxo-fold-expect HEX]\n"
         << "           [--pin-local-tx-hex FILE]  (zero-fee self-mined tx, e.g. donation consolidation)\n"
         << "           [--pin-splice-xcheck-arm]  (let pins ride an xcheck-SWAPPED dashd template; default OFF)\n"
         << "           [--pin-splice-block-budget] (EXCLUDE a pin that pushes the template past the block size cap; default OFF)\n"
-        << "           [--bestcl-policy freshness|consensus-exact]\n"
+        << "           [--bestcl-policy consensus-exact|freshness]\n"
         << "           [--embedded-oracle-shadow]\n"
         << "           [--embedded-shadow-compare]\n"
         << "           [--serve-staleness-sentinel=off]\n"
@@ -561,7 +737,9 @@ void print_banner(const char* argv0)
         << "           [--embedded-no-dashd-mn-seed [--embedded-fold-only-proof]]\n"
         << "           [--oracle-graduation-blocks N] [--oracle-class-coverage K]\n"
         << "           [--give-author PCT] [-f|--fee PCT] [--node-owner-address ADDR]\n"
-        << "           [--redistribute pplns|fee|boost|donate]\n"
+        << "           [--redistribute split|pplns|fee|boost|donate]  (default split: work with no\n"
+        << "              usable payout address pays 50% node owner / 50% donation; pplns without\n"
+        << "              a --node-owner-address)\n"
         << "           [--coin-zmq-hashblock tcp://HOST:PORT]\n"
         << "           [--message-blob-hex HEX] [--coinbase-text TEXT]\n"
         << "       " << argv0 << " --mine-block [--coin-rpc H:P] [--coin-rpc-auth PATH]\n"
@@ -601,16 +779,17 @@ void print_banner(const char* argv0)
         << "        are transport only and NEVER move the arm. Even when armed, every\n"
         << "        per-template gate (SML fresh at tip, non-superblock, credit-pool seed\n"
         << "        height, bestCL, MN-payee cursor, DKG plan) fails closed to dashd.\n"
-        << "        --bestcl-policy selects HOW the bestCL gate decides. `freshness`\n"
-        << "        (DEFAULT) keeps the conservative proxy: refuse unless the best\n"
-        << "        observed ChainLock is within one block of the tip. `consensus-exact`\n"
-        << "        enforces dashcore CheckCbTxBestChainlock itself -- the committed\n"
-        << "        ChainLock must merely be non-null and NOT OLDER than the one the\n"
-        << "        previous block committed -- which is what dashd's own miner does\n"
-        << "        (it re-commits the previous block's signature when it holds nothing\n"
-        << "        fresher). Still fails closed: it refuses unless the previous block's\n"
+        << "        --bestcl-policy selects HOW the bestCL gate decides.\n"
+        << "        `consensus-exact` (DEFAULT) enforces dashcore CheckCbTxBestChainlock\n"
+        << "        itself -- the committed ChainLock must merely be non-null and NOT\n"
+        << "        OLDER than the one the previous block committed -- which is what\n"
+        << "        dashd's own miner does (it re-commits the previous block's signature\n"
+        << "        when it holds nothing fresher), so a ChainLock stall does not stop\n"
+        << "        serving. Still fails closed: it refuses unless the previous block's\n"
         << "        own committed ChainLock is held, and a value ADVANCED past it must\n"
-        << "        have passed local BLS verification.\n"
+        << "        have passed local BLS verification. `freshness` is the rollback:\n"
+        << "        the stricter proxy that refuses unless the best observed ChainLock\n"
+        << "        is within one block of the tip (dashd applies no such rule).\n"
         << "        --coin-p2p-magic HEX overrides the embedded coin-P2P wire magic\n"
         << "        (default mainnet bf0c6bbd / testnet cee2caff; regtest fcc1b7dc).\n"
         << "        --regtest-force-won-block (regtest E5 harness, fail-closed) drives\n"
@@ -668,6 +847,35 @@ void print_banner(const char* argv0)
         << "        --web-port PORT (alias --http-port, default 8080) serves the FULL\n"
         << "        c2pool web dashboard + JSON API on --web-host (default 0.0.0.0)\n"
         << "        from --dashboard-dir (default web-static); --web-port 0 disables.\n"
+        << "        --analytics-id ID (Google Analytics GA4, G-XXXXXXXXXX), off by default:\n"
+        << "        every HTML page it serves shows a consent bar; only after a visitor\n"
+        << "        accepts are GA4 page views sent, with addresses and query strings\n"
+        << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --stratum-http[=true|false|auto] also answers that API (GET/HEAD,\n"
+        << "        read-only) on the stratum port, as python p2pool did on its\n"
+        << "        worker port (trackers poll host:<stratum>/global_stats); default\n"
+        << "        false; auto = on when --web-host is ::, is 0.0.0.0 and --stratum\n"
+        << "        is IPv4, or is the --stratum address (not loopback).\n"
+        << "        --stratum-http-budget N: HTTP requests in progress on the\n"
+        << "        stratum port at once, at most N and at most\n"
+        << "        max_stratum_connections - 1; others are answered 503 (default\n"
+        << "        16; 0 = every HTTP request on the stratum port is answered 503).\n"
+        << "        --stratum-http-per-ip N: HTTP requests in progress on the\n"
+        << "        stratum port at once from one address, one /64 for IPv6, at\n"
+        << "        most N; others are answered 503 (default 6; 0 = no limit below\n"
+        << "        --stratum-http-budget).\n"
+        << "        --stratum-tls [HOST:]PORT opens a second stratum listener that\n"
+        << "        speaks TLS (stratum+ssl://), so miners can verify the pool's\n"
+        << "        certificate; PORT alone binds the --stratum host. Same sessions,\n"
+        << "        limits and miner list as the plain port; TLS 1.2+, no client\n"
+        << "        certificates. Needs --stratum-tls-cert FILE (PEM chain, leaf\n"
+        << "        first) and --stratum-tls-key FILE (PEM, no passphrase); both are\n"
+        << "        re-read when either changes and on SIGHUP (default: off).\n"
+        << "        --stratum-tls-rate-per-ip R / --stratum-tls-burst-per-ip N: TLS\n"
+        << "        accepts a second from one address (IPv6: one /64) and how many\n"
+        << "        back to back (default 5 and 20); --stratum-tls-handshakes N /\n"
+        << "        --stratum-tls-handshakes-per-ip N: TLS handshakes in progress at\n"
+        << "        once, in total and from one address (default 32 and 8); 0 = no limit.\n"
         << "        --embedded-oracle-shadow runs the OBSERVE-only per-block dashd\n"
         << "        cross-check: dashd getblocktemplate{mode:proposal} is the VERDICT,\n"
         << "        regime-aware field-compare is the DIAGNOSIS; a persisted graduation\n"
@@ -929,7 +1137,7 @@ int run_selftest()
 //   dev_donation        --give-author (donation_percentage), default 0.1%
 //   node_owner_fee      -f/--fee (node_owner_fee), default 0
 //   node_owner_address  --node-owner-address (fee destination, P2PKH)
-//   redistribute_mode   --redistribute (pplns/fee/boost/donate)
+//   redistribute_mode   --redistribute (split/pplns/fee/boost/donate), default split
 int run_node(bool testnet, const std::string& rpc_endpoint,
              const std::string& rpc_conf_path, const std::string& submit_hex,
              const PeeringConfig& peer,
@@ -959,7 +1167,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // geometrically in this number (see p2p_client.hpp).
              std::size_t coin_p2p_peers =
                  dash::coin::p2p::CoinClient<dash::Config>::DEFAULT_POOL_PEERS,
-             const std::string& bestcl_policy = "freshness",
+             const std::string& bestcl_policy =
+                 dash::coin::bestcl_policy_name(dash::coin::kDefaultBestClPolicy),
              // --embedded-utxo-immature-serve-empty: pure-daemonless OPT-IN --
              // during the blocks_connected<106 window serve a coinbase-only
              // (empty mempool tx set) template: consensus-valid, fees exactly 0,
@@ -1222,7 +1431,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // re-folds and rejects on root drift, so an included special tx
              // always commits a folded MN root. Default false = today's
              // exclude-all (coinbase-only body for special txs).
-             bool embedded_include_mn_special_txs = false)
+             bool embedded_include_mn_special_txs = false,
+             // --embedded-superblock-unfunded-mainnet: explicit MAINNET opt-in
+             // for serving a PROVEN-unfunded superblock height (NotTriggered,
+             // normal coinbase). TEST/SOAK ONLY — it must never be set on a
+             // production mainnet node. Default OFF: on mainnet every
+             // superblock height without a funded trigger refuses (master's
+             // behaviour). Testnet serves NotTriggered without it. Never
+             // implied by any other flag.
+             bool embedded_superblock_unfunded_mainnet = false,
+             // --embedded-include-v24-provider-txs[=false]: with the special-tx
+             // superset armed and Dash Core v24 active, the shared-masternode
+             // types 10-12 and v3 (ExtAddr) ProTx payloads, including shared
+             // registrations, ride by default; false keeps them out of every
+             // template while v1/v2 ProTx still ride. Forwarded to
+             // NodeCoinState::set_include_v24_provider_txs.
+             bool embedded_include_v24_provider_txs = true)
 {
     namespace io = boost::asio;
 
@@ -1333,6 +1557,20 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // so persisted shares and their is_verified flags can never cross
     // identities. No flag: "dash" / "dash_testnet", byte-identical to master.
     const std::string net_subdir = dash::SharechainConfig::data_subdir(testnet);
+    // Dash Core v24: the emergency activation pin must be a window boundary of
+    // this network (activation happens only at the first block of a period).
+    if (g_v24_activation_pin) {
+        const auto v24_net = testnet ? dash::coin::DashNetwork::TESTNET
+                                     : dash::coin::DashNetwork::MAINNET;
+        const std::string why =
+            dash::coin::validate_v24_activation_pin(v24_net, *g_v24_activation_pin);
+        if (!why.empty()) {
+            std::cerr << "--dash-v24-activation-height " << *g_v24_activation_pin
+                      << " " << why << "\n";
+            return 1;
+        }
+        dash::coin::set_dash_v24_activation_pin(v24_net, g_v24_activation_pin);
+    }
     if (dash::SharechainConfig::has_custom_network_id()) {
         if (dash::SharechainConfig::is_named_v36_network())
             std::cout << "[run] DASH v36 network (--net " << dash::SharechainConfig::V36_NETWORK_NAME
@@ -1466,7 +1704,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // a share-load crash (the throw lands right after the "Loaded N
         // persisted shares" lines). Fail CLEANLY with the actual reason.
         try {
-            p2p_node.core::Server::listen(bind_port);
+            if (core::is_wildcard_listen_host(peer.listen_host)) {
+                // Every interface (the default 0.0.0.0, or ::): unchanged.
+                p2p_node.core::Server::listen(bind_port);
+            } else if (!p2p_node.core::Server::listen_on(peer.listen_host, bind_port)) {
+                // --listen HOST:PORT used to ignore HOST and bind every
+                // interface while this log line named HOST. Bind exactly HOST,
+                // or stop: never listen somewhere the operator did not ask for.
+                std::cerr << "[run] FATAL: cannot bind sharechain P2P listener to "
+                          << peer.listen_host << ":" << bind_port
+                          << " (HOST must be a numeric address of this host, and the "
+                             "port free)\n";
+                return 1;
+            }
         } catch (const std::exception& e) {
             std::cerr << "[run] FATAL: cannot bind sharechain P2P port "
                       << bind_port << ": " << e.what()
@@ -1501,6 +1751,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // think()'s desired-set dispatch rides run_think). This is what lets an
     // EMPTY node JOIN an established p2pool-dash chain instead of only
     // serving inbound peers.
+    // --connect: outbound dials go only to the explicitly configured peers
+    // (--connect plus any --addnode), never to addresses learned from gossip.
+    if (!peer.connects.empty()) {
+        std::vector<NetService> configured(peer.connects);
+        configured.insert(configured.end(), peer.addnodes.begin(), peer.addnodes.end());
+        p2p_node.set_connect_only(configured);
+    }
     p2p_node.start_outbound_connections();
     if (!config.pool()->m_bootstrap_addrs.empty())
         std::cout << "[run] outbound dialing started ("
@@ -1515,6 +1772,114 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // this frame. Nothing consensus-visible reads this — see
     // local_mint_ledger.hpp.
     auto mint_ledger = std::make_shared<dash::mint::LocalMintLedger>();
+
+    // ── Deferred mint (core/deferred_mint.hpp) ────────────────────────────
+    // A solve the busy tracker declines is queued and minted at the next point
+    // the lock is free: both IO-phase epilogues (think slot still held, so the
+    // batch gets one think) and the 2 s advert tick. The stratum thread never
+    // waits. Opt-in (--deferred-mint); off is the old decline, exactly.
+    // Two extra display-only ledgers settle the shares minted FROM THE QUEUE,
+    // split by whether the solve's prev was the tip when it arrived (only those
+    // can land on the best chain; the others are siblings that lose the tie).
+    auto deferred_ledger_tip    = std::make_shared<dash::mint::LocalMintLedger>();
+    auto deferred_ledger_behind = std::make_shared<dash::mint::LocalMintLedger>();
+    // io thread only (the minter's owner): which prev a solve of ours already
+    // claims, for the tip/behind split (dash::mint::PrevClaimTracker).
+    auto prev_claims = std::make_shared<dash::mint::PrevClaimTracker>();
+    using DashDeferredMinter = core::DeferredMinter<dash::mint::DeferredSolve>;
+    auto deferred_minter = std::make_shared<DashDeferredMinter>(
+        g_deferred_mint,
+        [node = &p2p_node, mint_params, mint_ledger, deferred_ledger_tip,
+         deferred_ledger_behind, prev_claims](const dash::mint::DeferredSolve& s,
+                                              const core::MintAttempt& a) {
+            const auto out = dash::mint::mint_solve_once(*node, mint_params, s, a);
+            if (out.result == core::MintResult::Minted) {
+                // Display-only: remember what we minted so the best-share-
+                // changed leg can tell later whether it stayed on the best
+                // chain (local_mint_ledger.hpp). Never gates the mint.
+                mint_ledger->record_mint(out.hash);
+                if (a.from_queue) {
+                    (s.prev_was_tip ? deferred_ledger_tip : deferred_ledger_behind)
+                        ->record_mint(out.hash);
+                    prev_claims->queued_minted(s.in.prev_share_hash);
+                }
+            }
+            return out;
+        },
+        [node = &p2p_node]() { node->run_think(); },
+        // Every solve the queue finally loses. A block-winning one is a
+        // forfeit, loud and counted like the bounded-wait expiry (a duplicate
+        // is not: the chain already holds that share). queue_full is logged by
+        // the mint seam (the solve was never queued) and shutdown by the
+        // shutdown block; neither held a claim.
+        [node = &p2p_node, prev_claims](const dash::mint::DeferredSolve& s,
+                                        core::MintDropReason why) {
+            using R = core::MintDropReason;
+            if (why != R::queue_full && why != R::shutdown)
+                prev_claims->queued_dropped(s.in.prev_share_hash);
+            if (s.in.won_block && why != R::duplicate) {
+                node->record_block_share_forfeit(s.in.pow_hash, core::to_string(why));
+            } else if (why != R::queue_full && why != R::shutdown) {
+                LOG_INFO << "[MINT-DEFER] queued solve dropped (" << core::to_string(why)
+                         << ") prev=" << s.in.prev_share_hash.GetHex().substr(0, 16)
+                         << (s.in.won_block ? " (block-winning share, already in the chain)" : "");
+            }
+        });
+    // Owner = this thread: run_node's own thread is the one that runs ioc.run()
+    // (the stratum seam, both IO epilogues and the advert tick all run there).
+    deferred_minter->bind_owner_thread();
+    p2p_node.set_deferred_mint_drain(
+        [w = std::weak_ptr<DashDeferredMinter>(deferred_minter)]() {
+            auto m = w.lock();
+            if (!m) return;
+            const auto st = m->drain_point();
+            if (st.minted > 0 || st.dropped > 0)
+                LOG_INFO << "[MINT-DEFER] drained: minted=" << st.minted
+                         << " dropped=" << st.dropped << " left=" << m->depth()
+                         << (st.stopped_busy ? " (tracker busy again)" : "")
+                         << (st.stopped_budget ? " (time budget)" : "");
+        });
+    std::cout << "[run] deferred mint "
+              << (g_deferred_mint ? "ON (--deferred-mint: busy-tracker solves are queued)"
+                                  : "OFF (busy-tracker solves are declined; --deferred-mint enables)")
+              << "\n";
+
+    // ── Hashing on another node (failback): ONE sharechain read ───────────
+    // Per payout address, the newest share minted on ANOTHER node (received
+    // from a pool peer; a share minted here, or loaded from the local store,
+    // has no peer port). Both consumers apply the same rule to the same
+    // snapshot (core/hashing_elsewhere.hpp), so they cannot disagree: the
+    // dashboard's session state (a rig that failed over here and back reads
+    // standby, "hashing elsewhere", not stalled) and the alert relay's
+    // RETURNED rule (such a rig is not paged). Read on the IO thread through
+    // the tracker's try-lock, at most every 30 s, over the last 400 shares
+    // (over 2 h at the 20 s share period) and the last hour; a busy tracker
+    // keeps the previous read, and a read older than 120 s is no evidence.
+    struct AddressActivityCache {
+        std::mutex mtx;
+        core::stratum::AddressActivity snap;
+    };
+    auto addr_activity_cache = std::make_shared<AddressActivityCache>();
+    auto read_addr_activity = [cache = addr_activity_cache,
+                               wnode = std::weak_ptr<dash::Node>(p2p_node_holder)]()
+        -> core::stratum::AddressActivity {
+        const int64_t now = static_cast<int64_t>(core::timestamp());
+        std::lock_guard<std::mutex> lk(cache->mtx);
+        auto& a = cache->snap;
+        if (!a.valid || now - a.built_at >= 30) {
+            if (auto node = wnode.lock()) {
+                auto guard = node->read_tracker();
+                if (guard) {
+                    a.newest_elsewhere = dash::dashboard::newest_share_time_by_address(
+                        *guard, dash::SharechainConfig::is_testnet, now - 3600, 400,
+                        /*peer_received_only=*/true);
+                    a.built_at = now;
+                    a.valid = true;
+                }
+            }
+        }
+        return a;
+    };
 
     // ── DASH web dashboard standup (the EXISTING c2pool dashboard) ────────
     // This is main_ltc.cpp's WebServer wiring, reused verbatim where the DASH
@@ -1576,6 +1941,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         ac.det.min_interval = g_alert_relay.min_interval;
         ac.det.startup_grace = g_alert_relay.startup_grace;
         ac.det.stall_after = g_alert_relay.stall_after;
+        ac.det.serve_stall_after = g_alert_relay.serve_stall_after;
+        ac.det.hashrate_min = g_alert_relay.hashrate_min;
+        ac.det.hashrate_window = g_alert_relay.hashrate_window;
         for (const auto& h : g_alert_relay.to) {
             da::Bytes pub;
             if (!parse_pub(h, "--alert-relay-to", pub)) return 1;
@@ -1645,7 +2013,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                       << ac.det.offline_after << "s online-after=" << ac.det.online_after
                       << "s min-interval=" << ac.det.min_interval << "s grace="
                       << ac.det.startup_grace << "s stall-after=" << ac.det.stall_after
-                      << "s retry-every=" << ac.retry_every << "s retry-max=" << ac.retry_max << "\n";
+                      << "s serve-stall-after=" << ac.det.serve_stall_after
+                      << "s retry-every=" << ac.retry_every << "s retry-max=" << ac.retry_max
+                      << " hashrate-min="
+                      << (ac.det.hashrate_min > 0 ? da::fmt_hashrate(ac.det.hashrate_min) + " window=" +
+                                                        std::to_string(ac.det.hashrate_window) + "s"
+                                                  : std::string("off"))
+                      << "\n";
         }
         if (ac.telegram) {
             std::cout << "[alert-relay] relay: " << ac.accept.size()
@@ -1914,6 +2288,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         });
 
         web_server->set_dashboard_dir(dashboard_dir);
+        web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Explicitly DISABLE the WebServer's own stratum acceptor. Its ctor
         // defaults stratum_port_ to (web_port + 10) (web_server.cpp:8330/8344/
         // 8358) and start() binds it unconditionally when non-zero
@@ -1969,7 +2344,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // tally + work-weighted sampling mirror what apply_min_protocol_ratchet
             // keys on (version_negotiation::get_desired_version_weights), so the
             // dashboard shows the SAME numbers the ratchet decides on.
-            mi->set_sharechain_stats_fn([node_ptr, mint_ledger]() -> nlohmann::json {
+            mi->set_sharechain_stats_fn([node_ptr, mint_ledger, deferred_minter,
+                                         deferred_ledger_tip, deferred_ledger_behind]() -> nlohmann::json {
                 // Last-good cache (mirrors main_ltc.cpp's stats_fn): think() holds the
                 // tracker lock frequently during normal operation, and returning a
                 // 4-field snapshot then would make the transition gauge (which reads
@@ -2004,6 +2380,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     out["local_gone_shares"]     = lm.gone;
                     out["local_orphan_rate"]     = lm.orphan_rate;
                 }
+                // Deferred mint (core/deferred_mint.hpp): queue counters and
+                // the on-best-chain outcome of the shares minted from it, per
+                // cause. Lock-free (own mutexes), so the busy-cache path below
+                // refreshes it too. Served raw at /sharechain/stats.
+                out["mint_defer"] = dash::mint::mint_defer_json(
+                    deferred_minter->snapshot(), *deferred_ledger_tip, *deferred_ledger_behind);
 
                 // Protocol-floor gauge inputs (v16→v36 crossing). The live accept-floor
                 // is the ratchet output (1700 pre-crossing → 3600 once ≥95% v36-weighted);
@@ -2041,6 +2423,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         cached["local_pending_shares"]  = out["local_pending_shares"];
                         cached["local_gone_shares"]     = out["local_gone_shares"];
                         cached["local_orphan_rate"]     = out["local_orphan_rate"];
+                        cached["mint_defer"]            = out["mint_defer"];
                         return cached;
                     }
                     out["chain_height"] = snap.chain_count;
@@ -2234,8 +2617,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         ctx.fee_hash160 = mi->get_node_fee_hash160();
                         for (const auto& fb : mi->get_found_blocks())
                             if (!fb.share_hash.empty())
-                                ctx.found_block_short_hashes.push_back(
-                                    fb.share_hash.substr(0, 16));
+                                ctx.found_block_hashes.push_back(fb.share_hash);
                     }
                     return ctx;
                 };
@@ -2588,10 +2970,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                     : dash::dashboard::P2SH_VERSION_MAINNET);
                         if (!addr.empty()) shown = std::move(addr);
                     }
-                    // The share hash rides through so best_share.hash names
-                    // the record share instead of rendering "".
+                    // Ring and share stats only: a verified share (any
+                    // member, startup re-verify, catch-up sync) carries its
+                    // share target, not a hash this node found. The Best
+                    // Share legs are fed by the stratum submit feed below
+                    // (set_on_share_difficulty_fn), as on LTC.
                     ws->get_mining_interface()->record_share_difficulty(
-                        diff, shown, share_hash.GetHex());
+                        diff, shown, share_hash.GetHex(), /*update_best=*/false);
                 };
         }
 
@@ -2688,6 +3073,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             auto data_dir = core::filesystem::config_path();
             mi->load_transition_blobs((data_dir / "transition_messages").string());
         }
+
+        // Failback evidence for the session states (the read above, shared
+        // with the alert relay). Display only; only a mining node has
+        // sessions to classify. Installed before start(): the HTTP thread
+        // reads the cached snapshot, the read runs on the IO thread.
+        if (stratum_port != 0)
+            mi->set_address_activity_fn(read_addr_activity);
 
         // D-MINER.7: read-only alert-relay status (no secrets: pubkeys, counters,
         // detector state). Installed BEFORE web_server->start() so the web
@@ -2821,6 +3213,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // => the coin client keeps its stall-only rotation (byte-identical to
         // master); the setter only flips a member bool.
         coin_p2p->set_proactive_rotate_enabled(embedded_proactive_rotate);
+        // #968a: the operator's --coin-p2p-connect targets (the pinned local
+        // dashd among them) are never disconnected by Misbehaving(); neither
+        // is any loopback / private-LAN peer (p2p_client.hpp is_protected_peer).
+        {
+            std::set<std::string> protected_keys;
+            for (const auto& t : coin_p2p_targets) protected_keys.insert(t.to_string());
+            coin_p2p->set_protected_peer_keys(std::move(protected_keys));
+        }
 
         if (coin_p2p_discover_eff) {
             // ── Network-standalone arm: seed-discovered, SCORED, group-diverse
@@ -3013,6 +3413,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     std::function<bool(const ::core::coin::Outpoint&, ::core::coin::Coin&)>
         rpc_pin_lookup;
     dash::coin::UtxoLane utxo_lane;
+    // Ordered connect (payee_fold_feeder.hpp): the UTXO lane and the
+    // maintainer's payee fold consume Node::block_connected THROUGH this
+    // feeder, strictly in height order, and it fetches by header-chain hash
+    // the bodies no inv announced. Same outlive rule as utxo_lane. Its cursor
+    // and fetch seams are wired below once the maintainer / coin-P2P exist;
+    // until then (and on every non-embedded posture) it is a passthrough.
+    dash::coin::PayeeFoldFeeder payee_feeder;
     // W5-A fold fee source: SAME outlive-the-mempool rule as utxo_lane above
     // (the mempool's m_fee_coin_lookup lambda points into fold_fee_source,
     // which reads fold_fee_fold). Declared before node_coin_state, destroyed
@@ -3020,6 +3427,28 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     std::unique_ptr<dash::coin::replay::ReplayUtxoFold> fold_fee_fold;
     std::unique_ptr<dash::coin::FoldFeeSource>          fold_fee_source;
     dash::coin::NodeCoinState node_coin_state;
+    // Dash Core v24 (DEPLOYMENT_V24): every block folds as its CbTx version
+    // states (v24_activation.hpp); a v24 statement below the earliest
+    // possible activation is a block dashd rejects. The tracking's activation
+    // height arrives through V24ActivationWire (below) as a cross-check.
+    {
+        const auto fold_net =
+            dash::SharechainConfig::is_testnet ? dash::coin::DashNetwork::TESTNET : dash::coin::DashNetwork::MAINNET;
+        node_coin_state.mnstates().set_v24_earliest(dash::coin::v24_earliest_unmeasured_activation(fold_net));
+        node_coin_state.mnstates().set_v20_height(dash::coin::dash_deployment_params(fold_net).v20_height);
+    }
+    if (dash::SharechainConfig::is_testnet) {
+        // The projection's chain heights from the same testnet gates the
+        // replay engines use (FoldGates::testnet()): DIP3 activation for its
+        // ContextualCheckTransaction pre-scan (the mainnet default 1,028,160
+        // left testnet blocks 7,000..1,028,159 unchecked). Its payee selection
+        // assumes MN_RR active (no Evo 4-in-a-row bonus), true on testnet from
+        // 1,066,900.
+        const auto tg = dash::coin::replay::FoldGates::testnet();
+        node_coin_state.mnstates().set_dip0003_height(static_cast<uint32_t>(tg.dip0003_height));
+        node_coin_state.mnstates().set_v24_height(static_cast<uint32_t>(tg.v24_height));
+        node_coin_state.mnstates().set_netinfo_rules(tg.netinfo_rules);
+    }
     if (!fold_live_db.empty()) {
         fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>();
         if (!fold_live->open(fold_live_db)) {
@@ -3134,8 +3563,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     if (embedded_tx_inject) {
         std::cout << "[run] embedded-tx-inject ARMED (#157): miner/user tx-injection "
                      "ON -- submitted txs ride the block with priority through the "
-                     "SAME validity gate; reward path byte-unchanged. Requires "
-                     "--embedded-fold-checkscripts + the served-body posture. M2 "
+                     "SAME validity gate; reward path byte-unchanged. Needs the "
+                     "script check (armed by default with --embedded-utxo, S3a) + "
+                     "the served-body posture. M2 "
                      "peer tx_inject transport is live (first-see fan-out, "
                      "per-peer DoS guard).\n";
     }
@@ -3183,40 +3613,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 "marshals onto the node strand and never races m_inject_pool");
         web_server->get_mining_interface()->set_tx_inject_submit_fn(
             [&node_coin_state](const std::string& body) -> nlohmann::json {
-                nlohmann::json req = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
-                if (!req.is_object() || !req.contains("raw_tx") || !req["raw_tx"].is_string())
-                    return nlohmann::json{{"ok", false}, {"cause", "missing raw_tx hex"},
-                                          {"http_status", 400}};
-                std::string hex = req["raw_tx"].get<std::string>();
-                hex.erase(std::remove_if(hex.begin(), hex.end(),
-                              [](unsigned char c) { return std::isspace(c); }), hex.end());
-                if (hex.empty() || hex.size() % 2 != 0 ||
-                    !std::all_of(hex.begin(), hex.end(),
-                                 [](unsigned char c) { return std::isxdigit(c) != 0; }))
-                    return nlohmann::json{{"ok", false}, {"cause", "raw_tx must be even-length hex"},
-                                          {"http_status", 400}};
-                uint32_t flags  = 0;
-                int32_t  expiry = 0;
-                if (req.contains("flags") && req["flags"].is_number_unsigned())
-                    flags = req["flags"].get<uint32_t>();
-                if (req.contains("expiry_height") && req["expiry_height"].is_number_integer())
-                    expiry = req["expiry_height"].get<int32_t>();
-                dash::coin::MutableTransaction tx;
-                try {
-                    auto raw = ParseHex(hex);
-                    PackStream ps(raw);
-                    ps >> tx;
-                } catch (const std::exception& e) {
-                    return nlohmann::json{{"ok", false},
-                                          {"cause", std::string("tx parse failed: ") + e.what()},
-                                          {"http_status", 400}};
-                }
+                TxInjectBody b;
+                if (auto bad = parse_tx_inject_body(body, b))
+                    return *bad;
                 // #157 Slice B: an operator's own loopback submit draws on the
                 // LOCAL inject budget (InjectOrigin::Local) -- its own reserved
                 // rate, never the aggregate-peer budget a flood can exhaust.
                 auto r = node_coin_state.submit_inject(
-                    tx, flags, expiry,
-                    dash::coin::NodeCoinState::InjectOrigin::Local);
+                    b.tx, b.flags, b.expiry,
+                    dash::coin::NodeCoinState::InjectOrigin::Local, b.max_fee);
                 // inject-disabled (arm OFF) -> 409; other named refusals -> 422.
                 const int http = r.ok ? 200 : (r.cause == "inject-disabled" ? 409 : 422);
                 return nlohmann::json{
@@ -3227,6 +3632,55 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     {"http_status", http},
                 };
             });
+        // c2wallet Scan & Plan (N3): POST /api/tx-inject/validate -- the dry
+        // run of the submit above (same body, same io-thread dispatch). It
+        // admits nothing and charges no rate budget; it adds each input's
+        // maturity at the next height and any pool tx spending an input.
+        web_server->get_mining_interface()->set_tx_inject_validate_fn(
+            [&node_coin_state](const std::string& body) -> nlohmann::json {
+                TxInjectBody b;
+                if (auto bad = parse_tx_inject_body(body, b))
+                    return *bad;
+                return dash::coin::inject_validate_json(
+                    node_coin_state.validate_inject(b.tx, b.max_fee));
+            });
+    }
+    // c2wallet Scan & Plan (N1): GET /api/utxo/scan -- read-only scan of the
+    // full UTXO set for a few scripts, direct-local only. The pass runs on the
+    // web server's scan thread (never the io thread) and reads the lane's set
+    // (refused unless it is full and serving) and the mempool's spends; it
+    // changes neither. The detach guard is declared after utxo_lane and
+    // node_coin_state, so on every way out of run_node it cancels a running
+    // pass and waits for it before either is destroyed.
+    auto utxo_scan_source = std::make_shared<dash::coin::UtxoScanSource>(
+        utxo_lane,
+        [&node_coin_state](const std::vector<::core::coin::Outpoint>& ops) {
+            return node_coin_state.mempool().pool_spenders(ops);
+        },
+        testnet);
+    struct UtxoScanDetach {
+        std::shared_ptr<dash::coin::UtxoScanSource> source;
+        ~UtxoScanDetach() { source->detach(); }
+    } utxo_scan_detach{utxo_scan_source};
+    if (web_server) {
+        web_server->get_mining_interface()->set_utxo_scan_fn(
+            [source = utxo_scan_source](const std::string& query, const std::atomic<bool>& cancel) {
+                return source->handle(query, cancel);
+            });
+        // GET /mempool_entry?txid=HEX (--mempool-entry-probe, direct-local,
+        // read-only): one entry's template candidacy for the fee-parity shadow
+        // comparator. Runs on the producer thread (thread_safe_wrap), so
+        // node_coin_state is alive. Off by default: unwired answers 404.
+        if (g_mempool_entry_probe) {
+            web_server->get_mining_interface()->set_mempool_entry_fn(
+                [&node_coin_state](std::string txid_hex) -> nlohmann::json {
+                    uint256 txid;
+                    txid.SetHex(txid_hex);
+                    return dash::coin::mempool_probe_json(
+                        txid, node_coin_state.mempool().probe(txid));
+                });
+            std::cout << "[run] --mempool-entry-probe: GET /mempool_entry wired (direct-local only)\n";
+        }
     }
     // ── IS/CL MINING-SAFETY HOLD arming (dashd TestPackageTransactions) ─────
     // dashd's miner refuses any not-yet-islocked tx with vins younger than 10
@@ -3243,18 +3697,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the pre-hold include-immediately behaviour instead of holding every
     // young tx for 10 minutes. No coin-P2P arm => no isdlock feed => the
     // arm-bit below is never set and the hold stays OFF.
+    //
+    // Dash Core v24 (#7278) removed SPORK_3 and treats it as always on, and a
+    // v24 network no longer relays it, so the arm-bit follows SPORK_2 alone
+    // (IsInstantSendEnabled). A stale "SPORK_3 off" can no longer disarm it.
     if (coin_p2p) {
         auto arm_is_hold = [&cp = *coin_p2p, &ncs = node_coin_state]() {
             const int64_t now = static_cast<int64_t>(std::time(nullptr));
             const auto& ss = cp.spork_state();
             ncs.mempool().set_instantsend_mining_hold(
-                ss.is_active(dash::coin::SPORK_2_INSTANTSEND_ENABLED, now)
-                && ss.is_active(dash::coin::SPORK_3_INSTANTSEND_BLOCK_FILTERING,
-                                now));
+                ss.is_active(dash::coin::SPORK_2_INSTANTSEND_ENABLED, now));
         };
         arm_is_hold();   // seed posture now (mainnet seed: both active)
         coin_p2p->set_spork_change_callback(arm_is_hold);
     }
+    // #968a slice 3b: BIP 152 cmpctblock short ids are matched against THIS
+    // node's embedded Mempool (compact_mempool_provider.hpp), so a compact
+    // block whose txs we already hold completes without a getblocktxn round
+    // trip. A wrong tx that matches by short id is caught by the receiver's
+    // merkle bind, and the full block is fetched. Declared AFTER
+    // node_coin_state, so it is destroyed BEFORE it: the destructor takes the
+    // provider out of coin_p2p while the Mempool is still alive. coin_p2p is
+    // declared earlier and can outlive this scope (set_lifetime pins it per
+    // async op), so without this it would keep a provider pointing into a
+    // freed Mempool. No coin-P2P arm => nothing is bound.
+    dash::coin::CompactMempoolBinding<dash::coin::p2p::CoinClient<dash::Config>>
+        cmpct_mempool_binding;
+    if (coin_p2p)
+        cmpct_mempool_binding.bind(coin_p2p, node_coin_state.mempool());
     // #107 PHASE 2 (--embedded-accrue-asset-locks): DEFAULT OFF. When ON the
     // embedded CbTx creditPoolBalance accrues the pending type-8 asset-lock term
     // dashd commits, so the gbt-xcheck-modulo-special-explained swap stops
@@ -3269,13 +3739,51 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // builder drops any special tx the SML fold cannot apply exactly and the
     // emit gate re-folds and rejects on root drift.
     node_coin_state.set_include_mn_special_txs(embedded_include_mn_special_txs);
-    std::cout << "[run] embedded special-tx superset (DIP types 1-4): "
+    // Dash Core v24 MIN_STANDARD_TX_SIZE (65 bytes, CVE-2017-12842 shape):
+    // never admitted, never mined. Policy; Core refuses these too.
+    node_coin_state.mempool().set_min_standard_tx_size(65);
+    // B.9 (Dash Core v23.1.8 delta): the types 1-4 fold verifies the BLS
+    // operator signature of every ProUpServTx / ProUpRevTx against the
+    // pre-block operator key (dashd CheckProUpServTx / CheckProUpRevTx ->
+    // bad-protx-sig). Unwired, the fold refuses both types (fail closed); a
+    // BLS-dark build's verifier is a fail-closed stub with the same effect.
+    // Memoized: the builder and the emit gate re-fold the same body per tip.
+    node_coin_state.set_protx_operator_sig_verifier(
+        dash::coin::memoize_operator_sig_fn(
+            &dash::coin::vendor::verify_protx_operator_sig));
+    // Dash Core's full CheckPro*Tx before a provider tx rides a template
+    // (protx_check.hpp): payload rules, network fields, collateral, inputsHash
+    // and the collateral / owner ECDSA signatures. Without it the builder and
+    // the emit gate fold no provider tx at all (VERIFY-S2 P-2).
+    {
+        dash::coin::ProTxCheckEnv env;
+        env.net = testnet ? dash::coin::DashNetwork::TESTNET : dash::coin::DashNetwork::MAINNET;
+        env.ecdsa = &dash::coin::protx_ecdsa_verify_hash;
+        node_coin_state.set_protx_check_env(std::move(env));
+    }
+    // Dash Core v24 provider types 10-12 and v3 (ExtAddr) ProTx payloads,
+    // including shared registrations, ride the superset lever unless the
+    // operator opts out (--embedded-include-v24-provider-txs=false); v1/v2
+    // ProTx are unaffected by that opt-out.
+    node_coin_state.set_include_v24_provider_txs(embedded_include_v24_provider_txs);
+    std::cout << "[run] embedded special-tx superset (provider types 1-4; MNHF signals type 7): "
               << (embedded_include_mn_special_txs
                       ? "ON (--embedded-include-mn-special-txs: SML-folded "
                         "special txs admitted; root re-folded + drift-rejected "
                         "at emit)"
                       : "OFF (default off / dashd-armed: special txs excluded, "
                         "coinbase-only for those types)")
+              << "; v24-provider-txs="
+              << (!embedded_include_mn_special_txs
+                      ? "off (the superset is off)"
+                      : embedded_include_v24_provider_txs
+                            ? "on (types 10-12 ProDisTx/ProUpShareTx/ProUpSharedRegTx and v3 "
+                              "(ExtAddr) ProTx payloads, including shared registrations, ride "
+                              "from Dash Core v24 activation; opt out: "
+                              "--embedded-include-v24-provider-txs=false)"
+                            : "off (--embedded-include-v24-provider-txs=false: types 10-12 "
+                              "and v3 (ExtAddr) ProTx payloads, including shared "
+                              "registrations, never selected; v1/v2 ProTx still ride)")
               << "\n";
     node_coin_state.set_accrue_pending_asset_locks(embedded_accrue_asset_locks);
     std::cout << "[run] embedded #107 asset-lock accrual: "
@@ -3285,20 +3793,20 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         "txs in the served body -- #125/tx-serving)"
                       : "OFF (default: creditPool = seed + platform reward only)")
               << "\n";
-    // #143 Variant B (--embedded-accrue-asset-unlocks): DEFAULT OFF. The
-    // template-side seam (build_embedded_workdata admitted_asset_unlocks)
-    // stays nullptr unless the CreditPool INDEX follower reports
-    // accrual_permitted() — which additionally requires a completed, proven
-    // gap-free seed from the v20 floor (a follow-up soak arms that lane).
-    // Until then the flag documents intent and the posture below names the
-    // state; the served template is exclude-all either way.
+    // #143 Variant B (--embedded-accrue-asset-unlocks): the template-side
+    // seam (build_embedded_workdata admitted_asset_unlocks) stays nullptr
+    // unless the credit-pool follower lane (credit_pool_lane.hpp, wired with
+    // the Dash Core v24 block below) reports accrual_permitted(): a complete
+    // FULL seed from the v20 floor (--embedded-credit-pool-seed), real BLS,
+    // fresh at the template's parent. The default WINDOW seed never admits.
     std::cout << "[run] embedded #143 asset-UNLOCK (type-9) accrual: "
               << (embedded_accrue_asset_unlocks
                       ? "ARMED (--embedded-accrue-asset-unlocks: admission "
-                        "still gated on the CreditPool INDEX follower's "
-                        "fail-closed predicate — proven-complete seed + real "
-                        "BLS + fresh-at-parent; NO follower lane is seeded in "
-                        "this build, so templates remain exclude-all)"
+                        "gated on the credit-pool follower's fail-closed "
+                        "predicate -- a complete FULL seed from the v20 floor "
+                        "(--embedded-credit-pool-seed) + real BLS + "
+                        "fresh-at-parent; otherwise templates exclude every "
+                        "unlock)"
                       : "OFF (default: templates exclude ALL type-9 — "
                         "today's proven-valid behavior)")
               << "\n";
@@ -3470,11 +3978,108 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the lane sits armed-but-dormant and get_work still routes to the
     // retained dashd fallback (populated()==false).
     std::shared_ptr<EventDisposable> utxo_block_sub;
+    // The feeder takes the UTXO lane's old slot as the FIRST block_connected
+    // subscriber, so its sinks (UTXO lane, then the maintainer) keep the
+    // relative order the two raw subscriptions had.
+    auto payee_feeder_sub = coin_state.block_connected.subscribe(
+        [&payee_feeder](const dash::interfaces::BlockConnected& bc) {
+            payee_feeder.on_block_connected(bc);
+        });
+    // Dash Core v24: the EHF signal tracker is the FIRST sink of the ordered
+    // stream, ahead of the UTXO lane and the maintainer. The maintainer's sink
+    // promotes the serve tip and builds the next template synchronously, and
+    // that template asks for the v24 state of the block after this body, so
+    // the tracker must have read the body by then (VERIFY-H0-S0-S1 M3). The
+    // ordered stream also gives the tracker bound bodies in height order (no
+    // arrival-order holes for the rescan to refetch). The sink is installed
+    // where the tracker is built, further down.
+    std::function<void(const dash::interfaces::BlockConnected&)> ehf_ordered_sink;
+    auto ehf_ordered_sub = payee_feeder.ordered.subscribe(
+        [&ehf_ordered_sink](const dash::interfaces::BlockConnected& bc) {
+            if (ehf_ordered_sink) ehf_ordered_sink(bc);
+        });
+    // S2: the full UTXO set (DESIGN 4.3). <net>/utxo_full_leveldb is opened
+    // instead of the accrual view when it holds a set that passes the S2-2
+    // rule; --embedded-utxo-snapshot FILE imports one there first when the
+    // directory holds none (idempotent: a present set is never re-imported).
+    // Any refusal is loud and leaves the node on the accrual view (today's
+    // behaviour). The base is placed on the header chain by the lane before
+    // the set connects or prices anything at the tip.
+    std::string utxo_full_refusal;   // for the status line
+    double      utxo_import_seconds = -1;
+    if (embedded_utxo && !g_utxo_snapshot.full_off) {
+        const std::string net_name = testnet ? "testnet" : "mainnet";
+        const auto chain_params = testnet ? dash::coin::make_dash_chain_params_testnet()
+                                          : dash::coin::make_dash_chain_params_mainnet();
+        const uint32_t min_base = chain_params.fast_start_checkpoint
+                                      ? chain_params.fast_start_checkpoint->height : 0;
+        const auto full_path = (core::filesystem::config_path()
+            / net_subdir / "utxo_full_leveldb").string();
+        auto full = dash::coin::open_dash_full_utxo_set(full_path, net_name, min_base);
+        const bool importable = !full.ok()
+            && (full.absent || full.refusal == dash::coin::utxo_snapshot_refusal::kFullDbEmpty);
+        if (importable && !g_utxo_snapshot.file.empty()) {
+            full.db.reset();
+            const auto pin = dash::coin::load_dash_utxo_pin(g_utxo_snapshot.pin_file, net_name);
+            std::vector<std::string> parts;
+            {
+                std::stringstream ps(g_utxo_snapshot.file);
+                std::string part;
+                while (std::getline(ps, part, ',')) if (!part.empty()) parts.push_back(part);
+            }
+            std::cout << "[run] UTXO snapshot import: " << g_utxo_snapshot.file << " -> " << full_path
+                      << " against the " << pin.source << " pin"
+                      << (pin.pin ? " (height " + std::to_string(pin.pin->height) + ", "
+                                        + std::to_string(pin.pin->coins) + " coins)"
+                                  : std::string()) << "\n";
+            dash::coin::DashUtxoImportConfig cfg;
+            cfg.network = net_name;
+            cfg.min_base_height = min_base;
+            cfg.log = [](const std::string& l) { std::cout << "[run] " << l << "\n"; };
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = dash::coin::import_dash_utxo_snapshot(parts, full_path, pin, cfg);
+            utxo_import_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (res.ok) {
+                std::cout << "[run] UTXO snapshot IMPORTED: coins=" << res.coins
+                          << " base=" << res.best_height << " " << res.base_blockhash.GetHex()
+                          << " muhash=" << res.hashes.muhash.GetHex()
+                          << " hash_serialized_2=" << res.hashes.hash_serialized_2.GetHex()
+                          << " in " << static_cast<long>(utxo_import_seconds) << " s (verify "
+                          << static_cast<long>(res.verify_seconds) << " s, write "
+                          << static_cast<long>(res.write_seconds) << " s)\n";
+                full = dash::coin::open_dash_full_utxo_set(full_path, net_name, min_base);
+            } else {
+                utxo_full_refusal = res.refusal + ": " + res.detail;
+                LOG_ERROR << "[run] UTXO snapshot import REFUSED " << utxo_full_refusal
+                          << " -- the node stays on the accrual view";
+            }
+        }
+        if (full.ok()) {
+            utxo_lane.open_full(std::move(full.db), full.assumed, min_base);
+            std::cout << "[run] UTXO set: FULL at " << full_path << " base=" << full.assumed.base_height
+                      << " " << full.assumed.base_hash.GetHex() << " validated=" << int(full.assumed.validated)
+                      << " (strict connect from the base; never jumps; withholds on a refusal)\n";
+        } else if (!full.absent && !full.refusal.empty()
+                   && full.refusal != dash::coin::utxo_snapshot_refusal::kFullDbEmpty) {
+            utxo_full_refusal = full.refusal + ": " + full.detail;
+            LOG_ERROR << "[run] UTXO full set REFUSED " << utxo_full_refusal
+                      << " -- the node stays on the accrual view";
+        }
+    }
     if (embedded_utxo) {
         const auto utxo_path = (core::filesystem::config_path()
             / net_subdir / "utxo_leveldb").string();
-        if (utxo_lane.open(utxo_path)) {
+        if (utxo_lane.full() || utxo_lane.open(utxo_path)) {
             utxo_lane.attach(node_coin_state.mempool());
+            // #2121: the inject ledger follows every mempool change the lane
+            // makes. Fired when a lane entry point returns (block connect,
+            // header-tip rewind), on this same io thread, after its
+            // remove_for_block / put_back_injects: a mined or evicted inject
+            // leaves the inject pool's caps at once, and one a rewind puts back
+            // is re-tracked with its original metadata. set_tip and
+            // submit_inject keep their own reconcile calls.
+            utxo_lane.set_mempool_changed_fn(
+                [&node_coin_state]() { node_coin_state.reconcile_inject_pool(); });
             // Mining gate: coinbase_maturity + reorg buffer = 100 + 6 = 106
             // (DASH_MINING_GATE_DEPTH, utxo_adapter.hpp; mirrors the LTC
             // set_utxo_ready_fn gate) -- embedded templates stay off until
@@ -3515,7 +4120,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 embedded_utxo_immature_serve_empty
                     ? dash::coin::UtxoImmaturePolicy::ServeEmptyTxSet
                     : dash::coin::UtxoImmaturePolicy::Refuse);
-            utxo_block_sub = coin_state.block_connected.subscribe(
+            utxo_block_sub = payee_feeder.ordered.subscribe(
                 [&utxo_lane, explorer_enabled, DASH_EXPLORER_DEPTH]
                 (const dash::interfaces::BlockConnected& bc) {
                     utxo_lane.on_block_connected(bc.block, bc.height);
@@ -3536,7 +4141,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         utxo_lane.db()->prune_raw_blocks(bc.height, DASH_EXPLORER_DEPTH);
                     }
                 });
-            std::cout << "[run] embedded UTXO/fee lane ARMED: db=" << utxo_path
+            std::cout << "[run] embedded UTXO/fee lane ARMED: db="
+                      << (utxo_lane.full() ? std::string("utxo_full_leveldb (FULL set)") : utxo_path)
                       << " best_height=" << utxo_lane.cache()->get_best_height()
                       << " (mempool fee pricing live; block feed = E1/E2a leg;"
                          " maturity gate " << dash::coin::DASH_MINING_GATE_DEPTH
@@ -3629,11 +4235,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // loudly -- never a silent drop. &rpc is lifetime-safe: rpc is declared
     // above work_source in this scope, so work_source (which owns this lambda)
     // is destroyed BEFORE rpc at scope exit.
+    // F4: on a DAEMONLESS node this arm serves NO work. Say so as a WARNING
+    // once per off-embedded stretch (a stretch ends after 120 s without a
+    // fallback call, i.e. the embedded arm served again) instead of one stdout
+    // line every template refresh that reads like a working fallback.
+    // Atomics: the fallback is called from whichever thread sources templates.
+    auto fb_unarmed_last_ms    = std::make_shared<std::atomic<int64_t>>(0);
+    auto fb_unarmed_suppressed = std::make_shared<std::atomic<uint64_t>>(0);
     std::function<dash::coin::DashWorkData()> dashd_fallback =
-        [&rpc]() -> dash::coin::DashWorkData {
+        [&rpc, fb_unarmed_last_ms, fb_unarmed_suppressed]()
+            -> dash::coin::DashWorkData {
             if (!rpc) {
-                std::cout << "[DASH-STRATUM-GBT] fallback arm UNARMED (no dashd "
-                             "RPC creds) -- serving empty set-gap template\n";
+                const int64_t now  = dash::coin::diag::steady_now_ms();
+                const int64_t last = fb_unarmed_last_ms->exchange(now);
+                if (last == 0 || now - last > 120000) {
+                    const uint64_t prev = fb_unarmed_suppressed->exchange(0);
+                    LOG_WARNING
+                        << "[DASH-STRATUM-GBT] fallback arm UNARMED (no dashd RPC"
+                           " creds): this node is DAEMONLESS, so a declined"
+                           " embedded arm serves NO work (empty set-gap"
+                           " template) — miners idle until the embedded arm is"
+                           " ready again. Further calls this stretch are"
+                           " suppressed"
+                        << (prev ? " (previous stretch: " + std::to_string(prev)
+                                       + " suppressed)"
+                                 : std::string());
+                } else {
+                    fb_unarmed_suppressed->fetch_add(1);
+                }
                 return dash::coin::DashWorkData{};
             }
             return rpc->getwork();
@@ -3740,19 +4369,38 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // node refuses a tx-committing v36 won block (the finder's stratum arm
     // already submitted it). The registry is created here so the reconstructor
     // and the mint wiring below share the one instance.
-    auto mint_registry = std::make_shared<dash::mint::FrozenJobRegistry>();
+    //
+    // Bounded by age (420 s after the last put), bytes (the cgroup rule, or
+    // --frozen-job-cap-mb) and count (16,384); see FrozenJobRegistry.
+    auto mint_registry = [] {
+        dash::mint::FrozenRegistryCapChoice cap = dash::mint::frozen_registry_cap_from_cgroup();
+        if (g_frozen_job_cap_mb != 0) {
+            cap.cap_bytes = g_frozen_job_cap_mb * dash::mint::kMiB;
+            cap.source    = "flag";
+        }
+        dash::mint::FrozenRegistryConfig cfg;
+        cfg.cap_bytes = cap.cap_bytes;
+        LOG_INFO << dash::mint::format_frozen_registry_config_line(cap, cfg);
+        return std::make_shared<dash::mint::FrozenJobRegistry>(cfg);
+    }();
+    // A won block's bodies, carried from the mint seam's copy of its job: the
+    // rebuild below runs after the win has moved the tip, when the registry
+    // may already have evicted the entry (dash::mint::WonBlockBodies).
+    auto won_bodies = std::make_shared<dash::mint::WonBlockBodies>();
     {
         auto& won_tracker = p2p_node.tracker();
         const core::CoinParams won_params = mint_params;
         core::MiningInterface* won_mi =
             web_server ? web_server->get_mining_interface() : nullptr;
 
-        // v36 finder bodies: the template this node froze for the share's ref.
+        // v36 finder bodies: the template this node froze for the share's ref,
+        // from the mint's carried copy first, else the registry.
         dash::coin::FinderBodiesLookup won_finder =
-            [mint_registry](const uint256& ref) -> std::optional<dash::coin::FinderTemplateBodies> {
-                auto job = mint_registry->get(ref);
-                if (!job || !job->tx_data_hex) return std::nullopt;
-                return dash::coin::FinderTemplateBodies{job->desired_tx_hashes, job->tx_data_hex};
+            [mint_registry, won_bodies](const uint256& ref)
+                -> std::optional<dash::coin::FinderTemplateBodies> {
+                auto b = dash::mint::won_block_bodies_for(*won_bodies, *mint_registry, ref);
+                if (!b) return std::nullopt;
+                return dash::coin::FinderTemplateBodies{std::move(b->tx_hashes), b->tx_data_hex};
             };
         dash::coin::WonBlockReconstructor won_reconstruct =
             [&won_tracker, won_params, won_finder](const uint256& sh)
@@ -3811,9 +4459,36 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     }
 
     dash::stratum::DASHWorkSource::SubmitBlockFn stratum_submit_fn =
-        [p2p_relay, rpc_submit](const std::vector<unsigned char>& block_bytes,
+        [p2p_relay, rpc_submit, &node_coin_state](
+                                const std::vector<unsigned char>& block_bytes,
                                 uint32_t height,
                                 bool height_race) -> bool {
+            // N2: a won block carrying a tx that conflicts with a VERIFIED
+            // islock is conflict-tx-lock on every non-IBD Dash Core node
+            // (v24.0.2 validation.cpp:2811-2829) unless it is already
+            // ChainLocked, which a fresh block never is. Checked AFTER dispatch
+            // (never delay a won block) and only while the verified lane holds
+            // locks; it names the loss instead of leaving an unexplained orphan.
+            auto name_islock_conflict = [&]() {
+                if (node_coin_state.mempool().verified_islock_outpoint_count() == 0) return;
+                try {
+                    dash::coin::BlockType blk;
+                    ::PackStream s(block_bytes);
+                    s >> blk;
+                    if (const auto c = node_coin_state.mempool().verified_islock_conflict_in(
+                            blk.m_txs, std::vector<uint256>{}))
+                        LOG_ERROR << "[ISLOCK-CONFLICT] won block height=" << height
+                                  << " carries tx " << c->txid.GetHex().substr(0, 16)
+                                  << " spending " << c->outpoint.first.GetHex().substr(0, 16)
+                                  << ":" << c->outpoint.second
+                                  << ", locked by a VERIFIED islock to "
+                                  << c->locked_txid.GetHex().substr(0, 16)
+                                  << " -- Dash Core will reject it (conflict-tx-lock)";
+                } catch (...) {
+                    LOG_WARNING << "[ISLOCK-CONFLICT] won-block islock check skipped:"
+                                   " block decode failed";
+                }
+            };
             const std::string block_hex = HexStr(block_bytes);
             std::cout << "[DASH-STRATUM-BLOCK] won block height=" << height
                       << " bytes=" << block_bytes.size()
@@ -3844,12 +4519,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                  "(no embedded P2P peer AND no dashd RPC creds) -- "
                                  "won block NOT broadcast\n";
                 }
+                name_islock_conflict();
                 return false;
             }
             std::cout << "[DASH-STRATUM-BLOCK] relayed: p2p="
                       << (bcast.p2p_sent ? "sent" : "off")
                       << " rpc=" << (bcast.rpc_ok ? "ok" : "off")
                       << " landed_first=" << bcast.landed_first << "\n";
+            name_islock_conflict();
             return true;
         };
 
@@ -3971,28 +4648,47 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     auto work_source = std::make_shared<dash::stratum::DASHWorkSource>(
         node_coin_state, std::move(dashd_fallback), std::move(stratum_submit_fn),
         core::stratum::StratumConfig{}, testnet);
+    // --regtest rides the testnet flag; the work source still needs to know
+    // (its superblock cycle is regtest's 10, read by the store brake).
+    work_source->set_regtest(g_regtest);
     // Gate-lift (v0.2.4): allow the daemonless embedded arm on mainnet when the
     // operator opts in via --embedded-mainnet. The CbTx is proven byte-identical
     // to real dashd (both merkle roots reproduced from the mnlistdiff wire); the
     // SML+quorum freshness + superblock viability gates keep it fail-safe.
     work_source->set_embedded_mainnet(embedded_mainnet);
-    // The DASH v36 network (custom --network-id) takes its mining work from
-    // dashd getblocktemplate only: its shares commit the template's txs and the
-    // finder assembles the block from the bodies dashd served. Without a dashd
-    // RPC arm there is no mining work at all -- stratum is not started (the node
+    // The DASH v36 network (custom --network-id or --net dash-v36): its shares
+    // commit the template's txs and the finder assembles the block from the
+    // bodies it served. With a dashd RPC arm the work comes from dashd
+    // getblocktemplate only. Without one, the embedded (daemonless) arm serves
+    // it when eligible, and won blocks go out over the coin-P2P relay. With
+    // neither there is no mining work at all -- stratum is not started (the node
     // still relays the sharechain). Public profile: unchanged.
+    const bool v36_network = dash::SharechainConfig::share_profile().target_share_version >= 36;
     const dash::coin::V36WorkPolicy v36_work_policy = dash::coin::resolve_v36_work_policy(
-        dash::SharechainConfig::share_profile().target_share_version >= 36,
-        static_cast<bool>(rpc));
+        v36_network,
+        static_cast<bool>(rpc),
+        // An operator who asked for dashd (--coin-rpc / --coin-rpc-auth /
+        // --submit-block) but whose creds did not resolve gets no work rather
+        // than embedded templates they did not ask for: fail closed to intent.
+        run_arm.arm == dash::coin::WorkArm::EmbeddedEligible && !coin_rpc_requested);
     work_source->set_dashd_templates_only(v36_work_policy.dashd_templates_only);
     if (v36_work_policy.dashd_templates_only) {
         if (v36_work_policy.serve_stratum)
             std::cout << "[run] the DASH v36 network takes mining work from dashd "
                          "getblocktemplate only (embedded template arm not served)\n";
         else
-            std::cout << "[run] the DASH v36 network takes mining work from dashd "
-                         "getblocktemplate only: --coin-rpc/--coin-daemon (with creds) "
-                         "is REQUIRED; stratum NOT started (sharechain relay only)\n";
+            std::cout << "[run] the DASH v36 network has no mining work source: give "
+                         "--coin-rpc/--coin-daemon (with resolvable creds) for dashd "
+                         "templates, or drop them and run the embedded arm (--embedded-"
+                         "mainnet on mainnet) with a coin-P2P feed for embedded templates; "
+                         "stratum NOT started (sharechain relay only)\n";
+    } else if (v36_network) {
+        std::cout << "[run] the DASH v36 network takes mining work from the embedded "
+                     "template arm (daemonless); won blocks relay over coin-P2P\n";
+        if (!p2p_relay)
+            LOG_ERROR << "[run] the DASH v36 network serves embedded templates but the "
+                         "coin-P2P relay sink is OFF (--no-p2p-relay) and no dashd RPC "
+                         "is armed: a won block would reach NEITHER sink";
     }
     // #961 cross-lane (B4): publish DASH's REGISTRY-SOURCED own-coin payout-address
     // acceptance into the StratumConfig the core StratumServer reads, so the SAME
@@ -4030,6 +4726,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // consulted, i.e. during an actual embedded outage.
     const bool xcheck_wanted = (testnet || embedded_mainnet);
     work_source->set_gbt_xcheck(xcheck_wanted && static_cast<bool>(rpc));
+    // The xcheck's label aid (a collateral spend only dashd's template
+    // carries) needs the committed fold kept in the template: exactly where
+    // the xcheck runs, nowhere else (a daemonless node keeps nothing).
+    node_coin_state.set_xcheck_collateral_aid(xcheck_wanted && static_cast<bool>(rpc));
     // --embedded-tx-serve-own-set: serve own valid tx set on a divergent
     // mempool selection instead of the dashd-parity swap (DEFAULT OFF).
     work_source->set_tx_serve_own_set(embedded_tx_serve_own_set);
@@ -4214,11 +4914,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         if (fee_policy.node_owner_fee_pct > 0.0 && fee_policy.node_owner_script.empty())
             std::cout << "[run] --fee " << node_owner_fee << " set but no usable "
                          "--node-owner-address -- node-owner fee DISABLED\n";
+        // --redistribute split (the default): shares of work with no usable
+        // payout address pay the node owner with donation 32768/65535 (half
+        // the weight each). No usable owner address: the owner half cannot
+        // be paid, this node runs pplns (said once, here).
+        const bool split_without_owner =
+            fee_policy.redistribute == dash::mint::MintFeePolicy::Redistribute::SPLIT
+            && fee_policy.node_owner_script.empty();
+        if (split_without_owner) {
+            fee_policy.redistribute = dash::mint::MintFeePolicy::Redistribute::PPLNS;
+            std::cout << "[run] --redistribute split: no usable --node-owner-address (a P2PKH DASH "
+                         "address) -- the owner half cannot be paid; unattributable work falls back "
+                         "to pplns (spread over the PPLNS window) on this node\n";
+        }
         std::cout << "[run] fee policy: give-author=" << dev_donation
                   << "% (donation_u16=" << fee_policy.donation_u16
                   << ") node-owner-fee=" << node_owner_fee
                   << "% (owner=" << (fee_policy.node_owner_script.empty() ? "unset" : node_owner_address)
-                  << ") redistribute=" << redistribute_mode << "\n";
+                  << ") redistribute=" << redistribute_mode
+                  << (split_without_owner ? " (no owner: pplns)" : "") << "\n";
 
         // Best-share election: prev_share_hash for new jobs = the live tip
         // think() elected (verified-work-first; ZERO with peers-but-no-
@@ -4231,17 +4945,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // the found hash (target_to_difficulty(pow_hash)) + miner + pow-hash.
         // record_share_difficulty tracks the pool-wide/session/round max WITH
         // the hash + timestamp; /best_share + /local_stats render it. This is
-        // the PRIMARY best-share feed on the DASH solo path — the tracker's
-        // verified-share m_on_share_difficulty hook (wired above) almost never
-        // fires here because solo shares seldom mint onto the sharechain, so
-        // without this the 🎯 Best Share card sat empty. Display only; the
-        // callback touches no share/target/payout logic (consensus-neutral).
+        // the ONLY Best Share feed on DASH: the tracker's verified-share
+        // m_on_share_difficulty hook (wired above) feeds the ring and share
+        // stats only (update_best=false). Display only; the callback touches
+        // no share/target/payout logic (consensus-neutral).
         if (web_server) {
             core::WebServer* ws = web_server.get();
             work_source->set_on_share_difficulty_fn(
-                [ws](double diff, const std::string& miner, const uint256& pow_hash) {
+                [ws](double diff, const std::string& miner, const uint256& pow_hash,
+                     const std::string& nbits_hex) {
+                    // The job's block bits: the target this hash was checked against.
                     ws->get_mining_interface()->record_share_difficulty(
-                        diff, miner, pow_hash.GetHex());
+                        diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                        core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
                 });
 
             // ── Recent-blocks feed: DASH block wins into the history card ──
@@ -4252,24 +4968,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // Display only; the callback runs after dispatch, never gates it.
             work_source->set_on_found_block_fn(
                 [ws](uint32_t height, const uint256& block_hash,
-                     const std::string& miner, bool reached_network) {
+                     const std::string& miner, bool reached_network,
+                     uint64_t subsidy) {
                     auto* mi = ws->get_mining_interface();
-                    // Subsidy: the WebServer-held template is empty on the
-                    // embedded arm (row 2516914 recorded subsidy=0 from it on
-                    // 2026-08-05); record_found_block now falls back to the
-                    // live coin template itself, so 0 here means "let the
-                    // core ask the template". Same for pool hashrate: this
-                    // site passed get_local_hashrate() into a field named
-                    // pool_hashrate_at_find — correct only while every rig
-                    // in the pool happens to sit on this node. 0 routes the
-                    // core to m_pool_hashrate_fn (the real pool estimator),
-                    // which is the rate expected_time/luck are defined over.
-                    uint64_t subsidy = 0;
-                    {
-                        auto tmpl = mi->get_current_work_template();
-                        if (!tmpl.is_null() && tmpl.contains("coinbasevalue"))
-                            subsidy = tmpl["coinbasevalue"].get<uint64_t>();
-                    }
+                    // Height and subsidy are the JOB's (the block's own BIP34
+                    // height and the coinbasevalue frozen with the job), not
+                    // the current template's: block 2561316 was solved on a
+                    // stale job on 2026-10-25 and recorded at h=0 with the
+                    // then-current template's subsidy. A 0 subsidy still lets
+                    // record_found_block fall back to the live coin template.
+                    // Pool hashrate: this site passed get_local_hashrate()
+                    // into a field named pool_hashrate_at_find — correct only
+                    // while every rig in the pool happens to sit on this node.
+                    // 0 routes the core to m_pool_hashrate_fn (the real pool
+                    // estimator), which is the rate expected_time/luck are
+                    // defined over.
                     mi->record_found_block(
                         height, block_hash,
                         static_cast<uint64_t>(std::time(nullptr)),
@@ -4298,18 +5011,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // Per-(prev, payout, template) CACHE: sessions re-notify every ~1 s;
         // a fresh random share_nonce per notify would make every job's bytes
         // unique — defeating the session's shared-payload reuse AND churning
-        // the frozen-job registry past its eviction window. Rebuilding is
-        // deterministic given the same inputs, so within a 30 s TTL (the
-        // template staleness window) the SAME job is served.
-        struct ProducerJobCacheEntry {
-            dash::mint::ProducerJobBuild build;
-            uint256 coin_tip;
-            uint32_t height{0};
-            std::chrono::steady_clock::time_point at;
-        };
-        using ProducerJobKey = std::pair<uint256, std::vector<unsigned char>>;
-        auto job_cache = std::make_shared<
-            std::map<ProducerJobKey, ProducerJobCacheEntry>>();
+        // the frozen-job registry. Rebuilding is deterministic given the same
+        // inputs, so within a 30 s TTL (the template staleness window) the
+        // SAME job is served (dash::mint::ProducerJobCache: the hit rule, and
+        // a 60 s age sweep on every call).
+        using ProducerJobKey = dash::mint::ProducerJobCache::Key;
+        auto job_cache = std::make_shared<dash::mint::ProducerJobCache>();
 
         work_source->set_producer_job_fn(
             // stratum_server is captured BY REFERENCE (the sibling lambdas'
@@ -4345,35 +5052,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // both found blocks lost). desired_tx_hashes equality pins the
                 // cached coinbase to the exact tx set (and therefore the exact
                 // fee total) it was computed for; payment_amount equality is the
-                // cheap belt for any same-height payment-array drift.
-                if (auto it = job_cache->find(key); it != job_cache->end()) {
-                    auto& e = it->second;
-                    if (e.coin_tip == wd.m_previous_block && e.height == wd.m_height
-                        && e.build.frozen.payment_amount == wd.m_payment_amount
-                        && e.build.frozen.desired_tx_hashes == wd.m_tx_hashes
-                        && now - e.at < std::chrono::seconds(30)) {
-                        mint_registry->put(e.build.job.ref_hash, e.build.frozen);
-                        return e.build.job;
-                    }
-                    if (e.coin_tip == wd.m_previous_block && e.height == wd.m_height
-                        && now - e.at < std::chrono::seconds(30)) {
-                        static int drift_log = 0;
-                        if (drift_log++ % 20 == 0)
-                            LOG_INFO << "[MINT] producer job cache invalidated: "
-                                        "template tx-set/fee drift at same tip "
-                                        "(h=" << wd.m_height << ") -- rebuilding "
-                                        "gentx over the current template";
-                    }
-                    job_cache->erase(it);
+                // cheap belt for any same-height payment-array drift. The CbTx
+                // payload must match too: a v24 version 2 asset unlock re-signed
+                // at the same tip keeps its txid (so the tx set is "equal") while
+                // the cached gentx's merkleRootAssetUnlocks commits the old
+                // instance -- served with the new bodies, a found block would be
+                // bad-cbtx-assetunlockmerkleroot (ProducerJobCache::find).
+                const auto hit = job_cache->find(key, wd, now);
+                if (hit.outcome == dash::mint::ProducerJobCache::Outcome::hit) {
+                    mint_registry->put(hit.build->job.ref_hash, hit.build->frozen,
+                                       wd.m_previous_block, prev_share_hash);
+                    return hit.build->job;
                 }
-                // Lazy TTL sweep keeps the cache bounded across miner churn.
-                if (job_cache->size() > 128) {
-                    for (auto it = job_cache->begin(); it != job_cache->end();) {
-                        if (now - it->second.at > std::chrono::seconds(60))
-                            it = job_cache->erase(it);
-                        else
-                            ++it;
-                    }
+                if (hit.outcome == dash::mint::ProducerJobCache::Outcome::drift) {
+                    static int drift_log = 0;
+                    if (drift_log++ % 20 == 0)
+                        LOG_INFO << "[MINT] producer job cache invalidated: "
+                                    "template tx-set/fee drift at same tip "
+                                    "(h=" << wd.m_height << ") -- rebuilding "
+                                    "gentx over the current template";
                 }
 
                 auto guard = node_ptr->read_tracker();
@@ -4518,22 +5215,28 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     }
                 }
 
-                mint_registry->put(built->job.ref_hash, built->frozen);
+                mint_registry->put(built->job.ref_hash, built->frozen,
+                                   wd.m_previous_block, prev_share_hash);
                 // Template txs -> m_known_txs so share relay can serve
                 // remember_tx for the share's new_transaction_hashes.
                 node_ptr->register_template_txs(wd.m_txs, wd.m_tx_hashes);
 
-                auto job = built->job;
-                (*job_cache)[key] = ProducerJobCacheEntry{
-                    std::move(*built), wd.m_previous_block, wd.m_height, now};
-                return job;
+                auto shared = std::make_shared<const dash::mint::ProducerJobBuild>(
+                    std::move(*built));
+                job_cache->store(key, shared, wd.m_previous_block, wd.m_height, now);
+                return shared->job;
             });
+
+        // The registry's SAFETY BRAKE reaches the template store: while it is
+        // over its byte cap with no evictable entry left, same-tip refreshes
+        // that change only the tx set are not stored (tip changes still are).
+        work_source->set_store_brake_fn([mint_registry] { return mint_registry->brake_on(); });
 
         // The mint itself: registry lookup by the coinbase's OP_RETURN
         // commitment, deterministic producer rebuild (X11 identity gate +
         // pow<=target ban-safety gate inside), tracker insert + broadcast.
         work_source->set_mint_share_fn(
-            [node_ptr, mint_params, mint_registry, mint_ledger](
+            [node_ptr, mint_registry, won_bodies, deferred_minter, prev_claims](
                 const dash::stratum::DASHWorkSource::MintShareInputs& in) -> uint256
             {
                 if (in.ref_hash.IsNull()) {
@@ -4541,86 +5244,57 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                    "no sharechain credit (fail-closed)";
                     return uint256();
                 }
-                auto frozen = mint_registry->get(in.ref_hash);
-                if (!frozen) {
-                    LOG_WARNING << "[MINT] no frozen job for ref="
-                                << in.ref_hash.GetHex().substr(0, 16)
-                                << " (evicted/foreign) — declined";
+                // The frozen job is COPIED here, at arrival: a queued solve never
+                // depends on the registry still holding its job. A miss is LOUD:
+                // the WARNING names the cause (age, cap_oldtip, cap_oldshare,
+                // backstop, unknown) with its counter (frozen_job_for_mint). A won
+                // block's bodies are recorded for its rebuild (WonBlockBodies).
+                auto frozen = dash::mint::frozen_job_for_mint(
+                    *mint_registry, in.ref_hash, nullptr,
+                    in.won_block ? won_bodies.get() : nullptr);
+                if (!frozen)
                     return uint256();
-                }
 
-                // #889: a WON BLOCK is unrepeatable — there is no next solve to
-                // mint instead, and an unminted block-winning share is a block
-                // no p2pool peer can ever see (they detect pool blocks by
-                // watching the sharechain for a share meeting the block target,
-                // p2pool/node.py:145-147). So the block arm takes a BOUNDED WAIT
-                // for the tracker; the ordinary share arm keeps today's single
-                // try-and-decline, which is the right trade when the next solve
-                // mints. THE BLOCK IS ALREADY SUBMITTED at this point — the
-                // won-block arm in work_source.cpp dispatches it before invoking
-                // this seam — so no wait here can delay or endanger it.
+                // #889: a WON BLOCK is unrepeatable, so mint_solve_once gives it
+                // a BOUNDED WAIT for the tracker (the block itself was submitted
+                // before this seam; no wait here can delay it). An ordinary
+                // solve keeps the single try; with the deferred-mint queue ON a
+                // busy tracker QUEUES it instead of losing it, and a won-block
+                // share whose bounded wait expired goes to the FRONT.
                 //
                 // #878/#881: this lambda holds ZERO locks on entry (stratum
                 // asio handler -> process_message -> handle_submit ->
-                // mining_submit -> mint seam; verified lock-free end to end),
-                // which is what makes a bounded wait viable instead of a
-                // deadlock. The guard below is scoped and RELEASED before
-                // add_local_share takes the exclusive lock — never nested.
-                const auto urgency = in.won_block
-                    ? dash::tracker_acquire::Urgency::BlockWinning
-                    : dash::tracker_acquire::Urgency::Opportunistic;
-
-                std::optional<dash::stratum::MintedShare> built;
-                {
-                    auto guard = node_ptr->read_tracker(urgency);
-                    if (!guard) {
-                        if (in.won_block) {
-                            LOG_ERROR << "[MINT-BLOCK] FORFEIT — tracker still "
-                                         "busy after "
-                                      << dash::tracker_acquire::
-                                             BLOCK_SHARE_LOCK_BUDGET.count()
-                                      << "ms; cannot even REBUILD the "
-                                         "block-winning share. The block was "
-                                         "already submitted, but no p2pool peer "
-                                         "will see it.";
-                        } else {
-                            LOG_WARNING << "[MINT] tracker busy — solve declined "
-                                           "(retry on next share)";
-                        }
-                        return uint256();
-                    }
-                    // The share type this chain mints: v16 DashShare (public)
-                    // or v36 DashV36Share (private/isolated v36 sharechain).
-                    built = dash::mint::mint_from_inputs_any(
-                        guard->chain, mint_params, in, *frozen);
+                // mining_submit -> mint seam; verified lock-free end to end).
+                // mint_solve_once scopes and RELEASES its read guard before
+                // add_local_share_ex takes the exclusive lock — never nested.
+                // Runs on the io thread, the minter's owner (prev_claims and
+                // depth() are io-thread state). The soak metric's cause split
+                // is only computed with the queue on: the default skips the
+                // extra snapshot read and the claim bookkeeping.
+                const bool on = deferred_minter->enabled();
+                const bool prev_was_tip = on
+                    && prev_claims->classify_tip(in.prev_share_hash, node_ptr->snapshot_best_share());
+                dash::mint::DeferredSolve solve{in, std::move(*frozen), prev_was_tip};
+                const auto r = deferred_minter->on_solve(std::move(solve), in.won_block);
+                if (on && (r.outcome.result == core::MintResult::Minted || r.queued))
+                    prev_claims->claim(in.prev_share_hash,
+                                       r.outcome.result == core::MintResult::Minted);
+                if (r.outcome.result == core::MintResult::Minted)
+                    return r.outcome.hash;
+                if (r.queued) {
+                    LOG_INFO << "[MINT-DEFER] "
+                             << (r.behind_queue ? "solve queued behind earlier queued solve(s)"
+                                                : "tracker busy — solve queued")
+                             << " (depth=" << deferred_minter->depth() << ")"
+                             << (in.won_block ? " BLOCK-WINNING share at the front" : "");
+                } else if (r.outcome.result == core::MintResult::Busy && deferred_minter->enabled()
+                           && !in.won_block) {
+                    // Queue full. (With the kill switch the mint body already
+                    // logged the old "declined" line.)
+                    LOG_WARNING << "[MINT] tracker busy — solve declined (retry on next share)"
+                                   " [deferred-mint queue full]";
                 }
-                if (!built) {
-                    LOG_WARNING << "[MINT] producer rebuild declined the solve "
-                                   "(identity/target gate) — NOT minted";
-                    return uint256();
-                }
-
-                dash::ShareType share = built->to_share_type();
-                // #889: same urgency for the tracker WRITE. add_local_share
-                // still returns ZERO if the bounded wait expires — the decline
-                // is preserved, it is just no longer silent (LOG_ERROR + a
-                // forfeit counter) and no longer triggered by a merely
-                // momentary think().
-                const uint256 minted =
-                    node_ptr->add_local_share(share, in.won_block);
-                if (minted.IsNull()) {
-                    // Not inserted (busy/duplicate) — reclaim the allocation.
-                    share.invoke([](auto* obj) { delete obj; });
-                    return uint256();
-                }
-                LOG_INFO << "[MINT] share " << minted.GetHex().substr(0, 16)
-                         << " minted onto the sharechain (prev="
-                         << in.prev_share_hash.GetHex().substr(0, 16) << ")";
-                // Display-only: remember what we minted so the best-share-changed
-                // leg below can tell us later whether it stayed on the best chain
-                // (see local_mint_ledger.hpp). Never gates the mint.
-                mint_ledger->record_mint(minted);
-                return minted;
+                return uint256();
             });
 
         // PPLNS fallback-coinbase weights (non-producer path): oracle-window
@@ -4673,7 +5347,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             core::WebServer* web = web_server.get();   // may be null (dashboard off)
             p2p_node.set_on_best_share_changed(
                 [ws = work_source.get(), web, &stratum_server, node_ptr,
-                 mint_ledger]() {
+                 mint_ledger, deferred_ledger_tip, deferred_ledger_behind]() {
                     dash::stratum::fire_share_tip_refresh(
                         ws, stratum_server.get(), web);
 
@@ -4681,17 +5355,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // the new best chain. Runs AFTER the notify (miners first)
                     // and on a try-lock read guard, so a busy tracker simply
                     // defers the verdict to the next tip change.
-                    if (mint_ledger->pending_count() > 0) {
+                    if (mint_ledger->pending_count() > 0
+                        || deferred_ledger_tip->pending_count() > 0
+                        || deferred_ledger_behind->pending_count() > 0) {
                         auto guard = node_ptr->read_tracker();
                         if (guard) {
                             const uint256 best = node_ptr->snapshot_best_share();
                             auto& chain = guard->chain;
-                            mint_ledger->settle(
-                                [&chain, &best](const uint256& h) {
-                                    return dash::mint::classify_local_mint(
-                                        chain, best, h,
-                                        dash::mint::LocalMintLedger::kSettleDepth);
-                                });
+                            const auto classify = [&chain, &best](const uint256& h) {
+                                return dash::mint::classify_local_mint(
+                                    chain, best, h,
+                                    dash::mint::LocalMintLedger::kSettleDepth);
+                            };
+                            mint_ledger->settle(classify);
+                            deferred_ledger_tip->settle(classify);
+                            deferred_ledger_behind->settle(classify);
                         }
                     }
                 });
@@ -4764,6 +5442,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return {s.hashrate, s.effective_dt, s.total_datums,
                                 s.dead_datums};
                     });
+                // The local-hashrate history graph reads the RateMonitor's
+                // windowed per-user rates, as WebServer::start_stratum wires it
+                // for its own acceptor. Without this seam the graph falls back
+                // to the per-session estimate, which only moves on an accepted
+                // pseudoshare: sessions that stay connected but stop submitting
+                // (rigs holding a backup pool) froze the "Local" series at the
+                // last value instead of decaying to zero. Display only.
+                mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
                 // ── REAL per-worker registry into the dashboard ────────────
                 // The DASH stratum acceptor's StratumSessions register/update
                 // their per-connection hashrate + share/difficulty state into
@@ -4845,15 +5531,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                     // exact regardless: superblock payouts come
                                     // from the 20% carve-out already deducted
                                     // from every block's subsidy. Cycle is
-                                    // network-specific (mainnet 16616, tn 24).
+                                    // network-specific (mainnet 16616, tn 24,
+                                    // regtest 10: dash_superblock_cycle).
                                     info.superblock =
                                         dash::coin::is_superblock_height(
                                             height,
-                                            testnet
-                                                ? dash::coin::
-                                                      DASH_SUPERBLOCK_CYCLE_TESTNET
-                                                : dash::coin::
-                                                      DASH_SUPERBLOCK_CYCLE_MAINNET);
+                                            dash::coin::dash_superblock_cycle(testnet, g_regtest));
                                     info.coinbase_value_sat =
                                         static_cast<uint64_t>(reward);
                                     info.payment_amount_sat =
@@ -4937,11 +5620,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             stratum_server.reset();
         }
     } else if (stratum_port != 0) {
-        std::cout << "[run] stratum disabled: the DASH v36 network requires a dashd "
-                     "RPC arm (--coin-rpc) for mining work\n";
+        std::cout << "[run] stratum disabled: the DASH v36 network has no mining work "
+                     "source (--coin-rpc for dashd templates, or --embedded-mainnet with "
+                     "a coin-P2P feed for embedded templates)\n";
     } else {
         std::cout << "[run] stratum disabled (no --stratum flag)\n";
     }
+    // HTTP on the stratum port (--stratum-http; auto follows --web-host).
+    if (stratum_server)
+        core::configure_stratum_http(*stratum_server, web_server.get(),
+                                     core::stratum_http_mode_setting(),
+                                     core::stratum_http_limits_setting());
+    // The TLS stratum listener (--stratum-tls), when set.
+    core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
 
     // ── Think loop: initial election + 15 s keep-fresh tick ───────────────
     // Share arrivals trigger run_think() themselves (add_verified_shares);
@@ -5016,6 +5707,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             LOG_WARNING << "[alert-relay] --alert-relay-origin without --stratum: no workers can"
                            " ever be observed on this node";
         alert_relay->publish_status(core::timestamp());
+        // RETURNED rule: newest sharechain share per payout address minted on
+        // ANOTHER node, so a rig that moved there (failback) is not paged
+        // here. The SAME read the dashboard's session states use
+        // (read_addr_activity above); one that is unknown (never read, or
+        // older than 120 s) makes the detector wait (bounded) instead of
+        // guessing.
+        if (alert_relay->config().origin) {
+            alert_relay->set_address_activity(
+                [read_addr_activity](const std::string& addr) -> std::optional<int64_t> {
+                    return read_addr_activity().newest(addr, static_cast<int64_t>(core::timestamp()));
+                });
+        }
         alert_relay_timer = std::make_unique<core::Timer>(&ioc, true);
         // run_tick() catches anything the sampling or the tick throws (logged,
         // counted in the status "tick.errors"): core::Timer does not re-arm
@@ -5029,11 +5732,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         smp.key = w.worker_name.empty() ? w.username : w.username + "." + w.worker_name;
                         smp.session = sid;
                         smp.accepted = w.accepted;
+                        // HASHRATE: the session's vardiff and the work of its
+                        // accepted shares (recorded by the stratum session).
+                        smp.difficulty = w.difficulty;
+                        smp.work = w.submit_window ? w.submit_window->accepted_work_total() : -1.0;
                         samples.push_back(std::move(smp));
                     }
                 }
                 return samples;
-            }, static_cast<int64_t>(core::timestamp()));
+            }, static_cast<int64_t>(core::timestamp()),
+            // Node level (WORK_STALLED / WORK_RESUMED): when work was last
+            // handed to a miner -- the relaxed atomic the [STALE-SERVE]
+            // serve-silence check reads -- and, only when a WORK_STALLED is
+            // built, the serve gate's decline cause. embedded_arm_status_json()
+            // try-locks the serve gate, so this tick never waits on the serve
+            // path ("status-serve-gate-busy" is then the cause it names).
+            [&wsrc]() -> std::optional<dash::alert::ServeSample> {
+                if (!wsrc) return std::nullopt;
+                dash::alert::ServeSample s;
+                const int64_t at = wsrc->last_served_at_ms();
+                s.served_stamp = at;
+                s.served_age = at > 0 ? (dash::coin::diag::steady_now_ms() - at) / 1000 : -1;
+                s.cause = [w = wsrc]() {
+                    const auto j = w->embedded_arm_status_json();
+                    const auto it = j.find("no_work_reason");
+                    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+                };
+                return s;
+            });
         });
     }
 
@@ -5064,6 +5790,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // subscriptions -> lane -> maintainer -> header_chain.
     std::unique_ptr<dash::coin::MnCheckpointLane> mn_ckpt_lane;
     std::vector<std::shared_ptr<EventDisposable>> coin_feed_subs;
+    // #968a: the header chain the cmpctblock gate reads. Declared AFTER
+    // header_chain, so it is destroyed BEFORE it: the destructor takes the
+    // view out of coin_p2p (which can outlive this scope, see
+    // cmpct_mempool_binding above) while the chain is still alive.
+    dash::coin::CompactChainViewBinding<dash::coin::p2p::CoinClient<dash::Config>>
+        cmpct_chain_binding;
     // ── W2 replay bulk-fetch locals (--replay-bulk; replay_bulk_fetch.hpp) ──
     // Declared AFTER header_chain (they read it) so they unwind FIRST at
     // return; the timer is last so its callbacks stop before the lane dies.
@@ -5120,12 +5852,91 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // set_members_fn onto mn_bridge_fold_engine, seeded at the SAME anchor.
     std::unique_ptr<dash::coin::replay::QuorumReplayEngine>    mn_bridge_quorum_engine;
     std::unique_ptr<dash::coin::replay::ReplayQuorumBridge>    mn_bridge_quorum_bridge;
+    // THE PoSe PENALTY ORACLE (design PR-B): drives mn_bridge_fold_engine to
+    // the live tip and keeps it there (pose_oracle_feeder.hpp). Declared AFTER
+    // the engines it references so it unwinds FIRST; its timer after it. The
+    // serve-time PoSe pass reaches it by reference (it appears after the
+    // serve path is wired; null => no oracle => fail closed).
+    std::unique_ptr<dash::coin::replay::PoseOracleFeeder>      pose_oracle;
+    std::unique_ptr<core::Timer>                               pose_oracle_timer;
+    // The DML fold lanes' refused-unchanged counters (a block the fold refuses
+    // with its state unchanged: another chain, or one dashd rejects) for
+    // [EMBED-STATUS] and /local_stats. Both lanes are created after the web
+    // server's HTTP thread starts, so they are published to it through these
+    // atomics; web_server is reset before either lane unwinds.
+    struct DmlFoldLanes {
+        std::atomic<const dash::coin::replay::PoseOracleFeeder*>   oracle{nullptr};
+        std::atomic<const dash::coin::replay::FoldReplayConsumer*> replay{nullptr};
+        uint64_t oracle_refused_unchanged() const {
+            const auto* o = oracle.load(std::memory_order_acquire);
+            return o ? o->refused_unchanged_count() : 0;
+        }
+        uint64_t replay_refused_unchanged() const {
+            const auto* r = replay.load(std::memory_order_acquire);
+            return r ? r->refused_unchanged_count() : 0;
+        }
+    };
+    const auto dml_lanes = std::make_shared<DmlFoldLanes>();
     // PR-2 FORWARD: dashd's mined-commitment store, fed from the same replayed
     // bodies. shared_ptr because the qc-plan lambda (installed far above, on
     // the serve path) captures it by value and must see it appear later — it
     // stays null, and the lambda's guard stays false, when the flag is off or
     // the arm is refused.
     std::shared_ptr<dash::coin::MinedCommitmentIndex>          mined_commitment_index;
+    // Dash Core v24 deployment tracking (EHF signal tracker + versionbits).
+    // Function scope: the service tick, the body filter and the tip callback
+    // reach them. The registry entry is removed before the header chain the
+    // status reads is destroyed (members below are destroyed first).
+    std::shared_ptr<dash::coin::EhfSignalTracker>     ehf_tracker;
+    std::shared_ptr<dash::coin::DashDeploymentStatus> v24_status;
+    // The v24 activation height from the tracking into the payee projection
+    // and the replay folds (v24_activation.hpp), persisted (<net>/v24_activation.v1).
+    std::shared_ptr<dash::coin::V24ActivationWire>    v24_wire;
+    std::unique_ptr<dash::coin::EhfRescanLane>        ehf_rescan;
+    std::string                                       ehf_path;
+    // Credit-pool follower (#143 / Dash Core v24 UnlockLimitV24): the store
+    // outlives the lane that writes it (declared first, destroyed last).
+    std::unique_ptr<dash::coin::CreditPoolIdxDb>      cp_db;
+    std::unique_ptr<dash::coin::CreditPoolLane>       cp_lane;
+    // Teardown: the status stops reading the header chain (shutdown) and
+    // leaves the registry before the header chain is destroyed. The node's
+    // v24 state function (node_coin_state outlives header_chain) then answers
+    // UNKNOWN instead of reading freed headers.
+    // The MNHF check environment's chain lookup reads the header chain too;
+    // it answers "unknown" (the signal is left out) once this flag drops.
+    struct V24StatusUninstall {
+        dash::coin::DashNetwork net;
+        std::shared_ptr<dash::coin::DashDeploymentStatus> status;
+        std::shared_ptr<std::atomic<bool>> chain_alive;
+        ~V24StatusUninstall()
+        {
+            if (chain_alive) chain_alive->store(false);
+            if (status) status->shutdown();
+            dash::coin::install_dash_deployment_status(net, nullptr);
+        }
+    } v24_status_uninstall{testnet ? dash::coin::DashNetwork::TESTNET
+                                   : dash::coin::DashNetwork::MAINNET, nullptr, nullptr};
+    // Head scoring's block-solution credit reads the header chain through this
+    // oracle (the tracker's m_expected_block_bits). Declared after
+    // header_chain, so it is destroyed first: it detaches under the oracle's
+    // mutex, after which a think() cycle gets nullopt (no credit) instead of
+    // reading freed headers; a call in flight finishes before the detach.
+    struct BlockBitsOracle {
+        std::mutex m;
+        const dash::coin::HeaderChain* hc{nullptr};
+    };
+    struct BlockBitsOracleDetach {
+        std::shared_ptr<BlockBitsOracle> oracle = std::make_shared<BlockBitsOracle>();
+        ~BlockBitsOracleDetach()
+        {
+            std::lock_guard<std::mutex> lk(oracle->m);
+            oracle->hc = nullptr;
+        }
+    } block_bits_oracle;
+    if (!coin_p2p)
+        LOG_WARNING << "[HEAD-SCORE] block-solution credit OFF: no coin header chain on this node"
+                       " (no coin-P2P feed), so a block-solving share scores as a plain share here"
+                       " while nodes with a header chain prefer it";
     if (coin_p2p) {
         const auto dash_params = testnet
             ? dash::coin::make_dash_chain_params_testnet()
@@ -5133,7 +5944,61 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         const auto hdr_db = (core::filesystem::config_path()
             / net_subdir / "dash_headers").string();
         header_chain = std::make_unique<dash::coin::HeaderChain>(dash_params, hdr_db);
+        header_chain->set_refuse_dgw_mismatch(!g_header_dgw_log_only);
+        if (g_header_dgw_log_only)
+            LOG_WARNING << "[EMB-DASH] --header-dgw-log-only: a header whose bits"
+                           " are not the DGW bits of its window is logged and"
+                           " ACCEPTED";
         header_chain->init();
+
+        // Head scoring credits a block-solution share only when its header
+        // bits are the network target for its parent block, as this header
+        // chain computes it (DGW over a complete window on our best chain).
+        {
+            std::lock_guard<std::mutex> lk(block_bits_oracle.oracle->m);
+            block_bits_oracle.oracle->hc = header_chain.get();
+        }
+        p2p_node.tracker().m_expected_block_bits =
+            [oracle = block_bits_oracle.oracle](const uint256& prev_block, int64_t block_time)
+                -> std::optional<uint32_t> {
+                std::lock_guard<std::mutex> lk(oracle->m);
+                if (!oracle->hc) return std::nullopt;
+                return oracle->hc->expected_bits_after(prev_block, block_time,
+                                                       dash::BLOCK_CREDIT_MAX_PARENT_DEPTH);
+            };
+        // A share-chain block solution is relayed and recorded only with a
+        // header time above its parent's median-time-past (the stratum arm's
+        // job-mintime floor, applied to the tracker arm). Same oracle object,
+        // same depth bound; the share itself is never affected.
+        p2p_node.tracker().m_block_time_floor =
+            [oracle = block_bits_oracle.oracle](const uint256& prev_block)
+                -> std::optional<uint32_t> {
+                std::lock_guard<std::mutex> lk(oracle->m);
+                if (!oracle->hc) return std::nullopt;
+                const auto mtp = oracle->hc->median_time_past_at(
+                    prev_block, dash::BLOCK_CREDIT_MAX_PARENT_DEPTH);
+                if (!mtp) return std::nullopt;
+                return *mtp + 1;
+            };
+        LOG_INFO << "[HEAD-SCORE] block-solution credit ARMED: a block-solving share's header"
+                    " bits are checked against this node's header chain; its block is"
+                    " relayed only with those bits and a time above the parent's MTP";
+
+        // Dashboard network hashrate from chain work over the last 576 headers
+        // (Dash Core getnetworkhashps(576)) instead of the tip difficulty, which
+        // DarkGravityWave swings ~2x within hours (11-16: tip formula 5.6 PH/s,
+        // getnetworkhashps 3.25 PH/s). Same oracle as the block-bits credit: it
+        // detaches before header_chain is destroyed, so a late web request gets
+        // 0 (the web server falls back to its formula) instead of freed headers.
+        if (web_server) {
+            web_server->get_mining_interface()->set_network_hashrate_fn(
+                [oracle = block_bits_oracle.oracle]() -> double {
+                    std::lock_guard<std::mutex> lk(oracle->m);
+                    return oracle->hc ? oracle->hc->network_hashps(576) : 0.0;
+                });
+            LOG_INFO << "[WEB] network hashrate = chain work over the last 576 headers"
+                        " (getnetworkhashps-equivalent)";
+        }
 
         // CROSS-LANE ASYMMETRY CLOSED: HeaderChain::is_synced() was DEFINED
         // AND NEVER CALLED on the DASH path (bch 13 callers, ltc 12, nmc 12,
@@ -5228,7 +6093,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         }
                     }
 
-                    return dash::coin::chain_rpc::chain_query(*hc, method, params);
+                    auto answer = dash::coin::chain_rpc::chain_query(*hc, method, params);
+                    // S4: getblockchaininfo carries the best ChainLock the node
+                    // adopted (read-only mirror; known_block from the header
+                    // chain's mutex-guarded height index), or names its absence.
+                    if (method == "getblockchaininfo")
+                        dash::coin::add_best_chainlock(
+                            answer, core::obs::best_chainlock().snapshot(),
+                            [hc](uint32_t h) -> std::optional<uint256> {
+                                if (auto e = hc->get_header_by_height(h)) return e->hash;
+                                return std::nullopt;
+                            });
+                    return answer;
                 });
             std::cout << "[run] daemonless chain queries ARMED "
                          "(getbestblockhash/getblockhash/getblockchaininfo "
@@ -5378,8 +6254,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             {"vout", vout_arr},
                             {"chain", "dash"}};
                         // DIP2/DIP3/DIP4 special-tx payload (explorer.py decodes
-                        // client-side). Present iff version==3 && type!=0.
-                        if (e.tx.version == 3 && e.tx.type != 0 && !e.tx.extra_payload.empty()) {
+                        // client-side). Present iff int16 version >= 3 && type!=0.
+                        if (dash::coin::tx_has_extra_payload(e.tx.version, e.tx.type)
+                            && !e.tx.extra_payload.empty()) {
                             static const char H[] = "0123456789abcdef";
                             std::string ep;
                             ep.reserve(e.tx.extra_payload.size() * 2);
@@ -5502,7 +6379,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // as the topology hook directly above: web_server is reset() after
             // ioc.run() returns, BEFORE header_chain / coin_p2p unwind.
             web_server->get_mining_interface()->set_coin_sync_status_fn(
-                [hc = header_chain.get(), cp = coin_p2p.get()]() -> nlohmann::json {
+                [hc = header_chain.get(), cp = coin_p2p.get(),
+                 lanes = dml_lanes, &utxo_lane, &utxo_full_refusal,
+                 &utxo_import_seconds, &v24_status, &ehf_tracker, &cp_lane,
+                 &node_coin_state]() -> nlohmann::json {
                     nlohmann::json s = nlohmann::json::object();
                     const uint32_t hh = hc ? hc->height() : 0;
                     uint32_t th = cp ? cp->best_peer_height() : 0;
@@ -5553,6 +6433,57 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // Satisfy rest_local_stats's existing numeric
                         // connected_peers check (it already looks for this key).
                         s["connected_peers"] = connected;
+                    }
+                    // DML fold lanes: blocks refused with the fold state
+                    // unchanged (core passes s["dml_fold"] through).
+                    s["dml_fold"] = {
+                        {"oracle_refused_unchanged", lanes->oracle_refused_unchanged()},
+                        {"replay_refused_unchanged", lanes->replay_refused_unchanged()},
+                    };
+                    // S2: the UTXO set (full / accrual), passed through as-is.
+                    s["utxo"] = dash::coin::utxo_status_json(utxo_lane, utxo_full_refusal,
+                                                             utxo_import_seconds);
+                    // Dash Core v24 deployment: the state of the next block, how
+                    // it is decided, EHF coverage, and the cross-check latch
+                    // (a non-"none" latch means the chain refuted our state).
+                    if (v24_status && hc) {
+                        const uint32_t next = hc->height() + 1;
+                        const auto r = v24_status->resolve(next, dash::coin::DashDeployment::V24);
+                        const auto l = v24_status->latch();
+                        s["v24"] = {
+                            {"next_height", next},
+                            {"state", dash::coin::v24_state_name(r.active)},
+                            {"basis", r.basis},
+                            {"ehf_scanned_to", ehf_tracker ? ehf_tracker->verified_coverage() : -1},
+                            {"cross_check_latch", l == dash::coin::V24Latch::NONE    ? "none"
+                                                  : l == dash::coin::V24Latch::EXACT ? "exact-refuted"
+                                                                                     : "bound-refuted"},
+                            {"pin_refuted", v24_status->pin_refuted()},
+                            {"contradictions", v24_status->contradictions()},
+                            // Heights the embedded arm declined because the
+                            // scheduled payee is paid through a v24 payout
+                            // list (cause mn-payee-v24-payout-list; S4).
+                            {"payee_payout_list_declines", node_coin_state.v24_payout_list_declines()},
+                            {"payee_payout_list_last_height", node_coin_state.v24_payout_list_last_height()},
+                        };
+                    }
+                    // Credit-pool follower: the balance history and the limit
+                    // the next block's unlocks are held to.
+                    if (cp_lane) {
+                        const auto c = cp_lane->status();
+                        nlohmann::json j = {
+                            {"seed", c.mode == dash::coin::CreditPoolLane::SeedMode::FULL ? "full" : "window"},
+                            {"full_history", c.full_history},
+                            {"armed", c.armed}, {"proven_complete", c.proven_complete},
+                            {"floor", c.floor}, {"height", c.height},
+                            {"balance", c.balance}, {"lately_unlocked", c.lately_unlocked},
+                            {"applied", c.applied}, {"rejected_bodies", c.rejected_bodies},
+                            {"rewinds", c.rewinds}, {"failures", c.failures},
+                            {"fail_cause", c.fail_cause}, {"in_flight", c.in_flight},
+                        };
+                        if (c.limit) j["limit_next_block"] = *c.limit;
+                        if (c.window_start_balance) j["window_start_balance"] = *c.window_start_balance;
+                        s["credit_pool"] = j;
                     }
                     return s;
                 });
@@ -5722,7 +6653,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // bridge (full_block -> height lookup). The E2b UTXO lane is ALSO
         // subscribed to the same event (its connect_block + fee recompute).
         coin_feed_subs.push_back(
-            c2pool::dash::wire_block_connect_ingest(coin_state, *maintainer));
+            payee_feeder.ordered.subscribe(
+                [m = maintainer.get()](const dash::interfaces::BlockConnected& bc) {
+                    m->on_block_connected(bc.block, bc.height);
+                }));
+        // The feeder orders against the payee apply cursor (0 = passthrough:
+        // unseeded / wiped awaiting its re-seed).
+        payee_feeder.set_cursor_fn(
+            [m = maintainer.get()]() { return m->payee_fold_cursor(); });
+        // F4: name the posture in the fail-closed lines.
+        maintainer->set_fallback_armed(static_cast<bool>(rpc));
         // Leg 4 (MN-set RESYNC): Node::mn_list_update -> maintainer
         // .on_mn_list_update. Dash's P2P Simplified MN List omits scriptPayout,
         // so the payout-bearing feed for this leg is the E2c RPC seed below
@@ -5904,11 +6844,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // governance/treasury outputs, which the embedded template does not
         // compute. Refuse the embedded arm on those heights and let the reward-
         // safe dashd fallback serve the correct superblock template. Cycle is
-        // network-specific (mainnet 16616, testnet 24).
+        // network-specific (mainnet 16616, testnet 24, regtest 10), from the
+        // same definition the work source's store brake reads.
         {
-            const int sb_cycle = testnet
-                ? dash::coin::DASH_SUPERBLOCK_CYCLE_TESTNET
-                : dash::coin::DASH_SUPERBLOCK_CYCLE_MAINNET;
+            const int sb_cycle = dash::coin::dash_superblock_cycle(testnet, g_regtest);
             node_coin_state.set_is_superblock_fn(
                 [sb_cycle](uint32_t next_height) {
                     return dash::coin::is_superblock_height(next_height, sb_cycle);
@@ -5976,12 +6915,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return dash::coin::superblock_budget(
                             h, static_cast<int>(budget_cycle));
                     });
-                node_coin_state.set_superblock_provider(
-                    [maint = maintainer.get()](uint32_t next_height)
-                        -> std::optional<std::vector<dash::coin::SuperblockPayment>> {
-                        return maint->superblock_schedule(next_height);
+                // Tri-state verdict (Triggered / NotTriggered / Unknown + the
+                // gate that refused): a PROVEN-unfunded superblock height
+                // serves a normal coinbase; anything unprovable refuses with
+                // a distinct reason in the decline value.
+                node_coin_state.set_superblock_resolver(
+                    [maint = maintainer.get()](uint32_t next_height) {
+                        return maint->superblock_resolution(next_height);
                     });
                 node_coin_state.set_require_superblock_provider(embedded_superblock);
+                // C4: chainparams nSuperblockMaturityWindow (Dash Core v24
+                // chainparams.cpp: mainnet 1662, testnet 8) — the per-trigger
+                // vote re-sync fires at tip H - window, H - late lead and
+                // H - 2 (after the deferred 24.0.1 NO votes; never H - 1).
+                maintainer->set_superblock_maturity_window(
+                    testnet ? dash::coin::DASH_SUPERBLOCK_MATURITY_WINDOW_TESTNET
+                            : dash::coin::DASH_SUPERBLOCK_MATURITY_WINDOW_MAINNET);
+                // MAINNET GATE: NotTriggered is served on testnet; on mainnet
+                // only with the explicit opt-in flag (default OFF => Unknown
+                // "not-triggered-disabled" => refuse, master's behaviour).
+                maintainer->set_not_triggered_enabled(testnet || embedded_superblock_unfunded_mainnet);
+                if (!testnet && embedded_superblock_unfunded_mainnet)
+                    LOG_WARNING << "[E-SUPERBLOCK] --embedded-superblock-unfunded-mainnet SET "
+                                   "(TEST/SOAK ONLY — never on a production mainnet node): "
+                                   "this MAINNET node will serve a superblock height with a "
+                                   "NORMAL coinbase when it PROVES no trigger is funded (R5 "
+                                   "answered coverage from >= "
+                                << dash::coin::DASH_GOVSYNC_MIN_PEERS_DEFAULT
+                                << " peers + strict absence). A wrong proof loses the block.";
                 // R5 GOVSYNC-COMPLETENESS GATE (production wiring). Model:
                 // dashcore CMasternodeSync governance-phase completion — the
                 // view is COMPLETE only when the governance set was requested
@@ -6025,13 +6986,61 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 {
                     auto* ncs = &node_coin_state;
 
+                    // Tri-state signer resolution shared by the vote and the
+                    // C3 trigger-object verifier. "Current" = the DMN view has
+                    // folded the serve tip, so a collateral outpoint it cannot
+                    // resolve is one dashd's TIP list cannot resolve either
+                    // (=> Invalid, dashd parity); on a lagging view, or with
+                    // no BLS backend, nothing is concluded (=> CannotVerify:
+                    // held aside, and the superblock verdict it could affect
+                    // stays Unknown).
+                    using SigCheck = dash::coin::CoinStateMaintainer::GovSigCheck;
+                    auto check_operator_sig =
+                        [ncs](const uint256& op_hash, uint32_t op_index,
+                              const uint256& digest,
+                              const std::vector<uint8_t>& sig) -> SigCheck {
+                        // A BLS signature is 96 bytes; anything else (e.g. the
+                        // 65-byte ECDSA voting-key signature a PROPOSAL funding
+                        // vote carries) can never verify under an operator key
+                        // — dashd's SetBytes rejects it outright.
+                        if (sig.size() != 96) return SigCheck::Invalid;
+                        if (!dash::coin::vendor::bls_backend_available())
+                            return SigCheck::CannotVerify;
+                        const auto& mns = std::as_const(*ncs).mnstates();
+                        const bool current = ncs->prev_height() != 0 &&
+                            mns.last_applied_height() >= ncs->prev_height();
+                        // UNFILTERED (no PoSe-ban check) — dashcore
+                        // CGovernanceVote::IsValid / IsValidLocally resolve
+                        // via GetMNByCollateral, so a banned MN's signature
+                        // still verifies in dashd and must here too.
+                        bitcoin_family::coin::TxPrevOut op;
+                        op.hash  = op_hash;
+                        op.index = op_index;
+                        const dash::coin::MNState* mn =
+                            dash::coin::gov_mn_by_collateral(mns, op);
+                        if (!mn) return current ? SigCheck::Invalid
+                                                : SigCheck::CannotVerify;
+                        // The projection store holds every operator key
+                        // as canonical BASIC bytes (P-3): decode them as
+                        // basic, with no scheme fallback -- read as
+                        // legacy they can decode to -P and accept a
+                        // signature dashd rejects.
+                        if (dash::coin::vendor::verify_govvote_operator_sig(
+                                mn->pubKeyOperator, /*key_legacy_scheme=*/false,
+                                digest, sig, /*pubkey_scheme_fallback=*/false))
+                            return SigCheck::Valid;
+                        // A stale view may hold a pre-ProUpRegTx operator key.
+                        return current ? SigCheck::Invalid : SigCheck::CannotVerify;
+                    };
+
                     // Vote-signature verifier — dashcore CGovernanceVote::
                     // CheckSignature over the MN's OPERATOR key (TRIGGER funding
                     // votes; the ECDSA voting-key path is PROPOSAL-only and NOT
                     // used here). Plus the IsValid time bound (nTime <= now+1h).
-                    maintainer->set_vote_verifier(
-                        [ncs](const dash::coin::CoinStateMaintainer::GovVoteContext& v)
-                            -> bool {
+                    maintainer->set_vote_check(
+                        [check_operator_sig](
+                            const dash::coin::CoinStateMaintainer::GovVoteContext& v)
+                            -> SigCheck {
                             // dashcore IsValid: reject a vote timestamped more
                             // than an hour into the future (clock-skew bound).
                             // KNOWN NIT (documented, not fixed): dashcore uses
@@ -6042,26 +7051,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             // skew of the +1h edge; NTP-disciplined hosts make
                             // it negligible. Revisit if soak shows drift.
                             if (v.time > static_cast<int64_t>(std::time(nullptr)) + 60 * 60)
-                                return false;
-                            // Resolve collateral outpoint -> DMN -> operator
-                            // key. UNFILTERED (no PoSe-ban check) — dashcore
-                            // CGovernanceVote::IsValid resolves via
-                            // GetMNByCollateral, so a banned MN's vote still
-                            // verifies in dashd and must here too (dropping a
-                            // banned MN's NO inflates our yes−no vs dashd).
-                            bitcoin_family::coin::TxPrevOut op;
-                            op.hash  = v.mn_outpoint_hash;
-                            op.index = v.mn_outpoint_index;
-                            const dash::coin::MNState* mn =
-                                dash::coin::gov_mn_by_collateral(
-                                    ncs->mnstates(), op);
-                            if (!mn) return false;           // MN not in DMN list
-                            const bool legacy =
-                                (mn->nVersion ==
-                                 dash::coin::vendor::ProTxVersion::LEGACY_BLS);
-                            return dash::coin::vendor::verify_govvote_operator_sig(
-                                mn->pubKeyOperator, legacy,
-                                v.vote_hash, v.vch_sig);
+                                return SigCheck::Invalid;
+                            return check_operator_sig(v.mn_outpoint_hash,
+                                                      v.mn_outpoint_index,
+                                                      v.vote_hash, v.vch_sig);
+                        });
+
+                    // C3 — TRIGGER-object signature (dashcore IsValidLocally,
+                    // Dash Core v24 governance/object.cpp:746-761): the MN named
+                    // by the object's collateral outpoint must be in the tip
+                    // list and the object must verify under its OPERATOR key
+                    // over CGovernanceObject::GetSignatureHash (object.cpp
+                    // 551-575; govobject_signature_hash). Unverified triggers
+                    // are never stored.
+                    maintainer->set_object_verifier(
+                        [check_operator_sig](
+                            const dash::coin::CoinStateMaintainer::GovObjectContext& o)
+                            -> SigCheck {
+                            return check_operator_sig(o.mn_outpoint_hash,
+                                                      o.mn_outpoint_index,
+                                                      o.sig_hash, o.vch_sig);
                         });
 
                     // Vote-weight + membership-at-tally — dashcore
@@ -6074,9 +7083,30 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // SAME live DMN view.
                     maintainer->gov_store().set_vote_weight_fn(
                         [ncs](const std::string& key) -> int {
+                            // Const view: a read must not bump the D2 root-memo
+                            // epoch (the tally now also runs inside the
+                            // template build via the tri-state resolver).
                             return dash::coin::gov_vote_weight_for_key(
-                                ncs->mnstates(), key);
+                                std::as_const(*ncs).mnstates(), key);
                         });
+
+                    // MED-4 RemoveInvalidVotes parity: a stored vote counts
+                    // only while the voter's CURRENT operator key is the one it
+                    // verified under (a ProUpRegTx key change or removal from
+                    // the list drops it in dashd, governance.cpp:1180-1226).
+                    maintainer->gov_store().set_signer_fp_fn(
+                        [ncs](const std::string& key) -> std::optional<uint256> {
+                            return dash::coin::gov_operator_fp_for_key(
+                                std::as_const(*ncs).mnstates(), key);
+                        });
+
+                    // LOW-6: "the DMN view has folded the serve tip" — held
+                    // startup-window trigger records are re-fetched once true.
+                    maintainer->set_gov_view_current_fn([ncs]() {
+                        const auto& mns = std::as_const(*ncs).mnstates();
+                        return ncs->prev_height() != 0 &&
+                               mns.last_applied_height() >= ncs->prev_height();
+                    });
                 }
 
                 // Reconciled log (R5 completeness gate + R3 vote-verify both wired).
@@ -6092,10 +7122,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                              << (dash::coin::vendor::bls_backend_available()
                                      ? "BLS backend ON"
                                      : "BLS backend ABSENT => votes never verify")
-                             << "). Serve stays CLOSED until the completeness "
-                                "predicate proves complete (single peer / empty store "
-                                "=> FALSE) and a funded soak clears -- R3 vote-verify "
-                                "landing here cannot by itself open it.";
+                             << "). Tri-state verdict: Triggered pays the exact "
+                                "trigger, NotTriggered (normal coinbase) only when PROVEN "
+                                "(R5 complete + no stored/held/orphan-voted trigger at H "
+                                "+ C3 trigger signatures verified), anything else refuses "
+                                "with a named reason. A single peer can never prove "
+                                "completeness (R5 floor is not lowered).";
             }
         }
 
@@ -6416,31 +7448,86 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     return qc_member_source->lookup(t, qh).has_value();
                 });
 
-            // PoSe-fold gate (the #1083 landmine ENFORCED — see
-            // NodeCoinState::set_qc_pose_noop_fn and dkg_commitments.hpp
-            // qc_pose_pass_provably_noop). A REAL in-block commitment makes
-            // dashd's verifier PoSe-punish every member it marks invalid
-            // (specialtxman.cpp:159-174), which can flip that MN's validity
-            // in the SAME block's list — the template's committed
-            // merkleRootMNList is then wrong (bad-cbtx-mnmerkleroot, a
-            // silently lost block). No PoSe fold exists here, so the pre-emit
-            // gate refuses any real commitment whose PoSe pass is not
-            // PROVABLY a no-op: every listed member valid, judged against the
-            // SAME deterministic member list the BLS verifier already sourced
-            // (its size is the members.size() dashd's punish loop runs over).
-            // Member set gone from cache => nullopt => refuse (fail-closed).
-            // Null commitments are exempt (IsNull() guard, specialtxman.cpp
-            // :432) — today's all-null plans are byte-unchanged.
-            node_coin_state.set_qc_pose_noop_fn(
-                [qc_member_source](
-                    const dash::coin::vendor::CFinalCommitment& c)
-                    -> std::optional<bool> {
+            // PoSe pass (the #1083 landmine — see
+            // NodeCoinState::set_qc_pose_fold_inputs and sml_pose_fold.hpp).
+            // A REAL in-block commitment makes dashd's verifier PoSe-punish
+            // every member it marks invalid (specialtxman.cpp:159-174); a
+            // punishment that crosses the ban threshold flips that MN's
+            // validity in the SAME block's list, so the committed
+            // merkleRootMNList must carry the ban or the block is
+            // bad-cbtx-mnmerkleroot (a silently lost block). The pass runs in
+            // dashd order on the SAME deterministic member list the BLS
+            // verifier sourced — its proTxHashes, index-aligned with
+            // validMembers — and serves only when every ban decision is
+            // PROVABLE. Member set gone from cache => nullopt => refuse.
+            //
+            // PENALTY ORACLE (PR-B): the bridge DML fold engine, kept at the
+            // live tip by pose_oracle_feeder.hpp (constructed further down
+            // with the MN-CKPT bridge; reached here by reference, null until
+            // then and on any arm without it). It answers certainty bounds
+            // {lo, hi} on nPoSePenalty in the POST-state of its cursor block —
+            // i.e. as of the end of H-1, before H's decay, which the pass
+            // applies itself — and only while seeded and unpoisoned. The
+            // CURSOR fn names that block, so the pass refuses with
+            // stage=oracle-not-at-tip unless it is exactly the tip the
+            // template builds on (an oracle read can never interleave a fold:
+            // both run on this io thread). No oracle / not at tip / an MN it
+            // does not hold => the punishment refuses exactly as before; only
+            // a ban decision provable from the bounds serves. Null
+            // commitments are exempt (IsNull() guard, specialtxman.cpp:432).
+            node_coin_state.set_qc_pose_fold_inputs(
+                [qc_member_source](uint8_t llmq_type, const uint256& quorum_hash)
+                    -> std::optional<std::vector<uint256>> {
                     auto members =
-                        qc_member_source->lookup(c.llmqType, c.quorumHash);
+                        qc_member_source->lookup(llmq_type, quorum_hash);
                     if (!members) return std::nullopt;   // cannot prove
-                    return dash::coin::qc_pose_pass_provably_noop(
-                        c, members->size());
+                    std::vector<uint256> pro;
+                    pro.reserve(members->size());
+                    for (const auto& m : *members) pro.push_back(m.proTxHash);
+                    return pro;
+                },
+                /*oracle_fn=*/
+                [&pose_oracle,
+                 seen = std::make_shared<std::pair<uint32_t, std::set<uint256>>>()](
+                    const uint256& pro_tx)
+                    -> std::optional<dash::coin::PoSePenaltyView> {
+                    if (!pose_oracle) return std::nullopt;
+                    const auto cur = pose_oracle->cursor();
+                    if (!cur) return std::nullopt;
+                    const auto b =
+                        pose_oracle->oracle_bounds(cur->first, cur->second, pro_tx);
+                    // One line per (tip, MN): the pass consults the oracle on
+                    // every template evaluation of a punishing height, so a
+                    // per-call line would flood; the answer itself is what an
+                    // operator needs to audit a served ban / no-ban.
+                    if (seen->first != cur->first) {
+                        seen->first = cur->first;
+                        seen->second.clear();
+                    }
+                    if (seen->second.insert(pro_tx).second) {
+                        LOG_INFO << "[POSE-ORACLE] consulted at tip h=" << cur->first
+                                 << " protx=" << pro_tx.GetHex().substr(0, 16)
+                                 << (b ? " lo=" + std::to_string(b->lo)
+                                         + " hi=" + std::to_string(b->hi)
+                                         + " banned=" + std::to_string(b->banned)
+                                       : std::string(" not-in-list"));
+                    }
+                    if (!b) return std::nullopt;
+                    return dash::coin::PoSePenaltyView{b->lo, b->hi, b->banned};
+                },
+                /*oracle_cursor=*/
+                [&pose_oracle]()
+                    -> std::optional<std::pair<uint32_t, uint256>> {
+                    if (!pose_oracle) return std::nullopt;
+                    return pose_oracle->cursor();
                 });
+            LOG_INFO << "[QC-POSE] PoSe pass installed: real commitments serve"
+                        " when every ban decision is PROVABLE — punished member"
+                        " absent/already banned, or the penalty oracle (bridge"
+                        " DML fold engine at the template's tip) bounds it"
+                        " either side of the threshold; otherwise the height"
+                        " refuses (cause=*qc-real-pose-unfolded,"
+                        " stage=oracle-not-at-tip|penalty-unknown|penalty-inexact)";
 
             // DEMUX: route the source's HISTORICAL getmnlistd replies away from
             // the tip-SML maintainer (a base=ZERO snapshot would overwrite it).
@@ -6520,6 +7607,37 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                      << c.quorumHash.GetHex().substr(0, 16)
                                      << "... admitted -> work bumped, template"
                                         " re-issued (was null-served)";
+                            // The upgrade swaps a SERVING null template for
+                            // the real commitment; when that commitment's
+                            // PoSe pass cannot be proven the height is then
+                            // REFUSED until the slot is mined (incident
+                            // h=2561514). Say so at the trigger, not only in
+                            // the later [EMBED-GATE] line. Judged on this one
+                            // commitment (observability only — the gates
+                            // judge the whole plan).
+                            const auto pose =
+                                std::as_const(node_coin_state)
+                                    .qc_pose_decision({c});
+                            if (!pose.ok())
+                                LOG_WARNING
+                                    << "[QC-NULL-ARM] instant upgrade WILL BE"
+                                       " REFUSED by the PoSe pass: type="
+                                    << static_cast<int>(c.llmqType)
+                                    << " qi=" << c.quorumIndex
+                                    << " quorum=..."
+                                    << dash::coin::discriminating_hash_tail(
+                                           c.quorumHash)
+                                    << " stage="
+                                    << dash::coin::qc_pose_stage_name(pose.stage)
+                                    << (pose.pro_tx_hash.IsNull()
+                                            ? std::string()
+                                            : " protx="
+                                                  + pose.pro_tx_hash.GetHex()
+                                                        .substr(0, 12))
+                                    << " punished=" << pose.punished
+                                    << " -> the null-served height now"
+                                       " declines (cause=qc-real-pose-unfolded)"
+                                       " until the slot is mined";
                         }
                     }));
             // ── qc-plan-underivable CLOSURE: the request/response tee ──────
@@ -6885,26 +8003,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // --embedded-mainnet); harmless otherwise (the arm is off, work_source
         // never consults viability).
         //
-        // POLICY SELECTION (--bestcl-policy, DEFAULT freshness = unchanged).
+        // POLICY SELECTION (--bestcl-policy, DEFAULT consensus-exact).
         // The freshness predicate is a PROXY: dashcore constrains the committed
         // ChainLock only relative to what the PREVIOUS BLOCK committed, never
-        // against the tip or wall-clock recency (dash v23.1.7
-        // src/evo/specialtxman.cpp:129-141). `consensus-exact` enforces that
-        // real rule instead — see NodeCoinState::set_bestcl_policy. Kept as a
-        // runtime flag, not a rebuild, so the conservative posture is one
-        // restart away if a soak ever disagrees.
-        if (!run_arm.embedded_arm_enabled) {
-            node_coin_state.set_bestcl_policy(dash::coin::BestClPolicy::Off);
-        } else if (bestcl_policy == "consensus-exact") {
-            node_coin_state.set_bestcl_policy(
-                dash::coin::BestClPolicy::ConsensusExact);
-            LOG_INFO << "[EMB-DASH] bestCL gate policy = CONSENSUS-EXACT"
-                        " (dashcore CheckCbTxBestChainlock rule; requires the"
-                        " tip block's own committed ChainLock)";
-        } else {
-            node_coin_state.set_bestcl_policy(dash::coin::BestClPolicy::Freshness);
-            LOG_INFO << "[EMB-DASH] bestCL gate policy = FRESHNESS"
-                        " (conservative proxy: best CL within one block of tip)";
+        // against the tip or wall-clock recency (dash v23.1.7 / v23.1.8
+        // src/evo/specialtxman.cpp:62-71). `consensus-exact` enforces that
+        // real rule instead — see NodeCoinState::set_bestcl_policy — and is the
+        // default (dash::coin::kDefaultBestClPolicy records the 2026-10-25
+        // orphan that made it so). Kept as a runtime flag, not a rebuild, so
+        // the freshness rollback is one restart away.
+        {
+            const auto bcl = dash::coin::resolve_bestcl_policy(
+                run_arm.embedded_arm_enabled, bestcl_policy);
+            node_coin_state.set_bestcl_policy(bcl);
+            if (bcl == dash::coin::BestClPolicy::ConsensusExact)
+                LOG_INFO << "[EMB-DASH] bestCL gate policy = CONSENSUS-EXACT"
+                            " (dashcore CheckCbTxBestChainlock rule; requires the"
+                            " tip block's own committed ChainLock)";
+            else if (bcl == dash::coin::BestClPolicy::Freshness)
+                LOG_INFO << "[EMB-DASH] bestCL gate policy = FRESHNESS"
+                            " (rollback proxy: best CL within one block of tip)";
         }
 
         // SOAK FIX (bad-cbtx-assetlocked-amount): the DIP-0027 credit-pool seed
@@ -6945,6 +8063,68 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 [ws_dirty, &stratum_server]() {
                     if (auto ws = ws_dirty.lock()) ws->bump_work_generation();
                     if (stratum_server) stratum_server->notify_all();
+                });
+        }
+
+        // N2: a BLS-VERIFIED islock whose outpoint the SERVED template spends
+        // under another txid. Dash Core rejects a block carrying that tx unless
+        // the block is already ChainLocked (v24.0.2 validation.cpp:2811-2829,
+        // conflict-tx-lock), so the job miners hold can no longer win a block.
+        // Mempool eviction and the G4 selection guard only shape the NEXT
+        // template; drop the cached one and push clean work now (clean_jobs:
+        // the old work cannot produce a valid block, so rigs should discard
+        // what they have queued). Verified lane only — a forged lock on the
+        // unverified relay lane must not be able to force clean notifies — and
+        // coalesced to one refresh per second with one trailing refresh.
+        {
+            std::weak_ptr<dash::stratum::DASHWorkSource> ws_islock = work_source;
+            auto coalescer = std::make_shared<dash::coin::IslockRefreshCoalescer>(
+                std::chrono::seconds(1));
+            auto trailing = std::make_shared<io::steady_timer>(ioc);
+            auto fire = [ws_islock, &stratum_server]() {
+                if (auto ws = ws_islock.lock())
+                    ws->invalidate_template_cache("verified islock conflicts with the served template");
+                if (stratum_server) stratum_server->notify_all();
+            };
+            maintainer->set_on_verified_islock(
+                [ws_islock, coalescer, trailing, fire](
+                    const uint256& locked_txid,
+                    const std::vector<std::pair<uint256, uint32_t>>& inputs) {
+                    auto ws = ws_islock.lock();
+                    if (!ws) return;
+                    const auto c = ws->served_template_islock_conflict(locked_txid, inputs);
+                    if (!c) return;
+                    const auto d = coalescer->on_trigger(std::chrono::steady_clock::now());
+                    LOG_WARNING << "[ISLOCK-CONFLICT] served template carries tx "
+                                << c->txid.GetHex().substr(0, 16)
+                                << " spending " << c->outpoint.first.GetHex().substr(0, 16)
+                                << ":" << c->outpoint.second
+                                << ", now locked by a VERIFIED islock to "
+                                << locked_txid.GetHex().substr(0, 16)
+                                << " (a block on this job would be conflict-tx-lock) -- "
+                                << (d.act == dash::coin::IslockRefreshCoalescer::Act::FireNow
+                                        ? "forcing a clean work refresh"
+                                        : d.act == dash::coin::IslockRefreshCoalescer::Act::ScheduleTrailing
+                                              ? "clean work refresh scheduled (coalesced)"
+                                              : "clean work refresh already scheduled");
+                    switch (d.act) {
+                    case dash::coin::IslockRefreshCoalescer::Act::FireNow:
+                        fire();
+                        break;
+                    case dash::coin::IslockRefreshCoalescer::Act::ScheduleTrailing:
+                        trailing->expires_after(d.delay);
+                        trailing->async_wait(
+                            [coalescer, fire](const boost::system::error_code& ec) {
+                                // Clear the pending flag either way: a cancelled
+                                // wait must not leave the coalescer stuck.
+                                coalescer->on_trailing_fired(std::chrono::steady_clock::now());
+                                if (ec) return;   // cancelled (shutdown)
+                                fire();
+                            });
+                        break;
+                    case dash::coin::IslockRefreshCoalescer::Act::AlreadyPending:
+                        break;
+                    }
                 });
         }
 
@@ -7063,28 +8243,46 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 auto tip = hc->tip();
                 if (!tip || cyc->height > tip->height) return false;
 
-                // Collect the active ROTATED type-5 quorums, each with the
+                // Collect the ROTATED type-5 quorums of a set, each with the
                 // height of its base block (rotated invariant: baseHeight ==
                 // cycleHeight + quorumIndex; islock_verify.hpp filters on it).
-                std::vector<dash::coin::islock::RotatedQuorumCandidate> cands;
-                for (const auto& e : st->qmgr().active_entries()) {
-                    if (e.key.llmqType != p->type) continue;
-                    auto hdr = hc->get_header(e.key.quorumHash);
-                    if (!hdr) continue;          // base header not held => skip
-                    dash::coin::islock::RotatedQuorumCandidate c;
-                    c.quorum_hash       = e.key.quorumHash;
-                    c.base_height       = hdr->height;
-                    c.quorum_index      = static_cast<uint16_t>(
-                        e.commitment.quorumIndex < 0 ? 0xffff
-                                                     : e.commitment.quorumIndex);
-                    c.quorum_public_key = e.commitment.quorumPublicKey;
-                    cands.push_back(c);
+                auto collect = [&](const auto& entries) {
+                    std::vector<dash::coin::islock::RotatedQuorumCandidate> cands;
+                    for (const auto& e : entries) {
+                        if (e.key.llmqType != p->type) continue;
+                        auto hdr = hc->get_header(e.key.quorumHash);
+                        if (!hdr) continue;      // base header not held => skip
+                        dash::coin::islock::RotatedQuorumCandidate c;
+                        c.quorum_hash       = e.key.quorumHash;
+                        c.base_height       = hdr->height;
+                        c.quorum_index      = static_cast<uint16_t>(
+                            e.commitment.quorumIndex < 0 ? 0xffff
+                                                         : e.commitment.quorumIndex);
+                        c.quorum_public_key = e.commitment.quorumPublicKey;
+                        cands.push_back(c);
+                    }
+                    return cands;
+                };
+                // The active rotated quorums, then (only if that fails) the
+                // recently retired ones: a lock names its signing quorum's own
+                // cycle, and for a few blocks after a rotation the network
+                // still signs with the previous cycle, which Dash Core accepts
+                // (net_instantsend.cpp:136-145) but our active set has dropped.
+                const auto pass = dash::coin::islock::verify_islock_two_pass(
+                    *p, collect(st->qmgr().active_entries()),
+                    [&] { return collect(st->qmgr().retired_entries()); }, tip->height,
+                    cyc->height, inputs, txid,
+                    [&sig](const auto& pubkey, const uint256& sign_hash) {
+                        return dash::coin::vendor::verify_chainlock_sig(pubkey, sign_hash, sig);
+                    });
+                if (pass == dash::coin::islock::IslockVerifyPass::Previous) {
+                    static std::atomic<uint64_t> previous_cycle_passes{0};
+                    const uint64_t n = ++previous_cycle_passes;
+                    if (n == 1 || n % 100 == 0)
+                        LOG_INFO << "[ISLOCK] verified against a RETAINED (recently"
+                                    " rotated-out) quorum: " << n << " so far";
                 }
-                auto target = dash::coin::islock::build_islock_sign_target(
-                    *p, cands, cyc->height, inputs, txid);
-                if (!target) return false;       // no quorum selectable => fail closed
-                return dash::coin::vendor::verify_chainlock_sig(
-                    target->quorum.quorum_public_key, target->sign_hash, sig);
+                return pass != dash::coin::islock::IslockVerifyPass::None;
             });
 
         // W5-B DSTX verifier: BLS-verify the mixing masternode's OPERATOR
@@ -7177,6 +8375,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // Node::block_connected, driving leg 3 + the E2b UTXO lane.
         coin_feed_subs.push_back(
             dash::coin::wire_full_block_ingest(coin_state, *header_chain));
+        // #968a: BIP 152 compact blocks need the header chain (the cmpctblock
+        // gate: parent known, PoW, header connected before the body) and the
+        // mempool (short ids, bound above). With both wired, a new tip body is
+        // requested as MSG_CMPCT_BLOCK and up to three peers that served us
+        // tips are asked to push cmpctblock (p2p_client.hpp).
+        cmpct_chain_binding.bind(coin_p2p, *header_chain);
 
         // ── PR-C1 (embedded-fold-live) LIVE tip-tracking wiring ──────────────
         // Armed only when --embedded-fold-live opened + VERIFIED a store above.
@@ -7209,27 +8413,6 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     return ctl->at_tip(hc->height(), hash_at);
                 });
 
-            // PR-C4 (embedded-fold-checkscripts): wire dashcore's consensus-exact
-            // VerifyScript as the per-input serve-path script gate. Armed ONLY
-            // when --embedded-fold-checkscripts is set (and the fold is live --
-            // this block only runs when fold_live_ctl exists). The mempool
-            // resolves each input's coin scriptPubKey from the at-tip fold and
-            // calls this to confirm the scriptSig satisfies it; any failure drops
-            // the tx from the template (fail-closed). Unset => the selector runs
-            // no check (byte-identical to master). Reward-safe: can only DROP.
-            if (embedded_fold_checkscripts) {
-                node_coin_state.set_script_check(
-                    [](const std::vector<uint8_t>& tx_bytes, uint32_t nIn,
-                       const std::vector<uint8_t>& spk, uint32_t flags) -> bool {
-                        return c2pool_dash_verify_input(
-                                   spk.data(), (unsigned)spk.size(),
-                                   tx_bytes.data(), (unsigned)tx_bytes.size(),
-                                   nIn, flags) == 1;
-                    });
-                std::cout << "[run] embedded-fold-checkscripts ARMED: consensus-exact "
-                             "CheckInputScripts (dashcore VerifyScript) over every served "
-                             "mempool-tx input against the at-tip fold; fail-closed exclude\n";
-            }
             node_coin_state.set_pin_external_coin_lookup(
                 [ctl, hc, hash_at, rpc_pin_lookup](
                     const ::core::coin::Outpoint& op,
@@ -7245,6 +8428,37 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                          "advance-on-connect + reorg-undo + at-tip serving guard "
                          "(fold consulted only while fold_height >= serve_tip and "
                          "chain-identical; behind tip => fee-unknown = master)\n";
+        }
+
+        // S3a: arm dashcore's consensus-exact VerifyScript as the per-input
+        // gate whenever an at-tip scriptPubKey source exists: the --embedded-utxo
+        // view (accrual or the full set) or the C1 fold. resolve_input_spk_locked
+        // reads the view first, then an in-pool parent, then the fold, so every
+        // fee_fold_proven tx's prevouts resolve here too. Armed, the selector
+        // checks every served mempool-tx input and add_inject checks every
+        // inject at admission (inject-script-invalid). Reward-safe: it only
+        // excludes / refuses. --embedded-fold-checkscripts=false opts out.
+        {
+            const auto cs = dash::coin::resolve_checkscripts_arm(
+                embedded_fold_checkscripts, g_embedded_fold_checkscripts_off,
+                utxo_lane.cache() != nullptr, static_cast<bool>(fold_live_ctl));
+            if (cs.on) {
+                node_coin_state.set_script_check(
+                    [](const std::vector<uint8_t>& tx_bytes, uint32_t nIn,
+                       const std::vector<uint8_t>& spk, uint32_t flags) -> bool {
+                        return c2pool_dash_verify_input(
+                                   spk.data(), (unsigned)spk.size(),
+                                   tx_bytes.data(), (unsigned)tx_bytes.size(),
+                                   nIn, flags) == 1;
+                    });
+                std::cout << "[run] embedded-fold-checkscripts ARMED (" << cs.reason
+                          << "): consensus-exact CheckInputScripts (dashcore VerifyScript) over "
+                             "every served mempool-tx input and every inject at admission; "
+                             "fail-closed exclude\n";
+            } else {
+                LOG_WARNING << "[run] embedded-fold-checkscripts OFF: " << cs.reason << " -- "
+                            << dash::coin::kCheckscriptsOffConsequence;
+            }
         }
 
         // #157 (--embedded-tx-inject-hex): local submit path (M1). Parse the
@@ -7290,7 +8504,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             }
             if (inj_load_ok && !inj_txs.empty()) {
                 for (auto& tx : inj_txs) {
-                    auto r = node_coin_state.submit_inject(tx);
+                    // S2: the file loader is a local operator submit: max_fee 0.
+                    auto r = node_coin_state.submit_inject(
+                        tx, 0, 0, dash::coin::NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
                     std::cout << "[run] tx-inject submit txid="
                               << r.txid.GetHex().substr(0, 16)
                               << " => " << r.cause
@@ -7329,6 +8545,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // out the 600 s inv-dedup TTL — the #1089 208 s tail.
                     cp->request_block_tracked(hash);
                 }));
+
+        // The payee feeder's fetch seams: request by HEADER-CHAIN POSITION
+        // (dashd FindNextBlocksToDownload), TRACKED so the lost-body watchdog
+        // rotates an unanswered ask to another peer. This is the tip-follow
+        // request the inv path above cannot make for a block whose inv was
+        // lost (the 2026-10-26 reserve blackout).
+        payee_feeder.set_tip_height_fn(
+            [hc = header_chain.get()]() { return hc->height(); });
+        payee_feeder.set_hash_at_fn(
+            [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
+                if (auto e = hc->get_header_by_height(h)) return e->hash;
+                return std::nullopt;
+            });
+        payee_feeder.set_request_fn(
+            [cp = coin_p2p.get()](const uint256& hash, uint32_t) {
+                // Once per hash: a body the watchdog already tracks is left to
+                // its stall/strike schedule (a re-ask here would refresh
+                // last_req and mute it), and an inv-path ask is not duplicated.
+                return cp->request_block_if_untracked(hash);
+            });
 
         // new_chainlock -> record into the best-chainlock tracker (finalization
         // signal the block-find submit path can consult).
@@ -7494,8 +8730,304 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // populated() flips), and (b) #739 idle-notify: bump work-generation +
         // notify sessions on a real tip change so idle miners are not wedged on
         // stale work between job-push timer firings (event-driven notify).
+        // ── Dash Core v24 deployment tracking ─────────────────────────────
+        // The EHF tracker reads every connected body for MNHF (type 7)
+        // signals and persists them (<net>/ehf_signals.v1); a cold start
+        // rescans bodies from the fixed anchor over the coin P2P network
+        // (operator decision O7). The status answers v24_state(height) for
+        // every v24 switch and the block version the template signals with.
+        {
+            const auto v24_net = testnet ? dash::coin::DashNetwork::TESTNET
+                                         : dash::coin::DashNetwork::MAINNET;
+            dash::coin::VbChainFn chain_fn =
+                [hc = header_chain.get()](uint32_t h) -> std::optional<dash::coin::VbBlockInfo> {
+                    auto e = hc->get_header_by_height(h);
+                    if (!e) return std::nullopt;
+                    dash::coin::VbBlockInfo b;
+                    b.nVersion = static_cast<int32_t>(e->header.m_version);
+                    b.nTime    = e->header.m_timestamp;
+                    b.hash     = e->hash;
+                    return b;
+                };
+            ehf_tracker = std::make_shared<dash::coin::EhfSignalTracker>(v24_net, chain_fn);
+            ehf_path = (core::filesystem::config_path() / net_subdir / "ehf_signals.v1").string();
+            const bool ehf_loaded = ehf_tracker->load(ehf_path);
+            v24_status = std::make_shared<dash::coin::DashDeploymentStatus>(
+                v24_net, chain_fn,
+                [hc = header_chain.get()]() -> std::optional<uint32_t> {
+                    if (!hc->tip()) return std::nullopt;
+                    return hc->height();
+                },
+                ehf_tracker);
+            v24_status->set_v24_activation_override(g_v24_activation_pin);
+            // The cross-check latch survives a restart (<net>/v24_latch.v1).
+            const std::string latch_path =
+                (core::filesystem::config_path() / net_subdir / "v24_latch.v1").string();
+            {
+                std::ifstream lf(latch_path);
+                std::stringstream ss;
+                if (lf) ss << lf.rdbuf();
+                if (lf && v24_status->deserialize_latch(ss.str())
+                    && v24_status->latch() != dash::coin::V24Latch::NONE) {
+                    LOG_WARNING << "[DASH-V24] cross-check latch RESTORED from " << latch_path
+                                << ": " << ss.str();
+                    // A latch set by a CbTx version Core rejects clears now
+                    // if that block left our best chain while we were down
+                    // (reorged out, orphaned), and the record with it; one set
+                    // by a valid block waits for a cross-check that agrees.
+                    v24_status->revalidate_latch();
+                    if (v24_status->latch() == dash::coin::V24Latch::NONE) {
+                        const std::string tmp = latch_path + ".tmp";
+                        {
+                            std::ofstream out(tmp, std::ios::trunc);
+                            out << v24_status->serialize_latch();
+                        }
+                        if (std::rename(tmp.c_str(), latch_path.c_str()) != 0)
+                            LOG_WARNING << "[DASH-V24] could not persist " << latch_path;
+                    }
+                }
+            }
+            dash::coin::install_dash_deployment_status(v24_net, v24_status);
+            // The embedded template is decided for the block it builds; an
+            // UNKNOWN state refuses it (cause v24-state-unknown).
+            node_coin_state.set_v24_state_fn(
+                [st = v24_status](uint32_t h) { return st->v24_state(h); });
+            node_coin_state.set_v24_network(v24_net);
+            // The activation height from this tracking, on every network
+            // (testnet's buried 1,578,000 at once; mainnet once the block that
+            // decided LOCKED_IN is settled, most of a window before
+            // activation), into the payee projection here and into each
+            // replay fold where it is built, as the cross-check of each
+            // block's own CbTx statement (v24_activation.hpp). Re-checked on
+            // every ordered block and withdrawn when the tracking disagrees
+            // or its cross-check latch fires (v24_activation_wire.hpp).
+            {
+                dash::coin::V24TrackingView view;
+                view.activation_height = [st = v24_status]() {
+                    return st->activation_height(dash::coin::DashDeployment::V24);
+                };
+                view.state = [st = v24_status](uint32_t h) { return st->v24_state(h); };
+                view.refuted = [st = v24_status]() { return st->latch() != dash::coin::V24Latch::NONE; };
+                view.tip = [hc = header_chain.get()]() -> std::optional<uint32_t> {
+                    if (!hc || hc->height() == 0) return std::nullopt;
+                    return hc->height();
+                };
+                v24_wire = std::make_shared<dash::coin::V24ActivationWire>(
+                    v24_net, std::move(view),
+                    (core::filesystem::config_path() / net_subdir / "v24_activation.v1").string());
+            }
+            v24_wire->add_sink([&node_coin_state](uint32_t h) { node_coin_state.mnstates().set_v24_height(h); });
+            // The tracking first; the persisted height only where it does not
+            // know yet, re-checked by the next refresh like any pushed height.
+            v24_wire->refresh();
+            v24_wire->load();
+            v24_wire->refresh();
+            // Dash Core's CheckMNHFTx for the type-7 signals our templates
+            // carry (mnhf_check.hpp; selected under
+            // --embedded-include-mn-special-txs): the quorum block on our
+            // chain, the quorum key from the active set, the BLS recovered
+            // signature, and the staged signals from the EHF tracker (exact
+            // only where it covers the parent; elsewhere the signal stays out).
+            {
+                auto alive = std::make_shared<std::atomic<bool>>(true);
+                v24_status_uninstall.chain_alive = alive;
+                auto me = dash::coin::make_node_mnhf_check_env(
+                    v24_net, header_chain.get(), std::shared_ptr<const dash::coin::EhfSignalTracker>(ehf_tracker),
+                    std::shared_ptr<const std::atomic<bool>>(alive),
+                    [&node_coin_state](uint8_t type, const uint256& q) -> std::optional<std::array<uint8_t, 48>> {
+                        const auto c = std::as_const(node_coin_state).qmgr().find(type, q);
+                        if (!c) return std::nullopt;
+                        return c->quorumPublicKey;
+                    });
+                node_coin_state.set_mnhf_check_env(std::move(me));
+            }
+            // Testnet min-difficulty rules (Dash Core DarkGravityWave with
+            // fPowAllowMinDifficultyBlocks): bits follow the template's time.
+            if (testnet)
+                node_coin_state.set_bits_at_time_fn(
+                    [hc = header_chain.get()](const uint256& prev, uint32_t t) -> std::optional<uint32_t> {
+                        const uint32_t b = hc->next_work_required_at(prev, t);
+                        if (b == 0) return std::nullopt;
+                        return b;
+                    });
+            const auto scanned = ehf_tracker->scanned_to();
+            std::cout << "[run] Dash Core v24 deployment tracking: EHF anchor h="
+                      << ehf_tracker->anchor() << ", bodies scanned to "
+                      << (scanned ? std::to_string(*scanned) : std::string("none"))
+                      << (ehf_loaded ? " (loaded " + ehf_path + ")" : std::string(" (fresh)"))
+                      << ", signals " << ehf_tracker->signals().size()
+                      << ", activation pin "
+                      << (g_v24_activation_pin ? std::to_string(*g_v24_activation_pin)
+                                               : std::string("none"))
+                      << "\n";
+            v24_status_uninstall.status = v24_status;
+            // Live feed: bound bodies from the ordered stream (subscribed as
+            // its first sink, above). Each one also states the switch: Dash
+            // Core v24 requires CbTx version 4 exactly when v24 is active, so
+            // the status cross-checks every block of our chain and latches
+            // fail closed on a contradiction (design §3.1 item 8; the version
+            // word is read directly, no CbTx codec needed).
+            ehf_ordered_sink =
+                [t = ehf_tracker, st = v24_status, path = ehf_path, &cp_lane, latch_path,
+                 latch_seen = std::make_shared<uint64_t>(v24_status->latch_version()),
+                 wire = v24_wire](
+                    const dash::interfaces::BlockConnected& bc) {
+                    auto packed = ::pack(static_cast<const dash::coin::BlockHeaderType&>(bc.block));
+                    const uint256 h = dash::crypto::hash_x11(packed.get_span());
+                    // The credit-pool follower takes the same bound, ordered
+                    // body (it ignores heights it cannot apply contiguously).
+                    if (cp_lane) cp_lane->on_ordered_block(bc.height, h, bc.block);
+                    const size_t before = t->signals().size();
+                    t->connect_block(bc.block, bc.height, h);
+                    if (!bc.block.m_txs.empty() && bc.block.m_txs[0].type == 5
+                        && bc.block.m_txs[0].extra_payload.size() >= 2) {
+                        const auto& pl = bc.block.m_txs[0].extra_payload;
+                        const uint16_t cbv = static_cast<uint16_t>(pl[0] | (pl[1] << 8));
+                        st->cross_check_cbtx_version(bc.height, h, cbv);
+                        // Persist a latch change (set, escalate, clear).
+                        const uint64_t lv = st->latch_version();
+                        if (lv != *latch_seen) {
+                            const std::string tmp = latch_path + ".tmp";
+                            {
+                                std::ofstream lf(tmp, std::ios::trunc);
+                                lf << st->serialize_latch();
+                            }
+                            if (std::rename(tmp.c_str(), latch_path.c_str()) == 0) *latch_seen = lv;
+                            else LOG_WARNING << "[DASH-V24] could not persist " << latch_path;
+                        }
+                    }
+                    if (t->signals().size() != before)
+                        LOG_INFO << "[DASH-V24] MNHF signal mined at h=" << bc.height
+                                 << " " << h.GetHex().substr(0, 16)
+                                 << " (EHF stage: " << t->signals().size() << " signal(s))";
+                    if (t->dirty() && !t->save(path))
+                        LOG_WARNING << "[DASH-V24] could not persist " << path;
+                    // The activation height, once known, reaches the folds
+                    // before the maintainer folds this block (this is the
+                    // ordered stream's first sink).
+                    if (wire) wire->refresh();
+                };
+            // Cold-start rescan: fetch [next needed, live floor - 1]. The live
+            // floor is the payee cursor + 1 (the tip-follow path fetches from
+            // there); unseeded, the header tip - 6.
+            ehf_rescan = std::make_unique<dash::coin::EhfRescanLane>(
+                ehf_tracker, chain_fn,
+                [m = maintainer.get(), hc = header_chain.get()]() -> std::optional<uint32_t> {
+                    const uint32_t cursor = m ? m->payee_fold_cursor() : 0;
+                    if (cursor > 0) return cursor + 1;
+                    if (!hc->tip() || hc->height() < 6) return std::nullopt;
+                    return hc->height() - 6;
+                },
+                [cp = coin_p2p.get(), rr = std::make_shared<size_t>(0)](
+                    const std::vector<uint256>& hashes) {
+                    auto keys = cp->eligible_bulk_peer_keys();
+                    if (keys.empty()) {
+                        const std::string pk = cp->primary_peer_key();
+                        if (pk.empty()) return false;
+                        keys.push_back(pk);
+                    }
+                    return cp->request_blocks_from(keys[(*rr)++ % keys.size()], hashes);
+                });
+            // Credit-pool follower (#143 / Dash Core v24). Armed with the
+            // type-9 accrual lever; it seeds only with
+            // --embedded-credit-pool-seed (the whole chain since v20).
+            if (embedded_accrue_asset_unlocks) {
+                const auto sched = testnet ? dash::coin::kCpIdxScheduleTestnet
+                                           : dash::coin::kCpIdxScheduleMainnet;
+                dash::coin::CreditPoolLane::Seams cs;
+                cs.hash_at = [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
+                    auto e = hc->get_header_by_height(h);
+                    if (!e) return std::nullopt;
+                    return e->hash;
+                };
+                cs.tip = [hc = header_chain.get()]() -> std::optional<uint32_t> {
+                    if (!hc->tip()) return std::nullopt;
+                    return hc->height();
+                };
+                cs.live_floor = [m = maintainer.get(), hc = header_chain.get()]() -> std::optional<uint32_t> {
+                    const uint32_t cursor = m ? m->payee_fold_cursor() : 0;
+                    if (cursor > 0) return cursor + 1;
+                    if (!hc->tip() || hc->height() < 6) return std::nullopt;
+                    return hc->height() - 6;
+                };
+                cs.request = [cp = coin_p2p.get(), rr = std::make_shared<size_t>(0)](
+                    const std::vector<uint256>& hashes) {
+                    auto keys = cp->eligible_bulk_peer_keys();
+                    if (keys.empty()) {
+                        const std::string pk = cp->primary_peer_key();
+                        if (pk.empty()) return false;
+                        keys.push_back(pk);
+                    }
+                    return cp->request_blocks_from(keys[(*rr)++ % keys.size()], hashes);
+                };
+                using CpMode = dash::coin::CreditPoolLane::SeedMode;
+                cp_lane = std::make_unique<dash::coin::CreditPoolLane>(
+                    sched, testnet ? dash::coin::DASH_MN_RR_HEIGHT_TESTNET
+                                   : dash::coin::DASH_MN_RR_HEIGHT_MAINNET,
+                    std::move(cs), g_credit_pool_seed ? CpMode::FULL : CpMode::WINDOW);
+                if (g_credit_pool_seed) {
+                    cp_db = std::make_unique<dash::coin::CreditPoolIdxDb>(
+                        (core::filesystem::config_path() / net_subdir / "credit_pool_idx").string());
+                    if (!cp_db->open()) {
+                        LOG_WARNING << "[CP-LANE] could not open the credit-pool store; the"
+                                       " follower runs in memory only";
+                        cp_db.reset();
+                    }
+                }
+                cp_lane->start(cp_db.get());
+                const auto cps = cp_lane->status();
+                std::cout << "[run] credit-pool follower (Dash Core v24 UnlockLimitV24, unlock"
+                             " admission): floor h=" << cps.floor
+                          << (cps.armed ? ", resumed at h=" + std::to_string(cps.height)
+                                        : std::string(", arms at the floor"))
+                          << (g_credit_pool_seed
+                                  ? ", FULL seed from the v20 floor (admits unlocks once complete)"
+                                  : ", WINDOW seed (~584 blocks: balance history and limit; every"
+                                    " unlock stays excluded -- --embedded-credit-pool-seed admits them)")
+                          << "\n";
+                // Template admission: platform-quorum candidates from the
+                // active quorum set, base heights from the header chain.
+                node_coin_state.set_asset_unlock_admit_fn(
+                    [ln = cp_lane.get(), hc = header_chain.get(), testnet](
+                        uint32_t height, const uint256& prev_hash,
+                        const std::vector<dash::coin::MutableTransaction>& cands,
+                        const dash::coin::QuorumManager& qmgr)
+                        -> std::shared_ptr<const dash::coin::AssetUnlockAdmission> {
+                        const auto* p = dash::coin::unlockverify::platform_llmq_params(
+                            testnet ? dash::coin::LlmqNetwork::Testnet
+                                    : dash::coin::LlmqNetwork::Mainnet);
+                        if (p == nullptr) return nullptr;
+                        std::vector<dash::coin::chainlock::QuorumCandidate> quorums;
+                        for (const auto& e : qmgr.active_entries()) {
+                            if (e.key.llmqType != p->type) continue;
+                            auto hdr = hc->get_header(e.key.quorumHash);
+                            if (!hdr) continue;
+                            dash::coin::chainlock::QuorumCandidate c;
+                            c.quorum_hash       = e.key.quorumHash;
+                            c.base_height       = hdr->height;
+                            c.quorum_public_key = e.commitment.quorumPublicKey;
+                            quorums.push_back(c);
+                        }
+                        auto adm = ln->admit(true, height, prev_hash, cands, quorums, *p);
+                        if (!adm) return nullptr;
+                        return std::make_shared<const dash::coin::AssetUnlockAdmission>(std::move(*adm));
+                    });
+            }
+            coin_p2p->set_block_body_filter(
+                [lane = ehf_rescan.get(), cpl = cp_lane.get()](
+                    const uint256& h, const dash::coin::BlockType& blk) {
+                    // Each lane claims only the bodies it asked for; both may.
+                    const bool a = lane->on_body(h, blk);
+                    const bool b = cpl && cpl->on_body(h, blk);
+                    return a || b;
+                });
+        }
+
         header_chain->set_on_tip_changed(
             [&coin_state, &stratum_server, hc = header_chain.get(),
+             // Dash Core v24: block version (ComputeBlockVersion) of the next
+             // block -- bit 13 / 14 while a deployment is STARTED or LOCKED_IN.
+             v24s = v24_status,
              addr_ver, p2sh_ver, ws = work_source.get(),
              cp = coin_p2p.get(), sml_base, m = maintainer.get(),
              mnl = mn_ckpt_lane.get(), qcms = qc_ms_prefetch_handle,
@@ -7508,7 +9040,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // class as mined_commitment_index) -- on a reorg the fold's cursor
              // must roll back to the fork point before the new branch is folded
              // forward, or a stale coin would read UNSPENT.
-             &fold_live_ctl]
+             &fold_live_ctl,
+             // Ordered connect: a header tip past the payee cursor is a height
+             // to fetch even if no inv ever announces it.
+             &payee_feeder,
+             // PoSe oracle (PR-B): constructed later in this function; a tip
+             // change drives its reorg check + fetch window immediately.
+             &pose_oracle,
+             // S2 full UTXO set: a header past the set's best is a height to
+             // fill (and a reorg below it a rewind) without waiting for an inv.
+             &utxo_lane]
             (const uint256&, uint32_t, const uint256& new_tip, uint32_t new_height,
              bool was_reorg) {
                 // E2d bridge driver. Safe + REACHABLE here: HeaderChain fires
@@ -7520,6 +9061,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // relies on exactly that property and is proven live.
                 // No-op unless the lane was armed on the daemonless path.
                 if (mnl) mnl->pump();
+                payee_feeder.on_tip_changed();
+                utxo_lane.on_header_tip(new_height);
+                if (pose_oracle) pose_oracle->on_tick();
                 // #108 QC-PREFETCH: ask for the member sets this DKG cycle
                 // will need while the tip is still ~10 blocks short of the
                 // mining window, instead of at the first qfcommit that needs
@@ -7529,6 +9073,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (qcms) qcms->prefetch_cycle(new_height);
                 auto ta = dash::coin::tip_advance_from_chain(
                     *hc, addr_ver, p2sh_ver);
+                // Signalling only where the deployment state is known exactly;
+                // 0x20000000 otherwise (the template default, unchanged).
+                if (ta && v24s) ta->version = v24s->block_version(ta->prev_height + 1);
                 if (ta) {
                     coin_state.new_tip.happened(*ta);
                     LOG_INFO << "[EMB-DASH] tip advanced h=" << new_height
@@ -7638,9 +9185,36 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         if (embedded_utxo && utxo_lane.live()) {
             utxo_lane.set_request_block_fn(
                 [cp = coin_p2p.get(), hc = header_chain.get()](uint32_t h) {
+                    // Report the truth of the wire (#138 contract): on a fresh
+                    // node the bootstrap fires on the first bridge block,
+                    // before the pre-anchor header backfill installs, so the
+                    // header lookup misses. A false return keeps h on the
+                    // lane's dead-send list, and it is re-asked once the
+                    // header exists instead of being dropped silently.
                     auto e = hc->get_header_by_height(h);
-                    if (e) cp->request_block(e->hash);
+                    if (!e) return false;
+                    return cp->request_block(e->hash);
                 });
+            // The bootstrap watchdog the DASH arm never armed (LTC/DOGE:
+            // main_ltc.cpp start_stall_timer). It ticks only while a bootstrap
+            // is active, so dead sends and lost bodies recover without waiting
+            // for the next live block.
+            utxo_lane.arm_stall_timer(ioc);
+            // S2 full set: the header chain places the base, judges every body
+            // and drives the rewind; a withhold reaches the alert relay.
+            if (utxo_lane.full()) {
+                utxo_lane.set_hash_at_fn(
+                    [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
+                        if (auto e = hc->get_header_by_height(h)) return e->hash;
+                        return std::nullopt;
+                    });
+                utxo_lane.set_alert_fn(
+                    [&alert_relay](const std::string& event, const std::string& detail) {
+                        if (alert_relay)
+                            alert_relay->raise_utxo_withheld(event + ": " + detail, core::timestamp());
+                    });
+                utxo_lane.on_header_tip(header_chain->height());
+            }
         }
 
         // Peer's reported chain height -> header-chain sync-progress gauge.
@@ -7758,6 +9332,36 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             [maint = maintainer.get()](const std::string& pk) {
                 maint->note_govsync_requested(pk);
             });
+
+        // E-SUPERBLOCK C4: the maintainer re-requests each held trigger's
+        // votes at tip H - maturity window, H - late lead and H - 2
+        // (per-object govsync with a non-empty filter — never the nProp=0
+        // full sync) and fetches the parent object of any orphan FUNDING YES
+        // vote. The client enforces
+        // the once-per-(peer, object) window dashd v24 tracks as a fulfilled
+        // request (repeat => Misbehaving(20)): nFulfilledRequestExpireTime is
+        // 3600 s on mainnet and 300 s on testnet (chainparams.cpp), + margin.
+        coin_p2p->set_govsync_votes_resync_secs(testnet ? 360 : 3660);
+        // R5 coverage = ANSWERED peers only (ssc(GOVOBJ) + every announced
+        // object received), never "requested".
+        coin_p2p->set_on_govsync_coverage(
+            [maint = maintainer.get()](const std::string& pk, bool covered) {
+                if (covered) maint->note_govsync_answered(pk);
+                else         maint->note_govsync_unanswered(pk);
+            });
+        if (embedded_govsync || embedded_superblock) {
+            // Leg B fresh nProp=0 re-prime inside the maturity window (the
+            // client keeps it to at most once per hour per peer).
+            maintainer->set_on_gov_reprime(
+                [cp = coin_p2p.get(), maint = maintainer.get()]() {
+                    for (const auto& pk : cp->send_govsync_prime())
+                        maint->note_govsync_requested(pk);
+                });
+            maintainer->set_on_trigger_vote_resync(
+                [cp = coin_p2p.get()](const uint256& h) { cp->send_govsync(h); });
+            maintainer->set_on_gov_object_fetch(
+                [cp = coin_p2p.get()](const uint256& h) { cp->send_govobject_fetch(h); });
+        }
 
         // Kick the initial sync once the version/verack handshake completes:
         // getheaders off our current locator + a mempool prime.
@@ -8381,12 +9985,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // captured BY VALUE rather than re-parsed per ask: parsing is not
             // free and a deferred ask must stay cheap.
             mn_reseed_fallback =
-                [mnl = mn_ckpt_lane.get(), anchor = ckpt]() {
+                [mnl = mn_ckpt_lane.get(), anchor = ckpt, m = maintainer.get()]() {
                     using Lane    = dash::coin::MnCheckpointLane;
+                    using Maint   = dash::coin::CoinStateMaintainer;
+                    // F2: a GAP is not divergence. It burns no re-arm rung,
+                    // records no divergence height, and resumes from the
+                    // queue the gap wiped (still correct as of its cursor)
+                    // when that queue descends from this lane.
+                    const bool gap =
+                        m->last_reseed_reason() == Maint::ReseedReason::Gap;
+                    std::optional<Lane::LiveSeed> live;
+                    if (gap) {
+                        if (auto g = m->take_gap_seed();
+                            g && g->source == dash::coin::replay::kPayeeSourceMnCkpt) {
+                            live.emplace();
+                            live->entries    = std::move(g->entries);
+                            live->as_of      = g->as_of;
+                            live->as_of_hash = g->as_of_hash;
+                        }
+                    }
                     const auto out = mnl->rearm(
                         anchor,
-                        "CoinStateMaintainer wiped a desynced/gapped payee"
-                        " queue and asked for an authoritative re-seed");
+                        gap ? "CoinStateMaintainer wiped a GAPPED payee queue"
+                              " (a block it was never offered) and asked for a"
+                              " re-seed"
+                            : "CoinStateMaintainer wiped a desynced payee"
+                              " queue and asked for an authoritative re-seed",
+                        gap ? Lane::RearmReason::Gap : Lane::RearmReason::Desync,
+                        live ? &*live : nullptr);
                     std::cout << "[run] E2d MN-set RE-SEED ask -> bridge re-arm "
                               << Lane::rearm_outcome_name(out)
                               << " (" << mnl->rearms() << "/"
@@ -8406,6 +10032,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     mnl->pump();
                 };
             maintainer->set_on_mn_reseed(mn_reseed_fallback);
+            // F3: persist the LIVE payee queue at every clean fold, under the
+            // lane's lineage, while that queue is the one this lane published.
+            maintainer->set_on_payee_folded(
+                [mnl = mn_ckpt_lane.get(), m = maintainer.get()](
+                    const dash::coin::MnStateMachine::Entries& entries,
+                    uint32_t height, const uint256& block_hash) {
+                    if (m->mn_source() != dash::coin::replay::kPayeeSourceMnCkpt)
+                        return;
+                    mnl->note_live_fold(entries, height, block_hash);
+                });
 
             // ── DASHD-CUT ARM: the MN DIFF/SNAPSHOT STORE on the COLD bridge ──
             // The store block below (dashd evodb dmn_D4/dmn_S3 port) was DORMANT
@@ -8499,37 +10135,34 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // through unchanged (reward-safe: a wrong seed can never mint).
                     dash::coin::replay::FoldConfig fcfg;
                     fcfg.enabled = true;
+                    if (dash::SharechainConfig::is_testnet)   // testnet heights incl. Dash Core v24 (1,578,000)
+                        fcfg.gates = rp::FoldGates::testnet();
+                    else
+                        fcfg.gates.v24_earliest =
+                            dash::coin::v24_earliest_unmeasured_activation(dash::coin::DashNetwork::MAINNET);
+                    fcfg.gates.v20_height = dash::coin::dash_deployment_params(
+                        dash::SharechainConfig::is_testnet ? dash::coin::DashNetwork::TESTNET
+                                                           : dash::coin::DashNetwork::MAINNET).v20_height;
                     mn_bridge_fold_engine =
                         std::make_unique<rp::DmlFoldEngine>(fcfg);
+                    if (v24_wire)
+                        v24_wire->add_sink([&mn_bridge_fold_engine](uint32_t h) {
+                            if (mn_bridge_fold_engine) mn_bridge_fold_engine->set_v24_height(h);
+                        });
                     mn_diff_writer = std::make_unique<rp::MnDiffWriter>(
                         *mn_diff_store, *mn_bridge_fold_engine);
 
-                    // ── RESOLVER WIRING (the fix) ────────────────────────
-                    // The parallel store engine, like the main replay-fold
-                    // path, needs the W4 quorum-member resolver or its fold
-                    // fails closed at the first punishing qfcommit (llmqType=5
-                    // @ h=2513130, only ~130 past the anchor): "no quorum-
-                    // member resolver is installed -- PoSe punishes cannot be
-                    // folded, failing closed". That cap is why the store
-                    // covered only ~130 heights and the bridge fell back to the
-                    // capped network getmnlistd probe (payee-desync).
-                    //
-                    // Mirror the main-path --replay-fold-quorums seam: a SECOND
-                    // QuorumReplayEngine seeded at the SAME full-state anchor and
-                    // a SECOND ReplayQuorumBridge whose ctor installs
-                    // set_members_fn onto mn_bridge_fold_engine. The engine
-                    // self-DERIVES rotated + non-rotated member sets from the
-                    // SAME replayed blocks the store folds (dashd
-                    // CalcQuorumMembers / GetAllQuorumMembers analog),
-                    // self-checked vs each block's committed merkleRootQuorums --
-                    // no qrinfo/P2P dependency. The fold then applies dashd
-                    // HandleQuorumCommitment PoSe-punishes (already ported in
-                    // replay_fold_engine.hpp) so the folded list re-hashes to the
-                    // committed merkleRootMNList PAST the qfcommit and the store
-                    // COVERS heights to tip. A WRONG member set -> root mismatch
-                    // -> the writer's own root self-check REFUSES the row -> store
-                    // stays empty -> callers fall through to the network path
-                    // (reward-safe by construction).
+                    // ── RESOLVER WIRING ──────────────────────────────────
+                    // A second QuorumReplayEngine + ReplayQuorumBridge whose
+                    // ctor installs set_members_fn onto mn_bridge_fold_engine.
+                    // The engine self-DERIVES rotated + non-rotated member sets
+                    // from the SAME replayed blocks the store folds (dashd
+                    // CalcQuorumMembers / GetAllQuorumMembers analog), so the
+                    // fold applies dashd HandleQuorumCommitment PoSe-punishes
+                    // and re-hashes to the committed merkleRootMNList past
+                    // every punishing qfcommit. The quorums that STRADDLE the
+                    // fold cursor (base/work block before it, mined after it)
+                    // are bootstrapped by the oracle feeder below.
                     {
                         namespace rq = dash::coin::replay;
                         rq::QuorumReplayConfig qcfg;
@@ -8548,633 +10181,309 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             std::make_unique<rq::ReplayQuorumBridge>(
                                 *mn_bridge_fold_engine,
                                 *mn_bridge_quorum_engine, bcfg);
-                        // Pre-anchor height->hash from the PoW-verified header
-                        // chain: a commitment mined just after the anchor whose
-                        // quorum BASE predates it still resolves instead of
-                        // failing the lane on an unknown base (mirrors the main
-                        // path's back = 3*576 + 64 window).
-                        size_t qseeded = 0;
-                        const uint32_t qback = 3u * 576u + 64u;
-                        for (uint32_t hh = (ckpt.height > qback
-                                                ? ckpt.height - qback : 1);
-                             hh < ckpt.height; ++hh) {
-                            auto he = header_chain->get_header_by_height(hh);
-                            if (!he) continue;
-                            mn_bridge_quorum_bridge->seed_block_hash(hh, he->hash);
-                            ++qseeded;
-                        }
-                        LOG_INFO << "[MN-DIFF-DB] store-engine quorum resolver"
-                                    " WIRED: second QuorumReplayEngine seeded at"
-                                    " anchor h=" << ckpt.height
-                                 << " (" << qseeded << " pre-anchor header"
-                                    " hashes); set_members_fn installed on the"
-                                    " parallel DML engine -- prime_at_anchor"
-                                    " deferred to the anchor snapshot seed.";
                     }
-                    mn_ckpt_lane->set_on_anchor_snapshot(
-                        [eng = mn_bridge_fold_engine.get(),
-                         w   = mn_diff_writer.get(),
-                         qbr = mn_bridge_quorum_bridge.get(),
-                         anchor = ckpt, net = net_name](
-                            const dash::coin::vendor::CSimplifiedMNList& asml,
-                            uint32_t /*anchor_h*/) {
-                            if (eng->size() != 0) return;   // already seeded
-                            // The DIP-4-authenticated anchor SML is the AUTHORITATIVE
-                            // source for EVERY field the committed merkleRootMNList
-                            // commits to (nVersion, confirmedHash, netInfo,
-                            // pubKeyOperator, keyIDVoting, isValid, nType, platform
-                            // HTTP port + node id). The payee-only checkpoint diverges
-                            // from the committed list in MORE than confirmedHash+
-                            // netInfo (proven live: a confirmedHash+netInfo-only merge
-                            // still missed the anchor root), so iterate the SML and
-                            // take those root fields from it -- the seeded set then IS
-                            // the anchor set and the root reproduces BY CONSTRUCTION.
-                            // The FORWARD-FOLD facets the SML does not carry
-                            // (collateralOutpoint, nRegisteredHeight, nLastPaidHeight,
-                            // nConsecutivePayments, nPoSeRevivedHeight, nOperatorReward,
-                            // keyIDOwner, scriptPayout/scriptOperatorPayout,
-                            // platformP2PPort, the ban HEIGHT magnitude) come from the
-                            // compiled checkpoint when it holds the MN.
-                            std::map<uint256, const dash::coin::MNState*> cp;
-                            for (const auto& [protx, mn] : anchor.entries)
-                                cp[protx] = &mn;
-                            std::vector<std::pair<uint256, rp::ReplayMNState>> seed;
-                            seed.reserve(asml.mnList.size());
-                            uint64_t trc = 0;
-                            size_t with_facets = 0, without_facets = 0;
-                            for (const auto& e : asml.mnList) {
-                                rp::ReplayMNState st;
-                                // ROOT-COMMITTING fields -- SML authoritative.
-                                st.nVersion         = e.nVersion;
-                                st.nType            = e.nType;
-                                // STORE CONTRACT: the DML engine stores the operator
-                                // key in CANONICAL BASIC encoding and re-encodes each
-                                // SML leaf per its own nVersion (to_sml_entry ->
-                                // opkey_for_leaf: legacy iff nVersion < BASIC_BLS).
-                                // The anchor SML carries the key in the scheme the
-                                // entry's nVersion dictates (legacy for the pre-v19
-                                // nVersion=1 entries), so canonicalize on ingest here
-                                // exactly as the fold_proupreg store sites do
-                                // (replay_fold_engine.hpp opkey_to_basic). Storing the
-                                // raw wire bytes lets a legacy-era leaf re-encode from
-                                // the wrong point -> merkleRootMNList diverges and the
-                                // seed self-check below UNSEEDS the engine (the
-                                // observed ff99366e != committed 2315e6df at h=2513000).
-                                st.pubKeyOperator   = dash::coin::vendor::opkey_to_basic(
-                                    e.pubKeyOperator,
-                                    e.nVersion < dash::coin::vendor::ProTxVersion::BASIC_BLS);
-                                st.keyIDVoting      = e.keyIDVoting;
-                                st.netInfo.ip       = e.netAddress;
-                                st.netInfo.port_be  = e.netPort;
-                                st.platformHTTPPort = e.platformHTTPPort;
-                                st.platformNodeID   = e.platformNodeID;
-                                if (!e.confirmedHash.IsNull())
-                                    st.UpdateConfirmedHash(e.proRegTxHash,
-                                                           e.confirmedHash);
-                                st.internalId       = trc++;   // ordering only; not root
-                                // FORWARD-FOLD facets -- checkpoint when present.
-                                auto cit = cp.find(e.proRegTxHash);
-                                if (cit != cp.end()) {
-                                    const auto& mn = *cit->second;
-                                    st.collateralOutpoint   = mn.collateralOutpoint;
-                                    st.nOperatorReward      = mn.nOperatorReward;
-                                    st.nRegisteredHeight    = static_cast<int32_t>(mn.nRegisteredHeight);
-                                    st.nLastPaidHeight      = static_cast<int32_t>(mn.nLastPaidHeight);
-                                    st.nConsecutivePayments = static_cast<int32_t>(mn.nConsecutivePayments);
-                                    st.nPoSeRevivedHeight   = mn.nPoSeRevivedHeight == 0
-                                        ? rp::ReplayMNState::NEVER
-                                        : static_cast<int32_t>(mn.nPoSeRevivedHeight);
-                                    st.nRevocationReason    = mn.nRevocationReason;
-                                    st.keyIDOwner           = mn.keyIDOwner;
-                                    st.scriptPayout         = mn.scriptPayout;
-                                    st.scriptOperatorPayout = mn.scriptOperatorPayout;
-                                    st.platformP2PPort      = mn.platformP2PPort;
-                                    ++with_facets;
-                                } else {
-                                    ++without_facets;
-                                }
-                                // BAN STATE: the SML isValid boolean is the root truth
-                                // (isValid == !IsBanned()); reconcile the ban HEIGHT so
-                                // IsBanned() matches it -- the checkpoint height when it
-                                // agrees, else a sentinel at the anchor.
-                                if (e.isValid) {
-                                    st.nPoSeBanHeight = rp::ReplayMNState::NEVER;
-                                } else {
-                                    int32_t cpban = rp::ReplayMNState::NEVER;
-                                    if (cit != cp.end() && cit->second->nPoSeBanHeight != 0)
-                                        cpban = static_cast<int32_t>(cit->second->nPoSeBanHeight);
-                                    st.nPoSeBanHeight = (cpban != rp::ReplayMNState::NEVER)
-                                        ? cpban
-                                        : static_cast<int32_t>(anchor.height);
-                                }
-                                seed.emplace_back(e.proRegTxHash, std::move(st));
-                            }
-                            eng->seed(std::move(seed), trc, anchor.height,
-                                      anchor.blockhash, net);
-                            // SEED SELF-CHECK: the merged state MUST reproduce the
-                            // anchor's own committed merkleRootMNList (== the DIP-4
-                            // authenticated SML's root). If not, UNSEED so the store
-                            // never populates and every caller falls through.
-                            const uint256 got  = eng->compute_sml_root();
-                            const uint256 want = asml.CalcMerkleRoot();
-                            if (got != want) {
-                                LOG_ERROR
-                                    << "[MN-DIFF-DB] FULL-STATE anchor seed SELF-CHECK"
-                                       " FAILED at h=" << anchor.height
-                                    << " (with_facets=" << with_facets
-                                    << " without_facets=" << without_facets
-                                    << "): computed root "
-                                    << got.GetHex().substr(0, 16) << " != committed "
-                                    << want.GetHex().substr(0, 16)
-                                    << " -- engine left UNSEEDED, store stays empty,"
-                                       " callers fall through to the network path"
-                                       " unchanged (reward-safe).";
-                                eng->seed({}, 0, 0, uint256::ZERO, net);   // UNSEED
-                                return;
-                            }
-                            if (!w->arm()) {
-                                LOG_WARNING
-                                    << "[MN-DIFF-DB] writer arm FAILED after a"
-                                       " root-matched full-state seed -- store"
-                                       " inert, callers unchanged.";
-                                return;
-                            }
-                            // Resolver lane: retain the anchor MN list in the
-                            // quorum bridge's window now that the fold engine is
-                            // seeded (m_dml.height()==anchor), so rotated member
-                            // derivation has its base list. Mirrors the main path.
-                            if (qbr) qbr->prime_at_anchor();
-                            LOG_INFO
-                                << "[MN-DIFF-DB] FULL-STATE anchor seed OK: "
-                                << with_facets << " MNs seeded root-fields from the"
-                                   " DIP-4 anchor SML (" << without_facets
-                                << " without a checkpoint facet); reproduces the"
-                                   " anchor's committed"
-                                   " merkleRootMNList "
-                                << want.GetHex().substr(0, 16)
-                                << " -- the parallel DML engine now folds forward"
-                                   " WITHOUT poisoning at anchor+1; the store will"
-                                   " COVER heights and the ban-state probe /"
-                                   " on-demand fold source 0-RTT/uncapped from it.";
-                        });
 
-                    // ── DIP-24 ROTATED-QUORUM STRADDLE BOOTSTRAP (getqrinfo) ─────
-                    // The store engine is seeded at the anchor with ZERO
-                    // pre-anchor quarter snapshots (only pre-anchor header
-                    // hashes, above). The FIRST rotated (DIP-24, llmqType=5)
-                    // cycle mined AFTER the anchor has a base B0 whose three
-                    // quarter predecessors (B0-C/2C/3C) all sit BELOW the
-                    // anchor, so the engine's self_contained_from is beyond it
-                    // and it cannot self-derive that cycle's member set from
-                    // the replayed post-anchor stream alone. Its first punishing
-                    // qfcommit then hits fold_qfcommit with "resolver has no
-                    // member set", the parallel fold fails closed only ~a
-                    // window past the anchor, the store caps, and the payee lane
-                    // falls to the capped network probe (the #149-class payee
-                    // desync). FIX (dashd DIP-24 CGetQuorumRotationInfo /
-                    // BuildQuorumSnapshot, the companion to the #1261 full-SML
-                    // seed): fetch getqrinfo(B0) once at cold arm, DIP-4/merkle
-                    // authenticate the returned quarter snapshots + work lists
-                    // against the committed roots, and seed them so cycle B0 is
-                    // derivable. A WRONG snapshot -> wrong members -> folded root
-                    // mismatch -> the writer's own root self-check REFUSES the
-                    // row -> store empty -> callers fall through (reward-safe by
-                    // construction; never a bad mint).
-                    struct StoreStraddleSeed {
-                        bool     armed{false};
-                        bool     sent{false};
-                        bool     landed{false};
-                        bool     exhausted{false};
-                        uint8_t  llmq_type{5};
-                        uint32_t C{0};
-                        uint32_t cycle_base{0};     // B0 = first rotated cycle base > anchor
-                        uint32_t first_need_h{0};   // hold straddle blocks at/after this height
-                        uint32_t last_send_h{0};
-                        uint256  cycle_base_hash;
-                        std::vector<std::pair<uint32_t, dash::coin::BlockType>> hold;
-                        // Pre-anchor header backfill (cold fast-start): leg (b)
-                        // of the getqrinfo snapshot auth needs the FULL headers
-                        // of the three rotated work blocks, all BELOW the anchor
-                        // and absent from the lone-anchor cold chain. One-shot
-                        // backward getheaders installs the span DOWN from the
-                        // trusted anchor before the seed can authenticate.
-                        bool     backfill_sent{false};
-                        uint256  anchor_hash;      // trusted downward-link root
-                        uint32_t anchor_height{0};
-                    };
-                    auto sseed = std::make_shared<StoreStraddleSeed>();
+                    // ── THE PoSe PENALTY ORACLE (design PR-B §4.2) ───────────
+                    // pose_oracle_feeder.hpp drives this engine to the LIVE tip
+                    // and keeps it there: every connected block (bridge bodies
+                    // AND the live tip — the lane stops feeding once it
+                    // publishes), straddle bootstrap at the seed cursor,
+                    // hold-instead-of-poison on an unresolved member set, v4
+                    // snapshot persist + resume under the data dir, reorg
+                    // rollback. Its certainty bounds are what the serve-time
+                    // PoSe pass consults (oracle_bounds; answers only AT the
+                    // template's tip). The MN diff store rides the same folds.
                     {
-                        const uint32_t anchor_h = ckpt.height;
-                        for (const auto& pv : dash::coin::enabled_llmqs(
-                                 testnet ? dash::coin::LlmqNetwork::Testnet
-                                         : dash::coin::LlmqNetwork::Mainnet)) {
-                            if (!pv.use_rotation || pv.dkg_interval == 0) continue;
-                            sseed->llmq_type   = pv.type;
-                            sseed->C           = pv.dkg_interval;
-                            sseed->cycle_base  = ((anchor_h / pv.dkg_interval) + 1u)
-                                                 * pv.dkg_interval;
-                            // Hold from the cycle base itself (conservative): the
-                            // engine derives cycle B0's members no later than the
-                            // block that carries B0's first punishing qfcommit, and
-                            // no earlier than observing B0; gating at the base is
-                            // correct for both and costs at most a few dozen buffered
-                            // blocks in the rare case the reply is slow.
-                            sseed->first_need_h = sseed->cycle_base;
-                            sseed->anchor_hash  = ckpt.blockhash;
-                            sseed->anchor_height= anchor_h;
-                            sseed->armed        = true;
-                            break;   // one rotated type on mainnet (type 5)
+                        rp::PoseOracleConfig pcfg;
+                        pcfg.network = testnet ? dash::coin::LlmqNetwork::Testnet
+                                               : dash::coin::LlmqNetwork::Mainnet;
+                        pcfg.net_name      = net_name;
+                        pcfg.anchor_height = ckpt.height;
+                        pcfg.anchor_hash   = ckpt.blockhash;
+                        pcfg.snapshot_path =
+                            (core::filesystem::config_path() / net_subdir
+                             / "dash_pose_oracle.snap").string();
+                        rp::PoseOracleIo pio;
+                        auto* hc = header_chain.get();
+                        auto* cp = coin_p2p.get();
+                        auto* mnl = mn_ckpt_lane.get();
+                        auto* w   = mn_diff_writer.get();
+                        const uint256 anchor_hash = ckpt.blockhash;
+                        pio.hash_at = [hc](uint32_t h) -> std::optional<uint256> {
+                            if (auto e = hc->get_header_by_height(h)) return e->hash;
+                            return std::nullopt;
+                        };
+                        pio.tip_height = [hc]() { return hc->height(); };
+                        pio.merkle_root_of = [hc](const uint256& b)
+                            -> std::optional<uint256> {
+                            if (auto e = hc->get_header(b))
+                                return e->header.m_merkle_root;
+                            return std::nullopt;
+                        };
+                        pio.request_block = [cp](const uint256& h) {
+                            // Once per hash (as the payee feeder): a body
+                            // the watchdog already tracks is left to its
+                            // stall schedule, and neither feeder duplicates
+                            // the other's (or the inv path's) getdata.
+                            return cp->request_block_if_untracked(h);
+                        };
+                        pio.send_getmnlistd = [cp](const uint256& base,
+                                                   const uint256& target) {
+                            cp->send_getmnlistd(base, target);
+                        };
+                        pio.send_getqrinfo = [cp](const uint256& cycle_hash) {
+                            // EMPTY base hashes => FULL (self-authenticating)
+                            // lists; extraShare => the H-4C leg, whose block
+                            // hash is the deepest backfill locator available.
+                            cp->send_getqrinfo({}, cycle_hash, /*extra=*/true);
+                        };
+                        pio.send_backfill_getheaders =
+                            [cp, anchor_hash](const uint256& locator, uint32_t attempt) {
+                                // getheaders replies START at locator+1; the span
+                                // is installed DOWNWARD from the trusted anchor
+                                // (prev-link + PoW), the locator itself is never
+                                // trusted. Any peer serves headers, so rotate
+                                // over the handshaked pool and prefer one that
+                                // is NOT the primary: the primary answers our
+                                // getqrinfo, and a peer processes our messages
+                                // strictly in order.
+                                std::vector<std::string> peers = cp->handshaked_peer_keys();
+                                const std::string primary = cp->primary_peer_key();
+                                std::vector<std::string> others;
+                                for (const auto& k : peers)
+                                    if (k != primary) others.push_back(k);
+                                const auto& pool = others.empty() ? peers : others;
+                                if (pool.empty()) return false;
+                                const std::string& peer = pool[attempt % pool.size()];
+                                return cp->send_getheaders_to(peer, 70230,
+                                                              {locator}, anchor_hash);
+                            };
+                        pio.install_preanchor_span =
+                            [hc, anchor_hash](
+                                const std::vector<dash::coin::BlockHeaderType>& b) {
+                                size_t reindexed = 0;
+                                const size_t n =
+                                    hc->install_preanchor_span(anchor_hash, b, &reindexed);
+                                return n + reindexed;
+                            };
+                        pio.post = [&ioc](std::function<void()> fn) {
+                            boost::asio::post(ioc, std::move(fn));
+                        };
+                        pio.now_ms = []() -> uint64_t {
+                            return static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now()
+                                        .time_since_epoch()).count());
+                        };
+                        pio.other_lane_fetching = [mnl]() {
+                            return std::strcmp(mnl->state_name(), "bridging") == 0;
+                        };
+                        // FULL-STATE ANCHOR SEED (dashd-parity): the DIP-4-
+                        // authenticated anchor SML is AUTHORITATIVE for every
+                        // field the committed merkleRootMNList commits to
+                        // (nVersion, confirmedHash, netInfo, pubKeyOperator,
+                        // keyIDVoting, isValid, nType, platform HTTP port + node
+                        // id). The payee-only checkpoint diverges from it in
+                        // MORE than confirmedHash+netInfo (proven live), so the
+                        // SML is iterated and those fields taken from it -- the
+                        // seeded set IS the anchor set and the root reproduces
+                        // BY CONSTRUCTION. The FORWARD-FOLD facets the SML does
+                        // not carry (collateralOutpoint, nRegisteredHeight,
+                        // nLastPaidHeight, nConsecutivePayments,
+                        // nPoSeRevivedHeight, nOperatorReward, keyIDOwner,
+                        // scriptPayout/scriptOperatorPayout, platformP2PPort, the
+                        // ban HEIGHT magnitude) come from the compiled checkpoint
+                        // when it holds the MN. nPoSePenalty is on neither: the
+                        // feeder seeds it UNKNOWN (certainty bounds [0, ceiling]).
+                        pio.anchor_entries =
+                            [anchor = ckpt](const dash::coin::vendor::CSimplifiedMNList& asml,
+                                            size_t& with_facets, size_t& without_facets) {
+                                std::map<uint256, const dash::coin::MNState*> cpm;
+                                for (const auto& [protx, mn] : anchor.entries)
+                                    cpm[protx] = &mn;
+                                std::vector<std::pair<uint256, rp::ReplayMNState>> seed;
+                                seed.reserve(asml.mnList.size());
+                                uint64_t trc = 0;
+                                with_facets = without_facets = 0;
+                                for (const auto& e : asml.mnList) {
+                                    rp::ReplayMNState st;
+                                    // ROOT-COMMITTING fields -- SML authoritative.
+                                    st.nVersion = e.nVersion;
+                                    st.nType    = e.nType;
+                                    // STORE CONTRACT: the DML engine stores the
+                                    // operator key in CANONICAL BASIC encoding and
+                                    // re-encodes each SML leaf per its own nVersion
+                                    // (to_sml_entry -> opkey_for_leaf); canonicalize
+                                    // on ingest exactly as the fold_proupreg store
+                                    // sites do (the observed ff99366e != committed
+                                    // 2315e6df at h=2513000 was the raw-bytes form).
+                                    st.pubKeyOperator = dash::coin::vendor::opkey_to_basic(
+                                        e.pubKeyOperator,
+                                        e.nVersion < dash::coin::vendor::ProTxVersion::BASIC_BLS);
+                                    st.keyIDVoting      = e.keyIDVoting;
+                                    st.netInfo.ip       = e.netAddress;
+                                    st.netInfo.port_be  = e.netPort;
+                                    // Dash Core v24: a v3 leaf carries ExtNetInfo
+                                    // (also root-committing).
+                                    st.v24.extNetInfo   = e.extNetInfo;
+                                    st.platformHTTPPort = e.platformHTTPPort;
+                                    st.platformNodeID   = e.platformNodeID;
+                                    if (!e.confirmedHash.IsNull())
+                                        st.UpdateConfirmedHash(e.proRegTxHash,
+                                                               e.confirmedHash);
+                                    st.internalId = trc++;   // ordering only; not root
+                                    // FORWARD-FOLD facets -- checkpoint when present.
+                                    auto cit = cpm.find(e.proRegTxHash);
+                                    if (cit != cpm.end()) {
+                                        const auto& mn = *cit->second;
+                                        st.collateralOutpoint   = mn.collateralOutpoint;
+                                        st.nOperatorReward      = mn.nOperatorReward;
+                                        st.nRegisteredHeight    = static_cast<int32_t>(mn.nRegisteredHeight);
+                                        st.nLastPaidHeight      = static_cast<int32_t>(mn.nLastPaidHeight);
+                                        st.nConsecutivePayments = static_cast<int32_t>(mn.nConsecutivePayments);
+                                        st.nPoSeRevivedHeight   = mn.nPoSeRevivedHeight == 0
+                                            ? rp::ReplayMNState::NEVER
+                                            : static_cast<int32_t>(mn.nPoSeRevivedHeight);
+                                        st.nRevocationReason    = mn.nRevocationReason;
+                                        st.keyIDOwner           = mn.keyIDOwner;
+                                        st.scriptPayout         = mn.scriptPayout;
+                                        st.scriptOperatorPayout = mn.scriptOperatorPayout;
+                                        st.platformP2PPort      = mn.platformP2PPort;
+                                        // Dash Core v24 payout list / share table /
+                                        // early-exit terms (checkpoint /2).
+                                        st.v24.payouts            = mn.v24.payouts;
+                                        st.v24.shares             = mn.v24.shares;
+                                        st.v24.nEarlyPeriodBlocks = mn.v24.nEarlyPeriodBlocks;
+                                        st.v24.nEarlyPenalty      = mn.v24.nEarlyPenalty;
+                                        ++with_facets;
+                                    } else {
+                                        ++without_facets;
+                                    }
+                                    // BAN STATE: the SML isValid boolean is the root
+                                    // truth (isValid == !IsBanned()); reconcile the
+                                    // ban HEIGHT so IsBanned() matches it -- the
+                                    // checkpoint height when it agrees, else a
+                                    // sentinel at the anchor.
+                                    if (e.isValid) {
+                                        st.nPoSeBanHeight = rp::ReplayMNState::NEVER;
+                                    } else {
+                                        int32_t cpban = rp::ReplayMNState::NEVER;
+                                        if (cit != cpm.end() && cit->second->nPoSeBanHeight != 0)
+                                            cpban = static_cast<int32_t>(cit->second->nPoSeBanHeight);
+                                        st.nPoSeBanHeight = (cpban != rp::ReplayMNState::NEVER)
+                                            ? cpban
+                                            : static_cast<int32_t>(anchor.height);
+                                    }
+                                    seed.emplace_back(e.proRegTxHash, std::move(st));
+                                }
+                                return seed;
+                            };
+                        // Engine state replaced wholesale (anchor seed, snapshot
+                        // resume, reorg rollback): the diff store's writer
+                        // re-grounds on it (a seed snapshot at the new cursor),
+                        // so it never writes a diff off a wrong parent.
+                        pio.on_reseeded = [w]() {
+                            if (!w->arm())
+                                LOG_WARNING << "[MN-DIFF-DB] writer arm FAILED after"
+                                               " an oracle (re)seed -- store inert,"
+                                               " callers unchanged.";
+                        };
+                        pio.on_folded = [w](uint32_t h, const uint256& bh,
+                                            const dash::coin::BlockType& blk,
+                                            const rp::FoldResult& fr) {
+                            w->on_folded(h, bh, blk, fr);
+                        };
+                        // members_for FALLBACK (design §4.2 item 1): a set the
+                        // quorum lane cannot derive (a straddle quorum, or any
+                        // cycle after a resume before the recurrence re-closes)
+                        // is answered by the serve path's DIP-4-authenticated
+                        // member source — the very set the BLS verifier and the
+                        // PoSe pass use — and a miss kicks its request path.
+                        if (qc_ms_prefetch_handle) {
+                            mn_bridge_quorum_bridge->set_members_fallback(
+                                [qcms = qc_ms_prefetch_handle](
+                                    uint8_t t, const uint256& qh)
+                                    -> std::optional<std::vector<uint256>> {
+                                    auto ms = qcms->lookup(t, qh);
+                                    if (!ms || ms->empty()) return std::nullopt;
+                                    std::vector<uint256> pro;
+                                    pro.reserve(ms->size());
+                                    for (const auto& m : *ms) {
+                                        // An unidentified member cannot be
+                                        // attributed a punishment: unsourced.
+                                        if (m.proTxHash.IsNull()) return std::nullopt;
+                                        pro.push_back(m.proTxHash);
+                                    }
+                                    return pro;
+                                },
+                                [qcms = qc_ms_prefetch_handle](
+                                    uint8_t t, const uint256& qh) {
+                                    qcms->request(t, qh);
+                                });
                         }
-                        if (sseed->armed)
-                            LOG_INFO << "[MN-DIFF-DB] store-engine rotated-quorum"
-                                        " bootstrap ARMED: getqrinfo(cycle_base h="
-                                     << sseed->cycle_base << ", type="
-                                     << int(sseed->llmq_type) << ", C=" << sseed->C
-                                     << ") will seed the pre-anchor quarter"
-                                        " snapshots+work-lists for the cycle that"
-                                        " STRADDLES anchor h=" << anchor_h
-                                     << " (its H-C/2C/3C predecessors are all below"
-                                        " the anchor; the store engine cannot"
-                                        " self-derive them).";
-                    }
-
-                    // ── PRE-ANCHOR HEADER BACKFILL INSTALLER ─────────────────
-                    // The one-shot backward getheaders issued by the qrinfo
-                    // consumer below (when the work-block headers leg (b) needs
-                    // are absent at cold fast-start) returns a `headers` batch
-                    // spanning [h-4C .. anchor]. It arrives on the new_headers
-                    // event, where the forward add_headers path orphan-rejects
-                    // every pre-anchor header (parent not held). This installer
-                    // instead links them DOWN from the trusted anchor via
-                    // HeaderChain::install_preanchor_span (X11 prev-hash chain +
-                    // PoW, reward-safe), then re-drives getqrinfo so leg (b)
-                    // authenticates promptly. Self-guarding: it no-ops unless the
-                    // backfill was issued and not yet landed, and a batch that
-                    // does not reach the anchor installs nothing.
-                    if (sseed->armed) {
+                        pose_oracle = std::make_unique<rp::PoseOracleFeeder>(
+                            *mn_bridge_fold_engine, *mn_bridge_quorum_engine,
+                            *mn_bridge_quorum_bridge, pcfg, std::move(pio));
+                        dml_lanes->oracle.store(pose_oracle.get(),
+                                                std::memory_order_release);
+                        auto* po = pose_oracle.get();
+                        mn_ckpt_lane->set_on_anchor_snapshot(
+                            [po](const dash::coin::vendor::CSimplifiedMNList& asml,
+                                 uint32_t /*anchor_h*/) { po->on_anchor_sml(asml); });
+                        coin_feed_subs.push_back(
+                            coin_state.block_connected.subscribe(
+                                [po, ws = work_source.get(), &stratum_server](
+                                    const dash::interfaces::BlockConnected& bc) {
+                                    po->on_block(bc.block, bc.height);
+                                    // The header tip change already re-sourced
+                                    // the next template, usually before this
+                                    // body arrived; a punishing commitment was
+                                    // then refused (oracle-not-at-tip). Now the
+                                    // oracle stands on this block, so re-source
+                                    // that height instead of leaving it to an
+                                    // unrelated event.
+                                    const auto cur = po->cursor();
+                                    if (ws && cur && cur->first == bc.height
+                                        && dash::stratum::DASHWorkSource::
+                                               pose_oracle_refresh_due(
+                                                   ws->pose_pass_decline_height(),
+                                                   bc.height)) {
+                                        LOG_INFO << "[POSE-ORACLE] at tip h="
+                                                 << bc.height
+                                                 << ": re-sourcing h="
+                                                 << bc.height + 1
+                                                 << " (refused before the fold)";
+                                        ws->invalidate_template_cache(
+                                            "PoSe oracle reached the tip");
+                                        ws->bump_work_generation();
+                                        if (stratum_server)
+                                            stratum_server->notify_all();
+                                    }
+                                }));
                         coin_feed_subs.push_back(
                             coin_state.new_headers.subscribe(
-                                [sseed, hc = header_chain.get(),
-                                 cp = coin_p2p.get()](
-                                    const std::vector<dash::coin::BlockHeaderType>&
-                                        batch) {
-                                    if (!sseed->armed || sseed->landed) return;
-                                    if (!sseed->backfill_sent) return;
-                                    if (batch.empty()) return;
-                                    const size_t n = hc->install_preanchor_span(
-                                        sseed->anchor_hash, batch);
-                                    if (n == 0) return;
-                                    // Re-drive getqrinfo now that the pre-anchor
-                                    // work-block headers are held → leg (b)
-                                    // authenticates on the next reply.
-                                    if (cp && !sseed->cycle_base_hash.IsNull())
-                                        cp->send_getqrinfo(
-                                            {}, sseed->cycle_base_hash,
-                                            /*extra=*/true);
+                                [po](const std::vector<dash::coin::BlockHeaderType>& b) {
+                                    po->on_headers(b);
                                 }));
-                    }
-
-                    // The shared per-block fold drive. Both the live feed and the
-                    // held-block drain call THIS, so a block folded from the hold
-                    // buffer takes the exact same observe/fold/after_fold/writer
-                    // path as a live one.
-                    auto feed = std::make_shared<
-                        std::function<void(const dash::coin::BlockType&, uint32_t)>>();
-                    *feed = [eng = mn_bridge_fold_engine.get(),
-                             w   = mn_diff_writer.get(),
-                             qbr = mn_bridge_quorum_bridge.get(),
-                             logged = std::make_shared<bool>(false)](
-                                const dash::coin::BlockType& blk, uint32_t h) {
-                        if (eng->poisoned()) return;
-                        if (eng->size() == 0) return;   // seed deferred to the anchor fold
-                        const uint256 bh = rp::DmlFoldEngine::block_header_hash(blk);
-                        if (qbr) qbr->observe(h, bh, blk);
-                        const auto fr = eng->fold_block(blk, h);
-                        if (qbr) qbr->after_fold(h);
-                        if (fr.ok) { w->on_folded(h, bh, blk, fr); return; }
-                        if (!*logged) {
-                            *logged = true;
-                            LOG_WARNING
-                                << "[MN-DIFF-DB] cold-bridge parallel fold could"
-                                   " not extend the store at h=" << h << " ("
-                                << fr.error << "). The store keeps only heights up"
-                                   " to here; every height above REPAIR-REFUSES and"
-                                   " the probe/on-demand paths fall through to the"
-                                   " network unchanged (reward-safe).";
+                        if (coin_p2p) {
+                            coin_p2p->add_qrinfo_consumer(
+                                [po](const dash::coin::vendor::CQuorumRotationInfo& info) {
+                                    po->on_qrinfo(info);
+                                });
+                            coin_p2p->add_historical_mnlistdiff_filter(
+                                [po](const dash::coin::vendor::CSimplifiedMNListDiff& d) {
+                                    return po->on_historical_mnlistdiff(d);
+                                });
                         }
-                    };
-
-                    // The qrinfo reply consumer: authenticate the straddle-cycle
-                    // snapshots + work lists and seed them into the store engine.
-                    // Additive (coexists with the serve-path consumer at
-                    // main_dash.cpp:4446); it filters by the reply's H so only OUR
-                    // getqrinfo(B0) reply is consumed.
-                    if (coin_p2p && sseed->armed) {
-                        coin_p2p->add_qrinfo_consumer(
-                            [sseed, feed,
-                             qbr = mn_bridge_quorum_bridge.get(),
-                             hc  = header_chain.get(),
-                             cp  = coin_p2p.get(),
-                             anchor_h = ckpt.height, net = net_name](
-                                const dash::coin::vendor::CQuorumRotationInfo& info) {
-                                if (!sseed->armed || sseed->landed) return;
-                                namespace v  = dash::coin::vendor;
-                                namespace rq = dash::coin::replay;
-                                // Bind: OUR reply's mnListDiffH sits at B0-8.
-                                v::CCbTx hcb;
-                                if (info.mnListDiffH.cbTx.type != 5
-                                    || !v::parse_cbtx(
-                                           info.mnListDiffH.cbTx.extra_payload, hcb)
-                                    || hcb.nHeight < 0) return;
-                                if (static_cast<uint32_t>(hcb.nHeight)
-                                    != sseed->cycle_base - 8u) return;   // not ours
-
-                                // ── PRE-ANCHOR HEADER BACKFILL GATE ──────────
-                                // leg (b) below needs the FULL headers of the
-                                // three rotated work blocks (h-C/2C/3C), all
-                                // BELOW the fast-start anchor. At cold start the
-                                // header chain holds only the anchor, so the auth
-                                // fails closed 'block header not held'. Fetch the
-                                // pre-anchor span (once) and install it DOWN from
-                                // the trusted anchor BEFORE authenticating.
-                                {
-                                    const uint256 wh_c  =
-                                        info.mnListDiffAtHMinusC.blockHash;
-                                    const uint256 wh_2c =
-                                        info.mnListDiffAtHMinus2C.blockHash;
-                                    const uint256 wh_3c =
-                                        info.mnListDiffAtHMinus3C.blockHash;
-                                    if (!hc->has_header(wh_c)
-                                        || !hc->has_header(wh_2c)
-                                        || !hc->has_header(wh_3c)) {
-                                        // getheaders replies START at locator+1,
-                                        // so to INCLUDE the deepest work block
-                                        // (h-3C) the locator is seeded one rotated
-                                        // cycle DEEPER — the h-4C block from the
-                                        // extraShare leg. That hash is used ONLY
-                                        // as a locator; it is never trusted (a bad
-                                        // one yields no downward linkage from the
-                                        // anchor → zero installs → fail closed).
-                                        if (!sseed->backfill_sent && cp
-                                            && info.extraShare
-                                            && info.mnListDiffAtHMinus4C) {
-                                            const uint256 loc =
-                                                info.mnListDiffAtHMinus4C->blockHash;
-                                            const std::string peer =
-                                                cp->primary_peer_key();
-                                            if (!peer.empty()
-                                                && cp->send_getheaders_to(
-                                                       peer, 70230, {loc},
-                                                       sseed->anchor_hash)) {
-                                                sseed->backfill_sent = true;
-                                                LOG_INFO << "[MN-DIFF-DB] pre-anchor"
-                                                    " header BACKFILL issued:"
-                                                    " getheaders locator=h-4C "
-                                                    << loc.GetHex().substr(0, 16)
-                                                    << " stop=anchor "
-                                                    << sseed->anchor_hash.GetHex()
-                                                           .substr(0, 16)
-                                                    << " — installs the h-C/2C/3C"
-                                                       " work-block headers leg (b)"
-                                                       " needs; getqrinfo retries"
-                                                       " once the span lands.";
-                                            }
-                                        } else if (!info.extraShare
-                                                   || !info.mnListDiffAtHMinus4C) {
-                                            LOG_WARNING << "[MN-DIFF-DB] getqrinfo"
-                                                " reply lacks the h-4C extraShare"
-                                                " leg — cannot seed a locator below"
-                                                " the deepest work block; rotated"
-                                                " bootstrap fails closed"
-                                                " (reward-safe), retry.";
-                                        }
-                                        return;   // headers absent → fail closed
-                                    }
-                                }
-                                dash::coin::MerkleRootOfHashFn mroot =
-                                    [hc](const uint256& b)
-                                        -> std::optional<uint256> {
-                                        if (auto e = hc->get_header(b))
-                                            return e->header.m_merkle_root;
-                                        return std::nullopt;
-                                    };
-                                const v::CSimplifiedMNListDiff* diffs[3] = {
-                                    &info.mnListDiffAtHMinusC,
-                                    &info.mnListDiffAtHMinus2C,
-                                    &info.mnListDiffAtHMinus3C };
-                                const v::CQuorumSnapshot* snaps[3] = {
-                                    &info.quorumSnapshotAtHMinusC,
-                                    &info.quorumSnapshotAtHMinus2C,
-                                    &info.quorumSnapshotAtHMinus3C };
-                                rq::QSnapshotSeed qs;  qs.network = net;
-                                rq::WorkListSeed  wl;  wl.network = net;
-                                wl.llmq_type  = sseed->llmq_type;
-                                wl.cycle_base = sseed->cycle_base;
-                                wl.interval   = sseed->C;
-                                for (size_t i = 0; i < 3; ++i) {
-                                    const uint32_t cyc = sseed->cycle_base
-                                        - static_cast<uint32_t>(i + 1) * sseed->C;
-                                    const uint32_t work_h = cyc - 8u;
-                                    // A qrinfo cycle diff is a FULL list (applied
-                                    // onto empty); a delete means it is not.
-                                    if (!diffs[i]->deletedMNs.empty()) {
-                                        LOG_WARNING << "[MN-DIFF-DB] getqrinfo cycle"
-                                                       " diff " << i << " is not a"
-                                                       " full list (deletes) — rotated"
-                                                       " bootstrap fails closed, retry.";
-                                        return;
-                                    }
-                                    v::CCbTx cbtx;
-                                    auto sml = dash::coin::authenticate_historical_snapshot(
-                                        *diffs[i], work_h, mroot, cbtx, "MN-DIFF-DB-QR");
-                                    if (!sml) {
-                                        LOG_WARNING << "[MN-DIFF-DB] getqrinfo cycle"
-                                                       " diff " << i << " DIP-4 auth"
-                                                       " FAILED at work h=" << work_h
-                                                    << " — rotated bootstrap fails"
-                                                       " closed, retry.";
-                                        return;
-                                    }
-                                    rq::QSnapshotSeedEntry se;
-                                    se.llmq_type  = sseed->llmq_type;
-                                    se.cycle_base = cyc;
-                                    se.snapshot   = *snaps[i];
-                                    qs.entries.push_back(std::move(se));
-                                    rq::WorkListSeedEntry we;
-                                    we.work_height = work_h;
-                                    we.cycle_base  = cyc;
-                                    we.block_hash  = diffs[i]->blockHash;
-                                    if (cbtx.nVersion >= v::CCbTx::VERSION_CLSIG_AND_BALANCE
-                                        && cbtx.has_best_cl_signature()) {
-                                        we.has_cl = true;
-                                        std::memcpy(we.cl_sig.data(),
-                                                    cbtx.bestCLSignature.data(),
-                                                    we.cl_sig.size());
-                                    }
-                                    we.entries.reserve(sml->mnList.size());
-                                    for (const auto& e : sml->mnList) {
-                                        rq::QuorumMnEntry qe;
-                                        qe.proTxHash      = e.proRegTxHash;
-                                        qe.confirmedHash  = e.confirmedHash;
-                                        qe.is_valid       = e.isValid;
-                                        qe.n_type         = e.nType;
-                                        qe.has_collateral = false;
-                                        we.entries.push_back(std::move(qe));
-                                    }
-                                    wl.works.push_back(std::move(we));
-                                }
-                                qs.ok = true;  wl.ok = true;
-                                std::string e1, e2;
-                                const bool ok1 = qbr->seed_snapshots(qs, anchor_h, e1);
-                                const bool ok2 = qbr->seed_work_lists(wl, anchor_h, e2);
-                                if (!ok1 || !ok2) {
-                                    LOG_ERROR << "[MN-DIFF-DB] getqrinfo rotated"
-                                                 " bootstrap seed REJECTED (snapshots: "
-                                              << (ok1 ? "ok" : e1) << "; work-lists: "
-                                              << (ok2 ? "ok" : e2) << ") — store engine"
-                                                 " stays without the straddle snapshots;"
-                                                 " callers fall through (reward-safe).";
-                                    return;
-                                }
-                                sseed->landed = true;
-                                LOG_INFO << "[MN-DIFF-DB] getqrinfo rotated bootstrap"
-                                            " SEEDED: " << qs.entries.size()
-                                         << " pre-anchor quarter snapshots + "
-                                         << wl.works.size() << " work-lists for cycle"
-                                            " base h=" << sseed->cycle_base << " (type "
-                                         << int(sseed->llmq_type) << "); cycle "
-                                         << sseed->cycle_base << " is now derivable —"
-                                            " fold_qfcommit past the anchor resolves its"
-                                            " member set and the store extends toward"
-                                            " tip.";
-                                // ── ASSEMBLE + KEY the straddle cycle NOW ────
-                                // The seed made the cycle DERIVABLE (snapshots +
-                                // work-lists present); this drives dashd's
-                                // ComputeQuorumMembersByQuarterRotation over them
-                                // (the engine's compute_rotation_cycle, verbatim)
-                                // and registers the ordered member set keyed by
-                                // (llmqType, cycle_base+quorumIndex) — the exact
-                                // key fold_qfcommit's m_members_fn(type,quorumHash)
-                                // resolves a commitment quorumHash to. Done BEFORE
-                                // draining the held blocks so the qfcommit at
-                                // cycle_base+mining_window_start (the height the
-                                // store used to cap at) resolves its member set
-                                // and the fold folds THROUGH toward tip.
-                                {
-                                    auto dr = qbr->derive_members_for_cycle(
-                                        sseed->llmq_type, sseed->cycle_base);
-                                    if (dr.ok)
-                                        LOG_INFO << "[MN-DIFF-DB] straddle cycle"
-                                                    " base h=" << sseed->cycle_base
-                                                 << " (type "
-                                                 << int(sseed->llmq_type)
-                                                 << ") rotated member sets"
-                                                    " ASSEMBLED + KEYED: "
-                                                 << dr.member_sets << "/"
-                                                 << dr.expected_sets
-                                                 << " quorumIndex lists (quorum"
-                                                    " size " << dr.quorum_size
-                                                 << ") — fold_qfcommit resolves"
-                                                    " past the anchor.";
-                                    else
-                                        LOG_WARNING << "[MN-DIFF-DB] straddle cycle"
-                                                       " base h="
-                                                    << sseed->cycle_base
-                                                    << " (type "
-                                                    << int(sseed->llmq_type)
-                                                    << ") member assembly"
-                                                       " INCOMPLETE ("
-                                                    << dr.member_sets << "/"
-                                                    << dr.expected_sets << "): "
-                                                    << dr.skip_reason
-                                                    << " — store will cap at the"
-                                                       " cycle's first punishing"
-                                                       " qfcommit; callers fall"
-                                                       " through (reward-safe).";
-                                }
-                                if (!sseed->hold.empty()) {
-                                    for (auto& pr : sseed->hold)
-                                        (*feed)(pr.second, pr.first);
-                                    sseed->hold.clear();
-                                }
-                            });
+                        // Retries (qrinfo / getmnlistd / getheaders / refetch)
+                        // need a clock between tip changes.
+                        pose_oracle_timer =
+                            std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+                        pose_oracle_timer->start(5, [po]() { po->on_tick(); });
+                        LOG_INFO << "[POSE-ORACLE] armed: anchor h=" << ckpt.height
+                                 << ", snapshot " << pcfg.snapshot_path
+                                 << " (resumed when on our header chain)";
                     }
-
-                    // THE WRITE FEED: the SAME shared drive as the hold-buffer
-                    // drain (feed), wrapped by the rotated-quorum ORDERING GATE.
-                    // getqrinfo(B0) is a P2P round-trip that races the parallel
-                    // fold advancing from the anchor; a straddle block folded
-                    // BEFORE its snapshots are seeded fails closed and POISONS
-                    // the engine. So: issue the fetch once a body-serving peer is
-                    // certainly up, HOLD straddle blocks until the seed lands
-                    // (then drain them in order), and — reward-safe fallback — if
-                    // the reply never arrives within a bounded hold, cap the store
-                    // below the straddle and let callers fall through unchanged
-                    // rather than poison.
-                    mn_ckpt_lane->set_on_block_applied(
-                        [sseed, feed, cp = coin_p2p.get(),
-                         hc = header_chain.get()](
-                            const dash::coin::BlockType& blk, uint32_t h) {
-                            // Lazy one-shot getqrinfo(B0): fire on the first folded
-                            // block, when headers are synced and a body-serving
-                            // peer exists.
-                            if (sseed->armed && !sseed->sent) {
-                                if (auto he = hc->get_header_by_height(
-                                        sseed->cycle_base)) {
-                                    sseed->cycle_base_hash = he->hash;
-                                    // extra=true: the reply must carry the h-4C
-                                    // leg, whose blockHash seeds a getheaders
-                                    // locator BELOW the deepest work block so the
-                                    // pre-anchor backfill span includes h-3C.
-                                    if (cp) cp->send_getqrinfo(
-                                        {}, he->hash, /*extra=*/true);
-                                    sseed->sent        = true;
-                                    sseed->last_send_h = h;
-                                    LOG_INFO << "[MN-DIFF-DB] getqrinfo issued for"
-                                                " straddling cycle base h="
-                                             << sseed->cycle_base
-                                             << " — bootstrap the store engine's"
-                                                " rotated member derivation across"
-                                                " the anchor.";
-                                }
-                            }
-                            // Seed landed while blocks were held -> drain first.
-                            if (sseed->landed && !sseed->hold.empty()) {
-                                for (auto& pr : sseed->hold)
-                                    (*feed)(pr.second, pr.first);
-                                sseed->hold.clear();
-                            }
-                            // Hold blocks that would ask the resolver for the
-                            // straddling cycle before its snapshots are seeded.
-                            if (sseed->armed && !sseed->landed
-                                && h >= sseed->first_need_h) {
-                                if (sseed->exhausted) return;   // gave up: never fold unseeded
-                                constexpr size_t kHoldCap = 2000;
-                                if (sseed->hold.size() < kHoldCap) {
-                                    sseed->hold.emplace_back(h, blk);
-                                    if (sseed->sent
-                                        && h >= sseed->last_send_h + 24u) {
-                                        if (auto he = hc->get_header_by_height(
-                                                sseed->cycle_base)) {
-                                            if (cp) cp->send_getqrinfo(
-                                                {}, he->hash, /*extra=*/true);
-                                            sseed->last_send_h = h;
-                                        }
-                                    }
-                                } else {
-                                    sseed->exhausted = true;
-                                    sseed->hold.clear();
-                                    LOG_WARNING
-                                        << "[MN-DIFF-DB] getqrinfo straddle seed did"
-                                           " not arrive before the hold cap at h="
-                                        << h << "; store caps below the straddling"
-                                           " cycle and callers fall through to the"
-                                           " network path (reward-safe, no bad mint).";
-                                }
-                                return;   // do not fold a straddle block unseeded
-                            }
-                            (*feed)(blk, h);
-                        });
 
                     // ── DASHD-CUT: self-derived MN-set checkpoint DUMP off the
                     // MN-CKPT BRIDGE (task #154, the #1 dashd-cut pacing item).
@@ -9372,8 +10681,20 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 }
                 dash::coin::replay::FoldConfig fcfg;
                 fcfg.enabled = true;   // W1 feature flag, explicit opt-in
+                if (dash::SharechainConfig::is_testnet)   // testnet heights incl. Dash Core v24 (1,578,000)
+                    fcfg.gates = dash::coin::replay::FoldGates::testnet();
+                else
+                    fcfg.gates.v24_earliest =
+                        dash::coin::v24_earliest_unmeasured_activation(dash::coin::DashNetwork::MAINNET);
+                fcfg.gates.v20_height = dash::coin::dash_deployment_params(
+                    dash::SharechainConfig::is_testnet ? dash::coin::DashNetwork::TESTNET
+                                                       : dash::coin::DashNetwork::MAINNET).v20_height;
                 replay_fold_engine =
                     std::make_unique<rp::DmlFoldEngine>(fcfg);
+                if (v24_wire)
+                    v24_wire->add_sink([&replay_fold_engine](uint32_t h) {
+                        if (replay_fold_engine) replay_fold_engine->set_v24_height(h);
+                    });
                 const std::string serr =
                     rp::seed_engine_from_prestate(*replay_fold_engine, ps);
                 if (!serr.empty()) {
@@ -9384,6 +10705,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 replay_fold_consumer =
                     std::make_unique<rp::FoldReplayConsumer>(
                         *replay_fold_engine);
+                dml_lanes->replay.store(replay_fold_consumer.get(),
+                                        std::memory_order_release);
                 replay_consumer = replay_fold_consumer.get();
                 std::cout << "[run] W5 REPLAY FOLD ARMED: anchor h="
                           << ps.height << " mns=" << replay_fold_engine->size()
@@ -10084,9 +11407,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     return ln->on_headers(key, b);
                 });
             coin_p2p->set_block_body_filter(
-                [ln = replay_lane.get()](const uint256& h,
-                                         const dash::coin::BlockType& blk) {
-                    return ln->on_block_body(h, blk);
+                [ln = replay_lane.get(), ehf = ehf_rescan.get(), cpl = cp_lane.get()](
+                    const uint256& h, const dash::coin::BlockType& blk) {
+                    // The EHF rescan and the credit-pool seed only claim
+                    // bodies they asked for.
+                    if (ln->on_block_body(h, blk)) return true;
+                    const bool a = ehf && ehf->on_body(h, blk);
+                    const bool b = cpl && cpl->on_body(h, blk);
+                    return a || b;
                 });
             coin_p2p->set_on_block_notfound(
                 [ln = replay_lane.get()](const uint256& h) {
@@ -10666,12 +11994,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 h.SetHex(hash_hex);
 
                 // Recorded mint height for this hash (authoritative for orphans).
+                // Height 0 is "unknown" -- a stale-job row recorded before the
+                // work source read the job's own height -- never a block we
+                // could have mined; asking which block won height 0 left such
+                // a row pending forever. Fall through to the header chain.
                 uint32_t found_height = 0;
                 bool have_height = false;
+                int64_t found_ts = 0;
                 for (const auto& b : mi->get_found_blocks()) {
                     if (b.hash == hash_hex) {
                         found_height = static_cast<uint32_t>(b.height);
-                        have_height = true;
+                        have_height = found_height != 0;
+                        found_ts = static_cast<int64_t>(b.ts);
                         break;
                     }
                 }
@@ -10694,8 +12028,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return dash::coin::block_confirm::resolve_status(
                             winner_at, hc->height(), h, found_height);
                     }
-                    // header chain present but height unknown → still pending
-                    return 0;
+                    // Height unknown AND the header chain does not hold the
+                    // hash (not even on a side branch). If the chain spans the
+                    // found time with a margin on both sides, a block that had
+                    // been on the best chain in that window would be indexed:
+                    // orphaned. Otherwise pending (chain rooted later / not
+                    // far enough yet). Used to stay pending forever.
+                    return dash::coin::block_confirm::resolve_unknown_height(
+                        [hc](uint32_t hh) -> std::optional<int64_t> {
+                            if (auto e = hc->get_header_by_height(hh))
+                                return static_cast<int64_t>(e->header.m_timestamp);
+                            return std::nullopt;
+                        },
+                        hc->height(), found_ts);
                 }
 
                 // Fallback arm (no embedded chain): dashd getblockheader.
@@ -10747,6 +12092,20 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             };
             // One-shot backfill of rows restored from persistence.
             cache_mi->backfill_block_fields(diff_lookup, ts_lookup);
+            // A row restored at height 0 (a stale-job block recorded before
+            // the work source read the job's own height) takes its height from
+            // the header chain when the chain holds that header; the re-verify
+            // pass below then resolves it at that height.
+            auto height_lookup = [hc](const std::string& block_hash_hex) -> uint64_t {
+                uint256 h;
+                h.SetHex(block_hash_hex);
+                auto e = hc->get_header(h);
+                return e ? static_cast<uint64_t>(e->height) : 0;
+            };
+            cache_mi->backfill_found_block_heights(height_lookup);
+            // Kept for a row recorded at height 0 after this backfill: it
+            // learns its height when its block confirms.
+            cache_mi->set_block_height_lookup(height_lookup);
             // Retain the same lookups so the record + confirm paths can fill a
             // missing network_difficulty for blocks won AFTER this backfill runs
             // (sharechain-replay / relay wins recorded seconds into boot), whose
@@ -10819,13 +12178,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         *diag_tick = [diag_timer, diag_tick, ticks, diag_mi, embed_shape,
                       embed_since, embed_last, &node_coin_state, &maintainer,
-                      &header_chain, &mn_ckpt_lane](
+                      dml_lanes, &utxo_lane,
+                      &header_chain, &mn_ckpt_lane, &coin_p2p,
+                      ws_ri = work_source.get(), &stratum_server](
                          const boost::system::error_code& ec) {
             if (ec) return;   // cancelled at shutdown
             ++*ticks;
 
             // ── 1. LANE WATCHDOG (every tick) ───────────────────────────
             if (mn_ckpt_lane) mn_ckpt_lane->watchdog_tick();
+
+            // ── 1b. READY-IDLE (F4, every tick): the arm would serve but no
+            // miner is connected, so nothing sources a template to close the
+            // decline segment — close it here, so the rollup charges the cause
+            // its own time and not the miners' absence.
+            if (ws_ri && stratum_server
+                && stratum_server->get_session_count() == 0
+                && node_coin_state.describe_decline().viable)
+                ws_ri->note_ready_idle(
+                    header_chain ? header_chain->height() + 1 : 0);
 
             // ── 2. EMBED-STATUS (every 2nd tick = 60 s) ─────────────────
             if ((*ticks % 2) == 0) {
@@ -10847,7 +12218,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                       << (node_coin_state.have_sml() ? 1 : 0) << '|'
                       << (node_coin_state.mn_needs_reseed() ? 1 : 0) << '|'
                       << (node_coin_state.tip_body_pending_dbg() ? 1 : 0) << '|'
-                      << (mn_ckpt_lane ? mn_ckpt_lane->state_name() : "none");
+                      << (mn_ckpt_lane ? mn_ckpt_lane->state_name() : "none")
+                      // S2: the full set's state is part of the shape (a
+                      // withhold is a shape change); its best height is not.
+                      << '|' << (utxo_lane.full() ? utxo_lane.full_status().state
+                                                  : std::string(utxo_lane.live() ? "accrual" : "off"));
                 const int64_t now = ddiag::steady_now_ms();
                 const bool changed = shape.str() != *embed_shape;
                 // 5-minute heartbeat: an UNCHANGED state must still prove it is
@@ -10880,6 +12255,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                       : std::string("n/a"))
                         << " reseed_latch="
                         << (node_coin_state.mn_needs_reseed() ? 1 : 0)
+                        << " " << dash::coin::utxo_status_line(utxo_lane)
                         // Body-first transient (landed on master after this
                         // branch point): a known-newer header tip whose block
                         // body / tip-targeted cbTx has not been parsed yet. It
@@ -10907,6 +12283,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << " bridge_wait="
                         << (mn_ckpt_lane ? mn_ckpt_lane->waiting_for()
                                          : std::string("n/a"))
+                        // DML fold lanes: blocks refused with the fold state
+                        // unchanged (PoSe oracle / W5 replay consumer). Not a
+                        // divergence, but a count that keeps climbing means a
+                        // lane is stuck behind a block it will never fold.
+                        << " dml_refused_unchanged="
+                        << dml_lanes->oracle_refused_unchanged() << "/"
+                        << dml_lanes->replay_refused_unchanged()
                         << " hdr_tip=" << (header_chain ? header_chain->height() : 0)
                         // E-SUPERBLOCK govsync store status (grep-provable on the
                         // observe-only soak): triggers held / weighted funding
@@ -10928,8 +12311,46 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << (maintainer
                                 ? (maintainer->gov_sync_complete() ? 1 : 0)
                                 : 0)
+                        // Governance stream volume (R5 quiescence inputs) and
+                        // the C2/C3 held-aside state: objects/votes received,
+                        // triggers rejected for a bad masternode signature,
+                        // records blocking a verdict (unparsed / pending /
+                        // store-full / orphan-YES parents), signatures not yet
+                        // checkable, orphan votes buffered.
+                        << " gov_objects="
+                        << (maintainer ? maintainer->gov_sync_status().object_count() : 0)
+                        << " gov_votes="
+                        << (maintainer ? maintainer->gov_sync_status().vote_count() : 0)
+                        << " gov_trig_rejected="
+                        << (maintainer ? maintainer->gov_triggers_rejected() : 0)
+                        << " gov_outstanding="
+                        << (maintainer ? maintainer->gov_store().outstanding_count() : 0)
+                        << " gov_pending="
+                        << (maintainer ? maintainer->gov_pending_objects() : 0)
+                        << " gov_unverif_votes="
+                        << (maintainer ? maintainer->gov_unverifiable_votes() : 0)
+                        << " gov_orphan_votes="
+                        << (maintainer ? maintainer->gov_orphan_votes() : 0)
+                        << " gov_latch="
+                        << (maintainer ? (maintainer->gov_desync_latched() ? 1 : 0) : 0)
                         << " trigger=" << (changed ? "shape-change" : "heartbeat")
                         << " suppressed=" << *embed_since;
+                    // Governance ingest companion line (same cadence): what
+                    // the peers announced and what we pulled, plus the
+                    // superblock verdict reason for the next height when it is
+                    // a superblock height (grep-provable on the soak).
+                    if (coin_p2p)
+                        LOG_INFO << coin_p2p->gov_ingest_status()
+                                 << " vote_resync_skipped="
+                                 << coin_p2p->govsync_votes_skipped()
+                                 << " not_triggered_served_h="
+                                 << (maintainer
+                                         ? maintainer->gov_not_triggered_served_height()
+                                         : 0u)
+                                 << " latch_reason="
+                                 << (maintainer && maintainer->gov_desync_latched()
+                                         ? maintainer->gov_desync_reason()
+                                         : std::string("none"));
                     *embed_shape = shape.str();
                     *embed_last  = now;
                     *embed_since = 0;
@@ -10974,10 +12395,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     auto mn_service_tick =
         std::make_shared<std::function<void(const boost::system::error_code&)>>();
     *mn_service_tick =
-        [&mn_service_timer, mn_service_tick, &mn_ckpt_lane](
+        [&mn_service_timer, mn_service_tick, &mn_ckpt_lane, &payee_feeder,
+         &ehf_rescan, &ehf_tracker, &ehf_path, &cp_lane](
             const boost::system::error_code& ec) {
             if (ec) return;   // cancelled at shutdown
             if (mn_ckpt_lane) mn_ckpt_lane->service_tick();
+            // Ordered connect: first asks after the inv grace, re-asks every
+            // 10 s, until the payee cursor reaches the header tip.
+            payee_feeder.tick();
+            // Dash Core v24: EHF cold-start rescan from the anchor (fetch
+            // only below the live floor), and persist what it found.
+            if (ehf_rescan) {
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                ehf_rescan->tick(now_ms);
+                // Credit-pool follower: arm, seed below the live floor, and
+                // mark complete at the header tip.
+                if (cp_lane) cp_lane->tick(now_ms);
+            }
+            if (ehf_tracker && ehf_tracker->dirty() && !ehf_tracker->save(ehf_path))
+                LOG_WARNING << "[DASH-V24] could not persist " << ehf_path;
             mn_service_timer.expires_after(std::chrono::seconds(3));
             mn_service_timer.async_wait(*mn_service_tick);
         };
@@ -11015,6 +12452,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // to a serve decision, an arm flip, or a template byte. A false positive
     // costs a page; a blocking detector's false positive would cost 26 rigs an
     // outage, which is strictly worse than the failure it guards.
+    //
+    // The serve-silence condition (D3) also PAGES when an alert-relay origin
+    // is armed: the alert tick reads the same last_served_at_ms() datum and
+    // sends WORK_STALLED / WORK_RESUMED (impl/dash/alert_detector.hpp, NODE
+    // LEVEL). It does not depend on this sentinel or its kill switch.
     //
     // HEIGHT SOURCE — a deliberate deviation from the approved plan, stated
     // plainly. The plan called for `dashd getblockcount` on the sentinel's own
@@ -11229,10 +12671,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     if (replay_timer) replay_timer->stop();
     if (replay_lane) replay_lane->flush();
 
+    // PoSe oracle: write the folded state so the next start RESUMES here
+    // instead of re-folding from the last periodic snapshot.
+    if (pose_oracle_timer) pose_oracle_timer->stop();
+    if (pose_oracle && pose_oracle->persist_now())
+        LOG_INFO << "[POSE-ORACLE] snapshot written at shutdown: "
+                 << pose_oracle->status_line();
+
     // Save stats on shutdown (main_ltc.cpp:7457 parity): flush the final
     // stat_log so the last window survives the restart. mi still valid here —
     // run() has returned but web_server/mining-interface teardown is below.
     if (web_server) web_server->get_mining_interface()->save_stat_log();
+
+    // Deferred mint: run() has returned (ioc stopped), so nothing is minted
+    // from the queue any more — a share stored now could never be broadcast.
+    // Count and log what is left; drop the node's drain hook.
+    p2p_node.set_deferred_mint_drain(nullptr);
+    if (const size_t left = deferred_minter->shutdown())
+        LOG_WARNING << "[MINT-DEFER] shutdown: " << left
+                    << " queued solve(s) not minted (counted as 'shutdown')";
 
     // Stop the ZMQ hashblock subscriber (joins its thread) BEFORE the stratum
     // acceptor + work source it refreshes are torn down. Its callback only posts
@@ -11427,6 +12884,17 @@ int run_mine_block(bool testnet, const std::string& rpc_endpoint,
 
 int main(int argc, char** argv)
 {
+    // One BLS mode per binary (vendor/bls_mode_guard.hpp): a translation unit
+    // compiled without C2POOL_DASH_BLS beside one compiled with it would leave
+    // the linker free to keep a fail-closed stub of the provider-tx checks.
+    if (dash::coin::vendor::bls_mode_mixed()) {
+        std::cerr << "[init] FATAL: this c2pool-dash binary mixes BLS-backend and BLS-stub translation units"
+                     " (C2POOL_DASH_BLS differs between them); rebuild it from one configuration\n";
+        return 1;
+    }
+    std::cout << "[init] BLS backend: "
+              << ((dash::coin::vendor::bls_modes() & dash::coin::vendor::kBlsModeBackend) ? "dashbls" : "none (stub)")
+              << "\n";
     // Interim hardening fix #4: raise RLIMIT_NOFILE to 65536 at startup
     // (one fd per stratum/miner session + RPC + sharechain P2P; distro-default
     // 1024 starves the accept loop). Report the effective soft limit.
@@ -11443,16 +12911,16 @@ int main(int argc, char** argv)
     // SHA-NI where the CPU has it) before any hashing runs. The DASH daemonless
     // replay fold recomputes the full merkleRootMNList / merkleRootQuorums every
     // block as its reward-safety self-check, and that recompute was ~70% scalar
-    // SHA256 (single-thread CPU bound). SHA256AutoDetect() probes CPUID and
-    // installs the fastest transform the running CPU proves correct; the fold's
+    // SHA256 (single-thread CPU bound). core::init_sha256() (the helper every
+    // node binary calls) probes CPUID, installs the fastest transform, runs
+    // SHA256SelfTest() (in every build) and puts the scalar transform back if
+    // it fails; C2POOL_SHA256=standard forces the scalar one. The fold's
     // committed-root byte-compare stays the authority, so a wrong primitive can
     // only fail closed, never mis-fold. Byte-identical output by construction.
     {
-        const std::string sha_backend = SHA256AutoDetect();
-        std::cout << "[init] SHA256 backend: " << sha_backend << "\n";
-        // Release defines NDEBUG, which turns AutoDetect's internal
-        // assert(SelfTest()) into a no-op -- so run an explicit KAT here that
-        // survives NDEBUG. SHA256("abc") exercises the single-block transform
+        core::init_sha256(std::cout);
+        // A second, independent KAT on top of the helper's self-test, also
+        // NDEBUG-proof. SHA256("abc") exercises the single-block transform
         // (the fold's leaf + pairwise-merkle hot path); a double-SHA256 of a
         // 64-byte block exercises the CHash256 merkle-node form. A miscompiled
         // transform aborts startup rather than folding a wrong root.
@@ -11540,6 +13008,7 @@ int main(int argc, char** argv)
     bool embedded_superblock = false;
     bool embedded_superblock_off = false;      // --embedded-superblock=false
     bool allow_stub_bls = false;               // --allow-stub-bls (#1671): run a bls=stub build knowingly in a BLS-relying config
+    bool embedded_superblock_unfunded_mainnet = false; // --embedded-superblock-unfunded-mainnet: explicit mainnet NotTriggered opt-in (default OFF)
     bool embedded_govsync = false;             // --embedded-govsync: OBSERVE-ONLY arm of the governance sourcing lane (inv 17/18 pull + store populate); default OFF; does NOT arm serving (that is --embedded-superblock)
     std::string stratum_host = "0.0.0.0";      // --stratum [HOST:]PORT bind interface (default all)
     uint16_t    stratum_port = 0;              // 0 disables the Stratum accept-loop; --stratum sets it
@@ -11610,6 +13079,13 @@ int main(int argc, char** argv)
     // UNCHANGED. Explicit opt-out: --embedded-include-mn-special-txs=false.
     bool embedded_include_mn_special_txs = false;
     bool embedded_include_mn_special_txs_off = false; // --embedded-include-mn-special-txs=false
+    // --embedded-include-v24-provider-txs[=false]: Dash Core v24 provider types
+    // 10-12 (ProDisTx, ProUpShareTx, ProUpSharedRegTx) and v3 (ExtAddr) ProTx
+    // payloads of types 1-4, including shared registrations, ride with the
+    // superset above from v24 activation. Default ON (both postures). The opt-out is
+    // exactly --embedded-include-v24-provider-txs=false; any other value is an
+    // unknown argument and the node refuses to start.
+    bool embedded_include_v24_provider_txs = true;
     // --embedded-creditpool-publish-at-serve-tip: publish the derived credit
     // pool AT THE SERVE TIP rather than at the folded body height (PR-5,
     // dashd GetCreditPool(pindexPrev) parity). MONEY PATH -> default OFF: it
@@ -11667,7 +13143,10 @@ int main(int argc, char** argv)
     // rotation. DEFAULT OFF — the coin client keeps its stall-only rotation,
     // byte-identical to master.
     bool embedded_proactive_rotate = false;
-    std::string bestcl_policy = "freshness";   // --bestcl-policy: freshness (default, conservative proxy) | consensus-exact (dashcore's actual CheckCbTxBestChainlock rule)
+    // --bestcl-policy: consensus-exact (default, dashcore's actual
+    // CheckCbTxBestChainlock rule) | freshness (rollback, the stricter proxy).
+    std::string bestcl_policy =
+        dash::coin::bestcl_policy_name(dash::coin::kDefaultBestClPolicy);
     bool embedded_oracle_shadow = false;       // --embedded-oracle-shadow: per-block dashd cross-check (OBSERVE-only)
     bool embedded_shadow_compare = false;      // --embedded-shadow-compare: serve-vs-dashd template diff (OBSERVE-only, NOT a gate)
     // Serve-staleness sentinel (2026-08-07 dead-height incident): DEFAULT ON.
@@ -11685,7 +13164,7 @@ int main(int argc, char** argv)
     std::string web_host      = "0.0.0.0";     // --web-host bind interface
     uint16_t    web_port      = 8080;          // --web-port / --http-port (0 disables)
     std::string dashboard_dir = "web-static";  // --dashboard-dir static asset root
-    std::string redistribute_mode = "pplns";   // --redistribute pplns|fee|boost|donate
+    std::string redistribute_mode = dash::mint::MintFeePolicy::kDefaultRedistribute;   // --redistribute split|pplns|fee|boost|donate
     std::string coin_zmq_hashblock;             // --coin-zmq-hashblock ENDPOINT (opt-in dashd ZMQ hashblock instant tip-notify, e.g. tcp://127.0.0.1:28332)
     // Operator-supplied miner-facing host for the dashboard Stratum URL.
     // Empty => auto-detect the outbound public IP (current behaviour).
@@ -11715,12 +13194,22 @@ int main(int argc, char** argv)
     std::string embedded_utxo_fold_fees_db;   // --embedded-utxo-fold-fees PATH
     std::string embedded_utxo_fold_expect;    // --embedded-utxo-fold-expect HEX
     for (int i = 1; i < argc; ++i) {
+        // The flags are matched by three consecutive else-if chains, because a
+        // single chain over all of them nests deeper than MSVC allows (C1061,
+        // "blocks nested too deeply"). The first two chains end in
+        // `else flag_matched = false;` and the loop moves on to the next
+        // argument as soon as a chain matched, so every flag is still tried in
+        // the original order and only the last chain's final else rejects an
+        // unknown argument.
+        bool flag_matched = true;
         if (std::strcmp(argv[i], "--version") == 0) {
             // Name the BLS backend on the version line (issue #1671): a stub
             // (BLS-dark) binary is otherwise indistinguishable here, and this is
             // the surface operators and scripts read. bls= is the last token so
             // an inventory can match it with `--version | grep -oE 'bls=[a-z]+'`.
+            // tls= before it: the TLS stratum listener is built in (on) or not.
             std::cout << "c2pool-dash " << C2POOL_VERSION
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
                       << " bls=" << dash::coin::vendor::bls_backend_name() << "\n";
             return 0;
         }
@@ -11741,8 +13230,8 @@ int main(int argc, char** argv)
             payout_pkh_hex = argv[++i];
         else if (std::strcmp(argv[i], "--max-nonce") == 0 && i + 1 < argc)
             max_nonce = std::strtoull(argv[++i], nullptr, 0);
-        else if (std::strcmp(argv[i], "--testnet") == 0 ||
-                 std::strcmp(argv[i], "--regtest") == 0)  testnet = true;
+        else if (std::strcmp(argv[i], "--testnet") == 0)  testnet = true;
+        else if (std::strcmp(argv[i], "--regtest") == 0) { testnet = true; g_regtest = true; }
         else if ((std::strcmp(argv[i], "--coin-rpc") == 0 ||
                   std::strcmp(argv[i], "--coin-daemon") == 0) && i + 1 < argc)
             rpc_endpoint = argv[++i];
@@ -11798,10 +13287,37 @@ int main(int argc, char** argv)
             allow_stub_bls = true;                  // #1671: run bls=stub knowingly (see the refuse-to-start gate before run_node)
         else if (std::strcmp(argv[i], "--embedded-govsync") == 0)
             embedded_govsync = true;
+        else if (std::strcmp(argv[i], "--embedded-superblock-unfunded-mainnet") == 0)
+            embedded_superblock_unfunded_mainnet = true;
         else if (std::strcmp(argv[i], "--embedded-utxo") == 0)
             embedded_utxo = true;
         else if (std::strcmp(argv[i], "--embedded-utxo=false") == 0)
             embedded_utxo_off = true;               // good-citizen opt-out
+        else if ((std::strcmp(argv[i], "--embedded-utxo-snapshot") == 0
+                  || std::strcmp(argv[i], "--utxo-snapshot") == 0) && i + 1 < argc)
+            g_utxo_snapshot.file = argv[++i];       // S2: import a pinned snapshot at start
+        else if (std::strcmp(argv[i], "--embedded-utxo-snapshot-pin") == 0 && i + 1 < argc)
+            g_utxo_snapshot.pin_file = argv[++i];   // S2: pin for a snapshot newer than the built-in one
+        else if (std::strcmp(argv[i], "--embedded-utxo-full=false") == 0)
+            g_utxo_snapshot.full_off = true;        // S2: rollback to the accrual view
+        else if (std::strcmp(argv[i], "--utxo-import") == 0 && i + 1 < argc)
+            g_utxo_snapshot.import_file = argv[++i];  // S2: offline import, exits
+        else if (std::strcmp(argv[i], "--mempool-entry-probe") == 0)
+            g_mempool_entry_probe = true;
+        else if (std::strcmp(argv[i], "--deferred-mint") == 0)
+            g_deferred_mint = true;
+        else if (std::strcmp(argv[i], "--no-deferred-mint") == 0)
+            g_deferred_mint = false;
+        else if (std::strcmp(argv[i], "--frozen-job-cap-mb") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const unsigned long long mb = std::strtoull(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || mb == 0 || mb > 1024ull * 1024ull) {
+                std::cerr << "--frozen-job-cap-mb: expected a number of MiB in [1, 1048576], got '"
+                          << argv[i] << "'\n";
+                return 1;
+            }
+            g_frozen_job_cap_mb = mb;
+        }
         else if (std::strcmp(argv[i], "--explorer") == 0)
             explorer_enabled = true;
         else if (std::strcmp(argv[i], "--no-explorer") == 0)
@@ -11824,10 +13340,16 @@ int main(int argc, char** argv)
             embedded_accrue_asset_unlocks = true; // #143 Variant B (type-9)
         else if (std::strcmp(argv[i], "--embedded-accrue-asset-unlocks=false") == 0)
             embedded_accrue_asset_unlocks_off = true; // good-citizen opt-out
+        else if (std::strcmp(argv[i], "--header-dgw-log-only") == 0)
+            g_header_dgw_log_only = true;   // log a DGW mismatch and accept the header
         else if (std::strcmp(argv[i], "--embedded-include-mn-special-txs") == 0)
             embedded_include_mn_special_txs = true;   // special-tx superset (DIP types 1-4)
         else if (std::strcmp(argv[i], "--embedded-include-mn-special-txs=false") == 0)
             embedded_include_mn_special_txs_off = true; // good-citizen opt-out
+        else if (std::strcmp(argv[i], "--embedded-include-v24-provider-txs") == 0)
+            embedded_include_v24_provider_txs = true;   // v24 types 10-12 + v3 ProTx (the default)
+        else if (std::strcmp(argv[i], "--embedded-include-v24-provider-txs=false") == 0)
+            embedded_include_v24_provider_txs = false;  // opt-out: 10-12 + v3 ProTx held
         else if (std::strcmp(argv[i], "--embedded-mempool-ingest") == 0)
             embedded_mempool_ingest = true;
         else if (std::strcmp(argv[i], "--embedded-mempool-ingest=false") == 0)
@@ -11836,6 +13358,12 @@ int main(int argc, char** argv)
             embedded_null_arm = true;   // #127
         else if (std::strcmp(argv[i], "--embedded-null-arm=false") == 0)
             embedded_null_arm_off = true;  // #127: good-citizen opt-out (daemonless default ON)
+        else
+            flag_matched = false;
+        if (flag_matched) continue;
+
+        // Second chain (see the note at the top of the loop).
+        flag_matched = true;
         // PR-2 FRESH-DATUM RACE (dashd-cut coin-P2P). Race the SINGLE freshest
         // object (the fold snapshot's getmnlistd today) to K distinct-netgroup
         // CanServeBlocks carriers and fold the first valid self-checked reply,
@@ -11843,7 +13371,7 @@ int main(int argc, char** argv)
         // safe: only WHO/HOW-MANY is asked changes; every reply still flows
         // through the identical DIP-4/merkle/payee self-check before it is
         // believed, and exactly one fold is licensed.
-        else if (std::strcmp(argv[i], "--embedded-fresh-datum-race") == 0)
+        if (std::strcmp(argv[i], "--embedded-fresh-datum-race") == 0)
             dash::coin::set_fresh_datum_race_enabled(true);
         else if (std::strcmp(argv[i], "--embedded-fresh-datum-race=false") == 0)
             dash::coin::set_fresh_datum_race_enabled(false);
@@ -11862,6 +13390,14 @@ int main(int argc, char** argv)
             dash::coin::set_embedded_getmnlistd_tracker_enabled(true);
         else if (std::strcmp(argv[i], "--embedded-getmnlistd-tracker=false") == 0)
             dash::coin::set_embedded_getmnlistd_tracker_enabled(false);
+        // #968a --embedded-compact-blocks[=false] (default ON): ask for a new
+        // tip body as getdata(MSG_CMPCT_BLOCK) and rebuild it from the mempool.
+        // =false is the canary kill switch: every body is fetched whole, any
+        // cmpctblock is dropped. Process-wide flag (compact_negotiation.hpp).
+        else if (std::strcmp(argv[i], "--embedded-compact-blocks") == 0)
+            dash::coin::set_embedded_compact_blocks_enabled(true);
+        else if (std::strcmp(argv[i], "--embedded-compact-blocks=false") == 0)
+            dash::coin::set_embedded_compact_blocks_enabled(false);
         else if (std::strcmp(argv[i], "--embedded-asn-diversity") == 0)
             embedded_asn_diversity = true;   // PR-4: require racing set to span >=2 ASNs
         else if (std::strcmp(argv[i], "--embedded-asn-diversity=false") == 0)
@@ -11872,6 +13408,8 @@ int main(int argc, char** argv)
             embedded_fold_live_expect = argv[++i];  // PR-C1: store hash_serialized_2 verify (D)
         else if (std::strcmp(argv[i], "--embedded-fold-checkscripts") == 0)
             embedded_fold_checkscripts = true;  // PR-C4: consensus-exact input-script check on the served template
+        else if (std::strcmp(argv[i], "--embedded-fold-checkscripts=false") == 0)
+            g_embedded_fold_checkscripts_off = true;  // S3a opt-out (the check defaults ON with a view)
         else if (std::strcmp(argv[i], "--embedded-ingest-isdlock") == 0)
             embedded_ingest_isdlock = true;   // G4 conflict-tx-lock feed
         else if (std::strcmp(argv[i], "--embedded-ingest-isdlock=false") == 0)
@@ -11893,6 +13431,18 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i],
                              "--embedded-creditpool-publish-at-serve-tip") == 0)
             embedded_creditpool_publish_at_serve_tip = true;
+        else if (std::strcmp(argv[i], "--dash-v24-activation-height") == 0 && i + 1 < argc) {
+            // Validated against the network in run_node (window boundary).
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(argv[++i], &end, 10);
+            if (!end || *end != '\0' || v == 0 || v > 0xffffffffull) {
+                std::cerr << "--dash-v24-activation-height: not a height: " << argv[i] << "\n";
+                return 1;
+            }
+            g_v24_activation_pin = static_cast<uint32_t>(v);
+        }
+        else if (std::strcmp(argv[i], "--embedded-credit-pool-seed") == 0)
+            g_credit_pool_seed = true;   // credit-pool follower seed from the v20 floor
         else if (std::strcmp(argv[i], "--embedded-tx-inject") == 0)
             embedded_tx_inject = true;   // #157: opt-in miner/user tx-injection (default OFF)
         else if (std::strcmp(argv[i], "--embedded-tx-inject-hex") == 0 && i + 1 < argc)
@@ -11944,11 +13494,40 @@ int main(int argc, char** argv)
             if (!parse_alert_relay_int(argv[i], argv[i + 1], g_alert_relay.retry_every)) return 1;
             ++i;
         }
+        else if (std::strcmp(argv[i], "--alert-relay-serve-stall-after") == 0 && i + 1 < argc) {
+            if (!parse_alert_relay_int(argv[i], argv[i + 1], g_alert_relay.serve_stall_after)) return 1;
+            ++i;
+        }
         else if (std::strcmp(argv[i], "--alert-relay-retry-max") == 0 && i + 1 < argc) {
             if (!parse_alert_relay_int(argv[i], argv[i + 1], g_alert_relay.retry_max)) return 1;
             ++i;
         }
-        else if (std::strcmp(argv[i], "--pin-local-tx-hex") == 0 && i + 1 < argc)
+        else if (std::strcmp(argv[i], "--alert-relay-hashrate-min") == 0 && i + 1 < argc) {
+            const auto rate = dash::alert::parse_hashrate(argv[i + 1]);
+            if (!rate) {
+                std::cerr << "error: --alert-relay-hashrate-min expects a hashrate such as 1.35T,"
+                             " 1350G or a plain number of H/s (0 = off), got '" << argv[i + 1] << "'\n";
+                return 1;
+            }
+            g_alert_relay.hashrate_min = *rate;
+            ++i;
+        }
+        else if (std::strcmp(argv[i], "--alert-relay-hashrate-window") == 0 && i + 1 < argc) {
+            if (!parse_alert_relay_int(argv[i], argv[i + 1], g_alert_relay.hashrate_window)) return 1;
+            if (g_alert_relay.hashrate_window < 120 || g_alert_relay.hashrate_window > 86400) {
+                std::cerr << "error: --alert-relay-hashrate-window expects seconds in [120, 86400], got '"
+                          << argv[i + 1] << "'\n";
+                return 1;
+            }
+            ++i;
+        }
+        else
+            flag_matched = false;
+        if (flag_matched) continue;
+
+        // Third chain (see the note at the top of the loop); its final else
+        // rejects an argument no chain matched.
+        if (std::strcmp(argv[i], "--pin-local-tx-hex") == 0 && i + 1 < argc)
             pin_local_tx_hex_path = argv[++i];
         else if (std::strcmp(argv[i], "--pin-splice-xcheck-arm") == 0)
             pin_splice_xcheck_arm = true;
@@ -11964,8 +13543,16 @@ int main(int argc, char** argv)
             replay_utxo_hash = true;
         else if (std::strcmp(argv[i], "--replay-utxo-expect") == 0 && i + 1 < argc)
             replay_utxo_expect = argv[++i];
-        else if (std::strcmp(argv[i], "--bestcl-policy") == 0 && i + 1 < argc)
+        else if (std::strcmp(argv[i], "--bestcl-policy") == 0 && i + 1 < argc) {
             bestcl_policy = argv[++i];
+            // Refuse a value we do not know rather than guess a policy: a
+            // typo must not silently select either gate.
+            if (!dash::coin::parse_bestcl_policy(bestcl_policy)) {
+                std::cerr << "error: --bestcl-policy expects consensus-exact or"
+                             " freshness, got '" << bestcl_policy << "'\n";
+                return 1;
+            }
+        }
         else if (std::strcmp(argv[i], "--coinbase-text") == 0 && i + 1 < argc)
             coinbase_text = argv[++i];
         // Cross-restart cumulative serve-gate accounting (#127 follow-up):
@@ -12092,6 +13679,49 @@ int main(int argc, char** argv)
         }
         else if (std::strcmp(argv[i], "--web-host") == 0 && i + 1 < argc)
             web_host = argv[++i];
+        // --stratum-http[=true|false|auto]: the web API on the stratum port too
+        // (core/stratum_http.hpp).
+        else if (std::strcmp(argv[i], "--stratum-http") == 0
+                 || std::strncmp(argv[i], "--stratum-http=", 15) == 0) {
+            if (!core::parse_stratum_http_flag(argv[i], core::stratum_http_mode_setting())) {
+                std::cout << "c2pool-dash: bad value: " << argv[i]
+                          << " (expected --stratum-http=true, false or auto)\n";
+                return 2;
+            }
+        }
+        // --stratum-http-budget N / --stratum-http-per-ip N (core/stratum_http.hpp).
+        else if (std::strcmp(argv[i], "--stratum-http-budget") == 0 && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().budget)) {
+                std::cout << "c2pool-dash: bad value: --stratum-http-budget " << argv[i] << " (expected a count)\n";
+                return 2;
+            }
+        }
+        else if (std::strcmp(argv[i], "--stratum-http-per-ip") == 0 && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().per_ip)) {
+                std::cout << "c2pool-dash: bad value: --stratum-http-per-ip " << argv[i] << " (expected a count)\n";
+                return 2;
+            }
+        }
+        // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
+        // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
+        // every flag and setting is read (check_stratum_tls_settings).
+        else if (std::strcmp(argv[i], "--stratum-tls") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().bind = argv[++i];
+        else if (std::strcmp(argv[i], "--stratum-tls-cert") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().cert = argv[++i];
+        else if (std::strcmp(argv[i], "--stratum-tls-key") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().key = argv[++i];
+        else if ((std::strcmp(argv[i], "--stratum-tls-rate-per-ip") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-burst-per-ip") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-handshakes") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-handshakes-per-ip") == 0) && i + 1 < argc) {
+            const char* flag = argv[i];
+            std::string err;
+            if (!core::parse_stratum_tls_limit_flag(flag, argv[++i], core::stratum_tls_setting(), err)) {
+                std::cout << "c2pool-dash: " << err << "\n";
+                return 2;
+            }
+        }
         // Miner-facing host override for the dashboard Stratum URL. Both production
         // nodes NAT out through one gateway, so the auto-detected outbound IP
         // is NOT the address miners reach; the operator advertises the real
@@ -12102,6 +13732,13 @@ int main(int argc, char** argv)
             external_ip = argv[++i];
         else if (std::strcmp(argv[i], "--dashboard-dir") == 0 && i + 1 < argc)
             dashboard_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
+            if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
+                std::cout << "c2pool-dash: bad value: --analytics-id " << argv[i]
+                          << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             // --stratum [HOST:]PORT -- bind a Stratum TCP listener for miners.
             // Bare PORT keeps the default 0.0.0.0 bind host (parse_listen SSOT).
@@ -12187,15 +13824,36 @@ int main(int argc, char** argv)
         // file-set keys (present && source==File) are applied; CLI-set keys never
         // become File-sourced (the loader skips tracker keys), so the CLI wins.
         if (rc.file_set("web.port"))        web_port    = static_cast<uint16_t>(rc.get_u16("web.port").value_or(web_port));
+        if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
+            core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
+                                             core::stratum_http_mode_setting());
+        if (rc.file_set("stratum.http_budget"))   // --stratum-http-budget
+            core::apply_stratum_http_count_setting("stratum.http_budget", rc.get_i64("stratum.http_budget"),
+                                                   core::stratum_http_limits_setting().budget);
+        if (rc.file_set("stratum.http_per_ip"))   // --stratum-http-per-ip
+            core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
+                                                   core::stratum_http_limits_setting().per_ip);
+        // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
+        core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);
         if (rc.file_set("web.external_ip")) external_ip = rc.get_string("web.external_ip").value_or(external_ip);
         if (rc.file_set("web.dashboard_dir")) dashboard_dir = rc.get_string("web.dashboard_dir").value_or(dashboard_dir);
+        if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
+            core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
+                                             core::analytics_id_setting());
         if (rc.file_set("daemon_rpc.endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file")) rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("money.redistribute"))       redistribute_mode  = rc.get_string("money.redistribute").value_or(redistribute_mode);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
+        // The v24 provider opt-out from a settings file (the CLI wins): only an
+        // explicit true keeps types 10-12 and v3 ProTx payloads on, any other
+        // value turns them off,
+        // so a file entry is never silently ignored.
+        if (rc.file_set("embedded.include_v24_provider_txs"))
+            embedded_include_v24_provider_txs =
+                rc.get_tri("embedded.include_v24_provider_txs") == cs::TriBool::True;
         // #157 Slice 3: control-plane apply token file. A settings-file value is
         // honored (CLI wins) exactly like the overlays above; because the row is
         // money-class it already passed the money-ack gate to reach here.
@@ -12231,6 +13889,16 @@ int main(int argc, char** argv)
             }
         }
     }
+
+    // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
+    // settings file): a complete set this build supports, whose certificate
+    // and key load; else refused here, before anything starts.
+    if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
+        std::cout << "c2pool-dash: " << *why << "\n";
+        return 2;
+    }
+    if (!want_run && core::stratum_tls_setting().any_set())
+        std::cout << "c2pool-dash: warning: --stratum-tls has no effect without --run (no stratum listener)\n";
 
     // ── FULL-HISTORY REPLAY W3: --replay-utxo-* standalone utility ──────────
     // Runs and EXITS: opens the fold store, names its resume cursor, and with
@@ -12313,6 +13981,59 @@ int main(int argc, char** argv)
     // Both values were validated (and lower-cased) on the merged file+CLI value
     // in the settings block above, before the --dump-resolved-config exit.
     dash::apply_sharechain_identity(named_network, network_id_hex, prefix_hex_cli);
+
+    // S2: --utxo-import FILE[,PART...]. The full set's offline import: the same
+    // pin, checks and records as the import at start, into the directory a
+    // node of this --data-dir / network opens as its full set. It runs and
+    // EXITS, so an operator imports beside the node still serving on the
+    // accrual view and restarts once. A present set is never re-imported; a
+    // directory another process holds is refused by name.
+    if (!g_utxo_snapshot.import_file.empty()) {
+        const std::string net_name = testnet ? "testnet" : "mainnet";
+        const auto chain_params = testnet ? dash::coin::make_dash_chain_params_testnet()
+                                          : dash::coin::make_dash_chain_params_mainnet();
+        const uint32_t min_base = chain_params.fast_start_checkpoint
+                                      ? chain_params.fast_start_checkpoint->height : 0;
+        const auto full_path = (core::filesystem::config_path()
+            / dash::SharechainConfig::data_subdir(testnet) / "utxo_full_leveldb").string();
+        auto probe = dash::coin::open_dash_full_utxo_set(full_path, net_name, min_base);
+        if (probe.ok()) {
+            std::cout << "[UTXO-IMPORT] " << full_path << " already holds a full set (base "
+                      << probe.assumed.base_height << " " << probe.assumed.base_hash.GetHex()
+                      << "); nothing imported\n";
+            return 0;
+        }
+        if (!probe.absent && probe.refusal != dash::coin::utxo_snapshot_refusal::kFullDbEmpty) {
+            std::cout << "[UTXO-IMPORT] REFUSED " << probe.refusal << ": " << probe.detail << "\n";
+            return 1;
+        }
+        probe.db.reset();
+        const auto pin = dash::coin::load_dash_utxo_pin(g_utxo_snapshot.pin_file, net_name);
+        std::vector<std::string> parts;
+        {
+            std::stringstream ps(g_utxo_snapshot.import_file);
+            std::string part;
+            while (std::getline(ps, part, ',')) if (!part.empty()) parts.push_back(part);
+        }
+        dash::coin::DashUtxoImportConfig cfg;
+        cfg.network = net_name;
+        cfg.min_base_height = min_base;
+        cfg.log = [](const std::string& l) { std::cout << l << "\n"; };
+        std::cout << "[UTXO-IMPORT] " << g_utxo_snapshot.import_file << " -> " << full_path
+                  << " against the " << pin.source << " pin\n";
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = dash::coin::import_dash_utxo_snapshot(parts, full_path, pin, cfg);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!res.ok) {
+            std::cout << "[UTXO-IMPORT] REFUSED " << res.refusal << ": " << res.detail << "\n";
+            return 1;
+        }
+        std::cout << "[UTXO-IMPORT] IMPORTED coins=" << res.coins << " base=" << res.best_height << " "
+                  << res.base_blockhash.GetHex() << " muhash=" << res.hashes.muhash.GetHex()
+                  << " in " << static_cast<long>(secs) << " s; the next start of this node opens it"
+                  << " (its base is placed on the header chain before it is used)\n";
+        return 0;
+    }
 
     // D-MINER.7 key exchange helper: create-or-load the alert key (same default
     // path run_node uses, identity-scoped by --testnet / --network-id), print
@@ -12577,7 +14298,9 @@ int main(int argc, char** argv)
                         embedded_utxo_fold_fees_db,    // W5-A fold fee source
                         embedded_utxo_fold_expect,     // W5-A anchor restatement
                         explorer_enabled,             // /api/explorer surface (default ON)
-                        embedded_include_mn_special_txs); // special-tx superset (DIP types 1-4)
+                        embedded_include_mn_special_txs, // special-tx superset (DIP types 1-4)
+                        embedded_superblock_unfunded_mainnet, // explicit mainnet NotTriggered opt-in
+                        embedded_include_v24_provider_txs);   // v24 types 10-12 + v3 ProTx (default ON)
     }
     return run_selftest();
 }

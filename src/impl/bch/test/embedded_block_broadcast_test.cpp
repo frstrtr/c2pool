@@ -69,6 +69,16 @@ int run_share_broadcast_gate_checks();
 // fold-in: its own TU, run from this already-allowlisted executable.
 int run_legacy_addrme_self_probe_checks();
 
+// #1716 part B self-connection ban KATs (self_connection_ban_test.cpp). Same
+// fold-in: its own TU, run from this already-allowlisted executable.
+int run_self_connection_ban_checks();
+
+// v35 CashAddr gentx fix KATs (v35_address_kat_test.cpp, v35_gentx_kat_test.cpp)
+// and the sharechain dialer KAT (pool_dialer_redial_test.cpp). Same fold-in.
+int run_v35_address_kat_checks();
+int run_v35_gentx_kat_checks();
+int run_pool_dialer_redial_checks();
+
 int main() {
     boost::asio::io_context ioc;
     TestConfig config;
@@ -171,6 +181,16 @@ int main() {
 
     // #1716: Legacy/Actual addrme self-probe over a real loopback socket.
     failures += run_legacy_addrme_self_probe_checks();
+
+    // #1716 part B: ban the host behind a self-connection, as canonical does.
+    failures += run_self_connection_ban_checks();
+
+    // v35 share address rule (no decoder registered), real-share gentx, own shares.
+    failures += run_v35_address_kat_checks();
+    failures += run_v35_gentx_kat_checks();
+
+    // Sharechain dialer: connect_failed + pinned addnode redial.
+    failures += run_pool_dialer_redial_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

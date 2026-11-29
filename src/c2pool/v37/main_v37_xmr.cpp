@@ -1115,14 +1115,21 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return nn->index().seed_hash_for_height(b->height + 1);
     };
-    io.verify = [&node_rx](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
-        std::vector<std::uint8_t> bytes;
-        pb::encode_hashing_blob(b, bytes);
-        o2::Hash32 out{};
-        if (!node_rx.randomx_hash(bytes.data(), bytes.size(), 0, seed, out)) return false;
-        unsigned char h[32];
-        std::copy(out.begin(), out.end(), h);
-        return ::xmr::coin::check_hash(h, d);
+    // RandomX on the node's verifier: the hash, or false with the reason it computed none
+    const auto node_hash = [&node_rx](const std::vector<std::uint8_t>& bytes, const pb::Hash32& seed, pb::Hash32& pow,
+                                      std::string& why) {
+        if (node_rx.randomx_hash(bytes.data(), bytes.size(), 0, seed, pow)) return true;
+        if (!node_rx.ready())
+            why = std::string("the node verifier is not ready (") + o2::O2RandomXVerifier::to_string(node_rx.mode()) + ")";
+        else if (!node_rx.seed_resident(seed))
+            why = "the seed " + hex_of(seed).substr(0, 16) + " is not keyed (its cache could not be built)";
+        else
+            why = "the VM gave no hash with the seed " + hex_of(seed).substr(0, 16);
+        return false;
+    };
+    // a hash not computed leaves as RandomxFailure (node-internal), never as a PoW verdict
+    io.verify = [node_hash](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
+        return pb::verify_rx_at_d(node_hash, b, d, seed);
     };
     io.monero_tip = [nn]() -> std::optional<std::uint64_t> {
         const auto t = nn->index().tip();
@@ -1187,9 +1194,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::printf("store: %s empty: position 0 = (pool_id, H + 1 = %llu)\n", store_dir.string().c_str(),
                     static_cast<unsigned long long>(sr.identity.height + 1));
     } else if (lr.fault == pb::StoreFault::None && lr.state) {
+        const std::size_t side_loaded = lr.state->side_loaded, side_skipped = lr.state->side_skipped,
+                          side_aside = lr.state->side_aside;
         node = std::make_unique<pb::PathbNode>(nc, io, std::move(*lr.state), kv.get());
         std::printf("store: %s loaded: best position %llu\n", store_dir.string().c_str(),
                     static_cast<unsigned long long>(node->tree().best().pos));
+        std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
+                    side_loaded, side_skipped, side_aside);
     } else {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
         std::printf("store: %s load failed (fault %u at %llu, check %u): the joiner path\n", store_dir.string().c_str(),
@@ -1229,10 +1240,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::memcpy(out.seed.data(), seed.data(), 32);
             return true;
         };
-        cs.rx = [&node_rx](const std::vector<std::uint8_t>& blob, const ::v37::bytes32& seed, ::v37::bytes32& pow) {
-            o2::Hash32 s{}, out{};
+        // a hash not computed leaves as RandomxFailure (the relay's alarm; the context judged again later)
+        cs.rx = [node_hash](const std::vector<std::uint8_t>& blob, const ::v37::bytes32& seed, ::v37::bytes32& pow) {
+            pb::Hash32 s{}, out{};
             std::memcpy(s.data(), seed.data(), 32);
-            if (!node_rx.randomx_hash(blob.data(), blob.size(), 0, s, out)) return false;
+            pb::rx_hash_or_fail(node_hash, blob, s, out);
             std::memcpy(pow.data(), out.data(), 32);
             return true;
         };
@@ -1279,19 +1291,35 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         f.web.time = unix_now_s();
         f.web.landed = sub::to_string(e.landed);
         f.web.reward_pico = e.reward;
+        std::uint64_t n_rule = 0, f_spend = 0, base = 0, zone = 0;
         if (const std::optional<pb::IssuedJob> j = jobs.network_job(e.template_id, e.extra_nonce)) {
             f.web.tip_hex = hex_of(j->tip);
             f.web.window_root_hex = hex_of(j->window_root);
             f.web.n_outputs = j->n_outputs;
             f.web.reward_pico = j->reward;
+            n_rule = j->n_rule;
+            f_spend = j->f_spend;
+            base = j->base;
+            zone = j->zone;
         }
         f.line = "found h=" + std::to_string(f.web.height) + " id=" + f.web.id_hex + " tip=" + f.web.tip_hex +
                  " window_root=" + f.web.window_root_hex + " n_outputs=" + std::to_string(f.web.n_outputs) +
-                 " R=" + std::to_string(f.web.reward_pico) + " landed=" + f.web.landed;
+                 " R=" + std::to_string(f.web.reward_pico) + " landed=" + f.web.landed + " N=" + std::to_string(n_rule) +
+                 " f_spend=" + std::to_string(f_spend) + " B=" + std::to_string(base) + " Z=" + std::to_string(zone);
         std::lock_guard<std::mutex> lk(found_mtx);
         found_new.push_back(std::move(f));
     };
-    const auto lookup = [&jobs](std::uint32_t tid, std::uint32_t en, sub::BlockCandidate& c) { return jobs.candidate(tid, en, c); };
+    // A Monero block is published only on a parent the native index holds verified and the own-fork guard did not
+    // abandon (a job built before the abandon, or on a parent no longer held, is not published).
+    const pb::GatedCandidateLookup lookup(
+            jobs,
+            [nn](const sub::BlockCandidate& c, std::string* why) {
+                return nn->index().network_parent_publishable(c.prev_id, why);
+            },
+            [&relay_log, &relay_log_mtx](const std::string& l) {
+                std::lock_guard<std::mutex> lk(relay_log_mtx);
+                relay_log.push_back("publish: " + l);
+            });
     std::unique_ptr<sub::LiveBlockSubmitter> submitter;
     std::unique_ptr<sub::LiveSubmitShareSink> live_sink;
     std::unique_ptr<o2::P2pBlockPublisher> publisher;
@@ -1399,7 +1427,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::unique_ptr<mine::CpuMiner> cpu_miner;
     const std::uint32_t mine_en = en_base - 1;
     pb::MinerSlot mine_slot(mine_en);
-    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0;
+    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0, mine_gate_dropped = 0;
     std::string mine_last_error;
     if (cfg.mine_enabled && mine_payee) {
         mine::MinerOptions mo;
@@ -1511,8 +1539,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     bool template_kept = false, fork_fuse = false;
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
     pb::PathbNode::PruneReport last_prune{};
+    std::optional<pb::PathbNode::PruneFloors> floors_now;  // the floors of the last prune step that computed them
     std::uint64_t last_rows_recorded = rows.recorded();
     const auto mono_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
+    const auto wall_ms = []() { return pb::RelayClock::system().wall_ms(); };
     const std::uint64_t t0 = mono_s();
 
     struct NodeView {
@@ -1531,6 +1561,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::PathbNode::SwitchCounts sw{};
         std::uint64_t own_carriers = 0, own_orphaned = 0;
         std::size_t repend_watched = 0;
+        pb::PathbNode::AmountCounts amounts{};
         pb::PathbNode::OpenState open{};
         std::uint64_t open_evaluated = 0;
         pb::PathbNode::Liveness liveness{};
@@ -1556,11 +1587,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const pb::LaneView lv = n.store().view_at(b.id);
             v.leaf_count = lv.ok() ? lv.leaf_count() : 0;
-            v.coinbase_internal = n.alarms().count_of(pb::RowId::R12, pb::Missing::NodeInternal);
+            v.coinbase_internal = pb::coinbase_internal_count(n.alarms());
             v.sw = n.switch_counts();
             v.own_carriers = n.own_carriers();
             v.own_orphaned = n.own_orphaned();
             v.repend_watched = n.repend_watch_size();
+            v.amounts = n.amount_counts();
             // computed once per status period (the status line's); the kept values on the other passes
             const pb::PathbNode::StatusSample& ss = n.status_sample(now_s, cfg.status_every_s);
             v.open = ss.open;
@@ -1605,6 +1637,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             last_prune_s = now;
             last_prune = relay->with_node([&](pb::PathbNode& n) { return n.prune(now); });
             if (last_prune.written) ++prunes;
+            if (last_prune.floors_set) floors_now = last_prune.floors;
         }
 
         // 2. the best tip and hold()
@@ -1668,11 +1701,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
         }
 
-        {  // a store not caught up building templates while a peer claims more work no verified header shows
+        {  // a store not caught up building templates while a peer's HELLO tip is not held and no verified header wins
             const bool uc = relay->with_node([](pb::PathbNode& n) { return n.unverified_claims(); });
             if (uc != last_unverified_claims) {
                 last_unverified_claims = uc;
-                if (uc) std::printf("catch-up: peers claim more work; no verified header wins: templates continue\n");
+                if (uc) std::printf("catch-up: a peer's tip is not held; no verified header wins: templates continue\n");
             }
         }
         if (tstatus != last_tstatus || tstatus_why != last_tstatus_why) {
@@ -1702,9 +1735,41 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // 5. --mine (W-E5b): the miner's job is PathbNode::make_job for its own session
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (cpu_miner) {
+            const auto on_hit = [&](const mine::MinerHit& h) {
+                if (h.network) {
+                    ++mine_blocks;
+                    sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
+                }
+                if (h.share || h.network) {
+                    ++mine_hits;
+                    strat::AcceptedShare acc;
+                    acc.template_id = h.template_id;
+                    acc.extra_nonce = h.extra_nonce;
+                    acc.nonce = h.nonce;
+                    acc.pow_hash = h.pow_hash;
+                    acc.achieved_target = h.achieved_target;
+                    acc.height = h.height;
+                    acc.is_network_block = h.network;
+                    acc.worker = "cpu-miner";
+                    acc.address = cfg.payout_address;
+                    sink.on_accepted_share(acc);
+                }
+            };
+            if (mine_slot.withdraw_due(jobs)) {  // the template is withdrawn: no job is current for the miner
+                const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, gate_closed, on_hit);
+                mine_gate_dropped += w.dropped;
+                std::printf("  [cpu-miner] job withdrawn: no template (%s); queued hits: %zu submitted (%zu Monero "
+                            "blocks), %zu dropped (lane gate closed)\n",
+                            template_status_name(tstatus), w.submitted, w.network, w.dropped);
+            }
             if (gate_closed) {
                 mine::MinerHit dropped;
-                while (cpu_miner->pop_hit(dropped)) {}
+                std::size_t n = 0;
+                while (cpu_miner->pop_hit(dropped)) ++n;
+                if (n != 0) {
+                    mine_gate_dropped += n;
+                    std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", n);
+                }
             } else {
                 if (const std::optional<strat::TemplateJob> mt = mine_slot.next(jobs)) {
                     const strat::TemplateJob& tj = *mt;
@@ -1733,27 +1798,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 if (const std::optional<std::string> skip = mine_slot.settle())
                     std::printf("  [cpu-miner] %s\n", skip->c_str());
                 mine::MinerHit h;
-                while (cpu_miner->pop_hit(h)) {
-                    if (h.network) {
-                        ++mine_blocks;
-                        sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
-                    }
-                    if (h.share || h.network) {
-                        ++mine_hits;
-                        strat::AcceptedShare acc;
-                        acc.template_id = h.template_id;
-                        acc.extra_nonce = h.extra_nonce;
-                        acc.nonce = h.nonce;
-                        acc.pow_hash = h.pow_hash;
-                        acc.achieved_target = h.achieved_target;
-                        acc.height = h.height;
-                        acc.is_network_block = h.network;
-                        acc.worker = "cpu-miner";
-                        acc.address = cfg.payout_address;
-                        sink.on_accepted_share(acc);
-                    }
-                }
+                while (cpu_miner->pop_hit(h)) on_hit(h);
             }
+            cpu_miner->install_ready();
+            for (const std::string& l : cpu_miner->take_events()) std::printf("  [cpu-miner] %s\n", l.c_str());
         }
 #endif
 
@@ -1780,6 +1828,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 while (found_web.size() > 64) found_web.pop_back();
             }
         }
+        std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
             std::string w;
@@ -1789,6 +1838,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (cfg.status_every_s != 0 && now >= last_status_s + cfg.status_every_s) {
             last_status_s = now;
             const auto tipm = nn->index().tip();
+            const std::uint64_t status_t_ms = wall_ms();
             std::printf("status: up=%llus monero=%llu best pos=%llu id=%s cum_work=%s epoch=%u H_hold=%llu "
                         "window_root=%s mmr_root=%s leaves=%llu pending=%zu deferred=%zu re-pended(last switch)=%llu "
                         "lost(last switch)=%llu switches=%llu template=%s%s%s templates=%llu\n",
@@ -1802,20 +1852,29 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.sw.last_repended), static_cast<unsigned long long>(nv.sw.last_lost),
                         static_cast<unsigned long long>(nv.sw.switches), template_status_name(tstatus),
                         tstatus_why.empty() ? "" : " ", tstatus_why.c_str(), static_cast<unsigned long long>(templates));
+            std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
+            std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
                             nv.coinbase_internal ? (" coinbase-internal=" + std::to_string(nv.coinbase_internal)).c_str() : "",
                             nv.hold.hold ? " hold" : "");
             std::printf("  switches: re-pended=%llu carried=%llu sealed-pending=%llu evicted=%llu watched=%zu lost=%llu "
-                        "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu\n",
+                        "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu "
+                        "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu\n",
                         static_cast<unsigned long long>(nv.sw.repended), static_cast<unsigned long long>(nv.sw.carried),
                         static_cast<unsigned long long>(nv.sw.sealed_pending), static_cast<unsigned long long>(nv.sw.evicted),
                         nv.repend_watched, static_cast<unsigned long long>(nv.sw.lost),
                         static_cast<unsigned long long>(nv.sw.joiner_switches),
                         static_cast<unsigned long long>(nv.sw.joiner_lost),
                         static_cast<unsigned long long>(nv.sw.joiner_adopted), static_cast<unsigned long long>(nv.own_carriers),
-                        static_cast<unsigned long long>(nv.own_orphaned));
+                        static_cast<unsigned long long>(nv.own_orphaned),
+                        static_cast<unsigned long long>(nv.sw.carry_bins[0]),
+                        static_cast<unsigned long long>(nv.sw.carry_bins[1]),
+                        static_cast<unsigned long long>(nv.sw.carry_bins[2]),
+                        static_cast<unsigned long long>(nv.sw.carry_bins[3]),
+                        static_cast<unsigned long long>(nv.sw.carry_bins_max),
+                        static_cast<unsigned long long>(nv.sw.repend_skipped));
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));
@@ -1846,7 +1905,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(listener.min_difficulty_effective()), gate_closed ? "closed" : "open");
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
-                std::printf("  %s skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n", cpu_miner->describe().c_str(),
+                std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
+                            cpu_miner->describe().c_str(), static_cast<unsigned long long>(mine_slot.withdrawn()),
+                            static_cast<unsigned long long>(mine_gate_dropped),
                             static_cast<unsigned long long>(mine_slot.skipped()), jobs.sessions_held(),
                             static_cast<unsigned long long>(mine_pushed), static_cast<unsigned long long>(mine_hits),
                             static_cast<unsigned long long>(mine_blocks));
@@ -1857,11 +1918,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(sink.rejected()), static_cast<unsigned long long>(sink.refused()),
                         static_cast<unsigned long long>(sink.stale()), sink.last().c_str());
             if (publisher)
-                std::printf("  publish: relayed=%llu solo_landed=%llu failed=%llu refused=%llu parked=%zu (%s)\n",
+                std::printf("  publish: relayed=%llu solo_landed=%llu failed=%llu refused=%llu parent_refused=%llu parked=%zu (%s)\n",
                             static_cast<unsigned long long>(publisher->relayed()),
                             static_cast<unsigned long long>(publisher->solo_landed()),
                             static_cast<unsigned long long>(publisher->failed()),
-                            static_cast<unsigned long long>(publisher->refused()), publisher->parked(),
+                            static_cast<unsigned long long>(publisher->refused()),
+                            static_cast<unsigned long long>(lookup.refused()), publisher->parked(),
                             publisher->solo_own_index_enabled() ? "SOLO own-index on" : "own-index off");
             if (live_sink)
                 std::printf("  submit: found=%llu unnamed=%llu ok=%llu rejected=%llu refused=%llu last_error=%s\n",
@@ -1949,11 +2011,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                   "=" + std::to_string(vc[row][v]);
                 std::printf("  verdicts:%s\n", vs.empty() ? " none" : vs.c_str());
             }
-            std::printf("  follower: rows=%zu recorded=%llu events extend=%llu reorg=%llu orphan=%llu catching_up=%d prunes=%llu\n",
+            std::printf("  amounts: keys=%llu multi-fee=%llu r-min=%llu r-max=%llu foreign-carried=%llu\n",
+                        static_cast<unsigned long long>(nv.amounts.keys),
+                        static_cast<unsigned long long>(nv.amounts.multi_fee),
+                        static_cast<unsigned long long>(nv.amounts.r_min), static_cast<unsigned long long>(nv.amounts.r_max),
+                        static_cast<unsigned long long>(nv.amounts.foreign_carried));
+            std::printf("  follower: rows=%zu recorded=%llu events extend=%llu reorg=%llu orphan=%llu catching_up=%d prunes=%llu "
+                        "floors-sides=%s floors-bodies=%s\n",
                         rows.size(), static_cast<unsigned long long>(rows.recorded()),
                         static_cast<unsigned long long>(tip_extends), static_cast<unsigned long long>(tip_reorgs),
                         static_cast<unsigned long long>(tip_orphans), chain.catchup_held && chain.catchup_held() ? 1 : 0,
-                        static_cast<unsigned long long>(prunes));
+                        static_cast<unsigned long long>(prunes),
+                        floors_now ? std::to_string(floors_now->sides).c_str() : "-",
+                        floors_now ? std::to_string(floors_now->bodies).c_str() : "-");
+            std::printf("  %s\n", nn->native_sync_line().c_str());
             for (const std::string& l : pb::kept_status_lines(kept_status_values(cfg, *backend, transport.get())))
                 std::printf("%s\n", l.c_str());
             std::fflush(stdout);
@@ -1989,6 +2060,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (cur) {
                 w.pathb.window_root_hex = hex_of(cur->window.window_root);
                 w.pathb.mmr_root_hex = hex_of(cur->window.mmr_root);
+                w.pathb.roots_tip_hex = hex_of(cur->tip);
             }
             w.pathb.leaf_count = nv.leaf_count;
             w.pathb.pending = nv.pending;

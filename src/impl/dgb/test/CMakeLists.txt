@@ -29,7 +29,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # dgb::NodeImpl::handle_version self-nonce arm over a REAL accepted socket
     # on 127.0.0.2 and pins the host ban, banscore^2 escalation and hourly
     # forgiveness. Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp)
+    #
+    # known_txs_evict_wiring_test.cpp (D-DGB.EVICT): m_known_txs stays bounded
+    # at m_max_known_txs over N shares via the clean_tracker IO-phase evictor,
+    # plus a node.cpp source guard (reads DGB_NODE_SRC) that the live call
+    # exists. RED on the pre-fix tree. Same folding rule.
+    #
+    # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
+    # against the direct computation (forests, the chain_len cap, the job
+    # producer's sessions, threads). Same folding rule.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp merged_payout_hash_memo_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -334,13 +343,31 @@ if (BUILD_TESTING AND GTest_FOUND)
     # the IWorkSource contract + real-now surface (config/atomics/workers).
     # Links dgb_stratum + the same proven SCC set as the sibling dgb tests.
     # MUST also be in the build.yml --target allowlist (#143 NOT_BUILT trap).
-    add_executable(dgb_work_source_test work_source_test.cpp)
+    # aux_doge_payout_provider_test.cpp: --merged DOGE pays (provider registered,
+    # non-empty commitment in the DGB coinbase, PPLNS + merged-address outputs,
+    # the single-P2PKH fallback address, has_merged_chain() login paths, and
+    # no binding / byte-identical coinbase without --merged). Same folding rule.
+    # stratum_best_share_test.cpp / stratum_job_rig_test.cpp: the stratum jobs
+    # build on the node's best share (locked cell, one best-change hook) and a
+    # miner is never served the stub coinbase (real core::StratumServer rig).
+    add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
+                   stratum_best_share_test.cpp stratum_job_rig_test.cpp
+                   mint_round_trip_test.cpp doge_p2sh_split_test.cpp
+                   main_dgb_wiring_test.cpp dormant_chain_revive_test.cpp mint_retry_test.cpp
+                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp
+                   v35_share_info_test.cpp oracle_vectors_test.cpp start_difficulty_test.cpp
+                   v35_pplns_address_test.cpp store_rules_epoch_test.cpp
+                   stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
+                   header_link_test.cpp dashboard_sharechain_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain
         nlohmann_json::nlohmann_json)
+    # main_dgb_wiring_test reads main_dgb.cpp (source guard of the live wiring).
+    target_compile_definitions(dgb_work_source_test PRIVATE
+        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp")
     gtest_add_tests(dgb_work_source_test "" AUTO)
 
     # dgb_template_builder_test: guards the build_work_template SSOT
@@ -467,13 +494,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CoinNode::submit_block_hex !m_rpc guard + embedded WorkView slice are
     # build- and run-verified. Pins the external-digibyted RPC fallback half of
     # the won-block dispatch (web_server -> ICoinNode::submit_block_hex).
-    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp)
+    # rpc_send_mutex_test: NodeRPC serves one request at a time on its one stream.
+    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp rpc_send_mutex_test.cpp)
     target_link_libraries(dgb_coin_node_seam_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_coin_node_seam_test "" AUTO)
+    # The two-thread NodeRPC KAT fails fast rather than at ctest's 1500 s default.
+    set_tests_properties(DgbNodeRpc.TwoThreadsGetTheirOwnRepliesOnOneConnection PROPERTIES TIMEOUT 60)
 
     # --- coin-peer emergency-fallback RE-ARM (never-re-arm defect fix) ------
     # Pins coin/coin_peer_manager.hpp's emergency re-arm state machine
@@ -760,6 +790,25 @@ if (BUILD_TESTING AND GTest_FOUND)
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_aux_doge_dc_proof_test "" AUTO)
+
+    # --- DGB+DOGE (phase DA) -- "one parent per DOGE block" AuxPoW invariant ----
+    # Pins the core merged-mining consensus invariant this deployment rests on: a
+    # DOGE block is merge-mined under EXACTLY ONE parent (DGB here -- a SEPARATE
+    # deployment from canonical LTC+DOGE, never both). Structural (static_assert:
+    # one CPureBlockHeader + one DGB-typed CMerkleTx, two parents unrepresentable)
+    # plus a parse round-trip (one recovered DGB parent coinbase + header, re-parse
+    # idempotent). Distinct from the dual-target (fire) and dc_proof (byte-parity)
+    # siblings. Links ltc_coin like them -- the -DAUX_DOGE consumption path couples
+    # to ltc by design. Test-only; consumes the shared module, modifies nothing.
+    # MUST appear in BOTH this registration AND the build.yml --target allowlist.
+    add_executable(dgb_aux_one_parent_invariant_test aux_one_parent_invariant_test.cpp)
+    target_compile_definitions(dgb_aux_one_parent_invariant_test PRIVATE AUX_DOGE)
+    target_link_libraries(dgb_aux_one_parent_invariant_test PRIVATE
+        GTest::gtest_main GTest::gtest
+        core dgb ltc_coin
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
+        dgb_coin pool sharechain)
+    gtest_add_tests(dgb_aux_one_parent_invariant_test "" AUTO)
 
     # --- DGB+DOGE (M3) -- bind_aux_doge_parsers() PRODUCTION-binding KAT --------
     # Proves the production dgb node seam coin/node.hpp's bind_aux_doge_parsers()
@@ -1295,8 +1344,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # bytes and the {0,2,6,10,11}->{0,1,3,3,0} diff sequence are hand-derived
     # from the BIP 152 spec, asserted against the on-the-wire serialiser output.
     # No call site rewired. MUST also be in BOTH build.yml --target allowlists
-    # (#143 NOT_BUILT trap).
-    add_executable(dgb_compact_blocks_bip152_parity_test compact_blocks_bip152_parity_test.cpp compact_block_merkle_test.cpp)
+    # (#143 NOT_BUILT trap). cmpct_digibyted_vector_test.cpp pins our SipHash
+    # keys and short ids to a cmpctblock digibyted produced (#2055).
+    add_executable(dgb_compact_blocks_bip152_parity_test compact_blocks_bip152_parity_test.cpp compact_block_merkle_test.cpp cmpct_digibyted_vector_test.cpp)
     target_link_libraries(dgb_compact_blocks_bip152_parity_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb

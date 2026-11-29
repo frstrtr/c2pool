@@ -37,10 +37,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -81,6 +83,11 @@ struct IssuedJob {
     std::size_t n_outputs = 0;
     std::uint8_t hf = 0;
     JobNetwork net;
+    // the template's window values (logs only): N(B), f_spend, B(A_t), Z(A_t)
+    std::uint64_t n_rule = 0;
+    std::uint64_t f_spend = 0;
+    std::uint64_t base = 0;
+    std::uint64_t zone = 0;
 };
 
 // The lane target of difficulty d (the u64 target of the stratum dialect).
@@ -216,6 +223,11 @@ public:
         ij.n_outputs = job->miner_tx.outs.size();
         ij.hf = t.hf;
         ij.net = net;
+        const WindowParams wp = window_params(t.window.inputs, t.window.v, Hash32{});  // N, f_spend, B: no author read
+        ij.n_rule = wp.N;
+        ij.f_spend = wp.f_spend;
+        ij.base = wp.B;
+        ij.zone = t.window.inputs.weights.zone;
         std::lock_guard<std::mutex> lk(mu_);
         fill(ij, out);
         if (std::find(kept_.begin(), kept_.end(), tid) != kept_.end()) jobs_[{tid, extra_nonce}] = std::move(ij);
@@ -325,6 +337,62 @@ private:
 // The CPU miner's job per template (W-E5b): next() gives the own slot's job of the current template while the miner
 // holds no job of it; the caller reports pushed() or refused(); settle() counts a template the miner holds no job
 // for once and returns its line (no template: nothing counted).
+// The withdraw of the CPU miner's job (the source has no template): the miner stops and hands back its queued hits.
+// With the lane gate open each goes to `hit` (a Monero block among them goes to the publish arms, whose candidate
+// lookup refuses an abandoned or unheld parent); with it closed (HOLD, FORK-FUSE) they are dropped and counted.
+struct MinerWithdraw {
+    std::size_t submitted = 0;   // hits handed to `hit`
+    std::size_t network   = 0;   // of which Monero blocks
+    std::size_t dropped   = 0;   // hits dropped: the lane gate is closed
+};
+template <class Miner, class HitFn>
+MinerWithdraw withdraw_miner_job(Miner& miner, bool gate_closed, HitFn&& hit) {
+    MinerWithdraw w;
+    auto hits = miner.clear_job();
+    for (const auto& h : hits) {
+        if (gate_closed) {
+            ++w.dropped;
+            continue;
+        }
+        if (h.network) ++w.network;
+        hit(h);
+        ++w.submitted;
+    }
+    return w;
+}
+
+// The publish arms' candidate lookup: the job source's candidate, published only when `parent_ok` admits its parent
+// (the native index: held verified and not abandoned). A refusal is counted and logged with its reason.
+class GatedCandidateLookup {
+public:
+    using Candidate = ::c2pool::v37n::xmr::submit::BlockCandidate;
+    using ParentOk  = std::function<bool(const Candidate&, std::string*)>;
+    using Log       = std::function<void(const std::string&)>;
+
+    GatedCandidateLookup(const PathbJobSource& jobs, ParentOk ok, Log log)
+        : jobs_(&jobs), ok_(std::move(ok)), log_(std::move(log)),
+          refused_(std::make_shared<std::atomic<std::uint64_t>>(0)) {}
+
+    bool operator()(std::uint32_t template_id, std::uint32_t extra_nonce, Candidate& c) const {
+        if (!jobs_->candidate(template_id, extra_nonce, c)) return false;
+        std::string why;
+        if (!ok_(c, &why)) {
+            refused_->fetch_add(1);
+            if (log_) log_("NOT PUBLISHED: template " + std::to_string(template_id) + " h=" + std::to_string(c.height) +
+                           ": " + why);
+            return false;
+        }
+        return true;
+    }
+    std::uint64_t refused() const { return refused_->load(); }
+
+private:
+    const PathbJobSource*                         jobs_;
+    ParentOk                                      ok_;
+    Log                                           log_;
+    std::shared_ptr<std::atomic<std::uint64_t>>   refused_;
+};
+
 class MinerSlot {
 public:
     explicit MinerSlot(std::uint32_t extra_nonce) : en_(extra_nonce) {}
@@ -344,6 +412,16 @@ public:
         return tj;
     }
     void pushed(std::uint32_t template_id) { job_tid_ = template_id; }
+    // True once when the source has no template while the miner holds a job (a
+    // withdrawn template: no job is current): the caller withdraws the miner's job.
+    // The next template is pushed as a new job.
+    bool withdraw_due(const PathbJobSource& jobs) {
+        if (job_tid_ == 0 || jobs.template_id() != 0) return false;
+        job_tid_ = 0;
+        ++withdrawn_;
+        return true;
+    }
+    std::uint64_t withdrawn() const noexcept { return withdrawn_; }
     void refused(const std::string& why) { why_ = "refused: " + why; }
     std::optional<std::string> settle() {
         if (cur_ == 0 || cur_ == job_tid_ || cur_ == skipped_tid_) return std::nullopt;
@@ -362,6 +440,7 @@ private:
     std::uint32_t job_tid_ = 0;
     std::uint32_t skipped_tid_ = 0;
     std::uint64_t skipped_ = 0;
+    std::uint64_t withdrawn_ = 0;
     std::string why_;
 };
 

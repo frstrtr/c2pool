@@ -5,12 +5,14 @@
 #include "known_txs_retention.hpp"  // dash::retain_template_txs / all_txs_backable (F1/F3)
 #include "coin/transaction.hpp"  // coin::TX_WITH_WITNESS (remembered_tx_size, #950)
 #include "think_gate.hpp"     // dash::think:: think-slot protocol + clean-cycle tip decision (#854)
+#include "clean_drop_tails.hpp"  // dash::drop_tails (clean Step 3, per-pass cap)
 
 #include <cassert>
 
 #include <core/uint256.hpp>
 #include <core/common.hpp>
 #include <core/random.hpp>
+#include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/version_gate.hpp>   // core::version_gate::V36_ACTIVATION_VERSION (ratchet v36 guard)
 
 #include <boost/asio/post.hpp>
@@ -512,10 +514,20 @@ void NodeImpl::load_persisted_shares()
             }
             m_tracker.add(share);
             ++loaded;
-            // Restore the cached X11 pow_hash (attempt_verify recomputes and
-            // re-caches when missing).
-            if (auto* idx = m_tracker.chain.get_index(hash); idx && !meta.pow_hash.IsNull())
-                idx->pow_hash = meta.pow_hash;
+            if (auto* idx = m_tracker.chain.get_index(hash)) {
+                // The X11 pow_hash: cached in the store, else the share hash
+                // itself (on DASH the share hash IS X11 of the block header,
+                // share_check.hpp; attempt_verify caches the same value).
+                idx->pow_hash = meta.pow_hash.IsNull() ? hash : meta.pow_hash;
+                // A share reloaded as verified is not verified again: its
+                // block flag from its PoW hash and header bits, with no
+                // found-block event (the block was recorded when the share
+                // was first verified; the found-block store survives).
+                if (meta.is_verified)
+                    m_tracker.chain.get_share(hash).invoke([&](auto* obj) {
+                        core::restore_block_flag(*idx, *obj, idx->pow_hash);
+                    });
+            }
             if (meta.is_verified)
                 verified_hashes.push_back(hash);
         } catch (const std::exception& e) {
@@ -747,9 +759,10 @@ dash::SupersedeHint NodeImpl::gate_supersede_convergence(dash::SupersedeHint hin
 
 void NodeImpl::run_think()
 {
-    // THREAD-CONFINEMENT (enforced, not assumed — register_template_txs
-    // precedent): the think-slot flags (m_think_running / m_rethink_pending)
-    // are IO-thread-only. Every caller is on the single ioc.run() thread: the
+    // THREAD-CONFINEMENT (asserted in debug builds, not assumed —
+    // register_template_txs precedent; the assert compiles out in Release):
+    // the think-slot flags (m_think_running / m_rethink_pending) are
+    // IO-thread-only. Every caller is on the single ioc.run() thread: the
     // mint hook (add_local_share), the reception path (add_verified_shares,
     // which posts itself back to m_context after the verify pool), the 2 s
     // advert drain, and both cycles' IO-phase epilogues. The compute thread
@@ -774,10 +787,13 @@ void NodeImpl::run_think()
             LOG_INFO << "[ASYNC-THINK] skipped — compute thread busy (re-think queued)";
         return;
     }
+    // #857: from here every exit releases the slot unless commit() hands it
+    // to the posted cycle — a throwing post() can no longer leak it.
+    dash::think::ThinkSlotGuard slot(m_think_running, m_rethink_pending);
     if (!m_context) {
         // Rig-free (KAT/standalone) node: no IO context to hop back to, so
-        // there is nowhere to post a queued re-think either — drop it.
-        (void)dash::think::release_think_slot(m_think_running, m_rethink_pending);
+        // there is nowhere to post a queued re-think either — the guard
+        // releases and drops it.
         return;
     }
 
@@ -876,6 +892,13 @@ void NodeImpl::run_think()
           // escaping this handler would propagate out of ioc.run() and
           // TERMINATE the node (Exit 134) — e.g. a chain-walk throw over a
           // fragmented/unrooted restart chain. Catch, log, and keep serving.
+          //
+          // #857: this handler owns the slot the prologue committed to the
+          // cycle. The guard releases it exactly once — in the try below, in a
+          // catch, or on scope exit — so a throw anywhere here, including from
+          // the re-post after a successful release, cannot leak it or release
+          // it twice.
+          dash::think::ThinkSlotGuard io_slot(m_think_running, m_rethink_pending);
           try {
             // Ban peers that provided invalid/unverifiable shares (btc
             // node.cpp:1585-1603 port). Whitelisted bootstrap seeds are
@@ -944,29 +967,47 @@ void NodeImpl::run_think()
                 broadcast_share(m_best_share_hash);
             }
 
+            // Deferred mints first (the miners' solves are older than the peer
+            // shares deferred below), then deferred peer adds. The slot is
+            // still held, so the drained mints' think is queued and served by
+            // the release below: one think for the whole batch.
+            run_deferred_mint_drain();
             drain_pending_adds();
 
-            // #854: release_think_slot() reports whether a run_think() request
-            // was dropped while this cycle held the slot — e.g. the mint that
+            // #854: the release reports whether a run_think() request was
+            // dropped while this cycle held the slot — e.g. the mint that
             // drain_pending_adds()/add_local_share() just landed. Serve it, or
             // that share's election (and the miner notify it drives) is lost
             // until the next timer tick.
-            const bool rethink_owed =
-                dash::think::release_think_slot(m_think_running, m_rethink_pending);
+            const bool rethink_owed = io_slot.release();
 
             if (needs_continue || rethink_owed)
                 boost::asio::post(*m_context, [this]() { run_think(); });
           } catch (const std::exception& e) {
             LOG_ERROR << "run_think() IO phase failed: " << e.what();
-            if (dash::think::release_think_slot(m_think_running, m_rethink_pending))
+            if (io_slot.release())   // no-op if the try already released
                 boost::asio::post(*m_context, [this]() { run_think(); });
           } catch (...) {
             LOG_ERROR << "run_think() IO phase failed: unknown error";
-            if (dash::think::release_think_slot(m_think_running, m_rethink_pending))
+            if (io_slot.release())
                 boost::asio::post(*m_context, [this]() { run_think(); });
           }
         });
     });
+    slot.commit();   // the cycle's IO-phase now owns the slot
+}
+
+void NodeImpl::run_deferred_mint_drain()
+{
+    if (!m_deferred_mint_drain)
+        return;
+    try {
+        m_deferred_mint_drain();
+    } catch (const std::exception& e) {
+        LOG_ERROR << "[MINT-DEFER] drain failed: " << e.what();
+    } catch (...) {
+        LOG_ERROR << "[MINT-DEFER] drain failed: unknown error";
+    }
 }
 
 void NodeImpl::drain_pending_adds()
@@ -1200,6 +1241,10 @@ void NodeImpl::start_outbound_connections()
     m_advert_timer = std::make_unique<core::Timer>(m_context, true);
     m_advert_timer->start(2, [this]() {
         drain_peer_best_adverts();
+        // Deferred-mint backstop: a solve deferred while the tracker was held
+        // by something with no IO epilogue (a shared reader on another thread),
+        // or left behind by an epilogue that threw.
+        run_deferred_mint_drain();
         // IO thread: keep the display peer-info snapshot's uptimes fresh
         // (peer add/remove refresh it on membership change; this ticks it so
         // the dashboard card's uptime advances between events). Cheap — a few
@@ -1233,6 +1278,25 @@ void NodeImpl::try_connect_peers()
     const size_t outbound = m_outbound_addrs.size();
     if (outbound >= m_target_outbound_peers || m_connections.size() >= m_max_peers)
         return;
+
+    // --connect: dial the configured set and nothing else. Without this branch
+    // the pass below drew from the whole AddrStore, which addr gossip fills, so
+    // a "connect-only" node dialed every peer its one peer told it about.
+    if (!m_connect_only.empty())
+    {
+        for (const auto& addr : m_connect_only)
+        {
+            if (m_connections.size() >= m_max_peers)
+                break;
+            if (m_connections.contains(addr) || m_pending_outbound.contains(addr)
+                || is_banned(addr))
+                continue;
+            LOG_INFO << "[Pool] Dialing outbound peer " << addr.to_string() << " (--connect)";
+            m_pending_outbound.insert(addr);
+            core::Client::connect(addr);
+        }
+        return;
+    }
 
     size_t needed = m_target_outbound_peers - outbound;
     // Ask for a few extra in case some are already connected.
@@ -1282,6 +1346,10 @@ void NodeImpl::clean_tracker()
         m_clean_running.store(false);
         return;
     }
+    // #857: a throwing post() below releases both the slot and
+    // m_clean_running instead of denying every later think and clean.
+    dash::think::ThinkSlotGuard slot(m_think_running, m_rethink_pending,
+                                     &m_clean_running);
 
     // Post the entire body to the compute thread: chain modifications happen
     // under the exclusive lock, never concurrent with think() or IO reads.
@@ -1395,67 +1463,40 @@ void NodeImpl::clean_tracker()
 
         // Step 3: drop tails — remove ALL children of tails whose every head
         // is at least 2*CHAIN_LENGTH+10 high (p2pool node.py:382-398; only
-        // shares far beyond the PPLNS window are removed).
+        // shares far beyond the PPLNS window are removed). At most
+        // clean_drop_tails_effective_cap() per pass: a removal costs milliseconds on a
+        // full tracker and this runs under the exclusive lock, so a large
+        // backlog (hundreds of shares after a supersede flip) drains over the
+        // next clean ticks instead of in one multi-second hold
+        // (clean_drop_tails.hpp).
         {
-            int total_dropped = 0;
-            for (int iter = 0; iter < 1000; ++iter)
-            {
-                std::vector<uint256> to_remove;
-                auto tails_copy = m_tracker.chain.get_tails();
-                for (auto& [tail_hash, head_hashes] : tails_copy)
-                {
-                    // Restart-reorg: never drop the tail of the converging
-                    // challenger segment. An unrooted challenger needs its FULL
-                    // ~2*CL depth to reach CHAIN_LENGTH verified shares; trimming
-                    // its bottom mid-verification silently restarts convergence.
-                    // The exemption lifts once it verifies to CHAIN_LENGTH and the
-                    // hint deactivates. Matched by segment id.
-                    if (m_supersede_hint.active) {
-                        try {
-                            if (m_tracker.chain.contains(tail_hash) &&
-                                m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                                continue;
-                        } catch (...) {}
-                    }
-
-                    int32_t min_height = 0;  // 0 → skip if no valid heads
-                    for (auto& hh : head_hashes) {
-                        if (!m_tracker.chain.contains(hh)) continue;
-                        auto h = m_tracker.chain.get_height(hh);
-                        if (min_height == 0 || h < min_height)
-                            min_height = h;
-                    }
-                    if (min_height < 2 * CL + 10) continue;
-
-                    // p2pool node.py:386: to_remove.update(reverse.get(tail))
-                    auto& rev = m_tracker.chain.get_reverse();
-                    auto rev_it = rev.find(tail_hash);
-                    if (rev_it != rev.end()) {
-                        for (const auto& child : rev_it->second)
-                            to_remove.push_back(child);
-                    }
-                }
-
-                if (to_remove.empty()) break;
-
-                for (const auto& aftertail : to_remove)
-                {
-                    try {
-                        if (!m_tracker.chain.contains(aftertail)) continue;
-                        // p2pool node.py:393: previous_hash must still be a tail.
-                        auto* idx = m_tracker.chain.get_index(aftertail);
-                        if (!idx) continue;
-                        if (!m_tracker.chain.get_tails().count(idx->tail))
-                            continue;
-                        if (m_tracker.verified.contains(aftertail))
-                            m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                        m_tracker.chain.remove(aftertail);
-                        ++total_dropped;
-                    } catch (...) {}
-                }
-            }
-            if (total_dropped > 0)
-                LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
+            // Restart-reorg: never drop the tail of the converging challenger
+            // segment. An unrooted challenger needs its FULL ~2*CL depth to
+            // reach CHAIN_LENGTH verified shares; trimming its bottom
+            // mid-verification silently restarts convergence. The exemption
+            // lifts once it verifies to CHAIN_LENGTH and the hint deactivates.
+            // Matched by segment id.
+            auto exempt_tail = [this](const uint256& tail_hash) -> bool {
+                if (!m_supersede_hint.active) return false;
+                try {
+                    return m_tracker.chain.contains(tail_hash) &&
+                           m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last;
+                } catch (...) {}
+                return false;
+            };
+            // 512 per pass while the head-height cache is on, 32 once the
+            // safety net has switched it off (clean_drop_tails_effective_cap).
+            const int cap = dash::clean_drop_tails_effective_cap();
+            const bool cache_on = !dash::drop_tails_height_cache_disabled().load();
+            const auto dt = dash::drop_tails(m_tracker, 2 * CL + 10, cap, exempt_tail);
+            if (dt.cache_mismatch)
+                LOG_ERROR << "[clean-drop-tails] HEAD-HEIGHT CACHE MISMATCH after dropping "
+                          << dt.dropped << " shares — the tails/heads invariant drop_tails relies on"
+                             " is broken; height caching is now OFF for this process (please report)";
+            if (dt.dropped > 0)
+                LOG_INFO << "[clean-drop-tails] dropped " << dt.dropped << " shares"
+                         << (dt.capped ? " (per-pass cap reached; any rest next tick)" : "")
+                         << " cap=" << cap << " height_cache=" << (cache_on ? "on" : "off")
                          << " chain_size=" << m_tracker.chain.size()
                          << " heads=" << m_tracker.chain.get_heads().size();
         }
@@ -1505,6 +1546,10 @@ void NodeImpl::clean_tracker()
       }
       // Lock released — IO-phase: work refresh + drain, no lock held.
       boost::asio::post(*m_context, [this, clean_best_changed]() {
+        // #857: owns the committed slot and m_clean_running; released once,
+        // below or on scope exit.
+        dash::think::ThinkSlotGuard io_slot(m_think_running, m_rethink_pending,
+                                            &m_clean_running);
         try {
             if (clean_best_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
@@ -1516,6 +1561,7 @@ void NodeImpl::clean_tracker()
                     m_on_best_share_changed();
                 broadcast_share(m_best_share_hash);  // re-announce new head
             }
+            run_deferred_mint_drain();   // same order and slot rule as run_think's epilogue
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
@@ -1525,13 +1571,12 @@ void NodeImpl::clean_tracker()
         // #854: the clean cycle holds the think slot too, so run_think()
         // requests that arrived during it (a mint, a peer best-advert) were
         // queued rather than dropped — serve them now.
-        const bool rethink_owed =
-            dash::think::release_think_slot(m_think_running, m_rethink_pending);
-        m_clean_running.store(false);
+        const bool rethink_owed = io_slot.release();   // slot, then m_clean_running
         if (rethink_owed)
             boost::asio::post(*m_context, [this]() { run_think(); });
       });
     });
+    slot.commit();   // the clean cycle's IO-phase now owns the slot
 }
 
 uint256 NodeImpl::best_share_hash()
@@ -1678,12 +1723,16 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
 
     // Forward the txs the peer needs BEFORE the shares (p2pool remember_tx
     // protocol) — a share referencing unknown txs makes the receiving oracle
-    // node drop the connection.
+    // node drop the connection. A tx already in this peer's STANDING set is
+    // left out, as canonical leaves out mining_txs (p2p.py:377): the peer
+    // holds it already, a second remember disconnects us (p2p.py:474-477) and
+    // the closing forget_tx would erase the seed (#950).
     std::set<uint256> needed_txs;
     for (auto& share : shares) {
         share.invoke([&](auto* obj) {
             for (const auto& th : obj->m_new_transaction_hashes) {
-                if (!peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th))
+                if (!peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th)
+                    && !peer->m_standing_remembered.count(th))
                     needed_txs.insert(th);
             }
         });
@@ -1740,9 +1789,48 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
 
 uint256 NodeImpl::add_local_share(ShareType share, bool block_winning)
 {
+    const auto r = add_local_share_ex(share, block_winning, /*think_after=*/true);
+    if (r.status == LocalAddStatus::busy) {
+        if (block_winning)
+            record_block_share_forfeit(share.hash());
+        else
+            LOG_WARNING << "[MINT] tracker busy — local share "
+                        << share.hash().GetHex().substr(0, 16) << " declined (retry on next solve)";
+    }
+    return r.hash;
+}
+
+void NodeImpl::record_block_share_forfeit(const uint256& hash, const char* queue_reason)
+{
+    // LOUD + COUNTED. A silent drop is precisely the defect; this is the only
+    // remaining way a won block can go unseen, and it must be impossible to
+    // miss in a log or a dashboard.
+    m_block_share_lock_forfeits.fetch_add(1, std::memory_order_relaxed);
+    if (queue_reason) {
+        LOG_ERROR << "[MINT-BLOCK] FORFEIT — BLOCK-WINNING share "
+                  << hash.GetHex().substr(0, 16)
+                  << " lost from the deferred-mint queue (" << queue_reason
+                  << "). The block itself was already submitted, but no p2pool "
+                     "peer will see it and its PPLNS weight is lost. forfeits="
+                  << m_block_share_lock_forfeits.load(std::memory_order_relaxed);
+        return;
+    }
+    LOG_ERROR << "[MINT-BLOCK] FORFEIT — tracker still busy after "
+              << tracker_acquire::BLOCK_SHARE_LOCK_BUDGET.count()
+              << "ms; BLOCK-WINNING share "
+              << hash.GetHex().substr(0, 16)
+              << " NOT minted. The block itself was already "
+                 "submitted, but no p2pool peer will see it and its "
+                 "PPLNS weight is lost. forfeits="
+              << m_block_share_lock_forfeits.load(std::memory_order_relaxed);
+}
+
+NodeImpl::LocalAddResult NodeImpl::add_local_share_ex(ShareType share, bool block_winning,
+                                                      bool think_after)
+{
     const uint256 hash = share.hash();
     if (hash.IsNull())
-        return uint256::ZERO;
+        return {uint256::ZERO, LocalAddStatus::null_hash};
 
     {
         // Exclusive tracker lock.
@@ -1780,36 +1868,24 @@ uint256 NodeImpl::add_local_share(ShareType share, bool block_winning)
         auto lock = tracker_acquire::exclusive(m_tracker_mutex, urgency,
                                                is_compute_thread());
         if (!lock.owns_lock()) {
-            if (block_winning) {
-                // LOUD + COUNTED. A silent drop is precisely the defect; this
-                // is the only remaining way a won block can go unseen, and it
-                // must be impossible to miss in a log or a dashboard.
-                m_block_share_lock_forfeits.fetch_add(1, std::memory_order_relaxed);
-                LOG_ERROR << "[MINT-BLOCK] FORFEIT — tracker still busy after "
-                          << tracker_acquire::BLOCK_SHARE_LOCK_BUDGET.count()
-                          << "ms; BLOCK-WINNING share "
-                          << hash.GetHex().substr(0, 16)
-                          << " NOT minted. The block itself was already "
-                             "submitted, but no p2pool peer will see it and its "
-                             "PPLNS weight is lost. forfeits="
-                          << m_block_share_lock_forfeits.load(std::memory_order_relaxed);
-            } else {
-                LOG_WARNING << "[MINT] tracker busy — local share "
-                            << hash.GetHex().substr(0, 16) << " declined (retry on next solve)";
-            }
-            return uint256::ZERO;
+            // Logged (and, for a block-winning share, COUNTED as a forfeit) by
+            // the caller: add_local_share() keeps today's lines exactly; the
+            // deferred-mint binding queues the solve and records a forfeit
+            // only if the queued share is finally lost.
+            return {uint256::ZERO, LocalAddStatus::busy};
         }
         if (m_chain->contains(hash)) {
             LOG_WARNING << "[MINT] duplicate local share " << hash.GetHex().substr(0, 16);
-            return uint256::ZERO;
+            return {uint256::ZERO, LocalAddStatus::duplicate};
         }
 
         // F1-sub (by-construction backability): DECLINE a solve whose template
         // txs are no longer retained in m_known_txs, rather than mint a share
         // send_shares would then have to withhold. FrozenJobRegistry
-        // (mint_runloop.hpp) is a FIFO cap-512 with NO TTL and re-put refreshes,
-        // so a solve can arrive from an arbitrarily-old job — no finite retention
-        // window is a provable bound, so the only by-construction guarantee is to
+        // (mint_runloop.hpp) keeps a job up to 420 s after its LAST put, and every
+        // re-put refreshes it, so a solve can arrive from a job far older than any
+        // retention window here — no finite retention window is a provable bound,
+        // so the only by-construction guarantee is to
         // fail closed here: every share we add is fully forwardable. The miner
         // keeps the pseudoshare credit; the next solve on a fresh job mints. The
         // deduped rolling template window (register_template_txs) keeps declines
@@ -1841,7 +1917,7 @@ uint256 NodeImpl::add_local_share(ShareType share, bool block_winning)
                                    "declined (stale job past retention window; retry "
                                    "on next solve)";
                 }
-                return uint256::ZERO;
+                return {uint256::ZERO, LocalAddStatus::not_backable};
             }
         }
 
@@ -1864,8 +1940,9 @@ uint256 NodeImpl::add_local_share(ShareType share, bool block_winning)
     // (IO thread, tracker lock already released, m_think_running still true) —
     // the residual missed-notify path. acquire_think_slot() now queues it.
     broadcast_share(hash);
-    run_think();
-    return hash;
+    if (think_after)
+        run_think();
+    return {hash, LocalAddStatus::added};
 }
 
 // #950: standing remembered-set seed (canonical p2p.py:269). Declared in
@@ -1882,6 +1959,7 @@ void NodeImpl::send_standing_remember(const peer_ptr& peer)
     if (!peer)
         return;
     std::vector<coin::MutableTransaction> full_txs;
+    std::vector<uint256> seeded;
     {
         // try_to_lock, never block: mirrors advertise_known_txs — if the compute
         // thread is mid-cycle we skip; the next inbound handshake reseeds.
@@ -1892,11 +1970,14 @@ void NodeImpl::send_standing_remember(const peer_ptr& peer)
             m_known_txs, MAX_REMEMBERED_TXS_SIZE, &remembered_tx_size);
         full_txs.reserve(chosen.size());
         for (const auto& h : chosen)
-            if (auto it = m_known_txs.find(h); it != m_known_txs.end())
+            if (auto it = m_known_txs.find(h); it != m_known_txs.end()) {
                 full_txs.emplace_back(it->second);
+                seeded.push_back(h);
+            }
     }
     if (full_txs.empty())
         return;
+    peer->m_standing_remembered.insert(seeded.begin(), seeded.end());
     // Canonical p2p.py:269 sends tx_hashes=[] (all as bodies): at handshake we do
     // not yet know the peer's remote_tx_hashes.
     peer->write(dash::message_remember_tx::make_raw({}, full_txs));

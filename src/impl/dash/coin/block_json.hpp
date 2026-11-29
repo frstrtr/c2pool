@@ -9,7 +9,7 @@
 ///   - NO witness / MWEB (Dash is non-segwit); txid = sha256d(canonical tx).
 ///   - per-tx `type` field (Dash version|type<<16 special-tx nType).
 ///   - per-tx `extraPayload` hex emitted for DIP2/DIP3/DIP4 special txs
-///     (version==3 && type!=0) — explorer.py's dash profile decodes the DIP4
+///     (IsSpecialTxVersion() && type!=0) — explorer.py's dash profile decodes the DIP4
 ///     CbTx (height, MN-list/quorum roots, bestCLSignature) CLIENT-SIDE from
 ///     this hex (decode_dip4_cbtx / coinbase_tx["extraPayload"]).
 ///   - X-shaped addresses via core::classify_script (empty hrp, p2pkh 0x4c /
@@ -20,6 +20,7 @@
 /// Read-only display serving: nothing here builds a template, prices a fee, or
 /// touches consensus/gentx/reward/coinbase/share validity.
 
+#include <impl/dash/coin/dash_txid.hpp>
 #include "block.hpp"
 #include "transaction.hpp"
 
@@ -164,12 +165,11 @@ inline nlohmann::json parse_the_commitment(const std::vector<unsigned char>& scr
     return the;
 }
 
-/// txid = sha256d(canonical non-witness tx bytes) — identical to dash_txid()
-/// (utxo_adapter.hpp); recomputed inline here so this header stays free of the
-/// UTXO machinery.
+/// txid = dash_txid() (dash_txid.hpp: SHA256d of the serialization, with the
+/// Dash Core v24 stable-txid rule for version-2 asset unlocks). That header is
+/// free of the UTXO machinery.
 inline uint256 dash_explorer_txid(const MutableTransaction& mtx) {
-    auto packed = ::pack(mtx);
-    return ::Hash(packed.get_span());
+    return ::dash::coin::dash_txid(mtx);
 }
 
 } // namespace detail
@@ -219,11 +219,11 @@ inline nlohmann::json block_to_explorer_json(
         tx["type"] = static_cast<int>(mtx.type);
         tx["version"] = mtx.version;
 
-        // DIP2/DIP3/DIP4 extra payload (present on the wire iff version==3 &&
-        // type!=0). explorer.py's dash profile reads this hex to decode the
+        // DIP2/DIP3/DIP4 extra payload (present on the wire iff int16 version
+        // >= 3 && type!=0, tx_version_rules.hpp). explorer.py's dash profile reads this hex to decode the
         // DIP4 CbTx (height, MN-list/quorum merkle roots, bestCLSignature) and
         // the other special-tx payloads CLIENT-SIDE.
-        if (mtx.version == 3 && mtx.type != 0 && !mtx.extra_payload.empty()) {
+        if (tx_has_extra_payload(mtx.version, mtx.type) && !mtx.extra_payload.empty()) {
             tx["extraPayload"] = to_hex(mtx.extra_payload.data(),
                                         mtx.extra_payload.size());
         }
