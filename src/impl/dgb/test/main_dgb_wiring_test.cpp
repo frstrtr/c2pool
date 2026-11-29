@@ -143,6 +143,7 @@ TEST(DgbMainWiring, TheHeaderChainRulesAreBound)
     EXPECT_LT(clock, ingest);
     EXPECT_EQ(s.find("header_chain.set_policy(", policy + 1), std::string::npos) << "a second policy";
     EXPECT_EQ(s.find("policy.all_algos_from_height"), std::string::npos);
+}
 
 // One stratum listener: run_node's own core::StratumServer on stratum_port;
 // the web server's built-in one is off (set_stratum_port(0)), else its
