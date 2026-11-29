@@ -1,8 +1,10 @@
 # Vendored DigiByte PoW primitives (dgb_pow)
 
 The files in `digibyte/` are byte-identical copies from DigiByte Core
-v8.26.2, commit 8a3fd47b943ff883e51bf988dc9bac92916274dc (DigiByte-Core/digibyte),
-path `src/crypto/`. Each keeps its original license header:
+v9.26.7, commit d7265fb05e26e1e799876bcd526225e4826c3ba8 (DigiByte-Core/digibyte),
+path `src/crypto/`; all but `sph_types.h` are also the v8.26.2 (8a3fd47) files
+(v9's `sph_types.h` reads and writes unaligned words with memcpy). Each keeps
+its original license header:
 
 - sphlib 3.0 (Projet RNRT SAPHIR, MIT-style): `sph_types.h`, `sph_groestl.h`
   `groestl.cpp`, `sph_skein.h`
@@ -16,10 +18,8 @@ path `src/crypto/`. Each keeps its original license header:
 
 They are not edited; c2pool's code is `dgb_pow.hpp` / `dgb_pow.cpp`, which
 follow DigiByte's `src/crypto/hashgroestl.h`, `hashskein.h`, `hashqubit.h`, `hashodo.h` and
-`src/primitives/block.cpp` (GetPoWAlgoHash, OdoKey). The DGB header rules are
-pinned to DigiByte Core v9.26.7 (commit d7265fb05e26e1e799876bcd526225e4826c3ba8,
-2026-10-05), the current release; its `src/primitives/block.cpp` is the
-v8.26.2 one but for the copyright line. `dgb_pow` is DGB's own
+`src/primitives/block.cpp` (GetPoWAlgoHash, OdoKey) of the same release
+(v9.26.7, 2026-10-05, the one the DGB header rules are pinned to). `dgb_pow` is DGB's own
 copy (not `dash_x11`): each coin keeps its consensus code.
 
 sha256sum of the copies (equal to upstream at the commit above):
@@ -45,5 +45,5 @@ eeb2ec28438f564e0f09753283b48d2961ddf5bbc9959b5f13bdaae7950a10e7  sph_groestl.h
 e0a37a3a7ae33a422034d60d9d01d1e53f061d6fd5e82a14fe114bf5a6a66f3b  sph_shavite.h
 c40583347ad88cf6acc0e26dcaa03aebfbf24ca9ebb466a1fcac469169e21f3f  sph_simd.h
 8ca13ddbfe3a15e683c0bef969725690b41f0a55ccdabceb4d19f49d1491e053  sph_skein.h
-3b81d52ab7dc3b1a12ba97cb36dc63f996a038219a7cf82582091fac28842274  sph_types.h
+cbbbb456608b3aa74df442fc5a6af14b02a627c02c51c4a7d58927bc9cf26d73  sph_types.h
 ```

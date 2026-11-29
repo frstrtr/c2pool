@@ -1,5 +1,5 @@
 # dgb_pow: the DGB proof-of-work hashes of every algo (dgb_pow.hpp), over
-# DigiByte Core v8.26.2's own sphlib / OdoCrypt /
+# DigiByte Core v9.26.7's own sphlib / OdoCrypt /
 # Keccak-p[800] copies in digibyte/ (PROVENANCE.md). DGB's own copy: no
 # other coin's target is linked. SHA-256 and scrypt resolve at the final
 # link from btclibs' crypto (or a test's own crypto/sha256*.cpp +
