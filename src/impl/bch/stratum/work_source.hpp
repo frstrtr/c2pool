@@ -99,6 +99,19 @@ public:
         uint64_t subsidy,
         const std::vector<unsigned char>& donation_script)>;
 
+    /// Pre-v36 (v34/v35) author outputs: the PPLNS payouts in coinbase order
+    /// followed by the donation output, i.e. exactly the (script, amount)
+    /// list the verifier (generate_share_transaction) rebuilds for a share
+    /// whose parent is prev_share_hash and whose address is the v35 address
+    /// of payout_script. Python keys these by address string, so they cannot
+    /// be derived from the script-keyed PplnsFn map. Throws when no such list
+    /// exists (e.g. the script has no v35 address form).
+    using V35OutputsFn = std::function<std::vector<std::pair<std::vector<unsigned char>, uint64_t>>(
+        const uint256& prev_share_hash,
+        const uint256& block_target,
+        uint64_t subsidy,
+        const std::vector<unsigned char>& payout_script)>;
+
     /// Computes the ref_hash AND walks the share tracker for all
     /// chain-derived values needed to populate snap.frozen_ref. Mirrors
     /// the BTC/LTC RefHashFn contract: returns the full
@@ -147,6 +160,10 @@ public:
     std::string                         get_current_gbt_prevhash() const override;
     uint64_t                            get_work_generation() const override;
     bool                                has_merged_chain(uint32_t chain_id) const override;
+    /// v34/v35 shares carry a legacy Base58 address (python script2_to_address
+    /// form). While the chain mints them (author version < 36), refuse a login
+    /// whose payout script has none (e.g. a 32-byte P2SH CashAddr).
+    std::string                         authorize_refusal(const std::string& username) const override;
 
     /// #961 cross-lane (B4): publish BCH's OWN payout-address acceptance (legacy
     /// base58; CashAddr is a registered native decoder consulted by decide_payout_
@@ -183,6 +200,55 @@ public:
     /// work source, not the web MiningInterface, so this registry is the
     /// ground truth the dashboard reads through set_stratum_workers_fn.
     std::map<std::string, core::stratum::WorkerInfo> get_stratum_workers() const;
+
+    /// Best Share card feed. The stratum session calls record_best_pseudoshare
+    /// for every accepted pseudoshare with its achieved difficulty and the
+    /// submit fields; the sink set here (the dashboard's MiningInterface,
+    /// wired by bch::standup_pool_run) receives them. No sink: a no-op, as before. Display
+    /// only: never affects acceptance, target or payout.
+    using BestPseudoshareFn = std::function<void(
+        double share_difficulty, const std::string& miner,
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches)>;
+    void set_best_pseudoshare_fn(BestPseudoshareFn fn)
+    {
+        std::lock_guard<std::mutex> lk(best_pseudoshare_mutex_);
+        best_pseudoshare_fn_ = std::move(fn);
+    }
+    void record_best_pseudoshare(
+        double share_difficulty, const std::string& miner,
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches) override
+    {
+        BestPseudoshareFn fn;
+        {
+            std::lock_guard<std::mutex> lk(best_pseudoshare_mutex_);
+            fn = best_pseudoshare_fn_;
+        }
+        if (!fn) return;
+        try {
+            fn(share_difficulty, miner, coinb1, coinb2, extranonce1, extranonce2,
+               ntime, nonce, version, prevhash_hex, nbits_hex, merkle_branches);
+        } catch (...) {
+            // a display feed must not reach the submit path
+        }
+    }
+
+    /// A copy of the per-connection worker registry, for the dashboard
+    /// (MiningInterface::set_stratum_workers_fn / set_stratum_hashrate_fn).
+    std::map<std::string, core::stratum::WorkerInfo> snapshot_stratum_workers() const
+    {
+        std::lock_guard<std::mutex> lk(workers_mutex_);
+        return workers_;
+    }
 
     // ── IWorkSource: work generation ─────────────────────────────────────
     nlohmann::json                       get_current_work_template() const override;
@@ -243,6 +309,11 @@ public:
     /// (degraded mode — no c2pool sharechain participation but valid BCH
     /// blocks still produced).
     void set_pplns_fn(PplnsFn fn);
+
+    /// Wire the pre-v36 author-output producer. When set, sub-36 authors build
+    /// their coinbase outputs from it (no PplnsFn, finder-fee or assemble step),
+    /// so our own v34/v35 shares match the verifier byte for byte.
+    void set_v35_outputs_fn(V35OutputsFn fn);
 
     /// Wire the ref_hash producer. Called once at startup. May be left
     /// unset; in that case the coinbase OP_RETURN is omitted (degraded
@@ -337,9 +408,14 @@ private:
     mutable std::mutex          best_share_mutex_;
     std::function<uint256()>    best_share_hash_fn_;
 
+    // Best Share card sink (set_best_pseudoshare_fn)
+    mutable std::mutex          best_pseudoshare_mutex_;
+    BestPseudoshareFn           best_pseudoshare_fn_;
+
     // PPLNS + ref_hash + share-create callbacks (from ShareTracker via main_bch.cpp)
     mutable std::mutex          callback_mutex_;
     PplnsFn                     pplns_fn_;
+    V35OutputsFn                v35_outputs_fn_;
     RefHashFn                   ref_hash_fn_;
     CreateShareFn               create_share_fn_;
     std::vector<unsigned char>  donation_script_;
@@ -377,6 +453,12 @@ private:
     // mempool_ via TemplateBuilder). Returns nullptr if the header chain has
     // no tip yet (pre-IBD / uninitialized).
     std::shared_ptr<const bch::coin::rpc::WorkData> cached_template() const;
+
+    // Stratum merkle branches folded from an already-read template snapshot,
+    // so build_connection_coinbase freezes branches and tx_data from one `wd`.
+    // The no-arg override delegates here with cached_template().
+    std::vector<std::string> get_stratum_merkle_branches(
+        const std::shared_ptr<const bch::coin::rpc::WorkData>& wd) const;
 };
 
 }  // namespace bch::stratum

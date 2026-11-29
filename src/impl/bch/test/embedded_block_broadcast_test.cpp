@@ -73,6 +73,11 @@ int run_legacy_addrme_self_probe_checks();
 // fold-in: its own TU, run from this already-allowlisted executable.
 int run_self_connection_ban_checks();
 
+// v35 CashAddr gentx fix KATs (v35_address_kat_test.cpp, v35_gentx_kat_test.cpp)
+// and the sharechain dialer KAT (pool_dialer_redial_test.cpp). Same fold-in.
+int run_v35_address_kat_checks();
+int run_v35_gentx_kat_checks();
+int run_pool_dialer_redial_checks();
 // Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
 // its own TU, run from this already-allowlisted executable.
 int run_stratum_worker_rtt_checks();
@@ -183,6 +188,12 @@ int main() {
     // #1716 part B: ban the host behind a self-connection, as canonical does.
     failures += run_self_connection_ban_checks();
 
+    // v35 share address rule (no decoder registered), real-share gentx, own shares.
+    failures += run_v35_address_kat_checks();
+    failures += run_v35_gentx_kat_checks();
+
+    // Sharechain dialer: connect_failed + pinned addnode redial.
+    failures += run_pool_dialer_redial_checks();
     // Stratum latency refresh: a submit-time RTT replaces the authorize one.
     failures += run_stratum_worker_rtt_checks();
 
