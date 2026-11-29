@@ -26,6 +26,7 @@
 #include <impl/dgb/config_pool.hpp>              // dgb::PoolConfig::BLOCK_MAX_WEIGHT
 #include <impl/dgb/params.hpp>                   // dgb::address_acceptance (#961 registry-sourced payout check)
 #include <impl/dgb/coin/hash_format.hpp>
+#include <impl/dgb/coin/coinbase_scriptsig.hpp>   // bip34_height_of (the won block's height)
 #include <impl/dgb/coin/scrypt_pow.hpp>        // scrypt_pow_hash (DGB-Scrypt PoW SSOT)
 #include <impl/dgb/coin/submit_classify.hpp>   // classify_submission (Stage-4d decision SSOT)
 #include <impl/dgb/coin/connection_coinbase.hpp>  // build_connection_coinbase_from_pplns SSOT
@@ -1571,9 +1572,11 @@ nlohmann::json DGBWorkSource::mining_submit(
     switch (klass) {
     case dgb::coin::SubmitClass::WonBlock: {
         // pow_hash <= block_target -> a full network block. NEVER drop it.
-        // The job's block height (its template's, also when the work
-        // follows digibyted's), else the header chain's next.
-        const uint32_t height = job && job->height != 0 ? job->height : chain_.next_block_height();
+        // The block's height: the BIP34 push of the coinbase the miner hashed
+        // (the job's template's, also when the work follows digibyted's),
+        // else the header chain's next.
+        const auto bip34 = dgb::coin::bip34_height_of(extract_coinbase_scriptsig(coinbase));
+        const uint32_t height = bip34 ? *bip34 : chain_.next_block_height();
         LOG_WARNING << "[DGB-STRATUM-BLOCK] *** BLOCK FOUND *** user=" << username
                     << " height~=" << height << " job=" << job_id;
 
