@@ -90,6 +90,7 @@
 #include <impl/dash/coin/mn_state_db.hpp>
 #include <impl/dash/coin/tx_version_rules.hpp>      // ContextualCheckTransaction (v23.1.9)
 #include <impl/dash/coin/v24_state.hpp>             // Dash Core v24 state transitions
+#include <impl/dash/coin/v24_activation.hpp>        // the v24 switch of a mined block
 #include <impl/dash/coin/vendor/providertx.hpp>
 #include <impl/dash/coin/vendor/bls_verify.hpp>   // opkey_to_basic — canonical-BASIC store contract (#154 legacy<->basic ProUpReg)
 #include <impl/dash/coin/vendor/simplifiedmns.hpp>
@@ -410,6 +411,12 @@ public:
     /// MnCheckpointLane::rearm() calls this, on exactly that boundary.
     void reset_sml_recovery_budget() { m_sml_recovered_total = 0; }
 
+    /// Carry the SPENT half of the per-bridge budget across a restart: a
+    /// resumed bridge is the SAME bridge, so it continues with what the
+    /// previous process already spent (the persisted record's count), never
+    /// with a fresh budget.
+    void restore_sml_recovery_spent(size_t spent) { m_sml_recovered_total = spent; }
+
     /// How deep pass 0's ranked candidate list goes. The recovery walk can
     /// never look past this depth, which bounds both the work and the blast
     /// radius: a genuine desync cannot be "walked off" by marching down an
@@ -492,10 +499,24 @@ public:
     /// leaves blocks in between unchecked, never refuses a valid one.
     void set_dip0003_height(uint32_t h) { m_dip0003_height = h; }
     /// DEPLOYMENT_V24 activation height (first block with the v24 rules) and
-    /// the chain's netInfo rules (SetStateVersion conversions).
+    /// the chain's netInfo rules (SetStateVersion conversions). The node
+    /// pushes the height from its deployment tracking (V24ActivationWire);
+    /// apply_block checks every block's CbTx version against it.
+    /// The block's own CbTx version decides how it folds; the height (or
+    /// kV24HeightUnknown, a withdrawal) only cross-checks it and decides the
+    /// blocks that state nothing (v24_activation.hpp).
     void set_v24_height(uint32_t h) { m_v24_height = h; }
+    /// The earliest height v24 can be active on this network
+    /// (v24_earliest_unmeasured_activation); a block stating v24 below it is
+    /// refused. 0 (default): not checked.
+    void set_v24_earliest(uint32_t h) { m_v24_earliest = h; }
+    /// The network's V20 height: from it a block's CbTx must be version 3+,
+    /// before it below 3 (CheckCbTx). 0 (default): not checked.
+    void set_v20_height(uint32_t h) { m_v20_height = h; }
     void set_netinfo_rules(const vendor::NetInfoRules& r) { m_netinfo_rules = r; }
     uint32_t v24_height() const { return m_v24_height; }
+    /// Blocks whose CbTx statement disagreed with the pushed height.
+    uint64_t v24_contradictions() const { return m_v24_contradictions; }
 
     /// The height a wholesale masternode-list fold last reconciled this set's
     /// PoSe ban state at (0 = never). Set by sync_validity_from_sml(), which
@@ -530,6 +551,24 @@ public:
     void mark_ban_state_measured(uint32_t height)
     {
         m_ban_state_measured_at = height;
+    }
+
+    /// The unmeasured-revive ordering ledger, for the bridge cursor record.
+    const std::map<uint256, uint32_t>& unmeasured_revive_at() const
+    {
+        return m_unmeasured_revive_at;
+    }
+
+    /// Re-adopt the measurement ledgers a persisted record carried for the
+    /// SAME entries just load()ed from it (load() retires both because a new
+    /// set invalidates them; a resumed set is not a new set, so its own
+    /// ledgers come back with it).
+    void restore_measurement_ledgers(uint32_t ban_state_measured_at,
+                                     const std::vector<std::pair<uint256, uint32_t>>& revives)
+    {
+        m_ban_state_measured_at = ban_state_measured_at;
+        m_unmeasured_revive_at.clear();
+        for (const auto& [h, at] : revives) m_unmeasured_revive_at[h] = at;
     }
 
     /// The proTxHashes in `block` whose revive outcome this machine cannot
@@ -1328,6 +1367,30 @@ public:
                         << " block(s) never folded) — apply refused"
                            " (fail closed, re-seed required)";
             return r;
+        }
+
+        // Dash Core v24 switch for THIS block (v24_activation.hpp): the CbTx
+        // version the block states (4 exactly when v24 is active) decides how
+        // it folds; the pushed activation height only cross-checks it. A v24
+        // statement below the earliest possible activation is a block dashd
+        // rejects: refused before any mutation.
+        {
+            const auto sw = v24_block_switch(height, m_v24_height, block_cbtx_version(block), m_v24_earliest,
+                                             m_v20_height);
+            if (sw.invalid) {
+                r.refused = *sw.invalid;
+                r.total_after = m_entries.size();
+                LOG_WARNING << "[MNS-SM] block h=" << height << " REFUSED: " << r.refused
+                            << " — dashd rejects this block; apply skipped, cursor stays at h="
+                            << m_last_applied_height;
+                return r;
+            }
+            if (sw.contradiction) {
+                const uint64_t n = ++m_v24_contradictions;
+                if (n <= 3 || n % 100 == 0)
+                    LOG_ERROR << "[MNS-SM] " << *sw.contradiction << " (contradictions=" << n << ")";
+            }
+            m_block_v24 = std::make_pair(height, sw.active);
         }
 
         // Consensus pre-scan (v23.1.9 port), BEFORE any mutation: a block
@@ -2235,10 +2298,15 @@ private:
     // ContextualCheckTransaction gate (set_dip0003_height). Mainnet default.
     uint32_t m_dip0003_height{1028160};
 
-    // DEPLOYMENT_V24 (set_v24_height): never by default (mainnet not locked
-    // in); S0's tracker sets it, testnet is 1,578,000. Below it every path is
-    // the pre-v24 one, unchanged.
-    uint32_t m_v24_height{std::numeric_limits<uint32_t>::max()};
+    // DEPLOYMENT_V24 (set_v24_height): the cross-check height, unknown by
+    // default; the node's deployment tracking pushes it (V24ActivationWire).
+    // m_block_v24 is the switch of the block apply_block is folding, from its
+    // own CbTx version (v24_activation.hpp).
+    uint32_t m_v24_height{kV24HeightUnknown};
+    uint32_t m_v24_earliest{0};
+    uint32_t m_v20_height{0};
+    uint64_t m_v24_contradictions{0};
+    std::optional<std::pair<uint32_t, bool>> m_block_v24;
     vendor::NetInfoRules m_netinfo_rules{vendor::NetInfoRules::mainnet()};
 
     /// The block-level rejects apply_block mirrors, as dashd's reject reason
@@ -2587,7 +2655,11 @@ private:
         return std::nullopt;
     }
 
-    bool v24_at(uint32_t height) const { return height >= m_v24_height; }
+    bool v24_at(uint32_t height) const
+    {
+        if (m_block_v24 && m_block_v24->first == height) return m_block_v24->second;
+        return height >= m_v24_height;
+    }
 
     // Height of the last wholesale ban-state reconcile (sync_validity_from_sml).
     // 0 = the ban state in this set has NEVER been measured against a dated
@@ -2599,9 +2671,11 @@ private:
     // dashd wrote nPoSeRevivedHeight = that height; we could not decide the
     // gate, so nPoSeRevivedHeight stayed 0 and the projection drifted ~one
     // queue length ahead. repair_unmeasured_revive_ordering() consumes this
-    // under height-exact confirmation. Transient (never persisted): a resume
-    // re-measures via the fold ladder, and a stale ledger must not license a
-    // revive-height write. Cleared by load().
+    // under height-exact confirmation. A stale ledger must not license a
+    // revive-height write, so it is persisted with the bridge cursor ONLY for
+    // records of this machine's own set (format v5) and re-adopted only with
+    // that same set; records built from another set carry none, and load()
+    // retires it, so a ledger never describes a set it was not written for.
     std::map<uint256, uint32_t> m_unmeasured_revive_at;
 
     /// Walk every ProUpServTx in a block, in tx order, handing the caller the
