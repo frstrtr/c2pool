@@ -8,11 +8,111 @@
 #include <core/log.hpp>
 #include <core/hash.hpp>
 #include <core/coin/submitblock_result.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+
 namespace dgb
 {
 
 namespace coin
 {
+
+namespace
+{
+
+// A synchronous stream over the RPC socket that bounds every read_some and
+// write_some by one absolute deadline. The socket is in user non-blocking
+// mode (apply_socket_timeouts), so asio returns would_block instead of
+// waiting in poll(fd, -1); the wait for readiness is ours, for at most the
+// time left, and fails with timed_out once it is spent. beast's
+// SyncReadStream / SyncWriteStream: http::read and http::write run on it.
+// (BTC's NodeRPC has the same.)
+class DeadlineStream
+{
+    io::ip::tcp::socket& m_sock;
+    const std::chrono::steady_clock::time_point m_deadline;
+
+    bool wait_ready(bool for_read, boost::system::error_code& ec)
+    {
+        namespace ops = io::detail::socket_ops;
+        for (;;)
+        {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                m_deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0)
+            {
+                ec = io::error::timed_out;
+                return false;
+            }
+            const int msec = static_cast<int>(std::min<long long>(left, INT_MAX));
+            const int ready = for_read ? ops::poll_read(m_sock.native_handle(), 0, msec, ec)
+                                       : ops::poll_write(m_sock.native_handle(), 0, msec, ec);
+            if (ready > 0)
+                return true;
+            if (ready < 0 && ec != io::error::interrupted)
+                return false;
+        }
+    }
+
+    static bool would_block(const boost::system::error_code& ec)
+    {
+        return ec == io::error::would_block || ec == io::error::try_again;
+    }
+
+public:
+    DeadlineStream(io::ip::tcp::socket& sock, std::chrono::steady_clock::time_point deadline)
+        : m_sock(sock), m_deadline(deadline) {}
+
+    template <class MutableBufferSequence>
+    std::size_t read_some(const MutableBufferSequence& buffers, boost::system::error_code& ec)
+    {
+        for (;;)
+        {
+            const std::size_t n = m_sock.read_some(buffers, ec);
+            if (!would_block(ec))
+                return n;
+            if (!wait_ready(true, ec))
+                return 0;
+        }
+    }
+
+    template <class MutableBufferSequence>
+    std::size_t read_some(const MutableBufferSequence& buffers)
+    {
+        boost::system::error_code ec;
+        const std::size_t n = read_some(buffers, ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+        return n;
+    }
+
+    template <class ConstBufferSequence>
+    std::size_t write_some(const ConstBufferSequence& buffers, boost::system::error_code& ec)
+    {
+        for (;;)
+        {
+            const std::size_t n = m_sock.write_some(buffers, ec);
+            if (!would_block(ec))
+                return n;
+            if (!wait_ready(false, ec))
+                return 0;
+        }
+    }
+
+    template <class ConstBufferSequence>
+    std::size_t write_some(const ConstBufferSequence& buffers)
+    {
+        boost::system::error_code ec;
+        const std::size_t n = write_some(buffers, ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+        return n;
+    }
+};
+
+} // namespace
 
 // DGB chain-identity genesis hashes, DGB_MIN_DAEMON_VERSION and
 // make_gbt_request: see impl/dgb/coin/rpc_request.hpp (oracle/identity SSOT).
@@ -30,6 +130,7 @@ NodeRPC::NodeRPC(io::io_context* context, dgb::interfaces::Node* coin, bool test
 
 void NodeRPC::connect(NetService address, std::string userpass)
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	m_address = address;
 	m_userpass = userpass;
 
@@ -56,6 +157,7 @@ void NodeRPC::connect(NetService address, std::string userpass)
     m_resolver.async_resolve(address.address(), address.port_str(),
         [this](boost::system::error_code ec, boost::asio::ip::tcp::resolver::results_type results)
         {
+            std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
             if (ec)
             {
                 LOG_ERROR << "CoindRPC DNS resolve failed: " << ec.message() << ", retrying in 15s";
@@ -67,16 +169,18 @@ void NodeRPC::connect(NetService address, std::string userpass)
             m_stream.async_connect(endpoint,
                 [this](boost::system::error_code ec)
                 {
+                    if (ec == boost::system::errc::operation_canceled)
+                        return;   // cancelled (shutdown): touch nothing
+                    std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
                     if (ec)
                     {
-                        if (ec == boost::system::errc::operation_canceled)
-                            return;
-
                         LOG_ERROR << "CoindRPC error when try connect: [" << ec.message() << "].";
                     } else
                     {
                         try
                         {
+                            // The I/O deadline before check()'s first request.
+                            apply_socket_timeouts();
                             if (check())
                             {
                                 m_connected = true;
@@ -112,6 +216,7 @@ NodeRPC::~NodeRPC()
 
 void NodeRPC::reconnect()
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	if (!m_connected)
 		return;  // already reconnecting or never connected
 	m_connected = false;
@@ -123,6 +228,7 @@ void NodeRPC::reconnect()
 
 void NodeRPC::sync_reconnect()
 {
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
 	beast::error_code ec;
 	m_stream.socket().shutdown(io::ip::tcp::socket::shutdown_both, ec);
 	m_stream.close();
@@ -138,46 +244,80 @@ void NodeRPC::sync_reconnect()
 		LOG_WARNING << "CoindRPC sync_reconnect connect failed: " << ec.message();
 		return;
 	}
+	apply_socket_timeouts();   // the deadline on the fresh socket
 	LOG_INFO << "CoindRPC reconnected (sync)";
+}
+
+void NodeRPC::close_stream()
+{
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
+	beast::error_code ec;
+	m_stream.socket().shutdown(io::ip::tcp::socket::shutdown_both, ec);
+	m_stream.close();
+}
+
+void NodeRPC::apply_socket_timeouts()
+{
+	// User non-blocking mode: Send()'s DeadlineStream owns every wait (a
+	// kernel SO_RCVTIMEO would not bound asio's synchronous recv).
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
+	if (!m_stream.socket().is_open())
+		return;
+	boost::system::error_code ec;
+	m_stream.socket().non_blocking(true, ec);
+	if (ec)
+		LOG_WARNING << "CoindRPC: could not set non-blocking mode (no RPC deadline): " << ec.message();
 }
 
 std::string NodeRPC::Send(const std::string &request)
 {
-	// Retry once after synchronous reconnect on write/read failure
+	// One request at a time on the stream (m_io_mutex).
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
+	// ONE deadline for the whole call, its retry included.
+	const auto deadline = std::chrono::steady_clock::now() + m_io_timeout;
+	// Retry once after a synchronous reconnect on a write or read failure,
+	// never after the deadline.
 	for (int attempt = 0; attempt < 2; ++attempt)
 	{
 		m_http_request.body() = request;
 		m_http_request.prepare_payload();
-		try
+		DeadlineStream io_stream(m_stream.socket(), deadline);
+		beast::error_code ec;
+
+		http::write(io_stream, m_http_request, ec);
+		if (ec)
 		{
-			http::write(m_stream, m_http_request);
-		}
-		catch(const std::exception& e)
-		{
-			LOG_WARNING << "CoindRPC write failed: " << e.what()
-			            << (attempt == 0 ? " — reconnecting..." : "");
-			if (attempt == 0) {
+			const bool timed_out = ec == io::error::timed_out;
+			const bool retry = attempt == 0 && !timed_out;
+			LOG_WARNING << "CoindRPC write failed: " << ec.message()
+			            << (retry ? " — reconnecting..." : " — dropping the connection");
+			if (retry) {
 				sync_reconnect();
 				continue;
 			}
+			close_stream();   // a partly written request is never answered into a later one
 			return {};
 		}
 
 		beast::flat_buffer buffer;
 		boost::beast::http::response<boost::beast::http::dynamic_body> response;
-
-		try
+		http::read(io_stream, buffer, response, ec);
+		if (ec)
 		{
-			boost::beast::http::read(m_stream, buffer, response);
-		}
-		catch (const std::exception& ex)
-		{
-			LOG_WARNING << "CoindRPC read failed: " << ex.what()
-			            << (attempt == 0 ? " — reconnecting..." : "");
-			if (attempt == 0) {
+			// Past the deadline the daemon has the request and is still on
+			// it: not re-sent. Given up, the stream is closed: on this
+			// connection the next request would read this one's late reply
+			// (every request carries the same id); the next Send() fails its
+			// write on the closed stream and reconnects.
+			const bool timed_out = ec == io::error::timed_out;
+			const bool retry = attempt == 0 && !timed_out;
+			LOG_WARNING << "CoindRPC read failed: " << ec.message()
+			            << (retry ? " — reconnecting..." : " — dropping the connection");
+			if (retry) {
 				sync_reconnect();
 				continue;
 			}
+			close_stream();
 			return {};
 		}
 
