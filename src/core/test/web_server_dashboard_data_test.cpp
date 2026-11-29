@@ -26,6 +26,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <chrono>
 #include <fstream>
@@ -72,6 +73,14 @@ void wire_dash_template(MiningInterface& mi)
     mi.set_pool_hashrate_fn([]() { return 4294967296.0; });   // 2^32 H/s
 }
 
+// Block times of rows recorded as they are found: the live estimator is a
+// block's rate at find only while the block is within
+// MiningInterface::kLiveRateAtFindMaxLag of now.
+uint64_t found_now(int64_t offset = 0)
+{
+    return static_cast<uint64_t>(static_cast<int64_t>(std::time(nullptr)) + offset);
+}
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -97,14 +106,15 @@ TEST(DashboardData, LuckIsComputedFromTheLiveTemplateWhenTheCacheIsCold)
     // NO dashboard poll has happened: the netdiff cache is cold (0), and the
     // caller passes 0 for both netdiff and pool hashrate — the exact call
     // shape of the DASH record sites after this fix.
-    mi.record_found_block(2516911, uint256S(h1), /*ts=*/1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), /*ts=*/t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           /*network_difficulty=*/0.0,
                           /*share_difficulty=*/kShareDifficulty,
                           /*pool_hashrate=*/0.0, /*subsidy=*/0);
     // Second block 2 s later: expected_time = 1.0 * 2^32 / 2^32 = 1 s,
     // time_to_find = 2 s, luck = 50%.
-    mi.record_found_block(2516914, uint256S(h2), /*ts=*/1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -887,16 +897,17 @@ TEST(DashboardData, RecentBlocksCarriesOracleParityResidualFields)
     const std::string h2 =
         "2222222222222222222222222222222222222222222222222222222222222222";
     // Two blocks 2 s apart -> the newer row computes a luck (single-hashrate).
-    mi.record_found_block(2516911, uint256S(h1), 1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2516914, uint256S(h2), 1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
     // As of the second block's own time, so the open round after it adds
     // nothing to the pool aggregate below.
-    auto arr = mi.rest_recent_blocks_at(1785955174.0);
+    auto arr = mi.rest_recent_blocks_at(static_cast<double>(t1 + 2));
     auto blk = find_block(arr, h2);
     ASSERT_TRUE(blk.is_object());
 
@@ -1027,10 +1038,11 @@ TEST(DashboardData, HeaderLookupFillsNetdiffWhenTemplateAndCacheAreCold)
 
     // First (predecessor) block, then the winning block 2 s later — the exact
     // call shape of the replay hook: netdiff 0, pool_hashrate 0, subsidy 0.
-    mi.record_found_block(2531045, uint256S(h1), /*ts=*/1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), /*ts=*/t1, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), /*ts=*/1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -1098,9 +1110,10 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         "3333333333333333333333333333333333333333333333333333333333330002";
     // Predecessor, then the attributed win with NO netdiff (no header, no
     // template) — lands attributed but luck-less.
-    mi.record_found_block(2531045, uint256S(h1), 1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), t1, "DASH",
                           "Xminer", h1, 0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, 0.0, kShareDifficulty, 0.0, 0);
     {
         auto blk = find_block(mi.rest_recent_blocks(), h2);
@@ -1109,7 +1122,7 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         EXPECT_TRUE(blk["luck"].is_null());
     }
     // A later attributed record for the same block carries the real netdiff.
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, /*network_difficulty=*/1.0,
                           kShareDifficulty, 4294967296.0, 0);
 
@@ -1939,7 +1952,7 @@ TEST(DashboardData, SharechainShareTargetsDoNotReachBestShare)
     EXPECT_EQ(bs["round"]["miner"].get<std::string>(), "w1");
     EXPECT_DOUBLE_EQ(bs["merged"]["round"]["difficulty"].get<double>(), 1.5e6);
 
-    // Default (DASH / bip110 callers) still raises the PRIMARY legs only.
+    // Default (the DASH stratum submit feed) raises the PRIMARY legs only.
     mi.record_share_difficulty(2.0e6, "dash", "ab");
     bs = mi.rest_best_share();
     EXPECT_DOUBLE_EQ(bs["round"]["difficulty"].get<double>(), 2.0e6);
@@ -2036,8 +2049,9 @@ TEST(DashboardData, BestPseudoshareHashIsItsHeadersPowHash)
 // A v1 sidecar (no "v") on LTC holds a sharechain share TARGET: the LTC card's
 // only feed was the verify hook, which reported every pool miner's share
 // target. It must not come back as this node's all-time record (field 2026-11:
-// a peer's 21631 on two unrelated nodes). DASH's feeds did not change, so its
-// v1 files keep loading.
+// a peer's 21631 on two unrelated nodes). DASH's v1/v2 primary leg was fed by
+// its share tracker hook too and is dropped below v3
+// (web_server_best_share_at_time_test.cpp).
 TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
 {
     const std::string log_path = "/tmp/c2pool_test_bestshare_v1_statlog.json";
@@ -2058,14 +2072,15 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
         EXPECT_DOUBLE_EQ(bs["all_time"]["difficulty"].get<double>(), 0.0)
             << "a peer's share target came back as this node's record";
         EXPECT_FALSE(bs["has_best_share"].get<bool>());
-        // The first local hash starts the record; the file is rewritten as v2.
+        // The first local hash starts the record; the file is rewritten as
+        // the current version (v3: v2 plus the at-share difficulty).
         best_pseudoshare(mi, 900.0, "w1");
         mi.save_stat_log();
     }
     {
         std::ifstream f(side);
         const auto j = nlohmann::json::parse(f);
-        EXPECT_EQ(j.value("v", 0), 2);
+        EXPECT_EQ(j.value("v", 0), 3);
         EXPECT_DOUBLE_EQ(j.value("difficulty", 0.0), 900.0);
     }
     {
@@ -2075,7 +2090,7 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
         mi.load_stat_log();
         const auto bs = mi.rest_best_share();
         EXPECT_DOUBLE_EQ(bs["all_time"]["difficulty"].get<double>(), 900.0)
-            << "a v2 file is this node's own record";
+            << "a v3 file is this node's own record";
         EXPECT_EQ(bs["all_time"]["miner"].get<std::string>(), "w1");
     }
 
@@ -2085,8 +2100,8 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
                            c2pool::address::Blockchain::DASH);
         mi.set_stat_log_path(log_path);
         mi.load_stat_log();
-        EXPECT_DOUBLE_EQ(mi.rest_best_share()["all_time"]["difficulty"].get<double>(), 21631.0)
-            << "DASH's feeds are unchanged; its v1 files load as before";
+        EXPECT_DOUBLE_EQ(mi.rest_best_share()["all_time"]["difficulty"].get<double>(), 0.0)
+            << "a DASH v1 primary leg was fed by the share tracker hook";
     }
     std::remove(log_path.c_str());
     std::remove(side.c_str());
