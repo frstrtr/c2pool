@@ -378,7 +378,18 @@ struct AuxPow {
         parent_header.SetNull();
     }
 
-    bool IsNull() const { return parent_header.IsNull(); }
+    /// Whether the proof carries a parent header. A leg-only fixture's parent
+    /// is all zero (SetNull); a real one is not -- even a parent whose nBits
+    /// is 0, as namecoin-core's own regtest mining writes it. Namecoin never
+    /// reads the parent's nBits (BlockHeaderType::IsNull's sentinel): its PoW
+    /// is checked against the aux block's bits (CheckProofOfWork).
+    bool has_parent_header() const {
+        const auto& h = parent_header;
+        return h.m_version != 0 || !h.m_previous_block.IsNull() || !h.m_merkle_root.IsNull()
+            || h.m_timestamp != 0 || h.m_bits != 0 || h.m_nonce != 0;
+    }
+
+    bool IsNull() const { return !has_parent_header(); }
 
     /// Canonical Namecoin CAuxPow wire layout, fenced to the NMC tree (only
     /// core/* + nmc::coin types -- no btc/ or bitcoin_family/ include). A
@@ -520,7 +531,7 @@ struct AuxPow {
         // The equality gate only fires once a parent header is present: a real
         // proof always carries one, but a leg-only structural fixture leaves it
         // null and has nothing to match against yet (step 2 may also pend).
-        if (!parent_header.IsNull() &&
+        if (has_parent_header() &&
             reconstructed_parent_merkle != parent_header.m_merkle_root)
             return CheckResult::INVALID;
 
@@ -537,7 +548,7 @@ struct AuxPow {
         // the aux header's difficulty): step 4 is skipped and the proof stays
         // INCOMPLETE, mirroring the null-parent / no-marker gates above.
         bool parent_pow_ok = false;
-        if (!parent_header.IsNull() && aux_bits != 0) {
+        if (has_parent_header() && aux_bits != 0) {
             uint256 parent_powhash = pow_hash(parent_header);
             uint256 aux_target     = chain::bits_to_target(aux_bits);
             // Valid PoW means hash <= target, i.e. NOT (hash > target) — same
@@ -550,7 +561,7 @@ struct AuxPow {
         // Only a structurally-complete proof is VALID: all four legs satisfied
         // against a real parent header, a matched MM-marker commitment, and a
         // parent PoW that clears the aux target. Anything short stays INCOMPLETE.
-        if (parent_pow_ok && mm_marker_matched && !parent_header.IsNull())
+        if (parent_pow_ok && mm_marker_matched && has_parent_header())
             return CheckResult::VALID;
 
         return CheckResult::INCOMPLETE;
