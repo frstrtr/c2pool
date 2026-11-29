@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "sharechain_storage.hpp"
+#include <cstdlib>
 #include <functional>
+#include <iostream>
 
 namespace c2pool {
 namespace storage {
 
-SharechainStorage::SharechainStorage(const std::string& network_name) 
+SharechainStorage::SharechainStorage(const std::string& network_name, int lock_attempts,
+                                     std::chrono::milliseconds lock_wait)
     : m_network_name(network_name)
 {
     std::string base_path = core::filesystem::config_path().string();
     m_leveldb_store = std::make_unique<core::SharechainLevelDBStore>(base_path, network_name);
     
-    if (!m_leveldb_store->open()) {
+    if (!m_leveldb_store->open_waiting(lock_attempts, lock_wait)) {
+        if (m_leveldb_store->lock_held()) {
+            const std::string msg = "the sharechain store " + m_leveldb_store->db_path()
+                + " is held by another c2pool; " + core::LevelDBStore::held_advice()
+                + ". Exiting: without it every share of this run would be lost";
+            LOG_ERROR << msg;
+            std::cerr << "c2pool: " << msg << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
         LOG_ERROR << "Failed to open LevelDB sharechain storage for network: " << network_name;
         m_leveldb_store.reset();
     } else {
@@ -156,6 +167,13 @@ bool SharechainStorage::mark_shares_verified(const std::vector<uint256>& hashes)
     return m_leveldb_store->mark_shares_verified(hashes);
 }
 
+bool SharechainStorage::mark_shares_unverified(const std::vector<uint256>& hashes)
+{
+    if (!m_leveldb_store)
+        return false;
+    return m_leveldb_store->mark_shares_unverified(hashes);
+}
+
 bool SharechainStorage::mark_shares_verified_with_pow(
     const std::vector<std::pair<uint256, uint256>>& hash_pow_pairs)
 {
@@ -213,6 +231,14 @@ std::vector<uint256> SharechainStorage::get_shares_by_height_range(uint64_t star
     }
     
     return m_leveldb_store->get_shares_by_height_range(start_height, end_height);
+}
+
+bool SharechainStorage::scan_share_index(std::vector<core::SharechainLevelDBStore::IndexEntry>& out)
+{
+    out.clear();
+    if (!m_leveldb_store)
+        return false;
+    return m_leveldb_store->scan_share_index(out);
 }
 
 // Template method bodies (save_sharechain, load_sharechain, schedule_periodic_save)

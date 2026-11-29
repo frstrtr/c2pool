@@ -612,12 +612,19 @@ TEST(DashMnCheckpoint, NetworkMismatchRefuses)
 
 TEST(DashMnCheckpoint, BadMagicRefuses)
 {
+    // /2 is the Dash Core v24 format now; an unknown future format still
+    // refuses by name.
     std::string p = mutate(kRealCheckpoint1519543,
                            "c2pool-dash-mn-checkpoint/1",
-                           "c2pool-dash-mn-checkpoint/2");
+                           "c2pool-dash-mn-checkpoint/3");
     auto cp = parse_mn_checkpoint(p, "testnet");
     EXPECT_FALSE(cp.ok);
     EXPECT_NE(cp.error.find("bad magic"), std::string::npos) << cp.error;
+    // A /1 file relabelled /2 has the wrong column count for /2 and refuses.
+    std::string p2 = mutate(kRealCheckpoint1519543,
+                            "c2pool-dash-mn-checkpoint/1",
+                            "c2pool-dash-mn-checkpoint/2");
+    EXPECT_FALSE(parse_mn_checkpoint(p2, "testnet").ok);
 }
 
 TEST(DashMnCheckpoint, UnknownKeyRefusesRatherThanIgnoring)
@@ -1305,9 +1312,14 @@ MutableTransaction pro_up_serv_tx(const char* protx)
     p.nVersion  = dash::coin::vendor::ProTxVersion::BASIC_BLS;
     p.nType     = dash::coin::vendor::MnType::REGULAR;
     p.proTxHash = uint256S(protx);
+    // A non-empty service (::ffff:1.2.3.4). In Dash Core [::]:9012 is EMPTY (the
+    // address is invalid, whatever the port): a ProRegTx with it registers
+    // banned and a ProUpServTx with it is an invalid tx.
+    p.netInfo.ip = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4};
     p.netInfo.port_be = 0x2334;
 
     MutableTransaction tx;
+    tx.version       = 3;   // special version (a typed v1 tx is bad-txns-type)
     tx.type          = CProUpServTx::SPECIALTX_TYPE;
     tx.extra_payload = protx_payload_bytes(p);
     bitcoin_family::coin::TxIn in;
@@ -1341,10 +1353,15 @@ MutableTransaction pro_reg_tx(const std::vector<unsigned char>& payout,
     p.nType    = dash::coin::vendor::MnType::REGULAR;
     p.collateralOutpoint.hash  = uint256{};
     p.collateralOutpoint.index = nonce;
+    // A non-empty service (::ffff:1.2.3.4). In Dash Core [::]:9012 is EMPTY (the
+    // address is invalid, whatever the port): a ProRegTx with it registers
+    // banned and a ProUpServTx with it is an invalid tx.
+    p.netInfo.ip = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4};
     p.netInfo.port_be          = 0x2334;
     p.scriptPayout.m_data      = payout;
 
     MutableTransaction tx;
+    tx.version = 3;   // special version (a typed v1 tx is bad-txns-type)
     tx.type = dash::coin::vendor::CProRegTx::SPECIALTX_TYPE;
     {
         auto ps = ::pack(p);
@@ -4742,9 +4759,14 @@ MutableTransaction pro_up_serv_tx_for(const uint256& protx)
     p.nVersion  = dash::coin::vendor::ProTxVersion::BASIC_BLS;
     p.nType     = dash::coin::vendor::MnType::REGULAR;
     p.proTxHash = protx;
+    // A non-empty service (::ffff:1.2.3.4). In Dash Core [::]:9012 is EMPTY (the
+    // address is invalid, whatever the port): a ProRegTx with it registers
+    // banned and a ProUpServTx with it is an invalid tx.
+    p.netInfo.ip = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4};
     p.netInfo.port_be = 0x2334;
 
     MutableTransaction tx;
+    tx.version       = 3;   // special version (a typed v1 tx is bad-txns-type)
     tx.type          = CProUpServTx::SPECIALTX_TYPE;
     tx.extra_payload = protx_payload_bytes(p);
     bitcoin_family::coin::TxIn in;
@@ -5645,6 +5667,18 @@ std::map<uint256, MNState> as_map(
     return std::map<uint256, MNState>(v.begin(), v.end());
 }
 
+/// Byte-exact MNState comparison through the record's own encoder. Unlike
+/// MNState::operator== it covers EVERY persisted field (collateralOutpoint,
+/// netInfo and the v24 block included), so a resume that drifts in a field
+/// operator== does not look at still fails here.
+std::vector<unsigned char> mnstate_bytes(const MNState& st)
+{
+    auto stream = ::pack(st);
+    auto sp = stream.get_span();
+    const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+    return std::vector<unsigned char>(b, b + sp.size());
+}
+
 } // namespace
 
 // ── 1. THE CLAIM: a restart RESUMES ────────────────────────────────────────
@@ -5723,6 +5757,10 @@ TEST(DashMnBridgeCursor, ResumedBridgePublishesExactlyWhatAContinuousOneDoes)
             << "resumed state differs for " << hash.GetHex().substr(0, 16)
             << " — nLastPaidHeight " << got.at(hash).nLastPaidHeight
             << " vs " << st.nLastPaidHeight;
+        EXPECT_EQ(mnstate_bytes(got.at(hash)), mnstate_bytes(st))
+            << "resumed state differs byte-for-byte for "
+            << hash.GetHex().substr(0, 16)
+            << " (a field outside MNState::operator==)";
     }
 
     // ...and so must the LIFETIME accounting. This is the half that catches a
@@ -5805,6 +5843,216 @@ TEST(DashMnBridgeCursor, ReorgPastThePersistedCursorIsRefusedAndReplayedCold)
     EXPECT_EQ(r.h.lane.replay_applied(), 3u);
 }
 
+// ── 4b. R7: a header tip BELOW the cursor defers; it does not refuse ───────
+//
+// A fresh header store fast-starts AT the anchor and re-syncs to the live tip
+// within seconds. The cursor must survive that window: a refusal at the first
+// pump turned a seconds-long header catch-up into a full re-fold from the
+// anchor. Only pumps that bring no new tip height count toward the bound.
+
+TEST(DashMnBridgeCursor, R7CursorAboveACatchingUpTipResumesWarm)
+{
+    TempCursorStore cs("r7warm");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+    ASSERT_TRUE(cs.exists());
+
+    // A fresh header store: the tip is back at the anchor.
+    CursorRun r(&cs.store, kAnchorHeight);
+    r.run();
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_TRUE(r.h.lane.restore_verdict().empty())
+        << "a deferral is not a verdict: " << r.h.lane.restore_verdict();
+    EXPECT_EQ(r.h.lane.r7_defers(), 1u);
+    EXPECT_EQ(r.h.lane.r7_stalled(), 0u);
+    EXPECT_TRUE(cs.exists()) << "a deferred record must not be erased";
+    EXPECT_TRUE(r.h.requested.empty())
+        << "nothing may be replayed while the cursor is being held";
+    EXPECT_NE(r.h.lane.waiting_for().find("restore-hold@h=1519545"), std::string::npos)
+        << "the hold must be named, not read as an idle lane: " << r.h.lane.waiting_for();
+
+    // The headers come back past the cursor.
+    r.h.tip = 1519546;
+    r.h.lane.pump();
+
+    ASSERT_TRUE(r.h.lane.cursor_restored())
+        << "verdict: " << r.h.lane.restore_verdict();
+    EXPECT_EQ(r.h.lane.restored_at(), 1519545u);
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    EXPECT_EQ(r.h.published_as_of, 1519546u);
+    for (uint32_t asked : r.h.requested)
+        EXPECT_GT(asked, 1519545u)
+            << "h=" << asked << " was folded by the previous process; a warm"
+               " resume never asks for it again";
+    EXPECT_EQ(r.h.lane.replay_applied(), 1u);
+    EXPECT_EQ(r.h.lane.applied_lifetime(), 3u);
+}
+
+TEST(DashMnBridgeCursor, R7TipThatNeverReachesTheCursorGoesColdAfterTheBound)
+{
+    TempCursorStore cs("r7bound");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    CursorRun r(&cs.store, kAnchorHeight);
+    r.run();   // deferral 1: the first look is never a stall
+    const uint32_t bound = MnCheckpointLane::restore_defer_bound();
+    for (uint32_t i = 1; i <= bound; ++i) {
+        r.h.lane.pump();
+        ASSERT_EQ(r.h.lane.r7_stalled(), i);
+        ASSERT_FALSE(r.h.lane.cursor_restored());
+        ASSERT_TRUE(r.h.lane.restore_verdict().empty())
+            << "still inside the bound at stalled pump " << i << ": "
+            << r.h.lane.restore_verdict();
+        ASSERT_TRUE(cs.exists());
+    }
+    // One stalled pump past the bound: COLD, exactly as before this change.
+    r.h.lane.pump();
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_NE(r.h.lane.restore_verdict().find("R7 cursor-above-tip"),
+              std::string::npos)
+        << r.h.lane.restore_verdict();
+    EXPECT_FALSE(cs.exists()) << "a refused record is erased";
+    EXPECT_EQ(r.h.lane.cursor_height(), kAnchorHeight)
+        << "the cold replay starts at the anchor";
+
+    // ...and the cold lane still does its job: with the tip at the anchor it
+    // publishes the anchor set at once (nothing to replay), as before.
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    EXPECT_EQ(r.h.published_as_of, kAnchorHeight);
+    EXPECT_EQ(r.h.lane.replay_applied(), 0u);
+}
+
+TEST(DashMnBridgeCursor, R7OnlyPumpsWithoutANewTipHeightCountTowardTheBound)
+{
+    TempCursorStore cs("r7rise");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    CursorRun r(&cs.store, kAnchorHeight);
+    r.run();
+    const uint32_t bound = MnCheckpointLane::restore_defer_bound();
+    for (uint32_t i = 1; i < bound; ++i) r.h.lane.pump();
+    ASSERT_EQ(r.h.lane.r7_stalled(), bound - 1);
+
+    // The tip climbs one height (still below the cursor): not a stall.
+    r.h.tip = kAnchorHeight + 1;
+    r.h.lane.pump();
+    EXPECT_EQ(r.h.lane.r7_stalled(), bound - 1);
+    EXPECT_TRUE(r.h.lane.restore_verdict().empty()) << r.h.lane.restore_verdict();
+
+    // A reorg-like dip back below the high-water mark is a stall, not progress.
+    r.h.tip = kAnchorHeight;
+    r.h.lane.pump();
+    EXPECT_EQ(r.h.lane.r7_stalled(), bound);
+    EXPECT_TRUE(r.h.lane.restore_verdict().empty()) << r.h.lane.restore_verdict();
+    r.h.lane.pump();
+    EXPECT_NE(r.h.lane.restore_verdict().find("R7"), std::string::npos)
+        << r.h.lane.restore_verdict();
+}
+
+TEST(DashMnBridgeCursor, R7TipThatCatchesUpOnADifferentChainIsRefusedByR4)
+{
+    TempCursorStore cs("r7fork");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    CursorRun r(&cs.store, kAnchorHeight);
+    r.h.auto_deliver = false;
+    r.run();
+    ASSERT_EQ(r.h.lane.r7_defers(), 1u);
+
+    // The tip reaches the cursor height, but on a chain that holds a
+    // different block there.
+    r.h.headers[1519545] = uint256S(
+        "00000000000000000000000000000000000000000000000000000000feedface");
+    r.h.tip = 1519546;
+    r.h.lane.pump();
+
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_NE(r.h.lane.restore_verdict().find("R4"), std::string::npos)
+        << r.h.lane.restore_verdict();
+    EXPECT_FALSE(cs.exists());
+    EXPECT_EQ(r.h.lane.cursor_height(), kAnchorHeight);
+
+    r.h.auto_deliver = true;
+    for (uint32_t ht = 1519544; ht <= 1519546; ++ht)
+        r.h.lane.on_block_connected(r.h.blocks.at(ht), ht);
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    EXPECT_EQ(r.h.published_as_of, 1519546u);
+    EXPECT_EQ(r.h.lane.replay_applied(), 3u);
+}
+
+TEST(DashMnBridgeCursor, R7ACursorAtOrBelowTheTipNeverDefers)
+{
+    TempCursorStore cs("r7none");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    CursorRun r(&cs.store, 1519546);
+    r.run();
+    ASSERT_TRUE(r.h.lane.cursor_restored()) << r.h.lane.restore_verdict();
+    EXPECT_EQ(r.h.lane.r7_defers(), 0u);
+    EXPECT_EQ(r.h.lane.r7_stalled(), 0u);
+    EXPECT_EQ(r.h.lane.restored_at(), 1519545u);
+}
+
+// ── 4c. A resumed bridge continues with the demotion-walk budget the previous
+// process already spent; a restart must never hand it a fresh one.
+TEST(DashMnBridgeCursor, ResumeCarriesTheSpentDemotionWalkBudget)
+{
+    TempCursorStore cs("smlspent");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec.has_value()) << why;
+    rec->sml_recovered = 3;   // three demotions already spent by that bridge
+    ASSERT_TRUE(cs.store.store(*rec));
+
+    CursorRun r(&cs.store, 1519546);
+    r.run();
+    ASSERT_TRUE(r.h.lane.cursor_restored()) << r.h.lane.restore_verdict();
+    EXPECT_EQ(r.h.lane.sml_recovered(), 3u);
+    EXPECT_EQ(r.h.lane.sml_recovery_spent(), 3u)
+        << "the cap reads the machine's spent count: a resume that zeroes it"
+           " lets every restart buy a fresh budget";
+}
+
+// ── 4d. The machine's measurement ledgers travel with the set (format v5):
+// the record round-trips them, and a resumed machine holds exactly what the
+// previous process held, which load() alone would have cleared.
+TEST(DashMnBridgeCursor, ResumeCarriesTheMeasurementLedgers)
+{
+    TempCursorStore cs("ledgers");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec.has_value()) << why;
+    rec->ban_state_measured_at = 1519545;
+    rec->unmeasured_revive_at = {
+        {uint256S(kQ1), 1519544u},
+        {uint256S(kQ2), 1519545u},
+    };
+    ASSERT_TRUE(cs.store.store(*rec));
+
+    // The codec round-trips both.
+    std::string why2;
+    auto back = cs.store.load(why2);
+    ASSERT_TRUE(back.has_value()) << why2;
+    EXPECT_EQ(back->ban_state_measured_at, 1519545u);
+    ASSERT_EQ(back->unmeasured_revive_at.size(), 2u);
+    EXPECT_EQ(back->unmeasured_revive_at[0].second, 1519544u);
+    EXPECT_EQ(back->unmeasured_revive_at[1].second, 1519545u);
+
+    // A resume re-adopts them.
+    CursorRun r(&cs.store, 1519545);
+    r.run();
+    ASSERT_TRUE(r.h.lane.cursor_restored()) << r.h.lane.restore_verdict();
+    EXPECT_EQ(r.h.lane.ban_state_measured_at(), 1519545u)
+        << "load() retires the measurement; a resume of the SAME set must"
+           " bring it back";
+    EXPECT_EQ(r.h.lane.unmeasured_revives(), 2u)
+        << "the unmeasured-revive ledger is what lets the ordering repair act"
+           " after a restart";
+}
+
 // ── 5. R5: the anti-gap arithmetic ─────────────────────────────────────────
 TEST(DashMnBridgeCursor, ARecordThatSkippedHeightsIsRefusedNotResumed)
 {
@@ -5882,6 +6130,107 @@ TEST(DashMnBridgeCursor, CorruptTruncatedAndForeignRecordsAllRefuse)
         EXPECT_FALSE(cs.store.load(why).has_value());
         EXPECT_NE(why.find("format"), std::string::npos) << why;
     }
+}
+
+// ── 6b. A v1 record is REFUSED: its content was written by the payout-split
+//     detector that falsely demoted every nOperatorReward == 10000 masternode
+//     (2026-10-28, cause=mn-payout-split-unprovable). dashd pays such a
+//     masternode ONE operator output (masternode/payments.cpp:65-79); v1 pass 3
+//     demanded an (owner, operator) pair, persisted those entries as
+//     SPLIT_UNKNOWN, and every resume carried the demotion forward. The fix
+//     bumps the format so a v1 record starts the bridge COLD from the anchor,
+//     where the corrected detector re-folds — refused cleanly, never crashed.
+TEST(DashMnBridgeCursor, AFormatV1RecordFromTheFalseSplitDetectorIsRefusedAndReplayedCold)
+{
+    EXPECT_GE(MnBridgeCursorStore::kFormatVersion, 2u)
+        << "a v1 cursor carries the false SPLIT_UNKNOWN demotions";
+
+    TempCursorStore cs("fmtv1");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+    ASSERT_TRUE(cs.exists());
+
+    // Re-stamp the header as v1. The digest covers the payload only, so this
+    // is byte-for-byte what a v1 build wrote — a VALID record of the old
+    // format, not a corrupt one.
+    auto b = cs.raw();
+    ASSERT_GT(b.size(), 28u);
+    b[24] = 1; b[25] = 0; b[26] = 0; b[27] = 0;
+    cs.write_raw(b);
+
+    std::string why;
+    EXPECT_FALSE(cs.store.load(why).has_value())
+        << "a v1 record must never be resumed into: " << why;
+    EXPECT_NE(why.find("format v1"), std::string::npos) << why;
+
+    // The lane starts COLD, says why, and still does its job.
+    CursorRun r(&cs.store, 1519546);
+    r.run();
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_NE(r.h.lane.restore_verdict().find("COLD"), std::string::npos)
+        << r.h.lane.restore_verdict();
+    EXPECT_NE(r.h.lane.restore_verdict().find("format v1"), std::string::npos)
+        << r.h.lane.restore_verdict();
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    EXPECT_EQ(r.h.published_as_of, 1519546u);
+    EXPECT_EQ(r.h.lane.replay_applied(), 3u)
+        << "a refused v1 record must produce a FULL cold replay from the anchor";
+
+    // ...and the record it leaves behind is the CURRENT format, so the next
+    // start resumes instead of paying the cold replay again.
+    std::string why2;
+    auto rec = cs.store.load(why2);
+    ASSERT_TRUE(rec.has_value()) << why2;
+    EXPECT_EQ(rec->cursor_height, 1519546u);
+    const auto after = cs.raw();
+    ASSERT_GT(after.size(), 28u);
+    EXPECT_EQ(after[24], static_cast<uint8_t>(MnBridgeCursorStore::kFormatVersion));
+}
+
+// ── 6c. A v2 record is REFUSED (P-3): it copies a projection store that mixed
+//     dashd's LEGACY bytes for v1 operator keys with basic bytes the
+//     projection wrote. Legacy and basic encodings overlap, so a resume
+//     would bring back the phantom operator changes (a same-point ProUpRegTx
+//     read as a key change: reset + ban) and the negated-key ambiguity. The
+//     bridge starts COLD from the compiled anchor, whose keys the checkpoint
+//     parser converts strictly.
+TEST(DashMnBridgeCursor, AFormatV2RecordWithMixedOperatorKeysIsRefusedAndReplayedCold)
+{
+    EXPECT_GE(MnBridgeCursorStore::kFormatVersion, 3u)
+        << "a v2 cursor carries mixed legacy/basic operator keys";
+    TempCursorStore cs("fmtv2");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+    auto b = cs.raw();
+    ASSERT_GT(b.size(), 28u);
+    b[24] = 2; b[25] = 0; b[26] = 0; b[27] = 0;   // byte for byte what a v2 build wrote
+    cs.write_raw(b);
+    std::string why;
+    EXPECT_FALSE(cs.store.load(why).has_value()) << "a v2 record must never be resumed into: " << why;
+    EXPECT_NE(why.find("format v2"), std::string::npos) << why;
+    CursorRun r(&cs.store, 1519546);
+    r.run();
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_NE(r.h.lane.restore_verdict().find("COLD"), std::string::npos) << r.h.lane.restore_verdict();
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    EXPECT_EQ(r.h.lane.replay_applied(), 3u) << "a refused v2 record must produce a FULL cold replay from the anchor";
+    const auto after = cs.raw();
+    ASSERT_GT(after.size(), 28u);
+    EXPECT_EQ(after[24], static_cast<uint8_t>(MnBridgeCursorStore::kFormatVersion));
+}
+
+// ── 6d. A v3 record is REFUSED (Dash Core v24): MNState rows with nVersion
+//     >= 3 now carry the v24 state block, which a v3 record never wrote.
+TEST(DashMnBridgeCursor, AFormatV3RecordFromBeforeTheV24StateIsRefused)
+{
+    EXPECT_GE(MnBridgeCursorStore::kFormatVersion, 4u);
+    TempCursorStore cs("fmtv3");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+    auto b = cs.raw();
+    ASSERT_GT(b.size(), 28u);
+    b[24] = 3; b[25] = 0; b[26] = 0; b[27] = 0;
+    cs.write_raw(b);
+    std::string why;
+    EXPECT_FALSE(cs.store.load(why).has_value()) << why;
+    EXPECT_NE(why.find("format v3"), std::string::npos) << why;
 }
 
 // ── 7. A fail-closed bridge must not be resumable ──────────────────────────
@@ -6780,7 +7129,7 @@ TEST(DashMnCheckpointBudgets, AClampedBudgetIsAnnouncedOncePerBridgeNotOncePerPu
     using Lane = MnCheckpointLane;
     BridgeHarness h;
     h.auto_deliver = false;
-    const uint32_t kWide = 40000;      // 8+400 / 8+160 / 4+40 -- all three clamp
+    const uint32_t kWide = 80000;      // 8+800 / 8+320 / 4+80 -- all three clamp
     fill_headers(h, kAnchorHeight, kAnchorHeight + kWide + 2000);
     h.tip = kAnchorHeight + 1;
 
@@ -6813,4 +7162,335 @@ TEST(DashMnCheckpointBudgets, AClampedBudgetIsAnnouncedOncePerBridgeNotOncePerPu
     // A re-arm is a NEW bridge: the announcement is owed again.
     h.lane.arm(good_checkpoint());
     EXPECT_EQ(h.lane.budget_ceiling_warnings(), 0u);
+}
+
+// The other half of the stated bound: at the DEFAULT bridge bound no ceiling
+// is reached. A bridge that is allowed to start must get its full window-sized
+// budgets; if the default limit outgrows the ceilings, the clamp turns into an
+// everyday event and the "UNMEASURED" counts it leaves behind stop meaning
+// anything. Raising kDefaultMaxBridgeBlocks without its ceilings fails here.
+TEST(DashMnCheckpointBudgets, AtTheDefaultBridgeBoundNoCeilingIsReached)
+{
+    using Lane = MnCheckpointLane;
+    BridgeHarness h;
+    h.auto_deliver = false;
+    const uint32_t kMax = Lane::kDefaultMaxBridgeBlocks;
+    fill_headers(h, kAnchorHeight, kAnchorHeight + kMax + 10);
+    h.tip = kAnchorHeight + 1;
+
+    h.lane.arm(good_checkpoint());          // the stock bound: no set_max_bridge_blocks
+    h.lane.pump();
+    h.tip = kAnchorHeight + kMax;           // the widest window the default allows
+    h.lane.pump();
+
+    EXPECT_EQ(h.lane.budget_ceiling_warnings(), 0u)
+        << "a window-sized budget is clamped at the default bridge bound";
+    EXPECT_EQ(h.lane.revive_probe_cap(), Lane::kReviveProbeBase + kMax / Lane::kReviveProbePerBlocks);
+    EXPECT_EQ(h.lane.ondemand_cap(),     Lane::kOnDemandFoldBase + kMax / Lane::kOnDemandFoldPerBlocks);
+    EXPECT_EQ(h.lane.sml_recovery_cap(), static_cast<size_t>(4 + kMax / 1000));
+    EXPECT_LT(h.lane.revive_probe_cap(), Lane::kReviveProbeCapMax);
+    EXPECT_LT(h.lane.ondemand_cap(),     Lane::kOnDemandFoldCapMax);
+    EXPECT_LT(h.lane.sml_recovery_cap(), Lane::kSmlRecoveryCapMax);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// F2 / F3 — A GAP IS NOT DIVERGENCE; THE CURSOR FOLLOWS THE TIP
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// THE INCIDENT (hotel reserve, 2026-10-26 22:06 and 10-27 02:18 MSK). Two
+// payee APPLY GAPs in one process — a block the payee lane was never offered,
+// not a disagreement with the chain. The first re-arm resumed a 198-block-old
+// cursor (persisted every 250 blocks, never after publish) and recorded the
+// gap as "evidence of divergence"; the second then had its sound cursor
+// refused by R8 [divergence-lineage] and replayed 12 571 blocks cold, and each
+// re-arm spent one of kMaxRearms = 3 — a third gap would have blocked the lane
+// until restart. These pin the three fixes: a gap records no divergence and
+// burns no rung (F2), it resumes from the live payee cursor (F2), and the
+// cursor is persisted at every fold at the tip (F3).
+
+namespace {
+
+using RearmReason = MnCheckpointLane::RearmReason;
+using LiveSeed    = MnCheckpointLane::LiveSeed;
+
+/// The maintainer's live payee queue: the lane's published set folded forward
+/// by the same MnStateMachine::apply_block, one contiguous block at a time.
+std::vector<std::pair<uint256, MNState>> fold_forward(
+    const std::vector<std::pair<uint256, MNState>>& set, uint32_t as_of,
+    const std::map<uint32_t, dash::coin::BlockType>& blocks, uint32_t to)
+{
+    dash::coin::MnStateMachine sm;
+    sm.load(set, as_of);
+    for (uint32_t h = as_of + 1; h <= to; ++h) {
+        auto r = sm.apply_block(blocks.at(h), h);
+        EXPECT_FALSE(r.gap_detected || r.payee_desync) << "fixture fold at h=" << h;
+    }
+    return {sm.entries().begin(), sm.entries().end()};
+}
+
+} // namespace
+
+// ── KAT 8. A gap ask records no divergence and burns no rung; the NEXT gap
+// re-arm still resumes the persisted cursor (the 02:18 episode refused it
+// under R8 and replayed cold).
+TEST(DashMnCheckpointGapReseed, Rearm_GapAskDoesNotRecordDivergence)
+{
+    TempCursorStore cs("gap-divergence");
+    CursorRun r(&cs.store, 1519544);
+    r.run();
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    auto& lane = r.h.lane;
+
+    // Gap #1 (22:06:45): the chain moved on to 1519545.
+    r.h.tip = 1519545;
+    r.h.published = false;
+    ASSERT_EQ(lane.rearm(good_checkpoint(), "gap 1", RearmReason::Gap),
+              MnCheckpointLane::RearmOutcome::Armed)
+        << lane.last_rearm_reason();
+    EXPECT_EQ(lane.first_divergence_height(), 0u)
+        << "a block the payee lane was never offered is not evidence that the"
+           " queue diverged from the chain";
+    EXPECT_EQ(lane.rearms(), 0u) << "a gap must not burn a re-arm rung";
+    lane.pump();
+    ASSERT_TRUE(r.h.published) << lane.status();
+    EXPECT_EQ(r.h.published_as_of, 1519545u);
+
+    // Gap #2 (02:18:06): the record now sits ABOVE the first gap's tip — the
+    // exact shape R8 refused.
+    r.h.tip = 1519546;
+    r.h.published = false;
+    r.h.requested.clear();
+    ASSERT_EQ(lane.rearm(good_checkpoint(), "gap 2", RearmReason::Gap),
+              MnCheckpointLane::RearmOutcome::Armed)
+        << lane.last_rearm_reason();
+    lane.pump();
+    EXPECT_TRUE(lane.cursor_restored())
+        << "R8 must not refuse a sound cursor over a transport gap: "
+        << lane.restore_verdict();
+    EXPECT_EQ(lane.restored_at(), 1519545u);
+    ASSERT_TRUE(r.h.published) << lane.status();
+    for (uint32_t asked : r.h.requested)
+        EXPECT_GT(asked, 1519545u) << "h=" << asked << " — a cold replay";
+    EXPECT_EQ(lane.rearms(), 0u);
+    EXPECT_EQ(lane.gap_rearms(), 2u);
+    EXPECT_EQ(lane.first_divergence_height(), 0u);
+}
+
+// ── KAT 9. A gap re-seed resumes from the LIVE payee cursor C and replays
+// C+1..tip only — no persisted record needed — and publishes exactly what a
+// continuous bridge publishes.
+TEST(DashMnCheckpointGapReseed, Rearm_GapResumesFromLiveCursor)
+{
+    CursorRun r(nullptr, 1519544);   // no store: only the live seed can help
+    r.run();
+    ASSERT_TRUE(r.h.published) << r.h.lane.status();
+    auto& lane = r.h.lane;
+
+    LiveSeed live;
+    live.entries    = fold_forward(r.h.published_set, 1519544, r.h.blocks, 1519545);
+    live.as_of      = 1519545;
+    live.as_of_hash = synth_block_hash(1519545);
+
+    r.h.tip = 1519546;
+    r.h.published = false;
+    r.h.requested.clear();
+    ASSERT_EQ(lane.rearm(good_checkpoint(), "gap", RearmReason::Gap, &live),
+              MnCheckpointLane::RearmOutcome::Armed)
+        << lane.last_rearm_reason();
+    lane.pump();
+    EXPECT_TRUE(lane.resumed_from_live()) << lane.restore_verdict();
+    EXPECT_EQ(lane.restored_at(), 1519545u);
+    EXPECT_EQ(r.h.requested, (std::vector<uint32_t>{1519546}))
+        << "a gap at live cursor C replays C+1..tip, nothing below";
+    ASSERT_TRUE(r.h.published) << lane.status();
+    EXPECT_EQ(r.h.published_as_of, 1519546u);
+
+    CursorRun cont(nullptr, 1519546);
+    cont.run();
+    ASSERT_TRUE(cont.h.published);
+    EXPECT_EQ(as_map(r.h.published_set), as_map(cont.h.published_set))
+        << "the resumed set must be the set a continuous bridge publishes";
+}
+
+// ── KAT 9b. The live seed is adjudicated like any record: a seed whose block
+// is no longer the header chain's block at its height (a reorg) is REFUSED
+// and the re-arm falls back to the anchor — never a wrong queue.
+TEST(DashMnCheckpointGapReseed, Rearm_GapLiveCursorOnAReorgedBlockIsRefused)
+{
+    CursorRun r(nullptr, 1519544);
+    r.run();
+    ASSERT_TRUE(r.h.published);
+    auto& lane = r.h.lane;
+
+    LiveSeed live;
+    live.entries    = fold_forward(r.h.published_set, 1519544, r.h.blocks, 1519545);
+    live.as_of      = 1519545;
+    live.as_of_hash = synth_block_hash(999);   // not the chain's block there
+
+    r.h.tip = 1519546;
+    r.h.published = false;
+    r.h.requested.clear();
+    ASSERT_EQ(lane.rearm(good_checkpoint(), "gap", RearmReason::Gap, &live),
+              MnCheckpointLane::RearmOutcome::Armed);
+    lane.pump();
+    EXPECT_FALSE(lane.resumed_from_live());
+    EXPECT_FALSE(lane.cursor_restored());
+    ASSERT_FALSE(r.h.requested.empty());
+    EXPECT_EQ(r.h.requested.front(), 1519544u) << "fell back to the anchor";
+    ASSERT_TRUE(r.h.published) << lane.status();
+}
+
+// ── KAT 10. Three gap asks in one process: every one re-arms, none counts
+// against kMaxRearms, the lane is never terminally blocked.
+TEST(DashMnCheckpointGapReseed, Rearm_ThirdGapDoesNotTerminallyBlock)
+{
+    TempCursorStore cs("gap-three");
+    CursorRun r(&cs.store, 1519544);
+    r.run();
+    ASSERT_TRUE(r.h.published);
+    auto& lane = r.h.lane;
+    for (uint32_t i = 1; i <= 3; ++i) {
+        r.h.tip = std::min<uint32_t>(1519544 + i, 1519546);
+        r.h.published = false;
+        EXPECT_EQ(lane.rearm(good_checkpoint(), "gap " + std::to_string(i),
+                             RearmReason::Gap),
+                  MnCheckpointLane::RearmOutcome::Armed)
+            << "gap #" << i << ": " << lane.last_rearm_reason();
+        lane.pump();
+    }
+    EXPECT_EQ(lane.gap_rearms(), 3u);
+    EXPECT_EQ(lane.rearms(), 0u) << "kMaxRearms bounds DESYNCS, not transport holes";
+    EXPECT_FALSE(lane.rearm_blocked());
+    EXPECT_EQ(lane.first_divergence_height(), 0u);
+}
+
+// ── GUARD (F3 x desync). Live-follow records describe the queue that just
+// DESYNCED, so a desync re-arm still resumes from the last BRIDGE publish —
+// today's semantics — and puts that record back on disk.
+TEST(DashMnCheckpointGapReseed, Rearm_DesyncAfterLiveFollowResumesFromTheBridgePublish)
+{
+    TempCursorStore cs("desync-live");
+    CursorRun r(&cs.store, 1519544);
+    r.run();
+    ASSERT_TRUE(r.h.published);
+    auto& lane = r.h.lane;
+    const auto at45 = fold_forward(r.h.published_set, 1519544, r.h.blocks, 1519545);
+    lane.note_live_fold(std::map<uint256, MNState>(at45.begin(), at45.end()),
+                        1519545, synth_block_hash(1519545));
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec) << why;
+    ASSERT_EQ(rec->cursor_height, 1519545u) << "live fold persisted";
+
+    r.h.tip = 1519546;
+    r.h.published = false;
+    r.h.requested.clear();
+    ASSERT_EQ(lane.rearm(good_checkpoint(), "desync", RearmReason::Desync),
+              MnCheckpointLane::RearmOutcome::Armed);
+    rec = cs.store.load(why);
+    ASSERT_TRUE(rec) << why;
+    EXPECT_EQ(rec->cursor_height, 1519544u)
+        << "the implicated live record is replaced by the bridge publish";
+    lane.pump();
+    EXPECT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    EXPECT_EQ(lane.restored_at(), 1519544u)
+        << "a desync must not resume the queue that desynced";
+    EXPECT_FALSE(lane.resumed_from_live());
+    EXPECT_EQ(lane.rearms(), 1u);
+}
+
+// ── KAT 11. The cursor is persisted on every fold at the tip: during the
+// bridge's chase (within kPersistAtTipSlack of the tip, even with the shipped
+// 250-block interval) and on every LIVE fold after publish, so a restart
+// resumes from the last fold.
+TEST(DashMnCheckpointGapReseed, Persist_EveryFoldAtTip)
+{
+    TempCursorStore cs("persist-tip");
+    {
+        CursorRun r(&cs.store, 1519544);
+        r.h.lane.set_persist_every(MnCheckpointLane::kDefaultPersistEvery);
+        r.run();
+        ASSERT_TRUE(r.h.published);
+        auto& lane = r.h.lane;
+        // Live folds after publish (the maintainer's queue at the tip).
+        const auto at45 = fold_forward(r.h.published_set, 1519544, r.h.blocks, 1519545);
+        lane.note_live_fold(std::map<uint256, MNState>(at45.begin(), at45.end()),
+                            1519545, synth_block_hash(1519545));
+        std::string why;
+        auto rec = cs.store.load(why);
+        ASSERT_TRUE(rec) << why;
+        EXPECT_EQ(rec->cursor_height, 1519545u);
+        EXPECT_TRUE(rec->contiguous());
+        const auto at46 = fold_forward(at45, 1519545, r.h.blocks, 1519546);
+        lane.note_live_fold(std::map<uint256, MNState>(at46.begin(), at46.end()),
+                            1519546, synth_block_hash(1519546));
+        rec = cs.store.load(why);
+        ASSERT_TRUE(rec) << why;
+        EXPECT_EQ(rec->cursor_height, 1519546u) << "every live fold at the tip";
+        EXPECT_EQ(lane.live_persist_writes(), 2u);
+    }
+    // A restart resumes from the last LIVE fold: nothing to replay.
+    CursorRun r2(&cs.store, 1519546);
+    r2.run();
+    EXPECT_TRUE(r2.h.lane.cursor_restored()) << r2.h.lane.restore_verdict();
+    EXPECT_EQ(r2.h.lane.restored_at(), 1519546u);
+    EXPECT_TRUE(r2.h.requested.empty());
+
+    // Bridge chase at the tip with the shipped interval: every fold persisted.
+    TempCursorStore cs3("persist-chase");
+    CursorRun r3(&cs3.store, 1519546);
+    r3.h.lane.set_persist_every(MnCheckpointLane::kDefaultPersistEvery);
+    r3.run();
+    ASSERT_TRUE(r3.h.published);
+    EXPECT_GE(r3.h.lane.persist_writes(), 3u)
+        << "three folds within kPersistAtTipSlack of the tip: three records,"
+           " not one per 250";
+}
+
+// ── 4e. A live-follow record is built from the maintainer's set, so it
+// carries none of the bridge machine's measurement ledgers; a resume from it
+// holds exactly what a continuous run's maintainer holds (none).
+TEST(DashMnBridgeCursor, LiveFollowRecordCarriesNoBridgeLedgers)
+{
+    TempCursorStore cs("liveledgers");
+    { CursorRun a(&cs.store, 1519544); a.run(); ASSERT_TRUE(a.h.published); }
+
+    // Give the bridge machine ledgers through a resume one block below the
+    // tip (a resume AT the tip holds until something new is fetched).
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec.has_value()) << why;
+    ASSERT_EQ(rec->cursor_height, 1519544u);
+    rec->ban_state_measured_at = 1519544;
+    rec->unmeasured_revive_at = { {uint256S(kQ1), 1519543u}, {uint256S(kQ2), 1519544u} };
+    ASSERT_TRUE(cs.store.store(*rec));
+
+    {
+        CursorRun r(&cs.store, 1519545);
+        r.run();
+        ASSERT_TRUE(r.h.lane.cursor_restored()) << r.h.lane.restore_verdict();
+        ASSERT_TRUE(r.h.published) << r.h.lane.status();
+        ASSERT_NE(r.h.lane.ban_state_measured_at(), 0u)
+            << "the bridge machine must hold a measurement for this KAT to mean anything";
+
+        // The maintainer folds the next block; that is the record now on disk.
+        const auto at46 = fold_forward(r.h.published_set, 1519545, r.h.blocks, 1519546);
+        r.h.lane.note_live_fold(std::map<uint256, MNState>(at46.begin(), at46.end()),
+                                1519546, synth_block_hash(1519546));
+        auto live = cs.store.load(why);
+        ASSERT_TRUE(live.has_value()) << why;
+        EXPECT_EQ(live->cursor_height, 1519546u);
+        EXPECT_EQ(live->ban_state_measured_at, 0u)
+            << "the bridge's measurement does not describe the maintainer's set";
+        EXPECT_TRUE(live->unmeasured_revive_at.empty())
+            << "the bridge's revive ledger does not describe the maintainer's set";
+    }
+
+    // A restart resumes from the live record and holds no ledgers.
+    CursorRun r2(&cs.store, 1519546);
+    r2.run();
+    ASSERT_TRUE(r2.h.lane.cursor_restored()) << r2.h.lane.restore_verdict();
+    EXPECT_EQ(r2.h.lane.restored_at(), 1519546u);
+    EXPECT_EQ(r2.h.lane.ban_state_measured_at(), 0u);
+    EXPECT_EQ(r2.h.lane.unmeasured_revives(), 0u);
 }
