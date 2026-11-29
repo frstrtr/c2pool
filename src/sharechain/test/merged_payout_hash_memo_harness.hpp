@@ -15,8 +15,11 @@
 // disconnected segment), the missing parent arriving later, a genesis share,
 // removal of a head (ShareChain::remove branches 1/2), of a tail child
 // (branches 3/4) and of a share with children (aborted), and re-adding a
-// removed hash with its own content. Every hash has a rank and a prev link
-// points to a strictly lower rank, so no prev-link cycle can form.
+// removed hash with its own content. Shares enter and leave the tracker's
+// verified set at random, and some V36 shares carry merged_addresses (they
+// fill the Tier-1.5 table as they arrive): neither may change a result.
+// Every hash has a rank and a prev link points to a strictly lower rank, so
+// no prev-link cycle can form.
 // Some hashes share their low 64 bits with an earlier hash (the chain's
 // hasher), so a memo that compared a truncated key would serve the wrong
 // entry.
@@ -89,7 +92,34 @@ struct Spec
     int kind{0};             // 0: the lane's V36 share; others lane-defined
     uint32_t timestamp{1700000000u};
     uint32_t absheight{1};
+    bool merged_addr{false}; // a DOGE (0x62) merged address, on share types that carry them
 };
+
+// The payee's DOGE payout script (a P2PKH form; the bytes only identify it).
+inline std::vector<unsigned char> merged_script(uint32_t payee)
+{
+    const uint256 h = make_hash(0x3e46ed, payee);
+    std::vector<unsigned char> s{0x76, 0xa9, 0x14};
+    s.insert(s.end(), h.data(), h.data() + 20);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return s;
+}
+
+// Sets the spec's merged address on a share type that carries
+// m_merged_addresses (the V36 share; LTC's 3601 share too).
+template <typename ShareT>
+void set_merged_addresses(ShareT* sh, const Spec& s)
+{
+    if constexpr (requires { sh->m_merged_addresses; }) {
+        if (!s.merged_addr)
+            return;
+        typename decltype(sh->m_merged_addresses)::value_type e;
+        e.m_chain_id = 0x62;
+        e.m_script.m_data = merged_script(s.payee);
+        sh->m_merged_addresses.push_back(e);
+    }
+}
 
 inline uint32_t bits_for(uint64_t n)
 {
@@ -154,6 +184,7 @@ struct Forest
         s.donation = kDonations[pick(5)];
         s.desired_version = chance(10) ? 35 : 36;
         s.kind = Lane::kKinds > 1 && chance(25) ? 1 + static_cast<int>(pick(Lane::kKinds - 1)) : 0;
+        s.merged_addr = chance(30);
         s.timestamp = 1700000000u + static_cast<uint32_t>(rank_of[h] * 10.0);
         auto pit = spec_of.find(prev);
         s.absheight = pit != spec_of.end() ? pit->second.absheight + 1 : 1;
@@ -269,6 +300,25 @@ struct Forest
         add_share(fresh(), present[pick(present.size())]);
     }
 
+    // A random present share into the verified set, or (one time in three) a
+    // verified one out of it. verified borrows the chain's share objects.
+    void verify_step()
+    {
+        auto& v = tracker.verified;
+        std::vector<uint256> in, out;
+        for (const auto& h : universe) {
+            if (!tracker.chain.contains(h))
+                continue;
+            (v.contains(h) ? in : out).push_back(h);
+        }
+        if (!in.empty() && (out.empty() || chance(33))) {
+            v.remove(in[pick(in.size())], /*owns_data=*/false);   // refused when it has verified children
+            return;
+        }
+        if (!out.empty())
+            v.add(tracker.chain.get_share(out[pick(out.size())]));
+    }
+
     // One random removal step. Returns whether something was removed.
     bool remove_step()
     {
@@ -284,6 +334,9 @@ struct Forest
             return false;
         const uint256 h = cand[pick(cand.size())];
         if (!tracker.chain.contains(h))
+            return false;
+        // verified borrows the share: out of it first, or the chain keeps it.
+        if (tracker.verified.contains(h) && !tracker.verified.remove(h, /*owns_data=*/false))
             return false;
         const bool ok = tracker.chain.remove(h);
         if (ok)
@@ -358,9 +411,9 @@ struct Result
     size_t at_cap{0};
 };
 
-// Randomised forests: after every add and every remove, the query set (4
-// heads, all when fewer, their parents, 8 random hashes, null) through the
-// memo and directly.
+// Randomised forests: after every add, remove and verified-set change, the
+// query set (4 heads, all when fewer, their parents, 8 random hashes, null)
+// through the memo and directly.
 // `capacity`: the memo size (a large one keeps every entry, so a stale entry
 // would be served instead of evicted).
 template <typename Lane>
@@ -373,8 +426,11 @@ Result run_forests(size_t seeds, size_t ops, size_t capacity, uint64_t salt)
         Forest<Lane> f(t, salt + seed * 7919 + capacity);
         f.extend(uint256(), 30);
         for (size_t op = 0; op < ops; ++op) {
-            if (f.chance(22))
+            const int what = std::uniform_int_distribution<int>(0, 99)(f.rng);
+            if (what < 22)
                 f.remove_step();
+            else if (what < 34)
+                f.verify_step();
             else
                 f.grow_step();
             r.c.run(t, f.query_set(8, 4), "forest");
@@ -484,8 +540,11 @@ Result run_threads(int readers, int rounds, int writes, uint64_t salt)
     for (int w = 0; w < writes; ++w) {
         {
             std::unique_lock<std::shared_mutex> g(lock);
-            if (f.chance(30))
+            const int what = std::uniform_int_distribution<int>(0, 99)(f.rng);
+            if (what < 30)
                 f.remove_step();
+            else if (what < 45)
+                f.verify_step();
             else
                 f.grow_step();
             pool = f.universe;

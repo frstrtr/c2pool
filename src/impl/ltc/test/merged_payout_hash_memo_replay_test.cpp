@@ -6,9 +6,9 @@
 // L1 (CI): the committed topology fixture of walk_replay_test.cpp (the newest
 // 2400 absheights of a recorded store, payout scripts replaced by indices),
 // testnet parameters (REAL_CHAIN_LENGTH 400), in three arrival orders (parents
-// first, children first, seeded random). After every add, then after every
-// removal of a drain (tail children removed until 400 shares are left): the
-// share just added or removed and its children, memo ==
+// first, children first, seeded random; one TEST each). After every add, then
+// after every removal of a drain (tail children removed until 400 shares are
+// left): the share just added or removed and its children, memo ==
 // compute_merged_payout_hash_uncached bitwise; every 16th step also 4 heads
 // (all when fewer) and their parents, every 64th step also 16 random fixture
 // hashes; at the end of each phase every head, its parent and 64 random
@@ -209,7 +209,14 @@ std::vector<uint256> tail_children(ltc::ShareTracker& t)
 
 // ── L1 ───────────────────────────────────────────────────────────────────────
 
-TEST(LtcMergedPayoutHashMemoReplay, CommittedFixtureMemoEqualsDirectAfterEveryAddAndRemove)
+namespace {
+
+enum class Arrival { ParentsFirst, ChildrenFirst, Random };
+
+// One arrival order of the committed fixture: every share added in that
+// order, then the tail drain to 400 shares (one TEST per order, so ctest runs
+// them in parallel).
+void replay_committed_fixture(Arrival arrival)
 {
     QuietLog quiet;
     TestnetScope testnet(true);
@@ -219,58 +226,75 @@ TEST(LtcMergedPayoutHashMemoReplay, CommittedFixtureMemoEqualsDirectAfterEveryAd
     for (const auto& r : recs)
         pool.push_back(fixture_hash(r.idx));
 
-    std::vector<size_t> forward(recs.size());
+    std::vector<size_t> order(recs.size());
     for (size_t i = 0; i < recs.size(); ++i)
-        forward[i] = i;
-    std::stable_sort(forward.begin(), forward.end(),
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
                      [&](size_t x, size_t y) { return recs[x].absheight < recs[y].absheight; });
-    std::vector<size_t> backward(forward.rbegin(), forward.rend());
-    std::vector<size_t> shuffled = forward;
-    std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937_64(20261128));
-
-    const struct { const char* name; const std::vector<size_t>* order; } orders[] = {
-        {"parents-first", &forward}, {"children-first", &backward}, {"random", &shuffled}};
-    for (const auto& o : orders) {
-        SCOPED_TRACE(o.name);
-        ltc::ShareTracker t;
-        t.merged_payout_hash_memo_for_test().set_capacity_for_test(4096);
-        std::mt19937_64 rng(0xf1c5);
-        mph_test::Compare c;
-        size_t step = 0, adds = 0, removes = 0;
-        for (size_t i : *o.order) {
-            const uint256 h = fixture_hash(recs[i].idx);
-            t.add(make_topo_share(recs[i]));
-            ++adds;
-            ++step;
-            c.run(t, queries(t, with_children(t, h), pool, step % 64 == 0 ? 16 : 0, rng, step % 16 == 0 ? 4 : 0), "add");
-            if (::testing::Test::HasFailure())
-                return;
-        }
-        c.run(t, queries(t, {}, pool, 64, rng), "added");
-        // Drain: tail children removed one at a time until 400 shares are left.
-        while (t.chain.size() > 400) {
-            auto tc = tail_children(t);
-            if (tc.empty())
-                break;
-            const uint256 h = tc[std::uniform_int_distribution<size_t>(0, tc.size() - 1)(rng)];
-            ASSERT_TRUE(t.chain.remove(h));
-            ++removes;
-            ++step;
-            c.run(t, queries(t, with_children(t, h), pool, step % 64 == 0 ? 16 : 0, rng, step % 16 == 0 ? 4 : 0), "remove");
-            if (::testing::Test::HasFailure())
-                return;
-        }
-        c.run(t, queries(t, {}, pool, 64, rng), "drained");
-        EXPECT_EQ(c.mismatches, 0u) << c.first_mismatch;
-        EXPECT_GT(c.nonzero, 1000u);
-        EXPECT_GT(removes, 1000u);
-        const auto st = t.merged_payout_hash_memo_for_test().stats();
-        EXPECT_GT(st.hits, st.misses);
-        std::printf("[LtcMergedPayoutHashMemoReplay L1 %s] adds=%zu removes=%zu calls=%zu nonzero=%zu "
-                    "hits=%llu misses=%llu\n",
-                    o.name, adds, removes, c.calls, c.nonzero, static_cast<unsigned long long>(st.hits),
-                    static_cast<unsigned long long>(st.misses));
+    const char* name = "parents-first";
+    if (arrival == Arrival::ChildrenFirst) {
+        std::reverse(order.begin(), order.end());
+        name = "children-first";
+    } else if (arrival == Arrival::Random) {
+        std::shuffle(order.begin(), order.end(), std::mt19937_64(20261128));
+        name = "random";
     }
+
+    ltc::ShareTracker t;
+    t.merged_payout_hash_memo_for_test().set_capacity_for_test(4096);
+    std::mt19937_64 rng(0xf1c5);
+    mph_test::Compare c;
+    size_t step = 0, adds = 0, removes = 0;
+    for (size_t i : order) {
+        const uint256 h = fixture_hash(recs[i].idx);
+        t.add(make_topo_share(recs[i]));
+        ++adds;
+        ++step;
+        c.run(t, queries(t, with_children(t, h), pool, step % 64 == 0 ? 16 : 0, rng, step % 16 == 0 ? 4 : 0), "add");
+        if (::testing::Test::HasFailure())
+            return;
+    }
+    c.run(t, queries(t, {}, pool, 64, rng), "added");
+    // Drain: tail children removed one at a time until 400 shares are left.
+    while (t.chain.size() > 400) {
+        auto tc = tail_children(t);
+        if (tc.empty())
+            break;
+        const uint256 h = tc[std::uniform_int_distribution<size_t>(0, tc.size() - 1)(rng)];
+        ASSERT_TRUE(t.chain.remove(h));
+        ++removes;
+        ++step;
+        c.run(t, queries(t, with_children(t, h), pool, step % 64 == 0 ? 16 : 0, rng, step % 16 == 0 ? 4 : 0), "remove");
+        if (::testing::Test::HasFailure())
+            return;
+    }
+    c.run(t, queries(t, {}, pool, 64, rng), "drained");
+    EXPECT_EQ(c.mismatches, 0u) << name << ": " << c.first_mismatch;
+    EXPECT_GT(c.nonzero, 1000u) << name;
+    EXPECT_GT(removes, 1000u) << name;
+    const auto st = t.merged_payout_hash_memo_for_test().stats();
+    EXPECT_GT(st.hits, st.misses) << name;
+    std::printf("[LtcMergedPayoutHashMemoReplay L1 %s] adds=%zu removes=%zu calls=%zu nonzero=%zu "
+                "hits=%llu misses=%llu\n",
+                name, adds, removes, c.calls, c.nonzero, static_cast<unsigned long long>(st.hits),
+                static_cast<unsigned long long>(st.misses));
+}
+
+}  // namespace
+
+TEST(LtcMergedPayoutHashMemoReplay, CommittedFixtureParentsFirstMemoEqualsDirectAfterEveryAddAndRemove)
+{
+    replay_committed_fixture(Arrival::ParentsFirst);
+}
+
+TEST(LtcMergedPayoutHashMemoReplay, CommittedFixtureChildrenFirstMemoEqualsDirectAfterEveryAddAndRemove)
+{
+    replay_committed_fixture(Arrival::ChildrenFirst);
+}
+
+TEST(LtcMergedPayoutHashMemoReplay, CommittedFixtureRandomOrderMemoEqualsDirectAfterEveryAddAndRemove)
+{
+    replay_committed_fixture(Arrival::Random);
 }
 
 // ── L2: the full recorded store ──────────────────────────────────────────────

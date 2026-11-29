@@ -2635,24 +2635,34 @@ public:
     // Memoized: the result is a pure function of (prev_share_hash, chain_len,
     // PoolConfig::is_testnet), chain_len = min(get_height(prev), REAL_CHAIN_LENGTH)
     // (sharechain/merged_payout_hash_memo.hpp lists what the computation
-    // reads). block_target is not read. A miss computes it below, uncached.
+    // reads). block_target is not read.
+    //
+    // Invariants the memo relies on:
+    //   - the hash path reads only the share fields and the walk (chain_id =
+    //     nullopt: never the Tier-1.5 m_miner_merged_addr table, never the
+    //     verified set);
+    //   - the caller holds the tracker lock, shared or exclusive, for the
+    //     whole call; the chain is only changed under the exclusive lock.
+    // chain_len is derived once here and the hash is computed for that
+    // chain_len, so the stored value is the one for the key.
     uint256 compute_merged_payout_hash(
         const uint256& prev_share_hash, const uint256& block_target)
     {
-        if (!m_merged_payout_hash_memo_on.load(std::memory_order_relaxed) ||
-            prev_share_hash.IsNull() || !chain.contains(prev_share_hash))
-            return compute_merged_payout_hash_uncached(prev_share_hash, block_target);
-        // The chain_len the computation uses: has_depth(h, n) == !(n > get_height(h)),
-        // so this is min(get_height(prev), rcl), walking at most rcl shares
-        // when the chain is that deep.
+        if (prev_share_hash.IsNull() || !chain.contains(prev_share_hash))
+            return uint256{};
+        // has_depth(h, n) == !(n > get_height(h)), so this is
+        // min(get_height(prev), rcl), walking at most rcl shares when the
+        // chain is that deep. prev is present: chain_len >= 1.
         const uint32_t rcl = PoolConfig::real_chain_length();
         const int32_t chain_len = chain.has_depth(prev_share_hash, rcl)
             ? static_cast<int32_t>(rcl)
             : chain.get_height(prev_share_hash);
+        if (!m_merged_payout_hash_memo_on.load(std::memory_order_relaxed))
+            return compute_merged_payout_hash_at(prev_share_hash, chain_len);
         const chain::MergedPayoutHashMemo::Key key{prev_share_hash, chain_len, PoolConfig::is_testnet};
         if (auto hit = m_merged_payout_hash_memo.find(key))
             return *hit;
-        const uint256 result = compute_merged_payout_hash_uncached(prev_share_hash, block_target);
+        const uint256 result = compute_merged_payout_hash_at(prev_share_hash, chain_len);
         m_merged_payout_hash_memo.insert(key, result);
         return result;
     }
@@ -2665,7 +2675,8 @@ public:
     }
     chain::MergedPayoutHashMemo& merged_payout_hash_memo_for_test() { return m_merged_payout_hash_memo; }
 
-    // The computation, uncached.
+    // The computation, uncached (chain_len from get_height, the form before
+    // the memo; the KATs compare the memo with it).
     // Format: sorted "addr_hex:weight|...|T:total|D:donation" → SHA256d
     // Returns zero uint256 if no V36 shares in window.
     //
@@ -2686,7 +2697,16 @@ public:
         auto height = chain.get_height(prev_share_hash);
         if (height == 0)
             return uint256{};
+        return compute_merged_payout_hash_at(
+            prev_share_hash, std::min(height, static_cast<int32_t>(PoolConfig::real_chain_length())));
+    }
 
+    // The hash of the merged PPLNS weights of the first chain_len shares of
+    // the walk from prev_share_hash (present, chain_len >= 1, at most its
+    // height). Both compute_merged_payout_hash and the uncached form above
+    // call it.
+    uint256 compute_merged_payout_hash_at(const uint256& prev_share_hash, int32_t chain_len)
+    {
         // No chain depth guard — p2pool computes merged_payout_hash for ANY
         // height > 0 using chain_length = min(height, REAL_CHAIN_LENGTH).
         // The previous guard (height < CHAIN_LENGTH → return zero) caused
@@ -2696,9 +2716,6 @@ public:
         // Unlimited desired_weight — V36 exponential decay handles windowing.
         uint288 unlimited_weight;
         unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-        auto chain_len = std::min(height,
-                                  static_cast<int32_t>(PoolConfig::real_chain_length()));
-
         // Walk RAW chain (not verified) — matches p2pool's compute_merged_payout_hash
         // which uses tracker (raw). Using verified chain causes hash mismatch when
         // the verified chain is shorter (during sync or with missing ancestors).
@@ -2782,6 +2799,9 @@ public:
         // Per-address merged PPLNS breakdown — log once per new chain height
         // for death valley comparison between p2pool and c2pool.
         {
+            // The chain height labels these lines and gates them (once per
+            // new height); the hash above reads chain_len only.
+            const int32_t height = chain.get_height(prev_share_hash);
             static std::atomic<int32_t> s_last_log_height{-1};
             if (s_last_log_height.exchange(height) != height) {
                 LOG_INFO << "[MERGED-PPLNS] height=" << height

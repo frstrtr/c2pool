@@ -3,10 +3,11 @@
 // is memoized by (prev share hash, chain_len, network flag); the memo returns
 // the value the direct computation returns. Same scenarios as the LTC KAT
 // (src/impl/ltc/test/merged_payout_hash_memo_test.cpp), on BIP110 V36 shares:
-//   - randomised forests, after every add and every remove: 4 heads (all
-//     when fewer), their parents, 8 random hashes and null, memo ==
-//     compute_merged_payout_hash_uncached bitwise (a memo that keeps every entry, and the production
-//     size);
+//   - randomised forests (shares entering and leaving the verified set, V36
+//     shares with merged_addresses), after every add, remove and
+//     verified-set change: 4 heads (all when fewer), their parents, 8 random
+//     hashes and null, memo == compute_merged_payout_hash_uncached bitwise
+//     (a memo that keeps every entry, and the production size);
 //   - chain_len through REAL_CHAIN_LENGTH (8640) and back;
 //   - reader threads under the shared lock with a writer under the exclusive
 //     lock (ThreadSanitizer on the build host);
@@ -69,6 +70,7 @@ struct Bip110Lane {
         sh->m_min_header.m_bits = 0x1a0fffff;
         sh->m_pubkey_hash = payee_hash(s.payee);
         sh->m_pubkey_type = s.pubkey_type;
+        mph_test::set_merged_addresses(sh, s);
         ShareType st;
         st = sh;
         return st;

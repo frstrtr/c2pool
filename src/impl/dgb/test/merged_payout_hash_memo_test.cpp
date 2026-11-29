@@ -6,11 +6,12 @@
 // (src/impl/ltc/test/merged_payout_hash_memo_test.cpp), on DGB shares (V36,
 // V35 with a DGB "D..." address, V35 with an address that does not decode),
 // plus the stratum job producer:
-//   - randomised forests, after every add and every remove: 4 heads (all
-//     when fewer), their parents, 8 random hashes and null, memo ==
-//     compute_merged_payout_hash_uncached bitwise (a memo that keeps every entry, and the production
-//     size), on testnet (REAL_CHAIN_LENGTH 400, the cap is reached) and
-//     mainnet;
+//   - randomised forests (shares entering and leaving the verified set, V36
+//     shares with merged_addresses), after every add, remove and
+//     verified-set change: 4 heads (all when fewer), their parents, 8 random
+//     hashes and null, memo == compute_merged_payout_hash_uncached bitwise
+//     (a memo that keeps every entry, and the production size), on testnet
+//     (REAL_CHAIN_LENGTH 400, the cap is reached) and mainnet;
 //   - chain_len through REAL_CHAIN_LENGTH and back;
 //   - sessions: build_conn_job_inputs (the per-connection job producer
 //     lifted from main_dgb) for S = 1..8 sessions of a notify cycle with
@@ -93,6 +94,7 @@ struct DgbLane {
             fill(sh);
             sh->m_pubkey_hash = payee_hash(s.payee);
             sh->m_pubkey_type = s.pubkey_type;
+            mph_test::set_merged_addresses(sh, s);
             st = sh;
         } else {
             auto* sh = new dgb::PaddingBugfixShare();

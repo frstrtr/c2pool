@@ -244,8 +244,8 @@ jobs:
               bip110_inbound_listener_kat \
               bip110_local_mint_verify_kat \
               bip110_m2_workshape_kat \
-              bip110_merged_payout_hash_memo_kat \
               bip110_m3_serving_kat \
+              bip110_merged_payout_hash_memo_kat \
               bip110_multiminer_pplns_kat \
               bip110_peer_discovery_kat \
               bip110_peer_info_snapshot_kat \

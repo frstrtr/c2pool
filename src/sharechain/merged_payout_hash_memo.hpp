@@ -13,7 +13,16 @@
 //     address decode (get_share_script).
 // block_target is not read. The skip list it builds is a fresh one per call;
 // with an unlimited desired weight its sum covers exactly chain_len shares
-// whatever the skip levels are.
+// whatever the skip levels are. The tracker derives chain_len once and
+// computes the hash for that chain_len (compute_merged_payout_hash_at), so a
+// stored value is always the one for its key.
+//
+// Invariant 1, the inputs: the hash path calls merged_weights_delta with
+// chain_id = nullopt. It must not read the Tier-1.5 table
+// (m_miner_merged_addr, filled as shares with merged_addresses arrive), the
+// verified set, or any other tracker state that changes while the key does
+// not. The forest KATs mark shares verified at random and give V36 shares
+// merged_addresses, so such a read turns them red.
 //
 // A share's hash commits to its prev link and to all of those fields (the
 // share hash is the header hash; the header commits the generation
@@ -28,6 +37,12 @@
 // row (every stratum session of a notify cycle and every tx-only refresh ask
 // for the frozen best share; a received share and a mint ask for their prev,
 // which is usually the best).
+//
+// Invariant 2, the lock: every caller holds the tracker lock, shared or
+// exclusive, for the whole call (the key's chain_len, the walk and the
+// insert see one chain), and the chain is changed only under the exclusive
+// lock. The callers today: ref_hash_fn and the DGB job producer (shared),
+// share check and mint (exclusive).
 //
 // Threads: the trackers call it under a SHARED tracker lock from several
 // threads at once, so find() and insert() hold m_mutex. It is a leaf lock: the

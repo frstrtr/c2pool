@@ -6,11 +6,13 @@
 //
 //   - randomised forests (V36, 3601 and V35-address shares, missing parents,
 //     forks, head / tail-child removals, re-adds, hashes that share their low
-//     64 bits): after every add and every remove, for 4 heads (all when
-//     fewer), their parents, 8 random hashes and the null hash, the memo
-//     result equals compute_merged_payout_hash_uncached bitwise, with a memo
-//     large enough to keep every entry (a stale entry would be served) and
-//     with the production size;
+//     64 bits, shares entering and leaving the verified set, merged_addresses
+//     on V36 and 3601 shares): after every add, remove and verified-set
+//     change, for 4 heads (all when fewer), their parents, 8 random hashes
+//     and the null hash, the memo result equals
+//     compute_merged_payout_hash_uncached bitwise, with a memo large enough
+//     to keep every entry (a stale entry would be served) and with the
+//     production size;
 //   - chain_len across the cap: a chain whose height grows through
 //     REAL_CHAIN_LENGTH (missing parents arriving) and shrinks back through it
 //     (tail children removed), every step compared;
@@ -107,6 +109,7 @@ struct LtcLane {
                 fill(sh);
                 sh->m_pubkey_hash = payee_hash(s.payee);
                 sh->m_pubkey_type = s.pubkey_type;
+                mph_test::set_merged_addresses(sh, s);
             };
             if (s.kind == 1) {
                 auto* sh = new ltc::MergedMiningShareV3601();
