@@ -78,8 +78,9 @@ inline bool is_scrypt_header(int32_t n_version) noexcept
 // Three-way V36 disposition of an incoming parent header by its algo bits.
 enum class HeaderDisposition {
     VALIDATE_SCRYPT,        // Scrypt -> full PoW validate
-    ACCEPT_BY_CONTINUITY,   // known non-Scrypt -> extend, work-neutral
+    ACCEPT_BY_CONTINUITY,   // known non-Scrypt -> extend, work-neutral (Scrypt-only chain)
     REJECT,                 // unknown algo bits -> reject
+    VALIDATE_ALGO,          // SHA256D / Skein / Qubit / Odo -> full PoW validate (all-algos chain)
 };
 
 inline HeaderDisposition dgb_header_disposition(int32_t n_version) noexcept
@@ -89,6 +90,22 @@ inline HeaderDisposition dgb_header_disposition(int32_t n_version) noexcept
         case DgbAlgo::SCRYPT:  return HeaderDisposition::VALIDATE_SCRYPT;
         case DgbAlgo::UNKNOWN: return HeaderDisposition::REJECT;
         default:               return HeaderDisposition::ACCEPT_BY_CONTINUITY;
+    }
+}
+
+// The disposition when every active algo is validated (DigiByte Core): the
+// five active since the Odo fork are validated, GROESTL (inactive since
+// then, validation.cpp IsAlgoActive) and unknown bits are rejected.
+inline HeaderDisposition dgb_header_disposition_all_algos(int32_t n_version) noexcept
+{
+    switch (dgb_block_algo(n_version))
+    {
+        case DgbAlgo::SCRYPT:  return HeaderDisposition::VALIDATE_SCRYPT;
+        case DgbAlgo::SHA256D:
+        case DgbAlgo::SKEIN:
+        case DgbAlgo::QUBIT:
+        case DgbAlgo::ODO:     return HeaderDisposition::VALIDATE_ALGO;
+        default:               return HeaderDisposition::REJECT;
     }
 }
 

@@ -472,6 +472,15 @@ int run_node(const core::CoinParams& params, bool testnet,
     // 0x1e0fffff, regtest 0x207fffff): a Scrypt header above it is refused
     // and credits no work.
     c2pool::dgb::HeaderChain header_chain(c2pool::dgb::dgb_live_header_params(regtest), 0);
+    // Every active algo's PoW is checked and credited the multi-algo work
+    // (DigiByte Core). The V4 nBits check runs on mainnet; testnet's
+    // min-difficulty blocks and regtest's fixed difficulty follow other
+    // rules (not ported), so it is off there.
+    {
+        c2pool::dgb::HeaderPolicy policy;
+        policy.v4_bits = !testnet && !regtest;
+        header_chain.set_policy(policy);
+    }
 
     // Embedded mempool — the in-process pool the work template selects from.
     // Declared HERE (ahead of embedded_coin) because the injected
@@ -1154,6 +1163,9 @@ int run_node(const core::CoinParams& params, bool testnet,
     auto header_tip_pub = std::make_shared<std::atomic<uint32_t>>(0);
     auto last_header_request = std::make_shared<std::chrono::steady_clock::time_point>();
     c2pool::dgb::HeaderIngestOptions header_opts;
+    // The Odo PoW key's interval: mainnet and regtest 10 days, testnet 1 day.
+    header_opts.odo_interval = testnet && !regtest ? dgb::coin::kOdoShapechangeTestnet
+                                                   : dgb::coin::kOdoShapechangeMainnet;
     // The ingest's fork buffer, shared with every getheaders locator.
     auto header_fork = std::make_shared<c2pool::dgb::ForkBuffer>();
     header_opts.fork = header_fork;

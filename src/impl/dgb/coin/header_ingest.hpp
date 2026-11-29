@@ -109,18 +109,21 @@ inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const Head
         return chain.validate_and_append(s) == IngestResult::REJECTED ? LinkResult::REJECTED : LinkResult::APPENDED;
     if (chain.find_index(s.block_hash))
         return LinkResult::KNOWN;
-    const u256 credit = chain.header_credit(s);
+    // A fork header's work in the fork's own context: the chain up to the
+    // fork point and the fork's earlier headers (HeaderChain::credit_on).
     if (!fork.headers.empty() && s.prev_hash == fork.headers.back().block_hash) {
         if (fork.headers.size() >= kMaxForkHeaders) {
             fork = ForkBuffer{};
             return LinkResult::UNCONNECTED;
         }
+        const auto fp = chain.find_index(fork.parent);
+        const u256 credit = fp ? chain.credit_on(*fp, fork.headers, s) : chain.header_credit(s);
         fork.headers.push_back(s);
         fork.work = saturating_add(fork.work, credit);
-    } else if (chain.find_index(s.prev_hash)) {
+    } else if (const auto pp = chain.find_index(s.prev_hash)) {
         fork.parent = s.prev_hash;
         fork.headers.assign(1, s);
-        fork.work = credit;
+        fork.work = chain.credit_on(*pp, {}, s);
     } else {
         return LinkResult::UNCONNECTED;
     }
@@ -190,6 +193,8 @@ inline std::vector<uint256> getheaders_locator(const HeaderChain& chain, const u
 // is made when none is given).
 struct HeaderIngestOptions {
     u256 genesis = 0;
+    // The network's nOdoShapechangeInterval (mainnet 10 days, testnet 1 day).
+    uint32_t odo_interval = ::dgb::coin::kOdoShapechangeMainnet;
     std::shared_ptr<ForkBuffer> fork;
     std::function<void()> request_headers;
     std::function<void(uint32_t)> on_tip;
@@ -203,9 +208,11 @@ inline std::shared_ptr<EventDisposable>
 wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderIngestOptions opts = {})
 {
     auto fork = opts.fork ? opts.fork : std::make_shared<ForkBuffer>();
+    auto fill_logged = std::make_shared<bool>(false);
     return node.new_headers.subscribe(
-        [&chain, fork, opts](const std::vector<::dgb::coin::BlockHeaderType>& headers)
+        [&chain, fork, opts, fill_logged](const std::vector<::dgb::coin::BlockHeaderType>& headers)
         {
+            const uint64_t unchecked_before = chain.bits_unchecked();
             std::size_t reorged = 0, unconnected = 0, buffered = 0, deepest = 0;
             for (const auto& h : headers) {
                 // The cheap linkage first (sha256d, no scrypt): a known or an
@@ -230,15 +237,20 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                     }
                 }
                 std::size_t depth = 0;
-                switch (ingest_linked(chain, *fork, make_header_sample(h), opts.genesis, &depth)) {
+                switch (ingest_linked(chain, *fork, make_header_sample(h, opts.odo_interval), opts.genesis, &depth)) {
                 case LinkResult::REORGED: ++reorged; deepest = std::max(deepest, depth); break;
                 case LinkResult::BUFFERED: ++buffered; break;
                 case LinkResult::UNCONNECTED: ++unconnected; break;
                 default: break;
                 }
             }
+            if (chain.bits_unchecked() > unchecked_before && !*fill_logged) {
+                *fill_logged = true;
+                LOG_INFO << "[DGB-HEADERS] the MultiShield V4 window is filling: headers are accepted without the"
+                            " nBits check until 61 are retained";
+            }
             if (reorged) {
-                LOG_WARNING << "[DGB-HEADERS] the tip switched to a branch with more Scrypt work (cut " << deepest
+                LOG_WARNING << "[DGB-HEADERS] the tip switched to a branch with more work (cut " << deepest
                             << " header(s) deep)";
                 if (opts.on_reorg)
                     opts.on_reorg(deepest);

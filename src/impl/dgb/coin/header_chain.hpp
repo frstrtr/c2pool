@@ -97,13 +97,33 @@ struct HeaderSample {
     // not populated. The ingest links on it (header_ingest.hpp): a header is
     // appended only onto its parent. LAST field, for the positional inits.
     u256     prev_hash  = 0;
+    // The work the chain credited this header with when it appended it (its
+    // multi-algo proof, or its own target's work): restored as it was when a
+    // fork's switch is undone. Set by the chain, not by the caller.
+    u256     credit     = 0;
 };
 
 // Outcome of validating + ingesting one header.
 enum class IngestResult {
     VALIDATED_SCRYPT,       // Scrypt header, PoW-validated, work credited
-    ACCEPTED_CONTINUITY,    // known non-Scrypt, appended, ZERO work credited
-    REJECTED,               // unknown algo bits, or malformed Scrypt header
+    ACCEPTED_CONTINUITY,    // known non-Scrypt, appended, ZERO work credited (Scrypt-only policy)
+    REJECTED,               // inactive or unknown algo bits, or a header failing a check
+    VALIDATED,              // SHA256D / Skein / Qubit / Odo header, PoW-validated, work credited
+};
+
+/// What the header chain validates. The defaults are DigiByte Core's
+/// header checks, and production runs them:
+///  - all_algos: every active algo's PoW is checked against the header's
+///    nBits and every header is credited the multi-algo work
+///    (multialgo_block_proof); off, the earlier Scrypt-only chain (other
+///    algos appended work-neutral, unchecked), which synthetic test chains
+///    use;
+///  - v4_bits: once the MultiShield V4 window below a header is full, its
+///    nBits must be the V4 next bits for its algo; while it fills the
+///    header is accepted (counted in bits_unchecked()).
+struct HeaderPolicy {
+    bool all_algos = true;
+    bool v4_bits = true;
 };
 
 // Inputs the DigiShield/MultiShield damped multiply consumes. Assembled over
@@ -382,96 +402,120 @@ public:
     // does neither.
     IngestResult validate_and_append(const HeaderSample& h)
     {
-        switch (dgb_header_disposition(h.n_version))
-        {
-        case HeaderDisposition::REJECT:
+        const HeaderDisposition d = disposition(h.n_version);
+        if (d == HeaderDisposition::REJECT)
             return IngestResult::REJECTED;
-
-        case HeaderDisposition::VALIDATE_SCRYPT:
-        {
-            // PoW validate path. A zero target is not a validatable Scrypt
-            // header (the structural guard here is that a malformed target
-            // never credits work).
-            if (h.target.is_zero() || compact_negative_or_overflow(h.n_bits))
-                return IngestResult::REJECTED;
-
-            // Minimum-difficulty ceiling (DigiByte Core CheckProofOfWork
-            // rejects when bnTarget > bnPowLimit). A declared Scrypt target
-            // EASIER (numerically larger) than the network minimum is
-            // consensus-invalid REGARDLESS of the retarget window -- this
-            // guards the bootstrap/empty-window path (expected == 0) where
-            // the nBits-style equality below cannot fire yet, so a stall
-            // could not otherwise reject a sub-minimum-difficulty header.
-            // pow_limit == 0 leaves the gate unconfigured (legacy
-            // default-ctor chains stay unconstrained, exactly as before).
-            if (!m_ds_params.pow_limit.is_zero() && h.target > m_ds_params.pow_limit)
-                return IngestResult::REJECTED;
-
-            // PoW satisfaction (DigiByte Core CheckProofOfWork second half):
-            // the header's scrypt(header) digest must SATISFY its declared
-            // target -- hash <= target. A header claiming work it does not meet
-            // is consensus-invalid. This is the CONTEXT-FREE PoW check (mirrors
-            // `if (UintToArith256(hash) > bnTarget) return false`), run before
-            // the contextual nBits-equality gate below. pow_hash == 0 is the
-            // standalone proxy for "scrypt(header) not evaluated here" and
-            // trivially satisfies any target, so the chain-helper tests stay
-            // unconstrained; the embedded-daemon port fills pow_hash with the
-            // real Scrypt digest and this gate goes live with the SAME shape.
-            if (h.pow_hash > h.target)
-                return IngestResult::REJECTED;
-
-            // Parent-difficulty retarget gate: DEMOTED to a no-op for V36
-            // (integrator decision 2026-06-18, operator FYI'd). V36's defining
-            // constraint is p2pool-merged-v36 compatibility, and that reference
-            // NEVER re-derives parent difficulty -- it trusts the parent
-            // header's declared nBits and checks PoW against it. The two
-            // daemon-independent CheckProofOfWork halves above (pow_limit floor +
-            // scrypt(header) <= target) ARE the correct, complete V36
-            // parent-difficulty validation.
-            //
-            // NOTE (#179): the DEMOTED gate is about INGEST-time per-header
-            // difficulty VALIDATION, which stays a no-op for p2pool-merged-v36
-            // compat. It is NOT the same as computing the next block's target for
-            // the SERVED template: the "Scrypt-only walk can't see the 5-algo
-            // window" premise is FALSE here, because continuity (non-Scrypt)
-            // headers ARE appended (work-neutral) with their target + timestamp +
-            // nBits, so the GLOBAL MultiShield V4 averaging window is fully
-            // present in m_chain. next_scrypt_bits() (below) reconstructs V4
-            // byte-exact from it to stamp the template `bits` (replacing the
-            // fabricated 0x1d00ffff). The OLD digishield_next_target() /
-            // next_retarget_window() model the WRONG (DigiShield-v3, Scrypt-only-
-            // avg) retarget and are retained only as test scaffolding -- the
-            // ingest path deliberately does NOT call them, and neither does the
-            // served path (which uses the V4 walk instead).
-
-            // MTP monotonicity (DigiByte Core ContextualCheckBlockHeader
-            // "time-too-old"): a Scrypt header's nTime must be STRICTLY GREATER
-            // than the median timestamp of the tip and its (up to) 10 nearest
-            // ancestors. This is the daemon-independent, Scrypt-only-walk-SAFE
-            // half of header time validation -- it reads ONLY timestamps already
-            // in the local header chain, with no difficulty re-derivation (the
-            // demoted V4-MultiShield recompute). It is also the standard
-            // anti-timewarp monotonicity floor the demoted nBits gate used to
-            // imply. Genesis (empty chain) is unconstrained: median_time_past()
-            // returns INT64_MIN, so the first header always passes. A rejection
-            // never mutates the chain (checked before push_back).
-            if (h.n_time <= median_time_past())
-                return IngestResult::REJECTED;
-
-            push_header(h, header_work(h.target));
-            m_cumulative_work += work_from_target(h.target);  // credited
-            trim_to_window();
-            return IngestResult::VALIDATED_SCRYPT;
-        }
-
-        case HeaderDisposition::ACCEPT_BY_CONTINUITY:
-        default:
-            // Extends the header chain; work-neutral (NO m_cumulative_work
-            // change) and excluded from the retarget window by construction.
+        if (d == HeaderDisposition::ACCEPT_BY_CONTINUITY) {
+            // Scrypt-only policy: extends the header chain, work-neutral
+            // (NO m_cumulative_work change), unchecked.
             push_header(h, u256{});
             trim_to_window();
             return IngestResult::ACCEPTED_CONTINUITY;
         }
+
+        // DigiByte Core CheckProofOfWork: a well-formed target at most
+        // pow_limit (when set), met by the header's PoW digest for its algo
+        // (make_header_sample: dgb_pow's hash of the header). pow_hash == 0
+        // is the standalone proxy for "not evaluated here" and meets any
+        // target, so chain-helper tests stay unconstrained.
+        if (!pow_ok(h))
+            return IngestResult::REJECTED;
+
+        // MTP monotonicity (ContextualCheckBlockHeader "time-too-old"): the
+        // header's nTime must be STRICTLY GREATER than the median of the tip
+        // and its (up to) 10 nearest ancestors. Genesis (empty chain) is
+        // unconstrained: median_time_past() returns INT64_MIN. A rejection
+        // never mutates the chain (checked before push_back).
+        if (h.n_time <= median_time_past())
+            return IngestResult::REJECTED;
+
+        // ContextualCheckBlockHeader "bad-diffbits": once the V4 window below
+        // the header is full, its nBits are the MultiShield V4 next bits for
+        // its algo (GetNextWorkRequired). While the window fills (after a
+        // checkpoint start) the header is accepted and counted.
+        if (m_policy.v4_bits) {
+            const auto expected = next_bits(::dgb::coin::dgb_block_algo(h.n_version));
+            if (expected) {
+                if (*expected != h.n_bits)
+                    return IngestResult::REJECTED;
+            } else {
+                ++m_bits_unchecked;
+            }
+        }
+
+        // The work credited: the multi-algo proof (GetBlockProof) once the
+        // window below the parent is full, else the header's own target's
+        // work; Scrypt-only policy: the header's own target's work.
+        push_header(h, append_credit(h));
+        m_cumulative_work += work_from_target(h.target);  // credited
+        trim_to_window();
+        return d == HeaderDisposition::VALIDATE_SCRYPT ? IngestResult::VALIDATED_SCRYPT : IngestResult::VALIDATED;
+    }
+
+    /// The policy (HeaderPolicy); production keeps the defaults.
+    void set_policy(const HeaderPolicy& p) { m_policy = p; }
+    const HeaderPolicy& policy() const { return m_policy; }
+    /// Headers accepted while the V4 window below them was not yet full (no
+    /// nBits check possible).
+    uint64_t bits_unchecked() const { return m_bits_unchecked; }
+
+    /// A header's disposition under the policy.
+    HeaderDisposition disposition(int32_t n_version) const
+    {
+        return m_policy.all_algos ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
+                                  : dgb_header_disposition(n_version);
+    }
+
+    /// The context-free checks (CheckProofOfWork): a validated disposition,
+    /// a target neither zero, negative nor overflowing, at most pow_limit
+    /// (when set), and met by the header's PoW digest.
+    bool pow_ok(const HeaderSample& h) const
+    {
+        const HeaderDisposition d = disposition(h.n_version);
+        if (d != HeaderDisposition::VALIDATE_SCRYPT && d != HeaderDisposition::VALIDATE_ALGO)
+            return false;
+        if (h.target.is_zero() || compact_negative_or_overflow(h.n_bits))
+            return false;
+        if (!m_ds_params.pow_limit.is_zero() && h.target > m_ds_params.pow_limit)
+            return false;
+        return !(h.pow_hash > h.target);
+    }
+
+    /// The MultiShield V4 next bits for `algo` after the tip (none while the
+    /// window is short or holds no header of that algo).
+    std::optional<uint32_t> next_bits(::dgb::coin::DgbAlgo algo) const
+    {
+        const std::size_t depth = m_chain.size();
+        if (depth == 0)
+            return std::nullopt;
+        const MsAccessor at = [this, depth](std::size_t k) -> MsHeader {
+            const HeaderSample& s = m_chain[depth - 1 - k];
+            return MsHeader{ s.n_version, s.n_bits, s.n_time };
+        };
+        return multishield_v4_next_bits(at, depth, MultiShieldV4Params{}, algo);
+    }
+
+    /// The work a header passing pow_ok would be credited with on top of the
+    /// header at `parent_index` followed by `before` (a fork's earlier
+    /// headers, oldest first): the multi-algo proof for that parent once its
+    /// window is full, else its own target's work; Scrypt-only policy: its
+    /// own target's work. 0 for a header failing pow_ok.
+    u256 credit_on(std::size_t parent_index, const std::vector<HeaderSample>& before, const HeaderSample& h) const
+    {
+        if (!pow_ok(h))
+            return u256{};
+        if (!m_policy.all_algos)
+            return header_work(h.target);
+        if (parent_index >= m_chain.size())
+            return header_work(h.target);
+        const std::size_t depth = parent_index + 1 + before.size();
+        const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {
+            const HeaderSample& s =
+                k < before.size() ? before[before.size() - 1 - k] : m_chain[parent_index - (k - before.size())];
+            return MsHeader{ s.n_version, s.n_bits, s.n_time };
+        };
+        const auto proof = multialgo_block_proof(at, depth, MultiShieldV4Params{});
+        return proof ? *proof : header_work(h.target);
     }
 
     // Assemble the Scrypt-only retarget window for the next block. Walks the
@@ -598,7 +642,7 @@ public:
     void restore_tail(const std::vector<HeaderSample>& tail)
     {
         for (const auto& h : tail)
-            push_header(h, header_credit(h));
+            push_header(h, h.credit);   // the credit it had
         trim_to_window();
     }
 
@@ -610,14 +654,15 @@ public:
     // validate_and_append: the MTP check can still refuse it.
     u256 header_credit(const HeaderSample& h) const
     {
-        if (dgb_header_disposition(h.n_version) != HeaderDisposition::VALIDATE_SCRYPT || h.target.is_zero()
-            || compact_negative_or_overflow(h.n_bits))
-            return u256{};
-        if (!m_ds_params.pow_limit.is_zero() && h.target > m_ds_params.pow_limit)
-            return u256{};
-        if (h.pow_hash > h.target)
-            return u256{};
-        return header_work(h.target);
+        return pow_ok(h) ? header_work(h.target) : u256{};
+    }
+
+    // The credit a header appended on the tip gets (validate_and_append).
+    u256 append_credit(const HeaderSample& h) const
+    {
+        if (m_chain.empty())
+            return header_credit(h);
+        return credit_on(m_chain.size() - 1, {}, h);
     }
 
     // The Scrypt work credited to the headers after position `index` (the
@@ -798,6 +843,8 @@ private:
     }
 
     DigiShieldParams          m_ds_params{};        // retarget gate params
+    HeaderPolicy              m_policy{};           // what is validated (defaults: DigiByte Core's)
+    uint64_t                  m_bits_unchecked = 0; // headers accepted while the V4 window filled
     uint32_t                  m_base_height = 0;   // abs height of m_chain[0]
     std::size_t               m_retarget_window = 0; // Scrypt window depth
     // Bounded rolling window, oldest .. newest (front == m_base_height). A
@@ -819,6 +866,7 @@ private:
         const uint64_t seq = m_front_seq + m_chain.size();
         const u256 before = m_chain_work.empty() ? m_work_floor : m_chain_work.back();
         m_chain.push_back(h);
+        m_chain.back().credit = credit;
         m_chain_work.push_back(saturating_add(before, credit));
         if (!h.block_hash.is_zero())
             m_index.emplace(h.block_hash.limb[0], seq);

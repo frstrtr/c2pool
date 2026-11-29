@@ -48,6 +48,7 @@
 
 #include <impl/dgb/coin/block.hpp>          // dgb::coin::BlockHeaderType
 #include <impl/dgb/coin/dgb_block_algo.hpp> // dgb::coin::is_scrypt_header
+#include <impl/dgb/crypto/dgb_pow.hpp>      // the other algos' PoW digests
 #include <impl/dgb/coin/header_chain.hpp>   // c2pool::dgb::HeaderSample, u256
 
 namespace c2pool::dgb {
@@ -78,7 +79,9 @@ inline u256 compact_to_target(uint32_t bits)
 // of the header bytes -- no chain state, no daemon. See file header for the
 // per-field rationale; pow_hash is intentionally left 0 (scrypt digest lands
 // at the daemon-port boundary).
-inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h)
+// `odo_interval`: the network's nOdoShapechangeInterval (the Odo PoW key).
+inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h,
+                                       uint32_t odo_interval = ::dgb::coin::kOdoShapechangeMainnet)
 {
     HeaderSample s;
     s.n_version = static_cast<int32_t>(h.m_version);
@@ -112,14 +115,25 @@ inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h)
     // -- their gate never reads it, and scrypt over a non-Scrypt header would be
     // a meaningless cycle. from_le_bytes gives the SAME u256 shape as target so
     // the gate compares them directly.
+    // The other active algos (SHA256D, Skein, Qubit, Odo): DigiByte Core's
+    // GetPoWAlgoHash (dgb_pow), checked when the chain validates all algos
+    // (HeaderPolicy::all_algos). An inactive or unknown algo: the maximum,
+    // which meets no target.
     if (::dgb::coin::is_scrypt_header(s.n_version)) {
         uint256 ph = core::pow::scrypt(std::span<const unsigned char>(
             reinterpret_cast<const unsigned char*>(header_span.data()),
             header_span.size()));
         s.pow_hash = u256::from_le_bytes(
             reinterpret_cast<const unsigned char*>(ph.begin()));
-    } else {
-        s.pow_hash = 0;
+    } else if (header_span.size() == 80) {
+        const auto d = ::dgb::coin::algo_pow_hash(reinterpret_cast<const unsigned char*>(header_span.data()),
+                                                  ::dgb::coin::dgb_block_algo(s.n_version), odo_interval);
+        if (d) {
+            s.pow_hash = u256::from_le_bytes(d->data());
+        } else {
+            for (auto& l : s.pow_hash.limb)
+                l = ~uint64_t(0);
+        }
     }
     return s;
 }
