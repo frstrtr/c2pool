@@ -1042,3 +1042,43 @@ TEST(HeaderChainValidate, TheV4CheckAndTheCreditAcrossTheOdoActivation)
         EXPECT_TRUE(hc.work_after(hc.size() - 2) == want) << v;
     }
 }
+
+// An algo with no block in a window that does not reach back to the Odo
+// activation: a block of it may sit below the window, where Core's V4 eases
+// from it toward PowLimit. ODO: no next bits (the nBits check skipped, the
+// header counted; the credit its own target's work, as for a short window);
+// any other algo: PowLimit (0x1e0fffff), Core's result too.
+TEST(HeaderChainValidate, AnAlgoAbsentFromAWindowAboveTheOdoActivation)
+{
+    HeaderChain hc;   // mainnet policy
+    hc.set_base_height(kDgbMainnetOdoHeight + 100);   // the window starts above the activation
+    const int32_t QUBIT = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_QUBIT;
+    const int32_t ODO = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_ODO;
+    const int32_t no_odo[] = {SCRYPT, SHA256D, SKEIN, QUBIT};
+    int64_t t = 1'700'000'000;
+    const auto sample = [&](int32_t version, uint32_t nbits) {
+        HeaderSample s;
+        s.n_version = version;
+        s.n_time = (t += 15);
+        s.n_bits = nbits;
+        s.target = dgb::coin::compact_to_target(nbits);
+        return s;
+    };
+    // The first 61 headers fill the window (no nBits check yet).
+    for (int i = 0; i < 61; ++i)
+        ASSERT_NE(hc.validate_and_append(sample(no_odo[i % 4], 0x1b0404cb)), IngestResult::REJECTED) << i;
+    EXPECT_FALSE(hc.next_bits(dgb::coin::DgbAlgo::ODO).has_value()) << "ODO's InitialDifficulty without knowing";
+    EXPECT_EQ(hc.next_bits(dgb::coin::DgbAlgo::GROESTL), std::optional<uint32_t>(0x1e0fffffu));
+    const uint64_t unchecked = hc.bits_unchecked();
+    const auto odo = sample(ODO, 0x1b0404cb);
+    ASSERT_EQ(hc.validate_and_append(odo), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.bits_unchecked(), unchecked + 1);
+    EXPECT_TRUE(hc.work_after(hc.size() - 2) == header_work(odo.target))
+        << "a multi-algo proof without ODO's next target";
+    // With the window reaching back to the activation: InitialDifficulty.
+    HeaderChain from_odo;
+    from_odo.set_base_height(kDgbMainnetOdoHeight);
+    for (int i = 0; i < 61; ++i)
+        ASSERT_NE(from_odo.validate_and_append(sample(no_odo[i % 4], 0x1b0404cb)), IngestResult::REJECTED) << i;
+    EXPECT_EQ(from_odo.next_bits(dgb::coin::DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu));
+}

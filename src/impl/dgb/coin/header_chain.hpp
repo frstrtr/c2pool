@@ -518,7 +518,17 @@ public:
             const HeaderSample& s = m_chain[depth - 1 - k];
             return MsHeader{ s.n_version, s.n_bits, s.n_time };
         };
-        return multishield_v4_next_bits(at, depth, MultiShieldV4Params{}, algo);
+        return multishield_v4_next_bits(at, depth, v4_params(), algo);
+    }
+
+    /// The V4 params for this chain's window: ODO's InitialDifficulty only
+    /// when the window reaches back to the Odo activation (no ODO block can
+    /// sit below it).
+    MultiShieldV4Params v4_params() const
+    {
+        MultiShieldV4Params p;
+        p.odo_absent_known = m_base_height <= m_policy.all_algos_from_height;
+        return p;
     }
 
     /// The work a header passing pow_ok would be credited with on top of the
@@ -539,7 +549,7 @@ public:
                 k < before.size() ? before[before.size() - 1 - k] : m_chain[parent_index - (k - before.size())];
             return MsHeader{ s.n_version, s.n_bits, s.n_time };
         };
-        const auto proof = multialgo_block_proof(at, depth, MultiShieldV4Params{});
+        const auto proof = multialgo_block_proof(at, depth, v4_params());
         return proof ? *proof : header_work(h.target);
     }
 

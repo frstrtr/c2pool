@@ -78,6 +78,12 @@ struct MultiShieldV4Params {
     // when set -- mainnet ODO: ~uint256(0) >> 40, compact 0x1c00ffff
     // (kernel/chainparams.cpp) -- else PowLimit (0x1e0fffff).
     uint32_t odo_initial_bits        = 0x1c00ffffu;
+    // Whether "no ODO block in the window" means the chain has none (the
+    // window reaches back to the Odo activation): then ODO's InitialDifficulty;
+    // otherwise an ODO block may sit below the window, where Core's V4 eases
+    // from it toward PowLimit, so none (unknown here). Other algos: PowLimit
+    // either way (Core's V4 from a far block eases to PowLimit too).
+    bool     odo_absent_known        = true;
 };
 
 // DigiByte Core InitialDifficulty(params, algo) (pow.cpp): the next bits
@@ -152,8 +158,11 @@ multishield_v4_next_bits(const MsAccessor& at, std::size_t depth,
     // Odo activation. (Core searches the whole chain; this, the retained
     // window -- up to HEADER_WINDOW_CAP headers -- the same unless an algo is
     // absent for that long.)
-    if (!prev_k)
+    if (!prev_k) {
+        if (algo == DgbAlgo::ODO && !params.odo_absent_known)
+            return std::nullopt;
         return multishield_initial_bits(params, algo);
+    }
 
     // nActualTimespan = MTP(tip) - MTP(pindexFirst); damped: TS + (n - TS)/4.
     // C++ integer division truncates toward zero -- the exact behaviour Core
