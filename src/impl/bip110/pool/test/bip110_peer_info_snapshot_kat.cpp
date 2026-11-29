@@ -24,6 +24,13 @@
 //       (dashboard.html loadPeers: p.address, p.version, p.incoming, p.uptime).
 //   (c) erase one + republish -> back to the remaining peer only; erase all +
 //       republish -> [] again (empty only when genuinely none).
+//   (d) two REAL nodes on 127.0.0.1 whose bootstraps point at each other, dial
+//       loop every 1 s: they settle on ONE link that no later dial cycle
+//       replaces (no duplicate-nonce swap).
+//   (e) the node holding the link inbound dials the other's listen port
+//       anyway (the duplicate behind the live swap): on a live link both sides
+//       keep one link, the one dialed by the lower nonce, and it stays (e1);
+//       an old link quiet past PING_DELAY + 15 s is replaced by the new one (e2).
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -53,8 +60,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <future>
+#include <map>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -171,6 +181,65 @@ nlohmann::json find_entry(const nlohmann::json& arr, const std::string& address)
     return nlohmann::json();
 }
 
+// ── (d)/(e) helpers: two REAL nodes on 127.0.0.1 that dial each other ─────
+// LinkNode reads and pokes the IO-owned maps only from the IO thread (on_io).
+struct LinkNode : public bip110::pool::Node
+{
+    // NodeImpl is a VIRTUAL base of Node: the most-derived class constructs it,
+    // so pass the io_context and config here too (else it is default-built:
+    // no io_context, no config, no bootstrap addresses).
+    LinkNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
+        : bip110::pool::NodeImpl(ctx, cfg), bip110::pool::Node(ctx, cfg) {}
+
+    void set_connect_interval(time_t s) { this->m_connect_interval = s; }
+    uint64_t own_nonce() const { return this->m_nonce; }
+    // Handshaken peers: nonce -> the address of the connection that carries it.
+    std::map<uint64_t, std::string> links() const
+    {
+        std::map<uint64_t, std::string> out;
+        for (const auto& [nonce, p] : this->m_peers)
+            if (p) out[nonce] = p->addr().to_string();
+        return out;
+    }
+    size_t connection_count() const { return this->m_connections.size(); }
+    // A dial the way try_connect_peers makes one, past its skip rules.
+    void dial(const NetService& a)
+    {
+        this->m_pending_outbound.insert(a);
+        this->core::Client::connect(a);
+    }
+    // Make the connection carrying `nonce` look quiet for `s`.
+    void quiet_for(uint64_t nonce, std::chrono::seconds s)
+    {
+        auto it = this->m_peers.find(nonce);
+        if (it != this->m_peers.end() && it->second)
+            it->second->m_last_recv = std::chrono::steady_clock::now() - s;
+    }
+};
+
+// Run f on the IO thread and wait for its result.
+template <typename F>
+auto on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
+{
+    std::promise<decltype(f())> p;
+    auto fut = p.get_future();
+    boost::asio::post(ioc, [&] { p.set_value(f()); });
+    return fut.get();
+}
+
+uint16_t free_port()
+{
+    boost::asio::io_context io;
+    tcp::acceptor a(io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    return a.local_endpoint().port();
+}
+
+std::string link_of(const std::map<uint64_t, std::string>& m, uint64_t nonce)
+{
+    auto it = m.find(nonce);
+    return it == m.end() ? std::string{} : it->second;
+}
+
 } // namespace
 
 int main()
@@ -268,6 +337,148 @@ int main()
     {
         auto j = node.get_peer_info_json();
         expect_true("[c] feed is EMPTY again once all peers are gone", j.empty());
+    }
+
+    // (d) Two REAL nodes on 127.0.0.1, each one's bootstrap is the other, the
+    //     dial loop every 1 s (production: 30 s): they settle on ONE link that
+    //     no later dial cycle replaces. (The duplicate-nonce swap seen live:
+    //     each side dials the other's listen port although linked inbound, and
+    //     the duplicate replaced the live link every cycle.)
+    {
+        const uint16_t pA = free_port(), pB = free_port();
+        const auto dirA = tmp / "node_a", dirB = tmp / "node_b";
+        std::filesystem::create_directories(dirA, ec);
+        std::filesystem::create_directories(dirB, ec);
+
+        boost::asio::io_context lioc;
+        auto work = boost::asio::make_work_guard(lioc);
+        core::filesystem::set_data_dir(dirA);
+        Config cfgA;
+        cfgA.m_pool.m_bootstrap_addrs = {NetService("127.0.0.1", pB)};
+        auto A = std::make_shared<LinkNode>(&lioc, &cfgA);
+        core::filesystem::set_data_dir(dirB);
+        Config cfgB;
+        cfgB.m_pool.m_bootstrap_addrs = {NetService("127.0.0.1", pA)};
+        auto B = std::make_shared<LinkNode>(&lioc, &cfgB);
+        for (const auto& n : {A, B}) {
+            n->set_lifetime(n);
+            n->set_target_outbound_peers(1);
+            n->set_seed_escalation_enabled(false);   // never public seeds
+            n->set_connect_interval(1);
+        }
+        A->core::Server::listen(pA);
+        B->core::Server::listen(pB);
+        std::thread io([&] { lioc.run(); });
+        on_io(lioc, [&] { A->start_outbound_connections(); B->start_outbound_connections(); return 0; });
+        const uint64_t nA = A->own_nonce(), nB = B->own_nonce();
+
+        // 24 samples, 0.5 s apart (12 dial cycles per node).
+        std::string a_prev, b_prev;
+        int first = -1, a_changes = 0, b_changes = 0;
+        for (int i = 0; i < 24; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const auto la = on_io(lioc, [&] { return A->links(); });
+            const auto lb = on_io(lioc, [&] { return B->links(); });
+            const std::string a_now = link_of(la, nB), b_now = link_of(lb, nA);
+            if (first < 0 && !a_now.empty() && !b_now.empty()) first = i;
+            if (first >= 0 && i > first) {
+                if (a_now != a_prev) ++a_changes;
+                if (b_now != b_prev) ++b_changes;
+            }
+            a_prev = a_now;
+            b_prev = b_now;
+        }
+        std::printf("  [info] (d) link formed at sample %d; changes after it: A=%d B=%d; "
+                    "A->B via %s, B->A via %s\n", first, a_changes, b_changes, a_prev.c_str(), b_prev.c_str());
+        expect_true("[d] the two nodes link within 3 s", first >= 0 && first <= 5);
+        expect_true("[d] A keeps one link to B across 12 dial cycles (no swap)", first >= 0 && a_changes == 0);
+        expect_true("[d] B keeps one link to A across 12 dial cycles (no swap)", first >= 0 && b_changes == 0);
+        expect_true("[d] each node holds exactly one handshaken peer",
+                    on_io(lioc, [&] { return A->links().size(); }) == 1 &&
+                    on_io(lioc, [&] { return B->links().size(); }) == 1);
+
+        // One TCP connection seen from both ends: exactly one side sees the
+        // other's listen port (it dialed); the other sees an ephemeral port.
+        const std::string pB_addr = NetService("127.0.0.1", pB).to_string();
+        const std::string pA_addr = NetService("127.0.0.1", pA).to_string();
+        auto one_connection = [&](const std::string& a_view, const std::string& b_view) {
+            return !a_view.empty() && !b_view.empty() && ((a_view == pB_addr) != (b_view == pA_addr));
+        };
+        expect_true("[d] both nodes name the same connection", one_connection(a_prev, b_prev));
+        // A connection's identity: the ephemeral port its accepting side sees
+        // (the dialing side always sees the same listen port).
+        auto conn_id = [&](const std::string& a_view, const std::string& b_view) {
+            return a_view == pB_addr ? "B<-" + b_view : "A<-" + a_view;
+        };
+
+        // The duplicate the live swap came from: the node that holds the link
+        // INBOUND dials the other's listen port (past the dialer's skip rules).
+        auto dial_from_inbound_side = [&](const std::string& a_view) {
+            if (a_view == pB_addr) B->dial(NetService("127.0.0.1", pA));   // A dialed; B holds it inbound
+            else                   A->dial(NetService("127.0.0.1", pB));   // B dialed; A holds it inbound
+            return 0;
+        };
+        // After a duplicate is settled while live, the link is the one dialed by
+        // the lower nonce (the tie-break both sides apply to opposite directions).
+        auto lower_nonce_dialed = [&](const std::string& a_view) {
+            return nA < nB ? (a_view == pB_addr) : (a_view != pB_addr);
+        };
+
+        // (e1) LIVE link + a duplicate in the opposite direction: both sides keep
+        //      ONE link, the same one, the one dialed by the lower nonce, and it
+        //      stays put on the next dial cycles.
+        const std::string a0 = a_prev;
+        on_io(lioc, [&] { return dial_from_inbound_side(a0); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        std::string a1, b1;
+        {
+            const auto la = on_io(lioc, [&] { return A->links(); });
+            const auto lb = on_io(lioc, [&] { return B->links(); });
+            a1 = link_of(la, nB);
+            b1 = link_of(lb, nA);
+            std::printf("  [info] (e1) after an opposite-direction duplicate on a live link: "
+                        "A->B via %s, B->A via %s (nA<nB: %d)\n", a1.c_str(), b1.c_str(), nA < nB ? 1 : 0);
+            expect_true("[e1] one link each way after the duplicate", la.size() == 1 && lb.size() == 1);
+            expect_true("[e1] both nodes name the same connection", one_connection(a1, b1));
+            expect_true("[e1] the link left is the one dialed by the lower nonce", lower_nonce_dialed(a1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));   // 3 more dial cycles
+        {
+            const std::string a1b = link_of(on_io(lioc, [&] { return A->links(); }), nB);
+            const std::string b1b = link_of(on_io(lioc, [&] { return B->links(); }), nA);
+            expect_true("[e1] no further swap on the next dial cycles", a1b == a1 && b1b == b1);
+        }
+
+        // (e2) QUIET old link (past PING_DELAY + 15 s on both sides) + the same
+        //      duplicate: both sides drop the old connection and settle on one
+        //      new link. (If a dial tick lands before the new inbound peer's
+        //      addrme, one more dial follows and the tie-break keeps the
+        //      lower-nonce one: still one link, the same on both sides.)
+        on_io(lioc, [&] {
+            A->quiet_for(nB, std::chrono::seconds(200));
+            B->quiet_for(nA, std::chrono::seconds(200));
+            return dial_from_inbound_side(a1);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        {
+            const auto la = on_io(lioc, [&] { return A->links(); });
+            const auto lb = on_io(lioc, [&] { return B->links(); });
+            const std::string a2 = link_of(la, nB), b2 = link_of(lb, nA);
+            std::printf("  [info] (e2) after the duplicate on a quiet link: A->B via %s, B->A via %s\n",
+                        a2.c_str(), b2.c_str());
+            expect_true("[e2] one link each way", la.size() == 1 && lb.size() == 1);
+            expect_true("[e2] both nodes name the same connection", one_connection(a2, b2));
+            expect_true("[e2] the quiet connection is gone (a new one carries the link)",
+                        one_connection(a2, b2) && conn_id(a2, b2) != conn_id(a1, b1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000));   // 3 more dial cycles
+            const std::string a3 = link_of(on_io(lioc, [&] { return A->links(); }), nB);
+            const std::string b3 = link_of(on_io(lioc, [&] { return B->links(); }), nA);
+            expect_true("[e2] no further swap on the next dial cycles", a3 == a2 && b3 == b2);
+        }
+
+        on_io(lioc, [&] { A->shutdown(); B->shutdown(); return 0; });
+        lioc.stop();
+        io.join();
     }
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "

@@ -24,6 +24,9 @@ struct Peer
     uint64_t m_other_services;
     uint64_t m_nonce;
     std::chrono::steady_clock::time_point m_connected_at{std::chrono::steady_clock::now()};
+    // When a message last arrived on this connection (stamped at the receive
+    // choke point, Node::handle).
+    std::chrono::steady_clock::time_point m_last_recv{std::chrono::steady_clock::now()};
 
     std::set<uint256> m_remote_txs; // hashes
 

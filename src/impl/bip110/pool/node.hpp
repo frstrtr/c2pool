@@ -767,6 +767,7 @@ protected:
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
     std::unique_ptr<core::Timer> m_connect_timer;
+    time_t m_connect_interval = 30;   // seconds between dial-maintenance ticks
     // Tick-driven, rate-limited seed-candidate refill hung off the 30s dial
     // loop (see coin/seed_bootstrapper.hpp). Constructed lazily in
     // start_outbound_connections(); seeds only ADD candidates via got_addr,
@@ -924,6 +925,7 @@ public:
             return;
         auto peer = NodeImpl::m_connections[service];
         peer->m_timeout->restart();
+        peer->m_last_recv = std::chrono::steady_clock::now();
 
         if (peer->type() == ::pool::PeerConnectionType::unknown)
         {

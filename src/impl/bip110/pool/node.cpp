@@ -1885,9 +1885,10 @@ void NodeImpl::start_outbound_connections()
     // Initial burst
     try_connect_peers();
 
-    // Periodic maintenance — every 30 seconds, check if we need more outbound peers
+    // Periodic maintenance — every m_connect_interval (30) seconds, check if we
+    // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
-    m_connect_timer->start(30, try_connect_peers);
+    m_connect_timer->start(m_connect_interval, try_connect_peers);
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)
