@@ -2611,7 +2611,11 @@ public:
             // 2026-11-29) is the donation's, not spread over the others: it is
             // keyed by the merged donation script itself. A vote-36 share's
             // keeps p2pool's (skipped, pro rata).
-            if (c2pool::merged::is_p2sh_script(key)) {
+            if (c2pool::merged::is_merged_donation_output(key)) {
+                // The donation's own key (a donate pick): the merged
+                // donation, never split half to the owner.
+                key = c2pool::merged::merged_donation_script();
+            } else if (c2pool::merged::is_p2sh_script(key)) {
                 std::vector<unsigned char> tagged = c2pool::merged::p2sh_split_detail::tag();
                 tagged.insert(tagged.end(), key.begin(), key.end());
                 key = std::move(tagged);

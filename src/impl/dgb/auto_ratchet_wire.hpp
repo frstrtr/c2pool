@@ -30,6 +30,7 @@
 // 60%-by-work accept gate (#249/#289) — this seam adds no new policy, it only
 // pins the constants and hands callers the {mint, vote} version pair.
 
+#include <atomic>
 #include "auto_ratchet.hpp"
 #include <utility>
 #include <system_error>
@@ -98,13 +99,17 @@ public:
     AutoRatchet* ratchet() { return ratchet_.get(); }
 
     /// The share version the node mints now, without stepping the ratchet:
-    /// held, V35; with the ratchet, its target once ACTIVATED / CONFIRMED (as
-    /// of the last select), else its base. The V35 parent-key DOGE rule is on
-    /// only while this is below 36.
+    /// held, V35; with the ratchet, the version the last select minted (an
+    /// ACTIVATED ratchet on an empty chain, or a CONFIRMED one the network
+    /// votes below 50% for, still mints its base), and before the first
+    /// select its target once ACTIVATED / CONFIRMED, else its base. The V35
+    /// parent-key DOGE rule is on only while this is below 36.
     int64_t mint_version_peek()
     {
         if (!ratchet_)
             return DGB_BASE_VERSION;
+        if (const int64_t minted = last_minted_.load(); minted > 0)
+            return minted;
         std::lock_guard<std::mutex> l(mu_);
         const auto st = ratchet_->state();
         return (st == RatchetState::ACTIVATED || st == RatchetState::CONFIRMED) ? DGB_TARGET_VERSION
@@ -117,12 +122,15 @@ public:
         if (!ratchet_)
             return {DGB_BASE_VERSION, DGB_BASE_VERSION};
         std::lock_guard<std::mutex> l(mu_);
-        return dgb_select_mint_versions(*ratchet_, tracker, best_share_hash);
+        const auto versions = dgb_select_mint_versions(*ratchet_, tracker, best_share_hash);
+        last_minted_.store(versions.first);
+        return versions;
     }
 
 private:
     std::string state_file_;
     std::unique_ptr<AutoRatchet> ratchet_;
+    std::atomic<int64_t> last_minted_{0};   // the last select's mint version (0: none yet)
     std::mutex mu_;
     bool stale_state_file_ = false;
 };

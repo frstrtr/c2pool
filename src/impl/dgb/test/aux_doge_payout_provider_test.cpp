@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <map>
@@ -768,6 +769,66 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
         dgb::DgbVersionPolicy ratchet(true, path);
         EXPECT_EQ(ratchet.mint_version_peek(), mint) << state;
         std::filesystem::remove(path);
+    }
+}
+
+// The peek is the version the node last minted: an ACTIVATED ratchet on an
+// empty chain still mints V35 (the rule stays on), a CONFIRMED one mints V36
+// (the rule off); before the first job, the ratchet's state.
+TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
+{
+    const auto dir = std::filesystem::temp_directory_path();
+    dgb::ShareTracker empty;
+    for (const auto& [state, before, after] :
+         {std::tuple<const char*, int64_t, int64_t>{"activated", 36, 35}, {"confirmed", 36, 36}, {"voting", 35, 35}}) {
+        const auto path = (dir / ("dgb-pre36-peek-" + std::string(state) + ".json")).string();
+        {
+            std::ofstream f(path);
+            f << "{\"state\":\"" << state << "\"}";
+        }
+        dgb::DgbVersionPolicy policy(true, path);
+        EXPECT_EQ(policy.mint_version_peek(), before) << state << " before the first job";
+        const auto [mint, vote] = policy.select(empty, uint256());
+        EXPECT_EQ(mint, after) << state;
+        EXPECT_EQ(policy.mint_version_peek(), mint) << state << ": the peek is not the version minted";
+        std::filesystem::remove(path);
+    }
+}
+
+// A share paying the donation's own key (the combined donation P2SH: a donate
+// pick) folds into the merged donation, vote 35 or 36; it is never split half
+// to the owner as a miner's P2SH is.
+TEST(AuxPre36ParentKey, DonationP2shFoldsIntoTheDonation)
+{
+    const Bytes combined(core::donation::COMBINED_DONATION_SCRIPT.begin(),
+                         core::donation::COMBINED_DONATION_SCRIPT.end());
+    const Bytes d = p2pkh(h160(0x4f));
+    const dgb::coin::DogeP2shSplit split{kOwnerDoge};
+    {
+        V35Chain sc(35, std::vector<Bytes>{combined, d});
+        sc.tracker.set_pre_v36_parent_key_payouts(true);
+        const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+        EXPECT_EQ(by.count(kOwnerDoge), 0u) << "the donation's key was split to the owner";
+        // Equal halves; the 1 sat donation comes off the larger script (D).
+        ASSERT_TRUE(by.count(aux_donation()));
+        EXPECT_EQ(by.at(aux_donation()), 1'000'000'001ULL);
+        EXPECT_EQ(by.at(d), 999'999'999ULL);
+        EXPECT_EQ(by.count(combined), 0u);
+    }
+    {
+        V35Chain sc(36, std::vector<Bytes>{});
+        sc.add_v36({}, 0x4f, 0);
+        auto* s = new dgb::MergedMiningShare();
+        sc.fill(*s, 36);
+        std::memcpy(s->m_pubkey_hash.data(), combined.data() + 2, 20);
+        s->m_pubkey_type = 2;
+        sc.add(s);
+        sc.tracker.set_pre_v36_parent_key_payouts(true);
+        const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+        EXPECT_EQ(by.count(kOwnerDoge), 0u) << "a vote-36 donation key was split to the owner";
+        ASSERT_TRUE(by.count(aux_donation()));
+        EXPECT_EQ(by.at(aux_donation()), 1'000'000'001ULL);
+        EXPECT_EQ(by.count(combined), 0u);
     }
 }
 
