@@ -2010,8 +2010,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // is node-local and consensus-safe. Absent --redistribute the fallback stays
     // unbound and the empty-credential path is byte-identical to prior builds.
     // --redistribute split (the default, #2347): a job with no payout script
-    // (an empty login, the job sent before the login, a P2WSH/P2TR login)
-    // pays the node owner with share donation core::kSplitShareDonation
+    // (an empty login, the job sent before the login; a P2WSH/P2TR login is
+    // refused at authorize, never redirected) pays the node owner with share donation core::kSplitShareDonation
     // (32768/65535: the owner and the donation half and half), decided when
     // the job is built (DGBWorkSource::decide_job_payout), so the minted
     // share carries the payout and donation its coinbase committed to. The

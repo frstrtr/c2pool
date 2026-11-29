@@ -162,10 +162,11 @@ public:
     bool                                has_merged_chain(uint32_t chain_id) const override;
     // A DGB P2SH payout's auto-derived DOGE entry is dropped (its DOGE share
     // takes the operator's P2SH split); see work_source.cpp. A job with no
-    // payout a share can carry (an empty login, the job sent before the
-    // login, a dgb1 P2WSH/P2TR login) arrives as case 4 from the core when
-    // the login named a legacy DOGE address itself (case4_from_login_given),
-    // else is the node's --redistribute policy's: split (set_split_owner) pays the node owner,
+    // payout (an empty login, the job sent before the login) arrives as case
+    // 4 from the core when the login named a legacy DOGE address itself
+    // (case4_from_login_given), else is the node's --redistribute policy's
+    // (a dgb1 P2WSH/P2TR login is refused at authorize; a job built for one
+    // keeps its payout and is held, never redirected): split (set_split_owner) pays the node owner,
     // its shares carrying core::kSplitShareDonation (returned: PPLNS gives
     // the owner and the donation half of their weight each); another policy
     // (set_fallback_payout_fn: pplns, fee, boost, donate) picks the payout,

@@ -911,13 +911,13 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // verify. Default (fee 0 / no owner) => eff == payout_script, byte-identical.
     const std::vector<unsigned char> eff_payout_script =
         effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-    // No payout a share can carry (an empty login, a P2WSH/P2TR one: refused
-    // at authorize, or given the --redistribute policy's pick or case 4's by
-    // decide_job_payout; this is the defence in depth, as the stratum
-    // session may still build for a refused login): no job. A share minted
-    // from an empty payout would carry one the submit path redistributes, so
-    // its fields would differ from the ref the coinbase committed to; a
-    // P2WSH/P2TR payout would be paid to a P2PKH of its program's first bytes.
+    // No payout a share can carry: no job. An empty login's job was given
+    // the --redistribute policy's pick (else the donation) or case 4's by
+    // decide_job_payout, so an empty payout here has no policy bound (or the
+    // tracker was busy); a P2WSH/P2TR login is refused at authorize and a job
+    // built for one anyway (the stratum session may still build for a
+    // refused login) keeps that payout: held here, never redirected, never
+    // paid to a P2PKH of its program's first bytes.
     if (!payout_carried(eff_payout_script))
         return held();
 
