@@ -2,6 +2,165 @@
 
 ## [Unreleased]
 
+### Unattributable work now pays 50% node owner / 50% donation (was spread over PPLNS)
+- `--redistribute split`, the new default (LTC with its merged chains, and
+  DASH): a share of work the node cannot attribute to a payout address (an
+  empty, invalid, other-coin or P2WSH/P2TR login naming no merged address;
+  the job sent right after `mining.subscribe`, built before the
+  login, whose shares can arrive after the authorize) pays the node owner
+  (`--node-owner-address`; on LTC else `--address`) with donation 32768/65535
+  instead of `--give-author`'s.
+  PPLNS splits each share's weight by its own donation field, so the owner and
+  the donation get half of it each, on LTC and on every merged chain (the
+  owner's merged address: `--node-owner-merged-address` for DOGE, else the
+  owner's key converted; a P2SH owner key is not converted, that chain's half
+  goes to the donation; an address the login names for a chain stays). Every
+  such share, deterministically; no consensus change.
+- Attributable work is never halved (p2pool's case 4, extended): a login
+  whose LTC address is invalid, empty, another coin's, or P2WSH/P2TR, and that
+  names a merged address (comma or slash form, a re-authorize of the same LTC
+  address, `mining.set_merged_addresses` after the authorize or before the
+  first authorize of a new connection) of a configured chain on this network
+  in P2PKH or P2SH form is paid on LTC to that address's key (DOGE's, else the
+  lowest configured chain's), with the node's donation, its merged addresses
+  as given. An address set while another login was accepted never counts.
+  Split applies only to a login naming no usable address.
+- Qt launcher: a saved pplns is no longer applied; re-select it if you want
+  it. A saved fee, boost or donate is kept; split is not passed on.
+- Without a usable node-owner address the owner half cannot be paid: the node
+  keeps the old `pplns` behaviour (a hybrid spec: its other terms), said once
+  at startup. `pplns`, `fee`, `boost` and `donate` are unchanged and still
+  selectable.
+- DGB is unchanged (`--redistribute` stays opt-in); a DGB spec naming `split`
+  is warned about and binds no policy.
+
+### --stratum-tls: a stratum listener that speaks TLS (stratum+ssl://)
+- On plain Stratum V1 a miner cannot verify who sends it work: anything on the
+  path can pose as the pool and take the hashrate. `--stratum-tls [HOST:]PORT`
+  (every coin; settings key `stratum.tls_bind`, LTC YAML `stratum_tls`) opens
+  a second stratum listener that speaks TLS, for firmware that connects with
+  `stratum+ssl://` and verifies the pool's certificate. `PORT` alone binds the
+  plain stratum listener's address. It needs `--stratum-tls-cert FILE` (PEM,
+  the full chain; `stratum.tls_cert`, `stratum_tls_cert`) and
+  `--stratum-tls-key FILE` (PEM, no passphrase; `stratum.tls_key`,
+  `stratum_tls_key`). Default: off; without the flags nothing changes.
+- A TLS connection is an ordinary session of the same stratum server after the
+  handshake: the same JSON-RPC, vardiff and limits, the caps counted together
+  with the plain port and keyed on the real remote address, the same refusal
+  log, drain mode, miner list and dashboard rows.
+- TLS 1.2 and 1.3 only (TLS 1.2 suites: ECDHE with AES-GCM or
+  ChaCha20-Poly1305), no compression, no renegotiation, no session
+  resumption, no client certificates. A handshake not done 10 s after the
+  accept, or one that fails, closes the connection; failures are counted and
+  logged at most once a minute.
+- The certificate and key are read again when either file's modification time
+  or size changes (checked at each new connection) and on SIGHUP. New
+  connections use the new pair, open ones keep theirs; a pair that does not
+  load is logged and the last good one stays in use.
+- New TLS connections are limited before the handshake: 200/s from all
+  addresses (burst 400), 5/s from one address or IPv6 /64 (burst 20), at most
+  32 handshakes in progress (8 per address); the per-address rate and burst
+  and both handshake limits are settings (`--stratum-tls-rate-per-ip`,
+  `--stratum-tls-burst-per-ip`, `--stratum-tls-handshakes`,
+  `--stratum-tls-handshakes-per-ip`; keys `stratum.tls_*`). Over a limit:
+  closed at the accept, counted, logged rate-limited per address (IPv6 /64).
+  At the handshake limit the oldest handshake in progress 1.5 s or more is
+  evicted for the new connection. No byte 3 s after the accept: closed. The
+  plain port is not limited. An ECDSA P-256 certificate is recommended.
+- HTTP on the stratum port (`--stratum-http`) stays on the plain port.
+- `--version` names `tls=on` or `tls=off` on every binary.
+- An incomplete set of flags, a host that is not an IP address, or a
+  certificate or key that does not load is refused at start.
+- Build: CMake option `C2POOL_STRATUM_TLS` (OpenSSL >= 1.1.1 via
+  `find_package(OpenSSL)`). Not set: ON on Linux when OpenSSL is found, OFF on
+  macOS and Windows. `C2POOL_STRATUM_TLS_STATIC_OPENSSL` (default ON) links
+  the static libraries, so no binary gains a shared-library dependency. A
+  build without TLS refuses the three flags.
+
+### With --stratum-http on, the REST API answers on the stratum port too
+- python p2pool served its web API on the worker port, and p2pool-aware
+  trackers (miningpoolstats and others) poll `http://host:<worker port>/global_stats`.
+  c2pool's stratum port answered such a request with a stratum "Invalid JSON"
+  error and logged `Error processing Stratum message: ... parse_error`.
+- When `--stratum-http` is on, the stratum port hands a connection whose
+  first line is an HTTP request line (empty lines before it are skipped) to
+  the web server's own
+  request handler, on the web server's HTTP thread: same routes, JSON and
+  headers as the web port. It is strictly read-only there: GET and HEAD
+  (other methods 405), every local-only, token-gated or state-changing route
+  answers 403 whatever the address or `?token=`, the event stream
+  (`/sharechain/stream`) answers 405, and the connection closes after one
+  response. A stratum line, or
+  anything else, takes the stratum path exactly as before, also when it
+  arrives in pieces.
+- An HTTP connection is not a miner session (not in the session count, the
+  miner list or the notify fan-out), but while it is open it counts toward
+  `max_stratum_connections` and the per-IP cap, and the stratum handshake
+  deadline, counted from the accept, ends it: nothing is read or written at or
+  after it, and at it the stratum side shuts the connection down; the slot is
+  released when the HTTP side closes the connection. The response write is
+  also closed at write start + the web idle timeout (30 s by default; 30 s when
+  that timeout is 0), whichever comes first. A 503 written by the stratum
+  side is closed at the handshake deadline or 30 s after it starts.
+- A bounded number of stratum-port HTTP requests is in progress at once, in
+  total and per address; others are answered 503
+  (`{"error":"busy, try again later"}`) and close at once:
+  `--stratum-http-budget N` (settings key `stratum.http_budget`, LTC YAML
+  `stratum_http_budget`; default 16) in total, at most
+  `max_stratum_connections` - 1 (0 = every HTTP request on the stratum port is
+  answered 503), and `--stratum-http-per-ip N` (`stratum.http_per_ip`,
+  `stratum_http_per_ip`; default 6) from one address, one /64 for IPv6
+  (0 = no limit below the budget). The startup line names the values in
+  force.
+  At most one info line per minute,
+  `HTTP request on stratum port from <ip>: GET /global_stats -> 200`; the
+  requests in between are counted and summarised with the first request
+  after the minute. Failed requests (malformed, cut off) get the same
+  treatment as one warning line per minute instead of one each.
+- `--stratum-http=true|false|auto` on every coin (settings key
+  `stratum.http`, the same values, also on/off/yes/no/1/0; anything else is
+  refused with a warning and leaves the setting as it was), default `false`;
+  `auto`: on when the web server binds `::`, binds `0.0.0.0` and the stratum
+  listener an IPv4 address, or binds the stratum listener's own non-loopback
+  address; off when it binds loopback only (a reverse proxy in front decides
+  what is public), binds one LAN or VPN address while the stratum port binds
+  wider, binds `0.0.0.0` while the stratum port binds IPv6, or is disabled. `auto`
+  cannot see a firewall, a cloud security group or a container that
+  publishes only the stratum port: on a node whose web port is closed that
+  way, do not use `auto`; keep `--stratum-http=false` (the default). Forced on without a web server, an HTTP
+  request gets a 503. The startup log names the result, e.g.
+  `stratum HTTP: ON (web bound to 0.0.0.0)` or
+  `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
+- HEAD now works on the web port as well (it answered 405), except on the
+  routes that change state on GET (`/control/*`, `/api/admin/*`) and
+  `/sharechain/stream`, which answer HEAD with 405.
+
+### Linux packages: the binary starts without start.sh
+- `c2pool-<coin>` in the Linux tarball now loads its bundled libraries from
+  the package's `lib/` by itself (RUNPATH `$ORIGIN/lib`, and `$ORIGIN` on
+  `lib/libdash_scriptcheck.so`). Through v0.2.12.6 only `start.sh`, which sets
+  `LD_LIBRARY_PATH`, found them: run directly (a systemd unit, your own
+  script) the binary failed with `error while loading shared libraries:
+  libsecp256k1.so.6` unless the host had a library of that name, and then
+  used the host's copy, not the bundled one; `c2pool-dash` always failed
+  (`libdash_scriptcheck.so`). On those versions, set
+  `LD_LIBRARY_PATH=<package dir>/lib` (systemd: `Environment=`). `start.sh`
+  is unchanged.
+
+### Node fee draw honours fractional fees; addr gossip at 80%
+- `core::random::random_float` was an integer draw: `random_float(0, 100)`
+  returned only 0..100 and `random_float(0, 1)` only 0 or 1. It is now a
+  continuous draw on [min, max) (p2pool `random.uniform`).
+- The node-fee draw (`-f` / `money.node_owner_fee_pct`, LTC stratum and the
+  HTTP JSON-RPC submit path) took the fee with probability ceil(fee)/101:
+  0.5% took about 0.99%, 1% about 0.99%, 1.5% about 1.98%, 100% about 99%.
+  It now takes exactly the configured rate. Operators with a node fee see
+  it taken at that rate from this release on. DASH and BTC stratum use
+  their own fee rolls and are unchanged.
+- Share-chain addr / addrme relay (`random_float(0, 1) < 0.8`, every coin)
+  fired 50% of the time; it now fires 80%, as in p2pool. No share or block
+  construction or validation uses these draws.
+
 ### LTC: share version 3601 (flag day) — upgrade every node to c2pool v0.2.12
 - From a flag day set in the release (`ltc::PoolConfig::V3601_ACTIVATION_TIME`;
   not scheduled in this build) every share is a share version 3601 share: the
