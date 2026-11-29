@@ -41,6 +41,7 @@
 #include <core/hash.hpp>
 
 #include <impl/dgb/coin/dgb_checkpoint.hpp>
+#include <impl/dgb/coin/p2p_node.hpp>
 #include <impl/dgb/coin/header_ingest.hpp>
 #include <impl/dgb/coin/node_interface.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
@@ -471,4 +472,42 @@ TEST(HeaderIngestMisbehaviour, OneDropPerMisbehavingPeer)
     EXPECT_FALSE(w.state->drop_pending);
     w.node.new_headers.happened(std::vector<BlockHeaderType>{unmet_scrypt_header(1231007000u)});
     EXPECT_EQ(w.disconnects.size(), 2u);
+}
+
+// A peer's score is per connection: a message under a new connection
+// generation (the coin node's) starts a new score and ends a pending drop;
+// one read on the dropped connection is not the current peer's
+// (from_current_peer: the coin node drops it), so it is never charged to
+// the next peer.
+TEST(HeaderIngestMisbehaviour, AScoreIsPerConnection)
+{
+    using dgb::coin::p2p::from_current_peer;
+    const NetService a(std::string("10.0.0.1"), 12024), b(std::string("10.0.0.2"), 12024);
+    EXPECT_TRUE(from_current_peer(a, a));
+    EXPECT_FALSE(from_current_peer(b, a)) << "a message of the dropped connection, after the next one";
+    EXPECT_FALSE(from_current_peer(std::nullopt, a)) << "no peer connected";
+
+    HeaderChain chain;
+    dgb::interfaces::Node node;
+    auto state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    uint64_t gen = 1;
+    int drops = 0;
+    c2pool::dgb::HeaderIngestOptions o;
+    o.state = state;
+    o.connection_generation = [&gen] { return gen; };
+    o.on_misbehaving = [&drops](const std::string&) { ++drops; };   // the drop is posted: not done here
+    auto sub = wire_header_ingest(node, chain, o);
+    // Connection 1 misbehaves: a drop is pending; its further headers are ignored.
+    node.new_headers.happened(std::vector<BlockHeaderType>{unmet_scrypt_header(1231006505u)});
+    EXPECT_EQ(drops, 1);
+    EXPECT_TRUE(state->drop_pending);
+    node.new_headers.happened(std::vector<BlockHeaderType>{unmet_scrypt_header(1231007000u)});
+    EXPECT_EQ(drops, 1) << "a queued message of connection 1 asked for a second drop";
+    // Connection 2: its own score, the pending drop over; its header taken.
+    gen = 2;
+    node.new_headers.happened(std::vector<BlockHeaderType>{satisfiable_scrypt_header(0, 1231006505u)});
+    EXPECT_FALSE(state->drop_pending);
+    EXPECT_EQ(state->misbehavior, 0);
+    EXPECT_TRUE(chain.tip_height().has_value());
+    EXPECT_EQ(state->generation, 2u);
 }

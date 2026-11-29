@@ -1416,3 +1416,44 @@ TEST(HeaderChainValidate, ARefusalSaysWhatItIsFor)
     EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::TIME_TOO_NEW);
     EXPECT_EQ(hc.size(), 12u);
 }
+
+// A never-mined algo's absence stays known when the window front is
+// trimmed: the chain's history still reaches back to its start (here: ODO,
+// none ever, on a chain from genesis whose all-algos rules start at 0):
+// InitialDifficulty, not unknown. An algo whose header left the window:
+// unknown (PowLimit from a window kMultiShieldEasedDepth deep).
+TEST(HeaderChainValidate, ANeverMinedAlgoStaysKnownAbsentAcrossATrim)
+{
+    using dgb::coin::DgbAlgo;
+    HeaderPolicy p = dgb_header_policy(DgbNetwork::MAINNET);
+    p.v4_bits = false;
+    p.all_algos_from_height = 0;
+    p.odo_height = 0;
+    p.algo_swap_change = 0;
+    p.multi_algo_change = 0;
+    const int32_t QUBIT = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_QUBIT;
+    const int32_t ODO = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_ODO;
+    const auto fill = [&](HeaderChain& hc, bool odo_first, std::size_t n) {
+        const int32_t four[] = {SCRYPT, SHA256D, SKEIN, QUBIT};
+        int64_t t = 1'700'000'000;
+        for (std::size_t i = 0; i < n; ++i) {
+            HeaderSample s;
+            s.n_version = odo_first && i == 0 ? ODO : four[i % 4];
+            s.n_time = (t += 15);
+            s.n_bits = 0x1b0404cbu;
+            s.target = dgb::coin::compact_to_target(s.n_bits);
+            ASSERT_NE(hc.validate_and_append(s), IngestResult::REJECTED) << i;
+        }
+    };
+    HeaderChain none;
+    none.set_policy(p);
+    fill(none, false, HeaderChain::HEADER_WINDOW_CAP + 20);
+    ASSERT_GT(none.base_height(), 1u) << "the front was trimmed";
+    EXPECT_EQ(none.next_bits(DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu))
+        << "a never-mined ODO is still InitialDifficulty";
+    HeaderChain once;
+    once.set_policy(p);
+    fill(once, true, HeaderChain::HEADER_WINDOW_CAP + 20);
+    EXPECT_EQ(once.next_bits(DgbAlgo::ODO), std::optional<uint32_t>(0x1e0fffffu))
+        << "an ODO header left the window: Core's V4 eased from it";
+}

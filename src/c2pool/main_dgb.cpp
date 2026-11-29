@@ -1201,6 +1201,12 @@ int run_node(const core::CoinParams& params, bool testnet,
     // kept and logged.
     auto header_state = std::make_shared<c2pool::dgb::HeaderIngestState>();
     header_opts.state = header_state;
+    // A peer's score is per connection: a message under a new one (the coin
+    // node's generation) starts a new score; one read on a dropped
+    // connection is dropped by the coin node (from_current_peer).
+    header_opts.connection_generation = [&coin_p2p]() -> uint64_t {
+        return coin_p2p ? coin_p2p->connection_generation() : 0;
+    };
     auto coin_peer_misbehaving = std::make_shared<std::function<void(const std::string&)>>();
     header_opts.on_misbehaving = [coin_peer_misbehaving, header_state](const std::string& why) {
         if (*coin_peer_misbehaving) {
@@ -1510,7 +1516,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         auto standalone_tried = std::make_shared<std::set<std::string>>();
         auto standalone_current = std::make_shared<std::string>();
         auto dial_standalone_peer =
-            [&coin_p2p, &coin_peer_mgr, standalone_tried, standalone_current, header_state]() -> bool {
+            [&coin_p2p, &coin_peer_mgr, standalone_tried, standalone_current]() -> bool {
                 if (!coin_peer_mgr) return false;
                 auto cands = coin_peer_mgr->get_peers_to_connect(*standalone_tried);
                 if (cands.empty()) {
@@ -1525,7 +1531,6 @@ int run_node(const core::CoinParams& params, bool testnet,
                 const auto& ep = cands.front();
                 standalone_tried->insert(ep.to_string());
                 *standalone_current = ep.to_string();
-                header_state->new_peer();   // a new peer: its own misbehaviour score
                 std::cout << "[DGB] standalone header source: dialing coin peer "
                           << ep.to_string() << " (no external digibyted)"
                           << std::endl;

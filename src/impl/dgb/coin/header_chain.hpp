@@ -711,17 +711,24 @@ public:
     }
 
     /// The V4 params for this chain's window: an algo absent from it gets
-    /// InitialDifficulty only when no block of it can sit below the window
-    /// (ODO: the window reaches back to the Odo activation; the others: the
-    /// window holds genesis); else PowLimit once the window is
-    /// kMultiShieldEasedDepth deep, none before.
+    /// InitialDifficulty only when no block of it can sit below the window:
+    /// the chain's history (from its first header) reaches back to where the
+    /// algo began (ODO: the Odo activation; the others: genesis, or block 1,
+    /// the ingest's genesis sync: only genesis, a Scrypt block, sits below
+    /// that) and no header of it has left the window since. Else PowLimit
+    /// once the window is kMultiShieldEasedDepth deep, none before. Trimming
+    /// the window front does not turn a never-mined algo's absence unknown.
     MultiShieldV4Params v4_params() const
     {
         MultiShieldV4Params p;
-        p.odo_absent_known = m_base_height <= m_policy.all_algos_from_height;
-        // From genesis, or from block 1 (the ingest's genesis sync): only a
-        // Scrypt block (genesis) can sit below a base-1 window.
-        p.absent_known = m_base_height <= 1;
+        p.absent_known_mask = 0;
+        const uint32_t start = m_first_height.value_or(m_base_height);
+        for (int k = 0; k < 8; ++k) {
+            const bool from_start =
+                k == static_cast<int>(DgbAlgo::ODO) ? start <= m_policy.all_algos_from_height : start <= 1;
+            if (from_start && ((m_algos_trimmed >> k) & 1u) == 0)
+                p.absent_known_mask |= 1u << k;
+        }
         return p;
     }
 
@@ -1150,6 +1157,8 @@ private:
     std::optional<uint32_t>   m_trusted_height;    // the last trusted header's height (seed_trusted)
     std::function<int64_t()>  m_now;               // time-too-new's clock (none: unchecked)
     HeaderRefusal             m_last_refusal = HeaderRefusal::NONE;   // validate_and_append's last
+    std::optional<uint32_t>   m_first_height;      // m_base_height at the first header (history start)
+    uint32_t                  m_algos_trimmed = 0; // algos (bit: DgbAlgo value) with a header trimmed off the front
     std::size_t               m_retarget_window = 0; // Scrypt window depth
     // Bounded rolling window, oldest .. newest (front == m_base_height). A
     // std::deque gives O(1) pop_front() for eviction (trim_to_window); every
@@ -1167,6 +1176,8 @@ private:
 
     void push_header(const HeaderSample& h, const u256& credit)
     {
+        if (!m_first_height)
+            m_first_height = m_base_height;   // where the chain's history starts
         const uint64_t seq = m_front_seq + m_chain.size();
         const u256 before = m_chain_work.empty() ? m_work_floor : m_chain_work.back();
         m_chain.push_back(h);
@@ -1188,6 +1199,8 @@ private:
     }
     void pop_front_header()
     {
+        if (const int k = static_cast<int>(::dgb::coin::dgb_block_algo(m_chain.front().n_version)); k >= 0 && k < 32)
+            m_algos_trimmed |= 1u << k;   // a block of it is below the window now
         unindex(m_chain.front(), m_front_seq);
         m_chain.pop_front();
         m_work_floor = m_chain_work.front();

@@ -284,10 +284,13 @@ struct HeaderIngestState {
     int unconnecting_msgs = 0;    // headers messages in a row whose first header does not connect
     uint64_t digests = 0;         // PoW digests computed (fill_pow_hash)
     uint64_t disconnects = 0;     // peers the ingest asked to disconnect
-    // A disconnect asked for and not done yet (the next peer not dialled):
+    // A disconnect asked for and not done yet (the next peer not connected):
     // the headers still arriving from the dropped peer are ignored, so they
     // cannot ask for a second drop, of the next peer.
     bool drop_pending = false;
+    // The connection the score is for (HeaderIngestOptions::
+    // connection_generation): a new connection starts a new score.
+    uint64_t generation = 0;
     std::set<u256> refused;
     std::deque<u256> refused_order;
 
@@ -361,6 +364,10 @@ struct HeaderIngestOptions {
     // disconnect of the peer once its score reaches 100 (the reason).
     std::shared_ptr<HeaderIngestState> state;
     std::function<void(const std::string&)> on_misbehaving;
+    // The coin peer connection's generation (NodeP2P::
+    // connection_generation): a message under a new one starts a new score
+    // (and ends a pending drop: the dropped peer is gone).
+    std::function<uint64_t()> connection_generation;
 };
 
 // Subscribe `chain` to `node.new_headers`. Returns the subscription handle so
@@ -419,6 +426,13 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                 }
                 return punish(points, std::string(header_refusal_name(why)) + " at " + std::to_string(height));
             };
+            if (opts.connection_generation) {
+                const uint64_t gen = opts.connection_generation();
+                if (gen != state->generation) {
+                    state->new_peer();   // a new connection, its own score
+                    state->generation = gen;
+                }
+            }
             if (state->drop_pending)
                 return;   // from the peer being dropped
             if (headers.size() > kMaxHeadersPerMessage) {
