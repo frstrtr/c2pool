@@ -1587,7 +1587,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const pb::LaneView lv = n.store().view_at(b.id);
             v.leaf_count = lv.ok() ? lv.leaf_count() : 0;
-            v.coinbase_internal = n.alarms().count_of(pb::RowId::R12, pb::Missing::NodeInternal);
+            v.coinbase_internal = pb::coinbase_internal_count(n.alarms());
             v.sw = n.switch_counts();
             v.own_carriers = n.own_carriers();
             v.own_orphaned = n.own_orphaned();
@@ -1800,6 +1800,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 mine::MinerHit h;
                 while (cpu_miner->pop_hit(h)) on_hit(h);
             }
+            cpu_miner->install_ready();
+            for (const std::string& l : cpu_miner->take_events()) std::printf("  [cpu-miner] %s\n", l.c_str());
         }
 #endif
 

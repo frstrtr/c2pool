@@ -49,6 +49,16 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # The sharechain explorer / share page / stats views (bch::dashboard,
+    # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
+    # target CI already builds and runs covers them.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_sharechain_test.cpp)
+    # The dashboard start on a bound port keeps the WebServer the node and work
+    # source hooks hold (bch::start_dashboard), plus a source check of
+    # pool_entrypoint.hpp: same executable, same CI coverage.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_start_test.cpp)
+    target_compile_definitions(bch_dashboard_pplns_current_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../pool_entrypoint.hpp")
 
     # #1131 source-structural KAT (BCH-lane mirror of dash/btc/ltc): the think-P1
     # bad-share removal must borrow from `verified` (owns_data=false) so only the
@@ -287,14 +297,47 @@ if(BUILD_TESTING)
     # handle_version, which this target already compiles (node.cpp). Invoked
     # from main() via run_self_connection_ban_checks(); no new executable.
     target_sources(bch_embedded_block_broadcast_test PRIVATE self_connection_ban_test.cpp)
+    # v35 CashAddr gentx fix KATs ride the same EXISTING allowlisted target (no
+    # new executable, no build.yml change):
+    #   v35_address_kat_test.cpp  address -> script vectors from the python rule,
+    #                             run with no CashAddr decoder registered; the
+    #                             address our own v35 shares carry
+    #   v35_gentx_kat_test.cpp    the real public share 0000...24caa7c3 with its
+    #                             4,319-share window (gentx == public gentx.raw),
+    #                             one script under three strings, own-share verify
+    target_sources(bch_embedded_block_broadcast_test PRIVATE
+        v35_address_kat_test.cpp
+        v35_gentx_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_V35_KAT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/v35_real_share")
+    # Sharechain dialer KAT (pool_dialer_redial_test.cpp): connect_failed() and
+    # pinned --sharechain-addnode redial with back-off, rig-free and over a real
+    # refused dial. It builds a real bch::Config, hence the two config TUs.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE
+        pool_dialer_redial_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/bch/config_coin.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/bch/config_pool.cpp)
+    # Its teardown source-order guard reads the entrypoint and main_bch.cpp.
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp"
+        BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,
     # no GTest); run_template_topology_spend_checks() is invoked from the
     # roundtrip test's main (no new executable / no #143 NOT_BUILT trap).
+    # work_source_authorize_refusal_test.cpp (v35 login refusal) rides the same
+    # target; it needs the BCHWorkSource this target already links.
+    # stratum_merkle_branch_test.cpp (stratum branch fold == block merkle root,
+    # N = 0..9 and 33, through BCHWorkSource and a won block) rides it too, as
+    # does ctor_real_block_kat_test.cpp (TemplateBuilder CTOR order and the
+    # fold vs real mainnet block 957699).
     add_executable(bch_g2_block_assembly_roundtrip_test
         g2_block_assembly_roundtrip_test.cpp
+        ctor_real_block_kat_test.cpp
+        stratum_merkle_branch_test.cpp
         template_topology_spend_test.cpp
+        work_source_authorize_refusal_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(bch_g2_block_assembly_roundtrip_test PRIVATE
