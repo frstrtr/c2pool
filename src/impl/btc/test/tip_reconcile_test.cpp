@@ -278,3 +278,74 @@ TEST(TipReconcileGate, InvOnlyStallBrokenByResync)
     EXPECT_EQ(sim.dropped_blocks, 0);
     EXPECT_EQ(sim.getheaders_sent, 1000);        // one per new tip, no burst
 }
+
+// ── The process's one unknown-block resync state (UnknownBlockResync) ───────
+// The 11-06 concern: several streams each firing getheaders on INV. Every
+// stream's announcement reaches the ONE state; only the handshaked external
+// link fires; at most one getheaders is in flight.
+namespace {
+using RS = btc::coin::TipReconcileGate::UnknownBlockResync;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+}  // namespace
+
+TEST(TipReconcileGate, InvBurstFromManyPeersCostsOneGetheaders)
+{
+    RS rs;
+    const auto t0 = std::chrono::steady_clock::time_point{} + seconds(1000);
+    // 8 peers x 40 INVs of unknown blocks inside one second, all reaching
+    // the one state (coin_node.new_block): one getheaders.
+    int fired = 0;
+    for (int peer = 0; peer < 8; ++peer)
+        for (int i = 0; i < 40; ++i)
+            fired += rs.on_announce(false, true, t0 + milliseconds(peer * 100 + i)) ? 1 : 0;
+    EXPECT_EQ(fired, 1);
+    EXPECT_EQ(rs.resyncs_sent(), 1u);
+}
+
+TEST(TipReconcileGate, OneResyncInFlightUntilHeadersOrTimeout)
+{
+    RS rs;
+    const auto t0 = std::chrono::steady_clock::time_point{} + seconds(1000);
+    ASSERT_TRUE(rs.on_announce(false, true, t0));
+    // Past the 2 s gap but unanswered: still in flight, no second request.
+    EXPECT_FALSE(rs.on_announce(false, true, t0 + seconds(3)));
+    EXPECT_FALSE(rs.on_announce(false, true, t0 + seconds(29)));
+    // The headers answer clears it: the next unknown INV resyncs.
+    rs.on_headers();
+    EXPECT_TRUE(rs.on_announce(false, true, t0 + seconds(30)));
+    // A lost request: after the timeout an unknown INV resyncs again.
+    EXPECT_FALSE(rs.on_announce(false, true, t0 + seconds(31)));
+    EXPECT_TRUE(rs.on_announce(false, true, t0 + seconds(30) + btc::coin::TipReconcileGate::kUnknownBlockResyncTimeout));
+    EXPECT_EQ(rs.resyncs_sent(), 3u);
+}
+
+TEST(TipReconcileGate, PoolPeersNeverResync)
+{
+    // Standalone pool mode: coin_node has no handshaked link, so pool peers'
+    // INVs (which reach the same subscriber) never fire; the pool's own
+    // header_source_step drives its peers.
+    RS rs;
+    const auto t0 = std::chrono::steady_clock::time_point{} + seconds(1000);
+    for (int i = 0; i < 100; ++i)
+        EXPECT_FALSE(rs.on_announce(false, /*handshake_complete=*/false, t0 + seconds(i * 3)));
+    EXPECT_EQ(rs.resyncs_sent(), 0u);
+}
+
+TEST(TipReconcileGate, OtherGetheadersOnTheLinkHoldTheResync)
+{
+    // The initial getheaders, batch chaining and the tip-reconcile poll go
+    // out on the same link: while one awaits its answer, an unknown INV
+    // does not add another.
+    RS rs;
+    const auto t0 = std::chrono::steady_clock::time_point{} + seconds(1000);
+    rs.note_getheaders_sent(t0);
+    EXPECT_FALSE(rs.on_announce(false, true, t0 + seconds(1)));
+    EXPECT_FALSE(rs.on_announce(false, true, t0 + seconds(5)));
+    rs.on_headers();
+    EXPECT_TRUE(rs.on_announce(false, true, t0 + seconds(6)));
+    // A known header never resyncs, in flight or not.
+    rs.on_headers();
+    EXPECT_FALSE(rs.on_announce(true, true, t0 + seconds(60)));
+    EXPECT_EQ(rs.resyncs_sent(), 1u);
+}

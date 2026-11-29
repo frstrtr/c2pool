@@ -31,6 +31,9 @@
 #define C2POOL_IMPL_BTC_COIN_TIP_RECONCILE_GATE_HPP
 
 #include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <optional>
 
 namespace btc::coin {
 
@@ -102,6 +105,68 @@ public:
             return Action::Skip;
         return Action::Poll;
     }
+
+    // A getheaders that got no headers answer for this long no longer holds
+    // the resync back (a lost request, a silent peer).
+    static constexpr std::chrono::seconds kUnknownBlockResyncTimeout{30};
+
+    // The process's ONE unknown-block resync state. Every block announcement
+    // reaches it (the external bitcoind link and every pool peer funnel into
+    // coin_node.new_block); it fires only on the handshaked external link
+    // (coin_node), never per pool peer, so N peers' INVs for one unknown tip
+    // cost one getheaders, not N. On top of on_block_announce's gap:
+    //   - at most one getheaders in flight: none is sent while one (a resync,
+    //     or any other getheaders on the link: note_getheaders_sent) awaits
+    //     its answer, which on_headers clears, unless it timed out.
+    class UnknownBlockResync
+    {
+    public:
+        using clock = std::chrono::steady_clock;
+
+        // true: send getheaders(locator) now; the state records it in flight.
+        bool on_announce(bool header_known, bool handshake_complete, clock::time_point now)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool ever = last_.has_value();
+            const auto since = ever ? now - *last_ : clock::duration::zero();
+            if (on_block_announce(header_known, handshake_complete, ever, since) != Action::Poll)
+                return false;
+            if (in_flight_ && since < kUnknownBlockResyncTimeout)
+                return false;
+            last_ = now;
+            in_flight_ = true;
+            ++sent_;
+            return true;
+        }
+
+        // Another getheaders went out on the link (initial, batch chaining,
+        // tip reconcile): it is the one in flight.
+        void note_getheaders_sent(clock::time_point now)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_ = now;
+            in_flight_ = true;
+        }
+
+        // A headers message arrived: nothing is in flight any more.
+        void on_headers()
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            in_flight_ = false;
+        }
+
+        uint64_t resyncs_sent() const
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            return sent_;
+        }
+
+    private:
+        mutable std::mutex mu_;
+        std::optional<clock::time_point> last_;
+        bool in_flight_ = false;
+        uint64_t sent_ = 0;
+    };
 };
 
 }  // namespace btc::coin
