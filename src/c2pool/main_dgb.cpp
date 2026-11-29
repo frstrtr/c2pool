@@ -2010,16 +2010,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     // is node-local and consensus-safe. Absent --redistribute the fallback stays
     // unbound and the empty-credential path is byte-identical to prior builds.
     // --redistribute split (the default, #2347): a job with no payout script
-    // (an empty login, the job sent before the login) pays the node owner
-    // with share donation core::kSplitShareDonation (32768/65535: the owner
-    // and the donation half and half), decided when the job is built
-    // (DGBWorkSource::decide_job_payout), so the minted share carries the
-    // payout and donation its coinbase committed to. The owner is
-    // --node-owner-address, an own-network DGB P2PKH/P2SH address; its DOGE
+    // (an empty login, the job sent before the login, a P2WSH/P2TR login)
+    // pays the node owner with share donation core::kSplitShareDonation
+    // (32768/65535: the owner and the donation half and half), decided when
+    // the job is built (DGBWorkSource::decide_job_payout), so the minted
+    // share carries the payout and donation its coinbase committed to. The
+    // owner is --node-owner-address, an own-network DGB P2PKH/P2SH/P2WPKH
+    // address (c2pool-dgb has no other payout-address option); its DOGE
     // half follows its DGB key (a P2SH owner: the explicit owner DOGE
-    // address, else the donation; aux_doge_payout_provider.hpp). None usable:
-    // the owner half cannot be paid; no policy is bound (an empty login is
-    // refused at authorize, as before), said once here.
+    // address, else the donation; aux_doge_payout_provider.hpp). None
+    // usable: the node falls back to the spec's other terms, else pplns, as
+    // LTC and DASH do, said once here.
+    std::string redistributor_spec = dgb::binds_redistributor(redistribute_spec) ? redistribute_spec : std::string();
     if (dgb::spec_names_split(redistribute_spec)) {
         std::vector<unsigned char> owner_script;
         const bool own = !node_owner_address.empty()
@@ -2036,17 +2038,18 @@ int run_node(const core::CoinParams& params, bool testnet,
                       << node_owner_address << "\" and the donation half and half (share donation "
                       << core::kSplitShareDonation << "/65535 instead of --give-author's)" << std::endl;
         } else {
+            redistributor_spec = dgb::spec_without_split(redistribute_spec);
             std::cout << "[DGB] WARNING: --redistribute split: "
                       << (node_owner_address.empty() ? std::string("no --node-owner-address")
                                                      : "--node-owner-address \"" + node_owner_address
                                                            + "\" is not an own-network DGB P2PKH/P2SH/P2WPKH address")
-                      << " -- the owner half cannot be paid; no redistribute policy on this node"
-                         " (an empty login is refused at authorize)" << std::endl;
+                      << " -- the owner half cannot be paid; falling back to \"" << redistributor_spec << "\""
+                      << std::endl;
         }
     }
-    if (dgb::binds_redistributor(redistribute_spec)) {
+    if (!redistributor_spec.empty()) {
         auto redistributor = std::make_shared<dgb::Redistributor>();
-        redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistribute_spec));
+        redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistributor_spec));
         // "donate" identity: P2SH hash160 == COMBINED_DONATION_SCRIPT[2..22]
         // (V36 1-of-2 forrestv+maintainer combined donation, byte-identical to
         // the gentx donation output).
@@ -2107,8 +2110,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 }
                 return script;
             });
-        std::cout << "[DGB] redistribute policy ENABLED: \"" << redistribute_spec
-                  << "\" (node-local payout for unnamed miners; consensus-safe)"
+        std::cout << "[DGB] redistribute policy ENABLED: \"" << redistributor_spec
+                  << "\" (node-local payout for unnamed miners, chosen when the job is built; consensus-safe)"
                   << std::endl;
     }
 

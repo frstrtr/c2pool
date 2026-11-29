@@ -161,23 +161,30 @@ public:
     uint64_t                            get_work_generation() const override;
     bool                                has_merged_chain(uint32_t chain_id) const override;
     // A DGB P2SH payout's auto-derived DOGE entry is dropped (its DOGE share
-    // takes the operator's P2SH split); see work_source.cpp. --redistribute
-    // split (set_split_owner): a job with no payout script (an empty login,
-    // the job sent before the login) pays the node owner, and its shares
-    // carry core::kSplitShareDonation (returned): PPLNS gives the owner and
-    // the donation half of their weight each. Decided when the job is built,
-    // so the share minted from it carries the payout and donation its
-    // coinbase committed to.
+    // takes the operator's P2SH split); see work_source.cpp. A job with no
+    // payout a share can carry (an empty login, the job sent before the
+    // login, a dgb1 P2WSH/P2TR login: told once per address) is case 4
+    // when the login names a legacy DOGE address, else the node's
+    // --redistribute policy: split (set_split_owner) pays the node owner,
+    // its shares carrying core::kSplitShareDonation (returned: PPLNS gives
+    // the owner and the donation half of their weight each); another policy
+    // (set_fallback_payout_fn: pplns, fee, boost, donate) picks the payout,
+    // at the node's donation. Decided when the job is built, so the share
+    // minted from it carries the payout and donation its coinbase committed
+    // to.
     std::optional<uint16_t> decide_job_payout(
         std::vector<unsigned char>& payout_script,
         std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override;
 
     /// --redistribute split: the node owner's DGB script (P2PKH / P2SH) the
-    /// jobs with no payout pay. Empty: off (an empty login is refused at
-    /// authorize, as before).
+    /// jobs with no payout pay. Empty: off.
     void set_split_owner(std::vector<unsigned char> script);
+    /// Whether a --redistribute policy pays the jobs with no payout (split,
+    /// or a fallback picker).
+    bool payout_policy_bound() const;
     // An empty login, or a DGB address a V35 share cannot carry (P2WSH,
-    // P2TR): refused at authorize, with the reason.
+    // P2TR), with no --redistribute policy bound: refused at authorize, with
+    // the reason (with one, its work is the policy's).
     std::string                         authorize_refusal(const std::string& username) const override;
 
     // ── IWorkSource: per-connection bookkeeping ──────────────────────────
@@ -557,6 +564,8 @@ private:
     mutable std::mutex          fallback_payout_mutex_;
     FallbackPayoutFn            fallback_payout_fn_;
     std::vector<unsigned char>  split_owner_script_;   // --redistribute split (under fallback_payout_mutex_)
+    // The uncarriable payout scripts already told about (once each).
+    mutable std::set<std::vector<unsigned char>> uncarried_logged_;   // under fallback_payout_mutex_
 
     // Node-owner fee (p2pool -f/--fee). Guarded by node_owner_fee_mutex_.
     // Default off (pct 0, empty script) => effective_payout_script returns the

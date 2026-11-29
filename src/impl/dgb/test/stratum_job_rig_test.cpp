@@ -773,3 +773,91 @@ TEST(DgbStratumJobs, NamedDogeLoginFormsAreCaseFourThroughTheServer)
         }
     }
 }
+
+// --redistribute pplns / fee / boost / donate (a policy bound, no split
+// owner; also what a split spec falls back to with no usable owner): an
+// empty login is accepted and its job pays the policy's pick, chosen when
+// the job is built (decide_job_payout), at the node's donation. No pick
+// now: no payout, the job held.
+TEST(DgbStratumJobs, AnEmptyLoginUnderAPolicyIsAcceptedAndPolicyPaid)
+{
+    JobRig rig;
+    const uint256 best(std::vector<unsigned char>(32, 0x5b));
+    {
+        std::lock_guard<std::mutex> l(rig.mu);
+        rig.known_share = best;
+    }
+    rig.ws->set_best_share_hash_fn([best]() { return best; });
+    const Bytes pick{0x76, 0xa9, 0x14, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c,
+                     0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x88, 0xac};
+    std::atomic<bool> have{true};
+    EXPECT_FALSE(rig.ws->authorize_refusal("").empty()) << "an empty login accepted with no policy bound";
+    rig.ws->set_fallback_payout_fn([&]() { return have ? pick : Bytes{}; });
+    EXPECT_TRUE(rig.ws->payout_policy_bound());
+    EXPECT_TRUE(rig.ws->authorize_refusal("").empty()) << "a policy bound: an empty login is the policy's";
+    {
+        Bytes p;
+        std::vector<std::pair<uint32_t, Bytes>> m;
+        EXPECT_FALSE(rig.ws->decide_job_payout(p, m).has_value()) << "the node's donation";
+        EXPECT_EQ(p, pick);
+        have = false;
+        Bytes q;
+        EXPECT_FALSE(rig.ws->decide_job_payout(q, m).has_value());
+        EXPECT_TRUE(q.empty()) << "no pick: no payout (the job is held)";
+        have = true;
+    }
+    RigClient c(rig.port);
+    ASSERT_GE(c.fd, 0);
+    c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+    ASSERT_TRUE(c.pump(2000, 1).has_value());
+    c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {"", "x"}}});
+    auto auth = c.pump(2000, 2);
+    ASSERT_TRUE(auth.has_value());
+    ASSERT_TRUE((*auth)["result"].is_boolean() && (*auth)["result"].get<bool>()) << auth->dump();
+    for (int i = 0; i < 30 && c.notifies.empty(); ++i)
+        c.pump(100);
+    ASSERT_FALSE(c.notifies.empty()) << "no job for the policy-paid login";
+    std::lock_guard<std::mutex> l(rig.mu);
+    ASSERT_FALSE(rig.payouts.empty());
+    EXPECT_EQ(rig.payouts.back(), pick) << "the job does not pay the policy's pick";
+    EXPECT_FALSE(rig.donations.back().has_value()) << "a policy pick carries the node's donation";
+}
+
+// A dgb1 P2WSH / P2TR login (a share cannot carry it), a policy bound:
+// accepted; its job is case 4 when the login names a legacy DOGE address
+// (the DGB parent paid to that address's own script), else the policy's
+// (split: the node owner, half to the donation). With no policy bound it is
+// still refused at authorize (EmptyAndUncarriableLoginsAreRefusedAtAuthorize).
+TEST(DgbStratumJobs, AnUncarriableLoginIsCaseFourOrThePolicy)
+{
+    JobRig rig;
+    Bytes prog32(32, 0x5a);
+    Bytes wsh{0x00, 0x20};
+    wsh.insert(wsh.end(), prog32.begin(), prog32.end());
+    Bytes tr{0x51, 0x20};
+    tr.insert(tr.end(), prog32.begin(), prog32.end());
+    const std::string p2wsh = core::script_to_address(wsh, "dgb", 30, 63);
+    EXPECT_FALSE(rig.ws->authorize_refusal(p2wsh).empty()) << "no policy: refused";
+    const Bytes owner{0x76, 0xa9, 0x14, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+                      0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x88, 0xac};
+    rig.ws->set_split_owner(owner);
+    EXPECT_TRUE(rig.ws->authorize_refusal(p2wsh).empty()) << "a policy bound: the login's work is the policy's";
+    const Bytes doge{0x76, 0xa9, 0x14, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a,
+                     0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x88, 0xac};
+    for (const Bytes& uncarried : {wsh, tr}) {
+        SCOPED_TRACE(uncarried[0]);
+        {
+            Bytes p = uncarried;
+            std::vector<std::pair<uint32_t, Bytes>> m{{98, doge}};
+            EXPECT_FALSE(rig.ws->decide_job_payout(p, m).has_value()) << "case 4: the node's donation";
+            EXPECT_EQ(p, doge) << "the DGB parent is not the named DOGE address's script";
+            ASSERT_EQ(m.size(), 1u);
+        }
+        {
+            Bytes p = uncarried;
+            std::vector<std::pair<uint32_t, Bytes>> m;
+            EXPECT_EQ(rig.ws->decide_job_payout(p, m), std::optional<uint16_t>(core::kSplitShareDonation));
+            EXPECT_EQ(p, owner) << "nothing usable named: split";
+        }
+    }
+}

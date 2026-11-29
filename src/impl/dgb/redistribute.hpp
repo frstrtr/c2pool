@@ -138,6 +138,25 @@ inline bool spec_names_split(const std::string& spec)
     return false;
 }
 
+// A spec without its split terms (the policy a node with no usable owner
+// falls back to, #2347): the other hybrid terms ("split:50,boost:50" ->
+// "boost:50"), else "pplns".
+inline std::string spec_without_split(const std::string& spec)
+{
+    std::istringstream ss(spec);
+    std::string token, out;
+    while (std::getline(ss, token, ',')) {
+        std::string mode = token.substr(0, token.find(':'));
+        const auto first = mode.find_first_not_of(" \t");
+        const auto last = mode.find_last_not_of(" \t");
+        mode = first == std::string::npos ? std::string() : mode.substr(first, last - first + 1);
+        if (mode.empty() || mode == "split")
+            continue;
+        out += (out.empty() ? "" : ",") + token;
+    }
+    return out.empty() ? std::string("pplns") : out;
+}
+
 // Whether --redistribute SPEC binds a Redistributor: a spec is given, and it
 // does not name split (spec_names_split).
 inline bool binds_redistributor(const std::string& spec)

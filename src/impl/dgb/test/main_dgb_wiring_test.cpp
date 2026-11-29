@@ -89,7 +89,11 @@ TEST(DgbMainWiring, TheRedistributeSplitIsWired)
              "work_source->set_split_owner(owner_script);",
              "req.donation          = core::job_share_donation(block.share_donation, give_author_pct);",
              "/*donation=*/core::job_share_donation(in.donation, give_author_pct));",
-             "dgb::coin::DogeP2shSplit{std::move(owner_doge), std::move(owner_parent)});"})
+             "dgb::coin::DogeP2shSplit{std::move(owner_doge), std::move(owner_parent)});",
+             // No usable owner: the spec's other terms, else pplns (#2347).
+             "redistributor_spec = dgb::spec_without_split(redistribute_spec);",
+             "if (!redistributor_spec.empty()) {",
+             "redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistributor_spec));"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("split is not available on DGB yet"), std::string::npos);
 }

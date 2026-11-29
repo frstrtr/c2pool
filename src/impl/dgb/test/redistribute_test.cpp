@@ -385,4 +385,17 @@ TEST(DgbRedistribute, ASplitSpecBindsNoPolicyAndIsNeverReadAsPplns)
     EXPECT_EQ(dgb::parse_single_mode("split"), dgb::RedistributeMode::PPLNS);
 }
 
+// A split spec on a node with no usable owner falls back to its other
+// terms, else pplns (#2347, as LTC and DASH).
+TEST(DgbRedistribute, ASplitSpecWithoutAnOwnerFallsBackToItsOtherTermsElsePplns)
+{
+    EXPECT_EQ(dgb::spec_without_split("split"), "pplns");
+    EXPECT_EQ(dgb::spec_without_split("split:100"), "pplns");
+    EXPECT_EQ(dgb::spec_without_split("split:50,boost:50"), "boost:50");
+    EXPECT_EQ(dgb::spec_without_split("boost:70,split:30,donate:20"), "boost:70,donate:20");
+    EXPECT_EQ(dgb::spec_without_split("boost:70, split:30"), "boost:70");
+    for (const char* spec : {"split", "split:50,boost:50"})
+        EXPECT_TRUE(dgb::binds_redistributor(dgb::spec_without_split(spec))) << spec;
+}
+
 } // namespace
