@@ -38,6 +38,7 @@
 #include <impl/dash/coin/subsidy.hpp>            // compute_dash_platform_reward_post_v20_mn_rr (creditPool re-check)
 
 #include <impl/dash/coin/governance_object.hpp>  // SuperblockPayment (daemonless superblock schedule)
+#include <impl/dash/coin/superblock.hpp>         // SuperblockResolution (tri-state superblock verdict)
 #include <impl/dash/coin/deployment_status.hpp> // V24State (Dash Core v24 deployment state)
 
 #include <core/uint256.hpp>
@@ -283,6 +284,9 @@ public:
     /// the single-threaded ioc, so a plain uint64 needs no lock — do not add
     /// one. Exposed read-only as a test seam.
     uint64_t root_memo_epoch() const { return m_root_memo_epoch; }
+    /// Folded-root (P-2 superset arm) memo misses: how many evaluations ran
+    /// the projection + fold + root hash. Test/diagnostic only.
+    uint64_t fold_root_computes_dbg() const { return m_fold_root_computes; }
 
     /// Mark whether a valid SML is present (set by the maintainer after the
     /// first accepted mnlistdiff yields a non-empty list). When require_sml
@@ -460,8 +464,27 @@ public:
     /// (types 1-4) into the served body and fold them into the committed
     /// merkleRootMNList. Default OFF (canary phase); the emit gate re-derives
     /// the folded root over the served body and refuses on any mismatch.
-    void set_include_mn_special_txs(bool v) { m_include_mn_special_txs = v; }
+    // The fold-config setters below bump the root-memo epoch: each is an input
+    // of the folded root, and none is in the folded-root memo key on its own.
+    void set_include_mn_special_txs(bool v) { m_include_mn_special_txs = v; bump_root_memo_epoch(); }
     bool include_mn_special_txs() const { return m_include_mn_special_txs; }
+
+    /// --embedded-include-v24-provider-txs (default ON): with the superset
+    /// above armed and Dash Core v24 active, OFF keeps the shared-masternode
+    /// types 10-12 (ProDisTx, ProUpShareTx, ProUpSharedRegTx) and every type
+    /// 1-4 tx that is not a parsed version 1/2 ProTx (version 3, shared
+    /// registrations included, and any payload that does not parse;
+    /// is_v24_opt_out_protx) out of the served body while version 1/2 ProTx
+    /// still ride; the emit gate then refuses any body that carries one. ON
+    /// is today's behaviour.
+    void set_include_v24_provider_txs(bool v) { m_include_v24_provider_txs = v; bump_root_memo_epoch(); }
+    bool include_v24_provider_txs() const { return m_include_v24_provider_txs; }
+
+    /// GBT-xcheck label aid (gbt_xcheck_dashd_only_collateral.hpp): the
+    /// builder keeps its committed fold in the template so the xcheck can
+    /// label a collateral spend only dashd's template carries. main_dash sets
+    /// it exactly when it arms the GBT-xcheck; default OFF (nothing kept).
+    void set_xcheck_collateral_aid(bool v) { m_xcheck_collateral_aid = v; }
 
     /// B.9: the BLS verifier for the operator signature of ProUpServTx /
     /// ProUpRevTx in the types 1-4 fold — the builder's and the emit gate's
@@ -471,13 +494,14 @@ public:
     void set_protx_operator_sig_verifier(MnFoldContext::OperatorSigFn fn)
     {
         m_protx_sig_verifier = std::move(fn);
+        bump_root_memo_epoch();
     }
 
     /// Dash Core's full CheckPro*Tx for template selection (protx_check.hpp):
     /// the network and the ECDSA verifier. The builder and the emit gate run
     /// it on every provider tx they fold. UNSET (default) => no provider tx is
     /// checkable, so none rides the template (fail closed).
-    void set_protx_check_env(ProTxCheckEnv env) { m_protx_check_env = std::move(env); }
+    void set_protx_check_env(ProTxCheckEnv env) { m_protx_check_env = std::move(env); bump_root_memo_epoch(); }
 
     /// Dash Core's CheckMNHFTx for type-7 signals (mnhf_check.hpp): the chain
     /// lookup, the quorum keys, the BLS verifier and the EHF tracker's staged
@@ -505,8 +529,8 @@ public:
     /// refuses the embedded template (cause v24-state-unknown): every v24 rule
     /// of the block being built depends on it.
     using V24StateFn = std::function<V24State(uint32_t height)>;
-    void set_v24_state_fn(V24StateFn fn) { m_v24_state_fn = std::move(fn); }
-    void set_v24_network(DashNetwork net) { m_v24_net = net; }
+    void set_v24_state_fn(V24StateFn fn) { m_v24_state_fn = std::move(fn); bump_root_memo_epoch(); }
+    void set_v24_network(DashNetwork net) { m_v24_net = net; bump_root_memo_epoch(); }
 
     /// #143 / Dash Core v24: type-9 admission for the template at `height`
     /// on `prev_hash` (credit_pool_lane.hpp admit). Null result => every
@@ -632,7 +656,9 @@ public:
     void set_tip(uint32_t prev_height, const uint256& prev_hash,
                  uint32_t bits_for_next, uint32_t mtp_at_tip,
                  uint8_t address_version, uint8_t address_p2sh_version,
-                 uint32_t curtime = 0, uint32_t version = 0) {
+                 uint32_t curtime = 0, uint32_t version = 0,
+                 bool mtp_window_complete = true) {
+        m_mtp_window_complete  = mtp_window_complete;
         // D2: prev_height/prev_hash are inputs of the confirmation-pass
         // projection (confirmations = prev_height - reg_height; confirmedHash
         // = prev_hash), so a tip move invalidates the memoized projected root.
@@ -1303,6 +1329,16 @@ public:
         m_superblock_provider = std::move(fn);
     }
 
+    /// The tri-state form of the provider (production: CoinStateMaintainer::
+    /// superblock_resolution). Preferred over set_superblock_provider when
+    /// both are set: besides the verdict it names WHY a height is Unknown, so
+    /// the refusal carries a distinct value (govsync-incomplete,
+    /// trigger-ambiguous, trigger-latched, trigger-unverified-pending, ...)
+    /// instead of one opaque "not-trigger-confident".
+    void set_superblock_resolver(std::function<SuperblockResolution(uint32_t)> fn) {
+        m_superblock_resolver = std::move(fn);
+    }
+
     /// Enable the daemonless superblock arm (--embedded-superblock opt-in).
     /// Default OFF preserves the prior REWARD-SAFE posture EXACTLY: every
     /// superblock height refuses the embedded arm and routes to the dashd
@@ -1699,11 +1735,47 @@ public:
                           "header-tip-current");
         const uint32_t next_h = m_prev_height + 1;
         // Superblock height-class guard (E-SUPERBLOCK): refuse unless the
-        // daemonless govsync provider is trigger-confident for this height
-        // (resolve_superblock().ok folds disabled-arm + unfunded cases).
-        if (!resolve_superblock(next_h).ok)
-            return reject("emit-superblock-refused", "not-trigger-confident",
-                          "trigger-confident@h=" + std::to_string(next_h));
+        // tri-state verdict for this height is Triggered (exact schedule) or
+        // PROVEN NotTriggered (normal coinbase); the refusal value names the
+        // gate (arm disabled / govsync incomplete / ambiguous / latched ...).
+        if (const auto sbd = resolve_superblock(next_h); !sbd.ok) {
+            return reject("emit-superblock-refused", sbd.reason,
+                          "triggered-or-proven-unfunded@h=" + std::to_string(next_h));
+        } else {
+            // The verdict may have moved since the template was BUILT (a
+            // trigger crossed the threshold, a vote landed): the built
+            // treasury slice must equal what the verdict demands NOW — 0 for
+            // a non-superblock or proven-unfunded height, the schedule total
+            // when triggered. A normal coinbase served after the network's
+            // trigger got funded is exactly the lost-block case.
+            uint64_t want = 0;
+            for (const auto& sp : sbd.payments) want += static_cast<uint64_t>(sp.amount);
+            if (w.m_tx_serve_stamp.superblock_total != want)
+                return reject("emit-superblock-drift",
+                              "built=" + std::to_string(w.m_tx_serve_stamp.superblock_total),
+                              "verdict=" + std::to_string(want) + "@h=" +
+                                  std::to_string(next_h));
+            // ...and the ORDERED payee list itself (CSuperblock::IsValid
+            // matches payment by payment, in order — superblock.cpp:296-333):
+            // the builder appends the schedule as the LAST packed payments, so
+            // the tail must be exactly the verdict's schedule, entry by entry.
+            const size_t n = sbd.payments.size();
+            if (n > w.m_packed_payments.size())
+                return reject("emit-superblock-drift",
+                              "built-payees=" + std::to_string(w.m_packed_payments.size()),
+                              "schedule=" + std::to_string(n));
+            const size_t off = w.m_packed_payments.size() - n;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& pp = w.m_packed_payments[off + i];
+                const auto& sp = sbd.payments[i];
+                if (pp.payee != superblock_payee_token(sp.script) ||
+                    pp.amount != static_cast<uint64_t>(sp.amount))
+                    return reject("emit-superblock-drift",
+                                  "payee[" + std::to_string(i) + "]=" + pp.payee + ":" +
+                                      std::to_string(pp.amount),
+                                  "schedule-order@h=" + std::to_string(next_h));
+            }
+        }
         // E1: with a qc plan installed the DKG-window heights are SERVED,
         // not refused — re-derive the mandatory type-6 set here and require
         // the BUILT template to carry exactly it (count + payload bytes, in
@@ -1876,10 +1948,24 @@ public:
         // Dash Core v24: a ProDisTx spends its shared masternode's collateral
         // by design. With the special-tx fold armed it is allowed through here
         // and the fold below checks it and removes the masternode (refusing the
-        // template on any doubt).
-        const bool v24_fold = m_include_mn_special_txs && v24_state_for(next_h) == V24State::ACTIVE;
+        // template on any doubt). Under the v24 provider opt-out no type 10-12
+        // tx, and no type 1-4 tx but a parsed version 1/2 ProTx, may ride at
+        // all, and a ProDisTx is a collateral spend like any other.
+        const bool v24_fold = m_include_mn_special_txs && m_include_v24_provider_txs
+                              && v24_state_for(next_h) == V24State::ACTIVE;
         for (const auto& tx : w.m_txs) {
             uint256 protx;
+            if (!m_include_v24_provider_txs && tx_is_special_version(tx.version)) {
+                if (tx_type_is_v24_provider(tx.type))
+                    return reject("emit-v24-provider-tx-opted-out",
+                                  "type=" + std::to_string(tx.type),
+                                  "no-v24-provider-tx-in-template");
+                if (is_v24_opt_out_protx(tx))
+                    return reject("emit-v24-provider-tx-opted-out",
+                                  "type=" + std::to_string(tx.type)
+                                      + (protx_payload_version(tx) ? "-v3-protx" : "-unparsed-protx"),
+                                  "no-v24-provider-tx-in-template");
+            }
             if (v24_fold && tx_is_special_version(tx.version) && tx.type == tx_type::PROVIDER_DISSOLVE)
                 continue;
             if (tx_spends_mn_collateral(m_mnstates, tx, &protx))
@@ -1887,6 +1973,44 @@ public:
                               "mn=" + protx.GetHex().substr(0, 12),
                               "no-template-tx-spends-mn-collateral");
         }
+        // Body topology: no body tx may spend an output of a mempool tx that
+        // is not earlier in the body. That output exists neither on chain nor
+        // in the block, so a won block is bad-txns-inputs-missingorspent. The
+        // builder drops such txs (drop_txs_spending_unserved_mempool_parents);
+        // re-asserted here on the final body, because nothing else checks
+        // input topology: the tx-serve referee checks fees, fee-fold proofs
+        // and double-spends, and the other checks here are CbTx and list
+        // checks. The builder's txids are used when they line up with the
+        // body (they are the ids the header's merkle root commits).
+        {
+            const bool ids_aligned = w.m_tx_hashes.size() == w.m_txs.size();
+            const auto pooled = pooled_input_txids(
+                w.m_txs, [](const auto& t) -> const auto& { return t; }, m_mempool);
+            std::set<uint256> in_body;
+            for (size_t i = 0; i < w.m_txs.size(); ++i) {
+                const auto& tx = w.m_txs[i];
+                const uint256 id = ids_aligned ? w.m_tx_hashes[i]
+                                               : dash_txid(MutableTransaction(tx));
+                if (const auto parent = unserved_mempool_parent(tx, in_body, pooled))
+                    return reject("emit-tx-spends-unserved-mempool-parent",
+                                  "tx=" + id.GetHex().substr(0, 12)
+                                      + ":parent=" + parent->GetHex().substr(0, 12),
+                                  "every-mempool-parent-earlier-in-body");
+                in_body.insert(id);
+            }
+        }
+        // N2 belt: no body tx may spend an outpoint a VERIFIED islock assigns
+        // to a different txid. Dash Core rejects such a block unless it is
+        // already ChainLocked (v24.0.2 validation.cpp:2811-2829,
+        // conflict-tx-lock). Selection already excludes these from NEW
+        // templates; this catches a template built before the lock arrived
+        // when it is served again from cache. Verified locks only: the
+        // unverified relay lane must not be able to refuse templates.
+        if (const auto c = m_mempool.verified_islock_conflict_in(w.m_txs, w.m_tx_hashes))
+            return reject("emit-islock-conflict",
+                          "tx=" + c->txid.GetHex().substr(0, 12)
+                              + ":locked-to=" + c->locked_txid.GetHex().substr(0, 12),
+                          "no-body-tx-conflicts-with-a-verified-islock");
         // MNHF signals (type 7): every one the body carries must pass Dash
         // Core's CheckMNHFTx and the block's duplicate rules (mnhf_check.hpp).
         // A signal never pays a fee, so this re-check only refuses.
@@ -1992,36 +2116,112 @@ public:
         // above, at exactly the height a proven ban is being served.
         uint256 expected_mn_root = m_sml_root_memo;
         if (m_include_mn_special_txs) {
-            auto proj = project_sml_confirmations(m_sml, m_prev_height,
-                                                  m_prev_hash, m_mnstates,
-                                                  m_mn_min_confirmations);
-            if (!proj.ok)
-                return reject("emit-mn-confirm-rollover-pending",
-                              "protx=" + proj.unprojectable_protx.GetHex().substr(0, 12),
-                              "known-registration-height");
-            apply_qc_pose_bans(proj.sml, pose_bans);
-            // The SAME context the builder folded with
-            // (make_template_fold_context): pre-block list, collateral proofs,
-            // operator-signature verifier.
-            const MnFoldContext fold_ctx = make_template_fold_context(
-                m_mnstates, m_mempool,
-                m_protx_sig_verifier ? &m_protx_sig_verifier : nullptr,
-                m_protx_check_env ? &*m_protx_check_env : nullptr, next_h,
-                v24_state_for(next_h) == V24State::ACTIVE);
-            auto fold = fold_mn_special_txs(
-                proj.sml, w.m_txs,
-                [](const Transaction& t) {
-                    return dash::coin::dash_txid(MutableTransaction(t));
-                },
-                fold_ctx);
-            if (!fold.clean())
-                return reject("emit-mnlist-fold-refused",
-                              std::to_string(fold.refused)
-                                  + (fold.refused_reasons.empty()
-                                         ? std::string()
-                                         : ":" + fold.refused_reasons.front()),
-                              "0-refused");
-            expected_mn_root = fold.sml.CalcMerkleRoot();
+            // D2 for the SUPERSET arm. Without this memo every evaluation
+            // re-ran the projection (a fresh ~450 KB SML copy), the fold and
+            // the full root hash — ~3 times per session per notify on the io
+            // thread: the D2 freeze shape, which is why the P-2 hotel flip
+            // was held. The key:
+            //   - m_root_memo_epoch: any SML / MnStateMachine / quorum write,
+            //     and every fold-config setter (P-2 arm, operator-sig
+            //     verifier, ProTxCheckEnv, v24 state fn / network);
+            //   - m_prev_hash: the tip the block builds on;
+            //   - the v24-active bit for the next height (the fold's rules);
+            //   - pose_bans: the exact ban list applied before the fold;
+            //   - the body's txids in order: the special txs the fold applies
+            //     and any in-body collateral they reference.
+            //   - the chain-coin ANSWERS the fold got (Mempool::
+            //     prove_chain_coin: the recent-spend ring, the UTXO view, the
+            //     replay fold). That view moves without a new tip or a list
+            //     write, so a hit re-asks every recorded outpoint and needs
+            //     the same answer (Mempool::chain_coin_answers_unchanged). A
+            //     body whose provider txs read no chain coin records none, so
+            //     the check is free; one that does (a ProRegTx reusing an
+            //     external collateral, a ProUpRegTx: Dash Core's check reads
+            //     its masternode's collateral) costs a few map and view
+            //     lookups instead of the projection, fold and root.
+            // The builder's txids are used when they line up with the body
+            // (same rule as the parent-topology check above). PRECONDITION:
+            // every producer that reaches this gate pushes dash_txid(tx) in
+            // step with the tx (embedded_gbt.hpp) and never edits a built body;
+            // the dashd path never reaches it. Only a CLEAN fold is stored: a
+            // refusal is re-evaluated every time, so a fact that becomes
+            // provable later is never masked. The memoized root is
+            // byte-identical to the fresh one (test_dash_root_memo P2-*).
+            const bool ids_aligned = w.m_tx_hashes.size() == w.m_txs.size();
+            const bool v24_next = v24_state_for(next_h) == V24State::ACTIVE;
+            auto body_matches = [&]() {
+                if (ids_aligned) return m_fold_root_memo_body == w.m_tx_hashes;
+                if (m_fold_root_memo_body.size() != w.m_txs.size()) return false;
+                for (size_t i = 0; i < w.m_txs.size(); ++i)
+                    if (m_fold_root_memo_body[i]
+                        != dash::coin::dash_txid(MutableTransaction(w.m_txs[i])))
+                        return false;
+                return true;
+            };
+            if (!(m_fold_root_memo_valid
+                  && m_fold_root_memo_epoch == m_root_memo_epoch
+                  && m_fold_root_memo_prev == m_prev_hash
+                  && m_fold_root_memo_v24 == v24_next
+                  && m_fold_root_memo_bans == pose_bans
+                  && body_matches()
+                  && m_mempool.chain_coin_answers_unchanged(m_fold_root_memo_coins))) {
+                m_fold_root_memo_valid = false;   // no half-written key can hit
+                ++m_fold_root_computes;
+                // Every chain-coin answer from here to the fold's end lands in
+                // coin_answers (this thread only).
+                std::vector<Mempool::ChainCoinAnswer> coin_answers;
+                std::optional<Mempool::ChainCoinRecorder> recorder;
+                recorder.emplace(coin_answers);
+                auto proj = project_sml_confirmations(m_sml, m_prev_height,
+                                                      m_prev_hash, m_mnstates,
+                                                      m_mn_min_confirmations);
+                if (!proj.ok)
+                    return reject("emit-mn-confirm-rollover-pending",
+                                  "protx=" + proj.unprojectable_protx.GetHex().substr(0, 12),
+                                  "known-registration-height");
+                apply_qc_pose_bans(proj.sml, pose_bans);
+                // The SAME context the builder folded with
+                // (make_template_fold_context): pre-block list, collateral
+                // proofs, operator-signature verifier.
+                const MnFoldContext fold_ctx = make_template_fold_context(
+                    m_mnstates, m_mempool,
+                    m_protx_sig_verifier ? &m_protx_sig_verifier : nullptr,
+                    m_protx_check_env ? &*m_protx_check_env : nullptr, next_h,
+                    v24_next);
+                auto fold = fold_mn_special_txs(
+                    proj.sml, w.m_txs,
+                    [](const Transaction& t) {
+                        return dash::coin::dash_txid(MutableTransaction(t));
+                    },
+                    fold_ctx);
+                recorder.reset();
+                if (!fold.clean())
+                    return reject("emit-mnlist-fold-refused",
+                                  std::to_string(fold.refused)
+                                      + (fold.refused_reasons.empty()
+                                             ? std::string()
+                                             : ":" + fold.refused_reasons.front()),
+                                  "0-refused");
+                m_fold_root_memo       = fold.sml.CalcMerkleRoot();
+                m_fold_root_memo_epoch = m_root_memo_epoch;
+                m_fold_root_memo_prev  = m_prev_hash;
+                m_fold_root_memo_v24   = v24_next;
+                m_fold_root_memo_bans  = pose_bans;
+                m_fold_root_memo_coins = std::move(coin_answers);
+                if (ids_aligned) {
+                    m_fold_root_memo_body = w.m_tx_hashes;
+                } else {
+                    m_fold_root_memo_body.clear();
+                    m_fold_root_memo_body.reserve(w.m_txs.size());
+                    for (const auto& t : w.m_txs)
+                        m_fold_root_memo_body.push_back(
+                            dash::coin::dash_txid(MutableTransaction(t)));
+                }
+                m_fold_root_memo_valid = true;
+                expected_mn_root = m_fold_root_memo;
+            } else {
+                expected_mn_root = m_fold_root_memo;
+            }
         } else if (!pose_bans.empty()) {
             if (!(m_ban_root_memo_valid
                   && m_ban_root_memo_epoch == m_root_memo_epoch
@@ -2179,7 +2379,7 @@ public:
         // gate take the same decision over the same plan.
         std::optional<QcPoseDecision> qc_pose;
         if (qc_plan) qc_pose = qc_pose_decision(qc_plan->commitments);
-        e.decline   = evaluate_viability(qc_ok, qc_gap, sb.ok, payee_resolvable,
+        e.decline   = evaluate_viability(qc_ok, qc_gap, sb, payee_resolvable,
                                          utxo_immature,
                                          qc_pose ? &*qc_pose : nullptr);
         e.has_state = e.decline.viable;
@@ -2257,6 +2457,7 @@ public:
         e.bits_for_next        = m_bits_for_next;
         e.bits_at_time         = m_bits_at_time_fn;
         e.mtp_at_tip           = m_mtp_at_tip;
+        e.mtp_window_complete  = m_mtp_window_complete;
         e.address_version      = m_address_version;
         e.address_p2sh_version = m_address_p2sh_version;
         e.curtime              = m_curtime;
@@ -2272,6 +2473,11 @@ public:
         // SUPERSET: include provider special txs (types 1-4) + fold them into
         // the committed merkleRootMNList. Default OFF (canary flag).
         e.include_mn_special_txs = m_include_mn_special_txs;
+        // v24 provider types 10-12 and non-legacy ProTx (default ON;
+        // OFF keeps them out).
+        e.include_v24_provider_txs = m_include_v24_provider_txs;
+        // GBT-xcheck label aid (never served; false => nothing kept).
+        e.want_xcheck_aid = m_xcheck_collateral_aid;
         // E-SUPERBLOCK: hand the resolved treasury schedule to the builder.
         // Empty at non-superblock heights and confidently-unfunded superblocks
         // (normal block); the winning trigger's payees at a funded superblock.
@@ -2420,6 +2626,40 @@ private:
         return out;
     }
 
+    /// The packed-payment token the embedded builder emits for a superblock
+    /// payee (embedded_gbt.hpp superblock block): the base58 address for a
+    /// standard script under the tip's version bytes, "!<hex>" otherwise.
+    std::string superblock_payee_token(const std::vector<uint8_t>& script) const {
+        std::string addr = ::core::script_to_address(
+            script, /*bech32_hrp=*/"", m_address_version, m_address_p2sh_version);
+        if (!addr.empty()) return addr;
+        static const char* digits = "0123456789abcdef";
+        std::string hex = "!";
+        hex.reserve(1 + script.size() * 2);
+        for (uint8_t b : script) {
+            hex.push_back(digits[(b >> 4) & 0xF]);
+            hex.push_back(digits[b & 0xF]);
+        }
+        return hex;
+    }
+
+    /// Superblock disposition for a candidate next height. ok=false => refuse
+    /// (fail closed, `reason` names the gate). payments empty+ok => normal
+    /// block (non-superblock height, or a PROVEN unfunded superblock);
+    /// non-empty+ok => emit exactly those treasury outputs.
+    struct SuperblockDisposition {
+        bool ok{true};
+        std::vector<SuperblockPayment> payments;
+        std::string reason{"none"};
+
+        static SuperblockDisposition refuse(std::string why) {
+            SuperblockDisposition d;
+            d.ok = false;
+            d.reason = std::move(why);
+            return d;
+        }
+    };
+
     /// THE clause list. The ONLY transcription of embedded-arm viability:
     /// make_embedded_work_inputs() derives has_state from `.viable`, and
     /// describe_decline()/classify_decline() read the very same object, so the
@@ -2427,7 +2667,7 @@ private:
     /// the old AND used, and the FIRST unmet one is returned — exactly one
     /// named cause, never a list of maybes.
     ///
-    /// qc_ok / sb_ok / payee_resolvable are passed IN because the caller has
+    /// qc_ok / sb / payee_resolvable are passed IN because the caller has
     /// already paid for them (the qc plan and superblock schedule are needed by
     /// the builder regardless); re-invoking those predicates here would double
     /// the cost on a per-template path and, worse, could observe a different
@@ -2439,7 +2679,7 @@ private:
     /// `qc_pose` is the PoSe-pass decision over the same plan (null when no
     /// plan was derived), passed in for the same reason as qc_gap.
     DeclineReport evaluate_viability(bool qc_ok, const QcPlanGap& qc_gap,
-                                     bool sb_ok,
+                                     const SuperblockDisposition& sb,
                                      bool payee_resolvable,
                                      bool utxo_immature,
                                      const QcPoseDecision* qc_pose = nullptr) const {
@@ -2490,9 +2730,11 @@ private:
             // make_embedded_work_inputs sets suppress_mempool_txs so the
             // builder emits no mempool txs.
             d = refuse("utxo-immature", "utxo_ready=false", "utxo_ready=true");
-        else if (!sb_ok)
-            d = refuse("superblock-refused", "not-trigger-confident",
-                       "trigger-confident@h=" + std::to_string(next_h));
+        else if (!sb.ok)
+            // The value names WHICH superblock gate refused (the tri-state
+            // verdict's reason), never one opaque token.
+            d = refuse("superblock-refused", sb.reason,
+                       "triggered-or-proven-unfunded@h=" + std::to_string(next_h));
         else if (!m_qc_plan_fn && m_commitment_window_fn && m_commitment_window_fn(next_h))
             d = refuse("dkg-commitment-window", "in-window@h=" + std::to_string(next_h),
                        "off-window");
@@ -2764,34 +3006,47 @@ private:
         return *expected;
     }
 
-    /// Superblock disposition for a candidate next height. ok=false => refuse
-    /// (fail closed). payments empty+ok => normal block; non-empty+ok => emit.
-    struct SuperblockDisposition {
-        bool ok{true};
-        std::vector<SuperblockPayment> payments;
-    };
-
     SuperblockDisposition resolve_superblock(uint32_t next_h) const {
         // Not a superblock height => nothing to do, arm serves normally.
         if (!m_is_superblock_fn || !m_is_superblock_fn(next_h))
-            return SuperblockDisposition{true, {}};
+            return SuperblockDisposition{true, {}, "not-superblock-height"};
         // It IS a superblock height. If the daemonless arm is not enabled,
         // refuse (route to the reward-safe dashd fallback) — old behaviour.
-        if (!m_require_superblock_provider || !m_superblock_provider)
-            return SuperblockDisposition{false, {}};
+        if (!m_require_superblock_provider ||
+            (!m_superblock_provider && !m_superblock_resolver))
+            return SuperblockDisposition::refuse("superblock-arm-disabled");
         // R5 COMPLETENESS GATE (structural): a trigger-confident answer from a
-        // PARTIAL governance view is the confidently-wrong-winner hazard, so
-        // the serve path additionally requires the govsync-completeness
-        // predicate to be PRESENT and TRUE. Default-absent => refuse => the
-        // reward-safe dashd fallback — landing vote-verify alone can never
-        // open this path.
+        // PARTIAL governance view is the confidently-wrong-winner hazard, and
+        // an "unfunded" answer from one is the missing-treasury hazard, so
+        // BOTH verdicts additionally require the govsync-completeness
+        // predicate to be PRESENT and TRUE. Default-absent => refuse.
         if (!m_superblock_sync_complete_fn || !m_superblock_sync_complete_fn())
-            return SuperblockDisposition{false, {}};
-        // Consult the governance provider: nullopt => not trigger-confident =>
-        // fail closed; a value (possibly empty = unfunded) => arm may serve.
+            return SuperblockDisposition::refuse("govsync-incomplete");
+        if (m_superblock_resolver) {
+            auto r = m_superblock_resolver(next_h);
+            switch (r.verdict) {
+                case SuperblockVerdict::Triggered:
+                    // A Triggered verdict always carries a non-empty schedule;
+                    // an empty one is malformed => refuse.
+                    if (r.payments.empty())
+                        return SuperblockDisposition::refuse("trigger-invalid-best");
+                    return SuperblockDisposition{true, std::move(r.payments), "triggered"};
+                case SuperblockVerdict::NotTriggered:
+                    // PROVEN unfunded (dashd payments.cpp:365-373): a normal
+                    // coinbase is the valid block at this superblock height.
+                    return SuperblockDisposition{true, {}, "not-triggered"};
+                case SuperblockVerdict::Unknown:
+                    break;
+            }
+            return SuperblockDisposition::refuse(r.reason.empty() ? std::string("unknown")
+                                                                  : r.reason);
+        }
+        // Optional-vector provider: nullopt => Unknown => refuse; a value
+        // (possibly empty = proven unfunded) => the arm may serve.
         auto sched = m_superblock_provider(next_h);
-        if (!sched) return SuperblockDisposition{false, {}};
-        return SuperblockDisposition{true, std::move(*sched)};
+        if (!sched) return SuperblockDisposition::refuse("not-trigger-confident");
+        const char* label = sched->empty() ? "not-triggered" : "triggered";
+        return SuperblockDisposition{true, std::move(*sched), label};
     }
 
     // D2 root memo (2026-08-07/08 production freeze, remaining half of the class).
@@ -2814,6 +3069,21 @@ private:
     mutable uint64_t             m_ban_root_memo_epoch{0};
     mutable std::vector<uint256> m_ban_root_memo_bans;
     mutable uint256              m_ban_root_memo;
+    // SUPERSET-arm (--embedded-include-mn-special-txs, P-2) FOLDED root,
+    // keyed on (epoch incl. fold config, the tip it builds on, the v24 bit,
+    // the exact ban list, the body's txids in order). A fold that read the
+    // chain-coin view is never stored (see the emit gate). Only a CLEAN fold is
+    // stored; a refused fold stays re-evaluated (fail-closed).
+    mutable bool                 m_fold_root_memo_valid{false};
+    mutable uint64_t             m_fold_root_memo_epoch{0};
+    mutable uint256              m_fold_root_memo_prev;
+    mutable bool                 m_fold_root_memo_v24{false};
+    mutable std::vector<uint256> m_fold_root_memo_bans;
+    mutable std::vector<uint256> m_fold_root_memo_body;
+    // The chain-coin answers the memoized fold got; re-asked on every hit.
+    mutable std::vector<Mempool::ChainCoinAnswer> m_fold_root_memo_coins;
+    mutable uint256              m_fold_root_memo;
+    mutable uint64_t             m_fold_root_computes{0};   // misses (test/diag)
     mutable bool     m_quorum_root_memo_valid{false};
     mutable uint64_t m_quorum_root_memo_epoch{0};
     mutable uint256  m_quorum_root_memo;      // plain active-set quorum root
@@ -2885,6 +3155,13 @@ private:
     // Consumed by make_embedded_work_inputs (builder) and
     // embedded_template_emit_ok (matching folded-root emit-gate re-derivation).
     bool m_include_mn_special_txs{false};
+    // --embedded-include-v24-provider-txs (set_include_v24_provider_txs).
+    // Default ON. Consumed by make_embedded_work_inputs (builder) and
+    // embedded_template_emit_ok (refuses a type 10-12 tx or a non-legacy ProTx
+    // payload while OFF).
+    bool m_include_v24_provider_txs{true};
+    // GBT-xcheck label aid requested (set_xcheck_collateral_aid). Default OFF.
+    bool m_xcheck_collateral_aid{false};
     MnFoldContext::OperatorSigFn m_protx_sig_verifier;   // B.9 (unset => refuse types 2/4)
     std::optional<ProTxCheckEnv> m_protx_check_env;      // Core CheckPro*Tx (unset => no provider tx rides)
     std::optional<MnhfCheckEnv>  m_mnhf_check_env;       // Core CheckMNHFTx (unset => no MNHF signal rides)
@@ -2901,6 +3178,7 @@ private:
     // + opt-in gate. Default gate OFF => every superblock height refuses (old
     // reward-safe behaviour); ON => resolve_superblock consults the provider.
     std::function<std::optional<std::vector<SuperblockPayment>>(uint32_t)> m_superblock_provider;
+    std::function<SuperblockResolution(uint32_t)> m_superblock_resolver;   // tri-state (preferred)
     bool m_require_superblock_provider{false};
     // R5 govsync-completeness gate: absent (default) or false => superblock
     // heights refuse the embedded arm even when the provider is confident.
@@ -2957,6 +3235,7 @@ private:
     uint256  m_prev_hash;
     uint32_t m_bits_for_next{0};
     uint32_t m_mtp_at_tip{0};
+    bool     m_mtp_window_complete{true};   // false => the template's mintime is 0
     uint8_t  m_address_version{0};
     uint8_t  m_address_p2sh_version{0};
     uint32_t m_curtime{0};
