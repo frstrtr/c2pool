@@ -143,4 +143,16 @@ TEST(DgbMainWiring, TheHeaderChainRulesAreBound)
     EXPECT_LT(clock, ingest);
     EXPECT_EQ(s.find("header_chain.set_policy(", policy + 1), std::string::npos) << "a second policy";
     EXPECT_EQ(s.find("policy.all_algos_from_height"), std::string::npos);
+
+// One stratum listener: run_node's own core::StratumServer on stratum_port;
+// the web server's built-in one is off (set_stratum_port(0)), else its
+// second bind on the same port fails.
+TEST(DgbMainWiring, StratumIsBoundOnce)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    EXPECT_NE(s.find("stratum_server = std::make_unique<core::StratumServer>("), std::string::npos);
+    EXPECT_NE(s.find("web_server->set_stratum_port(0);"), std::string::npos) << "the web server starts a second stratum";
+    EXPECT_EQ(s.find("web_server->set_stratum_port(stratum_port)"), std::string::npos);
+    EXPECT_NE(s.find("mi->set_worker_port(stratum_port);"), std::string::npos) << "the dashboard's worker port";
 }

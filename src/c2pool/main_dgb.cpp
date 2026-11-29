@@ -2452,7 +2452,14 @@ int run_node(const core::CoinParams& params, bool testnet,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: run_node binds its own core::StratumServer on
+        // stratum_port (DGBWorkSource, with --stratum-http / --stratum-tls);
+        // a nonzero value here makes WebServer::start() build a second one on
+        // the same port (start_stratum_server), whose bind fails "Address
+        // already in use". The call stays: the WebServer ctor's default
+        // stratum port is http_port + 10. The dashboard's worker port is
+        // set_worker_port below (as main_bip110 / main_dash).
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
