@@ -5,9 +5,9 @@
 // DigiByte is a multi-algo chain (Scrypt, SHA256d, Skein, Qubit, Odocrypt;
 // legacy Groestl). The mining algorithm is encoded in 4 bits of the block
 // nVersion field. The header chain (header_chain.hpp, HeaderPolicy):
-//   - an active algo (the five since the Odo fork) -> PoW validated
+//   - a known algo (GROESTL too: consensus takes a valid one) -> PoW validated
 //     (dgb_header_disposition_all_algos: VALIDATE_SCRYPT / VALIDATE_ALGO);
-//   - GROESTL (inactive) and unknown algo bits       -> reject.
+//   - unknown algo bits                                       -> reject.
 // The Scrypt-only chain (dgb_header_disposition, synthetic test chains)
 // appends the other known algos by continuity, work-neutral.
 // SSOT: DigiByte Core src/primitives/block.h (ALGO_* + BLOCK_VERSION_* enums)
@@ -89,15 +89,18 @@ inline HeaderDisposition dgb_header_disposition(int32_t n_version) noexcept
     }
 }
 
-// The disposition when every active algo is validated (DigiByte Core): the
-// five active since the Odo fork are validated, GROESTL (inactive since
-// then, validation.cpp IsAlgoActive) and unknown bits are rejected.
+// The disposition when every algo is validated (DigiByte Core): every known
+// algo, GROESTL included -- out of the active set since the Odo fork
+// (validation.cpp IsAlgoActive, read only by the work, the miner and rpc),
+// consensus still takes a GROESTL block whose PoW and nBits are valid
+// (ContextualCheckBlockHeader) -- is validated; unknown bits are rejected.
 inline HeaderDisposition dgb_header_disposition_all_algos(int32_t n_version) noexcept
 {
     switch (dgb_block_algo(n_version))
     {
         case DgbAlgo::SCRYPT:  return HeaderDisposition::VALIDATE_SCRYPT;
         case DgbAlgo::SHA256D:
+        case DgbAlgo::GROESTL:
         case DgbAlgo::SKEIN:
         case DgbAlgo::QUBIT:
         case DgbAlgo::ODO:     return HeaderDisposition::VALIDATE_ALGO;

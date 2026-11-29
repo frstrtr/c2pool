@@ -127,8 +127,8 @@ TEST(MakeHeaderSample, ScryptHeaderPowHashFilled)
 }
 
 // A non-Scrypt header's pow_hash is its own algo's digest (dgb_pow): for
-// SHA256D the block id; an inactive algo (GROESTL) gets the maximum, which
-// meets no target.
+// SHA256D the block id, for GROESTL SHA256(Groestl-512); an unknown algo
+// gets the maximum, which meets no target.
 TEST(MakeHeaderSample, NonScryptHeaderPowHashIsItsAlgosDigest)
 {
     BlockHeaderType h = genesis_header();
@@ -139,7 +139,12 @@ TEST(MakeHeaderSample, NonScryptHeaderPowHashIsItsAlgosDigest)
     EXPECT_TRUE(s.pow_hash == s.block_hash) << "SHA256D's PoW digest is the block id";
     h.m_version = ::dgb::coin::DGB_BLOCK_VERSION_GROESTL;
     HeaderSample g = make_header_sample(h);
-    for (auto l : g.pow_hash.limb)
+    auto packed = pack(h);
+    const auto d = ::dgb::coin::groestl_pow(reinterpret_cast<const unsigned char*>(packed.get_span().data()), 80);
+    EXPECT_TRUE(g.pow_hash == ::dgb::coin::u256::from_le_bytes(d.data()));
+    h.m_version = 10 << 8;   // no algo codepoint
+    HeaderSample u = make_header_sample(h);
+    for (auto l : u.pow_hash.limb)
         EXPECT_EQ(l, ~uint64_t(0));
 }
 
@@ -233,7 +238,7 @@ TEST(DgbAllAlgoHeaders, RealHeadersOfEveryAlgoAreValidatedAndCredited)
   }
 }
 
-TEST(DgbAllAlgoHeaders, AHeaderFailingItsPowOrOfAnInactiveAlgoIsRefusedAlone)
+TEST(DgbAllAlgoHeaders, AHeaderFailingItsPowIsRefusedAloneAndGroestlIsChecked)
 {
     auto chain = testnet_chain();
     for (std::size_t i = 0; i < 100; ++i)
@@ -264,11 +269,16 @@ TEST(DgbAllAlgoHeaders, AHeaderFailingItsPowOrOfAnInactiveAlgoIsRefusedAlone)
     EXPECT_FALSE(chain.pow_ok(testnet_sample(testnet_header(odo), ::dgb::coin::kOdoShapechangeMainnet)))
         << "an Odo header met its nBits under another key";
     EXPECT_TRUE(chain.pow_ok(testnet_sample(testnet_header(odo))));
-    // GROESTL (inactive since the Odo fork): refused.
+    // GROESTL: validated like any algo (consensus takes a valid one after
+    // the Odo fork): its own PoW checked, met by the real header, not by a
+    // changed nonce.
     const HeaderSample g = testnet_sample(testnet_header(dgb_test::kTestnetChain.size()));
     ASSERT_EQ(::dgb::coin::dgb_block_algo(g.n_version), ::dgb::coin::DgbAlgo::GROESTL);
-    EXPECT_FALSE(chain.pow_ok(g));
-    EXPECT_EQ(chain.disposition(g.n_version), ::dgb::coin::HeaderDisposition::REJECT);
+    EXPECT_EQ(chain.disposition(g.n_version), ::dgb::coin::HeaderDisposition::VALIDATE_ALGO);
+    EXPECT_TRUE(chain.pow_ok(g));
+    BlockHeaderType gt = testnet_header(dgb_test::kTestnetChain.size());
+    gt.m_nonce ^= 1;
+    EXPECT_FALSE(chain.pow_ok(testnet_sample(gt)));
     // The untampered header still appends: one refusal leaves the rest.
     EXPECT_NE(chain.validate_and_append(testnet_sample(next)), c2pool::dgb::IngestResult::REJECTED);
     EXPECT_EQ(chain.size(), size + 1);

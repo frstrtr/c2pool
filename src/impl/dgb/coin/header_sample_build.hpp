@@ -112,10 +112,10 @@ inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h,
     // pow_hash: the header's PoW digest for its algo, read by the chain's
     // CheckProofOfWork (pow_hash <= target). Scrypt: scrypt(header); from_le_bytes
     // gives the SAME u256 shape as target so the gate compares them directly.
-    // The other active algos (SHA256D, Skein, Qubit, Odo): DigiByte Core's
+    // The other algos (SHA256D, Groestl, Skein, Qubit, Odo): DigiByte Core's
     // GetPoWAlgoHash (dgb_pow), checked when the chain validates all algos
-    // (HeaderPolicy::all_algos). An inactive or unknown algo: the maximum,
-    // which meets no target.
+    // (HeaderPolicy::all_algos). An unknown algo: the maximum, which meets no
+    // target.
     if (::dgb::coin::is_scrypt_header(s.n_version)) {
         uint256 ph = core::pow::scrypt(std::span<const unsigned char>(
             reinterpret_cast<const unsigned char*>(header_span.data()),

@@ -942,8 +942,8 @@ TEST(HeaderChainTipHash, ContinuityHeaderHashIsTip)
 // The all-algos rules apply from the network's Odo activation
 // (HeaderPolicy::all_algos_from_height, mainnet 9,112,320): below it the
 // Scrypt-only rules, so a sync from genesis passes the GROESTL era (GROESTL
-// active there, DigiByte Core IsAlgoActive); from it GROESTL is refused and
-// every active algo validated.
+// active there, DigiByte Core IsAlgoActive); from it every known algo is
+// validated (GROESTL too: consensus takes a valid one).
 TEST(HeaderChainValidate, TheAllAlgosRulesStartAtTheOdoHeight)
 {
     HeaderChain hc;   // the default policy: mainnet's Odo height
@@ -953,11 +953,13 @@ TEST(HeaderChainValidate, TheAllAlgosRulesStartAtTheOdoHeight)
     // Heights 9,112,318 and 9,112,319: GROESTL appended by continuity.
     EXPECT_EQ(hc.validate_and_append({GROESTL, 1000, 100}), IngestResult::ACCEPTED_CONTINUITY);
     EXPECT_EQ(hc.validate_and_append({SCRYPT, 1001, 100}), IngestResult::VALIDATED_SCRYPT);
-    // Height 9,112,320: refused; an active non-Scrypt algo validated.
+    // Height 9,112,320: every known algo validated (GROESTL too), unknown
+    // algo bits refused.
     EXPECT_EQ(hc.next_block_height(), kDgbMainnetOdoHeight);
-    EXPECT_EQ(hc.validate_and_append({GROESTL, 1002, 100}), IngestResult::REJECTED);
-    EXPECT_EQ(hc.validate_and_append({SHA256D, 1002, 100}), IngestResult::VALIDATED);
-    EXPECT_EQ(hc.size(), 3u);
+    EXPECT_EQ(hc.validate_and_append({UNKNOWN_ALGO, 1002, 100}), IngestResult::REJECTED);
+    EXPECT_EQ(hc.validate_and_append({GROESTL, 1002, 100}), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.validate_and_append({SHA256D, 1003, 100}), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.size(), 4u);
 }
 
 // The V4 nBits check and the multi-algo credit across the Odo activation:
@@ -966,7 +968,7 @@ TEST(HeaderChainValidate, TheAllAlgosRulesStartAtTheOdoHeight)
 // GetNextWorkRequiredV4 (pow.cpp), an algo with no block in the chain gets
 // InitialDifficulty(params, algo): ODO's initialTarget ~uint256(0) >> 40
 // (kernel/chainparams.cpp), compact 0x1c00ffff.
-//  - GROESTL from 9,112,320: refused;
+//  - GROESTL from 9,112,320: V4-checked from its pre-Odo ancestors;
 //  - the first SHA256D header: its V4 next bits from its pre-Odo ancestors
 //    through the GROESTL ones (other bits refused), credited the multi-algo
 //    proof with ODO's InitialDifficulty in the geometric mean;
@@ -1006,7 +1008,11 @@ TEST(HeaderChainValidate, TheV4CheckAndTheCreditAcrossTheOdoActivation)
     for (int i = 0; i < 80; ++i)
         ASSERT_NE(hc.validate_and_append(sample(pre_odo[i % 5], bits)), IngestResult::REJECTED) << i;
     ASSERT_EQ(hc.next_block_height(), kDgbMainnetOdoHeight);
-    EXPECT_EQ(hc.validate_and_append(sample(GROESTL, bits)), IngestResult::REJECTED);
+    // GROESTL from the Odo height: validated, its V4 next bits from its
+    // pre-Odo ancestors (other bits refused).
+    const auto groestl_bits = hc.next_bits(dgb::coin::DgbAlgo::GROESTL);
+    ASSERT_TRUE(groestl_bits.has_value());
+    EXPECT_EQ(hc.validate_and_append(sample(GROESTL, *groestl_bits + 1)), IngestResult::REJECTED);
     // No ODO block yet: ODO's next bits are its InitialDifficulty.
     ASSERT_EQ(hc.next_bits(dgb::coin::DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu));
     // The first SHA256D header.

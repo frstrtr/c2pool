@@ -287,10 +287,11 @@ TEST(DgbHeaderLink, ARejectedForkLeavesTheChainUnchanged)
         EXPECT_EQ(m.chain.tip_height(), std::optional<uint32_t>(11u));
     }
     {
-        // A credited Scrypt header the median-time check refuses at the switch.
+        // A credited Scrypt header the median-time check refuses at the switch
+        // (11 headers retained below the fork point: the check runs).
         Mixed m;
-        build_mixed(m, 10);
-        auto f = branch(m.a[7].block_hash, 2, 1790000200, 1000, [](int) { return true; });
+        build_mixed(m, 20);
+        auto f = branch(m.a[17].block_hash, 2, 1790000400, 1000, [](int) { return true; });
         f[0].n_time = m.a[0].n_time;   // below the fork context's median time
         EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
         EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::REJECTED);

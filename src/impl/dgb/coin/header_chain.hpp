@@ -12,7 +12,9 @@
 //   - its nTime is above the median of the 11 before it (time-too-old);
 //   - once the MultiShield V4 window below it is full, its nBits are the V4
 //     next bits for its algo (bad-diffbits; mainnet: HeaderPolicy::v4_bits);
-//   - GROESTL and unknown algo bits are refused, that header only.
+//   - GROESTL is validated too (consensus takes a valid one after the Odo
+//     fork; it is only out of the work's active set); unknown algo bits are
+//     refused, that header only.
 // Every header is credited the multi-algo work DigiByte Core's chain
 // selection sums (GetBlockProof, multialgo_block_proof: the geometric mean
 // of the five algos' next targets after its parent); the tip follows the
@@ -435,13 +437,14 @@ public:
         // MTP monotonicity (ContextualCheckBlockHeader "time-too-old"): the
         // header's nTime must be STRICTLY GREATER than the median of the tip
         // and its 10 nearest ancestors. Genesis (empty chain) is
-        // unconstrained: median_time_past() returns INT64_MIN. A chain from
-        // genesis (base height 0, or 1 when the ingest starts on genesis's
-        // child) checks every header; one started at a checkpoint checks once
-        // 11 headers are retained (fewer are not the real ancestors' median,
-        // and a block may be older than its parent). A rejection never
-        // mutates the chain (checked before push_back).
-        if ((m_base_height <= 1 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past())
+        // unconstrained: median_time_past() returns INT64_MIN. A chain holding
+        // genesis (base height 0) checks every header; one without it (the
+        // ingest's chain on genesis's child, base 1, or a checkpoint start)
+        // checks once 11 headers are retained: fewer are not the real
+        // ancestors' median (Core's includes genesis), and a block may be
+        // older than its parent. A rejection never mutates the chain (checked
+        // before push_back).
+        if ((m_base_height == 0 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past())
             return IngestResult::REJECTED;
 
         // ContextualCheckBlockHeader "bad-diffbits": once the V4 window below

@@ -5,6 +5,7 @@
 #include "digibyte/odocrypt.h"
 #include "digibyte/sph_cubehash.h"
 #include "digibyte/sph_echo.h"
+#include "digibyte/sph_groestl.h"
 #include "digibyte/sph_luffa.h"
 #include "digibyte/sph_shavite.h"
 #include "digibyte/sph_simd.h"
@@ -40,6 +41,18 @@ PowDigest scrypt_pow(const unsigned char header80[80])
 {
     PowDigest out{};
     scrypt_1024_1_1_256(reinterpret_cast<const char*>(header80), reinterpret_cast<char*>(out.data()));
+    return out;
+}
+
+PowDigest groestl_pow(const unsigned char* data, std::size_t len)
+{
+    unsigned char h512[64];
+    sph_groestl512_context ctx;
+    sph_groestl512_init(&ctx);
+    sph_groestl512(&ctx, sph_in(data, len), len);
+    sph_groestl512_close(&ctx, h512);
+    PowDigest out{};
+    CSHA256().Write(h512, sizeof h512).Finalize(out.data());
     return out;
 }
 
@@ -119,6 +132,8 @@ std::optional<PowDigest> algo_pow_hash(const unsigned char header80[80], DgbAlgo
         return sha256d_pow(header80, 80);
     case DgbAlgo::SCRYPT:
         return scrypt_pow(header80);
+    case DgbAlgo::GROESTL:
+        return groestl_pow(header80, 80);
     case DgbAlgo::SKEIN:
         return skein_pow(header80, 80);
     case DgbAlgo::QUBIT:
@@ -131,7 +146,7 @@ std::optional<PowDigest> algo_pow_hash(const unsigned char header80[80], DgbAlgo
         return odo_pow(header80, 80, odo_key(ntime, odo_interval));
     }
     default:
-        return std::nullopt;   // GROESTL (inactive), UNKNOWN
+        return std::nullopt;   // UNKNOWN
     }
 }
 

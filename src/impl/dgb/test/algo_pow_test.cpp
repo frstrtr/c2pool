@@ -13,6 +13,8 @@
 #include <impl/dgb/coin/dgb_arith256.hpp>
 #include <impl/dgb/coin/scrypt_pow.hpp>
 
+#include "testnet_headers.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -156,8 +158,8 @@ TEST(DgbAlgoPow, AnotherAlgoOrOdoKeyFails)
     }
 }
 
-// OdoKey is the start of nTime's interval; GROESTL (inactive) and unknown
-// algos have no digest; OdoCrypt is a permutation (DigiByte's Decrypt).
+// OdoKey is the start of nTime's interval; an unknown algo has no digest;
+// OdoCrypt is a permutation (DigiByte's Decrypt).
 TEST(DgbAlgoPow, OdoKeyInactiveAlgosAndOdoPermutation)
 {
     static_assert(dgb::coin::odo_key(1782259961u, 86400u) == 1782259961u - 1782259961u % 86400u);
@@ -165,9 +167,25 @@ TEST(DgbAlgoPow, OdoKeyInactiveAlgosAndOdoPermutation)
     EXPECT_EQ(dgb::coin::odo_key(1782259961u, dgb::coin::kOdoShapechangeMainnet), 1781568000u);
     EXPECT_EQ(dgb::coin::odo_key(1781568000u, dgb::coin::kOdoShapechangeMainnet), 1781568000u);
     const auto h = unhex(kVectors.front().header);
-    EXPECT_FALSE(dgb::coin::algo_pow_hash(h.data(), DgbAlgo::GROESTL, dgb::coin::kOdoShapechangeTestnet).has_value());
+    EXPECT_TRUE(dgb::coin::algo_pow_hash(h.data(), DgbAlgo::GROESTL, dgb::coin::kOdoShapechangeTestnet).has_value())
+        << "GROESTL has a digest (consensus still takes a valid GROESTL block)";
     EXPECT_FALSE(dgb::coin::algo_pow_hash(h.data(), DgbAlgo::UNKNOWN, dgb::coin::kOdoShapechangeTestnet).has_value());
     EXPECT_FALSE(dgb::coin::algo_pow_hash(h.data(), DgbAlgo::ODO, 0).has_value());
     for (uint32_t key : {1782259200u, 1781568000u, 0u})
         EXPECT_TRUE(dgb::coin::odo_round_trips(key, h.data())) << key;
+}
+
+// GROESTL (SHA256(Groestl-512)): a real testnet GROESTL header (before the
+// testnet Odo fork) meets its own nBits; with its nonce changed it does not.
+TEST(DgbAlgoPow, ARealGroestlHeaderMeetsItsBits)
+{
+    auto h = unhex(dgb_test::kTestnetGroestl);
+    ASSERT_EQ(h.size(), 80u);
+    ASSERT_EQ(dgb::coin::dgb_block_algo(static_cast<int32_t>(le32(h, 0))), DgbAlgo::GROESTL);
+    const auto d = dgb::coin::algo_pow_hash(h.data(), DgbAlgo::GROESTL, dgb::coin::kOdoShapechangeTestnet);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_TRUE(meets(*d, le32(h, 72))) << display_hex(*d);
+    h[76] ^= 1;
+    EXPECT_FALSE(meets(*dgb::coin::algo_pow_hash(h.data(), DgbAlgo::GROESTL, dgb::coin::kOdoShapechangeTestnet),
+                       le32(h, 72)));
 }

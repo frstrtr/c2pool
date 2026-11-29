@@ -6,6 +6,7 @@
 # crypto/scrypt.cpp TUs).
 add_library(dgb_pow STATIC
     dgb_pow.cpp
+    digibyte/groestl.cpp
     digibyte/skein.cpp
     digibyte/luffa.cpp
     digibyte/cubehash.cpp

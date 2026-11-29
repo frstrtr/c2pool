@@ -4,6 +4,7 @@
 // computes them (src/primitives/block.cpp CBlockHeader::GetPoWAlgoHash):
 //   SHA256D : the block id, SHA256(SHA256(header));
 //   SCRYPT  : scrypt_1024_1_1_256(header);
+//   GROESTL : SHA256(Groestl-512(header))                  (crypto/hashgroestl.h);
 //   SKEIN   : SHA256(Skein-512(header))                    (crypto/hashskein.h);
 //   QUBIT   : ECHO-512(SIMD-512(SHAvite-512(CubeHash-512(Luffa-512(header))))),
 //             its first 32 bytes                            (crypto/hashqubit.h);
@@ -11,9 +12,12 @@
 //             OdoCrypt(key) encrypts its first 80 bytes, then the 12-round
 //             Keccak-p[800] permutation; the first 32 bytes (crypto/hashodo.h),
 //             key = nTime - nTime % nOdoShapechangeInterval (block.cpp OdoKey).
-// GROESTL is inactive after the Odo fork (validation.cpp IsAlgoActive) and is
-// not computed here. A digest is the hash's 32 bytes in DigiByte's uint256
-// byte order: u256::from_le_bytes(digest) compares against the target.
+// GROESTL is out of the active set after the Odo fork (validation.cpp
+// IsAlgoActive: the work, the miner, rpc), yet consensus still takes a valid
+// GROESTL block (ContextualCheckBlockHeader checks its PoW and nBits only),
+// so its digest is computed too. A digest is the hash's 32 bytes in
+// DigiByte's uint256 byte order: u256::from_le_bytes(digest) compares
+// against the target.
 //
 // The primitives are DigiByte's own sphlib / OdoCrypt / Keccak copies
 // (crypto/digibyte/, PROVENANCE.md). SHA-256 and scrypt are btclibs': a
@@ -43,13 +47,14 @@ constexpr uint32_t odo_key(uint32_t ntime, uint32_t interval)
 
 PowDigest sha256d_pow(const unsigned char* data, std::size_t len);
 PowDigest scrypt_pow(const unsigned char header80[80]);
+PowDigest groestl_pow(const unsigned char* data, std::size_t len);
 PowDigest skein_pow(const unsigned char* data, std::size_t len);
 PowDigest qubit_pow(const unsigned char* data, std::size_t len);
 // len <= 80 (OdoCrypt's block); the OdoCrypt of a key is kept per thread.
 PowDigest odo_pow(const unsigned char* data, std::size_t len, uint32_t key);
 
 // The PoW digest of an 80-byte header for `algo`, its Odo key from the
-// header's nTime and `odo_interval`; none for GROESTL and UNKNOWN.
+// header's nTime and `odo_interval`; none for an unknown algo.
 std::optional<PowDigest> algo_pow_hash(const unsigned char header80[80], DgbAlgo algo, uint32_t odo_interval);
 
 // OdoCrypt(key) is a permutation: Decrypt(Encrypt(plain)) == plain
