@@ -6,13 +6,18 @@ if (BUILD_TESTING AND GTest_FOUND)
         auto_ratchet_sim_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
+        block_body_check_test.cpp
         block_broadcast_connect_test.cpp
         block_broadcast_guard_test.cpp
         broadcast_gate_test.cpp
         broadcast_lock_discipline_test.cpp
         cmpct_bitcoind_vector_test.cpp
         coin_peer_manager_test.cpp
+        coin_peer_pool_p2p_test.cpp
+        coin_peer_pool_test.cpp
+        dashboard_found_block_test.cpp
         dashboard_pplns_current_test.cpp
+        dashboard_sharechain_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
@@ -23,11 +28,14 @@ if (BUILD_TESTING AND GTest_FOUND)
         genesis_check_test.cpp
         gentx_coinbase_test.cpp
         gentx_unpack_test.cpp
+        header_source_step_test.cpp
         idle_progress_gate_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         merged_backend_test.cpp
         merged_commitment_test.cpp
+        merged_donation_kat_test.cpp
+        merged_payout_hash_memo_test.cpp
         merged_spec_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
@@ -64,6 +72,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # --import-found-blocks argv pass and the import over a real in-memory
     # btc::coin::HeaderChain (impl/btc/found_block_ledger.hpp), plus a
     # source-structural guard that main_btc.cpp wires them.
+    # dashboard_found_block_test.cpp: main_btc.cpp's won-block reporter records
+    # the row impl/btc/dashboard_found_block.hpp reads off the block.
     target_compile_definitions(btc_share_test PRIVATE
         BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp")
     # btc_stratum: won_block_mints_share_test.cpp (#887) constructs a live

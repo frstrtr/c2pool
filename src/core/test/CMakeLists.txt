@@ -152,6 +152,18 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # coinbase value, txs, degraded mark), over JSON-RPC to a direct local
     # client only; the call without "chain" is unchanged. Same
     # fold-into-core_test reasoning as every TU here.
+    # web_server_best_share_at_time_test.cpp: /best_share pct_of_block is
+    # against the network difficulty in effect when the record's hash was
+    # found (job block bits / record-time difficulty; the current aux work
+    # for the merged legs), served as network_difficulty_at_share with
+    # pct_basis, per leg in /best_share and /local_stats; sidecar v3 round
+    # trip, v2 fallback to the live difficulty; a pre-v3 DASH / bip110
+    # primary leg is dropped; every main_*.cpp share tracker hook calls
+    # record_share_difficulty with update_best=false and the BTC / BCH / DASH
+    # stratum sinks pass the job's block bits (source scans under
+    # C2POOL_SRC_ROOT). Real
+    # MiningInterface + MergedMiningManager; same fold-into-core_test
+    # reasoning as every TU here.
     # web_server_block_budget_test.cpp: the LTC block weight (bad-blk-weight):
     # a REAL TemplateBuilder template over a mempool above 4 MWU, built within
     # the embedded node's budget over the web server's coinbase reserve,
@@ -271,10 +283,42 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the hand-off to HttpSession on the web server's HTTP thread, read-only
     # GET/HEAD, local-only routes, the caps and the session accounting, the
     # handshake deadline, the 503 without a web server. Same folding.
+    # analytics_tag_test.cpp: the Google Analytics tag in served HTML
+    # (core/analytics_tag.hpp): once before </head> with consent default
+    # denied, the consent bar once before </body>, nothing for an empty or bad
+    # ID; a real WebServer tags its static .html pages only; every coin
+    # binary's --analytics-id reaches its web server (source wiring); the
+    # explorer.py generated pages carry the same bytes (python3, if present).
+    # Same fold-into-core_test reasoning as every TU here.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
+    # stratum_tls_test.cpp: the TLS stratum listener (core/stratum_tls.hpp):
+    # the --stratum-tls flags and their refusal without TLS, a real loopback
+    # handshake with a self-signed certificate made in the test, stratum
+    # replies over TLS equal to plain, a plaintext client on the TLS port, the
+    # shared per-IP cap, and certificate reload (file change, reload_tls(),
+    # SIGHUP). The OpenSSL cases compile only with C2POOL_STRATUM_TLS. Same
+    # fold-into-core_test reasoning as every TU here.
+    # sha256_dispatch_test.cpp: the SHA-256 implementation every node binary
+    # selects at startup (core/sha256_init.hpp over btclibs SHA256AutoDetect):
+    # each implementation the CPU offers against the standard vectors and
+    # byte-equal to the scalar one (SHA-256, sha256d, SHA256D64), the
+    # C2POOL_SHA256=standard kill-switch, and the self-test fallback to the
+    # scalar implementation. Same fold-into-core_test reasoning as every TU here.
+    # submit_scrypt_once_test.cpp: one scrypt of a stratum submission's header
+    # on the LTC submit path: the vardiff gate's digest reaches mining_submit
+    # (JobSnapshot::gate_pow) and is used for the same header bytes only, the
+    # merged and block checks share one hash, and the blocks submitted are
+    # the same with and without it (MiningInterface::header_scrypt_count).
+    # Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
+        accepted_payout_script_test.cpp
+        stratum_submit_frozen_ref_test.cpp
+        stratum_empty_login_refusal_test.cpp
+        stratum_duplicate_submit_test.cpp
+        stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
+        analytics_tag_test.cpp
         author_fee_test.cpp
         block_body_summary_test.cpp
         block_broadcast_test.cpp
@@ -284,6 +328,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         coin_compressor_test.cpp
         coin_registry_symbol_test.cpp
         core_merkle_branches_test.cpp
+        dashboard_hook_wiring_test.cpp
         dual_family_dial_test.cpp
         events_test.cpp
         factory_connect_failed_uaf_test.cpp
@@ -301,6 +346,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         known_txs_backing_test.cpp
         known_txs_eviction_test.cpp
         leveldb_store_lock_test.cpp
+        sharechain_unverify_test.cpp
         listener_family_test.cpp
         merged_aux_target_le_test.cpp
         muhash_chacha20_test.cpp
@@ -313,12 +359,15 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         random_choice_guard_test.cpp
         random_uniform_test.cpp
         reloaded_block_flag_test.cpp
+        sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
         socket_write_queue_test.cpp
         socket_read_empty_prefix_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
         stratum_refusal_log_test.cpp
+        stratum_tls_test.cpp
+        submit_scrypt_once_test.cpp
         template_refresh_on_tx_test.cpp
         template_txs_check_test.cpp
         tx_advertiser_test.cpp
@@ -329,6 +378,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         view_block_hashes_test.cpp
         version_gate_test.cpp
         web_server_aux_template_test.cpp
+        web_server_best_share_at_time_test.cpp
         web_server_block_budget_test.cpp
         web_server_block_rows_test.cpp
         web_server_config_endpoint_test.cpp
@@ -352,6 +402,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_redistribute_type_test.cpp
         web_server_relay_block_test.cpp
         web_server_rpc_refresh_test.cpp
+        web_server_share_lookup_test.cpp
         web_server_submitblock_test.cpp
         web_server_utxo_scan_test.cpp
         web_server_worker_liveness_test.cpp
