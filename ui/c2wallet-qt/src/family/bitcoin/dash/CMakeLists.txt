@@ -79,6 +79,8 @@ endif()
 add_library(c2wallet-dash-common STATIC
     KeyScan.cpp
     DashMessage.cpp
+    # the Sign / Verify Message page's std-only model (design A.4)
+    MessageModel.cpp
     # slice 2: PageDashInject's std-only model (all but sign()).
     # DashInjectModel.cpp plans a collateral through plan_collateral
     # (CollateralTx.cpp, c2wallet-dash-tx): a consumer of the model links BOTH
