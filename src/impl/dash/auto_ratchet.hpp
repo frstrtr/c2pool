@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace dash {
@@ -40,16 +41,17 @@ namespace dash {
 // Distinct-origin precondition (#920; DASH port of the LTC guard, #930 + #1362).
 // A 95% supermajority is necessary but NOT sufficient to lift the floor: the YES-
 // votes in the ratchet window must trace to at least MIN_DISTINCT_ORIGINS distinct
-// origins. An "origin" is the self node (every locally minted YES-vote collapses to
-// ONE origin) plus each distinct non-self peer_addr among the received YES-votes.
+// origins. An "origin" is the self node (every YES-vote this node minted, or
+// restored from its own database, collapses to ONE origin) plus each distinct peer
+// IP address among the received YES-votes.
 //
 // Without it, any node alone on its sharechain -- a fresh chain, a testnet, a
 // partitioned segment, a node whose peers all dropped -- is trivially 100% of its
 // own window and ratchets itself 1700 -> 3600, partitioning from every legacy 1700
 // peer: the #774 outcome (absence read as assent) reached by the opposite route
 // (a real but SELF-AUTHORED supermajority). Counting self as one origin and
-// requiring >= 2 also closes the relayed shape: a supermajority authored by one
-// entity and injected through ONE peer connection.
+// requiring >= 2 also holds the floor when every YES-vote in the window arrived
+// from one peer IP address.
 //
 // LEGITIMATE SMALL POOLS: a 2-operator crossing still fires -- each node sees its
 // own YES-votes (self) plus the other's relayed YES-votes (one non-self origin)
@@ -58,9 +60,8 @@ namespace dash {
 // floor lift, never change any share's validity or work (peer_addr is transient
 // reception metadata, never serialized into the share hash).
 //
-// LIMITATION (same as LTC): origins are counted by reception address, so one
-// operator holding N addresses can still simulate N origins. This raises the floor
-// from 1 to 2; it is not a sybil-proof identity check.
+// SCOPE (same as LTC): origins are counted by reception IP address. The rule
+// raises the minimum from 1 origin to 2; it is not an identity check.
 inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 
 // A single share's vote and reception origin, as read off the ratchet window.
@@ -69,30 +70,42 @@ struct VoteOrigin {
     NetService peer_addr;
 };
 
-// Canonical "locally minted" test, identical to LTC's: a local share carries the
-// default NetService{} or 0.0.0.0:0; a network share carries the relaying peer.
-// Shares restored from LevelDB also load with NetService{} and so count as self --
-// conservative (it can only reduce the distinct count, i.e. delay, never lift).
+// Self origin == port 0, i.e. "not received from a peer". Every share that did not
+// arrive over a peer connection carries a port-0 peer_addr: a locally minted share
+// has the default NetService{} (localhost:0) or 0.0.0.0:0, and a share restored
+// from LevelDB at startup is loaded with NetService{"database", 0} (node.cpp). A
+// share received from a peer carries that connection's remote endpoint, whose port
+// is never 0. node.cpp note_misbehaviour and dashboard_views.hpp use the same
+// port-0 test for "not from a peer".
+//
+// Restored shares therefore count as self: after a restart, a node alone on its
+// chain still sees ONE origin across the restored and the newly minted part of the
+// window, so the restart cannot lift the floor (the floor is not persisted; every
+// start begins at the profile floor, 1700 on the public chain).
 inline bool is_self_origin(const NetService& peer_addr)
 {
-    return peer_addr == NetService{} || peer_addr == NetService{"0.0.0.0", 0};
+    return peer_addr.port() == 0;
 }
 
-// Distinct origins among the shares voting desired_version >= yes_version. Pure.
+// Distinct origins among the shares voting exactly yes_version, the version whose
+// work the 95% gate tallies (ratchet_min_protocol_version keys on it the same way).
+// Self counts once. Every other origin is keyed by its IP address alone, so one
+// peer seen on several ports (a reconnect from a new ephemeral port) is one
+// origin. Pure.
 inline int count_distinct_yes_origins(const std::vector<VoteOrigin>& window,
                                       int64_t yes_version)
 {
     bool self_yes = false;
-    std::set<NetService> nonself;
+    std::set<std::string> nonself_ips;
     for (const auto& v : window) {
-        if (v.desired_version < yes_version)
+        if (v.desired_version != yes_version)
             continue;
         if (is_self_origin(v.peer_addr))
             self_yes = true;
         else
-            nonself.insert(v.peer_addr);
+            nonself_ips.insert(v.peer_addr.address());
     }
-    return static_cast<int>(nonself.size()) + (self_yes ? 1 : 0);
+    return static_cast<int>(nonself_ips.size()) + (self_yes ? 1 : 0);
 }
 
 // A single share's contribution to a desired-version tally: the version it desires

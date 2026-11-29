@@ -428,7 +428,8 @@ protected:
         SharechainConfig::share_profile().ratchet_floor_protocol_version};
     // #920: true while the 95% weight gate would lift but the YES-votes trace to a
     // single origin, so the blocked-by=single-origin line logs once per episode.
-    // Compute thread only, under the exclusive m_tracker_mutex.
+    // Cleared on every apply_min_protocol_ratchet pass that ends without that block,
+    // early returns included. Compute thread only, under the exclusive m_tracker_mutex.
     bool m_ratchet_origin_blocked_logged{false};
 
     // De-dup set for broadcast_share (hashes already relayed to peers).
