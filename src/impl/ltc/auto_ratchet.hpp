@@ -183,10 +183,13 @@ public:
         const uint32_t chain_length = PoolConfig::chain_length();
         const uint32_t confirmation_window = chain_length * CONFIRMATION_MULTIPLIER;
 
-        // No chain — use persisted state for bootstrap
-        if (best_share_hash.IsNull() ||
-            !tracker.chain.contains(best_share_hash) ||
-            tracker.chain.get_height(best_share_hash) < 1)
+        // No chain — use persisted state for bootstrap. The chain depth is
+        // walked once and serves the sampling below too.
+        // p2pool uses tracker.get_height() (chain depth) for both sampling
+        // and confirmation counting. This matches data.py:2488,2576.
+        const int32_t height = (best_share_hash.IsNull() || !tracker.chain.contains(best_share_hash))
+            ? 0 : tracker.chain.get_height(best_share_hash);
+        if (height < 1)
         {
             if (state_ == RatchetState::CONFIRMED)
                 return {target_version_, target_version_};
@@ -194,9 +197,6 @@ public:
         }
 
         // Count votes and actual new-format shares in window.
-        // p2pool uses tracker.get_height() (chain depth) for both sampling
-        // and confirmation counting. This matches data.py:2488,2576.
-        int32_t height = tracker.chain.get_height(best_share_hash);
         int32_t sample = std::min(height, static_cast<int32_t>(chain_length));
 
         int32_t target_votes = 0;   // shares voting desired_version >= target

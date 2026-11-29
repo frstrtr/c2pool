@@ -3728,19 +3728,6 @@ void NodeImpl::clean_tracker()
         size_t verified_heads = verified.get_heads().size();
         size_t total_tails = chain.get_tails().size();
 
-        // Count c2pool's own shares in verified vs total
-        int local_in_chain = 0, local_in_verified = 0;
-        int total_in_chain = 0;
-        for (auto& [head_hash, tail_hash] : chain.get_heads()) {
-            auto height = chain.get_height(head_hash);
-            total_in_chain += height;
-            // Check if this head is in verified
-            if (verified.contains(head_hash)) {
-                // Walk backward and count local shares
-                // (expensive — only sample first 50)
-            }
-        }
-
         static int diag_count = 0;
         if (diag_count++ % 6 == 0) { // every 30s (5s * 6)
             LOG_INFO << "[FORK-DIAG] heads=" << total_heads
