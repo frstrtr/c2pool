@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include <atomic>
 
 // AutoRatchet: autonomous share version transition state machine.
 //
@@ -69,17 +70,21 @@ public:
         , target_version_(target_version)
     {
         load();
+        // Before the first get_share_version: what the state mints.
+        last_minted_version_.store(state_ == RatchetState::VOTING ? target_version_ - 1 : target_version_);
     }
 
     RatchetState state() const { return state_; }
     int64_t target_version() const { return target_version_; }
 
-    /// The share version this node mints now, read off the ratchet state
-    /// without stepping it (get_share_version steps it): VOTING mints the
-    /// current version, ACTIVATED and CONFIRMED the target.
+    /// The share version this node mints now: the version get_share_version
+    /// last returned (it is called for every job and every mint), read
+    /// without stepping the ratchet and safe from any thread. Not the state
+    /// alone: CONFIRMED mints the current version while a full window votes
+    /// below the deactivation threshold, ACTIVATED does with no chain.
     int64_t mint_version_peek() const
     {
-        return state_ == RatchetState::VOTING ? target_version_ - 1 : target_version_;
+        return last_minted_version_.load(std::memory_order_relaxed);
     }
 
     /// Determine which share version to produce based on network state.
@@ -88,6 +93,16 @@ public:
     /// current_version: the version we're currently producing (e.g. 36)
     /// target_version: the version we want to upgrade to (e.g. 37)
     std::pair<int64_t, int64_t> get_share_version(
+        ShareTracker& tracker,
+        const uint256& best_share_hash)
+    {
+        auto v = compute_share_version(tracker, best_share_hash);
+        last_minted_version_.store(v.first, std::memory_order_relaxed);
+        return v;
+    }
+
+private:
+    std::pair<int64_t, int64_t> compute_share_version(
         ShareTracker& tracker,
         const uint256& best_share_hash)
     {
@@ -290,6 +305,8 @@ public:
             return {current_version, target_version_};
     }
 
+public:
+
     // F10 (per ltc): validate_version_switch is intentionally absent — the
     // single source of truth for the version-switch gate is share_check step 2,
     // which calls ShareTracker::get_desired_version_weights and matches p2pool
@@ -299,6 +316,7 @@ public:
 private:
     std::string state_file_;
     int64_t target_version_;
+    std::atomic<int64_t> last_minted_version_{35};   // mint_version_peek
     RatchetState state_ = RatchetState::VOTING;
     int64_t activated_at_ = 0;
     int32_t activated_height_ = 0;

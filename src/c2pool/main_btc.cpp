@@ -76,6 +76,7 @@
 #include <c2pool/merged/merged_donation.hpp>      // merged_donation_script (aux coinbase donation)
 #include <c2pool/merged/aux_p2sh_split.hpp>       // the aux P2SH split + node owner aux script
 #include <c2pool/merged/aux_found_verdict.hpp>    // ltc::coin::found_block::aux_verdict (found NMC blocks)
+#include <impl/btc/coin/nmc_payouts.hpp>          // btc::nmc_merged_payouts (the NMC payout provider)
 
 #include <core/author_fee.hpp>                   // SSOT author-fee default + donation_percent_to_u16
 #include <core/coin/utxo.hpp>
@@ -2405,46 +2406,18 @@ int main(int argc, char* argv[])
             if (!guard) return {};
             auto& tracker = *guard;
             if (!tracker.chain.contains(best)) return {};
-            // Aux block_target = parent block target (p2pool: from the best
-            // share's min_header bits), NOT the share target.
-            uint256 block_target;
-            tracker.chain.get(best).share.invoke([&](auto* s) {
-                block_target = chain::bits_to_target(s->m_min_header.m_bits);
-            });
-            // The aux coinbase's donation and PPLNS remainder: the single
-            // P2PKH key whatever the parent share version
-            // (merged_donation.hpp); the BTC coinbase keeps its own
-            // version-dependent donation.
-            const auto& donation_script = c2pool::merged::merged_donation_script();
+            // The NMC split (impl/btc/coin/nmc_payouts.hpp): the aux block
+            // target is the best share's min_header bits; the donation and
+            // PPLNS remainder go to the single P2PKH key
+            // (c2pool::merged::merged_donation_script, merged_donation.hpp),
+            // the BTC coinbase keeping its own version-dependent donation.
+            // The operator's V35 rules apply while the version policy mints
+            // V35 (AutoRatchet::mint_version_peek); from V36 the split is
+            // canonical.
             std::map<std::vector<unsigned char>, uint64_t> payouts_map;
             try {
-                // The share version the version policy mints now (the
-                // ratchet state, not stepped): V35 (no merged_coinbase_info)
-                // -> the operator's parent-key rule; V36 -> the canonical
-                // split V36 peers re-derive.
-                const int64_t share_version = auto_ratchet->mint_version_peek();
-                if (btc::pre_v36_parent_key_rule(share_version)) {
-                    // A vote-35 P2SH key arrives as the split's placeholder
-                    // and is kept; a vote-36 raw P2SH key gets its own
-                    // (p2sh_split_resolver): no P2SH is passed through while
-                    // the shares are V35. Every other key resolves as before.
-                    auto split_resolve = c2pool::merged::p2sh_split_resolver(
-                        [](const std::vector<unsigned char>& k) { return btc::is_merged_key(k); },
-                        [](const std::vector<unsigned char>& k) { return btc::resolve_merged_payout_script(k); });
-                    payouts_map = tracker.get_merged_expected_payouts(
-                        best, block_target, coinbase_value, chain_id,
-                        donation_script, {}, {},
-                        [split_resolve](const std::vector<unsigned char>& k) {
-                            return c2pool::merged::p2sh_split_detail::is_tagged(k) ? k : split_resolve(k);
-                        },
-                        c2pool::merged::p2sh_split_donation_sink(),
-                        /*pre_v36_parent_key=*/true);
-                    c2pool::merged::apply_p2sh_split(payouts_map, *split, donation_script);
-                } else {
-                    payouts_map = tracker.get_merged_expected_payouts(
-                        best, block_target, coinbase_value, chain_id,
-                        donation_script, {}, {});
-                }
+                payouts_map = btc::nmc_merged_payouts(tracker, best, chain_id, coinbase_value,
+                                                      auto_ratchet->mint_version_peek(), *split);
             } catch (const std::exception& e) {
                 LOG_WARNING << "[BTC-MM] get_merged_expected_payouts threw: "
                             << e.what();

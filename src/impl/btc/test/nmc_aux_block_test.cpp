@@ -316,10 +316,9 @@ TEST(NmcAuxBlock, MainBtcWiresRegtestPayoutRulesAndFoundBlocks)
     EXPECT_NE(src.find("if (!regtest) {\n                    broadcaster->peer_manager().set_dns_seeds("),
               std::string::npos) << "regtest dials no mainnet/testnet seeds";
     EXPECT_NE(src.find("set_pre_v36_parent_key_payouts(true)"), std::string::npos);
-    EXPECT_NE(src.find("auto_ratchet->mint_version_peek()"), std::string::npos);
-    EXPECT_NE(src.find("if (btc::pre_v36_parent_key_rule(share_version))"), std::string::npos);
-    EXPECT_NE(src.find("c2pool::merged::apply_p2sh_split(payouts_map, *split, donation_script)"),
-              std::string::npos);
+    EXPECT_NE(src.find("btc::nmc_merged_payouts(tracker, best, chain_id, coinbase_value,\n"
+                       "                                                      auto_ratchet->mint_version_peek(), *split)"),
+              std::string::npos) << "the provider is the KAT-driven btc::nmc_merged_payouts";
     EXPECT_NE(src.find("mm_manager->set_on_merged_block_found("), std::string::npos);
     EXPECT_NE(src.find("mi->record_merged_found_block("), std::string::npos);
     EXPECT_NE(src.find("mi->add_chain_verify_fn(\"NMC\""), std::string::npos);

@@ -37,6 +37,9 @@
 #include <impl/btc/share_tracker.hpp>
 #include <impl/btc/auto_ratchet.hpp>
 #include <impl/btc/coin/merged_backend.hpp>
+#include <impl/btc/coin/nmc_payouts.hpp>
+#include <impl/btc/config_pool.hpp>
+#include <core/donation.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -139,17 +142,17 @@ Script keep_placeholder(const Script& k)
     static const auto split_resolve = c2pool::merged::p2sh_split_resolver(
         [](const Script& x) { return btc::is_merged_key(x); },
         [](const Script& x) { return btc::resolve_merged_payout_script(x); });
-    return c2pool::merged::p2sh_split_detail::is_tagged(k) ? k : split_resolve(k);
+    if (c2pool::merged::p2sh_split_detail::is_tagged(k))
+        return k;
+    if (c2pool::merged::is_merged_donation_output(k))
+        return donation();
+    return split_resolve(k);
 }
 
-// As main_btc's provider calls the split while the chain mints V35 shares.
+// main_btc's provider (btc::nmc_merged_payouts) while the node mints V35.
 Payouts provider_split(btc::ShareTracker& t, const uint256& tip, const c2pool::merged::AuxP2shSplit& rule)
 {
-    auto m = t.get_merged_expected_payouts(
-        tip, chain::bits_to_target(kBits), kValue, kNmc, donation(), {}, {},
-        keep_placeholder, c2pool::merged::p2sh_split_donation_sink(), /*pre_v36_parent_key=*/true);
-    c2pool::merged::apply_p2sh_split(m, rule, donation());
-    return m;
+    return btc::nmc_merged_payouts(t, tip, kNmc, kValue, /*mint_version=*/35, rule);
 }
 
 // As main_btc's provider calls it once the chain is on V36: canonical.
@@ -304,6 +307,8 @@ TEST(AuxPre36ParentKey, ConsensusReadersIdenticalRuleOnOff)
     const auto tip_off = build(off, window);
     const auto tip_on = build(on, window);
     ASSERT_EQ(tip_off, tip_on);
+    // Fill the payout skiplist first: the consensus readers must not see it.
+    ASSERT_FALSE(provider_split(on, tip_on, {}).empty());
     const uint256 target = chain::bits_to_target(kBits);
     EXPECT_EQ(off.compute_merged_payout_hash(tip_off, target), on.compute_merged_payout_hash(tip_on, target));
 
@@ -524,4 +529,71 @@ TEST(AuxPre36ParentKey, P2pkhAndP2wpkhOfOneHashMerge)
     EXPECT_GT(m.at(p2pkh(0x71)), m.at(p2pkh(0x72)) * 19 / 10);
     EXPECT_EQ(m.size(), 3u);   // two miners + the donation
     EXPECT_EQ(sum(m), kValue);
+}
+
+// The version policy's peek is the version get_share_version last minted:
+// before the first mint, what the state mints; after it, the mint itself
+// (CONFIRMED mints V35 on a full window voting below 50 %, ACTIVATED on an
+// empty chain), so the rule is on whenever the node mints V35.
+TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
+{
+    const char* dir_env = std::getenv("TMPDIR");
+    const std::string dir = dir_env ? dir_env : "/tmp";
+    auto ratchet_in = [&](const char* st) {
+        const std::string path = dir + "/aux_pre36_peek_" + st + ".json";
+        std::ofstream(path) << "{\"state\":\"" << st << "\"}";
+        auto r = std::make_unique<btc::AutoRatchet>(path);
+        std::remove(path.c_str());
+        return r;
+    };
+    btc::ShareTracker empty;
+    {
+        auto r = ratchet_in("activated");
+        EXPECT_EQ(r->mint_version_peek(), 36);
+        EXPECT_EQ(r->get_share_version(empty, uint256()).first, 35);
+        EXPECT_EQ(r->mint_version_peek(), 35);
+        EXPECT_TRUE(btc::pre_v36_parent_key_rule(r->mint_version_peek()));
+    }
+    {
+        auto r = ratchet_in("confirmed");
+        EXPECT_EQ(r->mint_version_peek(), 36);
+        EXPECT_EQ(r->get_share_version(empty, uint256()).first, 36);
+        EXPECT_EQ(r->mint_version_peek(), 36);
+    }
+    {
+        auto r = ratchet_in("voting");
+        EXPECT_EQ(r->mint_version_peek(), 35);
+        EXPECT_EQ(r->get_share_version(empty, uint256()).first, 35);
+        EXPECT_EQ(r->mint_version_peek(), 35);
+    }
+    // CONFIRMED on a full window voting 35: it mints V35, the rule is on.
+    {
+        btc::ShareTracker t;
+        std::vector<Spec> window(btc::PoolConfig::chain_length() + 1, Spec{p2pkh(0x81)});
+        const auto tip = build(t, window);
+        auto r = ratchet_in("confirmed");
+        EXPECT_EQ(r->get_share_version(t, tip).first, 35);
+        EXPECT_EQ(r->mint_version_peek(), 35);
+        EXPECT_TRUE(btc::pre_v36_parent_key_rule(r->mint_version_peek()));
+    }
+}
+
+TEST(AuxPre36ParentKey, DonationP2shFoldsIntoTheDonation)
+{
+    // A share paying the combined donation P2SH (a "donate"-mode share), on
+    // vote 35 and on vote 36: wholly the donation, nothing to the owner, no
+    // combined output.
+    const Script combined(core::donation::COMBINED_DONATION_SCRIPT.begin(),
+                          core::donation::COMBINED_DONATION_SCRIPT.end());
+    btc::ShareTracker t;
+    t.set_pre_v36_parent_key_payouts(true);
+    const auto tip = build(t, {{combined}, {combined, 36, false, {}}, {p2pkh(0x91)}});
+    c2pool::merged::AuxP2shSplit rule;
+    rule.owner_script = p2pkh(0x9f);
+    const auto m = provider_split(t, tip, rule);
+    EXPECT_FALSE(m.count(p2pkh(0x9f))) << "nothing to the owner";
+    EXPECT_FALSE(m.count(combined)) << "no combined output";
+    ASSERT_TRUE(m.count(p2pkh(0x91)));
+    EXPECT_EQ(sum(m), kValue);
+    EXPECT_GT(m.at(donation()), m.at(p2pkh(0x91)) * 19 / 10) << "two shares' part to the donation";
 }

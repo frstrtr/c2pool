@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <set>
 #include <thread>
@@ -2961,10 +2962,17 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     if (tmpl.contains("default_witness_commitment") && tmpl["default_witness_commitment"].is_string()) {
         const auto daemon = from_hex(tmpl["default_witness_commitment"].get<std::string>());
         if (daemon != std::vector<uint8_t>(script.begin(), script.end())) {
-            LOG_ERROR << "[MM:chain_" << chain_id << "] witness commitment " << to_hex(std::vector<uint8_t>(script.begin(), script.end()))
-                      << " != the template's default_witness_commitment "
-                      << tmpl["default_witness_commitment"].get<std::string>()
-                      << ": the template's is used (its transactions are the block's)";
+            // Logged at most once a minute: the same template is judged on
+            // every rebuild and every find.
+            static std::atomic<int64_t> s_last_log{0};
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            int64_t last = s_last_log.load();
+            if (now - last >= 60 && s_last_log.compare_exchange_strong(last, now))
+                LOG_ERROR << "[MM:chain_" << chain_id << "] witness commitment "
+                          << to_hex(std::vector<uint8_t>(script.begin(), script.end()))
+                          << " != the template's default_witness_commitment "
+                          << tmpl["default_witness_commitment"].get<std::string>()
+                          << ": the template's is used (its transactions are the block's)";
             return std::vector<unsigned char>(daemon.begin(), daemon.end());
         }
     }

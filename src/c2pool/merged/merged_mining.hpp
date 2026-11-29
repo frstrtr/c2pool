@@ -699,6 +699,10 @@ public:
     // Build a complete aux block in multiaddress mode from getblocktemplate
     // result, PPLNS payout outputs, AuxPoW proof hex, and THE state root
     // for sharechain anchoring (embedded in coinbase scriptSig).
+    // Not for a segwit aux chain (NMC, BELLS, JKC): it writes no witness
+    // commitment (aux_witness_commitment) and no witness reserved value. The
+    // production path, rebuild_cached_blocks + try_submit_merged_blocks,
+    // does; this one has no production caller.
     static std::string build_multiaddress_block(
         const nlohmann::json& block_template,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,

@@ -2616,7 +2616,11 @@ public:
             // owner/donation, keyed by THIS share's vote, so a vote-36 P2SH
             // key keeps the canonical path.
             std::vector<unsigned char> key = parent_script;
-            if (c2pool::merged::is_p2sh_script(parent_script)) {
+            if (c2pool::merged::is_merged_donation_output(parent_script)) {
+                // The donation's own scripts (the combined P2SH a "donate"-mode
+                // share pays): the donation, never a P2SH to split.
+                key = c2pool::merged::merged_donation_script();
+            } else if (c2pool::merged::is_p2sh_script(parent_script)) {
                 key = c2pool::merged::p2sh_split_detail::tag();
                 key.insert(key.end(), parent_script.begin(), parent_script.end());
             } else if (parent_script.empty() || normalize_script_for_merged(parent_script).empty()) {

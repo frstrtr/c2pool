@@ -34,6 +34,8 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdio>
+#include <iterator>
 #include <span>
 #include <string>
 #include <vector>
@@ -43,6 +45,7 @@ namespace {
 using c2pool::merged::MergedMiningManager;
 using Payouts = std::vector<std::pair<std::vector<unsigned char>, uint64_t>>;
 
+constexpr char kOpReturnText[] = "P2Pool merged mining";
 constexpr const char* kEmptyCommitment =
     "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9";
 
@@ -214,13 +217,25 @@ TEST(AuxWitnessCommitment, TemplateDefaultWitnessCommitmentWins)
 
 TEST(AuxWitnessCommitment, NoCommitmentKeepsTheCoinbaseBytes)
 {
-    const Payouts payouts{{p2pkh(0x11), 4'0000'0000ULL}, {c2pool::merged::merged_donation_script(), 1'0000'0000ULL}};
-    EXPECT_EQ(MergedMiningManager::build_pplns_coinbase_hex(500, payouts, uint256()),
-              MergedMiningManager::build_pplns_coinbase_hex(500, payouts, uint256(), {}));
-    const auto with = MergedMiningManager::build_pplns_coinbase_hex(
-        500, payouts, uint256(), ParseHex(kEmptyCommitment));
-    EXPECT_NE(with.find(kEmptyCommitment), std::string::npos);
-    EXPECT_EQ(MergedMiningManager::coinbase_with_witness_reserved(with).substr(8, 4), "0001");
+    // The coinbase written independently here: version 1, the null input
+    // with BIP34 height 500 + "/c2pool/", the miner, the "P2Pool merged
+    // mining" OP_RETURN, the donation last, locktime 0.
+    const auto& don = c2pool::merged::merged_donation_script();
+    const Payouts payouts{{p2pkh(0x11), 4'0000'0000ULL}, {don, 1'0000'0000ULL}};
+    auto le64 = [](uint64_t v) { std::string h; char b[3]; for (int i = 0; i < 8; ++i) { std::snprintf(b, 3, "%02x", unsigned((v >> (8 * i)) & 0xff)); h += b; } return h; };
+    const std::string sig = std::string("02f401") + hex_of(std::vector<unsigned char>{'/', 'c', '2', 'p', 'o', 'o', 'l', '/'});
+    const std::string head = "01000000" "01" + std::string(64, '0') + "ffffffff"
+                           + HexStr(std::vector<unsigned char>{static_cast<unsigned char>(sig.size() / 2)}) + sig + "ffffffff";
+    const std::string miner = le64(4'0000'0000ULL) + "19" + hex_of(p2pkh(0x11));
+    const std::string opret = le64(0) + "16" + "6a14" + hex_of(std::vector<unsigned char>(std::begin(kOpReturnText), std::end(kOpReturnText) - 1));
+    const std::string donout = le64(1'0000'0000ULL) + "19" + hex_of(don);
+    const std::string expect = head + "03" + miner + opret + donout + "00000000";
+    EXPECT_EQ(MergedMiningManager::build_pplns_coinbase_hex(500, payouts, uint256()), expect);
+    // With a commitment: the same coinbase with that one output before the
+    // OP_RETURN.
+    const std::string commit = le64(0) + "26" + kEmptyCommitment;
+    EXPECT_EQ(MergedMiningManager::build_pplns_coinbase_hex(500, payouts, uint256(), ParseHex(kEmptyCommitment)),
+              head + "04" + miner + commit + opret + donout + "00000000");
 }
 
 TEST(AuxWitnessCommitment, FoundBlockWithWitnessTxPassesCoresWitnessCheck)

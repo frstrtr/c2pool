@@ -359,11 +359,14 @@ std::pair<std::string, std::string> BTCWorkSource::get_coinbase_parts() const
     return { {}, {} };
 }
 
-// The operator's P2SH rule (2026-11-27/-29), told to the miner once per
-// payout script: a P2SH login is never paid as the same P2SH on NMC; its NMC
-// share is split between the node owner and the donation when it names no
-// NMC address, and while shares are V35 (they carry no merged address) even
-// when it names one. A P2PKH/P2WPKH login receives NMC at the same key.
+// What a P2SH login's NMC share becomes, told to the miner once per payout
+// script (btc::nmc_merged_payouts). While the node mints V35 shares (the
+// operator's rule, 2026-11-29) it is never paid as the same P2SH: it is split
+// between the node owner and the donation, even when the login names an NMC
+// address (a V35 share carries none). From V36 on, a login naming an NMC
+// address is paid there; one naming none is paid as the same P2SH on NMC,
+// as canonical p2pool V36 does. A P2PKH/P2WPKH login receives NMC at the same
+// key.
 void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout_script,
                                         const MergedScripts& merged_addrs,
                                         int64_t share_version) const
@@ -383,10 +386,16 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
     if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(payout_script).second)
         return;
     const std::string hex = HexStr(std::span<const uint8_t>(payout_script.data(), payout_script.size()));
-    if (!names_nmc)
+    if (!names_nmc && share_version >= 36)
+        LOG_WARNING << "[BTC-MM] a P2SH login (" << hex
+                    << ") gives no NMC address: its NMC share is paid to the same P2SH on NMC."
+                       " If that is a wrapped-segwit (P2SH-P2WPKH) address, add ,NMCADDR or"
+                       " /1:NMCADDR to the login.";
+    else if (!names_nmc)
         LOG_WARNING << "[BTC-MM] a P2SH login (" << hex
                     << ") gives no NMC address: its NMC share is split between the node owner"
-                       " and the donation. Add ,NMCADDR or /1:NMCADDR to the login to receive NMC.";
+                       " and the donation while shares are V35. Add ,NMCADDR or /1:NMCADDR to the"
+                       " login to receive NMC from V36 on; a P2PKH login receives NMC at the same key.";
     else
         LOG_WARNING << "[BTC-MM] a P2SH login (" << hex
                     << ") names an NMC address, but V35 shares carry no NMC address: its NMC share"
