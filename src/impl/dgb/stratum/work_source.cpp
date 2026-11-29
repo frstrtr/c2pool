@@ -563,8 +563,8 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     // The block's transactions, from one source with its header:
     //  - digibyted's header: its own body (GBT transactions[] and
     //    coinbasevalue), as python takes it;
-    //  - an embedded header that digibyted's fresh published template agrees
-    //    with (the same prevhash and height): that body;
+    //  - an embedded header that digibyted's fresh published template is
+    //    on (the same prevhash): that body, at digibyted's height and bits;
     //  - else none (the embedded mempool's transactions are not used yet).
     // None: coinbase-only, the subsidy alone. The body is the template's
     // parsed set (attach_parsed): the JSON copy only when asked for.
