@@ -788,6 +788,13 @@ protected:
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
     uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
+    // Addresses we dialed that led back to this node: never dialed again.
+    std::set<NetService> m_self_addrs;
+    // Per-host escalation for ban_self_connection (btc's banscore rule).
+    std::map<std::string, int> m_self_banscores;
+    // Ban the host of a self-connection for 3600 * score^2 s (score counts its
+    // self-connections); a loopback host is never banned (btc ban_self_connection).
+    void ban_self_connection(const NetService& addr);
 
     // Peer banning: maps address → ban expiry time
 

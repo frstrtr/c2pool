@@ -310,6 +310,11 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
         {
                 LOG_WARNING << "[Pool] was connected to self";
                 ++m_self_connections;
+                // The address we dialed leads back to us: never dial it again.
+                if (m_outbound_addrs.contains(peer->addr()) && m_self_addrs.insert(peer->addr()).second)
+                        LOG_INFO << "[Pool] " << peer->addr().to_string()
+                                 << " is this node's own listen address: not dialed again";
+                ban_self_connection(peer->addr());
                 return std::nullopt;
         }
 
@@ -1863,8 +1868,9 @@ void NodeImpl::start_outbound_connections()
         {
             if (needed == 0)
                 break;
-            // Skip if already connected, already dialing, or banned
-            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
+            // Skip if already connected, already dialing, banned, or our own address
+            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr)
+                || m_self_addrs.contains(ap.addr))
                 continue;
 
             LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
@@ -1890,6 +1896,20 @@ void NodeImpl::start_outbound_connections()
     // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
     m_connect_timer->start(m_connect_interval, try_connect_peers);
+}
+
+void NodeImpl::ban_self_connection(const NetService& addr)
+{
+    const std::string host = addr.address();
+    if (host == "127.0.0.1")
+        return;
+
+    const long long score = ++m_self_banscores[host];
+    const auto duration = std::chrono::seconds(3600LL * score * score);
+    m_ip_ban_list[host] = std::chrono::steady_clock::now() + duration;
+    LOG_WARNING << "[Pool] Self-connection via " << addr.to_string()
+                << ": banning host " << host << " for " << duration.count()
+                << "s (banscore " << score << ")";
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)
