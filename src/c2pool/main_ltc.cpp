@@ -45,9 +45,11 @@
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/ltc/catalog_defaults.hpp>  // M0b L0 compiled defaults
+#include <impl/ltc/stratum_defaults.hpp>  // LTC StratumConfig before CLI/YAML (zombie protections)
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+#include <core/analytics_tag.hpp>         // --analytics-id / web.analytics_id
 #include <core/hash.hpp>
 #include <core/address_utils.hpp>
 #include <core/config.hpp>
@@ -61,7 +63,9 @@
 // LTC implementation
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
+#include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
+#include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
 #include <impl/ltc/solo_payouts.hpp>
 #include <impl/ltc/share_messages.hpp>
@@ -96,6 +100,7 @@
 #include <c2pool/difficulty/adjustment_engine.hpp>
 #include <c2pool/storage/sharechain_storage.hpp>
 #include <c2pool/storage/found_block_store.hpp>
+#include <c2pool/storage/found_block_record_map.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 
 // --- Platform-specific crash handler ---
@@ -282,6 +287,7 @@ static void segfault_handler(int sig) {
 #include <c2pool/merged/aux_chain_params.hpp>
 #include <c2pool/merged/aux_found_verdict.hpp>
 #include <c2pool/merged/payout_source.hpp>
+#include <c2pool/merged/merged_donation.hpp>
 #include <c2pool/merged/coin_broadcaster.hpp>
 #include <impl/ltc/coin/mweb_fetch_retry.hpp>
 #include <impl/ltc/coin/mweb_ext_poller.hpp>
@@ -323,6 +329,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/pool_monitor.hpp>
 #include <impl/ltc/whale_departure.hpp>
 #include <impl/ltc/redistribute.hpp>
+#include <core/author_fee.hpp>   // kSplitShareDonation (--redistribute split)
 
 // Coin daemon RPC
 #include <impl/ltc/coin/rpc.hpp>
@@ -337,6 +344,7 @@ static void segfault_handler(int sig) {
 #include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
 #include <btclibs/util/strencodings.h>
+#include <core/sha256_init.hpp>
 
 // Bring the address validation types into scope
 using Blockchain = c2pool::address::Blockchain;
@@ -531,7 +539,7 @@ void print_help() {
     std::cout << "COMMAND LINE OPTIONS:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
     std::cout << "  --help, -h                Show this help message and exit\n";
-    std::cout << "  --version                 Print \"c2pool-ltc <version> embedded=<coins>\" and exit\n";
+    std::cout << "  --version                 Print \"c2pool-ltc <version> tls=on|off embedded=<coins>\" and exit\n";
     std::cout << "  --data-dir PATH           Root all per-instance state here (default: ~/.c2pool)\n";
     std::cout << "                            (isolates co-located instances)\n";
     std::cout << "  --testnet                 Use testnet instead of mainnet\n";
@@ -553,13 +561,38 @@ void print_help() {
     std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.1%)\n";
     std::cout << "  -f / --fee PERCENT        Node owner fee (alias: --node-owner-fee; default: 0%)\n";
     std::cout << "  --node-owner-address ADDR Node owner payout address\n";
-    std::cout << "  --redistribute MODE       Redistribution mode: pplns, fee, boost, donate\n\n";
+    std::cout << "  --redistribute MODE       Where work with no usable payout address goes: split (default:\n";
+    std::cout << "                            50% node owner / 50% donation; pplns without an owner address),\n";
+    std::cout << "                            pplns, fee, boost, donate\n\n";
     
     std::cout << "PORT CONFIGURATION:\n";
     std::cout << "  --p2pool-port PORT        P2P sharechain port (alias: --p2p-port; default: 9326)\n";
     std::cout << "  -w / --worker-port PORT   Stratum/worker port (alias: --stratum-port; default: 9327)\n";
     std::cout << "  --web-port PORT           Web dashboard / JSON-RPC API port (alias: --http-port; default: 8080)\n";
     std::cout << "  --http-host HOST          HTTP server bind address (default: 0.0.0.0)\n";
+    std::cout << "  --stratum-http[=true|false|auto]  Also answer the web API (GET/HEAD, read-only) on the\n";
+    std::cout << "                            stratum port, as python p2pool did on its worker port; trackers\n";
+    std::cout << "                            poll http://host:<worker port>/global_stats (default: false;\n";
+    std::cout << "                            auto = on when the web server binds a non-loopback address)\n";
+    std::cout << "  --stratum-http-budget N   HTTP requests in progress on the stratum port at once: at most N\n";
+    std::cout << "                            and at most max_stratum_connections - 1; others are answered 503\n";
+    std::cout << "                            (default 16; 0 = every HTTP request on the stratum port is\n";
+    std::cout << "                            answered 503)\n";
+    std::cout << "  --stratum-http-per-ip N   HTTP requests in progress on the stratum port at once from one\n";
+    std::cout << "                            address, one /64 for IPv6: at most N; others are answered 503\n";
+    std::cout << "                            (default 6; 0 = no limit below --stratum-http-budget)\n";
+    std::cout << "  --stratum-tls [HOST:]PORT A second stratum listener speaking TLS (stratum+ssl://), so miners\n";
+    std::cout << "                            can verify the pool's certificate; PORT alone binds --http-host.\n";
+    std::cout << "                            Same sessions, limits and miner list as the plain port; TLS 1.2+,\n";
+    std::cout << "                            no client certificates (default: off; needs the two flags below)\n";
+    std::cout << "  --stratum-tls-cert FILE   PEM certificate chain (leaf first) for --stratum-tls; with the key,\n";
+    std::cout << "                            re-read when either file changes and on SIGHUP (renewals)\n";
+    std::cout << "  --stratum-tls-key FILE    PEM private key for --stratum-tls (not passphrase-protected)\n";
+    std::cout << "  --stratum-tls-rate-per-ip R / --stratum-tls-burst-per-ip N  TLS accepts a second from one\n";
+    std::cout << "                            address (IPv6: one /64) and how many back to back (default 5 and 20;\n";
+    std::cout << "                            0 = no limit)\n";
+    std::cout << "  --stratum-tls-handshakes N / --stratum-tls-handshakes-per-ip N  TLS handshakes in progress\n";
+    std::cout << "                            at once, in total and from one address (default 32 and 8; 0 = no limit)\n";
     std::cout << "  --external-ip ADDR        Public IP or domain for stratum URL display (default: auto-detect)\n\n";
 
     std::cout << "PARENT COIN DAEMON:\n";
@@ -602,7 +635,10 @@ void print_help() {
     std::cout << "  --stratum-target-time N   Target seconds per pseudoshare (default: 3)\n";
     std::cout << "  --no-vardiff              Disable automatic difficulty adjustment\n";
     std::cout << "  --max-coinbase-outputs N  Max coinbase outputs per block (default: 4000, matches p2pool)\n";
-    std::cout << "  --max-stratum-connections N  Max concurrent miners on this node (default: 100, 0 = unlimited)\n\n";
+    std::cout << "  --max-stratum-connections N  Max concurrent miners on this node (default: 100, 0 = unlimited)\n";
+    std::cout << "  --max-stratum-connections-per-ip N  Max concurrent miners from one IP address, one /64 for IPv6\n";
+    std::cout << "                            (default: 0 = unlimited). Rigs behind one NAT share an address:\n";
+    std::cout << "                            set N to at least the most rigs behind any one address.\n\n";
 
     std::cout << "EMBEDDED NODE OPTIONS:\n";
     std::cout << "  --embedded-ltc            Use embedded LTC SPV node (no daemon needed)\n";
@@ -633,6 +669,21 @@ void print_help() {
     std::cout << "                            Core 1.14.9's fields and hash_serialized) and exit\n";
     std::cout << "  --ltc-utxo-stats DIR      Print gettxoutsetinfo for the UTXO LevelDB at DIR (Litecoin\n";
     std::cout << "                            Core 0.21.4's fields and hash_serialized_2) and exit\n";
+    std::cout << "  --import-found-blocks FILE  Restore the pool's found-block history (Recent Blocks,\n";
+    std::cout << "                            luck, effort) from FILE: another node's /recent_blocks or\n";
+    std::cout << "                            /recent_merged_blocks JSON, or block hashes one per line.\n";
+    std::cout << "                            Repeatable or FILE,FILE; imported in order, e.g.\n";
+    std::cout << "                              curl http://NODE:WEBPORT/recent_blocks > blocks.json\n";
+    std::cout << "                              curl http://NODE:WEBPORT/recent_merged_blocks > merged.json\n";
+    std::cout << "                              --import-found-blocks blocks.json --import-found-blocks merged.json\n";
+    std::cout << "                            Each block is validated against this node's own header chain\n";
+    std::cout << "                            for its chain (LTC, DOGE) once it is synced; rows already held\n";
+    std::cout << "                            only gain missing fields. A row's effort measured by the\n";
+    std::cout << "                            source over more of its round than this node's own history\n";
+    std::cout << "                            covers is kept with it (effort_method \"imported\"); a\n";
+    std::cout << "                            second import of the same file fills it on rows a build\n";
+    std::cout << "                            without it imported. YAML import_found_blocks (a path\n";
+    std::cout << "                            or a list)\n";
     std::cout << "  --ltc-connect IP[:PORT]   Dial only this LTC peer (repeatable): no peer DB, DNS /\n";
     std::cout << "                            fixed / HTTP seeds or addr gossip (Core's -connect)\n";
     std::cout << "  --doge-connect IP[:PORT]  Dial only this DOGE peer (repeatable), as --ltc-connect\n";
@@ -687,7 +738,10 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
-    std::cout << "  --analytics-id ID         Google Analytics measurement ID (e.g. G-XXXXXXXXXX)\n\n";
+    std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
+    std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
+    std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
+    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n\n";
 
     std::cout << "BLOCKCHAIN SUPPORT:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
@@ -813,6 +867,9 @@ static int dump_doge_schedule_anchors(const std::string& dir, const std::string&
 }
 
 int main(int argc, char* argv[]) {
+    // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
+    // self-tested, before any thread starts: core/sha256_init.hpp.
+    core::init_sha256();
     // --version: a pure query, answered before anything else runs (data dir,
     // crash handlers, logger, the RLIMIT notice, settings, network), so stdout
     // carries exactly this one line on every platform. Same shape as
@@ -824,10 +881,12 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
+            // tls= (the TLS stratum listener is built in) before embedded=.
+            const char* tls = core::stratum_tls_supported() ? "on" : "off";
 #ifdef C2POOL_VERSION
-            std::cout << "c2pool-ltc " << C2POOL_VERSION << " embedded=ltc,doge,nmc\n";
+            std::cout << "c2pool-ltc " << C2POOL_VERSION << " tls=" << tls << " embedded=ltc,doge,nmc\n";
 #else
-            std::cout << "c2pool-ltc dev embedded=ltc,doge,nmc\n";
+            std::cout << "c2pool-ltc dev tls=" << tls << " embedded=ltc,doge,nmc\n";
 #endif
             return 0;
         }
@@ -956,6 +1015,12 @@ int main(int argc, char* argv[]) {
     // other (no peer DB, DNS / fixed / HTTP seeds, addr gossip). HOST[:PORT].
     std::vector<std::string> ltc_connect;
     std::vector<std::string> doge_connect;
+    // --import-found-blocks FILE[,FILE...] (repeatable; YAML import_found_blocks:
+    // a path, a comma list or a list): a one-shot import of found-block
+    // history (core/found_block_import.hpp), the files in order, run once
+    // the header chains are wired. Holds CANONICAL paths only
+    // (core::found_block_import::open_import_file).
+    std::vector<std::string> import_found_blocks_paths;
     int doge_p2p_port = 0;                   // --doge-p2p-port PORT
     // Embedded LTC block relay (MWEB state at block announce):
     //   ltc_cmpct_v3          announce sendcmpct (true,3) then (false,2): MWEB peers
@@ -1015,19 +1080,17 @@ int main(int argc, char* argv[]) {
     bool max_outgoing_conns_set = false;
 
     // Redistribute mode for shares from unnamed/broken miners
-    std::string redistribute_mode_str = "pplns";
+    std::string redistribute_mode_str = ltc::kDefaultRedistributeMode;   // --redistribute (split)
 
-    // Stratum tuning (configurable via CLI or YAML)
-    core::StratumConfig stratum_config;  // defaults: min=0.0005, max=65536, target=3.0s, vardiff=true
-    stratum_config.coin_symbol = "LTC";  // runtime coin tag for coin-agnostic core log lines
-    // Idle keepalive-notify (cross-coin reuse of DASH's D9 mitigation): many
-    // ASIC/proxy clients drop a pool connection that receives no mining.notify
-    // within ~60 s (LTC/DOGE ~2.5 min block cadence gives long idle gaps at high
-    // fixed diff). 25 s is safely under any reasonable client watchdog and kept
-    // identical to the other coins for consistency. Re-notify the CURRENT job
-    // (non-clean, so no ASIC work reset and NO work-generation bump); this is
-    // transport/liveness only -- ZERO wire-byte and consensus change.
-    stratum_config.keepalive_notify_sec = 25;
+    // Stratum tuning (configurable via CLI or YAML). The compiled defaults --
+    // coin tag, idle keepalive-notify, and the zombie-session protections
+    // (TCP keepalive, authorize deadline, idle reaper, write backlog cap) --
+    // come from impl/ltc/stratum_defaults.hpp, which the KATs read too.
+    core::StratumConfig stratum_config = ltc::default_stratum_config();
+    // --stratum-http: the web API on the stratum port too (core/stratum_http.hpp)
+    core::StratumHttpMode stratum_http_mode = core::StratumHttpMode::Off;
+    // --stratum-http-budget / --stratum-http-per-ip (defaults 16 and 6)
+    core::StratumHttpLimits stratum_http_limits;
 
     // Operational tuning (configurable via CLI or YAML)
     std::string log_file;                        // empty = default "debug.log"
@@ -1169,85 +1232,152 @@ int main(int argc, char* argv[]) {
         return {};  // unknown chain — P2P broadcast disabled
     };
     
+    // --import-found-blocks FILE[,FILE...]: taken out of argv here, with a
+    // cursor of its own, before the main parse loop (which skips the values
+    // taken). Every value is refused or canonicalized now, before anything
+    // starts, through core::found_block_import::open_import_file: a missing
+    // value must not swallow the next option (--import-found-blocks
+    // --testnet would start a MAINNET node), a missing / non-regular /
+    // over-cap file must not surface only after the header sync, and a
+    // second file given without its own flag must not fall through to the
+    // positional RPC user. Only the canonical paths are kept.
+    std::vector<bool> import_found_blocks_value_at(static_cast<size_t>(argc > 0 ? argc : 0), false);
+    {
+        int cur = 1;
+        while (cur < argc) {
+            if (std::string(argv[cur]) != "--import-found-blocks") {
+                ++cur;
+                continue;
+            }
+            const std::string value = cur + 1 < argc ? argv[cur + 1] : "";
+            if (value.empty() || value[0] == '-') {
+                LOG_ERROR << "--import-found-blocks needs a FILE (or FILE,FILE), got "
+                          << (value.empty() ? std::string("nothing") : "'" + value + "'");
+                return 1;
+            }
+            import_found_blocks_value_at[static_cast<size_t>(cur + 1)] = true;
+            const auto paths = core::found_block_import::split_paths(value);
+            if (paths.empty()) {
+                LOG_ERROR << "--import-found-blocks '" << value << "': no file named";
+                return 1;
+            }
+            for (const auto& p : paths) {
+                const auto file = core::found_block_import::open_import_file(p);
+                if (!file.error.empty()) {
+                    LOG_ERROR << "--import-found-blocks " << p << ": " << file.error;
+                    return 1;
+                }
+                import_found_blocks_paths.push_back(file.path);
+            }
+            const int after = cur + 2;
+            if (after < argc && argv[after][0] != '-'
+                && core::found_block_import::open_import_file(argv[after]).error.empty()) {
+                LOG_ERROR << "--import-found-blocks takes one FILE (or FILE,FILE): give "
+                          << argv[after] << " its own --import-found-blocks";
+                return 1;
+            }
+            cur = after;
+        }
+    }
+
     // Parse command line arguments
+    // Each flag is an independent check that ends in `continue` (or returns):
+    // one else-if chain over all of them nests deeper than MSVC allows (C1061,
+    // "blocks nested too deeply"). The checks run in order and the first match
+    // handles the argument, as a chain would; an argument no check takes
+    // reaches the unknown-argument check and then the positional arguments.
     for (int i = 1; i < argc; ++i) {
+        if (import_found_blocks_value_at[static_cast<size_t>(i)])
+            continue;   // an --import-found-blocks value (the pass above)
         std::string arg = argv[i];
         
         if (arg == "--help" || arg == "-h") {
             print_help();
             return 0;
         }
-        else if (arg == "--data-dir" && i + 1 < argc) {
+        if (arg == "--data-dir" && i + 1 < argc) {
             // Root ALL per-instance on-disk state (sharechain LevelDB, addr
             // store, whitelist, logs, ratchet, found-blocks db, ...) under
             // this path so co-located instances never contend the LevelDB
             // LOCK. Default (unset) keeps ~/.c2pool — see issue #722.
             core::filesystem::set_data_dir(argv[++i]);
+            continue;
         }
-        else if (arg == "--testnet") {
+        if (arg == "--testnet") {
             settings->m_testnet = true;
             cli_explicit.insert("testnet");
+            continue;
         }
         // Log level (p2pool: --debug; c2pool extends with standard levels)
-        else if (arg == "--loglevel-trace")    { cli_log_level = "trace"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-debug" || arg == "--debug")
-                                              { cli_log_level = "debug"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-info")     { cli_log_level = "info"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-warning")  { cli_log_level = "warning"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-error")    { cli_log_level = "error"; cli_explicit.insert("log_level"); }
-        else if (arg == "--loglevel-critical") { cli_log_level = "fatal"; cli_explicit.insert("log_level"); }
+        if (arg == "--loglevel-trace")    { cli_log_level = "trace"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-debug" || arg == "--debug")
+                                          { cli_log_level = "debug"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-info")     { cli_log_level = "info"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-warning")  { cli_log_level = "warning"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-error")    { cli_log_level = "error"; cli_explicit.insert("log_level"); continue; }
+        if (arg == "--loglevel-critical") { cli_log_level = "fatal"; cli_explicit.insert("log_level"); continue; }
         // Network / blockchain selection (p2pool: --net)
-        else if ((arg == "--net" || arg == "--blockchain") && i + 1 < argc) {
+        if ((arg == "--net" || arg == "--blockchain") && i + 1 < argc) {
             blockchain_label = argv[++i];
             blockchain = parse_blockchain(blockchain_label);
             cli_explicit.insert("blockchain");
+            continue;
         }
         // P2Pool P2P sharechain port (p2pool: --p2pool-port)
-        else if ((arg == "--p2pool-port" || arg == "--p2p-port") && i + 1 < argc) {
+        if ((arg == "--p2pool-port" || arg == "--p2p-port") && i + 1 < argc) {
             p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_port");
+            continue;
         }
         // Worker/Stratum port (p2pool: -w / --worker-port)
-        else if ((arg == "--worker-port" || arg == "-w" || arg == "--stratum-port") && i + 1 < argc) {
+        if ((arg == "--worker-port" || arg == "-w" || arg == "--stratum-port") && i + 1 < argc) {
             stratum_port = std::stoi(argv[++i]);
             cli_explicit.insert("stratum_port");
+            continue;
         }
         // Web dashboard / JSON-RPC API port
-        else if ((arg == "--http-port" || arg == "--web-port") && i + 1 < argc) {
+        if ((arg == "--http-port" || arg == "--web-port") && i + 1 < argc) {
             http_port = std::stoi(argv[++i]);
             cli_explicit.insert("http_port");
+            continue;
         }
-        else if (arg == "--http-host" && i + 1 < argc) {
+        if (arg == "--http-host" && i + 1 < argc) {
             http_host = argv[++i];
             cli_explicit.insert("http_host");
+            continue;
         }
-        else if (arg == "--external-ip" && i + 1 < argc) {
+        if (arg == "--external-ip" && i + 1 < argc) {
             external_ip = argv[++i];
             cli_explicit.insert("external_ip");
+            continue;
         }
-        else if (arg == "--integrated") {
+        if (arg == "--integrated") {
             integrated_mode = true;
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--solo") {
+        if (arg == "--solo") {
             solo_mode = true;
             integrated_mode = true;  // solo is a variant of integrated
             cli_explicit.insert("solo");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--custodial") {
+        if (arg == "--custodial") {
             custodial_mode = true;
             integrated_mode = true;  // custodial is a variant of integrated
             cli_explicit.insert("custodial");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--sharechain") {
+        if (arg == "--sharechain") {
             sharechain_mode = true;
             integrated_mode = false;
             cli_explicit.insert("sharechain");
             cli_explicit.insert("integrated");
+            continue;
         }
-        else if (arg == "--standalone") {
+        if (arg == "--standalone") {
             // Legacy solo mode: minimal stratum + RPC daemon, no embedded SPV
             integrated_mode = false;
             embedded_ltc = false;
@@ -1255,108 +1385,140 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("integrated");
             cli_explicit.insert("embedded_ltc");
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--embedded-ltc") {
+        if (arg == "--embedded-ltc") {
             embedded_ltc = true;
             cli_explicit.insert("embedded_ltc");
+            continue;
         }
-        else if (arg == "--no-embedded-ltc") {
+        if (arg == "--no-embedded-ltc") {
             embedded_ltc = false;
             cli_explicit.insert("embedded_ltc");
+            continue;
         }
-        else if (arg == "--embedded-doge") {
+        if (arg == "--embedded-doge") {
             embedded_doge = true;
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--no-embedded-doge") {
+        if (arg == "--no-embedded-doge") {
             embedded_doge = false;
             cli_explicit.insert("embedded_doge");
+            continue;
         }
-        else if (arg == "--doge-testnet4alpha") {
+        if (arg == "--doge-testnet4alpha") {
             doge_testnet4alpha = true;
             cli_explicit.insert("doge_testnet4alpha");
+            continue;
         }
-        else if (arg == "--header-checkpoint" && i + 1 < argc) {
+        if (arg == "--header-checkpoint" && i + 1 < argc) {
             header_checkpoint_str = argv[++i];
             cli_explicit.insert("header_checkpoint");
+            continue;
         }
-        else if (arg == "--doge-header-checkpoint" && i + 1 < argc) {
+        if (arg == "--doge-header-checkpoint" && i + 1 < argc) {
             doge_header_checkpoint_str = argv[++i];
             cli_explicit.insert("doge_header_checkpoint");
+            continue;
         }
-        else if (arg == "--ltc-cmpct-v3") {
+        if (arg == "--ltc-cmpct-v3") {
             ltc_cmpct_v3 = true;
             cli_explicit.insert("ltc_cmpct_v3");
+            continue;
         }
-        else if (arg == "--no-ltc-cmpct-v3") {
+        if (arg == "--no-ltc-cmpct-v3") {
             ltc_cmpct_v3 = false;
             cli_explicit.insert("ltc_cmpct_v3");
+            continue;
         }
-        else if (arg == "--ltc-cmpct-hb-peers" && i + 1 < argc) {
+        if (arg == "--ltc-cmpct-hb-peers" && i + 1 < argc) {
             ltc_cmpct_hb_peers = static_cast<uint32_t>(std::stoul(argv[++i]));
             cli_explicit.insert("ltc_cmpct_hb_peers");
+            continue;
         }
-        else if (arg == "--ltc-mweb-fetch-retry") {
+        if (arg == "--ltc-mweb-fetch-retry") {
             ltc_mweb_fetch_retry = true;
             cli_explicit.insert("ltc_mweb_fetch_retry");
+            continue;
         }
-        else if (arg == "--no-ltc-mweb-fetch-retry") {
+        if (arg == "--no-ltc-mweb-fetch-retry") {
             ltc_mweb_fetch_retry = false;
             cli_explicit.insert("ltc_mweb_fetch_retry");
+            continue;
         }
-        else if (arg == "--ltc-mweb-cmpct-provisional") {
+        if (arg == "--ltc-mweb-cmpct-provisional") {
             ltc_mweb_cmpct_provisional = true;
             cli_explicit.insert("ltc_mweb_cmpct_provisional");
+            continue;
         }
-        else if (arg == "--template-tx-check" && i + 1 < argc) {
+        if (arg == "--template-tx-check" && i + 1 < argc) {
             template_tx_check = argv[++i];
             cli_explicit.insert("template_tx_check");
+            continue;
         }
-        else if (arg == "--ltc-mweb-ext" && i + 1 < argc) {
+        if (arg == "--ltc-mweb-ext" && i + 1 < argc) {
             ltc_mweb_ext = argv[++i];
             cli_explicit.insert("ltc_mweb_ext");
+            continue;
         }
-        else if (arg == "--doge-p2p-address" && i + 1 < argc) {
+        if (arg == "--doge-p2p-address" && i + 1 < argc) {
             doge_p2p_address = argv[++i];
             cli_explicit.insert("doge_p2p_address");
+            continue;
         }
-        else if (arg == "--doge-p2p-port" && i + 1 < argc) {
+        if (arg == "--doge-p2p-port" && i + 1 < argc) {
             doge_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("doge_p2p_port");
+            continue;
         }
-        else if (arg == "--doge-utxo-full") {
+        if (arg == "--doge-utxo-full") {
             doge_utxo_full = true;
             cli_explicit.insert("doge_utxo_full");
+            continue;
         }
-        else if (arg == "--no-doge-utxo-full") {
+        if (arg == "--no-doge-utxo-full") {
             doge_utxo_full = false;
             cli_explicit.insert("doge_utxo_full");
+            continue;
         }
-        else if (arg == "--doge-utxo-full-dir" && i + 1 < argc) {
+        if (arg == "--doge-utxo-full-dir" && i + 1 < argc) {
             doge_utxo_full_dir = argv[++i];
             cli_explicit.insert("doge_utxo_full_dir");
+            continue;
         }
-        else if (arg == "--ltc-utxo-full") {
+        if (arg == "--ltc-utxo-full") {
             ltc_utxo_full = true;
             cli_explicit.insert("ltc_utxo_full");
+            continue;
         }
-        else if (arg == "--no-ltc-utxo-full") {
+        if (arg == "--no-ltc-utxo-full") {
             ltc_utxo_full = false;
             cli_explicit.insert("ltc_utxo_full");
+            continue;
         }
-        else if (arg == "--ltc-utxo-full-dir" && i + 1 < argc) {
+        if (arg == "--ltc-utxo-full-dir" && i + 1 < argc) {
             ltc_utxo_full_dir = argv[++i];
             cli_explicit.insert("ltc_utxo_full_dir");
+            continue;
         }
-        else if (arg == "--ltc-connect" && i + 1 < argc) {
+        if (arg == "--ltc-connect" && i + 1 < argc) {
             ltc_connect.push_back(argv[++i]);
             cli_explicit.insert("ltc_connect");
+            continue;
         }
-        else if (arg == "--doge-connect" && i + 1 < argc) {
+        if (arg == "--doge-connect" && i + 1 < argc) {
             doge_connect.push_back(argv[++i]);
             cli_explicit.insert("doge_connect");
+            continue;
         }
-        else if (arg == "--dump-doge-schedule-anchors" && i + 1 < argc) {
+        if (arg == "--import-found-blocks") {
+            // Taken, checked and canonicalized by the pass before this loop
+            // (its value is skipped above).
+            cli_explicit.insert("import_found_blocks");
+            continue;
+        }
+        if (arg == "--dump-doge-schedule-anchors" && i + 1 < argc) {
             // The anchors of a complete hash schedule (no node is started);
             // the checkpoint is the configured one (a --doge-header-checkpoint
             // given before this option, else the built-in).
@@ -1366,7 +1528,7 @@ int main(int argc, char* argv[]) {
                 out_path = argv[++i];
             return dump_doge_schedule_anchors(dir, out_path, doge_header_checkpoint_str);
         }
-        else if (arg == "--utxo-digest" && i + 1 < argc) {
+        if (arg == "--utxo-digest" && i + 1 < argc) {
             // Digest a UTXO LevelDB (no node is started). The DB must not be
             // open in a running node (LevelDB's lock).
             const std::string dir = argv[++i];
@@ -1396,7 +1558,7 @@ int main(int argc, char* argv[]) {
                 std::cout << "  sync          none (an accrual view: anchor unknown)\n";
             return 0;
         }
-        else if (arg == "--utxo-stats" && i + 1 < argc) {
+        if (arg == "--utxo-stats" && i + 1 < argc) {
             // gettxoutsetinfo of a UTXO LevelDB, Dogecoin Core 1.14.9's
             // GetUTXOStats (no node is started; the DB must not be open in a
             // running node: LevelDB's lock).
@@ -1444,7 +1606,7 @@ int main(int argc, char* argv[]) {
                       << st.hash_serialized.GetHex() << "\",\"total_amount\":" << total << "}\n";
             return 0;
         }
-        else if (arg == "--ltc-utxo-stats" && i + 1 < argc) {
+        if (arg == "--ltc-utxo-stats" && i + 1 < argc) {
             // gettxoutsetinfo of a UTXO LevelDB, Litecoin Core 0.21.4's
             // GetUTXOStats (hash_serialized_2; #2137): the LTC full set
             // against litecoind at the same best block. No node is started.
@@ -1491,69 +1653,83 @@ int main(int argc, char* argv[]) {
                       << st.hash_serialized.GetHex() << "\",\"total_amount\":" << total << "}\n";
             return 0;
         }
-        else if (arg == "--config" && i + 1 < argc) {
+        if (arg == "--config" && i + 1 < argc) {
             config_file = argv[++i];
+            continue;
         }
         // Payout address (p2pool: --address)
-        else if ((arg == "--address" || arg == "--solo-address") && i + 1 < argc) {
+        if ((arg == "--address" || arg == "--solo-address") && i + 1 < argc) {
             payout_address = argv[++i];
             solo_address = payout_address;  // legacy compat
             cli_explicit.insert("solo_address");
             cli_explicit.insert("address");
+            continue;
         }
         // Donation (p2pool: --give-author)
-        else if ((arg == "--give-author" || arg == "--dev-donation") && i + 1 < argc) {
+        if ((arg == "--give-author" || arg == "--dev-donation") && i + 1 < argc) {
             dev_donation = std::stod(argv[++i]);
             cli_explicit.insert("dev_donation");
+            continue;
         }
         // Node owner fee (p2pool: -f / --fee)
-        else if ((arg == "-f" || arg == "--fee" || arg == "--node-owner-fee") && i + 1 < argc) {
+        if ((arg == "-f" || arg == "--fee" || arg == "--node-owner-fee") && i + 1 < argc) {
             node_owner_fee = std::stod(argv[++i]);
             cli_explicit.insert("node_owner_fee");
+            continue;
         }
-        else if (arg == "--node-owner-address" && i + 1 < argc) {
+        if (arg == "--node-owner-address" && i + 1 < argc) {
             node_owner_address = argv[++i];
             cli_explicit.insert("node_owner_address");
+            continue;
         }
-        else if ((arg == "--node-owner-merged-address" || arg == "--merged-operator-address") && i + 1 < argc) {
+        if ((arg == "--node-owner-merged-address" || arg == "--merged-operator-address") && i + 1 < argc) {
             node_owner_merged_address = argv[++i];
             cli_explicit.insert("node_owner_merged_address");
+            continue;
         }
-        else if (arg == "--node-owner-script" && i + 1 < argc) {
+        if (arg == "--node-owner-script" && i + 1 < argc) {
             node_owner_script = argv[++i];
             cli_explicit.insert("node_owner_script");
+            continue;
         }
-        else if (arg == "--auto-detect-wallet") {
+        if (arg == "--auto-detect-wallet") {
             auto_detect_wallet = true;
             cli_explicit.insert("auto_detect_wallet");
+            continue;
         }
-        else if (arg == "--no-auto-detect-wallet") {
+        if (arg == "--no-auto-detect-wallet") {
             auto_detect_wallet = false;
             cli_explicit.insert("auto_detect_wallet");
+            continue;
         }
         // Parent coin daemon RPC (p2pool: --coind-address, --coind-rpc-port)
-        else if ((arg == "--coind-address" || arg == "--rpchost" || arg == "--bitcoind-address") && i + 1 < argc) {
+        if ((arg == "--coind-address" || arg == "--rpchost" || arg == "--bitcoind-address") && i + 1 < argc) {
             rpc_host = argv[++i];
             cli_explicit.insert("rpc_host");
+            continue;
         }
-        else if ((arg == "--coind-rpc-port" || arg == "--rpcport" || arg == "--bitcoind-rpc-port") && i + 1 < argc) {
+        if ((arg == "--coind-rpc-port" || arg == "--rpcport" || arg == "--bitcoind-rpc-port") && i + 1 < argc) {
             rpc_port = std::stoi(argv[++i]);
             cli_explicit.insert("rpc_port");
+            continue;
         }
-        else if ((arg == "--rpcuser") && i + 1 < argc) {
+        if ((arg == "--rpcuser") && i + 1 < argc) {
             rpc_user = argv[++i];
             cli_explicit.insert("rpc_user");
+            continue;
         }
-        else if ((arg == "--rpcpassword") && i + 1 < argc) {
+        if ((arg == "--rpcpassword") && i + 1 < argc) {
             rpc_pass = argv[++i];
             cli_explicit.insert("rpc_pass");
+            continue;
         }
         // c2pool-style merged (colon-separated spec)
-        else if (arg == "--merged" && i + 1 < argc) {
+        if (arg == "--merged" && i + 1 < argc) {
             merged_chain_specs.push_back(argv[++i]);
             cli_explicit.insert("merged");
+            continue;
         }
-        else if (arg == "--merged-payout-address" && i + 1 < argc) {
+        if (arg == "--merged-payout-address" && i + 1 < argc) {
             const std::string v = argv[++i];
             const auto colon = v.find(':');
             if (colon == std::string::npos || colon == 0 || colon + 1 == v.size()) {
@@ -1564,198 +1740,308 @@ int main(int argc, char* argv[]) {
             for (auto& c : sym) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             merged_payout_addresses[sym] = v.substr(colon + 1);
             cli_explicit.insert("merged_payout_addresses");
+            continue;
         }
         // p2pool-style merged chain flags
-        else if (arg == "--merged-coind-address" && i + 1 < argc) {
+        if (arg == "--merged-coind-address" && i + 1 < argc) {
             merged_coind_address = argv[++i];
             cli_explicit.insert("merged_coind_address");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-port" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-port" && i + 1 < argc) {
             merged_coind_rpc_port = std::stoi(argv[++i]);
             cli_explicit.insert("merged_coind_rpc_port");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-user" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-user" && i + 1 < argc) {
             merged_coind_rpc_user = argv[++i];
             cli_explicit.insert("merged_coind_rpc_user");
+            continue;
         }
-        else if (arg == "--merged-coind-rpc-password" && i + 1 < argc) {
+        if (arg == "--merged-coind-rpc-password" && i + 1 < argc) {
             merged_coind_rpc_pass = argv[++i];
             cli_explicit.insert("merged_coind_rpc_pass");
+            continue;
         }
-        else if (arg == "--merged-coind-p2p-port" && i + 1 < argc) {
+        if (arg == "--merged-coind-p2p-port" && i + 1 < argc) {
             merged_coind_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("merged_coind_p2p_port");
+            continue;
         }
-        else if (arg == "--merged-coind-p2p-address" && i + 1 < argc) {
+        if (arg == "--merged-coind-p2p-address" && i + 1 < argc) {
             merged_coind_p2p_address = argv[++i];
             cli_explicit.insert("merged_coind_p2p_address");
+            continue;
         }
         // Parent coin daemon P2P (p2pool: --coind-p2p-port / --bitcoind-p2p-port)
-        else if ((arg == "--coind-p2p-port" || arg == "--bitcoind-p2p-port") && i + 1 < argc) {
+        if ((arg == "--coind-p2p-port" || arg == "--bitcoind-p2p-port") && i + 1 < argc) {
             coind_p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("coind_p2p_port");
+            continue;
         }
-        else if (arg == "--coind-p2p-address" && i + 1 < argc) {
+        if (arg == "--coind-p2p-address" && i + 1 < argc) {
             coind_p2p_address = argv[++i];
             cli_explicit.insert("coind_p2p_address");
+            continue;
         }
         // Connection limits (p2pool: --max-conns, --outgoing-conns, --disable-upnp)
-        else if (arg == "--max-conns" && i + 1 < argc) {
+        if (arg == "--max-conns" && i + 1 < argc) {
             max_outgoing_conns = std::stoi(argv[++i]);
             max_outgoing_conns_set = true;
+            continue;
         }
-        else if (arg == "--outgoing-conns" && i + 1 < argc) {
+        if (arg == "--outgoing-conns" && i + 1 < argc) {
             max_outgoing_conns = std::stoi(argv[++i]);
             max_outgoing_conns_set = true;
+            continue;
         }
-        else if (arg == "--disable-upnp") {
+        if (arg == "--disable-upnp") {
             /* no-op, c2pool doesn't use UPnP */
+            continue;
         }
-        else if (arg == "--message-blob-hex" && i + 1 < argc) {
+        if (arg == "--message-blob-hex" && i + 1 < argc) {
             operator_message_blob_hex = argv[++i];
             cli_explicit.insert("message_blob_hex");
+            continue;
         }
-        else if (arg == "--coinbase-text" && i + 1 < argc) {
+        if (arg == "--coinbase-text" && i + 1 < argc) {
             coinbase_text = argv[++i];
             cli_explicit.insert("coinbase_text");
+            continue;
         }
-        else if (arg == "--v3601-activation-time" && i + 1 < argc) {
+        if (arg == "--v3601-activation-time" && i + 1 < argc) {
             v3601_activation_time = std::stoull(argv[++i]);
             cli_explicit.insert("v3601_activation_time");
+            continue;
         }
-        else if ((arg == "--network-id" || arg == "--chain-id") && i + 1 < argc) {
+        if ((arg == "--network-id" || arg == "--chain-id") && i + 1 < argc) {
             // Full 8-byte identifier: parse as 64-bit, never truncate to 32 bits
             network_id = std::stoull(argv[++i], nullptr, 16);
             cli_explicit.insert("network_id");
+            continue;
         }
-        else if (arg == "--prefix" && i + 1 < argc) {
+        if (arg == "--prefix" && i + 1 < argc) {
             prefix_override_hex = argv[++i];
             cli_explicit.insert("prefix");
+            continue;
         }
-        else if (arg == "--startup-mode" && i + 1 < argc) {
+        if (arg == "--startup-mode" && i + 1 < argc) {
             std::string mode = argv[++i];
             if (mode == "genesis") startup_mode = StartupMode::GENESIS;
             else if (mode == "wait") startup_mode = StartupMode::WAIT;
             else startup_mode = StartupMode::AUTO;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--genesis") {
+        if (arg == "--genesis") {
             startup_mode = StartupMode::GENESIS;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--wait-for-peers") {
+        if (arg == "--wait-for-peers") {
             startup_mode = StartupMode::WAIT;
             cli_explicit.insert("startup_mode");
+            continue;
         }
-        else if (arg == "--startup-timeout" && i + 1 < argc) {
+        if (arg == "--startup-timeout" && i + 1 < argc) {
             startup_timeout = std::stoi(argv[++i]);
             cli_explicit.insert("startup_timeout");
+            continue;
         }
         // Legacy support for old --port option
-        else if (arg == "--port" && i + 1 < argc) {
+        if (arg == "--port" && i + 1 < argc) {
             p2p_port = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_port");
             LOG_WARNING << "--port is deprecated, use --p2pool-port instead";
+            continue;
         }
         // Redistribute mode for empty/broken miner addresses
-        else if (arg == "--redistribute" && i + 1 < argc) {
+        if (arg == "--redistribute" && i + 1 < argc) {
             redistribute_mode_str = argv[++i];
             cli_explicit.insert("redistribute");
+            continue;
         }
         // Stratum tuning
-        else if (arg == "--stratum-min-diff" && i + 1 < argc) {
+        if (arg == "--stratum-min-diff" && i + 1 < argc) {
             stratum_config.min_difficulty = std::stod(argv[++i]);
             cli_explicit.insert("stratum_min_diff");
+            continue;
         }
-        else if (arg == "--stratum-max-diff" && i + 1 < argc) {
+        if (arg == "--stratum-max-diff" && i + 1 < argc) {
             stratum_config.max_difficulty = std::stod(argv[++i]);
             cli_explicit.insert("stratum_max_diff");
+            continue;
         }
-        else if (arg == "--stratum-target-time" && i + 1 < argc) {
+        if (arg == "--stratum-target-time" && i + 1 < argc) {
             stratum_config.target_time = std::stod(argv[++i]);
             cli_explicit.insert("stratum_target_time");
+            continue;
         }
-        else if (arg == "--no-vardiff") {
+        if (arg == "--no-vardiff") {
             stratum_config.vardiff_enabled = false;
             cli_explicit.insert("vardiff_enabled");
+            continue;
         }
-        else if (arg == "--max-coinbase-outputs" && i + 1 < argc) {
+        if (arg == "--max-coinbase-outputs" && i + 1 < argc) {
             stratum_config.max_coinbase_outputs = static_cast<size_t>(std::stoul(argv[++i]));
             cli_explicit.insert("max_coinbase_outputs");
+            continue;
         }
-        else if (arg == "--max-stratum-connections" && i + 1 < argc) {
+        if (arg == "--max-stratum-connections" && i + 1 < argc) {
             stratum_config.max_stratum_connections = static_cast<size_t>(std::stoul(argv[++i]));
             cli_explicit.insert("max_stratum_connections");
+            continue;
+        }
+        if (arg == "--max-stratum-connections-per-ip" && i + 1 < argc) {
+            stratum_config.max_stratum_connections_per_ip = static_cast<size_t>(std::stoul(argv[++i]));
+            cli_explicit.insert("max_stratum_connections_per_ip");
+            continue;
+        }
+        if (arg == "--stratum-http" || arg.rfind("--stratum-http=", 0) == 0) {
+            if (!core::parse_stratum_http_flag(arg, stratum_http_mode)) {
+                LOG_ERROR << "Bad value: " << arg << " (expected --stratum-http=true, false or auto)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http");
+            continue;
+        }
+        if (arg == "--stratum-http-budget" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], stratum_http_limits.budget)) {
+                LOG_ERROR << "Bad value: --stratum-http-budget " << argv[i] << " (expected a count)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http_budget");
+            continue;
+        }
+        if (arg == "--stratum-http-per-ip" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], stratum_http_limits.per_ip)) {
+                LOG_ERROR << "Bad value: --stratum-http-per-ip " << argv[i] << " (expected a count)";
+                return 1;
+            }
+            cli_explicit.insert("stratum_http_per_ip");
+            continue;
+        }
+        // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
+        // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
+        // every flag and setting is read (check_stratum_tls_settings).
+        if (arg == "--stratum-tls" && i + 1 < argc) {
+            core::stratum_tls_setting().bind = argv[++i];
+            cli_explicit.insert("stratum_tls");
+            continue;
+        }
+        if (arg == "--stratum-tls-cert" && i + 1 < argc) {
+            core::stratum_tls_setting().cert = argv[++i];
+            cli_explicit.insert("stratum_tls_cert");
+            continue;
+        }
+        if (arg == "--stratum-tls-key" && i + 1 < argc) {
+            core::stratum_tls_setting().key = argv[++i];
+            cli_explicit.insert("stratum_tls_key");
+            continue;
+        }
+        if ((arg == "--stratum-tls-rate-per-ip" || arg == "--stratum-tls-burst-per-ip"
+             || arg == "--stratum-tls-handshakes" || arg == "--stratum-tls-handshakes-per-ip")
+            && i + 1 < argc) {
+            std::string err;
+            if (!core::parse_stratum_tls_limit_flag(arg, argv[++i], core::stratum_tls_setting(), err)) {
+                LOG_ERROR << err;
+                return 1;
+            }
+            std::string key = arg.substr(2);   // "stratum_tls_handshakes", the YAML key
+            std::replace(key.begin(), key.end(), '-', '_');
+            cli_explicit.insert(key);
+            continue;
         }
         // Operational tuning
-        else if (arg == "--log-file" && i + 1 < argc) {
+        if (arg == "--log-file" && i + 1 < argc) {
             log_file = argv[++i];
             cli_explicit.insert("log_file");
+            continue;
         }
-        else if (arg == "--log-rotation-mb" && i + 1 < argc) {
+        if (arg == "--log-rotation-mb" && i + 1 < argc) {
             log_rotation_size_mb = std::stoi(argv[++i]);
             cli_explicit.insert("log_rotation_size_mb");
+            continue;
         }
-        else if (arg == "--log-max-mb" && i + 1 < argc) {
+        if (arg == "--log-max-mb" && i + 1 < argc) {
             log_max_total_mb = std::stoi(argv[++i]);
             cli_explicit.insert("log_max_total_mb");
+            continue;
         }
-        else if (arg == "--log-level" && i + 1 < argc) {
+        if (arg == "--log-level" && i + 1 < argc) {
             log_level_str = argv[++i];
             cli_explicit.insert("log_level");
+            continue;
         }
-        else if (arg == "--p2p-max-peers" && i + 1 < argc) {
+        if (arg == "--p2p-max-peers" && i + 1 < argc) {
             p2p_max_peers = std::stoi(argv[++i]);
             cli_explicit.insert("p2p_max_peers");
+            continue;
         }
-        else if (arg == "--ban-duration" && i + 1 < argc) {
+        if (arg == "--ban-duration" && i + 1 < argc) {
             p2p_ban_duration = std::stoi(argv[++i]);
             cli_explicit.insert("ban_duration");
+            continue;
         }
-        else if (arg == "--rss-limit-mb" && i + 1 < argc) {
+        if (arg == "--rss-limit-mb" && i + 1 < argc) {
             rss_limit_mb = std::stol(argv[++i]);
             cli_explicit.insert("rss_limit_mb");
+            continue;
         }
-        else if (arg == "--cors-origin" && i + 1 < argc) {
+        if (arg == "--cors-origin" && i + 1 < argc) {
             http_cors_origin = argv[++i];
             cli_explicit.insert("cors_origin");
+            continue;
         }
-        else if (arg == "--payout-window" && i + 1 < argc) {
+        if (arg == "--payout-window" && i + 1 < argc) {
             payout_window_seconds = std::stoi(argv[++i]);
             cli_explicit.insert("payout_window_seconds");
+            continue;
         }
-        else if (arg == "--storage-save-interval" && i + 1 < argc) {
+        if (arg == "--storage-save-interval" && i + 1 < argc) {
             storage_save_interval = std::stoi(argv[++i]);
             cli_explicit.insert("storage_save_interval");
+            continue;
         }
-        else if (arg == "--dashboard-dir" && i + 1 < argc) {
+        if (arg == "--dashboard-dir" && i + 1 < argc) {
             dashboard_dir = argv[++i];
             cli_explicit.insert("dashboard_dir");
+            continue;
         }
-        else if (arg == "--analytics-id" && i + 1 < argc) {
-            analytics_id = argv[++i];
+        if (arg == "--analytics-id" && i + 1 < argc) {
+            if (!core::parse_analytics_id(argv[++i], analytics_id)) {
+                LOG_ERROR << "Bad value: --analytics-id " << argv[i]
+                          << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)";
+                return 1;
+            }
             cli_explicit.insert("analytics_id");
+            continue;
         }
         // Seed node: -n HOST:PORT (p2pool compat)
-        else if (arg == "-n" && i + 1 < argc) {
+        if (arg == "-n" && i + 1 < argc) {
             seed_nodes.push_back(argv[++i]);
+            continue;
         }
         // Flags accepted but ignored (p2pool compat)
-        else if (arg == "--no-console") {
+        if (arg == "--no-console") {
             // c2pool has no interactive console — silently accept
+            continue;
         }
         // Control-plane (M0b)
-        else if (arg == "--settings" && i + 1 < argc) {
+        if (arg == "--settings" && i + 1 < argc) {
             settings_path = argv[++i];
             cli_explicit.insert("settings_path");
+            continue;
         }
-        else if (arg == "--dump-resolved-config") {
+        if (arg == "--dump-resolved-config") {
             want_dump_config = true;
+            continue;
         }
-        else if (arg == "--ack-money-settings") {
+        if (arg == "--ack-money-settings") {
             want_ack_money = true;
+            continue;
         }
-        else if (arg[0] == '-') {
+        if (arg[0] == '-') {
             LOG_ERROR << "Unknown argument: " << arg;
             return 1;
         }
@@ -1885,6 +2171,23 @@ int main(int argc, char* argv[]) {
                 ltc_utxo_full = cfg["ltc_utxo_full"].as<bool>();
             if (!cli_explicit.count("ltc_utxo_full_dir") && cfg["ltc_utxo_full_dir"])
                 ltc_utxo_full_dir = cfg["ltc_utxo_full_dir"].as<std::string>();
+            if (!cli_explicit.count("import_found_blocks") && cfg["import_found_blocks"]) {
+                const auto node = cfg["import_found_blocks"];
+                std::vector<std::string> items;
+                if (node.IsSequence())
+                    for (const auto& e : node) items.push_back(e.as<std::string>());
+                else
+                    items.push_back(node.as<std::string>());
+                for (const auto& item : items)
+                    for (const auto& p : core::found_block_import::split_paths(item)) {
+                        const auto file = core::found_block_import::open_import_file(p);
+                        if (!file.error.empty()) {
+                            LOG_ERROR << "import_found_blocks " << p << ": " << file.error;
+                            return 1;
+                        }
+                        import_found_blocks_paths.push_back(file.path);   // canonical
+                    }
+            }
 
             // Embedded LTC block relay (see the declarations)
             if (!cli_explicit.count("ltc_cmpct_v3") && cfg["ltc_cmpct_v3"])
@@ -1954,6 +2257,33 @@ int main(int argc, char* argv[]) {
                 stratum_config.max_coinbase_outputs = cfg["max_coinbase_outputs"].as<size_t>();
             if (!cli_explicit.count("max_stratum_connections") && cfg["max_stratum_connections"])
                 stratum_config.max_stratum_connections = cfg["max_stratum_connections"].as<size_t>();
+            if (!cli_explicit.count("max_stratum_connections_per_ip") && cfg["max_stratum_connections_per_ip"])
+                stratum_config.max_stratum_connections_per_ip = cfg["max_stratum_connections_per_ip"].as<size_t>();
+            if (!cli_explicit.count("stratum_http") && cfg["stratum_http"])
+                core::apply_stratum_http_setting(cfg["stratum_http"].as<std::string>(), stratum_http_mode);
+            if (!cli_explicit.count("stratum_http_budget") && cfg["stratum_http_budget"])
+                core::apply_stratum_http_count_setting("stratum_http_budget", cfg["stratum_http_budget"].as<int64_t>(),
+                                                       stratum_http_limits.budget);
+            if (!cli_explicit.count("stratum_http_per_ip") && cfg["stratum_http_per_ip"])
+                core::apply_stratum_http_count_setting("stratum_http_per_ip", cfg["stratum_http_per_ip"].as<int64_t>(),
+                                                       stratum_http_limits.per_ip);
+            if (!cli_explicit.count("stratum_tls") && cfg["stratum_tls"])
+                core::stratum_tls_setting().bind = cfg["stratum_tls"].as<std::string>();
+            if (!cli_explicit.count("stratum_tls_cert") && cfg["stratum_tls_cert"])
+                core::stratum_tls_setting().cert = cfg["stratum_tls_cert"].as<std::string>();
+            if (!cli_explicit.count("stratum_tls_key") && cfg["stratum_tls_key"])
+                core::stratum_tls_setting().key = cfg["stratum_tls_key"].as<std::string>();
+            for (const char* k : {"stratum_tls_rate_per_ip", "stratum_tls_burst_per_ip",
+                                  "stratum_tls_handshakes", "stratum_tls_handshakes_per_ip"}) {
+                if (cli_explicit.count(k) || !cfg[k])
+                    continue;
+                std::string flag = std::string("--") + k;
+                std::replace(flag.begin(), flag.end(), '_', '-');
+                std::string err;
+                if (!core::parse_stratum_tls_limit_flag(flag, cfg[k].as<std::string>(),
+                                                        core::stratum_tls_setting(), err))
+                    LOG_WARNING << "config: " << k << " ignored: " << err;
+            }
 
             // Operational tuning
             if (!cli_explicit.count("log_file") && cfg["log_file"])
@@ -1979,7 +2309,8 @@ int main(int argc, char* argv[]) {
             if (!cli_explicit.count("dashboard_dir") && cfg["dashboard_dir"])
                 dashboard_dir = cfg["dashboard_dir"].as<std::string>();
             if (!cli_explicit.count("analytics_id") && cfg["analytics_id"])
-                analytics_id = cfg["analytics_id"].as<std::string>();
+                core::apply_analytics_id_setting("analytics_id", cfg["analytics_id"].as<std::string>(),
+                                                 analytics_id);
             if (cfg["explorer"])
                 explorer_enabled = cfg["explorer"].as<bool>();
             if (cfg["explorer_url"])
@@ -2105,6 +2436,19 @@ int main(int argc, char* argv[]) {
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))         http_port  = static_cast<int>(rc.get_u16("web.port").value_or(static_cast<uint16_t>(http_port)));
         if (rc.file_set("web.host"))         http_host  = rc.get_string("web.host").value_or(http_host);
+        if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
+            core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
+                                             analytics_id);
+        if (rc.file_set("stratum.http") && !cli_explicit.count("stratum_http"))   // true / false / auto
+            core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""), stratum_http_mode);
+        if (rc.file_set("stratum.http_budget") && !cli_explicit.count("stratum_http_budget"))
+            core::apply_stratum_http_count_setting("stratum.http_budget", rc.get_i64("stratum.http_budget"),
+                                                   stratum_http_limits.budget);
+        if (rc.file_set("stratum.http_per_ip") && !cli_explicit.count("stratum_http_per_ip"))
+            core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
+                                                   stratum_http_limits.per_ip);
+        // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
+        core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("stratum.bind")) {
             std::string v = rc.get_string("stratum.bind").value_or("");
             auto colon = v.rfind(':'); std::string p = (colon == std::string::npos) ? v : v.substr(colon + 1);
@@ -2119,6 +2463,17 @@ int main(int argc, char* argv[]) {
                 v3601_activation_time = static_cast<uint64_t>(*v);
         }
     }
+
+    // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line,
+    // YAML, settings file): a complete set this build supports, whose
+    // certificate and key load; else refused here, before anything starts.
+    if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
+        LOG_ERROR << *why;
+        std::cerr << "c2pool: " << *why << std::endl;
+        return 1;
+    }
+    if (sharechain_mode && core::stratum_tls_setting().any_set())
+        LOG_WARNING << "--stratum-tls has no effect with --sharechain (no stratum listener)";
 
     // WAIT mode: block genesis share creation until peers deliver the
     // sharechain.  GENESIS/AUTO start unlocked.  Set to true after
@@ -2619,12 +2974,17 @@ int main(int argc, char* argv[]) {
             // (--redistribute), as p2pool does, not refused.
             stratum_config.redistribute_unusable_logins = true;
             // The merged addresses of the operator's own shares (node-fee
-            // shares, redistributed shares landing on the operator's key):
-            // p2pool's --merged-operator-address cascade, per merged chain.
-            if (node_owner_fee > 0.0 && !node_owner_address.empty() && !merged_chain_specs.empty()) {
+            // shares, redistributed shares landing on the operator's key,
+            // split shares): p2pool's --merged-operator-address cascade, per
+            // merged chain.
+            // `donation`: the merged donation the cascade pays when the owner's
+            // key is not converted (the node fee: the combined P2SH, which the
+            // aux coinbase folds into its donation; split: the aux coinbase's
+            // donation key, c2pool::merged::merged_donation_script()).
+            const auto owner_merged_scripts = [&](const std::string& owner_address, const std::string& payout_what,
+                                                  const std::string& shares_what, bool p2sh_key_pays_donation,
+                                                  const std::vector<unsigned char>& donation) {
                 std::map<uint32_t, std::vector<unsigned char>> op_scripts;
-                const std::vector<unsigned char> donation(ltc::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
-                                                          ltc::PoolConfig::COMBINED_DONATION_SCRIPT.end());
                 for (const auto& spec : merged_chain_specs) {
                     const auto c1 = spec.find(':');
                     if (c1 == std::string::npos)
@@ -2637,16 +2997,65 @@ int main(int argc, char* argv[]) {
                     const auto o = c2pool::merged::resolve_operator_merged_script(
                         sym, settings->m_testnet ? c2pool::merged::AuxNetwork::testnet
                                                  : c2pool::merged::AuxNetwork::mainnet,
-                        node_owner_address, node_owner_merged_address,
-                        ov != merged_payout_addresses.end() ? ov->second : std::string(), donation);
+                        owner_address, node_owner_merged_address,
+                        ov != merged_payout_addresses.end() ? ov->second : std::string(), donation,
+                        p2sh_key_pays_donation);
                     if (!o.warning.empty())
-                        LOG_WARNING << "[MM:" << sym << "] " << o.warning << ": the node fee's " << sym
+                        LOG_WARNING << "[MM:" << sym << "] " << o.warning << ": the " << payout_what << "'s " << sym
                                     << " payout uses " << o.source;
-                    LOG_INFO << "[MM:" << sym << "] node-fee shares pay " << sym << " to the operator ("
+                    LOG_INFO << "[MM:" << sym << "] " << shares_what << " shares pay " << sym << " to the operator ("
                              << o.source << ")";
                     op_scripts[cid] = o.script;
                 }
-                web_server.get_mining_interface()->set_operator_merged_scripts(std::move(op_scripts));
+                return op_scripts;
+            };
+            if (node_owner_fee > 0.0 && !node_owner_address.empty() && !merged_chain_specs.empty())
+                web_server.get_mining_interface()->set_operator_merged_scripts(
+                    owner_merged_scripts(node_owner_address, "node fee", "node-fee", false,
+                                         std::vector<unsigned char>(ltc::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
+                                                                    ltc::PoolConfig::COMBINED_DONATION_SCRIPT.end())));
+            // --redistribute split (the default): work the node cannot
+            // attribute to a payout address (no usable login address, a payout
+            // a share cannot carry with no DOGE address given, the job built
+            // before the login) pays the node owner and the donation half and
+            // half: the share pays the owner with donation
+            // core::kSplitShareDonation (32768 of 65535), on LTC and on every
+            // merged chain (a P2SH owner without its merged address: that
+            // chain's half to the donation). The owner is the node fee's:
+            // --node-owner-address, else --address. None usable on LTC: the
+            // owner half cannot be paid, and this node runs the spec's other
+            // terms, or pplns (logged once, here).
+            {
+                // The split shares' merged donation: the aux coinbase's
+                // donation key (merged_donation.hpp).
+                const std::vector<unsigned char>& merged_donation = c2pool::merged::merged_donation_script();
+                const auto split = ltc::setup_split_owner(
+                    *web_server.get_mining_interface(), redistribute_mode_str, node_owner_address, payout_address,
+                    ltc::address_acceptance(settings->m_testnet),
+                    [&](const std::string& owner) {
+                        return merged_chain_specs.empty()
+                                   ? std::map<uint32_t, std::vector<unsigned char>>{}
+                                   : owner_merged_scripts(owner, "split owner", "split", true, merged_donation);
+                    },
+                    merged_donation);
+                if (split.selected && split.hybrid)
+                    LOG_WARNING << "--redistribute " << redistribute_mode_str << ": split is not a hybrid weight"
+                                << " (it pays every such share half and half, not some of them): "
+                                << (split.owner_set ? "using split" : "without an owner, the other terms run");
+                if (split.owner_set)
+                    LOG_INFO << "Redistribute split: unattributable work pays the node owner " << split.owner
+                             << " and the donation half and half (share donation " << core::kSplitShareDonation
+                             << "/65535 instead of --give-author's), LTC and merged chains";
+                else if (split.selected)
+                    LOG_WARNING << "--redistribute split: "
+                                << (split.owner.empty()
+                                        ? std::string("no node-owner address (--node-owner-address or --address)")
+                                        : "the node-owner address " + split.owner
+                                              + " is not an LTC P2PKH/P2SH/P2WPKH address of this network")
+                                << ": the owner half cannot be paid; unattributable work falls back to "
+                                << ltc::format_hybrid_weights(ltc::split_fallback_weights(
+                                       ltc::parse_redistribute_spec(redistribute_mode_str)))
+                                << " on this node";
             }
             web_server.get_mining_interface()->set_stratum_config(stratum_config);
             if (fd_limit_known)
@@ -2694,6 +3103,9 @@ int main(int argc, char* argv[]) {
                     address_explorer_prefix, block_explorer_prefix, tx_explorer_prefix);
             // Set stratum port BEFORE start() — start() launches the stratum listener.
             web_server.set_stratum_port(static_cast<uint16_t>(stratum_port));
+            web_server.set_stratum_http_mode(stratum_http_mode);
+            web_server.set_stratum_http_limits(stratum_http_limits);
+            web_server.set_stratum_tls(core::stratum_tls_setting());   // --stratum-tls
             // Start HTTP server immediately so loading page is served during sync.
             // Stratum won't have valid work yet, but that's fine — miners retry.
             web_server.start();
@@ -3228,7 +3640,11 @@ int main(int argc, char* argv[]) {
                      << " target_time=" << stratum_config.target_time << "s"
                      << " vardiff=" << (stratum_config.vardiff_enabled ? "on" : "off")
                      << " max_cb_outputs=" << stratum_config.max_coinbase_outputs
-                     << " max_stratum_connections=" << stratum_config.max_stratum_connections;
+                     << " max_stratum_connections=" << stratum_config.max_stratum_connections
+                     << " per_ip=" << stratum_config.max_stratum_connections_per_ip
+                     << " keepalive=" << (stratum_config.tcp_keepalive_enabled ? "on" : "off")
+                     << " handshake_timeout=" << stratum_config.handshake_timeout_sec << "s"
+                     << " idle_timeout=" << stratum_config.session_idle_timeout_sec << "s";
             LOG_INFO << "Operational config: p2p_max_peers=" << p2p_max_peers
                      << " ban_duration=" << p2p_ban_duration << "s"
                      << " rss_limit=" << rss_limit_mb << "MB"
@@ -3262,34 +3678,12 @@ int main(int argc, char* argv[]) {
                     using MI = core::MiningInterface;
                     mi->set_found_block_persistence(
                         [fblk_store, fblk_leveldb](const MI::FoundBlock& blk) -> bool {
-                            c2pool::storage::FoundBlockRecord rec;
-                            rec.chain = blk.chain;
-                            rec.height = blk.height;
-                            rec.block_hash = blk.hash;
-                            rec.timestamp = blk.ts;
-                            rec.status = static_cast<uint8_t>(blk.status);
-                            rec.check_count = blk.check_count;
-                            rec.confirmations = blk.confirmations;
-                            rec.last_checked = static_cast<uint64_t>(std::time(nullptr));
-                            // #159: persist dashboard-enrichment fields so a
-                            // restored row keeps its full detail after a restart.
-                            rec.finder_address = blk.miner;
-                            rec.reward_satoshis = blk.subsidy;
-                            rec.network_difficulty = blk.network_difficulty;
-                            rec.share_difficulty = blk.share_difficulty;
-                            rec.pool_hashrate = blk.pool_hashrate;
-                            rec.share_hash = blk.share_hash;
-                            rec.authorship = static_cast<uint8_t>(blk.authorship);
-                            // #946: explorer fields (fblk v3).
-                            rec.coinbase_txid = blk.coinbase_txid;
-                            rec.tx_count = blk.tx_count;
-                            // #946: DOGE parent (fblk v4); set_found_block_parent
-                            // re-persists the row, so it survives a restart.
-                            rec.parent_hash = blk.parent_hash;
-                            rec.parent_height = blk.parent_height;
-                            // DOGE rows: network_difficulty is the aux chain's
-                            // own (fblk extension byte).
-                            rec.aux_difficulty_known = blk.aux_difficulty_known;
+                            // Every persisted field (#159 enrichment, #946
+                            // explorer + DOGE parent, the extension byte and
+                            // the imported-effort tail):
+                            // c2pool/storage/found_block_record_map.hpp.
+                            const auto rec = c2pool::storage::found_block_record_of(
+                                blk, static_cast<uint64_t>(std::time(nullptr)));
                             // A corrected height names the key it moved from.
                             return fblk_store->store(rec, blk.replaced_height);
                         },
@@ -3297,34 +3691,8 @@ int main(int argc, char* argv[]) {
                             auto records = fblk_store->load_all();
                             std::vector<MI::FoundBlock> result;
                             result.reserve(records.size());
-                            for (const auto& rec : records) {
-                                MI::FoundBlock blk;
-                                blk.height = rec.height;
-                                blk.hash = rec.block_hash;
-                                blk.ts = rec.timestamp;
-                                blk.status = static_cast<MI::BlockStatus>(rec.status);
-                                blk.check_count = rec.check_count;
-                                blk.chain = rec.chain;
-                                blk.confirmations = rec.confirmations;
-                                // #159: restore enrichment (v1 records => 0).
-                                blk.miner = rec.finder_address;
-                                blk.subsidy = rec.reward_satoshis;
-                                blk.network_difficulty = rec.network_difficulty;
-                                blk.share_difficulty = rec.share_difficulty;
-                                blk.pool_hashrate = rec.pool_hashrate;
-                                blk.share_hash = rec.share_hash;
-                                blk.authorship = static_cast<MI::BlockAuthorship>(rec.authorship);
-                                // #946: v1/v2 records leave these unknown (null).
-                                blk.coinbase_txid = rec.coinbase_txid;
-                                blk.tx_count = rec.tx_count;
-                                // #946: v1-v3 records leave the parent unknown (null).
-                                blk.parent_hash = rec.parent_hash;
-                                blk.parent_height = rec.parent_height;
-                                // false on a row written before the flag: its
-                                // stored difficulty is the parent's.
-                                blk.aux_difficulty_known = rec.aux_difficulty_known;
-                                result.push_back(std::move(blk));
-                            }
+                            for (const auto& rec : records)
+                                result.push_back(c2pool::storage::found_block_of<MI::FoundBlock>(rec));
                             return result;
                         }
                     );
@@ -7108,6 +7476,14 @@ int main(int argc, char* argv[]) {
                             // The aux chain's own difficulty, off the aux
                             // header's bits (display: the block's luck).
                             blk.difficulty = chain::target_to_difficulty(target);
+                            // The pool rate at find (display: the block's
+                            // pool_hashrate_at_find and single-sample luck):
+                            // the live estimator for a share relayed as it
+                            // is found, none for one the startup scan of the
+                            // share chain meets long after.
+                            blk.pool_hashrate = mi->gross_pool_hashrate_at(
+                                static_cast<double>(share_ts),
+                                static_cast<double>(std::time(nullptr)));
                             // Get real LTC block height from header chain
                             if (ltc_header_chain) {
                                 auto ltc_entry = ltc_header_chain->get_header(share_hash);
@@ -7127,6 +7503,8 @@ int main(int argc, char* argv[]) {
                                 rec.is_local = blk.is_local; rec.parent_height = blk.parent_height;
                                 rec.miner = blk.miner;
                                 rec.difficulty = blk.difficulty;
+                                // A held rate is kept (MergedBlockStore::store).
+                                rec.pool_hashrate = blk.pool_hashrate;
                                 ms->store(rec);
                             }
                         }
@@ -7278,7 +7656,9 @@ int main(int argc, char* argv[]) {
                     bool segwit_active, const std::string& witness_commitment_hex,
                     const uint256& witness_root,
                     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-                    const std::vector<uint256>& merkle_branches)
+                    const std::vector<uint256>& merkle_branches,
+                    const std::optional<uint16_t>& share_donation,
+                    const std::optional<double>& desired_share_difficulty)
                     -> core::MiningInterface::RefHashResult
                 {
                     auto guard = p2p_node->read_tracker();
@@ -7321,7 +7701,9 @@ int main(int argc, char* argv[]) {
                     params.subsidy = subsidy;
                     // donation = round(65535 * percentage / 100)
                     // Matches p2pool: math.perfect_round(65535*self.donation_percentage/100)
-                    params.donation = static_cast<uint16_t>(std::round(65535.0 * dev_donation / 100.0));
+                    // A split job (decide_job_payout, --redistribute split)
+                    // carries its own: the share's donation, not added to it.
+                    params.donation = core::job_share_donation(share_donation, dev_donation);
                     params.desired_version = desired_ver;
 
                     // Per-miner desired_target (p2pool-merged-v36 work.py get_work
@@ -7337,7 +7719,9 @@ int main(int argc, char* argv[]) {
                     // target (pre_target3, 30x easier than its miner's at the
                     // hard edge), its shares weighed 1/30 of their work and it
                     // ended at its first, quick share, so the operator got a
-                    // fraction of the fee.
+                    // fraction of the fee. A login "/N" replaces both caps
+                    // (get_work: desired_share_target from get_user_details),
+                    // the band clip unchanged.
                     LOG_TRACE << "[ref_hash_fn] getting local_addr_rates...";
                     auto local_addr_rates = web_server.get_local_addr_rates();
                     LOG_TRACE << "[ref_hash_fn] got " << local_addr_rates.size() << " addr rates";
@@ -7347,10 +7731,11 @@ int main(int argc, char* argv[]) {
                     target_in.local_hash_rate = local_hash_rate;
                     target_in.share_period = ltc::PoolConfig::share_period();
                     target_in.subsidy = subsidy;
-                    target_in.donation_percent = dev_donation;
+                    target_in.donation_percent = core::job_share_donation_pct(share_donation, dev_donation);
                     target_in.dust_threshold = ltc::PoolConfig::dust_threshold();
                     target_in.spread = ltc::PoolConfig::SPREAD;
                     target_in.block_bits = bits;
+                    target_in.share_difficulty = desired_share_difficulty;
                     // Cap 2's pool rate: over the last hour of shares at the
                     // prev share, once the chain is that deep; whatever the
                     // job's local rate (p2pool applies the dust rule at no
@@ -7395,6 +7780,9 @@ int main(int argc, char* argv[]) {
                                  << " max_bits=" << share_max_bits << std::dec
                                  << " share_diff=" << sd << " max_diff=" << md
                                  << " local_hr=" << local_hash_rate
+                                 << (desired_share_difficulty
+                                         ? " login_share_diff=" + std::to_string(*desired_share_difficulty)
+                                         : std::string())
                                  << " desired=" << desired_target.GetHex().substr(0, 16);
                     }
 
@@ -7456,62 +7844,8 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
-                    // Chain position from tracker
-                    LOG_TRACE << "[ref_hash_fn] looking up chain position...";
-                    auto& tracker = *guard;
-                    if (!params.prev_share.IsNull() && tracker.chain.contains(params.prev_share)) {
-                        // Timestamp: clip to at least previous_share.timestamp + 1 (matches Python)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            params.absheight = prev->m_absheight + 1;
-                            if (params.timestamp <= prev->m_timestamp)
-                                params.timestamp = prev->m_timestamp + 1;
-                        });
-
-                        // Recompute share target with the clipped timestamp
-                        // Must use same desired_target as the initial computation
-                        {
-                            auto [sm, sb] = tracker.compute_share_target(
-                                params.prev_share, params.timestamp, desired_target);
-                            params.max_bits = sm;
-                            params.bits = sb;
-                        }
-
-                        // abswork: prev_abswork + target_to_average_attempts(THIS share's bits)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            auto attempts = chain::target_to_average_attempts(
-                                chain::bits_to_target(params.bits));
-                            params.abswork = prev->m_abswork + uint128(attempts.GetLow64());
-                        });
-
-                        // far_share_hash: 99th ancestor (matches Python: get_nth_parent_hash(prev, 99))
-                        LOG_TRACE << "[ref_hash_fn] getting far_share (99th parent)...";
-                        {
-                            auto [prev_height, last] = tracker.chain.get_height_and_last(params.prev_share);
-                            if (prev_height < 99) {
-                                // Chain too short (cold-start, fragmented) — no 99th ancestor
-                                params.far_share_hash = uint256();
-                            } else {
-                                try {
-                                    params.far_share_hash = tracker.chain.get_nth_parent_key(params.prev_share, 99);
-                                } catch (const std::exception&) {
-                                    params.far_share_hash = uint256();
-                                }
-                            }
-                        }
-
-                        // Merged payout hash: deterministic V36 PPLNS commitment (V36 only).
-                        if (share_version >= 36) {
-                            LOG_TRACE << "[ref_hash_fn] computing merged_payout_hash...";
-                            params.merged_payout_hash = tracker.compute_merged_payout_hash(
-                                params.prev_share, chain::bits_to_target(bits));
-                            LOG_TRACE << "[ref_hash_fn] merged_payout_hash done";
-                        }
-                    } else {
-                        // Genesis: p2pool always does (0 + 1) for absheight, (0 + aps) for abswork
-                        params.absheight = 1;
-                        params.abswork = uint128(chain::target_to_average_attempts(
-                            chain::bits_to_target(params.bits)).GetLow64());
-                    }
+                    // Chain position from tracker (ref_hash_chain_position.hpp)
+                    ltc::ref_hash_chain_position(*guard, params, desired_target, bits, share_version);
 
                     LOG_TRACE << "[ref_hash_fn] chain position done, collecting MM coinbase info...";
                     // V36: Collect merged coinbase info from MM manager.
@@ -7706,7 +8040,9 @@ int main(int argc, char* argv[]) {
                         prev_share,
                         p.merkle_branches,
                         p.payout_script,
-                        static_cast<uint16_t>(std::round(65535.0 * dev_donation / 100.0)),  // donation from --give-author
+                        // The job's donation (a split job), else --give-author's:
+                        // the one its ref_hash committed to.
+                        core::job_share_donation(p.share_donation, dev_donation),
                         merged_addrs,
                         stale,
                         p.segwit_active,
@@ -9886,12 +10222,14 @@ int main(int argc, char* argv[]) {
                 // Solo: proportional split by stratum hashrates.
                 auto owner_script_mm = core::address_to_script(payout_address);
                 mm_manager->set_payout_provider(
-                    [&web_server, mi, custodial_mode, owner_script_mm,
+                    [&web_server, custodial_mode, owner_script_mm,
                      dev_donation, node_owner_fee, &payout_address](
                         uint32_t chain_id, uint64_t coinbase_value)
                     -> std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
                 {
-                    auto& donation_script = mi->get_donation_script();
+                    // The aux coinbase's donation (merged_donation.hpp), not
+                    // the parent coinbase's (MiningInterface's donation script).
+                    const auto& donation_script = c2pool::merged::merged_donation_script();
 
                     // Donation (dev_donation% or 1 satoshi marker)
                     uint64_t donation_amount = (dev_donation > 0)
@@ -9962,15 +10300,14 @@ int main(int argc, char* argv[]) {
                 // share the jobs build on: V36 peers re-derive the payouts
                 // from the share's prev share.
                 auto merged_payout_source = mm_manager->payout_source();
-                auto combined_donation = std::vector<unsigned char>(
-                    ltc::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
-                    ltc::PoolConfig::COMBINED_DONATION_SCRIPT.end());
+                const std::vector<unsigned char> merged_donation = c2pool::merged::merged_donation_script();
                 // The weights of `best` for a merged chain, as a payout
-                // source entry. Merged chains always use
-                // COMBINED_DONATION_SCRIPT (P2SH) regardless of share version
-                // (p2pool data.py line 303); the parent chain uses the
+                // source entry. The merged chains' donation and PPLNS
+                // remainder go to the aux coinbase's donation script, the
+                // single P2PKH key, whatever the share version
+                // (merged_donation.hpp); the parent chain uses the
                 // version-dependent donation.
-                auto merged_weights = [combined_donation](
+                auto merged_weights = [merged_donation](
                     ltc::ShareTracker& tracker, const uint256& best, uint32_t chain_id)
                     -> c2pool::merged::MergedPayoutSource::Weights
                 {
@@ -9982,9 +10319,9 @@ int main(int argc, char* argv[]) {
                     auto w = std::make_shared<const ltc::MergedPayoutWeights>(
                         tracker.get_merged_payout_weights(best, chain_id));
                     out.chain_len = w->chain_len;
-                    out.derive = [w, combined_donation](uint64_t coinbase_value) {
+                    out.derive = [w, merged_donation](uint64_t coinbase_value) {
                         return ltc::ShareTracker::merged_payout_outputs(*w, coinbase_value,
-                                                                         combined_donation);
+                                                                         merged_donation);
                     };
                     out.origins = [w]() { return ltc::ShareTracker::merged_payout_origins(*w); };
                     return out;
@@ -10217,10 +10554,15 @@ int main(int argc, char* argv[]) {
             auto pool_monitor = std::make_unique<ltc::PoolMonitor>();
 
             // Redistribute mode for invalid/empty miner addresses (V2: hybrid support)
-            auto hybrid_weights = ltc::parse_redistribute_spec(redistribute_mode_str);
+            // split: decided by the MiningInterface (set_split_owner above);
+            // the Redistributor runs the spec's other terms (pplns for split
+            // alone), used only when no owner could be set.
+            auto hybrid_weights = ltc::split_fallback_weights(ltc::parse_redistribute_spec(redistribute_mode_str));
             auto redistributor = std::make_unique<ltc::Redistributor>();
             redistributor->set_hybrid_weights(hybrid_weights);
-            LOG_INFO << "Redistribute mode: " << ltc::format_hybrid_weights(hybrid_weights);
+            LOG_INFO << "Redistribute mode: "
+                     << (web_server.get_mining_interface()->has_split_owner()
+                             ? std::string("split") : ltc::format_hybrid_weights(hybrid_weights));
 
             // Set operator identity for "fee" and "boost" modes.
             // get_node_fee_hash160() extracts the hash160 from the fee scriptPubKey
@@ -10945,6 +11287,12 @@ int main(int argc, char* argv[]) {
                     blk.miner = ctx.miner;
                     // The DOGE block's own difficulty (display: its luck).
                     blk.difficulty = chain::target_to_difficulty(doge_target);
+                    // The pool rate at find, when the share is this recent
+                    // (MiningInterface::gross_pool_hashrate_at).
+                    if (ctx.share_ts > 0)
+                        blk.pool_hashrate = mi_ptr_for_merge->gross_pool_hashrate_at(
+                            static_cast<double>(ctx.share_ts),
+                            static_cast<double>(std::time(nullptr)));
                     // Request full DOGE block from P2P to get exact coinbase_value.
                     // The block arrives async — we set coinbase_value=0 now and update
                     // when the DOGE block arrives via the full_block callback.
@@ -10970,6 +11318,7 @@ int main(int argc, char* argv[]) {
                         rec.is_local = blk.is_local; rec.parent_height = blk.parent_height;
                         rec.miner = blk.miner;
                         rec.difficulty = blk.difficulty;
+                        rec.pool_hashrate = blk.pool_hashrate;   // a held one is kept
                         ms->store(rec);
                     }
 
@@ -11095,6 +11444,36 @@ int main(int argc, char* argv[]) {
             // of staying "pending" on the dashboard forever.
             web_server.get_mining_interface()->reverify_pending_found_blocks();
 
+            // --import-found-blocks: the pool's found-block history from another
+            // node (core/found_block_import.hpp). Every block is validated
+            // against the embedded header chains wired above, once they are
+            // synced; rows the ledger holds only gain missing fields.
+            if (!import_found_blocks_paths.empty()) {
+                namespace fbi = core::found_block_import;
+                fbi::Source src;
+                src.primary_chain = ltc::dashboard::chain_label(settings->m_testnet);
+                src.primary = fbi::header_chain_lookup(embedded_chain.get());
+                if (doge_chain)
+                    src.aux["DOGE"] = fbi::header_chain_lookup(doge_chain.get());
+                if (explorer_enabled && embedded_chain && ltc_utxo_db)
+                    src.pays_pool = ltc::found_block::raw_block_pool_check(
+                        embedded_chain.get(), ltc_utxo_db.get());
+                if (!embedded_chain)
+                    LOG_ERROR << "[Pool] --import-found-blocks validates every block against"
+                                 " the embedded LTC header chain, which this node does not run"
+                                 " (--no-embedded-ltc): nothing can be imported";
+                std::vector<fbi::File> files;
+                for (const auto& path : import_found_blocks_paths) {
+                    fbi::File f{path, fbi::read_file(path)};
+                    LOG_INFO << "[Pool] found-block import from " << path << ": "
+                             << f.parsed.rows.size() << " rows ("
+                             << (f.parsed.format.empty() ? "unreadable" : f.parsed.format) << ")";
+                    files.push_back(std::move(f));
+                }
+                web_server.get_mining_interface()->start_found_block_import(
+                    std::move(files), std::move(src));
+            }
+
             // Load persisted merged blocks into mm_manager BEFORE block scan.
             {
                 auto store_ptr = web_server.get_mining_interface()->get_merged_block_store();
@@ -11117,6 +11496,7 @@ int main(int argc, char* argv[]) {
                         blk.parent_height = rec.parent_height;
                         blk.miner = rec.miner;
                         blk.difficulty = rec.difficulty;   // 0 on an older record
+                        blk.pool_hashrate = rec.pool_hashrate;   // 0: not known
                         mm->add_discovered_block(blk);  // dedup handles duplicates
                         ++loaded;
                     }
@@ -11170,8 +11550,10 @@ int main(int argc, char* argv[]) {
                         LOG_INFO << "[BLOCK-SCAN] Scanning " << scan_depth << " shares from "
                                  << heads.size() << " head(s) (latest block ts=" << latest_block_ts
                                  << ", existing=" << existing.size() << ")";
+                        // Through the node: the hooks read under this guard
+                        // (no second shared lock on this thread).
                         for (const auto& [head_hash, _] : heads)
-                            guard->scan_chain_for_blocks(head_hash, scan_depth);
+                            p2p_node->scan_chain_for_blocks(guard, head_hash, scan_depth);
                     }
                     } // guard
                 }
@@ -11542,6 +11924,9 @@ int main(int argc, char* argv[]) {
             // Configure for solo mining mode
             solo_server.set_solo_mode(true);
             solo_server.set_stratum_port(static_cast<uint16_t>(stratum_port));  // Set the correct Stratum port
+            solo_server.set_stratum_http_mode(stratum_http_mode);   // no web server here: auto = off
+            solo_server.set_stratum_http_limits(stratum_http_limits);
+            solo_server.set_stratum_tls(core::stratum_tls_setting());   // --stratum-tls
             solo_server.get_mining_interface()->set_stratum_config(stratum_config);
             if (!solo_address.empty()) {
                 solo_server.set_solo_address(solo_address);
