@@ -428,6 +428,92 @@ TEST(DgbDogeMergedPayout, WiredProviderGivesNonEmptyCommitmentInDgbCoinbase)
     EXPECT_GT(ws->get_work_generation(), gen);
 }
 
+// A V35 share chain (address-string shares) whose shares vote `vote`: D,
+// dgb1q (P2WPKH) and S (P2SH) recipients, equal work.
+struct V35Chain {
+    dgb::ShareTracker tracker;
+    uint256 best;
+    Bytes d_script, w_script, s_script;
+
+    explicit V35Chain(uint64_t vote)
+    {
+        d_script = p2pkh(h160(0x41));
+        w_script = Bytes{0x00, 0x14};
+        w_script.insert(w_script.end(), 20, 0x42);
+        s_script = Bytes{0xa9, 0x14};
+        s_script.insert(s_script.end(), 20, 0x43);
+        s_script.push_back(0x87);
+        uint256 prev;
+        int n = 0;
+        for (int round = 0; round < 2; ++round)
+            for (const Bytes* spk : {&d_script, &w_script, &s_script}) {
+                const std::string addr = core::script_to_address(*spk, "dgb", 0x1e, 0x3f);
+                auto* s = new dgb::PaddingBugfixShare();
+                s->m_hash = uint256(std::vector<unsigned char>(32, static_cast<unsigned char>(0x60 + n)));
+                s->m_prev_hash = prev;
+                s->m_bits = 0x1e0fffff;
+                s->m_max_bits = 0x1e0fffff;
+                s->m_min_header.m_bits = 0x1e0ffff0;
+                s->m_timestamp = 1790000000u + 15u * static_cast<uint32_t>(n);
+                s->m_absheight = static_cast<uint32_t>(n);
+                s->m_donation = 0;
+                s->m_desired_version = vote;
+                s->m_address.m_data.assign(addr.begin(), addr.end());
+                prev = s->m_hash;
+                dgb::ShareType st;
+                st = s;
+                tracker.add(st);
+                ++n;
+            }
+        best = prev;
+    }
+};
+
+// While DGB is held at V35 (DgbVersionPolicy without --v36-ratchet: mint V35,
+// vote 35) its shares earn no DOGE weight: merged_weights_delta counts a
+// share only when it votes 36 or more (p2pool MergedWeightsSkipList
+// get_delta). A vote-35 window gives empty DOGE payouts, and the manager
+// builds no DOGE commitment (the DGB coinbase is the plain one). The same
+// shares voting 36 earn it at their parent keys (a dgb1q key as the DOGE
+// P2PKH of its hash) and the commitment is built.
+TEST(DgbDogeMergedPayout, AV35WindowVoting35EarnsNoDogeWeightAndNoCommitment)
+{
+    for (const uint64_t vote : {uint64_t{35}, uint64_t{36}}) {
+        SCOPED_TRACE(vote);
+        V35Chain sc(vote);
+        std::string miss;
+        const auto payouts = dgb::coin::doge_merged_payouts(sc.tracker, sc.best, kDoge, 1'000'000'000ULL, miss);
+        if (vote == 35) {
+            EXPECT_TRUE(payouts.empty());
+            EXPECT_EQ(miss, "empty");
+        } else {
+            ASSERT_FALSE(payouts.empty()) << miss;
+            const std::map<Bytes, uint64_t> by(payouts.begin(), payouts.end());
+            EXPECT_GT(by.count(sc.d_script) ? by.at(sc.d_script) : 0, 0u) << "a D key paid as is";
+            EXPECT_GT(by.count(p2pkh(h160(0x42))) ? by.at(p2pkh(h160(0x42))) : 0, 0u)
+                << "a dgb1q key paid as the P2PKH of its hash";
+        }
+
+        FakeNode node(sc.tracker, sc.best);
+        WsFixture fx;
+        auto ws = fx.make();
+        bind_inputs(*ws);
+        boost::asio::io_context ioc;
+        MergedMiningManager mm(ioc);
+        add_doge(mm);
+        ws->set_merged_mining_manager(&mm);
+        ASSERT_TRUE(dgb::coin::wire_doge_merged_payouts(&mm, node, ws.get()));
+        mm.refresh_aux_work();
+        const auto snap = mm.get_cached_header_infos_and_commitment();
+        if (vote == 35) {
+            EXPECT_TRUE(snap.second.empty()) << "a DOGE commitment with no DOGE weight";
+            EXPECT_TRUE(snap.first.empty());
+        } else {
+            EXPECT_EQ(snap.second.size(), 44u) << "no DOGE commitment for a vote-36 window";
+        }
+    }
+}
+
 TEST(DgbDogeMergedPayout, WithoutProviderTheCommitmentStaysEmpty)
 {
     // The pre-fix main_dgb state: manager with DOGE, no provider registered.
