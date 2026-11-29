@@ -845,7 +845,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: standup_pool_run binds its own
+        // core::StratumServer on stratum_port (BCHWorkSource, with
+        // --stratum-http / --stratum-tls); a nonzero value here makes
+        // WebServer::start() build a second one on the same port
+        // (start_stratum_server), whose bind fails "Address already in use".
+        // The call stays: the WebServer ctor's default stratum port is
+        // http_port + 10. The dashboard's worker port is set_worker_port
+        // below (as main_dgb, main_bip110 and main_dash).
+        web_server->set_stratum_port(0);
         // Advertise the REAL stratum bind as worker_port (was the LTC-template
         // default 9327). The sharechain listener IS now stood up (step 5b above,
         // core::Server::listen(P2P_PORT)), so advertise the real 9349 p2p_port
