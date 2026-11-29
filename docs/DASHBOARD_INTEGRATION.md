@@ -177,6 +177,11 @@ require `explorer: true` in the config:
 | `/api/explorer/getblockhash` | Block hash by height |
 | `/api/explorer/getblock` | Full block JSON by hash or height |
 
+On the DASH node, `getblockchaininfo` also carries the best ChainLock the node
+adopted (`bestchainlock`, or `unavailable.bestchainlock` before any), and the
+loopback `/api/tx-inject/ledger` lists the node's own tracked injects; both
+are specified in `docs/design/miner-tx-injection.md` §4.7.
+
 Enable and point the bundled explorer at them:
 
 ```yaml
@@ -219,8 +224,13 @@ block_explorer_prefix:   "https://your-explorer.example.com/block/"
 tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 ```
 
-- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (YAML `analytics_id`) to
-  inject a measurement snippet into the dashboard `</head>`.
+- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (settings key
+  `web.analytics_id`; LTC YAML `analytics_id`) on any coin binary; off by
+  default. Every HTML page then shows a small Accept / Decline bar; nothing is
+  loaded from Google before Accept, and only after Accept are GA4 page views
+  sent, with addresses and query strings stripped. Pass the same flag to `explorer/explorer.py` for its pages. The
+  operator who enables it is responsible for their own privacy notice. See the
+  README section "Google Analytics tag".
 
 ---
 

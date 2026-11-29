@@ -559,6 +559,40 @@ TEST(DashCoinStateMaintainer, ReorgWipeZerosSmlCurrencyHashAndHeight) {
     EXPECT_EQ(st.sml_current_hash(), uint256::ZERO);
 }
 
+// The reorg wipe and the full snapshot after it keep the quorum manager's
+// retained (recently rotated-out) quorums that isdlock pass 2 verifies with.
+TEST(DashCoinStateMaintainer, ReorgWipeAndSnapshotKeepRetainedQuorums) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x54), 1518654,
+                                   111'000'000LL, sml_entry(0x40)));
+    ASSERT_TRUE(st.have_sml());
+
+    // Seed a retired entry directly: one rotated quorum in, then out.
+    constexpr uint8_t kIs = 103;
+    uint256 qh;
+    qh.data()[0] = 0xA0;
+    qh.data()[31] = 0x5a;
+    dash::coin::vendor::CFinalCommitment c;
+    c.llmqType = kIs;
+    c.quorumHash = qh;
+    dash::coin::vendor::QuorumTail in;
+    in.newQuorums.push_back(c);
+    st.qmgr().apply(in);
+    dash::coin::vendor::QuorumTail out;
+    out.deletedQuorums.emplace_back(kIs, qh);
+    st.qmgr().apply(out);
+    ASSERT_EQ(st.qmgr().retired_entries().size(), 1u);
+
+    m.on_sml_reorg();
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the reorg wipe emptied the retained set";
+
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x56), 1518656,
+                                   111'000'000LL, sml_entry(0x42)));
+    ASSERT_TRUE(st.have_sml()) << "the cold snapshot re-establishes the SML";
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the ZERO-base snapshot emptied the retained set";
+}
+
 // The payee-desync / apply-gap path (on_block_connected -> wipe) is a PAYEE
 // wipe, not an SML wipe. It must leave the SML currency hash UNTOUCHED — the
 // SML axis stays valid and its hash keeps describing it accurately, so the
@@ -1303,6 +1337,98 @@ static BlockType make_cbtx_block(uint32_t height, int64_t credit_pool,
     blk.m_txs[0].vout[0].scriptPubKey.m_data = payee_script;  // pays projected MN
     bind_block(blk);
     return blk;
+}
+
+// S4: a CbTx block whose coinbase commits a ChainLock at (height-1-cl_diff).
+static BlockType make_cbtx_block_cl(uint32_t height, int64_t credit_pool,
+                                    uint32_t cl_diff, uint8_t sig_byte) {
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = static_cast<int32_t>(height);
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    BlockType blk;
+    blk.m_txs.push_back(make_spend(raw256(0x91), 0, 500000000, height));
+    blk.m_txs[0].version = 3;
+    blk.m_txs[0].type = 5;
+    blk.m_txs[0].extra_payload = dash::coin::encode_cbtx(cb);
+    bind_block(blk);
+    return blk;
+}
+
+// (S4 B6) Every ChainLock adoption is mirrored into the read-only
+// core::obs::best_chainlock() store (served by /api/tx-inject/ledger and
+// getblockchaininfo): a BLS-verified clsig with its block hash; a refused or
+// stale clsig changes nothing; a chain-committed cbTx adoption with the hash
+// the current chain holds at that height, or a null hash when no height index
+// is wired (never a guessed one).
+TEST(DashCoinStateMaintainer, OnNewChainlockPublishesBestChainLock) {
+    auto& obs = core::obs::best_chainlock();
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);
+        const uint256 bh = raw256(0xC1);
+        std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+        m.on_new_chainlock(1500000, bh, sig);   // no verifier: fail closed
+        EXPECT_FALSE(obs.snapshot().has_value()) << "nothing adopted, nothing published";
+        m.set_chainlock_verify_fn(
+            [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return false; });
+        m.on_new_chainlock(1500000, bh, sig);
+        EXPECT_FALSE(obs.snapshot().has_value()) << "a refused clsig publishes nothing";
+
+        m.set_chainlock_verify_fn(
+            [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+        m.on_new_chainlock(1500000, bh, sig);
+        auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, 1500000);
+        EXPECT_EQ(s->blockhash, bh);
+        EXPECT_EQ(s->provenance, "bls-verified");
+        EXPECT_NE(s->updated_at, 0);
+
+        m.on_new_chainlock(1499999, raw256(0xC2), sig);   // stale: not adopted
+        s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, 1500000);
+        EXPECT_EQ(s->blockhash, bh);
+    }
+
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);
+        constexpr uint32_t diff = 2;
+        const int32_t best_h = static_cast<int32_t>(H) - 1 - static_cast<int32_t>(diff);
+        const uint256 at = raw256(0xC3);
+        m.set_chain_hash_at_height_fn([best_h, at](uint32_t h) -> std::optional<uint256> {
+            if (h == static_cast<uint32_t>(best_h)) return at;
+            return std::nullopt;
+        });
+        m.on_block_connected(make_cbtx_block_cl(H, 1'000LL, diff, 0x44), H);
+        ASSERT_EQ(st.best_cl_height(), best_h);
+        EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::ChainCommitted);
+        const auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, best_h);
+        EXPECT_EQ(s->blockhash, at) << "the hash the current chain holds at that height";
+        EXPECT_EQ(s->provenance, "chain-committed");
+    }
+
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);   // no height index wired
+        m.on_block_connected(make_cbtx_block_cl(H, 1'000LL, 2, 0x45), H);
+        ASSERT_EQ(st.best_cl_height(), static_cast<int32_t>(H) - 3);
+        const auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, static_cast<int32_t>(H) - 3);
+        EXPECT_TRUE(s->blockhash.IsNull()) << "unknown hash stays null";
+        EXPECT_EQ(s->provenance, "chain-committed");
+    }
+    obs.reset();
 }
 
 // The external-collateral proof (Mempool::prove_chain_coin) remembers the
