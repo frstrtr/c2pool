@@ -45,6 +45,7 @@
 #include <impl/dgb/coin/dgb_multishield.hpp>  // multishield_v4_next_bits, pow_limit
 #include <impl/dgb/coin/dgb_arith256.hpp>     // compact_to_target / target_to_compact
 #include <impl/dgb/coin/dgb_block_algo.hpp>   // dgb_block_algo
+#include <impl/dgb/coin/dgb_checkpoint.hpp>   // the mainnet checkpoint (the same 150 headers)
 
 using dgb::coin::compact_to_target;
 using dgb::coin::target_to_compact;
@@ -429,4 +430,105 @@ TEST(MultiShieldV4Kat, BlockProofIsTheGeometricMeanOfTheFiveAlgos)
 TEST(MultiShieldV4Kat, BlockProofMatchesDigibytedChainwork)
 {
     GTEST_SKIP() << "chainwork vectors from a LAN digibyted are not captured yet";
+}
+
+// ── The mainnet checkpoint (dgb_checkpoint.hpp): this fixture's 150 headers ──
+// The table is the fixture's window: heights, nVersion, nTime, nBits; the ids
+// chain through the parent links, to the literal last id.
+TEST(DgbCheckpoint, TheTableIsTheMainnetWindow)
+{
+    using c2pool::dgb::kMainnetCheckpoint;
+    using c2pool::dgb::kMainnetCheckpointSize;
+    ASSERT_EQ(kMainnetCheckpointSize, kN);
+    ASSERT_EQ(kMainnetCheckpointSize, 150u);
+    EXPECT_EQ(kMainnetCheckpoint[0].height, 24'155'880u);
+    EXPECT_EQ(kMainnetCheckpoint[kN - 1].height, 24'156'029u);
+    for (std::size_t i = 0; i < kN; ++i) {
+        EXPECT_EQ(kMainnetCheckpoint[i].height, kFixture[i].height) << i;
+        EXPECT_EQ(kMainnetCheckpoint[i].version, kFixture[i].version) << i;
+        EXPECT_EQ(int64_t(kMainnetCheckpoint[i].time), kFixture[i].time) << i;
+        EXPECT_EQ(kMainnetCheckpoint[i].bits, kFixture[i].bits) << i;
+    }
+    const auto samples = c2pool::dgb::mainnet_checkpoint_samples();
+    ASSERT_EQ(samples.size(), kN);
+    EXPECT_TRUE(samples[0].prev_hash ==
+                c2pool::dgb::checkpoint_hash("4278950e90d1a8b6c91718680c3180457c1b759273633e60818e2a083e71f2d6"));
+    for (std::size_t i = 0; i < kN; ++i) {
+        EXPECT_FALSE(samples[i].block_hash.is_zero()) << i;
+        if (i > 0)
+            EXPECT_TRUE(samples[i].prev_hash == samples[i - 1].block_hash) << i;
+    }
+    EXPECT_TRUE(samples.back().block_hash ==
+                c2pool::dgb::checkpoint_hash("14c9d52bab160d1ff2c51bb9841634fb0182f6ce8084325ea356285e70605965"));
+    // The id's byte order: the display hex's last byte is the id's first.
+    EXPECT_EQ(samples.back().block_hash.limb[0] & 0xffu, 0x65u);
+    EXPECT_EQ(samples.back().block_hash.limb[3] >> 56, 0x14u);
+    EXPECT_TRUE(c2pool::dgb::checkpoint_hash("zz").is_zero());
+}
+
+// The V4 golden through the seeded chain: for every fixture block with a
+// full window below it, a chain seeded with the headers before it gives the
+// block's own nBits for its algo (89/89).
+TEST(DgbCheckpoint, TheV4GoldenThroughTheSeededChain)
+{
+    const auto samples = c2pool::dgb::mainnet_checkpoint_samples();
+    int checked = 0;
+    for (std::size_t i = kMinWindow; i < kN; ++i) {
+        c2pool::dgb::HeaderChain hc;
+        ASSERT_TRUE(hc.seed_trusted(std::vector<c2pool::dgb::HeaderSample>(samples.begin(), samples.begin() + i),
+                                    24'155'880u));
+        EXPECT_EQ(hc.next_bits(dgb_block_algo(samples[i].n_version)), std::optional<uint32_t>(samples[i].n_bits))
+            << kFixture[i].height;
+        ++checked;
+    }
+    EXPECT_EQ(checked, 89);
+}
+
+// The chain on the checkpoint: its tip the checkpoint, every rule on the
+// first synced header (a full V4 window and median): its nBits must be the
+// V4 next bits (others refused), its time above the median, a GROESTL or
+// unknown header refused (bad-algo); credited the multi-algo proof.
+TEST(DgbCheckpoint, TheFirstSyncedHeaderIsFullyChecked)
+{
+    using c2pool::dgb::HeaderChain;
+    using c2pool::dgb::HeaderSample;
+    using c2pool::dgb::IngestResult;
+    HeaderChain hc;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(hc));
+    EXPECT_EQ(hc.tip_height(), std::optional<uint32_t>(24'156'029u));
+    EXPECT_EQ(hc.trusted_height(), std::optional<uint32_t>(24'156'029u));
+    EXPECT_EQ(hc.next_block_height(), 24'156'030u);
+    ASSERT_TRUE(hc.tip_hash().has_value());
+    EXPECT_TRUE(*hc.tip_hash() ==
+                c2pool::dgb::checkpoint_hash("14c9d52bab160d1ff2c51bb9841634fb0182f6ce8084325ea356285e70605965"));
+    EXPECT_FALSE(hc.seed_trusted(c2pool::dgb::mainnet_checkpoint_samples(), 1u)) << "only an empty chain";
+    for (const dgb::coin::DgbAlgo a : c2pool::dgb::kActiveAlgos)
+        EXPECT_TRUE(hc.next_bits(a).has_value()) << static_cast<int>(a);
+
+    const auto bits = hc.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const auto next = [&](int32_t version, uint32_t nbits, int64_t t) {
+        HeaderSample s;
+        s.n_version = version;
+        s.n_time = t;
+        s.n_bits = nbits;
+        s.target = compact_to_target(nbits);
+        s.prev_hash = *hc.tip_hash();
+        s.block_hash = compact_to_target(0x1d00ffffu);   // any id
+        return s;
+    };
+    const int64_t mtp = hc.median_time_past();
+    const int32_t scrypt = 0x20000002;   // BIP9 top bits | ALGO_SCRYPT
+    EXPECT_EQ(hc.validate_and_append(next(scrypt, *bits + 1, mtp + 30)), IngestResult::REJECTED) << "bad-diffbits";
+    EXPECT_EQ(hc.validate_and_append(next(scrypt, *bits, mtp)), IngestResult::REJECTED) << "time-too-old";
+    EXPECT_EQ(hc.validate_and_append(next(0x20000402, 0x1b0404cbu, mtp + 30)), IngestResult::REJECTED)
+        << "GROESTL after 23,808,000: bad-algo";
+    EXPECT_EQ(hc.validate_and_append(next(0x20000a02, *bits, mtp + 30)), IngestResult::REJECTED) << "unknown algo";
+    EXPECT_EQ(hc.size(), kN);
+    const HeaderSample ok = next(scrypt, *bits, mtp + 30);
+    const auto proof = hc.credit_on(kN - 1, {}, ok);
+    EXPECT_EQ(hc.validate_and_append(ok), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_EQ(hc.bits_unchecked(), 0u);
+    EXPECT_TRUE(hc.work_after(kN - 1) == proof);
+    EXPECT_FALSE(proof == c2pool::dgb::header_work(ok.target)) << "the multi-algo proof, not its own target's work";
 }

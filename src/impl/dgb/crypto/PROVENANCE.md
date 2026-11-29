@@ -16,7 +16,10 @@ path `src/crypto/`. Each keeps its original license header:
 
 They are not edited; c2pool's code is `dgb_pow.hpp` / `dgb_pow.cpp`, which
 follow DigiByte's `src/crypto/hashgroestl.h`, `hashskein.h`, `hashqubit.h`, `hashodo.h` and
-`src/primitives/block.cpp` (GetPoWAlgoHash, OdoKey). `dgb_pow` is DGB's own
+`src/primitives/block.cpp` (GetPoWAlgoHash, OdoKey). The DGB header rules are
+pinned to DigiByte Core v9.26.7 (commit d7265fb05e26e1e799876bcd526225e4826c3ba8,
+2026-10-05), the current release; its `src/primitives/block.cpp` is the
+v8.26.2 one but for the copyright line. `dgb_pow` is DGB's own
 copy (not `dash_x11`): each coin keeps its consensus code.
 
 sha256sum of the copies (equal to upstream at the commit above):

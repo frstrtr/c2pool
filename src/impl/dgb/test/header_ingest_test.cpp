@@ -192,3 +192,24 @@ TEST(HeaderIngest, RejectedHeaderIsNotAppended)
     EXPECT_FALSE(chain.tip_height().has_value());
     EXPECT_FALSE(chain.tip_hash().has_value());
 }
+// 5. A headers message of more than 2000 (DigiByte Core MAX_HEADERS_RESULTS)
+//    is ignored whole; one of 2000 is ingested.
+TEST(HeaderIngest, AMessageOfMoreThan2000HeadersIsIgnored)
+{
+    const BlockHeaderType h = satisfiable_scrypt_header(0, 1231006505u);
+    {
+        HeaderChain chain;
+        dgb::interfaces::Node node;
+        auto sub = wire_header_ingest(node, chain);
+        node.new_headers.happened(std::vector<BlockHeaderType>(2001, h));
+        EXPECT_FALSE(chain.tip_height().has_value());
+    }
+    {
+        HeaderChain chain;
+        dgb::interfaces::Node node;
+        auto sub = wire_header_ingest(node, chain);
+        node.new_headers.happened(std::vector<BlockHeaderType>(2000, h));   // the first appended, the rest known
+        EXPECT_EQ(chain.size(), 1u);
+    }
+    EXPECT_EQ(c2pool::dgb::kMaxHeadersPerMessage, 2000u);
+}

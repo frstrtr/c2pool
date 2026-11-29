@@ -114,3 +114,30 @@ TEST(DgbMainWiring, TrackerReadsFromCallbacksAreGuarded)
     ASSERT_NE(hr, std::string::npos);
     EXPECT_EQ(s.substr(hr, s.find("});", hr) - hr).find("p2p_node.tracker()"), std::string::npos);
 }
+
+// The header chain's rules per network: dgb_header_policy (its values are
+// pinned in HeaderChainValidate.TheNetworkPolicies), the mainnet checkpoint
+// before the ingest is wired, the network's Odo interval.
+TEST(DgbMainWiring, TheHeaderChainRulesAreBound)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto net = s.find("const c2pool::dgb::DgbNetwork dgb_net = regtest ? c2pool::dgb::DgbNetwork::REGTEST");
+    ASSERT_NE(net, std::string::npos);
+    EXPECT_NE(s.find(": testnet ? c2pool::dgb::DgbNetwork::TESTNET", net), std::string::npos);
+    const auto policy = s.find("header_chain.set_policy(c2pool::dgb::dgb_header_policy(dgb_net));");
+    const auto seed = s.find(
+        "dgb_net == c2pool::dgb::DgbNetwork::MAINNET && !c2pool::dgb::seed_mainnet_checkpoint(header_chain)");
+    const auto odo = s.find("header_opts.odo_interval = c2pool::dgb::dgb_odo_interval(dgb_net);");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(policy, std::string::npos) << "the header chain runs the default policy";
+    ASSERT_NE(seed, std::string::npos) << "the mainnet chain starts at genesis";
+    ASSERT_NE(odo, std::string::npos);
+    ASSERT_NE(ingest, std::string::npos);
+    EXPECT_LT(net, policy);
+    EXPECT_LT(policy, seed);
+    EXPECT_LT(seed, ingest) << "headers ingested before the checkpoint is seeded";
+    EXPECT_LT(odo, ingest);
+    EXPECT_EQ(s.find("header_chain.set_policy(", policy + 1), std::string::npos) << "a second policy";
+    EXPECT_EQ(s.find("policy.all_algos_from_height"), std::string::npos);
+}

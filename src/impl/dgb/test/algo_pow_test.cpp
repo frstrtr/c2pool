@@ -189,3 +189,31 @@ TEST(DgbAlgoPow, ARealGroestlHeaderMeetsItsBits)
     EXPECT_FALSE(meets(*dgb::coin::algo_pow_hash(h.data(), DgbAlgo::GROESTL, dgb::coin::kOdoShapechangeTestnet),
                        le32(h, 72)));
 }
+
+// The Odo key at the interval's edge: nTime == -1 (mod interval) is keyed by
+// the interval it ends, nTime == 0 (mod interval) by the next; the header's
+// digest uses its own nTime's key.
+TEST(DgbAlgoPow, TheOdoKeyAtTheIntervalBoundary)
+{
+    constexpr uint32_t I = dgb::coin::kOdoShapechangeMainnet;
+    constexpr uint32_t edge = 1781568000u;   // a multiple of 864000
+    static_assert(edge % I == 0);
+    EXPECT_EQ(dgb::coin::odo_key(edge - 1, I), edge - I);
+    EXPECT_EQ(dgb::coin::odo_key(edge, I), edge);
+    EXPECT_EQ(dgb::coin::odo_key(edge + I - 1, I), edge);
+    EXPECT_EQ(dgb::coin::odo_key(86400u * 7 - 1, dgb::coin::kOdoShapechangeTestnet), 86400u * 6);
+
+    auto h = unhex(dgb_test::kTestnetGroestl);
+    ASSERT_EQ(h.size(), 80u);
+    h[1] = 0x0e;   // nVersion's algo bits: ODO
+    for (const uint32_t t : {edge - 1, edge}) {
+        for (int b = 0; b < 4; ++b)
+            h[68 + b] = static_cast<unsigned char>((t >> (8 * b)) & 0xffu);
+        ASSERT_EQ(le32(h, 68), t);
+        ASSERT_EQ(dgb::coin::dgb_block_algo(static_cast<int32_t>(le32(h, 0))), DgbAlgo::ODO);
+        const auto d = dgb::coin::algo_pow_hash(h.data(), DgbAlgo::ODO, I);
+        ASSERT_TRUE(d.has_value());
+        EXPECT_EQ(*d, dgb::coin::odo_pow(h.data(), 80, dgb::coin::odo_key(t, I))) << t;
+        EXPECT_NE(*d, dgb::coin::odo_pow(h.data(), 80, t == edge ? edge - I : edge)) << t;
+    }
+}

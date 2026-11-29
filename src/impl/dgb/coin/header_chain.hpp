@@ -3,28 +3,35 @@
 // DGB header-chain validation. Mirrors src/impl/btc/coin/header_chain.hpp,
 // shares the Scrypt PoW path with src/impl/ltc (identical Scrypt to LTC).
 //
-// >>> EVERY ALGO VALIDATED (DigiByte Core's header checks, HeaderPolicy) <<<
+// >>> EVERY ALGO VALIDATED (DigiByte Core v9.26.7's header checks, HeaderPolicy) <<<
 // DGB is a 5-algo chain (SHA256d, Scrypt, Skein, Qubit, Odocrypt; GROESTL
 // inactive since the Odo fork). The chain validates every active algo:
+//   - bad-algo: from the network's algo-lock height (mainnet 23,808,000,
+//     nGroestlDeactivationHeight; regtest 0) a header of an unknown algo or
+//     of one not active at its height (IsAlgoActive: GROESTL after the Odo
+//     fork) is refused;
 //   - its PoW digest (make_header_sample: dgb_pow's GetPoWAlgoHash, the Odo
 //     key from the network's shapechange interval) meets its nBits, a target
 //     at most pow_limit (CheckProofOfWork);
 //   - its nTime is above the median of the 11 before it (time-too-old);
 //   - once the MultiShield V4 window below it is full, its nBits are the V4
 //     next bits for its algo (bad-diffbits; mainnet: HeaderPolicy::v4_bits);
-//   - GROESTL is validated too (consensus takes a valid one after the Odo
-//     fork; it is only out of the work's active set); unknown algo bits are
-//     refused, that header only.
+//   - below the algo-lock height GROESTL is validated too (consensus took a
+//     valid one after the Odo fork; mainnet has them at 23,751,096..
+//     23,807,999); unknown algo bits are refused, that header only.
 // Every header is credited the multi-algo work DigiByte Core's chain
 // selection sums (GetBlockProof, multialgo_block_proof: the geometric mean
 // of the five algos' next targets after its parent); the tip follows the
 // branch with the most of it, a fork's headers credited in the fork's own
-// context (credit_on). While the V4 window below a parent is short (after a
-// checkpoint start) a header is credited its own target's work. Limits
-// (HeaderPolicy): these rules start at the network's Odo activation (below
-// it, the Scrypt-only rules); on testnet and regtest a header is credited
-// its own target's work and the nBits check is off (their V4 rules are not
-// ported): the testnet multi-algo credit is not Core-exact.
+// context (credit_on). While the V4 window below a parent is short a header
+// is credited its own target's work. The mainnet chain starts on a trusted
+// checkpoint (dgb_checkpoint.hpp, seed_trusted): the window is full from its
+// first synced header and a fork from below the checkpoint is refused.
+// Limits (HeaderPolicy): these rules start at the network's Odo activation
+// (below it, the Scrypt-only rules; testnet and regtest sync from genesis);
+// on testnet and regtest a header is credited its own target's work and the
+// nBits check is off (their V4 rules are not ported): the testnet
+// multi-algo credit is not Core-exact.
 //
 // HeaderPolicy{all_algos=false} keeps the earlier Scrypt-only chain, which
 // synthetic test chains use: Scrypt headers validated and credited, the
@@ -126,18 +133,84 @@ enum class IngestResult {
 ///    genesis passes the GROESTL era.
 inline constexpr uint32_t kDgbMainnetOdoHeight = 9'112'320;   // chainparams.cpp OdoHeight (mainnet)
 inline constexpr uint32_t kDgbTestnetOdoHeight = 600;         // testnet / regtest OdoHeight
+/// The mainnet algo-lock height (v9.26.7 chainparams.cpp:139
+/// nGroestlDeactivationHeight; ALGOLOCK, buried at 23,869,440, is the same
+/// rule later).
+inline constexpr uint32_t kDgbMainnetAlgoLockHeight = 23'808'000;
+inline constexpr uint32_t kDgbNoAlgoLock = std::numeric_limits<uint32_t>::max();
 ///  - multi_algo_credit: credit the multi-algo work (mainnet); off, a
 ///    header's own target's work. Testnet's V4 (its max timespan and
 ///    min-difficulty rule) and regtest's fixed difficulty are not ported,
 ///    so their multi-algo credit would not be Core's: they run with it off
 ///    (the testnet multi-algo credit is not Core-exact; the nBits gate is
 ///    off there too).
+///  - algo_lock_from_height: from it a header of an unknown algo or of one
+///    not active at its height is refused (v9.26.7 ContextualCheckBlockHeader
+///    "bad-algo": ALGOLOCK active or nHeight >= nGroestlDeactivationHeight);
+///    the active set follows IsAlgoActive's heights (multi_algo_change,
+///    algo_swap_change, odo_height: multiAlgoDiffChangeTarget,
+///    algoSwapChangeTarget, OdoHeight).
 struct HeaderPolicy {
     bool all_algos = true;
     bool v4_bits = true;
     uint32_t all_algos_from_height = kDgbMainnetOdoHeight;
     bool multi_algo_credit = true;
+    uint32_t algo_lock_from_height = kDgbMainnetAlgoLockHeight;
+    uint32_t multi_algo_change = 145'000;
+    uint32_t algo_swap_change = 9'100'000;
+    uint32_t odo_height = kDgbMainnetOdoHeight;
 };
+
+/// Whether `algo` is active for a block at `height` (DigiByte Core v9.26.7
+/// validation.cpp:2476 IsAlgoActive(pprev), pprev at height - 1): Scrypt
+/// only while pprev is below multiAlgoDiffChangeTarget; SHA256D, Scrypt,
+/// Groestl, Skein, Qubit while pprev is below algoSwapChangeTarget or the
+/// block below OdoHeight; then SHA256D, Scrypt, Skein, Qubit, Odo.
+inline bool dgb_algo_active(const HeaderPolicy& p, uint32_t height, DgbAlgo algo)
+{
+    if (height == 0)
+        return algo == DgbAlgo::SCRYPT;   // no pprev
+    const uint32_t prev = height - 1;
+    if (prev < p.multi_algo_change)
+        return algo == DgbAlgo::SCRYPT;
+    const bool known = algo == DgbAlgo::SHA256D || algo == DgbAlgo::SCRYPT || algo == DgbAlgo::SKEIN ||
+                       algo == DgbAlgo::QUBIT;
+    if (prev < p.algo_swap_change || height < p.odo_height)
+        return known || algo == DgbAlgo::GROESTL;
+    return known || algo == DgbAlgo::ODO;
+}
+
+/// The networks the header chain runs on.
+enum class DgbNetwork { MAINNET, TESTNET, REGTEST };
+
+/// The live header chain's policy for a network (main_dgb):
+///  - mainnet: DigiByte Core v9.26.7's rules (the defaults);
+///  - testnet: the testnet c2pool connects to (genesis 308ea071, v8's
+///    params: Odo 600, algoSwapChangeTarget 20,000, no algo lock; v9's
+///    testnet is a different chain): all algos from 600, the nBits check
+///    and the multi-algo credit off;
+///  - regtest: v9's (Odo 600, algoSwapChangeTarget 600,
+///    multiAlgoDiffChangeTarget 100, the algo lock from 0), the nBits check
+///    and the multi-algo credit off.
+inline HeaderPolicy dgb_header_policy(DgbNetwork net)
+{
+    HeaderPolicy p;
+    if (net == DgbNetwork::MAINNET)
+        return p;
+    p.v4_bits = false;
+    p.multi_algo_credit = false;
+    p.all_algos_from_height = kDgbTestnetOdoHeight;
+    p.odo_height = kDgbTestnetOdoHeight;
+    p.multi_algo_change = 100;
+    if (net == DgbNetwork::TESTNET) {
+        p.algo_swap_change = 20'000;
+        p.algo_lock_from_height = kDgbNoAlgoLock;
+    } else {
+        p.algo_swap_change = 600;
+        p.algo_lock_from_height = 0;
+    }
+    return p;
+}
 
 // Inputs of the Scrypt-only DigiShield window helper (test scaffolding, see
 // the DIGISHIELD / MULTISHIELD note above): assembled over Scrypt ancestors
@@ -487,9 +560,21 @@ public:
     /// next height on the tip).
     HeaderDisposition disposition(int32_t n_version, std::optional<uint32_t> height = std::nullopt) const
     {
-        return all_algos_at(height ? *height : next_block_height())
-                   ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
-                   : dgb_header_disposition(n_version);
+        const uint32_t at = height ? *height : next_block_height();
+        if (algo_locked(n_version, at))
+            return HeaderDisposition::REJECT;
+        return all_algos_at(at) ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
+                                : dgb_header_disposition(n_version);
+    }
+
+    /// "bad-algo" (v9.26.7 ContextualCheckBlockHeader): from the policy's
+    /// algo-lock height, an unknown algo or one not active at `height`.
+    bool algo_locked(int32_t n_version, uint32_t height) const
+    {
+        if (height < m_policy.algo_lock_from_height)
+            return false;
+        const DgbAlgo algo = ::dgb::coin::dgb_block_algo(n_version);
+        return algo == DgbAlgo::UNKNOWN || !dgb_algo_active(m_policy, height, algo);
     }
 
     /// The context-free checks (CheckProofOfWork): a validated disposition,
@@ -618,6 +703,38 @@ public:
     // while the chain is still empty (a checkpoint fast-start); a no-op call
     // order otherwise would silently mis-number live headers.
     void set_base_height(uint32_t h) { m_base_height = h; }
+
+    // Starts an empty chain on trusted headers (a hard-coded checkpoint, as
+    // DigiByte Core's checkpoints; dgb_checkpoint.hpp), oldest first, the
+    // first at `first_height`: appended unchecked, each its own target's
+    // work, each linked to the one before. A fork from below the last of
+    // them is refused (fork_allowed_from). False, nothing changed, for a
+    // non-empty chain, no headers or a broken link.
+    bool seed_trusted(const std::vector<HeaderSample>& headers, uint32_t first_height)
+    {
+        if (!m_chain.empty() || headers.empty())
+            return false;
+        for (std::size_t i = 0; i < headers.size(); ++i)
+            if (headers[i].block_hash.is_zero() || (i > 0 && !(headers[i].prev_hash == headers[i - 1].block_hash)))
+                return false;
+        m_base_height = first_height;
+        for (const auto& h : headers)
+            push_header(h, header_work(h.target));
+        m_trusted_height = first_height + static_cast<uint32_t>(headers.size() - 1);
+        trim_to_window();
+        return true;
+    }
+
+    // The height of the last trusted header (seed_trusted), if any.
+    std::optional<uint32_t> trusted_height() const { return m_trusted_height; }
+
+    // Whether a fork may branch off the header at position `parent_index`:
+    // not from below the last trusted header (DigiByte Core
+    // "bad-fork-prior-to-checkpoint").
+    bool fork_allowed_from(std::size_t parent_index) const
+    {
+        return !m_trusted_height || uint64_t(m_base_height) + parent_index >= *m_trusted_height;
+    }
 
     // Absolute height of the newest header, or nullopt for an empty chain.
     std::optional<uint32_t> tip_height() const
@@ -882,6 +999,7 @@ private:
     HeaderPolicy              m_policy{};           // what is validated (defaults: DigiByte Core's)
     uint64_t                  m_bits_unchecked = 0; // headers accepted while the V4 window filled
     uint32_t                  m_base_height = 0;   // abs height of m_chain[0]
+    std::optional<uint32_t>   m_trusted_height;    // the last trusted header's height (seed_trusted)
     std::size_t               m_retarget_window = 0; // Scrypt window depth
     // Bounded rolling window, oldest .. newest (front == m_base_height). A
     // std::deque gives O(1) pop_front() for eviction (trim_to_window); every

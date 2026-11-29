@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
-// DGB proof-of-work hashes of the five active algos, as DigiByte Core v8.26.2
-// computes them (src/primitives/block.cpp CBlockHeader::GetPoWAlgoHash):
+// DGB proof-of-work hashes of every algo, as DigiByte Core v9.26.7 computes
+// them (src/primitives/block.cpp CBlockHeader::GetPoWAlgoHash, as in v8.26.2):
 //   SHA256D : the block id, SHA256(SHA256(header));
 //   SCRYPT  : scrypt_1024_1_1_256(header);
 //   GROESTL : SHA256(Groestl-512(header))                  (crypto/hashgroestl.h);

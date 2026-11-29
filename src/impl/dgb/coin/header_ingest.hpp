@@ -23,7 +23,9 @@
 // replaces (HeaderChain::header_credit: 2^256/(target+1) for a Scrypt header
 // that meets its target within pow_limit, 0 for any other), with the chain
 // restored on a rejection; a zero or unretained parent is dropped; an empty
-// chain takes only the header on genesis.
+// chain takes only the header on genesis. A fork from below the chain's
+// trusted checkpoint is refused, and a headers message of more than 2000 is
+// ignored (DigiByte Core MAX_HEADERS_RESULTS).
 //
 // CONSENSUS DISCIPLINE: beyond the linkage this connector adds NO policy. Disposition
 // (VALIDATED_SCRYPT / ACCEPTED_CONTINUITY / REJECTED), the Scrypt-only PoW gate
@@ -72,6 +74,10 @@ enum class LinkResult {
 // tip). At most kMaxForkHeaders headers: one less than the retained window,
 // so a switch never evicts its own fork point.
 inline constexpr std::size_t kMaxForkHeaders = HeaderChain::HEADER_WINDOW_CAP - 1;
+
+// The most headers one message may carry (DigiByte Core MAX_HEADERS_RESULTS;
+// a larger one is a protocol violation there): a larger batch is ignored.
+inline constexpr std::size_t kMaxHeadersPerMessage = 2000;
 struct ForkBuffer {
     u256 parent = 0;
     std::vector<HeaderSample> headers;
@@ -83,6 +89,8 @@ struct ForkBuffer {
 //     at height 1;
 //   - the tip's child is appended (validate_and_append);
 //   - a zero parent on a non-empty chain is refused (UNCONNECTED);
+//   - a fork from below the chain's trusted checkpoint is refused
+//     (REJECTED; Core "bad-fork-prior-to-checkpoint");
 //   - a header onto any retained header starts or extends a fork branch,
 //     kept aside until that branch carries strictly more Scrypt work
 //     (HeaderChain::header_credit) than the branch above its fork point;
@@ -121,6 +129,8 @@ inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const Head
         fork.headers.push_back(s);
         fork.work = saturating_add(fork.work, credit);
     } else if (const auto pp = chain.find_index(s.prev_hash)) {
+        if (!chain.fork_allowed_from(*pp))
+            return LinkResult::REJECTED;
         fork.parent = s.prev_hash;
         fork.headers.assign(1, s);
         fork.work = chain.credit_on(*pp, {}, s);
@@ -191,6 +201,13 @@ inline std::vector<uint256> getheaders_locator(const HeaderChain& chain, const u
 // does), the tip height published after each batch (for other threads), the
 // depth of a tip switch, and the fork buffer (shared with the locator; one
 // is made when none is given).
+// The network's nOdoShapechangeInterval: mainnet and regtest 10 days,
+// testnet 1 day (chainparams.cpp).
+inline uint32_t dgb_odo_interval(DgbNetwork net)
+{
+    return net == DgbNetwork::TESTNET ? ::dgb::coin::kOdoShapechangeTestnet : ::dgb::coin::kOdoShapechangeMainnet;
+}
+
 struct HeaderIngestOptions {
     u256 genesis = 0;
     // The network's nOdoShapechangeInterval (mainnet 10 days, testnet 1 day).
@@ -212,6 +229,11 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
     return node.new_headers.subscribe(
         [&chain, fork, opts, fill_logged](const std::vector<::dgb::coin::BlockHeaderType>& headers)
         {
+            if (headers.size() > kMaxHeadersPerMessage) {
+                LOG_WARNING << "[DGB-HEADERS] a headers message of " << headers.size() << " (more than "
+                            << kMaxHeadersPerMessage << "): ignored";
+                return;
+            }
             const uint64_t unchecked_before = chain.bits_unchecked();
             std::size_t reorged = 0, unconnected = 0, buffered = 0, deepest = 0;
             for (const auto& h : headers) {
@@ -236,8 +258,16 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                         continue;
                     }
                 }
+                // A non-Scrypt header's own PoW digest only where the chain
+                // could place it under the all-algos rules: no header is
+                // placed more than the window above the tip.
+                const HeaderPolicy& pol = chain.policy();
+                const bool algo_digest = pol.all_algos && uint64_t(chain.next_block_height()) +
+                                                              HeaderChain::HEADER_WINDOW_CAP >=
+                                                          pol.all_algos_from_height;
                 std::size_t depth = 0;
-                switch (ingest_linked(chain, *fork, make_header_sample(h, opts.odo_interval), opts.genesis, &depth)) {
+                switch (ingest_linked(chain, *fork, make_header_sample(h, opts.odo_interval, algo_digest), opts.genesis,
+                                      &depth)) {
                 case LinkResult::REORGED: ++reorged; deepest = std::max(deepest, depth); break;
                 case LinkResult::BUFFERED: ++buffered; break;
                 case LinkResult::UNCONNECTED: ++unconnected; break;

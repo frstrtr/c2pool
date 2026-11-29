@@ -18,6 +18,7 @@
 // ---------------------------------------------------------------------------
 
 #include <impl/dgb/coin/block.hpp>
+#include <impl/dgb/coin/dgb_checkpoint.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
 #include <impl/dgb/coin/header_ingest.hpp>
 #include <impl/dgb/coin/header_sample_build.hpp>
@@ -646,4 +647,37 @@ TEST(DgbHeaderLinkAllAlgos, ABranchOfAnyAlgoWithMoreWorkIsFollowed)
     EXPECT_TRUE(*chain.tip_hash() == prev);
     EXPECT_TRUE(tail_work < chain.work_after(*chain.find_index(a[69].block_hash)))
         << "the branch the tip follows has no more work";
+}
+
+// On the mainnet checkpoint: a fork from below its last header is refused
+// (DigiByte Core "bad-fork-prior-to-checkpoint"), the chain unchanged; the
+// checkpoint's child is appended; a fork from the checkpoint itself is
+// allowed (kept aside).
+TEST(DgbHeaderLinkCheckpoint, AForkFromBelowTheCheckpointIsRefused)
+{
+    HeaderChain chain;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(chain));
+    const auto cp = c2pool::dgb::mainnet_checkpoint_samples();
+    c2pool::dgb::ForkBuffer fork;
+    const auto bits = chain.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const auto child = [&](uint64_t id, const c2pool::dgb::u256& prev, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = *bits;
+        s.target = dgb::coin::compact_to_target(*bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    const int64_t t = chain.median_time_past() + 30;
+    EXPECT_EQ(ingest_linked(chain, fork, child(1, cp[cp.size() - 2].block_hash, t)), LinkResult::REJECTED);
+    EXPECT_EQ(ingest_linked(chain, fork, child(2, cp[0].block_hash, t)), LinkResult::REJECTED);
+    EXPECT_TRUE(fork.headers.empty());
+    EXPECT_EQ(chain.size(), cp.size());
+    EXPECT_EQ(ingest_linked(chain, fork, child(3, cp.back().block_hash, t)), LinkResult::APPENDED);
+    EXPECT_EQ(chain.tip_height(), std::optional<uint32_t>(24'156'030u));
+    EXPECT_EQ(ingest_linked(chain, fork, child(4, cp.back().block_hash, t + 1)), LinkResult::BUFFERED);
+    EXPECT_EQ(fork.headers.size(), 1u);
 }

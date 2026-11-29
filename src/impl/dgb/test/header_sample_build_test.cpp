@@ -146,6 +146,17 @@ TEST(MakeHeaderSample, NonScryptHeaderPowHashIsItsAlgosDigest)
     HeaderSample u = make_header_sample(h);
     for (auto l : u.pow_hash.limb)
         EXPECT_EQ(l, ~uint64_t(0));
+    // The digest skipped (the ingest, below the all-algos rules): the maximum
+    // for a non-Scrypt header; a Scrypt header's is computed regardless.
+    h.m_version = ::dgb::coin::DGB_BLOCK_VERSION_GROESTL;
+    HeaderSample skipped = make_header_sample(h, ::dgb::coin::kOdoShapechangeMainnet, false);
+    for (auto l : skipped.pow_hash.limb)
+        EXPECT_EQ(l, ~uint64_t(0));
+    EXPECT_TRUE(skipped.block_hash == g.block_hash);
+    h.m_version = 2;   // Scrypt
+    HeaderSample sc = make_header_sample(h, ::dgb::coin::kOdoShapechangeMainnet, false);
+    EXPECT_TRUE(sc.pow_hash == make_header_sample(h).pow_hash);
+    EXPECT_FALSE(sc.pow_hash.limb[3] == ~uint64_t(0));
 }
 
 } // namespace

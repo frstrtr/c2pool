@@ -1082,3 +1082,157 @@ TEST(HeaderChainValidate, AnAlgoAbsentFromAWindowAboveTheOdoActivation)
         ASSERT_NE(from_odo.validate_and_append(sample(no_odo[i % 4], 0x1b0404cb)), IngestResult::REJECTED) << i;
     EXPECT_EQ(from_odo.next_bits(dgb::coin::DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu));
 }
+
+// ── DigiByte Core v9.26.7 bad-algo (ContextualCheckBlockHeader) ─────────────
+// The active-algo set by height (IsAlgoActive(pprev), validation.cpp:2476),
+// mainnet and regtest: Scrypt only through multiAlgoDiffChangeTarget, then
+// with GROESTL, then with ODO from the Odo switch.
+TEST(HeaderChainValidate, TheActiveAlgosFollowIsAlgoActive)
+{
+    using dgb::coin::DgbAlgo;
+    const HeaderPolicy main = dgb_header_policy(DgbNetwork::MAINNET);
+    EXPECT_TRUE(dgb_algo_active(main, 145'000u, DgbAlgo::SCRYPT));
+    EXPECT_FALSE(dgb_algo_active(main, 145'000u, DgbAlgo::SHA256D));
+    EXPECT_TRUE(dgb_algo_active(main, 145'001u, DgbAlgo::SHA256D));
+    EXPECT_TRUE(dgb_algo_active(main, 9'112'319u, DgbAlgo::GROESTL));
+    EXPECT_FALSE(dgb_algo_active(main, 9'112'319u, DgbAlgo::ODO));
+    EXPECT_FALSE(dgb_algo_active(main, 9'112'320u, DgbAlgo::GROESTL));
+    EXPECT_TRUE(dgb_algo_active(main, 9'112'320u, DgbAlgo::ODO));
+    for (const DgbAlgo a : {DgbAlgo::SHA256D, DgbAlgo::SCRYPT, DgbAlgo::SKEIN, DgbAlgo::QUBIT})
+        EXPECT_TRUE(dgb_algo_active(main, 24'000'000u, a)) << static_cast<int>(a);
+    EXPECT_FALSE(dgb_algo_active(main, 24'000'000u, DgbAlgo::UNKNOWN));
+    // Regtest: algoSwapChangeTarget 600 (pprev >= 600), OdoHeight 600.
+    const HeaderPolicy reg = dgb_header_policy(DgbNetwork::REGTEST);
+    EXPECT_FALSE(dgb_algo_active(reg, 100u, DgbAlgo::SHA256D));
+    EXPECT_TRUE(dgb_algo_active(reg, 101u, DgbAlgo::SHA256D));
+    EXPECT_TRUE(dgb_algo_active(reg, 600u, DgbAlgo::GROESTL));
+    EXPECT_FALSE(dgb_algo_active(reg, 600u, DgbAlgo::ODO));
+    EXPECT_FALSE(dgb_algo_active(reg, 601u, DgbAlgo::GROESTL));
+    EXPECT_TRUE(dgb_algo_active(reg, 601u, DgbAlgo::ODO));
+}
+
+// The live policies, as literals (main_dgb binds dgb_header_policy).
+TEST(HeaderChainValidate, TheNetworkPolicies)
+{
+    const HeaderPolicy m = dgb_header_policy(DgbNetwork::MAINNET);
+    EXPECT_TRUE(m.all_algos);
+    EXPECT_TRUE(m.v4_bits);
+    EXPECT_TRUE(m.multi_algo_credit);
+    EXPECT_EQ(m.all_algos_from_height, 9'112'320u);
+    EXPECT_EQ(m.algo_lock_from_height, 23'808'000u);
+    EXPECT_EQ(m.multi_algo_change, 145'000u);
+    EXPECT_EQ(m.algo_swap_change, 9'100'000u);
+    EXPECT_EQ(m.odo_height, 9'112'320u);
+    const HeaderPolicy t = dgb_header_policy(DgbNetwork::TESTNET);
+    EXPECT_TRUE(t.all_algos);
+    EXPECT_FALSE(t.v4_bits);
+    EXPECT_FALSE(t.multi_algo_credit);
+    EXPECT_EQ(t.all_algos_from_height, 600u);
+    EXPECT_EQ(t.algo_lock_from_height, std::numeric_limits<uint32_t>::max());
+    EXPECT_EQ(t.multi_algo_change, 100u);
+    EXPECT_EQ(t.algo_swap_change, 20'000u);
+    EXPECT_EQ(t.odo_height, 600u);
+    const HeaderPolicy r = dgb_header_policy(DgbNetwork::REGTEST);
+    EXPECT_FALSE(r.v4_bits);
+    EXPECT_FALSE(r.multi_algo_credit);
+    EXPECT_EQ(r.all_algos_from_height, 600u);
+    EXPECT_EQ(r.algo_lock_from_height, 0u);
+    EXPECT_EQ(r.multi_algo_change, 100u);
+    EXPECT_EQ(r.algo_swap_change, 600u);
+    EXPECT_EQ(r.odo_height, 600u);
+}
+
+// Mainnet GROESTL: validated below 23,808,000 (real ones at 23,751,096..
+// 23,807,999), refused from it (nGroestlDeactivationHeight); unknown bits
+// refused either side; the five active algos validated from it.
+TEST(HeaderChainValidate, GroestlIsRefusedFromTheAlgoLockHeight)
+{
+    using dgb::coin::HeaderDisposition;
+    const int32_t GROESTL = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_GROESTL;
+    const int32_t QUBIT = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_QUBIT;
+    const int32_t ODO = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_ODO;
+    HeaderChain hc;   // mainnet policy
+    EXPECT_EQ(hc.disposition(GROESTL, 23'751'096u), HeaderDisposition::VALIDATE_ALGO);
+    EXPECT_EQ(hc.disposition(GROESTL, 23'807'999u), HeaderDisposition::VALIDATE_ALGO);
+    EXPECT_EQ(hc.disposition(GROESTL, 23'808'000u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(UNKNOWN_ALGO, 23'807'999u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(UNKNOWN_ALGO, 23'808'000u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(SCRYPT, 23'808'000u), HeaderDisposition::VALIDATE_SCRYPT);
+    for (const int32_t v : {SHA256D, SKEIN, QUBIT, ODO})
+        EXPECT_EQ(hc.disposition(v, 23'808'000u), HeaderDisposition::VALIDATE_ALGO) << v;
+
+    // On the chain: a GROESTL header at 23,807,999 is validated (the V4
+    // window short: nBits unchecked); at 23,808,000 refused, the chain
+    // unchanged; a SHA256D one there validated.
+    hc.set_base_height(23'807'999u);
+    const auto sample = [](int32_t version, int64_t t) {
+        HeaderSample s;
+        s.n_version = version;
+        s.n_time = t;
+        s.n_bits = 0x1b0404cbu;
+        s.target = dgb::coin::compact_to_target(s.n_bits);
+        return s;
+    };
+    EXPECT_EQ(hc.validate_and_append(sample(GROESTL, 1'790'000'000)), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.next_block_height(), 23'808'000u);
+    EXPECT_EQ(hc.validate_and_append(sample(GROESTL, 1'790'000'015)), IngestResult::REJECTED);
+    EXPECT_EQ(hc.size(), 1u);
+    EXPECT_EQ(hc.validate_and_append(sample(SHA256D, 1'790'000'015)), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.size(), 2u);
+}
+
+// Regtest's lock runs from genesis (v9 nGroestlDeactivationHeight 0): a
+// non-Scrypt header through height 100 and the algo the Odo switch leaves
+// out are refused, under the Scrypt-only rules (below 600) too.
+TEST(HeaderChainValidate, TheRegtestAlgoLockRunsFromGenesis)
+{
+    using dgb::coin::HeaderDisposition;
+    const int32_t GROESTL = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_GROESTL;
+    const int32_t ODO = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_ODO;
+    HeaderChain hc;
+    hc.set_policy(dgb_header_policy(DgbNetwork::REGTEST));
+    EXPECT_EQ(hc.disposition(SHA256D, 100u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(SHA256D, 101u), HeaderDisposition::ACCEPT_BY_CONTINUITY);
+    EXPECT_EQ(hc.disposition(SCRYPT, 5u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(hc.disposition(ODO, 600u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(GROESTL, 600u), HeaderDisposition::VALIDATE_ALGO);
+    EXPECT_EQ(hc.disposition(GROESTL, 601u), HeaderDisposition::REJECT);
+    EXPECT_EQ(hc.disposition(ODO, 601u), HeaderDisposition::VALIDATE_ALGO);
+    // The testnet c2pool connects to has no lock.
+    HeaderChain tn;
+    tn.set_policy(dgb_header_policy(DgbNetwork::TESTNET));
+    EXPECT_EQ(tn.disposition(GROESTL, 30'000u), HeaderDisposition::VALIDATE_ALGO);
+}
+
+// time-too-old needs 11 retained headers on a chain without genesis (base
+// 1, the ingest's on genesis's child): fewer are not the real ancestors'
+// median. A chain holding genesis (base 0) checks every header.
+TEST(HeaderChainValidate, TheMedianTimeWithoutGenesisWaitsFor11)
+{
+    const auto sample = [](int64_t t) {
+        HeaderSample s;
+        s.n_version = SCRYPT;
+        s.n_time = t;
+        s.n_bits = 0x1e0fffffu;
+        s.target = dgb::coin::compact_to_target(s.n_bits);
+        return s;
+    };
+    for (const uint32_t base : {0u, 1u}) {
+        HeaderChain hc;
+        hc.set_base_height(base);
+        for (int64_t t : {1000, 1010, 1020})
+            ASSERT_NE(hc.validate_and_append(sample(t)), IngestResult::REJECTED) << base;
+        // 1005 <= the median (1010) of the three retained.
+        const IngestResult r = hc.validate_and_append(sample(1005));
+        if (base == 0)
+            EXPECT_EQ(r, IngestResult::REJECTED);
+        else
+            EXPECT_EQ(r, IngestResult::VALIDATED_SCRYPT);
+    }
+    // Base 1 with 11 retained: checked.
+    HeaderChain hc;
+    hc.set_base_height(1);
+    for (int i = 0; i < 11; ++i)
+        ASSERT_NE(hc.validate_and_append(sample(1000 + 10 * i)), IngestResult::REJECTED);
+    EXPECT_EQ(hc.validate_and_append(sample(1050)), IngestResult::REJECTED);
+}
