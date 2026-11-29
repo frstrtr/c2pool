@@ -38,6 +38,7 @@
 #include <boost/asio/io_context.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -150,7 +151,8 @@ struct BtcRig {
         ws->set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
                                const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t, bool,
                                const std::vector<uint256>&, const uint256&,
-                               const std::vector<unsigned char>&) {
+                               const std::vector<unsigned char>&,
+                               const btc::stratum::BTCWorkSource::MergedScripts&) {
             core::stratum::RefHashResult r;
             r.ref_hash.SetHex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff");
             return r;
@@ -278,3 +280,49 @@ TEST(NmcAuxBlock, FoundBlockOnBtcShareIsValidForNamecoin)
               nmc::coin::AuxPow::CheckResult::VALID);
     EXPECT_EQ(f.header.m_bits, kEasyBits);
 }
+
+// --regtest is Namecoin's own regtest (namecoin-core CRegTestParams), never
+// mainnet's params, genesis or seeds.
+TEST(NmcAuxBlock, RegtestParamsAreNamecoinRegtest)
+{
+    const auto p = nmc::coin::NMCChainParams::regtest();
+    EXPECT_EQ(nmc::coin::block_hash(nmc::coin::NMCChainParams::regtest_genesis_header()), p.genesis_hash);
+    EXPECT_EQ(p.genesis_hash.GetHex(), "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+    const std::array<unsigned char, 4> magic{{0xfa, 0xbf, 0xb5, 0xda}};
+    EXPECT_EQ(p.p2p_magic, magic);
+    EXPECT_EQ(p.pow_limit.GetCompact(), 0x207fffffu);
+    EXPECT_TRUE(p.no_retargeting);
+    EXPECT_TRUE(p.allow_min_difficulty);
+    EXPECT_TRUE(p.is_auxpow_active(0));
+    EXPECT_EQ(p.aux_chain_id, 1);
+    EXPECT_NE(p.genesis_hash, nmc::coin::NMCChainParams::mainnet().genesis_hash);
+}
+
+#ifdef BTC_MAIN_SRC
+#include <fstream>
+#include <sstream>
+
+// main_btc's NMC wiring: the regtest network, the payout rules and the
+// found-block record (structural: main() is not unit-testable).
+TEST(NmcAuxBlock, MainBtcWiresRegtestPayoutRulesAndFoundBlocks)
+{
+    std::ifstream f(BTC_MAIN_SRC);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    ASSERT_FALSE(src.empty());
+    EXPECT_NE(src.find("regtest ? nmc::coin::NMCChainParams::regtest()"), std::string::npos);
+    EXPECT_NE(src.find("nmc::coin::NMCChainParams::regtest_genesis_header()"), std::string::npos);
+    EXPECT_NE(src.find("if (!regtest) {\n                    broadcaster->peer_manager().set_dns_seeds("),
+              std::string::npos) << "regtest dials no mainnet/testnet seeds";
+    EXPECT_NE(src.find("set_pre_v36_parent_key_payouts(true)"), std::string::npos);
+    EXPECT_NE(src.find("auto_ratchet->mint_version_peek()"), std::string::npos);
+    EXPECT_NE(src.find("if (btc::pre_v36_parent_key_rule(share_version))"), std::string::npos);
+    EXPECT_NE(src.find("c2pool::merged::apply_p2sh_split(payouts_map, *split, donation_script)"),
+              std::string::npos);
+    EXPECT_NE(src.find("mm_manager->set_on_merged_block_found("), std::string::npos);
+    EXPECT_NE(src.find("mi->record_merged_found_block("), std::string::npos);
+    EXPECT_NE(src.find("mi->add_chain_verify_fn(\"NMC\""), std::string::npos);
+    EXPECT_NE(src.find("work_source->set_merged_submit_scope_fn("), std::string::npos);
+}
+#endif

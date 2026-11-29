@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,6 +119,13 @@ public:
     /// Returning an empty map means the share tracker isn't ready yet
     /// (cold start, no chain) — we then fall back to a single-output
     /// coinbase (full subsidy → miner) and skip the OP_RETURN.
+    /// The job's merged scripts (chain id -> the aux script the stratum session
+    /// resolved for its login), passed to both the ref and the mint so the
+    /// share's V36 merged_addresses match the OP_RETURN ref
+    /// (btc::merged_addr_entries keeps only named addresses). Empty on a
+    /// node-fee job (the owner's identity) and when merged mining is off.
+    using MergedScripts = std::vector<std::pair<uint32_t, std::vector<unsigned char>>>;
+
     using PplnsFn = std::function<std::map<std::vector<unsigned char>, double>(
         const uint256& best_share_hash,
         const uint256& block_target,
@@ -164,7 +172,8 @@ public:
         bool segwit_active,
         const std::vector<uint256>& txid_merkle_branches,
         const uint256& witness_root,
-        const std::vector<unsigned char>& frozen_merged_coinbase_info)>;
+        const std::vector<unsigned char>& frozen_merged_coinbase_info,
+        const MergedScripts& merged_scripts)>;
 
     /// Sharechain WRITE path. Called from mining_submit when a share's
     /// SHA256d PoW meets sharechain (not block) target. main_btc.cpp wires
@@ -189,7 +198,8 @@ public:
         const std::vector<unsigned char>& full_coinbase,
         const std::vector<uint8_t>&        header_80b,
         const core::stratum::JobSnapshot&  job,
-        const std::vector<unsigned char>& payout_script)>;
+        const std::vector<unsigned char>& payout_script,
+        const MergedScripts&              merged_scripts)>;
 
     BTCWorkSource(btc::coin::HeaderChain&       chain,
                   btc::coin::Mempool&           mempool,
@@ -350,6 +360,25 @@ public:
     /// merged chains, has_merged_chain() returns false.
     void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
 
+    /// What the stratum submit knows about an aux (NMC) solve that the
+    /// merged-mining manager does not: the found-block record's miner, share
+    /// and parent. main_btc wraps the submit in the MiningInterface's
+    /// MergedSubmitScope with it, so record_merged_found_block fills them.
+    struct MergedSubmitInfo {
+        std::string parent_hash;                  // the BTC block id (SHA256d of the header)
+        std::string parent_prev_hash;             // the job's previousblockhash
+        std::string miner;                        // the login
+        std::vector<unsigned char> miner_script;  // the minted share's payout
+        std::string share_hash;                   // empty: no share was minted
+    };
+    using MergedSubmitScopeFn =
+        std::function<void(const MergedSubmitInfo&, const std::function<void()>& submit)>;
+    void set_merged_submit_scope_fn(MergedSubmitScopeFn fn)
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        merged_submit_scope_fn_ = std::move(fn);
+    }
+
     /// Set the donation script (bytes of the c2pool donation
     /// scriptPubKey — typically a P2PKH or P2WPKH for the c2pool donation
     /// address). Used by build_connection_coinbase as the residual
@@ -393,6 +422,13 @@ public:
     }
 
 private:
+    /// The operator's P2SH rule, told once per payout script (work_source.cpp).
+    void warn_p2sh_aux_login(const std::vector<unsigned char>& payout_script,
+                             const MergedScripts& merged_addrs,
+                             int64_t share_version) const;
+    mutable std::mutex                              p2sh_warned_mutex_;
+    mutable std::set<std::vector<unsigned char>>    p2sh_warned_;
+
     /// Resolve the effective payout script for a job/share: the node owner's
     /// script with probability node_owner_fee_pct_%, else the miner's own
     /// script. Deterministic in its inputs so job build and submit agree.
@@ -439,6 +475,7 @@ private:
     PplnsFn                     pplns_fn_;
     RefHashFn                   ref_hash_fn_;
     CreateShareFn               create_share_fn_;
+    MergedSubmitScopeFn         merged_submit_scope_fn_;   // found NMC block record (main_btc)
     std::vector<unsigned char>  donation_script_;
     // Node-owner fee (p2pool -f/--fee). Guarded by callback_mutex_. Default off
     // (pct 0, empty script) => effective_payout_script always returns the miner.

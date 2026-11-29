@@ -725,6 +725,41 @@ struct NMCChainParams {
         g.m_nonce     = 0xa21ea192;  // 2719621522
         return g;
     }
+
+    /// NMC regtest params, from namecoin-core src/kernel/chainparams.cpp
+    /// CRegTestParams: powLimit 2^255-1, a one-day timespan with 10-minute
+    /// spacing, fPowAllowMinDifficultyBlocks and fPowNoRetargeting,
+    /// nAuxpowStartHeight 0, nAuxpowChainId 1, pchMessageStart fabfb5da, and
+    /// Bitcoin's regtest genesis (CreateTestnetGenesisBlock(1296688602, 2,
+    /// 0x207fffff, 1, 50 * COIN), hash 0f9188f1..2206).
+    static constexpr int64_t REGTEST_TARGET_TIMESPAN = 24 * 60 * 60;   // one day
+    static constexpr int64_t REGTEST_TARGET_SPACING  = 600;            // 10 minutes
+
+    static NMCChainParams regtest() {
+        NMCChainParams p;
+        p.target_timespan = REGTEST_TARGET_TIMESPAN;
+        p.target_spacing  = REGTEST_TARGET_SPACING;
+        p.allow_min_difficulty = true;
+        p.no_retargeting = true;
+        p.pow_limit.SetHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        p.genesis_hash.SetHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+        p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
+        p.auxpow_activation_height = 0;
+        return p;
+    }
+
+    /// Namecoin regtest genesis header (Bitcoin's regtest genesis).
+    /// SHA256d(header) == regtest().genesis_hash.
+    static BlockHeaderType regtest_genesis_header() {
+        BlockHeaderType g;
+        g.m_previous_block.SetNull();
+        g.m_version = 1;
+        g.m_merkle_root.SetHex("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
+        g.m_timestamp = 1296688602;
+        g.m_bits      = 0x207fffff;
+        g.m_nonce     = 2;
+        return g;
+    }
 };
 
 // ─── Index Entry ─────────────────────────────────────────────────────────────

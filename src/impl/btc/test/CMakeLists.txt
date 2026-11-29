@@ -4,6 +4,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
         auto_ratchet_sim_test.cpp
+        aux_pre36_parent_key_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
         block_body_check_test.cpp
@@ -36,6 +37,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_donation_kat_test.cpp
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
+        nmc_regtest_e2e_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp

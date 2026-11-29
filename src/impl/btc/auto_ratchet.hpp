@@ -74,6 +74,14 @@ public:
     RatchetState state() const { return state_; }
     int64_t target_version() const { return target_version_; }
 
+    /// The share version this node mints now, read off the ratchet state
+    /// without stepping it (get_share_version steps it): VOTING mints the
+    /// current version, ACTIVATED and CONFIRMED the target.
+    int64_t mint_version_peek() const
+    {
+        return state_ == RatchetState::VOTING ? target_version_ - 1 : target_version_;
+    }
+
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
     ///

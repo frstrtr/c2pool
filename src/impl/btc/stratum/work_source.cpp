@@ -24,6 +24,7 @@
 #include <impl/btc/coin/transaction.hpp>
 #include <c2pool/merged/merged_mining.hpp>   // MergedMiningManager::has_chain (PR-2a)
 #include <impl/btc/share_types.hpp>          // btc::MergedCoinbaseEntry, BaseScript (frozen aux blob)
+#include <impl/btc/coin/merged_backend.hpp>   // btc::is_parent_key_derivation (the P2SH NMC login warning)
 #include <core/pack.hpp>                     // PackStream (frozen merged coinbase serialization)
 
 #include <core/address_utils.hpp>               // address_to_script (for share write path)
@@ -358,11 +359,46 @@ std::pair<std::string, std::string> BTCWorkSource::get_coinbase_parts() const
     return { {}, {} };
 }
 
+// The operator's P2SH rule (2026-11-27/-29), told to the miner once per
+// payout script: a P2SH login is never paid as the same P2SH on NMC; its NMC
+// share is split between the node owner and the donation when it names no
+// NMC address, and while shares are V35 (they carry no merged address) even
+// when it names one. A P2PKH/P2WPKH login receives NMC at the same key.
+void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout_script,
+                                        const MergedScripts& merged_addrs,
+                                        int64_t share_version) const
+{
+    constexpr uint32_t kNmcChainId = 1;
+    const bool p2sh = payout_script.size() == 23 && payout_script[0] == 0xa9
+                      && payout_script[1] == 0x14 && payout_script[22] == 0x87;
+    if (!p2sh || !mm_manager_ || !mm_manager_->has_chain(kNmcChainId))
+        return;
+    bool names_nmc = false;
+    for (const auto& [cid, script] : merged_addrs)
+        names_nmc = names_nmc
+                    || (cid == kNmcChainId && !script.empty() && !btc::is_parent_key_derivation(script, payout_script));
+    if (names_nmc && share_version >= 36)
+        return;
+    std::lock_guard<std::mutex> lk(p2sh_warned_mutex_);
+    if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(payout_script).second)
+        return;
+    const std::string hex = HexStr(std::span<const uint8_t>(payout_script.data(), payout_script.size()));
+    if (!names_nmc)
+        LOG_WARNING << "[BTC-MM] a P2SH login (" << hex
+                    << ") gives no NMC address: its NMC share is split between the node owner"
+                       " and the donation. Add ,NMCADDR or /1:NMCADDR to the login to receive NMC.";
+    else
+        LOG_WARNING << "[BTC-MM] a P2SH login (" << hex
+                    << ") names an NMC address, but V35 shares carry no NMC address: its NMC share"
+                       " is split between the node owner and the donation while shares are V35. A"
+                       " P2PKH login receives NMC at the same key.";
+}
+
 core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     const uint256& prev_share_hash,
     const std::string& extranonce1_hex,
     const std::vector<unsigned char>& payout_script,
-    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/) const
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
 {
     // c2pool BTC v35 coinbase layout (Phase 8b — full PPLNS + ref_hash).
     //
@@ -694,10 +730,13 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     core::stratum::RefHashResult rh_result;
     if (ref_hash_fn) {
         try {
+            // A node-fee job pays the owner's identity: not the miner's
+            // named aux addresses.
+            const MergedScripts job_merged = eff_script == payout_script ? merged_addrs : MergedScripts{};
             rh_result = ref_hash_fn(prev_share_hash, scriptsig, eff_script,
                                     coinbasevalue, block_bits, curtime,
                                     segwit_active, frozen_branches_u256,
-                                    witness_root_uint, mci_blob);
+                                    witness_root_uint, mci_blob, job_merged);
             if (rh_result.bits != 0) {
                 share_bits_.store(rh_result.bits, std::memory_order_relaxed);
                 share_max_bits_.store(rh_result.max_bits, std::memory_order_relaxed);
@@ -706,6 +745,8 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
             LOG_WARNING << "[BTC-STRATUM] ref_hash_fn threw: " << e.what()
                         << " — coinbase will lack OP_RETURN commitment";
         }
+        if (eff_script == payout_script)
+            warn_p2sh_aux_login(payout_script, merged_addrs, rh_result.share_version);
     }
     const uint256&  ref_hash      = rh_result.ref_hash;
     const uint64_t  ref_nonce     = rh_result.last_txout_nonce;
@@ -885,7 +926,7 @@ nlohmann::json BTCWorkSource::mining_submit(
     const std::string& extranonce1, const std::string& extranonce2,
     const std::string& ntime, const std::string& nonce,
     const std::string& /*request_id*/,
-    const std::map<uint32_t, std::vector<unsigned char>>& /*merged_addresses*/,
+    const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const core::stratum::JobSnapshot* job)
 {
     // Stratum-style JSON-RPC error payload (false + [code, message, null]).
@@ -1039,6 +1080,7 @@ nlohmann::json BTCWorkSource::mining_submit(
         }
 
         uint256 share_hash;
+        std::vector<unsigned char> share_payout_script;   // the found-block record's miner
         if (create_fn) {
             // Reconstruct the miner's payout_script from the username.
             // address_to_script handles bech32 (P2WPKH/P2WSH) + base58
@@ -1074,9 +1116,15 @@ nlohmann::json BTCWorkSource::mining_submit(
             }
             auto payout_script = effective_payout_script(
                 miner_script, job->prev_share_hash, extranonce1);
+            // The job's merged scripts, as build_connection_coinbase gave the
+            // ref (none on a node-fee job).
+            const MergedScripts job_merged = payout_script == miner_script
+                ? MergedScripts(merged_addresses.begin(), merged_addresses.end())
+                : MergedScripts{};
+            share_payout_script = payout_script;
 
             try {
-                share_hash = create_fn(coinbase, header, *job, payout_script);
+                share_hash = create_fn(coinbase, header, *job, payout_script, job_merged);
             } catch (const std::exception& e) {
                 LOG_WARNING << tag << " create_share_fn threw: "
                             << e.what() << " — share not added";
@@ -1120,9 +1168,31 @@ nlohmann::json BTCWorkSource::mining_submit(
                     HexStr(std::span<const uint8_t>(header.data(), 80));
                 std::string parent_coinbase_hex =
                     job->coinb1 + extranonce1 + extranonce2 + job->coinb2;
-                mm_manager_->try_submit_merged_blocks(
-                    parent_header_hex, parent_coinbase_hex,
-                    job->merkle_branches, 0, pow_hash);
+                auto submit = [&]() {
+                    mm_manager_->try_submit_merged_blocks(
+                        parent_header_hex, parent_coinbase_hex,
+                        job->merkle_branches, 0, pow_hash);
+                };
+                MergedSubmitScopeFn scope_fn;
+                {
+                    std::lock_guard<std::mutex> lk(callback_mutex_);
+                    scope_fn = merged_submit_scope_fn_;
+                }
+                if (scope_fn) {
+                    // The found NMC block's record: this share's miner, the
+                    // share and the BTC block id (pow_hash is SHA256d of the
+                    // header).
+                    MergedSubmitInfo info;
+                    info.parent_hash      = pow_hash.GetHex();
+                    info.parent_prev_hash = job->gbt_prevhash;
+                    info.miner            = username;
+                    info.miner_script     = share_payout_script;
+                    if (!share_hash.IsNull())
+                        info.share_hash = share_hash.GetHex();
+                    scope_fn(info, submit);
+                } else {
+                    submit();
+                }
             } catch (const std::exception& e) {
                 LOG_WARNING << "[BTC-MM] try_submit_merged_blocks threw: " << e.what();
             }
