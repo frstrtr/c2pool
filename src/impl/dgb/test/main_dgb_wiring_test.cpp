@@ -138,6 +138,9 @@ TEST(DgbMainWiring, TheHeaderChainRulesAreBound)
     EXPECT_LT(policy, seed);
     EXPECT_LT(seed, ingest) << "headers ingested before the checkpoint is seeded";
     EXPECT_LT(odo, ingest);
+    const auto clock = s.find("header_chain.set_clock(");
+    ASSERT_NE(clock, std::string::npos) << "time-too-new unchecked";
+    EXPECT_LT(clock, ingest);
     EXPECT_EQ(s.find("header_chain.set_policy(", policy + 1), std::string::npos) << "a second policy";
     EXPECT_EQ(s.find("policy.all_algos_from_height"), std::string::npos);
 }

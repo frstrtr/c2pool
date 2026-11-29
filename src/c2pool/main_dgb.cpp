@@ -483,6 +483,12 @@ int run_node(const core::CoinParams& params, bool testnet,
                                           : testnet ? c2pool::dgb::DgbNetwork::TESTNET
                                                     : c2pool::dgb::DgbNetwork::MAINNET;
     header_chain.set_policy(c2pool::dgb::dgb_header_policy(dgb_net));
+    // time-too-new: a header more than 2 hours ahead of this clock is refused.
+    header_chain.set_clock([] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+    });
     if (dgb_net == c2pool::dgb::DgbNetwork::MAINNET && !c2pool::dgb::seed_mainnet_checkpoint(header_chain)) {
         LOG_ERROR << "[DGB-HEADERS] the mainnet checkpoint does not link: not starting";
         return 1;

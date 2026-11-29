@@ -35,7 +35,7 @@ using dgb::coin::DGB_BLOCK_VERSION_SCRYPT;
 using dgb::coin::DGB_BLOCK_VERSION_SHA256D;
 using dgb::coin::DGB_BLOCK_VERSION_SKEIN;
 
-static constexpr int32_t PRIMARY = 2; // BLOCK_VERSION_DEFAULT
+static constexpr int32_t PRIMARY = 0x20000002; // BIP9 top bits | BLOCK_VERSION_DEFAULT (>= 4: no bad-version)
 static constexpr int32_t SCRYPT  = PRIMARY | DGB_BLOCK_VERSION_SCRYPT;
 static constexpr int32_t SHA256D = PRIMARY | DGB_BLOCK_VERSION_SHA256D;
 static constexpr int32_t SKEIN   = PRIMARY | DGB_BLOCK_VERSION_SKEIN;
@@ -1123,6 +1123,9 @@ TEST(HeaderChainValidate, TheNetworkPolicies)
     EXPECT_EQ(m.multi_algo_change, 145'000u);
     EXPECT_EQ(m.algo_swap_change, 9'100'000u);
     EXPECT_EQ(m.odo_height, 9'112'320u);
+    EXPECT_EQ(m.bip34_height, 4'394'880u);
+    EXPECT_EQ(m.bip66_height, 4'394'880u);
+    EXPECT_EQ(m.bip65_height, 4'394'880u);
     const HeaderPolicy t = dgb_header_policy(DgbNetwork::TESTNET);
     EXPECT_TRUE(t.all_algos);
     EXPECT_FALSE(t.v4_bits);
@@ -1132,6 +1135,9 @@ TEST(HeaderChainValidate, TheNetworkPolicies)
     EXPECT_EQ(t.multi_algo_change, 100u);
     EXPECT_EQ(t.algo_swap_change, 20'000u);
     EXPECT_EQ(t.odo_height, 600u);
+    EXPECT_EQ(t.bip34_height, 500u);
+    EXPECT_EQ(t.bip66_height, 1'251u);
+    EXPECT_EQ(t.bip65_height, 1'351u);
     const HeaderPolicy r = dgb_header_policy(DgbNetwork::REGTEST);
     EXPECT_FALSE(r.v4_bits);
     EXPECT_FALSE(r.multi_algo_credit);
@@ -1140,6 +1146,9 @@ TEST(HeaderChainValidate, TheNetworkPolicies)
     EXPECT_EQ(r.multi_algo_change, 100u);
     EXPECT_EQ(r.algo_swap_change, 600u);
     EXPECT_EQ(r.odo_height, 600u);
+    EXPECT_EQ(r.bip34_height, 1u);
+    EXPECT_EQ(r.bip66_height, 1u);
+    EXPECT_EQ(r.bip65_height, 1u);
 }
 
 // Mainnet GROESTL: validated below 23,808,000 (real ones at 23,751,096..
@@ -1235,4 +1244,42 @@ TEST(HeaderChainValidate, TheMedianTimeWithoutGenesisWaitsFor11)
     for (int i = 0; i < 11; ++i)
         ASSERT_NE(hc.validate_and_append(sample(1000 + 10 * i)), IngestResult::REJECTED);
     EXPECT_EQ(hc.validate_and_append(sample(1050)), IngestResult::REJECTED);
+}
+
+// bad-version (v9.26.7 ContextualCheckBlockHeader): nVersion below 2, 3, 4
+// from the BIP34, BIP66, BIP65 heights (mainnet all 4,394,880; the testnet
+// c2pool connects to 500, 1,251, 1,351; regtest 1).
+TEST(HeaderChainValidate, AnOutdatedVersionIsRefusedFromTheBipHeights)
+{
+    using dgb::coin::HeaderDisposition;
+    HeaderChain m;   // mainnet policy
+    EXPECT_EQ(m.disposition(3, 4'394'879u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(m.disposition(3, 4'394'880u), HeaderDisposition::REJECT);
+    EXPECT_EQ(m.disposition(4, 4'394'880u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(m.disposition(0x20000002, 24'000'000u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(m.disposition(static_cast<int32_t>(0x80000002u), 24'000'000u), HeaderDisposition::REJECT)
+        << "a negative nVersion is below 4";
+    HeaderChain t;
+    t.set_policy(dgb_header_policy(DgbNetwork::TESTNET));
+    EXPECT_EQ(t.disposition(1, 499u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(t.disposition(1, 500u), HeaderDisposition::REJECT);
+    EXPECT_EQ(t.disposition(2, 1'250u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(t.disposition(2, 1'251u), HeaderDisposition::REJECT);
+    EXPECT_EQ(t.disposition(3, 1'350u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(t.disposition(3, 1'351u), HeaderDisposition::REJECT);
+    HeaderChain r;
+    r.set_policy(dgb_header_policy(DgbNetwork::REGTEST));
+    EXPECT_EQ(r.disposition(3, 0u), HeaderDisposition::VALIDATE_SCRYPT);
+    EXPECT_EQ(r.disposition(3, 1u), HeaderDisposition::REJECT);
+    // On the chain: refused, the chain unchanged.
+    m.set_base_height(4'394'880u);
+    HeaderSample s;
+    s.n_version = 3;
+    s.n_time = 1000;
+    s.n_bits = 0x1e0fffffu;
+    s.target = dgb::coin::compact_to_target(s.n_bits);
+    EXPECT_EQ(m.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(m.size(), 0u);
+    s.n_version = 4;
+    EXPECT_EQ(m.validate_and_append(s), IngestResult::VALIDATED_SCRYPT);
 }

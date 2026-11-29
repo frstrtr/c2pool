@@ -23,9 +23,10 @@
 // replaces (HeaderChain::header_credit: 2^256/(target+1) for a Scrypt header
 // that meets its target within pow_limit, 0 for any other), with the chain
 // restored on a rejection; a zero or unretained parent is dropped; an empty
-// chain takes only the header on genesis. A fork from below the chain's
-// trusted checkpoint is refused, and a headers message of more than 2000 is
-// ignored (DigiByte Core MAX_HEADERS_RESULTS).
+// chain takes only the header on genesis. A header more than 2 hours ahead
+// of the chain's clock and a fork from below the chain's trusted checkpoint
+// are refused, and a headers message of more than 20000 is ignored
+// (DigiByte Core MAX_HEADERS_RESULTS).
 //
 // CONSENSUS DISCIPLINE: beyond the linkage this connector adds NO policy. Disposition
 // (VALIDATED_SCRYPT / ACCEPTED_CONTINUITY / REJECTED), the Scrypt-only PoW gate
@@ -75,9 +76,11 @@ enum class LinkResult {
 // so a switch never evicts its own fork point.
 inline constexpr std::size_t kMaxForkHeaders = HeaderChain::HEADER_WINDOW_CAP - 1;
 
-// The most headers one message may carry (DigiByte Core MAX_HEADERS_RESULTS;
-// a larger one is a protocol violation there): a larger batch is ignored.
-inline constexpr std::size_t kMaxHeadersPerMessage = 2000;
+// The most headers one message may carry (DigiByte Core v9.26.7
+// net_processing.cpp:128 MAX_HEADERS_RESULTS, the size of a getheaders
+// answer; a larger one is a protocol violation there): a larger batch is
+// ignored.
+inline constexpr std::size_t kMaxHeadersPerMessage = 20000;
 struct ForkBuffer {
     u256 parent = 0;
     std::vector<HeaderSample> headers;
@@ -88,6 +91,8 @@ struct ForkBuffer {
 //   - an empty chain with a known `genesis` takes only the header on it,
 //     at height 1;
 //   - the tip's child is appended (validate_and_append);
+//   - a header more than 2 hours ahead of the chain's clock is refused
+//     (REJECTED; Core "time-too-new", not kept);
 //   - a zero parent on a non-empty chain is refused (UNCONNECTED);
 //   - a fork from below the chain's trusted checkpoint is refused
 //     (REJECTED; Core "bad-fork-prior-to-checkpoint");
@@ -101,6 +106,8 @@ struct ForkBuffer {
 inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const HeaderSample& s,
                                 const u256& genesis = 0, std::size_t* cut_depth = nullptr)
 {
+    if (chain.time_too_new(s))
+        return LinkResult::REJECTED;
     const auto tip = chain.tip_hash();
     if (!tip) {
         if (chain.size() == 0 && !genesis.is_zero()) {
@@ -181,7 +188,7 @@ inline uint256 wire_hash(const u256& v)
 // it, then doubling steps), ending with `genesis` when given; [genesis] for
 // an empty chain. While a fork branch is kept aside (`fork`), its last header
 // comes first, as Core's best header: the answer continues that branch, so a
-// branch longer than one answer (2000 headers) is followed.
+// branch longer than one answer (up to 20000 headers) is followed.
 inline std::vector<uint256> getheaders_locator(const HeaderChain& chain, const uint256& genesis,
                                                const ForkBuffer* fork = nullptr)
 {

@@ -681,3 +681,30 @@ TEST(DgbHeaderLinkCheckpoint, AForkFromBelowTheCheckpointIsRefused)
     EXPECT_EQ(ingest_linked(chain, fork, child(4, cp.back().block_hash, t + 1)), LinkResult::BUFFERED);
     EXPECT_EQ(fork.headers.size(), 1u);
 }
+
+// time-too-new (v9.26.7 ContextualCheckBlockHeader): a header more than 2
+// hours ahead of the chain's clock is refused, not kept; at 2 hours it is
+// taken. No clock (the default): unchecked.
+TEST(DgbHeaderLink, AHeaderMoreThanTwoHoursAheadIsRefused)
+{
+    const auto at = [](uint64_t id, const c2pool::dgb::u256& prev, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = 0x1e0fffffu;
+        s.target = dgb::coin::compact_to_target(s.n_bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    HeaderChain chain;
+    chain.set_clock([] { return int64_t(1'800'000'000); });
+    c2pool::dgb::ForkBuffer fork;
+    EXPECT_EQ(ingest_linked(chain, fork, at(1, {}, 1'800'007'201)), LinkResult::REJECTED);
+    EXPECT_EQ(chain.size(), 0u);
+    EXPECT_EQ(ingest_linked(chain, fork, at(1, {}, 1'800'007'200)), LinkResult::APPENDED);
+    EXPECT_EQ(ingest_linked(chain, fork, at(2, c2pool::dgb::u256::from_u64(1), 1'800'007'300)), LinkResult::REJECTED);
+    EXPECT_EQ(chain.size(), 1u);
+    HeaderChain unclocked;
+    EXPECT_EQ(ingest_linked(unclocked, fork, at(1, {}, 4'000'000'000)), LinkResult::APPENDED);
+}

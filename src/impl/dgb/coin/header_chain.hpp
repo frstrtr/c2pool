@@ -13,7 +13,10 @@
 //   - its PoW digest (make_header_sample: dgb_pow's GetPoWAlgoHash, the Odo
 //     key from the network's shapechange interval) meets its nBits, a target
 //     at most pow_limit (CheckProofOfWork);
-//   - its nTime is above the median of the 11 before it (time-too-old);
+//   - its nTime is above the median of the 11 before it (time-too-old) and
+//     at most 2 hours ahead of the clock (time-too-new, when a clock is set);
+//   - bad-version: nVersion below 2, 3, 4 from the BIP34, BIP66, BIP65
+//     heights (mainnet 4,394,880);
 //   - once the MultiShield V4 window below it is full, its nBits are the V4
 //     next bits for its algo (bad-diffbits; mainnet: HeaderPolicy::v4_bits);
 //   - below the algo-lock height GROESTL is validated too (consensus took a
@@ -150,6 +153,9 @@ inline constexpr uint32_t kDgbNoAlgoLock = std::numeric_limits<uint32_t>::max();
 ///    the active set follows IsAlgoActive's heights (multi_algo_change,
 ///    algo_swap_change, odo_height: multiAlgoDiffChangeTarget,
 ///    algoSwapChangeTarget, OdoHeight).
+///  - bip34_height, bip66_height, bip65_height: from them a header's
+///    nVersion must be at least 2, 3, 4 (ContextualCheckBlockHeader
+///    "bad-version").
 struct HeaderPolicy {
     bool all_algos = true;
     bool v4_bits = true;
@@ -159,6 +165,9 @@ struct HeaderPolicy {
     uint32_t multi_algo_change = 145'000;
     uint32_t algo_swap_change = 9'100'000;
     uint32_t odo_height = kDgbMainnetOdoHeight;
+    uint32_t bip34_height = 4'394'880;
+    uint32_t bip66_height = 4'394'880;
+    uint32_t bip65_height = 4'394'880;
 };
 
 /// Whether `algo` is active for a block at `height` (DigiByte Core v9.26.7
@@ -186,12 +195,12 @@ enum class DgbNetwork { MAINNET, TESTNET, REGTEST };
 /// The live header chain's policy for a network (main_dgb):
 ///  - mainnet: DigiByte Core v9.26.7's rules (the defaults);
 ///  - testnet: the testnet c2pool connects to (genesis 308ea071, v8's
-///    params: Odo 600, algoSwapChangeTarget 20,000, no algo lock; v9's
-///    testnet is a different chain): all algos from 600, the nBits check
-///    and the multi-algo credit off;
+///    params: Odo 600, algoSwapChangeTarget 20,000, no algo lock, BIP34 500,
+///    BIP66 1,251, BIP65 1,351; v9's testnet is a different chain): all
+///    algos from 600, the nBits check and the multi-algo credit off;
 ///  - regtest: v9's (Odo 600, algoSwapChangeTarget 600,
-///    multiAlgoDiffChangeTarget 100, the algo lock from 0), the nBits check
-///    and the multi-algo credit off.
+///    multiAlgoDiffChangeTarget 100, the algo lock from 0, BIP34/66/65 at
+///    1), the nBits check and the multi-algo credit off.
 inline HeaderPolicy dgb_header_policy(DgbNetwork net)
 {
     HeaderPolicy p;
@@ -205,9 +214,13 @@ inline HeaderPolicy dgb_header_policy(DgbNetwork net)
     if (net == DgbNetwork::TESTNET) {
         p.algo_swap_change = 20'000;
         p.algo_lock_from_height = kDgbNoAlgoLock;
+        p.bip34_height = 500;
+        p.bip66_height = 1'251;
+        p.bip65_height = 1'351;
     } else {
         p.algo_swap_change = 600;
         p.algo_lock_from_height = 0;
+        p.bip34_height = p.bip66_height = p.bip65_height = 1;
     }
     return p;
 }
@@ -561,7 +574,7 @@ public:
     HeaderDisposition disposition(int32_t n_version, std::optional<uint32_t> height = std::nullopt) const
     {
         const uint32_t at = height ? *height : next_block_height();
-        if (algo_locked(n_version, at))
+        if (algo_locked(n_version, at) || version_outdated(n_version, at))
             return HeaderDisposition::REJECT;
         return all_algos_at(at) ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
                                 : dgb_header_disposition(n_version);
@@ -575,6 +588,28 @@ public:
             return false;
         const DgbAlgo algo = ::dgb::coin::dgb_block_algo(n_version);
         return algo == DgbAlgo::UNKNOWN || !dgb_algo_active(m_policy, height, algo);
+    }
+
+    /// "bad-version" (ContextualCheckBlockHeader): nVersion below 2, 3, 4
+    /// at or above the BIP34, BIP66, BIP65 heights.
+    bool version_outdated(int32_t n_version, uint32_t height) const
+    {
+        return (n_version < 2 && height >= m_policy.bip34_height) ||
+               (n_version < 3 && height >= m_policy.bip66_height) ||
+               (n_version < 4 && height >= m_policy.bip65_height);
+    }
+
+    /// The clock "time-too-new" reads (seconds since the epoch); none: not
+    /// checked (the default; main_dgb sets the system clock).
+    void set_clock(std::function<int64_t()> now) { m_now = std::move(now); }
+
+    /// "time-too-new" (ContextualCheckBlockHeader): nTime more than
+    /// MAX_FUTURE_BLOCK_TIME (2 hours) ahead of the clock. Not a permanent
+    /// refusal in Core: the header is taken once the clock reaches it.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+    bool time_too_new(const HeaderSample& h) const
+    {
+        return m_now && h.n_time > m_now() + MAX_FUTURE_BLOCK_TIME;
     }
 
     /// The context-free checks (CheckProofOfWork): a validated disposition,
@@ -1000,6 +1035,7 @@ private:
     uint64_t                  m_bits_unchecked = 0; // headers accepted while the V4 window filled
     uint32_t                  m_base_height = 0;   // abs height of m_chain[0]
     std::optional<uint32_t>   m_trusted_height;    // the last trusted header's height (seed_trusted)
+    std::function<int64_t()>  m_now;               // time-too-new's clock (none: unchecked)
     std::size_t               m_retarget_window = 0; // Scrypt window depth
     // Bounded rolling window, oldest .. newest (front == m_base_height). A
     // std::deque gives O(1) pop_front() for eviction (trim_to_window); every
