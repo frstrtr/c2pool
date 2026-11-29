@@ -330,7 +330,7 @@ TEST(BtcZombieReapOptIn, DefaultStratumConfigLeavesAllKnobsOff) {
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Template block time — Core UpdateTime / BIP113 (MTP + 1 lower bound).
+// Template block time — Core UpdateTime (nTime > MTP: the time-too-old rule).
 // ════════════════════════════════════════════════════════════════════════
 // Regression: the template stamped raw wall clock as curtime and reported
 // mintime = tip.nTime + 1. When the chain's MedianTimePast runs ahead of
@@ -391,15 +391,16 @@ TEST(BtcTemplateTime, RestampHonoursTemplateMintime) {
 }
 
 TEST(BtcTemplateTime, MedianOfFullWindowMatchesCore) {
-    // 12 headers, out of order: the window is the tip + 10 ancestors, so the
-    // oldest (100) is excluded. Window = {650,200,1000,300,900,400,800,500,
-    // 600,700,1100}; sorted[5] = 650, while the tip itself is 1100.
-    auto chain = make_timed_chain(
-        {100, 650, 200, 1000, 300, 900, 400, 800, 500, 600, 700, 1100});
+    // 12 headers: the window is the tip + 10 ancestors (11 entries). The
+    // times are chosen so a 10-, 11- or 12-entry window give different
+    // medians: the 11 newest are 1..11 (sorted[5] = 6); a 12-entry window
+    // would add the oldest, 9000 (sorted[6] = 7); a 10-entry one would drop
+    // the 1 (sorted[5] = 7).
+    auto chain = make_timed_chain({9000, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
     auto tip = chain->tip();
     ASSERT_TRUE(tip.has_value());
     EXPECT_EQ(MEDIAN_TIME_SPAN, 11u);
-    EXPECT_EQ(median_time_past(*chain, *tip), 650u);
+    EXPECT_EQ(median_time_past(*chain, *tip), 6u);
 }
 
 TEST(BtcTemplateTime, MedianOfShortChainUsesAvailableAncestors) {
@@ -441,4 +442,49 @@ TEST(BtcTemplateTime, TemplateUsesWallClockOnAHealthyChain) {
     const auto cur = wd->m_data["curtime"].get<int64_t>();
     EXPECT_GE(cur, int64_t{before});
     EXPECT_LE(cur, int64_t{after});
+}
+
+// The share's timestamp is wall clock; only the block header's time (the
+// job's ntime) is clamped. Both restamp sites of the work source on the G3b
+// shape (MTP ~98 min ahead): get_current_work_template's curtime is MTP + 1
+// or later, while build_connection_coinbase hands the ref and the frozen job
+// the wall clock (p2pool: desired_timestamp = time.time()). A share stamped
+// with the clamped time would carry m_timestamp > now + 600 and be rejected.
+TEST(BtcTemplateTime, ShareTimestampIsWallClockWhileHeaderTimeIsClamped) {
+    const uint32_t ahead = wall_now() + 98 * 60;
+    std::vector<uint32_t> times;
+    for (uint32_t i = 0; i < MEDIAN_TIME_SPAN; ++i) times.push_back(ahead + i);
+    auto chain = make_timed_chain(times);
+    const uint32_t mtp = ahead + 5;
+    Mempool mp;
+    btc::stratum::BTCWorkSource ws(*chain, mp, /*is_testnet=*/false,
+        [](const std::vector<unsigned char>&, uint32_t) { return true; });
+    uint32_t seen = 0;
+    ws.set_ref_hash_fn([&seen](const uint256&, const std::vector<unsigned char>&,
+                               const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t timestamp,
+                               bool, const std::vector<uint256>&, const uint256&,
+                               const std::vector<unsigned char>&) {
+        seen = timestamp;
+        core::stratum::RefHashResult r;
+        r.ref_hash.SetHex("0101010101010101010101010101010101010101010101010101010101010101");
+        return r;
+    });
+    // Site 1: the job's header time.
+    const auto tmpl = ws.get_current_work_template();
+    ASSERT_TRUE(tmpl.contains("curtime"));
+    EXPECT_GE(tmpl["curtime"].get<int64_t>(), int64_t{mtp} + 1) << "the header time is clamped";
+    // Site 2: the share's time.
+    std::vector<unsigned char> payout{0x76, 0xa9, 0x14};
+    payout.insert(payout.end(), 20, 0x5a);
+    payout.push_back(0x88);
+    payout.push_back(0xac);
+    const uint32_t before = wall_now();
+    const auto cb = ws.build_connection_coinbase(uint256(), "00000001", payout, {});
+    const uint32_t after = wall_now();
+    ASSERT_FALSE(cb.coinb1.empty());
+    EXPECT_GE(seen, before) << "the share is stamped with wall clock";
+    EXPECT_LE(seen, after);
+    EXPECT_LT(seen, mtp) << "not the clamped header time";
+    EXPECT_EQ(cb.snapshot.frozen_ref.timestamp, seen) << "the frozen job carries the same time";
+    EXPECT_LE(cb.snapshot.frozen_ref.timestamp, after + 600) << "within the share's future limit";
 }

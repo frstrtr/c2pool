@@ -215,7 +215,7 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
     return near_empty && has_backlog;
 }
 
-// ── Block time (Bitcoin Core UpdateTime / BIP113) ───────────────────────────
+// ── Block time (Bitcoin Core UpdateTime; the time-too-old rule) ─────────────
 // A block is invalid ("time-too-old") unless nTime > MedianTimePast(prev).
 // Core's miner never stamps raw wall clock: UpdateTime() sets
 // nTime = max(MTP(prev) + 1, now), and GBT reports mintime = MTP(prev) + 1.
@@ -284,7 +284,7 @@ inline uint32_t restamp_curtime(const nlohmann::json& tmpl, uint32_t now)
 ///   sigoplimit        — 80000
 ///   sizelimit         — 4000000
 ///   weightlimit       — 4000000
-///   mintime           — MTP(tip) + 1  (BIP113 lower bound)
+///   mintime           — MTP(tip) + 1  (nTime > MTP: the time-too-old rule)
 class TemplateBuilder {
 public:
     // BIP9 base version — all modern blocks use 0x20000000 as the base with
