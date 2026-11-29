@@ -32,6 +32,7 @@
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_check.hpp>           // pubkey_hash_to_script
 #include <impl/dgb/share_tracker.hpp>
+#include <impl/dgb/auto_ratchet_wire.hpp>
 #include <impl/dgb/stratum/work_source.hpp>
 
 #include <c2pool/merged/aux_chain_params.hpp>
@@ -58,6 +59,8 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <fstream>
+#include <filesystem>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -499,13 +502,22 @@ struct V35Chain {
         tracker.add(st);
         ++n;
     }
-    // A V36 share of D's key, naming `named` for DOGE (none: empty).
-    void add_v36(const Bytes& named)
+    // A V35 share voting `vote` whose address string is `addr` as given.
+    void add_v35_addr(uint64_t vote, const std::string& addr)
+    {
+        auto* s = new dgb::PaddingBugfixShare();
+        fill(*s, vote);
+        s->m_address.m_data.assign(addr.begin(), addr.end());
+        add(s);
+    }
+    // A V36 share of key `fill_byte` (`type`: 0 P2PKH, 2 P2SH; D's key by
+    // default), naming `named` for DOGE (none: empty).
+    void add_v36(const Bytes& named, unsigned char fill_byte = 0x41, uint8_t type = 0)
     {
         auto* s = new dgb::MergedMiningShare();
         fill(*s, 36);
-        s->m_pubkey_hash = as_uint160(h160(0x41));
-        s->m_pubkey_type = 0;
+        s->m_pubkey_hash = as_uint160(h160(fill_byte));
+        s->m_pubkey_type = type;
         if (!named.empty()) {
             dgb::MergedAddressEntry e;
             e.m_chain_id = kDoge;
@@ -517,6 +529,9 @@ struct V35Chain {
 };
 
 const Bytes kOwnerDoge = p2pkh(h160(0x0e));
+
+template <class S>
+constexpr bool kHasMergedCoinbaseInfo = requires(S s) { s.m_merged_coinbase_info; };
 
 std::map<Bytes, uint64_t> v35_payouts(V35Chain& sc, uint64_t value, const dgb::coin::DogeP2shSplit* split,
                                       std::string* miss_out = nullptr)
@@ -663,48 +678,195 @@ TEST(AuxPre36ParentKey, V36NamedAddressWins)
 
 // The rule changes only the node's own DOGE payouts: the merged payout hash
 // and the per-chain weights the V36 commitment check reads are the same with
-// it on and off, over vote-35 and vote-36 shares with and without a name.
+// it on and off (two fresh chains, nothing memoised across), over vote-35 and
+// vote-36 shares with and without a name and a vote-36 P2SH key.
 TEST(AuxPre36ParentKey, ConsensusReadersIdenticalRuleOnOff)
 {
-    V35Chain sc(35, /*rounds=*/2);
-    sc.add_v36(kDogeX);
-    sc.add_v36({});
     const uint256 target = chain::bits_to_target(0x1e0ffff0);
     uint288 unlimited;
     unlimited.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-    auto read = [&]() {
-        const auto h = sc.tracker.compute_merged_payout_hash(sc.best, target);
-        const auto w = sc.tracker.get_merged_cumulative_weights(sc.best, sc.n, unlimited, kDoge);
-        return std::make_tuple(h, w.weights, w.total_weight, w.total_donation_weight);
+    auto mixed = [](V35Chain& c) {
+        c.add_v36(kDogeX);
+        c.add_v36({});
+        c.add_v36({}, 0x46, /*P2SH=*/2);
     };
-    sc.tracker.set_pre_v36_parent_key_payouts(false);
-    const auto off = read();
-    const auto pay_off = v35_payouts(sc, 1'000'000'000ULL, nullptr);
-    sc.tracker.set_pre_v36_parent_key_payouts(true);
-    const auto on = read();
-    const auto pay_on = v35_payouts(sc, 1'000'000'000ULL, nullptr);
-    EXPECT_EQ(std::get<0>(off), std::get<0>(on)) << "the merged payout hash moved";
-    EXPECT_EQ(std::get<1>(off), std::get<1>(on)) << "the per-chain merged weights moved";
-    EXPECT_EQ(std::get<2>(off), std::get<2>(on));
-    EXPECT_EQ(std::get<3>(off), std::get<3>(on));
+    V35Chain off(35, /*rounds=*/2), on(35, /*rounds=*/2);
+    mixed(off);
+    mixed(on);
+    on.tracker.set_pre_v36_parent_key_payouts(true);
+    ASSERT_EQ(off.best, on.best);
+    EXPECT_EQ(off.tracker.compute_merged_payout_hash(off.best, target),
+              on.tracker.compute_merged_payout_hash(on.best, target)) << "the merged payout hash moved";
+    const auto w_off = off.tracker.get_merged_cumulative_weights(off.best, off.n, unlimited, kDoge);
+    const auto w_on = on.tracker.get_merged_cumulative_weights(on.best, on.n, unlimited, kDoge);
+    EXPECT_EQ(w_off.weights, w_on.weights) << "the per-chain merged weights moved";
+    EXPECT_EQ(w_off.total_weight, w_on.total_weight);
+    EXPECT_EQ(w_off.total_donation_weight, w_on.total_donation_weight);
+    const auto pay_off = v35_payouts(off, 1'000'000'000ULL, nullptr);
+    const auto pay_on = v35_payouts(on, 1'000'000'000ULL, nullptr);
     EXPECT_NE(pay_off, pay_on) << "the rule did not change the node's own payouts";
-    EXPECT_TRUE(pay_on.count(sc.d_script) && pay_on.count(p2pkh(h160(0x42))));
+    EXPECT_TRUE(pay_on.count(on.d_script) && pay_on.count(p2pkh(h160(0x42))));
     // The payout weights do see the vote-35 keys.
-    const auto pay_w = sc.tracker.get_merged_cumulative_weights(sc.best, sc.n, unlimited, kDoge, /*for_payouts=*/true);
-    EXPECT_TRUE(pay_w.weights.count(sc.d_script) && pay_w.weights.count(sc.w_script));
+    const auto pay_w = on.tracker.get_merged_cumulative_weights(on.best, on.n, unlimited, kDoge, /*for_payouts=*/true);
+    EXPECT_TRUE(pay_w.weights.count(on.d_script) && pay_w.weights.count(on.w_script));
 
-    // A V36-only window: the payouts and the hash are the same with the rule
-    // on and off.
-    V35Chain v36(36, std::vector<Bytes>{});
-    v36.add_v36(kDogeX);
-    v36.add_v36({});
-    v36.add_v36(kDogeX);
-    auto both = [&](bool on) {
-        v36.tracker.set_pre_v36_parent_key_payouts(on);
-        return std::make_pair(v36.tracker.compute_merged_payout_hash(v36.best, target),
-                              v35_payouts(v36, 1'000'000'000ULL, nullptr));
+    // A V36-only window (a vote-36 P2SH key among them): the payouts and the
+    // hash are the same with the rule on and off; the P2SH key keeps p2pool's
+    // path (no resolver: paid as is).
+    auto v36_only = [](V35Chain& c) {
+        c.add_v36(kDogeX);
+        c.add_v36({});
+        c.add_v36({}, 0x46, /*P2SH=*/2);
     };
-    EXPECT_EQ(both(false), both(true));
+    V35Chain v_off(36, std::vector<Bytes>{}), v_on(36, std::vector<Bytes>{});
+    v36_only(v_off);
+    v36_only(v_on);
+    v_on.tracker.set_pre_v36_parent_key_payouts(true);
+    EXPECT_EQ(v_off.tracker.compute_merged_payout_hash(v_off.best, target),
+              v_on.tracker.compute_merged_payout_hash(v_on.best, target));
+    const auto p_off = v35_payouts(v_off, 1'000'000'000ULL, nullptr);
+    const auto p_on = v35_payouts(v_on, 1'000'000'000ULL, nullptr);
+    EXPECT_EQ(p_off, p_on);
+    Bytes p2sh46{0xa9, 0x14};
+    p2sh46.insert(p2sh46.end(), 20, 0x46);
+    p2sh46.push_back(0x87);
+    EXPECT_EQ(p_on.count(p2sh46), 1u) << "a vote-36 P2SH key lost p2pool's path";
+}
+
+// The node mints V36 (the version policy's mint version 36): the rule is off,
+// a vote-35 window earns no DOGE weight again (p2pool's).
+TEST(AuxPre36ParentKey, RuleOffOnceTheNodeMintsV36)
+{
+    V35Chain sc(35);
+    sc.tracker.set_pre_v36_parent_key_payouts(true, []() { return false; });
+    EXPECT_FALSE(sc.tracker.pre_v36_parent_key_rule_now());
+    std::string miss;
+    EXPECT_TRUE(v35_payouts(sc, 1'000'000'000ULL, nullptr, &miss).empty());
+    EXPECT_EQ(miss, "empty");
+    V35Chain still(35);
+    still.tracker.set_pre_v36_parent_key_payouts(true, []() { return true; });
+    EXPECT_FALSE(v35_payouts(still, 1'000'000'000ULL, nullptr).empty()) << "still minting V35: the rule";
+}
+
+// The rule is on only while the node mints V35, and a V35 share carries no
+// merged_coinbase_info: no share minted under the rule commits to a DOGE
+// coinbase a V36 peer re-derives. The version policy's mint version: held
+// V35; with the ratchet VOTING V35, ACTIVATED V36.
+TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
+{
+    static_assert(!kHasMergedCoinbaseInfo<dgb::PaddingBugfixShare>, "a V35 share carries no merged_coinbase_info");
+    static_assert(kHasMergedCoinbaseInfo<dgb::MergedMiningShare>);
+    dgb::DgbVersionPolicy held(false, "");
+    EXPECT_EQ(held.mint_version_peek(), 35);
+    const auto dir = std::filesystem::temp_directory_path();
+    for (const auto& [state, mint] : {std::pair<const char*, int64_t>{"voting", 35}, {"activated", 36}, {"confirmed", 36}}) {
+        const auto path = (dir / ("dgb-pre36-ratchet-" + std::string(state) + ".json")).string();
+        {
+            std::ofstream f(path);
+            f << "{\"state\":\"" << state << "\"}";
+        }
+        dgb::DgbVersionPolicy ratchet(true, path);
+        EXPECT_EQ(ratchet.mint_version_peek(), mint) << state;
+        std::filesystem::remove(path);
+    }
+}
+
+// A miner's vote-36 unnamed share takes its named address by the Tier-1.5
+// lookup; its vote-35 shares stay at the parent key.
+TEST(AuxPre36ParentKey, Vote36UnnamedTier15WhileVote35StaysAtParent)
+{
+    V35Chain sc(35, /*rounds=*/3, /*with_w_s=*/false);
+    sc.add_v36(kDogeX);
+    sc.add_v36({});
+    sc.tracker.set_pre_v36_parent_key_payouts(true);
+    const dgb::coin::DogeP2shSplit split{kOwnerDoge};
+    const auto by = v35_payouts(sc, 5'000'000'000ULL, &split);
+    ASSERT_TRUE(by.count(kDogeX));
+    EXPECT_EQ(by.at(kDogeX), 2'000'000'000ULL) << "the named and the Tier-1.5 V36 share";
+    ASSERT_TRUE(by.count(sc.d_script));
+    EXPECT_EQ(by.at(sc.d_script), 2'999'999'999ULL) << "the vote-35 shares at the parent key (less the 1 sat)";
+}
+
+// The node owner's own P2SH on vote-35 shares (the split jobs' payout): wholly
+// to the owner's DOGE script, else wholly to the donation; never halved.
+TEST(AuxPre36ParentKey, OwnersOwnP2shOnVote35Shares)
+{
+    Bytes own{0xa9, 0x14};
+    own.insert(own.end(), 20, 0x47);
+    own.push_back(0x87);
+    const Bytes d = p2pkh(h160(0x48));
+    {
+        V35Chain sc(35, std::vector<Bytes>{own, d});
+        sc.tracker.set_pre_v36_parent_key_payouts(true);
+        const dgb::coin::DogeP2shSplit split{kOwnerDoge, own};
+        const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+        ASSERT_TRUE(by.count(kOwnerDoge));
+        EXPECT_EQ(by.at(kOwnerDoge), 1'000'000'000ULL);
+        EXPECT_EQ(by.at(d), 1'000'000'000ULL);
+        EXPECT_EQ(by.count(own), 0u);
+    }
+    {
+        V35Chain sc(35, std::vector<Bytes>{own, d});
+        sc.tracker.set_pre_v36_parent_key_payouts(true);
+        const dgb::coin::DogeP2shSplit split{Bytes{}, own};
+        const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+        ASSERT_TRUE(by.count(aux_donation()));
+        EXPECT_EQ(by.at(aux_donation()), 1'000'000'000ULL);
+        EXPECT_EQ(by.count(own), 0u);
+    }
+}
+
+// A P2PKH and a P2WPKH of the same hash160 are one DOGE output.
+TEST(AuxPre36ParentKey, P2pkhAndP2wpkhOfOneHashMerge)
+{
+    Bytes w{0x00, 0x14};
+    w.insert(w.end(), 20, 0x49);
+    V35Chain sc(35, std::vector<Bytes>{p2pkh(h160(0x49)), w});
+    sc.tracker.set_pre_v36_parent_key_payouts(true);
+    const dgb::coin::DogeP2shSplit split{kOwnerDoge};
+    const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+    ASSERT_TRUE(by.count(p2pkh(h160(0x49))));
+    EXPECT_EQ(by.at(p2pkh(h160(0x49))), 1'999'999'999ULL) << "one output, less the 1 sat donation";
+    EXPECT_EQ(by.count(w), 0u);
+    EXPECT_EQ(by.at(aux_donation()), 1ULL);
+}
+
+// A vote-35 key DOGE cannot pay (P2WSH, P2TR, a malformed or unknown address)
+// pays its amount to the donation (operator 2026-11-29), not spread over the
+// others.
+TEST(AuxPre36ParentKey, Vote35UnconvertibleGoesToDonation)
+{
+    Bytes wsh{0x00, 0x20}, tr{0x51, 0x20};
+    wsh.insert(wsh.end(), 32, 0x4a);
+    tr.insert(tr.end(), 32, 0x4b);
+    const Bytes d = p2pkh(h160(0x4c));
+    V35Chain sc(35, std::vector<Bytes>{d, wsh});
+    sc.add_v35_addr(35, core::script_to_address(tr, "dgb", 0x1e, 0x3f));
+    sc.add_v35_addr(35, "not-an-address");
+    sc.tracker.set_pre_v36_parent_key_payouts(true);
+    const dgb::coin::DogeP2shSplit split{kOwnerDoge};
+    const auto by = v35_payouts(sc, 4'000'000'000ULL, &split);
+    ASSERT_TRUE(by.count(d));
+    EXPECT_EQ(by.at(d), 1'000'000'000ULL) << "the payable key's share was inflated by the unconvertible ones";
+    ASSERT_TRUE(by.count(aux_donation()));
+    EXPECT_EQ(by.at(aux_donation()), 3'000'000'000ULL);
+    EXPECT_EQ(by.count(wsh) + by.count(tr), 0u);
+}
+
+// A vote-36 share's unconvertible key keeps p2pool's path: skipped, its weight
+// spread over the payable keys (not the donation).
+TEST(AuxPre36ParentKey, V36UnconvertibleUnchanged)
+{
+    Bytes wsh{0x00, 0x20};
+    wsh.insert(wsh.end(), 32, 0x4d);
+    const Bytes d = p2pkh(h160(0x4e));
+    V35Chain sc(36, std::vector<Bytes>{d, wsh});
+    sc.tracker.set_pre_v36_parent_key_payouts(true);
+    const dgb::coin::DogeP2shSplit split{kOwnerDoge};
+    const auto by = v35_payouts(sc, 2'000'000'000ULL, &split);
+    ASSERT_TRUE(by.count(d));
+    EXPECT_EQ(by.at(d), 1'999'999'999ULL) << "a vote-36 P2WSH weight left the pro-rata path";
+    EXPECT_EQ(by.at(aux_donation()), 1ULL);
 }
 
 // Rule off (p2pool's): a vote-35 window earns no DOGE weight, the payouts are
