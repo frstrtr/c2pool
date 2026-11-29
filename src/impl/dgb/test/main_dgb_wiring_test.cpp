@@ -166,7 +166,7 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
     const std::string s = main_src();
     ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
     const auto state = s.find("header_opts.state = header_state;");
-    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving]");
+    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving, header_state]");
     const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
     ASSERT_NE(state, std::string::npos);
     ASSERT_NE(cb, std::string::npos);
