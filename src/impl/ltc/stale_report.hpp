@@ -21,25 +21,26 @@
 //
 // The byte is share content: it is committed in the job's ref_hash (frozen
 // at job time, exactly like the oracle's get_work) and the share minted from
-// the job carries the same byte. Peers do not validate its value (they
-// rebuild the ref from the share's own byte), so it changes what this node
-// reports, not what peers enforce. It feeds every node's pool stale
-// proportion (data.py get_average_stale_prop) and with it the gross pool
-// rate (web.py: nonstale / (1 - stale_prop)).
+// the job carries the same byte. Every node's pool stale proportion counts it
+// (data.py get_average_stale_prop), and the gross pool rate follows (web.py:
+// nonstale / (1 - stale_prop)).
 //
 // "On the best chain" is the oracle predicate tracker.is_child_of(h, best)
 // (work.py:359, :366). The oracle keeps the counts over the whole tracker
-// view plus the shares already pruned while on chain (removed_unstales,
-// :326-367). Here the same split is a small pending set checked live against
-// the best share, folded into permanent counters once a verdict is deep
-// enough (kSettleDepth) or the share left the tracker. A pending share that
-// is a DESCENDANT of the best share (minted on top of it, not yet elected)
+// view plus the shares pruned while on chain (removed_unstales, :326-367).
+// Here the same split is a small pending set checked live against the best
+// share, folded into permanent counters once a verdict is deep enough
+// (kSettleDepth) or the share left the tracker. A share that left the
+// tracker counts as on chain when it was on the best chain the last time the
+// ledger placed it (each tally and settle places every pending share), the
+// oracle's removed_unstales; otherwise as off chain. A pending share that is
+// a DESCENDANT of the best share (minted on top of it, not yet elected)
 // counts as on chain: the oracle makes its own share best synchronously, and
 // a job built before c2pool elects it must not announce a false orphan.
 //
-// The same ledger shape as DASH's (#1851, impl/dash/stale_report.hpp); the
-// DOA rule is LTC's (the parent block changed), not p2pool-dash's work-event
-// grace. Header-only; KAT: test/stale_report_test.cpp (rides share_test).
+// Ported from the ledger in #1851 (unmerged); the DOA rule is LTC's (the
+// parent block changed), not p2pool-dash's work-event grace. Header-only;
+// KAT: test/stale_report_test.cpp (rides share_test).
 // ============================================================================
 
 #include "share_types.hpp"   // ltc::StaleInfo
@@ -117,8 +118,8 @@ enum class StalePlacement {
 
 /// `depth` receives best_height - minted_height when the share is at or
 /// below the best share's height (0 otherwise). The caller holds the tracker
-/// guard (shared is enough): get_acc_height and get_nth_parent_via_skip use
-/// their own leaf-mutexed caches.
+/// guard (shared is enough): get_acc_height and get_nth_parent_via_skip guard
+/// their caches with their own mutexes, which take no other lock.
 template <typename ChainT>
 inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
                                          const uint256& minted, int32_t& depth)
@@ -148,8 +149,8 @@ inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
 }
 
 /// The node's own minted shares and their fate, for the stale_info byte.
-/// Thread-safe (own leaf mutex: taken under the tracker lock, never the other
-/// way round); bounded.
+/// Thread-safe (its own mutex, taken under the tracker lock and never around
+/// it); bounded.
 class LocalStaleLedger
 {
 public:
@@ -195,7 +196,10 @@ public:
         t.doas_recorded_in_chain    = m_doas_recorded;
         for (const auto& e : m_pending) {
             int32_t depth = 0;
-            if (place_minted_share(chain, best, e.hash, depth) != StalePlacement::in_chain)
+            const auto where = place_minted_share(chain, best, e.hash, depth);
+            if (where != StalePlacement::gone)
+                e.last_in_chain = where == StalePlacement::in_chain;
+            if (where != StalePlacement::in_chain)
                 continue;
             add_in_chain(t, e);
         }
@@ -204,9 +208,10 @@ public:
 
     /// Fold every unsettled share whose verdict is final into the counters:
     /// on chain at depth >= kSettleDepth -> in chain for good; off chain with
-    /// the best chain kSettleDepth past its height, or gone -> not in chain
-    /// for good (the oracle's view of a share pruned while not is_child_of
-    /// the best share).
+    /// the best chain kSettleDepth past its height -> not in chain for good;
+    /// gone -> in chain if it was on the best chain when last placed (the
+    /// oracle's removed_unstales: pruned while is_child_of the best share),
+    /// else not in chain.
     template <typename ChainT>
     void settle(ChainT& chain, const uint256& best)
     {
@@ -216,15 +221,15 @@ public:
             const auto where = place_minted_share(chain, best, it->hash, depth);
             bool done = false;
             if (where == StalePlacement::gone) {
+                if (it->last_in_chain)
+                    fold_in_chain(*it);
                 done = true;
             } else if (depth >= kSettleDepth) {
-                if (where == StalePlacement::in_chain) {
-                    ++m_in_chain;
-                    if (it->doa) ++m_doa_in_chain;
-                    if (it->announced == StaleInfo::orphan) ++m_orphans_recorded;
-                    if (it->announced == StaleInfo::doa) ++m_doas_recorded;
-                }
+                if (where == StalePlacement::in_chain)
+                    fold_in_chain(*it);
                 done = true;
+            } else {
+                it->last_in_chain = where == StalePlacement::in_chain;
             }
             it = done ? m_pending.erase(it) : std::next(it);
         }
@@ -239,7 +244,18 @@ private:
         uint256 hash;
         bool doa{false};
         StaleInfo announced{StaleInfo::none};
+        // Where the last tally or settle placed it (a mint is on top of the
+        // best share: on chain).
+        mutable bool last_in_chain{true};
     };
+
+    void fold_in_chain(const Entry& e)
+    {
+        ++m_in_chain;
+        if (e.doa) ++m_doa_in_chain;
+        if (e.announced == StaleInfo::orphan) ++m_orphans_recorded;
+        if (e.announced == StaleInfo::doa) ++m_doas_recorded;
+    }
 
     static void add_in_chain(StaleTally& t, const Entry& e)
     {

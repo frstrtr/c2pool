@@ -17,8 +17,11 @@
 //     mining_submit hands the job's block over;
 //   - LocalStaleLedger over a parent map: a mint that loses the head race is
 //     an orphan until an on-chain share of ours announces it; an off-chain
-//     DOA mint is a doa; a reorg back flips it; a share pruned before it
-//     settled stays off the chain; settled verdicts are permanent; bounded;
+//     DOA mint is a doa; a reorg back flips it; a share that leaves the
+//     tracker counts as it was last placed (on the chain: in chain, the
+//     oracle's removed_unstales; off it: an orphan); a share above the best
+//     share on another branch is off the chain; settled verdicts are
+//     permanent; bounded;
 //   - the same over a REAL ltc::ShareTracker chain: the byte a job built on
 //     the winning head announces (job_stale_info, main_ltc's ref_hash_fn
 //     step), and the pool stale count of the /global_stats provider
@@ -28,7 +31,10 @@
 //     share minted with another byte is not (the 253 and 254 cases);
 //   - main_ltc.cpp wires the ledger in (source pin): ref_hash_fn commits
 //     job_stale_info's byte and returns it with the frozen fields;
-//     create_share_fn records every minted share with its DOA verdict.
+//     create_share_fn reads the DOA verdict before the tracker try-lock and
+//     records every minted share with it; a timer settles the ledger once a
+//     minute;
+//   - the core hops (source pin): job entry, submit snapshot, mining_submit.
 // The stratum side (the byte frozen with the job, handed back at submit) is
 // pinned over TCP in MergedAuxStratumSession.SubmitCarriesTheStaleInfoItsJobCommittedTo.
 // ---------------------------------------------------------------------------
@@ -243,13 +249,16 @@ TEST(LtcStaleReport, LedgerTallyFollowsTheBestChainAndSettles)
     c.add(H(6), H(5), 7);
     EXPECT_EQ(next_stale_info(L.tally(c, H(6))), StaleInfo::none);
 
-    // A share of ours pruned before it settled stays off the chain.
+    // A share of ours that lost the head race and was then pruned before it
+    // settled stays off the chain (a job on the winner placed it off chain
+    // first: every share arrival re-notifies).
     c.add(H(7), H(6), 8);
     L.record_mint(H(7), false, StaleInfo::none);
     c.add(H(37), H(6), 8);
+    EXPECT_EQ(next_stale_info(L.tally(c, H(37))), StaleInfo::orphan);
     c.remove(H(7));
     EXPECT_EQ(next_stale_info(L.tally(c, H(37))), StaleInfo::orphan);
-    L.settle(c, H(37));   // gone -> folded as not in chain
+    L.settle(c, H(37));   // gone, last placed off chain -> folded as not in chain
     EXPECT_EQ(L.pending_count(), 3u) << "only the pruned entry settled";
     EXPECT_EQ(next_stale_info(L.tally(c, H(37))), StaleInfo::orphan);
 
@@ -281,6 +290,73 @@ TEST(LtcStaleReport, LedgerTallyFollowsTheBestChainAndSettles)
     c.add(a_next, tip, ++height);
     L.record_mint(a_next, false, StaleInfo::orphan);
     EXPECT_EQ(next_stale_info(L.tally(c, a_next)), StaleInfo::none);
+}
+
+// The oracle's removed_unstales (work.py:357-367): a share pruned while on
+// the best chain stays counted on the chain. Here: a pending share placed on
+// the chain (by a tally or a settle) that leaves the tracker before it is
+// kSettleDepth deep -- e.g. no job built for a long time (no miner), so the
+// entries settle only when the next job comes -- is folded as in chain, not
+// announced as an orphan.
+TEST(LtcStaleReport, AShareThatLeftTheTrackerWhileOnTheChainIsNoOrphan)
+{
+    FakeChain c;
+    c.add(H(0), uint256(), 1);
+    c.add(H(1), H(0), 2);   // ours
+    c.add(H(2), H(1), 3);
+    LocalStaleLedger L;
+    L.record_mint(H(1), false, StaleInfo::none);
+    EXPECT_EQ(next_stale_info(L.tally(c, H(2))), StaleInfo::none) << "placed on the chain";
+    // The chain moves on; the bottom (with our share) is pruned before any
+    // settle saw it kSettleDepth deep.
+    c.add(H(3), H(2), 4);
+    c.remove(H(0));
+    c.remove(H(1));
+    L.settle(c, H(3));
+    EXPECT_EQ(L.pending_count(), 0u);
+    const auto t = L.tally(c, H(3));
+    EXPECT_EQ(t.my_shares, 1u);
+    EXPECT_EQ(t.my_shares_in_chain, 1u) << "removed while on the best chain: counted on it";
+    EXPECT_EQ(next_stale_info(t), StaleInfo::none) << "no false orphan after an idle stretch";
+
+    // The same share, placed off the chain before it left: an orphan.
+    FakeChain d;
+    d.add(H(0), uint256(), 1);
+    d.add(H(1), H(0), 2);   // ours
+    d.add(H(21), H(0), 2);
+    d.add(H(22), H(21), 3);
+    LocalStaleLedger M;
+    M.record_mint(H(1), false, StaleInfo::none);
+    EXPECT_EQ(next_stale_info(M.tally(d, H(22))), StaleInfo::orphan);
+    d.remove(H(1));
+    M.settle(d, H(22));
+    EXPECT_EQ(M.pending_count(), 0u);
+    EXPECT_EQ(M.tally(d, H(22)).my_shares_in_chain, 0u);
+    EXPECT_EQ(next_stale_info(M.tally(d, H(22))), StaleInfo::orphan);
+}
+
+// A share above the best share is on the chain only while the best share is
+// its ancestor (minted on top of it, election pending); above it on another
+// branch it is off the chain.
+TEST(LtcStaleReport, AShareAboveTheBestOnAnotherBranchIsOffTheChain)
+{
+    FakeChain c;
+    c.add(H(0), uint256(), 1);
+    c.add(H(1), H(0), 2);
+    c.add(H(2), H(1), 3);
+    c.add(H(3), H(2), 4);   // ours, above best H(11)
+    c.add(H(11), H(0), 2);  // best: another branch, lower
+    int32_t depth = -1;
+    EXPECT_EQ(ltc::mint::place_minted_share(c, H(11), H(3), depth), ltc::mint::StalePlacement::off_chain);
+    EXPECT_EQ(depth, 0);
+    EXPECT_EQ(ltc::mint::place_minted_share(c, H(1), H(3), depth), ltc::mint::StalePlacement::in_chain)
+        << "best H(1) is its ancestor";
+    EXPECT_EQ(ltc::mint::place_minted_share(c, H(3), H(1), depth), ltc::mint::StalePlacement::in_chain);
+    EXPECT_EQ(depth, 2);
+    EXPECT_EQ(ltc::mint::place_minted_share(c, H(11), H(99), depth), ltc::mint::StalePlacement::gone);
+    LocalStaleLedger L;
+    L.record_mint(H(3), false, StaleInfo::none);
+    EXPECT_EQ(next_stale_info(L.tally(c, H(11))), StaleInfo::orphan);
 }
 
 TEST(LtcStaleReport, LedgerIsBoundedAndForgetsTheOldest)
@@ -596,4 +672,38 @@ TEST(LtcStaleReport, MainLtcCommitsTheJobsByteAndRecordsEveryMint)
     EXPECT_NE(at_bcast, std::string::npos) << "the record precedes the broadcast";
     // The /global_stats provider counts the announced stales with the lifted walk.
     EXPECT_EQ(count_of(src, "constintstale_ct=ltc::mint::count_announced_stales(chain,best,lb_actual);"), 1u);
+    // create_share_fn reads the template (its own mutex) BEFORE it tries the
+    // tracker lock, never while holding it.
+    const auto at_fn = src.find("set_create_share_fn(");
+    ASSERT_NE(at_fn, std::string::npos);
+    const auto at_doa = src.find(doa, at_fn);
+    const auto at_try = src.find("std::unique_lock<std::shared_mutex>tracker_lock(p2p_node->tracker_mutex(),std::try_to_lock);", at_fn);
+    ASSERT_NE(at_doa, std::string::npos);
+    ASSERT_NE(at_try, std::string::npos);
+    EXPECT_LT(at_doa, at_try) << "solve_doa is read before the tracker try-lock";
+    // The ledger also settles once a minute without jobs (best read before
+    // the tracker guard is taken: best_share_hash takes its own try-lock).
+    const std::string periodic = "constuint256best=p2p_node->best_share_hash();autoguard=p2p_node->read_tracker();if(guard)stale_ledger->settle(guard->chain,best);";
+    EXPECT_EQ(count_of(src, periodic), 1u);
+}
+
+// The core hops of the byte (they run over the live stratum server, pinned
+// here as source): the job entry freezes it from the ref_hash result, the
+// submit hands it back in the snapshot, mining_submit gives it to the share.
+TEST(LtcStaleReport, CoreCarriesTheJobsByteToTheShare)
+{
+    auto read = [](const std::string& rel) {
+        std::ifstream in(std::string(C2POOL_IMPL_DIR) + "/../core/" + rel);
+        EXPECT_TRUE(in.good()) << rel;
+        std::stringstream ss;
+        ss << in.rdbuf();
+        return strip_comments_and_space(ss.str());
+    };
+    const std::string stratum = read("stratum_server.cpp");
+    const std::string web = read("web_server.cpp");
+    EXPECT_EQ(count_of(stratum, "je.frozen_stale_info=cbr.snapshot.frozen_ref.stale_info;"), 1u);
+    EXPECT_EQ(count_of(stratum, "snapshot.frozen_ref.stale_info=job.frozen_stale_info;"), 1u);
+    EXPECT_EQ(count_of(stratum, "snapshot.stale_info=job.frozen_stale_info;"), 1u);
+    EXPECT_EQ(count_of(stratum, "boolis_dead=(job.stale_info!=0);"), 1u) << "the dead flag reads the job's own field";
+    EXPECT_EQ(count_of(web, "params.stale_info=job->stale_info;"), 1u) << "mining_submit: snapshot -> ShareCreationParams";
 }

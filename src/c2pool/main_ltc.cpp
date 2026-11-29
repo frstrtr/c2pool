@@ -7638,6 +7638,28 @@ int main(int argc, char* argv[]) {
             // ref_hash_fn reads it for the byte a job announces; create_share_fn
             // records every mint.
             auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
+            // It also settles once a minute when no job is built (no miner
+            // connected), so a share on the best chain is folded as on chain
+            // long before the tracker prunes it. best_share_hash() takes its
+            // own try-lock: read it before the tracker guard.
+            {
+                auto settle_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                auto settle_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                *settle_fn = [settle_fn, settle_timer, stale_ledger, &p2p_node](boost::system::error_code ec) {
+                    if (ec) return;  // cancelled (ioc stopped)
+                    settle_timer->expires_after(std::chrono::seconds(60));
+                    settle_timer->async_wait(*settle_fn);
+                    try {
+                        const uint256 best = p2p_node->best_share_hash();
+                        auto guard = p2p_node->read_tracker();
+                        if (guard) stale_ledger->settle(guard->chain, best);
+                    } catch (const std::exception& e) {
+                        LOG_WARNING << "[Pool] stale ledger settle: " << e.what();
+                    }
+                };
+                settle_timer->expires_after(std::chrono::seconds(60));
+                settle_timer->async_wait(*settle_fn);
+            }
             web_server.get_mining_interface()->set_ref_hash_fn(
                 [&p2p_node, &whale_detector, mi_for_share_bits, dev_donation, &web_server, &auto_ratchet, stale_ledger](
                     const uint256& frozen_prev_share,
