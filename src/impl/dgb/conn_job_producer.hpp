@@ -54,6 +54,10 @@ struct ConnJobRequest {
     // The tagged DOGE merged-mining commitment ([0x2c][44 B], empty when merged
     // mining is off): part of the coinbase scriptSig, so of the ref preimage.
     std::vector<unsigned char> aux_mm_scriptsig;
+    // V35 segwit_data of the job's transactions (coin::segwit_data_of):
+    // txid_merkle_link over [None] + txids, wtxid_merkle_root over [0] +
+    // wtxids; default: none, {[], 0} (coinbase-only).
+    SegwitData segwit_data;
 };
 
 /// {mint version, vote version} for the job, asked once (the AutoRatchet in
@@ -218,14 +222,14 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     rin.stale_info         = 0;
     // V35 is segwit-activated (python SEGWIT_ACTIVATION_VERSION 35): every
     // V35 share carries segwit_data and its generation transaction starts
-    // with the P2Pool witness commitment (p2pool-dgb-scrypt data.py
-    // generate_transaction). A DGB job carries no transactions, so the
-    // segwit_data is {txid_merkle_link {[], 0}, wtxid_merkle_root =
-    // merkle_hash([0]) = 0}. V36: unchanged (no segwit coinbase).
+    // with the P2Pool witness commitment over the segwit_data's wtxid root
+    // (p2pool-dgb-scrypt data.py generate_transaction): the job's
+    // transactions' (req.segwit_data; none: {[], 0}). V36: unchanged (no
+    // segwit coinbase).
     const bool v35_segwit = !use_v36_pplns && mint_version >= dgb::SEGWIT_ACTIVATION_VERSION;
     rin.has_segwit         = v35_segwit;
     if (v35_segwit)
-        rin.segwit_data = SegwitData{};
+        rin.segwit_data = req.segwit_data;
     rin.merged_addresses   = merged_addresses;
     rin.merged_payout_hash = merged_payout_hash;
     rin.far_share_hash     = far_share_hash;
@@ -243,7 +247,7 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     ain.coinbase_script = coinbase_scriptsig;
     apply_conn_mint_version(ain, mint_version, req.payout_script);
     if (v35_segwit)
-        ain.segwit_commitment_script = p2pool_witness_commitment_script(uint256());
+        ain.segwit_commitment_script = p2pool_witness_commitment_script(req.segwit_data.m_wtxid_merkle_root);
     ain.ref_params      = coin::make_work_ref_hash_params(rin, params);
     auto out = make_conn_pplns_inputs(ain, params);
 

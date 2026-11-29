@@ -10,6 +10,7 @@ set(dgb_coin_impl
     rpc.hpp rpc.cpp
     rpc_conf.hpp
     rpc_request.hpp
+    gbt_poller.hpp gbt_poller.cpp
     softfork_check.hpp
     p2p_connection.hpp p2p_connection.cpp
     p2p_node.cpp p2p_node.hpp
