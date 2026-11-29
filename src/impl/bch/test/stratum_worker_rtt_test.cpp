@@ -69,7 +69,7 @@ struct Rig {
 
     double rtt(const std::string& session_id) const
     {
-        return ws->get_stratum_workers().at(session_id).rtt_ms;
+        return ws->snapshot_stratum_workers().at(session_id).rtt_ms;
     }
 };
 
@@ -93,7 +93,7 @@ void ShareStatsUpdateLeavesFreshRttAlone()
     rig.base().update_stratum_worker_rtt("sess-1", 23.1);
     rig.base().update_stratum_worker("sess-1", 1.0e9, 0.0, 16.0, 4, 0, 0);
 
-    const auto w = rig.ws->get_stratum_workers().at("sess-1");
+    const auto w = rig.ws->snapshot_stratum_workers().at("sess-1");
     CHECK(w.rtt_ms == 23.1, "share-stats update must not touch rtt_ms, got " << w.rtt_ms);
     CHECK(w.accepted == 4u, "share-stats update still lands, got " << w.accepted);
 }
@@ -103,7 +103,7 @@ void UnknownSessionRttUpdateIsDropped()
     Rig rig;
     rig.base().update_stratum_worker_rtt("sess-unknown", 5.0);
 
-    const auto workers = rig.ws->get_stratum_workers();
+    const auto workers = rig.ws->snapshot_stratum_workers();
     CHECK(workers.count("sess-unknown") == 0u, "an unknown session is dropped, never inserted");
     CHECK(workers.size() == 1u, "registry size unchanged, got " << workers.size());
     CHECK(workers.at("sess-1").rtt_ms == 90.4, "the registered session is untouched");
@@ -114,10 +114,10 @@ void UnregisterEmptiesTheRegistry()
     Rig rig;
     rig.base().update_stratum_worker_rtt("sess-1", 23.1);
     rig.base().unregister_stratum_worker("sess-1");
-    CHECK(rig.ws->get_stratum_workers().empty(), "unregister removes the session");
+    CHECK(rig.ws->snapshot_stratum_workers().empty(), "unregister removes the session");
 
     rig.base().update_stratum_worker_rtt("sess-1", 12.0);
-    CHECK(rig.ws->get_stratum_workers().empty(),
+    CHECK(rig.ws->snapshot_stratum_workers().empty(),
           "an RTT sample racing the disconnect does not resurrect the session");
 }
 

@@ -206,13 +206,6 @@ void BCHWorkSource::update_stratum_worker_rtt(const std::string& session_id, dou
     it->second.rtt_ms = rtt_ms;
 }
 
-std::map<std::string, core::stratum::WorkerInfo>
-BCHWorkSource::get_stratum_workers() const
-{
-    std::lock_guard<std::mutex> lk(workers_mutex_);
-    return workers_;
-}
-
 // -- IWorkSource: work generation (slice-c) -----------------------------------
 
 std::shared_ptr<const bch::coin::rpc::WorkData>

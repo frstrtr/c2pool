@@ -195,12 +195,6 @@ public:
     /// update for an unregistered session is dropped, never inserted.
     void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
 
-    /// Thread-safe snapshot of the per-connection worker registry
-    /// (session_id -> WorkerInfo). The BCH stratum acceptor runs against this
-    /// work source, not the web MiningInterface, so this registry is the
-    /// ground truth the dashboard reads through set_stratum_workers_fn.
-    std::map<std::string, core::stratum::WorkerInfo> get_stratum_workers() const;
-
     /// Best Share card feed. The stratum session calls record_best_pseudoshare
     /// for every accepted pseudoshare with its achieved difficulty and the
     /// submit fields; the sink set here (the dashboard's MiningInterface,

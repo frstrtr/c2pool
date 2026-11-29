@@ -862,15 +862,6 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         // web-static so "/" resolves. Display-only — no share/reward/consensus.
         // src/impl/bch only (PER-COIN ISOLATION); zero src/core edits.
         mi->set_dashboard_always_ready(true);
-        // Bridge the stratum worker registry: sessions register on
-        // BCHWorkSource (the acceptor's IWorkSource), not on the web
-        // MiningInterface, so without this provider stratum.html and
-        // /local_stats listed no BCH workers at all. Mirrors main_btc.cpp /
-        // main_dash.cpp. Display-only.
-        mi->set_stratum_workers_fn([ws = work_source.get()]() {
-            return ws ? ws->get_stratum_workers()
-                      : std::map<std::string, core::stratum::WorkerInfo>{};
-        });
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
 
