@@ -491,7 +491,7 @@ public:
     /// As above, with the seed block's own timestamp and nBits. ASERT needs
     /// only the parent's height and time, so the block built directly on such a
     /// seed is held to its ASERT bits like any other block (validate_difficulty).
-    /// With time 0 (unknown) that one block's bits stay trusted, as before. The
+    /// With time 0 (unknown) that one block's nBits is not checked. The
     /// seed's nBits only feeds displays (the network difficulty at the seed).
     void set_dynamic_checkpoint(uint32_t height, const uint256& hash, uint32_t time,
                                 uint32_t bits) {
@@ -807,7 +807,7 @@ private:
         // Fast-start / dynamic checkpoint seeds carry a synthetic header (null
         // prev). A seed given only {height, hash} has a zero timestamp: the
         // block building directly on it has no real tip time to anchor the
-        // ASERT delta, so it is trusted for one block and its successors
+        // ASERT delta, so its nBits is not checked and its successors
         // validate against a real tip header. A seed that carries its block's
         // timestamp (the BCHN anchor record) is checked like any other parent.
         // (The true genesis also has a null prev but height 0, handled above.)

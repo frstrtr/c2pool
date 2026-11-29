@@ -331,7 +331,7 @@ public:
             if (attempt >= 5)
                 throw std::runtime_error("bch::EmbeddedDaemon: the header store under '"
                                          + m_state_dir + "' cannot be opened"
-                                         " (held by another c2pool-bch?)");
+                                         " (store locked, or it cannot be set aside or removed)");
             LOG_WARNING << "[EMB-BCH] header store open failed (attempt " << attempt
                         << "/5) -- retrying in 2 s";
             std::this_thread::sleep_for(std::chrono::seconds(2));

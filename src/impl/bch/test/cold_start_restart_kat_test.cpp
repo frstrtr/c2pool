@@ -206,7 +206,7 @@ void policy_through_the_p2p_paths() {
     }
 
     // 6. A body whose tx list is mutated (a duplicated last tx: same merkle
-    //    root) is not emitted; the honest body is.
+    //    root) is not emitted; the matching body is.
     {
         int emitted = 0;
         auto sub = d.node().full_block.subscribe([&](const bch::coin::BlockType&) { ++emitted; });

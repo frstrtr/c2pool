@@ -20,7 +20,7 @@
 // best-chain HeaderChain index (header sync precedes full-block download). A
 // block whose hash is not the best chain's block at its height (unsolicited
 // block, side branch, or one whose header has not been indexed yet) is never
-// folded: we cannot assign it a trustworthy height.
+// folded: it has no height on the best chain.
 //
 // Bodies may arrive out of height order (several are in flight at once, and a
 // tip block can arrive while older bodies are still being fetched). A body
