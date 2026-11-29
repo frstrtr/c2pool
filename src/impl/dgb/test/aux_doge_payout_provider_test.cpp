@@ -775,15 +775,16 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
     }
 }
 
-// The peek is the version the node last minted: an ACTIVATED ratchet on an
-// empty chain still mints V35 (the rule stays on), a CONFIRMED one mints V36
-// (the rule off); before the first job, the ratchet's state.
+// The peek is the version the node's last job minted; before the first job
+// (and after a call with no best share: the ratchet's bootstrap answer, an
+// ACTIVATED ratchet's V35), the ratchet's state.
 TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
 {
     const auto dir = std::filesystem::temp_directory_path();
     dgb::ShareTracker empty;
     for (const auto& [state, before, after] :
          {std::tuple<const char*, int64_t, int64_t>{"activated", 36, 35}, {"confirmed", 36, 36}, {"voting", 35, 35}}) {
+        // `after`: what select returns with no best share.
         const auto path = (dir / ("dgb-pre36-peek-" + std::string(state) + ".json")).string();
         {
             std::ofstream f(path);
@@ -793,7 +794,7 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
         EXPECT_EQ(policy.mint_version_peek(), before) << state << " before the first job";
         const auto [mint, vote] = policy.select(empty, uint256());
         EXPECT_EQ(mint, after) << state;
-        EXPECT_EQ(policy.mint_version_peek(), mint) << state << ": the peek is not the version minted";
+        EXPECT_EQ(policy.mint_version_peek(), before) << state << ": a call with no best share moved the peek";
         std::filesystem::remove(path);
     }
     // A CONFIRMED ratchet on a full window the network votes 35 for follows
