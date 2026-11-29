@@ -179,6 +179,19 @@ public:
     static constexpr uint64_t UNDERFILL_MIN_FILL_BYTES = 50'000ull; // < this = near-empty block
     static constexpr uint64_t UNDERFILL_BACKLOG_SLACK  = 50'000ull; // unselected fee-paying material that should have filled it
 
+    /// The underfill guard's predicate (DOGE's, doge/coin/template_builder.hpp):
+    /// a near-empty template while the pool holds fee-paying backlog that
+    /// should have filled it. `priced_bytes` is the pool's priced txs
+    /// (Mempool::priced_bytes): an unpriced tx enters no template, so it is
+    /// no backlog (a partial UTXO view holds hundreds of them).
+    static bool underfill(uint64_t selected_bytes, uint64_t priced_bytes, uint64_t mempool_fees)
+    {
+        const bool near_empty  = selected_bytes < UNDERFILL_MIN_FILL_BYTES;
+        const bool has_backlog = mempool_fees > 0
+                              && priced_bytes > selected_bytes + UNDERFILL_BACKLOG_SLACK;
+        return near_empty && has_backlog;
+    }
+
     /// litecoind's CBlockIndex::GetMedianTimePast (chain.h): the median of the
     /// timestamps of `tip` and up to 10 of its ancestors.
     static int64_t median_time_past(const HeaderChain& chain, const IndexEntry& tip)
@@ -521,10 +534,11 @@ public:
             const uint64_t w = ext->weight();
             select_weight = w < max_weight ? static_cast<uint32_t>(max_weight - w) : 0;
         }
+        Mempool::SelectionLeftOut left_out;   // the underfill guard's split
         auto [selected_txs, total_fees] = degraded == nullptr
             ? pool.get_sorted_txs_with_fees(select_weight, LockTimeCutoff{next_h, mtp, [&chain](uint32_t h) {
                   return median_time_past_at(chain, h);
-              }}, &seed)
+              }}, &seed, &left_out)
             : std::pair<std::vector<Mempool::SelectedTx>, uint64_t>{};
 
         // coinbasevalue = block reward + included transaction fees
@@ -588,20 +602,26 @@ public:
         // fabricate transactions, so we surface loudly (WARNING) for
         // contabo-prod-watch / the operator rather than shipping a false-empty
         // block as normal. Genuinely empty mempools never trip this, nor does a
-        // degraded template (the gate chose empty; it says so itself).
+        // degraded template (the gate chose empty; it says so itself). The
+        // backlog is the priced txs only: an unpriced tx enters no template
+        // (the field's alarms on a partial view were that backlog). The line
+        // also names the priced txs no block on this view can carry yet (an
+        // unselected pool parent, an input absent from the view).
         if (!degraded) {
             const uint64_t mempool_bytes = static_cast<uint64_t>(pool.byte_size());
+            const uint64_t priced_bytes  = pool.priced_bytes();
             const uint64_t mempool_fees  = pool.total_fees();
-            const bool near_empty  = selected_bytes < UNDERFILL_MIN_FILL_BYTES;
-            const bool has_backlog = mempool_fees > 0
-                                  && mempool_bytes > selected_bytes + UNDERFILL_BACKLOG_SLACK;
-            if (near_empty && has_backlog) {
+            if (underfill(selected_bytes, priced_bytes, mempool_fees)) {
                 LOG_WARNING << "[EMB-LTC] TemplateBuilder UNDERFILL: selected "
                             << selected_txs.size() << " tx / " << selected_bytes
                             << "B into template while mempool holds " << pool.size()
-                            << " tx / " << mempool_bytes << "B (" << mempool_fees
-                            << " sat fees) — near-empty block on a non-empty "
-                            << "mempool; template-fill regression, gates cutover.";
+                            << " tx / " << mempool_bytes << "B (" << priced_bytes
+                            << "B priced, " << mempool_fees << " sat fees; left out: "
+                            << left_out.parent_unselected.txs << " tx / "
+                            << left_out.parent_unselected.bytes << "B with an unselected parent, "
+                            << left_out.coin_absent.txs << " tx / "
+                            << left_out.coin_absent.bytes << "B with an input absent from the view)"
+                            << " — near-empty block on a non-empty mempool; template-fill regression, gates cutover.";
             }
         }
 

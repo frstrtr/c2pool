@@ -444,6 +444,10 @@ public:
         std::atomic<uint64_t> orphans_promoted{0};      // orphans admitted once their parent was
         std::atomic<uint64_t> orphans_dropped{0};       // orphans expired, evicted or too large
         std::atomic<uint64_t> admitted_unpriced{0};     // admitted with a view but fee unknown (an input the partial view lacks)
+        // The last selection's priced txs no block on this view can carry yet
+        // (SelectionLeftOut): txs, wire bytes, fees.
+        std::atomic<uint64_t> left_parent_txs{0}, left_parent_bytes{0}, left_parent_fee{0};
+        std::atomic<uint64_t> left_coin_txs{0}, left_coin_bytes{0}, left_coin_fee{0};
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -668,7 +672,8 @@ public:
     ///  "template_sigop_skipped", "template_sigop_cost", "template_bip68_skipped",
     ///  "sigop_limit", "orphans",
     ///  "orphans_promoted", "orphans_dropped", "admitted_unpriced",
-    ///  "still_unknown"}
+    ///  "still_unknown", "template_left_out": {"parent_unselected",
+    ///  "coin_absent"}: {"txs", "bytes", "fee_sat"} of the last selection}
     nlohmann::json reject_stats_json() const {
         nlohmann::json rejected = nlohmann::json::object();
         for (int c = 0; c < Reject::count; ++c)
@@ -693,6 +698,15 @@ public:
             {"orphans_dropped", m_stats.orphans_dropped.load(std::memory_order_relaxed)},
             {"admitted_unpriced", m_stats.admitted_unpriced.load(std::memory_order_relaxed)},
             {"still_unknown", unpriced_count()},
+            {"template_left_out", {
+                {"parent_unselected", {
+                    {"txs", m_stats.left_parent_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_parent_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_parent_fee.load(std::memory_order_relaxed)}}},
+                {"coin_absent", {
+                    {"txs", m_stats.left_coin_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_coin_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_coin_fee.load(std::memory_order_relaxed)}}}}},
         };
     }
 
@@ -1019,6 +1033,22 @@ public:
     /// outpoints it spends (no selected tx spends one again: the HogEx's own
     /// inputs) and the txids it carries (never selected again; a pool tx
     /// that spends one of their outputs may follow them).
+    /// Priced txs a selection left out because no block on this view can
+    /// carry them yet (UNDERFILL split): `parent_unselected`, an input's
+    /// parent is in the pool but not in the template (an unpriced parent, or
+    /// one left out itself); `coin_absent`, an input in neither the pool nor
+    /// the view (nor the template's seed). A tx with both counts as the
+    /// first. Counted after the selection; the selection is unchanged.
+    struct LeftOut {
+        uint64_t txs{0};
+        uint64_t bytes{0};   // wire bytes (base + witness), as priced_bytes counts them
+        uint64_t fee{0};
+    };
+    struct SelectionLeftOut {
+        LeftOut parent_unselected;
+        LeftOut coin_absent;
+    };
+
     struct SelectionSeed {
         std::set<std::pair<uint256, uint32_t>> consumed;
         std::set<uint256> in_template;
@@ -1087,10 +1117,13 @@ public:
     /// (SelectionSeed: at least the HogEx's inputs); those txs are not in the
     /// result, nor in total_fees. A HogAddr coin is never spent by a
     /// selected tx.
+    /// With `left_out` it also receives the selection's SelectionLeftOut (the
+    /// stats keep the last one).
     std::pair<std::vector<SelectedTx>, uint64_t>
     get_sorted_txs_with_fees(uint32_t max_weight,
                              std::optional<LockTimeCutoff> final_at = std::nullopt,
-                             const SelectionSeed* seed = nullptr) const {
+                             const SelectionSeed* seed = nullptr,
+                             SelectionLeftOut* left_out = nullptr) const {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::vector<SelectedTx> result;
@@ -1248,6 +1281,40 @@ public:
         if (!bip68_left_out.empty())
             m_stats.template_bip68_skipped.fetch_add(bip68_left_out.size(), std::memory_order_relaxed);
         m_stats.template_sigop_cost.store(sigop_used, std::memory_order_relaxed);
+
+        // UNDERFILL split: the priced txs left out because an input is not
+        // there for this template (counted, not selected differently).
+        SelectionLeftOut lo;
+        for (const auto& [txid, entry] : m_pool) {
+            if (!entry.fee_known || selected.count(txid))
+                continue;
+            bool parent_out = false, coin_out = false;
+            for (const auto& vin : entry.tx.vin) {
+                auto parent = m_pool.find(vin.prevout.hash);
+                if (parent != m_pool.end() && vin.prevout.index < parent->second.tx.vout.size()) {
+                    if (!selected.count(vin.prevout.hash))
+                        parent_out = true;
+                } else if (!selected.count(vin.prevout.hash)) {
+                    core::coin::Coin coin;
+                    if (!utxo->get_coin(core::coin::Outpoint(vin.prevout.hash, vin.prevout.index), coin))
+                        coin_out = true;
+                }
+            }
+            LeftOut* bucket = parent_out ? &lo.parent_unselected : coin_out ? &lo.coin_absent : nullptr;
+            if (!bucket)
+                continue;
+            ++bucket->txs;
+            bucket->bytes += uint64_t{entry.base_size} + entry.witness_size;
+            bucket->fee += entry.fee;
+        }
+        m_stats.left_parent_txs.store(lo.parent_unselected.txs, std::memory_order_relaxed);
+        m_stats.left_parent_bytes.store(lo.parent_unselected.bytes, std::memory_order_relaxed);
+        m_stats.left_parent_fee.store(lo.parent_unselected.fee, std::memory_order_relaxed);
+        m_stats.left_coin_txs.store(lo.coin_absent.txs, std::memory_order_relaxed);
+        m_stats.left_coin_bytes.store(lo.coin_absent.bytes, std::memory_order_relaxed);
+        m_stats.left_coin_fee.store(lo.coin_absent.fee, std::memory_order_relaxed);
+        if (left_out)
+            *left_out = lo;
 
         return {std::move(result), total_fees};
     }
