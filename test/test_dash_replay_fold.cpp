@@ -24,6 +24,10 @@
 ///       - operator split: MN 1dae04ea…b7a0 carries nOperatorReward=800bps
 ///         + a set scriptOperatorPayout through the whole sequence (the
 ///         h=2516595 bad-cb-payee field class, derived from history).
+///     And REAL TESTNET bytes under Dash Core v24 (prestate format /2): the
+///     h=1596476 pre-list with 44 version-3 states, the h=1596477 ProDisTx
+///     dissolution of a shared masternode, and the h=1596480 share-split
+///     payment of another (end of file).
 ///
 ///  2. SYNTHETIC VECTORS with independently hand-built expected SML entry
 ///     sets (never the engine's own output): registration/internalId,
@@ -37,6 +41,8 @@
 #include <gtest/gtest.h>
 
 #include <impl/dash/coin/replay_fold_engine.hpp>
+#include <impl/dash/coin/replay_fold_consumer.hpp>   // S1: a refused block does not latch the lane
+#include <impl/dash/coin/replay_prestate.hpp>        // the runtime twin of parse_prestate_into
 #include <impl/dash/coin/vendor/cbtx.hpp>
 #include <impl/dash/coin/vendor/llmq_commitment.hpp>
 #include <impl/dash/coin/vendor/providertx.hpp>
@@ -55,6 +61,8 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
+#include <span>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -69,6 +77,12 @@
 #include "data/dash_replay_block_2516759.inc"
 #include "data/dash_replay_block_2516760.inc"
 #include "data/dash_replay_quorum_2516412.inc"
+// Dash Core v24 on testnet (DEPLOYMENT_V24 active since 1,578,000).
+#include "data/dash_replay_prestate_testnet_1596476.inc"
+#include "data/dash_replay_block_testnet_1596477.inc"
+#include "data/dash_replay_block_testnet_1596478.inc"
+#include "data/dash_replay_block_testnet_1596479.inc"
+#include "data/dash_replay_block_testnet_1596480.inc"
 
 using dash::coin::BlockType;
 using dash::coin::MutableTransaction;
@@ -182,6 +196,9 @@ static std::vector<std::string> split_ws(const std::string& line)
     return out;
 }
 
+// Formats /1 (26 fields) and /2 (Dash Core v24: a 27th field carrying a
+// version-3 state's MnStateV24Ext as hex, `-` on a v1/v2 row) — the same
+// contract as the runtime loader (replay_prestate.hpp parse_prestate_text).
 static void parse_prestate_into(const char* text, PrestateFixture& fx,
                                 bool canonicalize_opkeys = true)
 {
@@ -189,7 +206,8 @@ static void parse_prestate_into(const char* text, PrestateFixture& fx,
     std::string line;
     size_t declared = 0;
     EXPECT_TRUE(std::getline(is, line));
-    EXPECT_EQ(line, "c2pool-dash-replay-prestate/1");
+    const bool format2 = line == "c2pool-dash-replay-prestate/2";
+    ASSERT_TRUE(format2 || line == "c2pool-dash-replay-prestate/1") << line;
     while (std::getline(is, line)) {
         if (line.empty()) continue;
         auto f = split_ws(line);
@@ -200,7 +218,7 @@ static void parse_prestate_into(const char* text, PrestateFixture& fx,
         if (f[0] == "mnroot")    { fx.mnroot_display = f[1]; continue; }
         if (f[0] == "count")     { declared = std::stoul(f[1]); continue; }
         ASSERT_EQ(f[0], "mn") << "unknown fixture line: " << line;
-        ASSERT_EQ(f.size(), 26u) << line;
+        ASSERT_EQ(f.size(), format2 ? 27u : 26u) << line;
         uint256 protx = u256_wire(f[1]);
         ReplayMNState st;
         st.confirmedHash = (f[2] == "-") ? uint256{} : u256_wire(f[2]);
@@ -257,6 +275,20 @@ static void parse_prestate_into(const char* text, PrestateFixture& fx,
         st.collateralOutpoint.hash  = u256_wire(f[23]);
         st.collateralOutpoint.index = static_cast<uint32_t>(std::stoul(f[24]));
         st.internalId               = std::stoull(f[25]);
+        if (dash::coin::v24::state_has_ext(st.nVersion)) {
+            // A v3 state: payout list / share table / early-exit terms /
+            // ExtNetInfo in field 27, no single payout script, no legacy
+            // service.
+            ASSERT_TRUE(format2) << "version-3 state in a /1 fixture: " << line;
+            ASSERT_EQ(f[14], "-") << line;
+            std::vector<uint8_t> blob;
+            ASSERT_TRUE(f[26] != "-" && hex_to_bytes(f[26], blob)) << line;
+            ::PackStream bs(blob);
+            bs >> st.v24;
+            ASSERT_TRUE(bs.empty()) << "trailing bytes after the v24 field: " << line;
+        } else if (format2) {
+            ASSERT_EQ(f[26], "-") << "v24 field on a pre-v3 row: " << line;
+        }
         fx.entries.emplace_back(protx, std::move(st));
     }
     EXPECT_EQ(fx.entries.size(), declared);
@@ -325,12 +357,16 @@ static DmlFoldEngine seed_from_fixture(const PrestateFixture& fx)
 {
     FoldConfig cfg;
     cfg.enabled = true; // W1 feature flag — explicit opt-in, tests only
+    // The chain's own heights (DIP3, V19, MN_RR, V24, confirmations).
+    if (fx.network == "testnet") cfg.gates = FoldGates::testnet();
     DmlFoldEngine eng(cfg);
     auto entries = fx.entries;
     uint256 anchor_hash;
     anchor_hash.SetHex(fx.blockhash_display);
+    // The fixtures are dashd `protx list` captures: their poSePenalty IS
+    // dashd's value, so the certainty bounds start exact.
     eng.seed(std::move(entries), fx.entries.size(), fx.height, anchor_hash,
-             fx.network);
+             fx.network, dash::coin::replay::SeedPenalties::Exact);
     EXPECT_EQ(eng.compute_sml_root().GetHex(), fx.mnroot_display)
         << "prestate does not reproduce the committed root at h=" << fx.height;
     return eng;
@@ -612,6 +648,10 @@ TEST(DashReplayFoldReal, PoSePunishAndCaseDBan2516412)
     ASSERT_NE(still_valid, nullptr);
     EXPECT_FALSE(still_valid->IsBanned());
     EXPECT_EQ(still_valid->nPoSePenalty, 1961);
+    // Exact seed => exact bounds through decay + punish + ban.
+    EXPECT_EQ(still_valid->nPoSePenaltyHi, 1961);
+    EXPECT_EQ(banned->nPoSePenaltyHi, 2972);
+    EXPECT_EQ(r.root_resolved_bans, 0u);
 
     expect_coinbase_pays(blk, eng, r);
 }
@@ -753,7 +793,22 @@ static BlockType make_block(uint32_t height, const uint256& prev_hash,
     b.m_bits           = 0x1e0fffff;
     b.m_nonce          = height;
     auto cb = make_coinbase(height, committed_root);
+    // Dash Core v24: a v3 or shared payee is paid its whole payout set
+    // (v24::expected_mn_outputs), which the fold checks exactly.
+    const ReplayMNState* v24_payee = nullptr;
     if (pay_from) {
+        if (const auto pp = pay_from->project_payee(static_cast<int32_t>(height)))
+            if (const ReplayMNState* st = pay_from->find(*pp))
+                if (st->nVersion >= ProTxVersion::EXT_ADDR || !st->v24.shares.empty()) v24_payee = st;
+    }
+    if (v24_payee) {
+        for (const auto& o : dash::coin::v24::expected_mn_outputs(*v24_payee, 100'000'000)) {
+            TxOut out;
+            out.value = o.amount;
+            out.scriptPubKey.m_data = o.script;
+            cb.vout.push_back(std::move(out));
+        }
+    } else if (pay_from) {
         auto script = projected_payout_script(*pay_from,
                                               static_cast<int32_t>(height));
         if (!script.empty()) {
@@ -834,15 +889,18 @@ TEST(DashReplayFoldSynthetic, FeatureFlagOffRefusesEveryFold)
     EXPECT_NE(r.error.find("not enabled"), std::string::npos);
 }
 
-TEST(DashReplayFoldSynthetic, V24ActiveFailsClosed)
+// Dash Core v24: the blanket "refuse every fold once V24 is active" guard is
+// gone now that the v24 transitions are ported; a block at the activation
+// height folds and self-checks like any other.
+TEST(DashReplayFoldSynthetic, V24ActiveFoldsAndSelfChecks)
 {
     auto cfg = synth_cfg();
-    cfg.gates.v24_active = true;
+    cfg.gates.v24_height = 101;
     DmlFoldEngine eng(cfg);
     eng.seed({}, 0, 100, raw256(9));
     auto r = eng.fold_block(make_block(101, raw256(9), uint256{}), 101);
-    ASSERT_FALSE(r.ok);
-    EXPECT_NE(r.error.find("V24"), std::string::npos);
+    EXPECT_TRUE(r.ok) << r.error;
+    EXPECT_FALSE(eng.poisoned());
 }
 
 TEST(DashReplayFoldSynthetic, ForwardContiguousCursorOnly)
@@ -892,6 +950,61 @@ TEST(DashReplayFoldSynthetic, RegisterFoldsPayloadAndAssignsInternalIds)
     EXPECT_EQ(eng.find(mn1)->collateralOutpoint.hash, p1.collateralOutpoint.hash);
 }
 
+// The legacy services Dash Core reads as an EMPTY MnNetInfo although their
+// bytes are not all zero (CNetAddr::SetLegacyIPv6 + IsValid; confirmed with
+// dashd 24.0.0 decoderawtransaction: `addresses` is {} for each).
+static std::vector<std::pair<const char*, dash::coin::vendor::LegacyNetService>> core_empty_services()
+{
+    using L = dash::coin::vendor::LegacyNetService;
+    auto mk = [](std::array<uint8_t, 16> ip, uint16_t port) { L l; l.ip = ip; l.port_be = port; return l; };
+    std::array<uint8_t, 16> m4{};
+    m4[10] = 0xff; m4[11] = 0xff;
+    auto none = m4; none[12] = none[13] = none[14] = none[15] = 0xff;
+    std::array<uint8_t, 16> tor{0xfd, 0x87, 0xd8, 0x7e, 0xeb, 0x43, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    std::array<uint8_t, 16> internal{0xfd, 0x6b, 0x88, 0xc0, 0x87, 0x24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    std::array<uint8_t, 16> doc{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return {{"::ffff:0.0.0.0:9999", mk(m4, 9999)},
+            {"::ffff:255.255.255.255:9999", mk(none, 9999)},
+            {"[::]:9999", mk({}, 9999)},
+            {"TORv2-in-IPv6", mk(tor, 9999)},
+            {"internal-in-IPv6", mk(internal, 9999)},
+            {"[2001:db8::1]:9999", mk(doc, 9999)}};
+}
+
+// P-1: Core hashes and bans a registration whose service address is invalid
+// exactly as an empty one. The fold must commit the same root (the old code
+// copied the raw bytes, kept the MN valid, and diverged).
+TEST(DashReplayFoldSynthetic, InvalidNonZeroServiceRegistersAsCoreEmpty)
+{
+    for (const auto& [name, svc] : core_empty_services()) {
+        SCOPED_TRACE(name);
+        ASSERT_TRUE(svc.IsEmpty());
+        DmlFoldEngine eng(synth_cfg());
+        eng.seed({}, 0, 100, raw256(9));
+        auto p = make_proreg(1);
+        p.netInfo = svc;
+        auto tx = make_special_tx(1, p, 1);
+        const uint256 mn = tx_hash_of(tx);
+        auto e = expected_entry_of(p, mn, /*valid=*/false);
+        e.netAddress = {};
+        e.netPort    = 0;
+        auto r = eng.fold_block(make_block(101, raw256(9), root_of({e}), {tx}), 101);
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(r.banned, 1u);
+        EXPECT_TRUE(eng.find(mn)->IsBanned());
+        EXPECT_EQ(eng.find(mn)->netInfo, dash::coin::vendor::LegacyNetService{});
+    }
+    // A valid address is untouched (byte-identical leaf, not banned).
+    DmlFoldEngine eng(synth_cfg());
+    eng.seed({}, 0, 100, raw256(9));
+    auto p = make_proreg(1);
+    auto tx = make_special_tx(1, p, 1);
+    ASSERT_FALSE(p.netInfo.IsEmpty());
+    auto r = eng.fold_block(make_block(101, raw256(9), root_of({expected_entry_of(p, tx_hash_of(tx))}), {tx}), 101);
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.banned, 0u);
+}
+
 TEST(DashReplayFoldSynthetic, EmptyNetInfoRegistersBannedThenProUpServRevives)
 {
     DmlFoldEngine eng(synth_cfg());
@@ -927,7 +1040,7 @@ TEST(DashReplayFoldSynthetic, EmptyNetInfoRegistersBannedThenProUpServRevives)
     e2.netAddress = up.netInfo.ip;
     e2.netPort    = up.netInfo.port_be;
     auto r2 = eng.fold_block(
-        make_block(102, raw256(10), root_of({e2}), {uptx}), 102);
+        make_block(102, eng.block_hash(), root_of({e2}), {uptx}), 102);
     ASSERT_TRUE(r2.ok) << r2.error;
     EXPECT_EQ(r2.revived, 1u);
     EXPECT_FALSE(eng.find(mn)->IsBanned());
@@ -1001,7 +1114,7 @@ TEST(DashReplayFoldSynthetic, OperatorKeyChangeResetsAndBans)
         up.scriptOperatorPayout.m_data = script_bytes(0x99);
         auto uptx = make_special_tx(2, up, 2);
         auto r = eng.fold_block(
-            make_block(102, raw256(10), root_of({expected_entry_of(p, mn)}),
+            make_block(102, eng.block_hash(), root_of({expected_entry_of(p, mn)}),
                        {uptx}, &eng), 102);
         ASSERT_TRUE(r.ok) << r.error;
         EXPECT_FALSE(eng.find(mn)->scriptOperatorPayout.m_data.empty());
@@ -1027,7 +1140,7 @@ TEST(DashReplayFoldSynthetic, OperatorKeyChangeResetsAndBans)
     e.keyIDVoting    = upr.keyIDVoting;
     e.isValid        = false; // banned until a ProUpServTx revives
     e.nType          = MnType::REGULAR;
-    auto r = eng.fold_block(make_block(103, raw256(11), root_of({e}), {uprtx}, &eng),
+    auto r = eng.fold_block(make_block(103, eng.block_hash(), root_of({e}), {uprtx}, &eng),
                             103);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.banned, 1u);
@@ -1042,6 +1155,83 @@ TEST(DashReplayFoldSynthetic, OperatorKeyChangeResetsAndBans)
     EXPECT_EQ(st->scriptPayout.m_data, upr.scriptPayout.m_data);
     // The split BPS is DMN-level and survives the operator reset.
     EXPECT_EQ(st->nOperatorReward, 800);
+}
+
+// nOperatorReward == 10000 (the 2026-10-28 mn-payout-split-unprovable
+// incident class). dashd masternode/payments.cpp:65-79: with the operator
+// script set, operatorReward == masternodeReward, the owner remainder is 0 and
+// `if (masternodeReward > 0)` emits NO owner output — the coinbase pays the
+// projected masternode at its OPERATOR script only. The fold's pass-6 payee
+// cross-check must therefore look for that script; checking scriptPayout here
+// false-poisons a byte-correct fold (and this engine also runs on the cold
+// MN-CKPT path that feeds the diff store).
+TEST(DashReplayFoldSynthetic, ReplayFoldPayeeCheckAcceptsFullOperatorSplit)
+{
+    // Build the same two-block history twice: one engine sees the operator-
+    // only payment dashd makes, the other an owner-only payment dashd could
+    // not have made for this state.
+    auto history = [](DmlFoldEngine& eng, uint256& mn, CProRegTx& p) {
+        eng.seed({}, 0, 100, raw256(9));
+        p  = make_proreg(1, /*operator_reward_bps=*/10000);
+        auto tx = make_special_tx(1, p, 1);
+        mn = tx_hash_of(tx);
+        auto r1 = eng.fold_block(
+            make_block(101, raw256(9), root_of({expected_entry_of(p, mn)}),
+                       {tx}, &eng), 101);
+        ASSERT_TRUE(r1.ok) << r1.error;
+        // The operator sets its payout script (ProUpServTx). Block 102 is
+        // still built from the PRE-block list, where no operator script is
+        // set yet, so dashd pays the owner the whole share there.
+        CProUpServTx up;
+        up.nVersion  = ProTxVersion::BASIC_BLS;
+        up.proTxHash = mn;
+        up.netInfo   = p.netInfo;
+        up.scriptOperatorPayout.m_data = script_bytes(0x99);
+        auto uptx = make_special_tx(2, up, 2);
+        auto r2 = eng.fold_block(
+            make_block(102, eng.block_hash(), root_of({expected_entry_of(p, mn)}),
+                       {uptx}, &eng), 102);
+        ASSERT_TRUE(r2.ok) << r2.error;
+        ASSERT_EQ(eng.find(mn)->nOperatorReward, 10000);
+        ASSERT_EQ(eng.find(mn)->scriptOperatorPayout.m_data, script_bytes(0x99));
+    };
+    auto paying = [](const DmlFoldEngine& eng, const CProRegTx& p, const uint256& mn,
+                     const std::vector<unsigned char>& script) {
+        auto b = make_block(103, eng.block_hash(), root_of({expected_entry_of(p, mn)}));
+        TxOut out;
+        out.value = 77'055'682;
+        out.scriptPubKey.m_data = script;
+        b.m_txs[0].vout.push_back(std::move(out));
+        return b;
+    };
+
+    {
+        DmlFoldEngine eng(synth_cfg());
+        uint256 mn; CProRegTx p;
+        history(eng, mn, p);
+        if (HasFatalFailure()) return;
+        ASSERT_TRUE(eng.project_payee(103).has_value());
+        ASSERT_EQ(*eng.project_payee(103), mn);
+        auto r = eng.fold_block(paying(eng, p, mn, script_bytes(0x99)), 103);
+        ASSERT_TRUE(r.ok)
+            << "a coinbase paying ONLY the operator script is dashd's exact"
+               " output set for a bps=10000 masternode: " << r.error;
+        EXPECT_TRUE(r.payee_paid_verified);
+        EXPECT_FALSE(eng.poisoned());
+        EXPECT_EQ(eng.find(mn)->nLastPaidHeight, 103);
+    }
+    {
+        DmlFoldEngine eng(synth_cfg());
+        uint256 mn; CProRegTx p;
+        history(eng, mn, p);
+        if (HasFatalFailure()) return;
+        auto r = eng.fold_block(paying(eng, p, mn, p.scriptPayout.m_data), 103);
+        ASSERT_FALSE(r.ok)
+            << "an owner-only coinbase cannot have been built by dashd from a"
+               " bps=10000 state with an operator script — exact script"
+               " equality, never 'any script of this masternode'";
+        EXPECT_NE(r.error.find("PAYEE MISMATCH"), std::string::npos) << r.error;
+    }
 }
 
 TEST(DashReplayFoldSynthetic, ProUpRevRevokesAndRecordsReason)
@@ -1067,7 +1257,7 @@ TEST(DashReplayFoldSynthetic, ProUpRevRevokesAndRecordsReason)
     e.proRegTxHash = mn;
     e.keyIDVoting  = p.keyIDVoting;
     e.isValid      = false;
-    auto r = eng.fold_block(make_block(102, raw256(10), root_of({e}), {revtx}, &eng),
+    auto r = eng.fold_block(make_block(102, eng.block_hash(), root_of({e}), {revtx}, &eng),
                             102);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.revoked, 1u);
@@ -1097,7 +1287,7 @@ TEST(DashReplayFoldSynthetic, CollateralReplacementRemovesOldMN)
     auto tx2 = make_special_tx(1, p2, 2);
     const uint256 mn2 = tx_hash_of(tx2);
     auto r = eng.fold_block(
-        make_block(102, raw256(10), root_of({expected_entry_of(p2, mn2)}),
+        make_block(102, eng.block_hash(), root_of({expected_entry_of(p2, mn2)}),
                    {tx2}, &eng), 102);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.collateral_replaced, 1u);
@@ -1180,7 +1370,7 @@ TEST(DashReplayFoldSynthetic, PunishDecayBanReviveLifecycle)
 
     // Block 102: punish #1 → penalty 66, no ban (66 < 100), root unchanged.
     auto r = eng.fold_block(
-        make_block(102, raw256(10), root_of({ea, eb, ec}), {make_qc(4)}, &eng), 102);
+        make_block(102, eng.block_hash(), root_of({ea, eb, ec}), {make_qc(4)}, &eng), 102);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.punished, 1u);
     EXPECT_EQ(r.banned, 0u);
@@ -1193,7 +1383,7 @@ TEST(DashReplayFoldSynthetic, PunishDecayBanReviveLifecycle)
     auto ea_banned = ea;
     ea_banned.isValid = false;
     r = eng.fold_block(
-        make_block(103, raw256(11), root_of({ea_banned, eb, ec}),
+        make_block(103, eng.block_hash(), root_of({ea_banned, eb, ec}),
                    {make_qc(5)}, &eng), 103);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.decayed, 1u);
@@ -1213,7 +1403,7 @@ TEST(DashReplayFoldSynthetic, PunishDecayBanReviveLifecycle)
     null_qc.commitment.signers      = {false, false, false};
     null_qc.commitment.validMembers = {false, false, false};
     r = eng.fold_block(
-        make_block(104, raw256(12), root_of({ea_banned, eb, ec}),
+        make_block(104, eng.block_hash(), root_of({ea_banned, eb, ec}),
                    {make_special_tx(6, null_qc, 6)}, &eng), 104);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.punished, 0u);
@@ -1226,7 +1416,7 @@ TEST(DashReplayFoldSynthetic, PunishDecayBanReviveLifecycle)
     up.proTxHash = a;
     up.netInfo   = pa.netInfo;
     r = eng.fold_block(
-        make_block(105, raw256(13), root_of({ea, eb, ec}),
+        make_block(105, eng.block_hash(), root_of({ea, eb, ec}),
                    {make_special_tx(2, up, 7)}, &eng), 105);
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(r.revived, 1u);
@@ -1252,12 +1442,14 @@ TEST(DashReplayFoldSynthetic, ConfirmedHashSetAtMinimumConfirmations)
     // confirmedHash = hash(116) = that block's own hashPrevBlock.
     for (uint32_t h = 102; h <= 116; ++h) {
         auto r = eng.fold_block(
-            make_block(h, raw256(static_cast<uint8_t>(h)), root_of({e}), {}, &eng), h);
+            make_block(h, eng.block_hash(), root_of({e}), {}, &eng), h);
         ASSERT_TRUE(r.ok) << "h=" << h << ": " << r.error;
         EXPECT_EQ(r.confirmed, 0u) << "h=" << h;
         EXPECT_TRUE(eng.find(mn)->confirmedHash.IsNull()) << "h=" << h;
     }
-    const uint256 hash116 = raw256(117); // prev-hash we hand block 117
+    // The prev-link block 117 must carry = the cursor block (116) — and
+    // that hash is what becomes the confirmedHash.
+    const uint256 hash116 = eng.block_hash();
     auto e_conf = e;
     e_conf.confirmedHash = hash116;
     auto r = eng.fold_block(make_block(117, hash116, root_of({e_conf}), {}, &eng), 117);
@@ -1277,6 +1469,38 @@ TEST(DashReplayFoldSynthetic, ConfirmedHashSetAtMinimumConfirmations)
         std::memcpy(expect_pair.data(), out, 32);
     }
     EXPECT_EQ(eng.find(mn)->confirmedHashWithProRegTxHash, expect_pair);
+}
+
+// The engine's state is the post-state of (m_height, m_block_hash) and the
+// penalty oracle answers for exactly that pair (PR-B verify, must-fix
+// 2): a block whose prev-link names a different block is REFUSED — no
+// mutation, no poison (the held state is still right for its own block) —
+// and the correct child still folds afterwards.
+TEST(DashReplayFoldSynthetic, FoldRefusesABlockThatDoesNotExtendTheCursor)
+{
+    DmlFoldEngine eng(synth_cfg());
+    eng.seed({}, 0, 100, raw256(9));
+    auto p  = make_proreg(1);
+    auto tx = make_special_tx(1, p, 1);
+    const uint256 mn = tx_hash_of(tx);
+    const auto e = expected_entry_of(p, mn);
+    ASSERT_TRUE(eng.fold_block(
+        make_block(101, raw256(9), root_of({e}), {tx}, &eng), 101).ok);
+    const uint256 cursor = eng.block_hash();
+    const ReplayMNState before = *eng.find(mn);
+
+    auto r = eng.fold_block(make_block(102, raw256(0x55), root_of({e}), {}, &eng), 102);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("prev-link"), std::string::npos) << r.error;
+    EXPECT_FALSE(eng.poisoned()) << "a foreign block is a refusal, not a poison";
+    EXPECT_EQ(eng.height(), 101u);
+    EXPECT_EQ(eng.block_hash(), cursor);
+    EXPECT_TRUE(*eng.find(mn) == before) << "a refused fold must not mutate";
+    EXPECT_EQ(eng.find(mn)->nLastPaidHeight, before.nLastPaidHeight);
+
+    auto ok = eng.fold_block(make_block(102, cursor, root_of({e}), {}, &eng), 102);
+    ASSERT_TRUE(ok.ok) << ok.error;
+    EXPECT_EQ(eng.height(), 102u);
 }
 
 TEST(DashReplayFoldSynthetic, RootMismatchIsAHardStopWithNamedHeight)
@@ -1330,6 +1554,54 @@ TEST(DashReplayFoldSynthetic, ExtAddrPayloadFailsClosed)
     ASSERT_FALSE(r.ok);
     EXPECT_NE(r.error.find("ExtAddr"), std::string::npos);
     EXPECT_TRUE(eng.poisoned()); // a skipped mutation would be silent desync
+}
+
+// Dash Core v24: a ProUpRegTx v3 (payout list), a ProUpRevTx v3 (the state
+// version is kept after v24) and a v2 update of a v3 (ExtAddr) state each
+// fail closed (poison) instead of folding with the pre-v24 semantics.
+TEST(DashReplayFoldSynthetic, ExtAddrRegistrarRevokeAndV3StateFailClosed)
+{
+    for (int which = 0; which < 3; ++which) {
+        DmlFoldEngine eng(synth_cfg());
+        ReplayMNState st;
+        st.nVersion = which == 2 ? ProTxVersion::EXT_ADDR : ProTxVersion::BASIC_BLS;
+        st.keyIDOwner = raw160(0x21);
+        st.keyIDVoting = raw160(0x51);
+        st.pubKeyOperator = seq_array<48>(0x31);
+        st.collateralOutpoint.hash = raw256(0x41);
+        st.collateralOutpoint.index = 1;
+        st.nRegisteredHeight = 50;
+        const uint256 mn = raw256(0xE1);
+        eng.seed({{mn, st}}, 1, 100, raw256(9));
+
+        MutableTransaction tx;
+        if (which == 0) {
+            CProUpRegTx up;
+            up.nVersion = ProTxVersion::EXT_ADDR;
+            up.proTxHash = mn;
+            up.pubKeyOperator = st.pubKeyOperator;
+            up.keyIDVoting = st.keyIDVoting;
+            dash::coin::vendor::MasternodePayoutShare po;
+            po.scriptPayout.m_data = {0x76, 0xa9, 0x14, 0x01, 0x88, 0xac};
+            up.payouts = {po};
+            tx = make_special_tx(3, up, 1);
+        } else if (which == 1) {
+            CProUpRevTx rv;
+            rv.nVersion = ProTxVersion::EXT_ADDR;
+            rv.proTxHash = mn;
+            tx = make_special_tx(4, rv, 1);
+        } else {
+            CProUpServTx up;
+            up.nVersion = ProTxVersion::BASIC_BLS;
+            up.nType = MnType::REGULAR;
+            up.proTxHash = mn;
+            tx = make_special_tx(2, up, 1);
+        }
+        auto r = eng.fold_block(make_block(101, raw256(9), uint256{}, {tx}, &eng), 101);
+        ASSERT_FALSE(r.ok) << which;
+        EXPECT_NE(r.error.find("ExtAddr"), std::string::npos) << r.error;
+        EXPECT_TRUE(eng.poisoned()) << which;
+    }
 }
 
 TEST(DashReplayFoldSynthetic, UnknownProTxHashFailsClosed)
@@ -1424,6 +1696,303 @@ TEST(DashReplayFoldSynthetic, SnapshotV3FailLoudPaths)
     EXPECT_EQ(eng.size(), 1u);
     EXPECT_EQ(eng.height(), 100u);
 }
+
+// ════════════════════════════════════════════════════════════════════════
+// Dash Core v23.1.9 port — chain-side rules (items A and B)
+// ════════════════════════════════════════════════════════════════════════
+
+// A seeded, already-confirmed masternode (pass 1 leaves it alone).
+static ReplayMNState v2319_mn(uint8_t tag, uint8_t type = MnType::REGULAR)
+{
+    ReplayMNState st;
+    st.nVersion = ProTxVersion::BASIC_BLS;
+    st.nType = type;
+    st.keyIDOwner = raw160(static_cast<uint8_t>(0x20 + tag));
+    st.keyIDVoting = raw160(static_cast<uint8_t>(0x50 + tag));
+    st.pubKeyOperator = seq_array<48>(static_cast<uint8_t>(0x30 + tag));
+    st.collateralOutpoint.hash = raw256(static_cast<uint8_t>(0x40 + tag));
+    st.collateralOutpoint.index = 1;
+    st.netInfo.ip = seq_array<16>(static_cast<uint8_t>(0x10 + tag));
+    st.netInfo.port_be = 9999;
+    st.scriptPayout.m_data = script_bytes(static_cast<uint8_t>(0x60 + tag));
+    st.nRegisteredHeight = 50;
+    st.confirmedHash = raw256(0x77);
+    if (type == MnType::EVO) {
+        st.platformNodeID = raw160(static_cast<uint8_t>(0x90 + tag));
+        st.platformP2PPort = 26656;
+        st.platformHTTPPort = 443;
+    }
+    return st;
+}
+
+static MutableTransaction v2319_plain_tx(int32_t version, uint16_t type = 0)
+{
+    MutableTransaction tx;
+    tx.version = version;
+    tx.type = type;
+    TxIn in;
+    in.prevout.hash = raw256(0xA9);
+    in.prevout.index = 3;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    TxOut out;
+    out.value = 5;
+    out.scriptPubKey.m_data = script_bytes(0xAA);
+    tx.vout.push_back(out);
+    if (type != 0) tx.extra_payload = {0x01, 0x02};
+    return tx;
+}
+
+// A5 (07494dd62): after DIP3 a negative-nVersion tx makes the block invalid
+// (bad-txns-version). The fold refuses it BEFORE any pass mutates the list —
+// no poison, cursor unmoved — and the valid block at that height still folds.
+TEST(DashReplayFoldSynthetic, NegativeVersionTxRefusesTheBlock)
+{
+    auto cfg = synth_cfg();
+    cfg.gates.dip0003_height = 100;   // DIP3 active for blocks at h > 100
+    DmlFoldEngine eng(cfg);
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    const uint256 root = root_of({st.to_sml_entry(mn)});
+    ASSERT_NE(eng.find(mn), nullptr);
+    const ReplayMNState before = *eng.find(mn);
+
+    auto r = eng.fold_block(
+        make_block(101, raw256(9), root, {v2319_plain_tx(0xFFFF)}, &eng), 101);
+    ASSERT_FALSE(r.ok) << "dashd: bad-txns-version";
+    EXPECT_NE(r.error.find("bad-txns-version"), std::string::npos) << r.error;
+    EXPECT_FALSE(eng.poisoned()) << "a block dashd rejects is another chain, not a desync";
+    EXPECT_EQ(eng.height(), 100u);
+    ASSERT_NE(eng.find(mn), nullptr);
+    EXPECT_TRUE(*eng.find(mn) == before) << "the held list is unchanged";
+
+    auto ok = eng.fold_block(make_block(101, raw256(9), root, {}, &eng), 101);
+    EXPECT_TRUE(ok.ok) << ok.error;
+}
+
+// A5 boundary: DeploymentActiveAfter(pindexPrev, DIP0003) is active for the
+// DIP3 block itself (height >= dip0003_height) — the first block the DML folds
+// is already under the rule. (Blocks below it are never folded at all.)
+TEST(DashReplayFoldSynthetic, NegativeVersionTxIsRefusedFromTheDip3BlockOn)
+{
+    auto cfg = synth_cfg();
+    cfg.gates.dip0003_height = 101;
+    DmlFoldEngine eng(cfg);
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    auto r = eng.fold_block(
+        make_block(101, raw256(9), root_of({st.to_sml_entry(mn)}),
+                   {v2319_plain_tx(0xFFFF)}, &eng), 101);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("bad-txns-version"), std::string::npos) << r.error;
+    EXPECT_TRUE(r.refused_unchanged);
+}
+
+// S1: a block the engine refuses with its state unchanged (here one dashd
+// rejects, bad-txns-version) must not latch the consumer's sticky
+// divergence — the valid block at that height still folds through the same
+// consumer, and so does the next one.
+TEST(DashReplayFoldSynthetic, RefusedBlockDoesNotLatchTheConsumerAndTheValidSiblingFolds)
+{
+    auto cfg = synth_cfg();
+    cfg.gates.dip0003_height = 100;
+    DmlFoldEngine eng(cfg);
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    const uint256 root = root_of({st.to_sml_entry(mn)});
+    dash::coin::replay::FoldReplayConsumer consumer(eng);
+
+    const auto bad = make_block(101, raw256(9), root, {v2319_plain_tx(0xFFFF)}, &eng);
+    EXPECT_FALSE(consumer.on_replay_block(101, raw256(0xB1), bad));
+    EXPECT_FALSE(consumer.stats().diverged)
+        << "a refusal with the state unchanged is not a divergence";
+    EXPECT_EQ(consumer.stats().blocks_refused_unchanged, 1u);
+    EXPECT_EQ(eng.height(), 100u);
+
+    const auto good = make_block(101, raw256(9), root, {}, &eng);
+    EXPECT_TRUE(consumer.on_replay_block(101, raw256(0xB2), good));
+    EXPECT_FALSE(consumer.stats().diverged);
+    EXPECT_EQ(eng.height(), 101u);
+    EXPECT_EQ(consumer.stats().blocks_folded, 1u);
+}
+
+// The pre-fold companions (the W4 quorum bridge, the mined-commitment index)
+// are forward-contiguous cursors. A block the fold refuses with its state
+// unchanged must not reach them, or they sit one block ahead and refuse the
+// valid sibling at the same height.
+TEST(DashReplayFoldSynthetic, RefusedBlockNeverReachesThePreFoldCompanions)
+{
+    auto cfg = synth_cfg();
+    cfg.gates.dip0003_height = 100;
+    DmlFoldEngine eng(cfg);
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    const uint256 root = root_of({st.to_sml_entry(mn)});
+    dash::coin::replay::FoldReplayConsumer consumer(eng);
+
+    uint32_t companion = 100;    // a forward-contiguous companion cursor
+    std::vector<uint32_t> observed;
+    consumer.set_pre_fold([&](uint32_t h, const uint256&,
+                              const dash::coin::BlockType&) -> std::string {
+        observed.push_back(h);
+        if (h != companion + 1)
+            return "cursor is at h=" + std::to_string(companion);
+        companion = h;
+        return {};
+    });
+
+    // A block dashd rejects (negative nVersion), then one on another chain.
+    EXPECT_FALSE(consumer.on_replay_block(
+        101, raw256(0xB1), make_block(101, raw256(9), root, {v2319_plain_tx(0xFFFF)}, &eng)));
+    EXPECT_FALSE(consumer.on_replay_block(
+        101, raw256(0xB3), make_block(101, raw256(0x77), root, {}, &eng)));
+    EXPECT_EQ(consumer.stats().blocks_refused_unchanged, 2u);
+    EXPECT_EQ(consumer.refused_unchanged_count(), 2u);
+    EXPECT_TRUE(observed.empty()) << "a refused block reached a companion";
+    EXPECT_EQ(companion, 100u);
+
+    // The valid sibling: every companion accepts it.
+    EXPECT_TRUE(consumer.on_replay_block(
+        101, raw256(0xB2), make_block(101, raw256(9), root, {}, &eng)));
+    EXPECT_EQ(companion, 101u);
+    EXPECT_EQ(consumer.stats().quorum_lane_refusals, 0u)
+        << consumer.stats().first_quorum_refusal;
+    EXPECT_EQ(eng.height(), 101u);
+    EXPECT_NE(consumer.summary().find("refused_unchanged=2"), std::string::npos)
+        << consumer.summary();
+}
+
+// A6: an unknown special type post-DIP3 is bad-txns-type.
+TEST(DashReplayFoldSynthetic, UnknownSpecialTypePostDip3RefusesTheBlock)
+{
+    auto cfg = synth_cfg();
+    cfg.gates.dip0003_height = 100;
+    DmlFoldEngine eng(cfg);
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    auto r = eng.fold_block(
+        make_block(101, raw256(9), root_of({st.to_sml_entry(mn)}),
+                   {v2319_plain_tx(3, /*type=*/42)}, &eng), 101);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("bad-txns-type"), std::string::npos) << r.error;
+    EXPECT_FALSE(eng.poisoned());
+    EXPECT_EQ(eng.height(), 100u);
+}
+
+// B9 (#7488): IsValidMnType is checked by name, ahead of the lookup.
+TEST(DashReplayFoldSynthetic, ProUpServInvalidNTypeRefusesFold)
+{
+    DmlFoldEngine eng(synth_cfg());
+    const uint256 mn = raw256(0xE1);
+    eng.seed({{mn, v2319_mn(11)}}, 1, 100, raw256(9));
+    CProUpServTx up;
+    up.nVersion  = ProTxVersion::BASIC_BLS;
+    up.nType     = 2;
+    up.proTxHash = mn;
+    up.netInfo.ip = seq_array<16>(0x19);
+    up.netInfo.port_be = 9999;
+    auto r = eng.fold_block(
+        make_block(101, raw256(9), uint256{}, {make_special_tx(2, up, 1)}, &eng), 101);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("(bad-protx-type)"), std::string::npos) << r.error;
+}
+
+// B9: a ProRegTx whose keyIDOwner an existing MN holds (bad-protx-dup-key).
+// The block commits the root a fold WITHOUT the check would compute, so the
+// only thing refusing it is the uniqueness rule.
+TEST(DashReplayFoldSynthetic, DupOwnerKeyRefusesFold)
+{
+    DmlFoldEngine eng(synth_cfg());
+    const uint256 mn = raw256(0xE1);
+    const auto st = v2319_mn(11);
+    eng.seed({{mn, st}}, 1, 100, raw256(9));
+    auto p = make_proreg(1);
+    p.keyIDOwner = st.keyIDOwner;
+    auto tx = make_special_tx(1, p, 1);
+    auto r = eng.fold_block(
+        make_block(101, raw256(9),
+                   root_of({st.to_sml_entry(mn), expected_entry_of(p, tx_hash_of(tx))}),
+                   {tx}, &eng), 101);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("bad-protx-dup-key"), std::string::npos) << r.error;
+}
+
+// B9 (#7846): keyIDOwner and platformNodeID are ONE namespace — both ways.
+TEST(DashReplayFoldSynthetic, OwnerPlatformNamespaceRefusesFold)
+{
+    {   // a ProRegTx owner key equal to an Evo MN's platformNodeID
+        DmlFoldEngine eng(synth_cfg());
+        const uint256 evo = raw256(0xE2);
+        const auto se = v2319_mn(12, MnType::EVO);
+        eng.seed({{evo, se}}, 1, 100, raw256(9));
+        auto p = make_proreg(1);
+        p.keyIDOwner = se.platformNodeID;
+        auto tx = make_special_tx(1, p, 1);
+        auto r = eng.fold_block(
+            make_block(101, raw256(9),
+                       root_of({se.to_sml_entry(evo), expected_entry_of(p, tx_hash_of(tx))}),
+                       {tx}, &eng), 101);
+        ASSERT_FALSE(r.ok);
+        EXPECT_NE(r.error.find("bad-protx-dup-key"), std::string::npos) << r.error;
+    }
+    {   // an Evo ProUpServTx platformNodeID equal to another MN's owner key
+        DmlFoldEngine eng(synth_cfg());
+        const uint256 x = raw256(0xE1), evo = raw256(0xE3);
+        const auto sx = v2319_mn(11);
+        const auto se = v2319_mn(13, MnType::EVO);
+        eng.seed({{x, sx}, {evo, se}}, 2, 100, raw256(9));
+        CProUpServTx up;
+        up.nVersion = ProTxVersion::BASIC_BLS;
+        up.nType = MnType::EVO;
+        up.proTxHash = evo;
+        up.netInfo = se.netInfo;
+        up.platformNodeID = sx.keyIDOwner;
+        up.platformP2PPort = se.platformP2PPort;
+        up.platformHTTPPort = se.platformHTTPPort;
+        auto upd = se;
+        upd.platformNodeID = up.platformNodeID;
+        auto r = eng.fold_block(
+            make_block(101, raw256(9),
+                       root_of({sx.to_sml_entry(x), upd.to_sml_entry(evo)}),
+                       {make_special_tx(2, up, 1)}, &eng), 101);
+        ASSERT_FALSE(r.ok);
+        EXPECT_NE(r.error.find("bad-protx-dup-platformnodeid"), std::string::npos) << r.error;
+    }
+}
+
+// B9: a ProUpRegTx moving to an operator key another MN holds
+// (UpdateUniqueProperty throws => bad-protx-dup-key).
+TEST(DashReplayFoldSynthetic, DupOperatorKeyRefusesFold)
+{
+    DmlFoldEngine eng(synth_cfg());
+    const uint256 x = raw256(0xE1), y = raw256(0xE4);
+    const auto sx = v2319_mn(11);
+    const auto sy = v2319_mn(14);
+    eng.seed({{x, sx}, {y, sy}}, 2, 100, raw256(9));
+    CProUpRegTx up;
+    up.nVersion = ProTxVersion::BASIC_BLS;
+    up.proTxHash = y;
+    up.pubKeyOperator = sx.pubKeyOperator;
+    up.keyIDVoting = sy.keyIDVoting;
+    up.scriptPayout = sy.scriptPayout;
+    // What a fold without the rule produces: Y reset + banned on the new key.
+    auto ey = sy;
+    ey.ResetOperatorFields();
+    ey.BanIfNotBanned(101);
+    ey.nVersion = ProTxVersion::BASIC_BLS;
+    ey.pubKeyOperator = sx.pubKeyOperator;
+    auto r = eng.fold_block(
+        make_block(101, raw256(9), root_of({sx.to_sml_entry(x), ey.to_sml_entry(y)}),
+                   {make_special_tx(3, up, 1)}, &eng), 101);
+    ASSERT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("bad-protx-dup-key"), std::string::npos) << r.error;
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // task #154 — INCREMENTAL merkleRootMNList cache KATs.
@@ -1832,7 +2401,7 @@ TEST(DashReplayFoldPreEnforcement, BelowEnforcementPayeeMismatchFoldsThrough)
     PayeeGateFixture fx(/*enforcement_height=*/103);  // 102 < 103 ⇒ pre-enforcement
     ASSERT_TRUE(fx.eng.project_payee(102).has_value())
         << "a payee must be projected (else the test proves nothing)";
-    auto pay_blk = make_block(102, raw256(9), fx.payment_root,
+    auto pay_blk = make_block(102, fx.eng.block_hash(), fx.payment_root,
                               /*special_txs=*/{}, /*pay_from=*/nullptr);
     auto r = fx.eng.fold_block(pay_blk, 102);
     ASSERT_TRUE(r.ok) << "pre-enforcement payee mismatch must NOT poison (dashd "
@@ -1854,7 +2423,7 @@ TEST(DashReplayFoldPreEnforcement, AtEnforcementPayeeMismatchStillPoisons)
 {
     PayeeGateFixture fx(/*enforcement_height=*/102);  // 102 >= 102 ⇒ enforced
     ASSERT_TRUE(fx.eng.project_payee(102).has_value());
-    auto pay_blk = make_block(102, raw256(9), fx.payment_root,
+    auto pay_blk = make_block(102, fx.eng.block_hash(), fx.payment_root,
                               /*special_txs=*/{}, /*pay_from=*/nullptr);
     auto r = fx.eng.fold_block(pay_blk, 102);
     ASSERT_FALSE(r.ok) << "at/after enforcement a payee mismatch MUST poison";
@@ -1868,11 +2437,1240 @@ TEST(DashReplayFoldPreEnforcement, AtEnforcementPayeeMismatchStillPoisons)
 TEST(DashReplayFoldPreEnforcement, BelowEnforcementPayeePaidIsNotFlaggedSkipped)
 {
     PayeeGateFixture fx(/*enforcement_height=*/103);
-    auto pay_blk = make_block(102, raw256(9), fx.payment_root,
+    auto pay_blk = make_block(102, fx.eng.block_hash(), fx.payment_root,
                               /*special_txs=*/{}, /*pay_from=*/&fx.eng);
     auto r = fx.eng.fold_block(pay_blk, 102);
     ASSERT_TRUE(r.ok) << r.error;
     // Below enforcement the check is skipped regardless of whether the coinbase
     // happens to pay the projection; the flag reflects the GATE, not the match.
     EXPECT_TRUE(r.payee_check_preenforcement_skipped);
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// PoSe PENALTY CERTAINTY BOUNDS (design PR-B §4.2, KAT 13) — the penalty
+// oracle. nPoSePenalty is the LOWER bound (the model the ban is decided on),
+// nPoSePenaltyHi the UPPER bound; dashd's value sits between them.
+// ════════════════════════════════════════════════════════════════════════
+namespace pose_bounds_kat {
+
+using dash::coin::replay::PoSeBounds;
+using dash::coin::replay::PoSeExactness;
+using dash::coin::replay::SeedPenalties;
+
+// A confirmed, valid, regular MN as an anchor seed would carry it.
+static ReplayMNState synth_state(uint8_t tag, int32_t lo = 0)
+{
+    ReplayMNState st;
+    st.nVersion       = ProTxVersion::BASIC_BLS;
+    st.nType          = MnType::REGULAR;
+    st.internalId     = tag;
+    st.collateralOutpoint.hash  = raw256(static_cast<uint8_t>(0x40 + tag));
+    st.collateralOutpoint.index = 1;
+    st.netInfo.ip      = seq_array<16>(static_cast<uint8_t>(0x10 + tag));
+    st.netInfo.port_be = 9999;
+    st.keyIDOwner      = raw160(static_cast<uint8_t>(0x20 + tag));
+    st.pubKeyOperator  = seq_array<48>(static_cast<uint8_t>(0x30 + tag));
+    st.keyIDVoting     = raw160(static_cast<uint8_t>(0x50 + tag));
+    st.scriptPayout.m_data = script_bytes(static_cast<uint8_t>(0x60 + tag));
+    st.nRegisteredHeight = 1;
+    st.confirmedHash   = raw256(static_cast<uint8_t>(0x70 + tag));
+    st.nPoSePenalty    = lo;
+    return st;
+}
+
+// Independent hand-build of the DIP-4 entry (never the engine's own output).
+static CSimplifiedMNListEntry synth_entry(const uint256& protx,
+                                          const ReplayMNState& st, bool valid)
+{
+    CSimplifiedMNListEntry e;
+    e.nVersion       = st.nVersion;
+    e.proRegTxHash   = protx;
+    e.confirmedHash  = st.confirmedHash;
+    e.netAddress     = st.netInfo.ip;
+    e.netPort        = st.netInfo.port_be;
+    e.pubKeyOperator = st.pubKeyOperator;
+    e.keyIDVoting    = st.keyIDVoting;
+    e.isValid        = valid;
+    e.nType          = st.nType;
+    return e;
+}
+
+static MutableTransaction punish_qc(const uint256& quorum_hash,
+                                    std::vector<bool> valid, uint8_t vin_tag)
+{
+    CFinalCommitmentTxPayload qc;
+    qc.nVersion = 1;
+    qc.nHeight  = 0;
+    qc.commitment.nVersion   = CFinalCommitment::BASIC_BLS_NON_INDEXED_QUORUM_VERSION;
+    qc.commitment.llmqType   = CFinalCommitment::LLMQ_100_67;
+    qc.commitment.quorumHash = quorum_hash;
+    qc.commitment.signers      = valid;
+    qc.commitment.validMembers = valid;
+    qc.commitment.quorumPublicKey = seq_array<48>(0xD0);
+    qc.commitment.quorumVvecHash  = raw256(0xD1);
+    qc.commitment.quorumSig  = seq_array<96>(0xD2);
+    qc.commitment.membersSig = seq_array<96>(0xD3);
+    return make_special_tx(6, qc, vin_tag);
+}
+
+// Three seeded MNs a, b, c (count 3 => CalcMaxPoSePenalty 100, P = 66, seed
+// ceiling 200) with a quorum whose members are (a, b, c) in bitset order.
+struct BoundsChain
+{
+    DmlFoldEngine eng{synth_cfg()};
+    uint256 a{raw256(0xE1)}, b{raw256(0xE2)}, c{raw256(0xE3)};
+    std::map<uint256, ReplayMNState> st;
+    uint256  quorum{raw256(0xC0)};
+    uint32_t h{100};
+    uint256  prev{raw256(9)};
+    uint8_t  tag{10};
+
+    explicit BoundsChain(SeedPenalties mode, int32_t lo_a = 0)
+    {
+        st[a] = synth_state(1, lo_a);
+        st[b] = synth_state(2);
+        st[c] = synth_state(3);
+        eng.seed({{a, st[a]}, {b, st[b]}, {c, st[c]}}, 3, h, prev, "mainnet",
+                 mode);
+        eng.set_members_fn([this](uint8_t, const uint256& qh)
+                               -> std::optional<std::vector<uint256>> {
+            if (qh == quorum) return std::vector<uint256>{a, b, c};
+            return std::nullopt;
+        });
+    }
+
+    uint256 root(const std::set<uint256>& banned) const
+    {
+        std::vector<CSimplifiedMNListEntry> v;
+        for (const auto& [p, s] : st) v.push_back(synth_entry(p, s, !banned.count(p)));
+        return root_of(std::move(v));
+    }
+
+    MutableTransaction qc_marking(const uint256& who)
+    {
+        return punish_qc(quorum, {who != a, who != b, who != c}, ++tag);
+    }
+
+    MutableTransaction proupserv(const uint256& who)
+    {
+        CProUpServTx up;
+        up.nVersion  = ProTxVersion::BASIC_BLS;
+        up.proTxHash = who;
+        up.netInfo   = st.at(who).netInfo;   // root-neutral service update
+        return make_special_tx(2, up, ++tag);
+    }
+
+    // Fold the next block; `banned_after` is the set dashd's committed root
+    // carries (the answer key the test chooses).
+    FoldResult next(std::vector<MutableTransaction> txs,
+                    const std::set<uint256>& banned_after = {})
+    {
+        ++h;
+        auto blk = make_block(h, prev, root(banned_after), std::move(txs), &eng);
+        auto r = eng.fold_block(blk, h);
+        if (r.ok) prev = DmlFoldEngine::block_header_hash(blk);
+        return r;
+    }
+
+    PoSeBounds bounds(const uint256& p) const { return *eng.pose_bounds(p); }
+};
+
+} // namespace pose_bounds_kat
+
+using namespace pose_bounds_kat;
+
+// Seed without penalties: lo = 0 (the placeholder), hi = the ceiling
+// 2 x CalcMaxPoSePenalty. Seed WITH dashd's penalties: hi = lo. The caller's
+// own nPoSePenaltyHi is ignored either way. Mutation "seed hi=0" reds here.
+TEST(DashPoSeBounds, UnknownSeedWidensHiExactSeedKeepsItTight)
+{
+    {
+        BoundsChain ch(SeedPenalties::Unknown, /*lo_a=*/7);
+        EXPECT_EQ(ch.eng.calc_max_pose_penalty(), 100);
+        EXPECT_EQ(ch.eng.seed_penalty_ceiling(), 200);
+        EXPECT_EQ(ch.bounds(ch.a).lo, 7);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 200);
+        EXPECT_EQ(ch.bounds(ch.b).lo, 0);
+        EXPECT_EQ(ch.bounds(ch.b).hi, 200);
+        const PoSeExactness x = ch.eng.pose_exactness();
+        EXPECT_EQ(x.valid_exact, 0u);
+        EXPECT_EQ(x.valid_inexact, 3u);
+        EXPECT_EQ(x.max_gap, 200);
+    }
+    {
+        BoundsChain ch(SeedPenalties::Exact, /*lo_a=*/7);
+        EXPECT_EQ(ch.bounds(ch.a).lo, 7);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 7);
+        EXPECT_EQ(ch.bounds(ch.b).hi, 0);
+        EXPECT_EQ(ch.eng.pose_exactness().valid_exact, 3u);
+    }
+    {
+        // Default is Unknown, and a stray caller-side hi never survives.
+        DmlFoldEngine eng(synth_cfg());
+        auto s = synth_state(1, 0);
+        s.nPoSePenaltyHi = 3;
+        eng.seed({{raw256(0xE1), s}}, 1, 100, raw256(9));
+        EXPECT_EQ(eng.find(raw256(0xE1))->nPoSePenaltyHi, 200);
+    }
+}
+
+// Convergence: with no punish after the seed, hi decays one per block and the
+// bound is exact (0) after exactly `ceiling` blocks.
+TEST(DashPoSeBounds, BoundsConvergeOverACleanRun)
+{
+    BoundsChain ch(SeedPenalties::Unknown);
+    for (int k = 1; k <= 200; ++k) {
+        auto r = ch.next({});
+        ASSERT_TRUE(r.ok) << "k=" << k << " " << r.error;
+        EXPECT_EQ(ch.bounds(ch.a).hi, 200 - k);
+        EXPECT_EQ(ch.bounds(ch.a).lo, 0);
+        if (k == 199) EXPECT_EQ(ch.eng.pose_exactness().valid_inexact, 3u);
+    }
+    const PoSeExactness x = ch.eng.pose_exactness();
+    EXPECT_EQ(x.valid_exact, 3u);
+    EXPECT_EQ(x.valid_inexact, 0u);
+    EXPECT_EQ(x.max_gap, 0);
+}
+
+// A punish moves BOTH bounds (decay first, then +P, clamp at max); the ban is
+// decided on lo only. dashd's hidden value 0 => no ban at the first punish,
+// the root is unchanged and nothing needs resolving; the second punish takes
+// lo to max and the model bans.
+TEST(DashPoSeBounds, PunishMovesBothBoundsAndTheBanStaysOnLo)
+{
+    BoundsChain ch(SeedPenalties::Unknown);
+    auto r = ch.next({ch.qc_marking(ch.a)});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.punished, 1u);
+    EXPECT_EQ(r.banned, 0u);
+    EXPECT_EQ(r.root_resolved_bans + r.root_resolved_nobans, 0u);
+    EXPECT_EQ(ch.bounds(ch.a).lo, 66);          // 0 -> decay 0 -> +66
+    EXPECT_EQ(ch.bounds(ch.a).hi, 100);         // 200 -> 199 -> +66 -> clamp 100
+    EXPECT_FALSE(ch.bounds(ch.a).banned);
+    EXPECT_EQ(ch.bounds(ch.b).hi, 199);         // decay only
+
+    r = ch.next({ch.qc_marking(ch.a)}, {ch.a});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.banned, 1u);
+    EXPECT_EQ(ch.bounds(ch.a).lo, 100);         // 65 + 66 -> clamp 100 = max
+    EXPECT_EQ(ch.bounds(ch.a).hi, 100);         // 99 + 66 -> clamp 100
+    EXPECT_TRUE(ch.bounds(ch.a).banned);
+    EXPECT_EQ(ch.eng.find(ch.a)->nPoSeBanHeight, 102);
+}
+
+// The ambiguous band (lo < max <= hi): dashd MAY have banned. The committed
+// root decides — exactly one candidate subset reproduces it, and it is
+// adopted (banned, penalty = max exactly). With the resolver removed this
+// block poisons (the pre-bounds behaviour on an unknown-penalty seed).
+TEST(DashPoSeBounds, AmbiguousPunishIsResolvedFromTheCommittedRoot)
+{
+    {
+        BoundsChain ch(SeedPenalties::Unknown);
+        auto r = ch.next({ch.qc_marking(ch.a)}, /*dashd banned=*/{ch.a});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(r.root_resolved_bans, 1u);
+        EXPECT_EQ(r.banned, 1u);
+        EXPECT_EQ(r.computed_root, r.committed_root);
+        EXPECT_TRUE(ch.bounds(ch.a).banned);
+        EXPECT_EQ(ch.bounds(ch.a).lo, 100);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 100);
+        EXPECT_EQ(ch.eng.find(ch.a)->nPoSeBanHeight, 101);
+        // and the fold keeps going on the adopted state
+        auto r2 = ch.next({}, {ch.a});
+        ASSERT_TRUE(r2.ok) << r2.error;
+    }
+    {
+        // A divergence the PoSe ambiguity cannot explain (b banned, b was
+        // never punished) still poisons, exactly as before.
+        BoundsChain ch(SeedPenalties::Unknown);
+        auto r = ch.next({ch.qc_marking(ch.a)}, {ch.b});
+        ASSERT_FALSE(r.ok);
+        EXPECT_NE(r.error.find("ROOT MISMATCH"), std::string::npos) << r.error;
+        EXPECT_TRUE(ch.eng.poisoned());
+    }
+    {
+        // An EXACT seed never enters the band: lo = hi = 66 < 100, so a root
+        // showing `a` banned is a genuine divergence and poisons.
+        BoundsChain ch(SeedPenalties::Exact);
+        auto r = ch.next({ch.qc_marking(ch.a)}, {ch.a});
+        ASSERT_FALSE(r.ok);
+        EXPECT_TRUE(ch.eng.poisoned());
+    }
+}
+
+// Same block: ambiguous punish of `a`, then a ProUpServTx for `a`. dashd may
+// have banned and then revived it (penalty 0) — indistinguishable by the root
+// — so the lower bound must drop to 0. Before the punish, or after an exact
+// (non-ambiguous) punish, the ProUpServTx leaves the bounds alone.
+TEST(DashPoSeBounds, ProUpServAfterAmbiguousPunishWidensTheLowerBound)
+{
+    {
+        BoundsChain ch(SeedPenalties::Unknown);
+        auto r = ch.next({ch.qc_marking(ch.a), ch.proupserv(ch.a)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(ch.bounds(ch.a).lo, 0);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 100);
+        EXPECT_FALSE(ch.bounds(ch.a).banned);
+    }
+    {
+        BoundsChain ch(SeedPenalties::Unknown);
+        auto r = ch.next({ch.proupserv(ch.a), ch.qc_marking(ch.a)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(ch.bounds(ch.a).lo, 66);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 100);
+    }
+    {
+        BoundsChain ch(SeedPenalties::Exact);
+        auto r = ch.next({ch.qc_marking(ch.a), ch.proupserv(ch.a)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(ch.bounds(ch.a).lo, 66);
+        EXPECT_EQ(ch.bounds(ch.a).hi, 66);
+    }
+}
+
+// The oracle accessor answers ONLY for the post-state of the exact block the
+// engine stands on, never when poisoned, never for an MN it does not hold.
+TEST(DashPoSeBounds, OracleAccessorAnswersOnlyAtItsOwnTip)
+{
+    BoundsChain ch(SeedPenalties::Unknown);
+    ASSERT_TRUE(ch.eng.pose_bounds_at(100, raw256(9), ch.a).has_value());
+    EXPECT_FALSE(ch.eng.pose_bounds_at(101, raw256(9), ch.a).has_value());
+    EXPECT_FALSE(ch.eng.pose_bounds_at(100, raw256(8), ch.a).has_value());
+    EXPECT_FALSE(ch.eng.pose_bounds_at(100, raw256(9), raw256(0xEE)).has_value());
+
+    ASSERT_TRUE(ch.next({ch.qc_marking(ch.a)}).ok);
+    auto v = ch.eng.pose_bounds_at(101, ch.prev, ch.a);
+    ASSERT_TRUE(v.has_value());
+    EXPECT_EQ(v->lo, 66);
+    EXPECT_EQ(v->hi, 100);
+    EXPECT_FALSE(ch.eng.pose_bounds_at(100, raw256(9), ch.a).has_value());
+
+    const uint256 tip = ch.prev;
+    ASSERT_FALSE(ch.next({}, {ch.c}).ok);        // poisons at 102
+    EXPECT_FALSE(ch.eng.pose_bounds_at(101, tip, ch.a).has_value());
+}
+
+// The current snapshot (v5 since Dash Core v24; a pre-v24 list encodes as in
+// v4) round trip carries both bounds and is byte-stable, and the same list
+// written as a v4 file still loads.
+TEST(DashPoSeBounds, SnapshotV4RoundTripCarriesTheBounds)
+{
+    BoundsChain ch(SeedPenalties::Unknown);
+    ASSERT_TRUE(ch.next({ch.qc_marking(ch.a)}).ok);
+    const auto bytes = ch.eng.save_snapshot();
+    ASSERT_EQ(std::memcmp(bytes.data(), "C2POOL-DASH-DML-SNAP/v05", 24), 0);
+    {
+        // v4 = the same payload under the v4 magic and version, re-digested.
+        std::vector<uint8_t> v4(bytes.begin(), bytes.end() - 32);
+        std::memcpy(v4.data(), "C2POOL-DASH-DML-SNAP/v04", 24);
+        v4[24] = 4; v4[25] = 0; v4[26] = 0; v4[27] = 0;
+        uint256 d;
+        CHash256().Write(std::span<const unsigned char>(v4.data(), v4.size()))
+                  .Finalize(std::span<unsigned char>(d.data(), 32));
+        v4.insert(v4.end(), d.data(), d.data() + 32);
+        DmlFoldEngine e4(synth_cfg());
+        std::string err4;
+        ASSERT_TRUE(e4.load_snapshot(v4, err4)) << err4;
+        EXPECT_EQ(e4.loaded_snapshot_version(), 4u);
+        EXPECT_EQ(e4.save_snapshot(), bytes) << "a pre-v24 list re-saves identically as v5";
+    }
+
+    DmlFoldEngine e2(synth_cfg());
+    std::string err;
+    ASSERT_TRUE(e2.load_snapshot(bytes, err)) << err;
+    EXPECT_EQ(e2.loaded_snapshot_version(), 5u);
+    for (const auto& p : {ch.a, ch.b, ch.c}) {
+        EXPECT_EQ(e2.find(p)->nPoSePenalty, ch.eng.find(p)->nPoSePenalty);
+        EXPECT_EQ(e2.find(p)->nPoSePenaltyHi, ch.eng.find(p)->nPoSePenaltyHi);
+    }
+    EXPECT_EQ(e2.find(ch.a)->nPoSePenaltyHi, 100);
+    EXPECT_EQ(e2.find(ch.b)->nPoSePenaltyHi, 199);
+    EXPECT_EQ(e2.save_snapshot(), bytes);
+    EXPECT_TRUE(e2.at_block(101, ch.prev));
+}
+
+// A v3 file (no bound on disk) still loads, with hi widened to the ceiling —
+// the same reading as an Unknown-penalty seed. Magic/version must agree.
+TEST(DashPoSeBounds, SnapshotV3LoadsWithTheUpperBoundAtTheCeiling)
+{
+    auto v3_bytes = [](const char* magic, uint32_t version,
+                       const std::vector<std::pair<uint256, ReplayMNState>>& es) {
+        ::PackStream s;
+        s.write(std::as_bytes(std::span<const char>(magic, 24)));
+        s << version;
+        s << std::string("mainnet");
+        s << uint32_t{100};
+        s << raw256(9);
+        s << uint64_t{es.size()};
+        s << uint64_t{es.size()};
+        for (const auto& [p, st] : es) { s << p; s << st; }
+        auto sp = s.get_span();
+        uint256 d;
+        CHash256()
+            .Write(std::span<const unsigned char>(
+                reinterpret_cast<const unsigned char*>(sp.data()), sp.size()))
+            .Finalize(std::span<unsigned char>(d.data(), 32));
+        s << d;
+        auto full = s.get_span();
+        return std::vector<uint8_t>(
+            reinterpret_cast<const uint8_t*>(full.data()),
+            reinterpret_cast<const uint8_t*>(full.data()) + full.size());
+    };
+    const std::vector<std::pair<uint256, ReplayMNState>> es = {
+        {raw256(0xE1), synth_state(1, 0)},
+        {raw256(0xE2), synth_state(2, 150)},
+        {raw256(0xE3), synth_state(3, 0)}};
+
+    DmlFoldEngine e(synth_cfg());
+    std::string err;
+    ASSERT_TRUE(e.load_snapshot(v3_bytes("C2POOL-DASH-DML-SNAP/v03", 3, es), err))
+        << err;
+    EXPECT_EQ(e.loaded_snapshot_version(), 3u);
+    EXPECT_EQ(e.find(raw256(0xE1))->nPoSePenalty, 0);
+    EXPECT_EQ(e.find(raw256(0xE1))->nPoSePenaltyHi, 200);
+    EXPECT_EQ(e.find(raw256(0xE2))->nPoSePenalty, 150);
+    EXPECT_EQ(e.find(raw256(0xE2))->nPoSePenaltyHi, 200);
+    // Re-saved as the current version (v5).
+    EXPECT_EQ(std::memcmp(e.save_snapshot().data(), "C2POOL-DASH-DML-SNAP/v05", 24), 0);
+
+    DmlFoldEngine e2(synth_cfg());
+    EXPECT_FALSE(e2.load_snapshot(v3_bytes("C2POOL-DASH-DML-SNAP/v03", 4, es), err));
+    EXPECT_FALSE(e2.load_snapshot(v3_bytes("C2POOL-DASH-DML-SNAP/v04", 3, es), err));
+    EXPECT_EQ(e2.size(), 0u);
+}
+
+// REAL CHAIN BYTES, h=2516412 (the case-D event): what an anchor seeded from
+// an SML (no penalties) sees. Every MN starts at [0, 2 x 2972]; dashd's own
+// pre-state value is inside the interval for all 2972. The block punishes
+// two MNs into the ambiguous band; the committed root proves one ban
+// (1e5112a9…, dashd 1937 -> clamp 2972) and one non-ban (104b336e…, dashd
+// 0 -> 1961), and after the fold every MN's dashd value (the exact-seeded
+// engine) is still bracketed. The exact seed stays exact throughout.
+TEST(DashPoSeBoundsReal, UnknownSeedBracketsDashdAndTheRootResolvesCaseD2516412)
+{
+    auto fx = parse_prestate(kDashReplayPrestate2516411);
+    auto qf = parse_quorum(kDashReplayQuorum2516412);
+    const uint256 quorum_hash = from_display(qf.quorum_hash_display.c_str());
+    auto members = [&](uint8_t t, const uint256& qh)
+        -> std::optional<std::vector<uint256>> {
+        if (t == qf.llmq_type && qh == quorum_hash) return qf.members;
+        return std::nullopt;
+    };
+    uint256 anchor_hash;
+    anchor_hash.SetHex(fx.blockhash_display);
+
+    FoldConfig cfg;
+    cfg.enabled = true;
+    DmlFoldEngine truth(cfg);   // dashd's penalties (protx list): EXACT
+    {
+        auto es = fx.entries;
+        truth.seed(std::move(es), fx.entries.size(), fx.height, anchor_hash,
+                   fx.network, SeedPenalties::Exact);
+    }
+    DmlFoldEngine blind(cfg);   // an SML anchor: penalties unknown
+    {
+        auto es = fx.entries;
+        for (auto& [p, st] : es) st.nPoSePenalty = 0;
+        blind.seed(std::move(es), fx.entries.size(), fx.height, anchor_hash,
+                   fx.network, SeedPenalties::Unknown);
+    }
+    EXPECT_EQ(blind.compute_sml_root().GetHex(), kRoot2516411);
+    EXPECT_EQ(blind.seed_penalty_ceiling(), 2 * 2972);
+    for (const auto& [p, st] : truth.entries()) {
+        const auto* bs = blind.find(p);
+        ASSERT_NE(bs, nullptr);
+        EXPECT_LE(bs->nPoSePenalty, st.nPoSePenalty);
+        EXPECT_GE(bs->nPoSePenaltyHi, st.nPoSePenalty);
+    }
+    EXPECT_EQ(truth.pose_exactness().valid_inexact, 0u);
+
+    truth.set_members_fn(members);
+    blind.set_members_fn(members);
+    const auto blk = parse_block(kDashReplayBlock2516412);
+    auto rt = truth.fold_block(blk, 2516412);
+    ASSERT_TRUE(rt.ok) << rt.error;
+    EXPECT_EQ(rt.root_resolved_bans, 0u);         // exact: the model banned it
+    auto rb = blind.fold_block(blk, 2516412);
+    ASSERT_TRUE(rb.ok) << rb.error;
+    EXPECT_EQ(rb.computed_root.GetHex(), kRoot2516412);
+    EXPECT_EQ(rb.root_resolved_bans, 1u);
+    EXPECT_EQ(rb.root_resolved_nobans, 1u);
+
+    const uint256 to_ban   = from_display(kBannedMN);
+    const uint256 punished = from_display(kPunishedMN);
+    EXPECT_TRUE(blind.find(to_ban)->IsBanned());
+    EXPECT_EQ(blind.find(to_ban)->nPoSeBanHeight, 2516412);
+    EXPECT_EQ(blind.find(to_ban)->nPoSePenalty, 2972);
+    EXPECT_EQ(blind.find(to_ban)->nPoSePenaltyHi, 2972);
+    EXPECT_EQ(blind.find(punished)->nPoSePenalty, 1961);
+    EXPECT_EQ(blind.find(punished)->nPoSePenaltyHi, 2971);   // proven < max
+
+    for (const auto& [p, st] : truth.entries()) {
+        const auto* bs = blind.find(p);
+        ASSERT_NE(bs, nullptr);
+        EXPECT_EQ(bs->IsBanned(), st.IsBanned());
+        EXPECT_LE(bs->nPoSePenalty, st.nPoSePenalty) << p.GetHex();
+        EXPECT_GE(bs->nPoSePenaltyHi, st.nPoSePenalty) << p.GetHex();
+        EXPECT_EQ(st.nPoSePenalty, st.nPoSePenaltyHi) << "exact seed drifted";
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Dash Core v24 (slice S3): every transition, root self-checked
+// ═══════════════════════════════════════════════════════════════════════════
+// Each fold commits the merkleRootMNList built from an EXPECTED state written
+// out by hand from Core v24's ApplyTxToList / SetStateVersion rules; the
+// engine folds only if its own list hashes to that root (its per-block self
+// check), and the non-SML fields (payout list, shares) are compared directly.
+namespace v24_fold_kat {
+
+namespace vv = dash::coin::vendor;
+
+FoldConfig v24_cfg()
+{
+    auto c = synth_cfg();
+    c.gates.v24_height = 1;
+    return c;
+}
+
+vv::LegacyNetService svc4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
+{
+    vv::LegacyNetService l;
+    l.ip[10] = 0xff; l.ip[11] = 0xff;
+    l.ip[12] = a; l.ip[13] = b; l.ip[14] = c; l.ip[15] = d;
+    l.port_be = port;
+    return l;
+}
+
+vv::ExtNetInfo core4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
+{
+    vv::ExtNetInfo e;
+    e.set(vv::NetInfoPurpose::CORE_P2P, {vv::NetInfoEntry{vv::NetService::ipv4(a, b, c, d, port)}});
+    return e;
+}
+
+OPScript pkh(uint8_t tag)
+{
+    OPScript s;
+    s.m_data = {0x76, 0xa9, 0x14};
+    for (int i = 0; i < 20; ++i) s.m_data.push_back(static_cast<uint8_t>(tag + i));
+    s.m_data.push_back(0x88);
+    s.m_data.push_back(0xac);
+    return s;
+}
+
+ReplayMNState v2_mn(uint8_t tag)
+{
+    ReplayMNState st;
+    st.nVersion = ProTxVersion::BASIC_BLS;
+    st.keyIDOwner = raw160(static_cast<uint8_t>(0x20 + tag));
+    st.keyIDVoting = raw160(static_cast<uint8_t>(0x50 + tag));
+    st.pubKeyOperator = seq_array<48>(static_cast<uint8_t>(0x30 + tag));
+    st.netInfo = svc4(1, 2, 3, tag, 9999);
+    st.scriptPayout = pkh(static_cast<uint8_t>(0x70 + tag));
+    st.collateralOutpoint.hash = raw256(static_cast<uint8_t>(0x40 + tag));
+    st.collateralOutpoint.index = 1;
+    st.nRegisteredHeight = 50;
+    // Already confirmed, so the fold's confirmation pass leaves it alone.
+    st.confirmedHash = raw256(static_cast<uint8_t>(0x90 + tag));
+    return st;
+}
+
+ReplayMNState v3_mn(uint8_t tag)
+{
+    auto st = v2_mn(tag);
+    st.nVersion = ProTxVersion::EXT_ADDR;
+    st.netInfo = {};
+    st.v24.extNetInfo = core4(1, 2, 3, tag, 9999);
+    st.v24.payouts = vv::legacy_payout_as_list(st.scriptPayout);
+    st.scriptPayout = OPScript{};
+    return st;
+}
+
+vv::CollateralShares shares2()
+{
+    vv::CCollateralShare a, b;
+    a.amount = 600 * vv::CCollateralShare::COIN;
+    a.scriptRefund = pkh(0xa1);
+    a.keyIDOwner = raw160(0xb1);
+    b.amount = 400 * vv::CCollateralShare::COIN;
+    b.scriptRefund = pkh(0xa2);
+    b.keyIDOwner = raw160(0xb2);
+    return {a, b};
+}
+
+uint256 txid(const MutableTransaction& tx)
+{
+    auto ps = ::pack(tx);
+    auto sp = ps.get_span();
+    uint256 h;
+    CHash256().Write(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(sp.data()), sp.size()))
+              .Finalize(std::span<unsigned char>(h.data(), 32));
+    return h;
+}
+
+uint256 root_states(const std::vector<std::pair<uint256, ReplayMNState>>& states)
+{
+    std::vector<CSimplifiedMNListEntry> leaves;
+    for (const auto& [p, st] : states) leaves.push_back(st.to_sml_entry(p));
+    return root_of(std::move(leaves));
+}
+
+FoldResult fold_at(DmlFoldEngine& eng, uint32_t h, const uint256& root, std::vector<MutableTransaction> txs)
+{
+    return eng.fold_block(make_block(h, eng.block_hash(), root, std::move(txs), &eng), h);
+}
+
+} // namespace v24_fold_kat
+
+TEST(DashReplayFoldV24, ProRegTxV3MultiPayoutRegisters)
+{
+    using namespace v24_fold_kat;
+    DmlFoldEngine eng(v24_cfg());
+    eng.seed({}, 0, 100, raw256(9));
+    CProRegTx p;
+    p.nVersion = ProTxVersion::EXT_ADDR;
+    p.collateralOutpoint.hash = raw256(0x61);
+    p.collateralOutpoint.index = 0;
+    p.extNetInfo = core4(5, 6, 7, 8, 9999);
+    p.keyIDOwner = raw160(0x62);
+    p.pubKeyOperator = seq_array<48>(0x63);
+    p.keyIDVoting = raw160(0x64);
+    vv::MasternodePayoutShare a, b;
+    a.scriptPayout = pkh(0x65); a.reward = 6000;
+    b.scriptPayout = pkh(0x66); b.reward = 4000;
+    p.payouts = {a, b};
+    const auto tx = make_special_tx(1, p, 1);
+    ReplayMNState want;
+    want.nVersion = 3;
+    want.nRegisteredHeight = 101;
+    want.collateralOutpoint = p.collateralOutpoint;
+    want.keyIDOwner = p.keyIDOwner;
+    want.pubKeyOperator = p.pubKeyOperator;
+    want.keyIDVoting = p.keyIDVoting;
+    want.v24.extNetInfo = p.extNetInfo;
+    want.v24.payouts = p.payouts;
+    const auto r = fold_at(eng, 101, root_states({{txid(tx), want}}), {tx});
+    ASSERT_TRUE(r.ok) << r.error;
+    const auto* st = eng.find(txid(tx));
+    ASSERT_NE(st, nullptr);
+    EXPECT_EQ(st->v24.payouts, p.payouts);
+    EXPECT_TRUE(st->scriptPayout.m_data.empty());
+    EXPECT_EQ(st->v24.extNetInfo, p.extNetInfo);
+}
+
+// The payload rules (v24_rules.hpp) decode BLS keys and signatures as Core
+// does and, in a build without the dashbls backend, refuse every operator
+// key as unverifiable. They are TEMPLATE-SELECTION ONLY: the fold of a mined
+// block reads payloads structurally and must accept them in any build. Here
+// the rules refuse the payload (BLS build: Core's bad-protx-key-null; stub
+// build: unverifiable) and the fold folds it anyway, root self-checked.
+TEST(DashReplayFoldV24, MinedBlockFoldNeverRunsTheBlsPayloadRules)
+{
+    using namespace v24_fold_kat;
+    DmlFoldEngine eng(v24_cfg());
+    eng.seed({}, 0, 100, raw256(9));
+    CProRegTx p;
+    p.nVersion = ProTxVersion::EXT_ADDR;
+    p.collateralOutpoint.hash = raw256(0x61);
+    p.collateralOutpoint.index = 0;
+    p.extNetInfo = core4(5, 6, 7, 8, 9999);
+    p.keyIDOwner = raw160(0x62);
+    p.pubKeyOperator.fill(0x01);              // not a point: Core-invalid
+    p.keyIDVoting = raw160(0x64);
+    vv::MasternodePayoutShare a;
+    a.scriptPayout = pkh(0x65);
+    p.payouts = {a};
+    const auto tx = make_special_tx(1, p, 1);
+    const std::vector<unsigned char> payload(tx.extra_payload.begin(), tx.extra_payload.end());
+    const auto why = dash::coin::provider_payload_refusal(
+        CProRegTx::SPECIALTX_TYPE, payload,
+        dash::coin::ProviderTxRules::for_block(dash::coin::DashNetwork::TESTNET, 1'600'000));
+    ASSERT_TRUE(why.has_value()) << "the rules must refuse this payload";
+    EXPECT_TRUE(*why == "bad-protx-key-null" || why->rfind("unverifiable-", 0) == 0) << *why;
+
+    ReplayMNState want;
+    want.nVersion = 3;
+    want.nRegisteredHeight = 101;
+    want.collateralOutpoint = p.collateralOutpoint;
+    want.keyIDOwner = p.keyIDOwner;
+    want.pubKeyOperator = p.pubKeyOperator;
+    want.keyIDVoting = p.keyIDVoting;
+    want.v24.extNetInfo = p.extNetInfo;
+    want.v24.payouts = p.payouts;
+    const auto r = fold_at(eng, 101, root_states({{txid(tx), want}}), {tx});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.registered, 1u);
+}
+
+// CheckProDisTxForList: a ProDisTx must name an existing SHARED masternode
+// (bad-prodis-hash / bad-prodis-not-shared): a block carrying one that does
+// not is invalid, so the fold refuses it (VERIFY-S3 nit 2).
+TEST(DashReplayFoldV24, ProDisTxOfANonSharedOrUnknownMasternodeIsRefused)
+{
+    using namespace v24_fold_kat;
+    for (const bool known : {true, false}) {
+        SCOPED_TRACE(known ? "non-shared" : "unknown");
+        DmlFoldEngine eng(v24_cfg());
+        const uint256 pro = raw256(0x1c);
+        const auto st = v2_mn(12);
+        eng.seed({{pro, st}}, 1, 100, raw256(9));
+        vv::CProDisTx d;
+        d.proTxHash = known ? pro : raw256(0x7d);
+        d.vchSigs.resize(1);
+        auto tx = make_special_tx(vv::CProDisTx::SPECIALTX_TYPE, d, 1);
+        tx.vin[0].prevout = st.collateralOutpoint;
+        const auto r = fold_at(eng, 101, root_of({}), {tx});
+        EXPECT_FALSE(r.ok);
+        EXPECT_NE(r.error.find(known ? "bad-prodis-not-shared" : "bad-prodis-hash"), std::string::npos)
+            << r.error;
+    }
+}
+
+TEST(DashReplayFoldV24, SharedRegistrationWithTemplateCollateral)
+{
+    using namespace v24_fold_kat;
+    DmlFoldEngine eng(v24_cfg());
+    eng.seed({}, 0, 100, raw256(9));
+    CProRegTx p;
+    p.nVersion = ProTxVersion::EXT_ADDR;
+    p.collateralOutpoint.index = 0;   // internal: this tx's output 0
+    p.extNetInfo = core4(5, 6, 7, 9, 9999);
+    p.pubKeyOperator = seq_array<48>(0x73);
+    p.keyIDVoting = raw160(0x74);
+    p.shares = shares2();
+    p.vchJoinSigs.resize(2);
+    p.nEarlyPeriodBlocks = 100;
+    p.nEarlyPenalty = 5 * vv::CCollateralShare::COIN;
+    auto tx = make_special_tx(1, p, 2);
+    TxOut coll;
+    coll.value = 1000 * vv::CCollateralShare::COIN;
+    coll.scriptPubKey.m_data = dash::coin::v24::shared_collateral_script();
+    tx.vout = {coll};
+    const uint256 pro = txid(tx);
+    ReplayMNState want;
+    want.nVersion = 3;
+    want.nRegisteredHeight = 101;
+    want.collateralOutpoint.hash = pro;
+    want.collateralOutpoint.index = 0;
+    want.pubKeyOperator = p.pubKeyOperator;
+    want.keyIDVoting = p.keyIDVoting;
+    want.v24.extNetInfo = p.extNetInfo;
+    want.v24.shares = p.shares;
+    want.v24.nEarlyPeriodBlocks = 100;
+    want.v24.nEarlyPenalty = p.nEarlyPenalty;
+    const auto r = fold_at(eng, 101, root_states({{pro, want}}), {tx});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(eng.find(pro)->v24.shares, p.shares);
+    EXPECT_TRUE(eng.find(pro)->keyIDOwner.IsNull());
+}
+
+TEST(DashReplayFoldV24, ProUpServTxRaisesAndConvertsBack)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE1);
+    // (a) v2 state + ProUpServTx v3: payouts migrated, the payload's ExtNetInfo.
+    {
+        DmlFoldEngine eng(v24_cfg());
+        eng.seed({{mn, v2_mn(1)}}, 1, 100, raw256(9));
+        CProUpServTx up;
+        up.nVersion = 3;
+        up.proTxHash = mn;
+        up.extNetInfo = core4(5, 6, 7, 8, 9999);
+        auto want = v2_mn(1);
+        want.nVersion = 3;
+        want.v24.payouts = vv::legacy_payout_as_list(want.scriptPayout);
+        want.scriptPayout = OPScript{};
+        want.netInfo = {};
+        want.v24.extNetInfo = up.extNetInfo;
+        const auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(2, up, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->nVersion, 3);
+        EXPECT_EQ(eng.find(mn)->v24.payouts, want.v24.payouts);
+    }
+    // (b) v3 state + ProUpServTx v2: target stays 3, the service converted back.
+    {
+        DmlFoldEngine eng(v24_cfg());
+        eng.seed({{mn, v3_mn(1)}}, 1, 100, raw256(9));
+        CProUpServTx up;
+        up.nVersion = 2;
+        up.proTxHash = mn;
+        up.netInfo = svc4(9, 9, 9, 9, 9999);
+        auto want = v3_mn(1);
+        want.v24.extNetInfo = core4(9, 9, 9, 9, 9999);
+        const auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(2, up, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->v24.extNetInfo, want.v24.extNetInfo);
+    }
+}
+
+TEST(DashReplayFoldV24, ProUpRegTxV3KeyChangeResetsAndBans)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE2);
+    DmlFoldEngine eng(v24_cfg());
+    eng.seed({{mn, v2_mn(2)}}, 1, 100, raw256(9));
+    CProUpRegTx up;
+    up.nVersion = 3;
+    up.proTxHash = mn;
+    up.pubKeyOperator = seq_array<48>(0x99);
+    up.keyIDVoting = raw160(0x98);
+    vv::MasternodePayoutShare a;
+    a.scriptPayout = pkh(0x97);
+    up.payouts = {a};
+    auto want = v2_mn(2);
+    want.nVersion = 3;
+    want.pubKeyOperator = up.pubKeyOperator;
+    want.keyIDVoting = up.keyIDVoting;
+    want.netInfo = {};
+    want.v24.extNetInfo = {};   // reset: an empty ExtNetInfo
+    want.v24.payouts = up.payouts;
+    want.scriptPayout = OPScript{};
+    want.BanIfNotBanned(101);
+    const auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(3, up, 1)});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_TRUE(eng.find(mn)->IsBanned());
+    EXPECT_EQ(eng.find(mn)->v24.payouts, up.payouts);
+}
+
+TEST(DashReplayFoldV24, ProUpRevTxKeepsTheVersionOnlyAfterV24)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE3);
+    CProUpRevTx rv;
+    rv.nVersion = 2;
+    rv.proTxHash = mn;
+    rv.nReason = 1;
+    auto revoked = [&](uint16_t version) {
+        auto w = v2_mn(3);
+        w.nVersion = version;
+        w.pubKeyOperator = {};
+        w.netInfo = {};
+        w.nRevocationReason = 1;
+        w.BanIfNotBanned(101);
+        return w;
+    };
+    {
+        DmlFoldEngine eng(v24_cfg());
+        eng.seed({{mn, v2_mn(3)}}, 1, 100, raw256(9));
+        const auto r = fold_at(eng, 101, root_states({{mn, revoked(2)}}), {make_special_tx(4, rv, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->nVersion, 2);
+    }
+    {   // pre-v24: the historical reset to LegacyBLS (byte-identical behaviour)
+        DmlFoldEngine eng(synth_cfg());
+        eng.seed({{mn, v2_mn(3)}}, 1, 100, raw256(9));
+        const auto r = fold_at(eng, 101, root_states({{mn, revoked(1)}}), {make_special_tx(4, rv, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->nVersion, 1);
+    }
+}
+
+TEST(DashReplayFoldV24, LegacyMnMigratesInPlaceOnAServiceUpdate)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE4);
+    auto legacy = v2_mn(4);
+    legacy.nVersion = 1;
+    CProUpServTx up;
+    up.nVersion = 2;
+    up.proTxHash = mn;
+    up.netInfo = svc4(4, 4, 4, 4, 9999);
+    {
+        DmlFoldEngine eng(v24_cfg());
+        eng.seed({{mn, legacy}}, 1, 100, raw256(9));
+        auto want = legacy;
+        want.nVersion = 2;   // legacy -> basic: the version is the migration
+        want.netInfo = up.netInfo;
+        const auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(2, up, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->nVersion, 2);
+        EXPECT_EQ(eng.find(mn)->pubKeyOperator, legacy.pubKeyOperator) << "store key unchanged";
+    }
+    {   // pre-v24: the version stays 1
+        DmlFoldEngine eng(synth_cfg());
+        eng.seed({{mn, legacy}}, 1, 100, raw256(9));
+        auto want = legacy;
+        want.netInfo = up.netInfo;
+        const auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(2, up, 1)});
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(eng.find(mn)->nVersion, 1);
+    }
+}
+
+TEST(DashReplayFoldV24, SharedMasternodeUpdatesAndDissolution)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE5);
+    auto shared = v3_mn(5);
+    shared.keyIDOwner = uint160{};
+    shared.v24.payouts.clear();
+    shared.v24.shares = shares2();
+    shared.collateralOutpoint.hash = mn;
+    shared.collateralOutpoint.index = 0;
+    DmlFoldEngine eng(v24_cfg());
+    eng.seed({{mn, shared}}, 1, 100, raw256(9));
+    // ProUpShareTx: not an SML field, the root does not move.
+    dash::coin::vendor::CProUpShareTx us;
+    us.proTxHash = mn;
+    us.shareIndex = 1;
+    us.scriptReward = pkh(0xc3);
+    auto want = shared;
+    auto r = fold_at(eng, 101, root_states({{mn, want}}), {make_special_tx(11, us, 1)});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(eng.find(mn)->v24.shares[1].scriptReward, pkh(0xc3));
+    // ProUpSharedRegTx with a new operator key: reset, ban, version kept at 3.
+    dash::coin::vendor::CProUpSharedRegTx sr;
+    sr.proTxHash = mn;
+    sr.pubKeyOperator = seq_array<48>(0xd0);
+    sr.keyIDVoting = raw160(0xd1);
+    sr.vchSigs.resize(2);
+    want = *eng.find(mn);
+    want.pubKeyOperator = sr.pubKeyOperator;
+    want.keyIDVoting = sr.keyIDVoting;
+    want.v24.extNetInfo = {};
+    want.BanIfNotBanned(102);
+    r = fold_at(eng, 102, root_states({{mn, want}}), {make_special_tx(12, sr, 2)});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(eng.find(mn)->nVersion, 3);
+    // ProDisTx spending the collateral: removed in the collateral-spend pass.
+    dash::coin::vendor::CProDisTx dis;
+    dis.proTxHash = mn;
+    dis.vchSigs.resize(2);
+    auto dtx = make_special_tx(10, dis, 3);
+    dtx.vin[0].prevout.hash = mn;
+    dtx.vin[0].prevout.index = 0;
+    r = fold_at(eng, 103, uint256{}, {dtx});
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(eng.find(mn), nullptr);
+}
+
+TEST(DashReplayFoldV24, RejectCodesFailClosed)
+{
+    using namespace v24_fold_kat;
+    const uint256 mn = raw256(0xE6);
+    auto shared = v3_mn(6);
+    shared.keyIDOwner = uint160{};
+    shared.v24.payouts.clear();
+    shared.v24.shares = shares2();
+    shared.collateralOutpoint.hash = mn;
+    shared.collateralOutpoint.index = 0;
+    auto expect_fail = [&](FoldConfig cfg, std::vector<std::pair<uint256, ReplayMNState>> seed,
+                           MutableTransaction tx, const char* code) {
+        DmlFoldEngine eng(cfg);
+        eng.seed(std::move(seed), 1, 100, raw256(9));
+        const auto r = fold_at(eng, 101, uint256{}, {std::move(tx)});
+        EXPECT_FALSE(r.ok) << code;
+        EXPECT_NE(r.error.find(code), std::string::npos) << r.error;
+    };
+    // A shared collateral spent by a normal tx.
+    {
+        MutableTransaction spend;
+        TxIn in;
+        in.prevout.hash = mn;
+        in.prevout.index = 0;
+        spend.vin.push_back(in);
+        expect_fail(v24_cfg(), {{mn, shared}}, spend, "bad-shared-collateral-spend");
+    }
+    // A template output outside a shared registration (refused before folding).
+    {
+        MutableTransaction t;
+        TxIn in;
+        in.prevout.hash = raw256(0x11);
+        t.vin.push_back(in);
+        TxOut o;
+        o.value = 1;
+        o.scriptPubKey.m_data = dash::coin::v24::shared_collateral_script();
+        t.vout.push_back(o);
+        expect_fail(v24_cfg(), {}, t, "bad-shared-collateral-create");
+    }
+    // ProUpRegTx for a shared masternode.
+    {
+        CProUpRegTx up;
+        up.nVersion = 3;
+        up.proTxHash = mn;
+        up.pubKeyOperator = shared.pubKeyOperator;
+        up.keyIDVoting = shared.keyIDVoting;
+        expect_fail(v24_cfg(), {{mn, shared}}, make_special_tx(3, up, 1), "bad-protx-shared-mn");
+    }
+    // ProUpShareTx: index out of range; reward paying the voting key.
+    {
+        dash::coin::vendor::CProUpShareTx us;
+        us.proTxHash = mn;
+        us.shareIndex = 2;
+        us.scriptReward = pkh(0xc3);
+        expect_fail(v24_cfg(), {{mn, shared}}, make_special_tx(11, us, 1), "bad-proupshare-index");
+        us.shareIndex = 0;
+        us.scriptReward.m_data = {0x76, 0xa9, 0x14};
+        us.scriptReward.m_data.insert(us.scriptReward.m_data.end(), shared.keyIDVoting.data(),
+                                      shared.keyIDVoting.data() + 20);
+        us.scriptReward.m_data.push_back(0x88);
+        us.scriptReward.m_data.push_back(0xac);
+        expect_fail(v24_cfg(), {{mn, shared}}, make_special_tx(11, us, 1), "bad-proupshare-payee-reuse");
+    }
+    // ProUpSharedRegTx for a regular masternode.
+    {
+        dash::coin::vendor::CProUpSharedRegTx sr;
+        sr.proTxHash = mn;
+        sr.pubKeyOperator = seq_array<48>(0xd0);
+        sr.keyIDVoting = raw160(0xd1);
+        sr.vchSigs.resize(1);
+        expect_fail(v24_cfg(), {{mn, v2_mn(6)}}, make_special_tx(12, sr, 1), "bad-proupsharedreg-not-shared");
+    }
+    // A legacy-scheme update of a basic state; a legacy registration.
+    {
+        CProUpRegTx up;
+        up.nVersion = 1;
+        up.proTxHash = mn;
+        up.pubKeyOperator = v2_mn(6).pubKeyOperator;
+        up.keyIDVoting = v2_mn(6).keyIDVoting;
+        expect_fail(v24_cfg(), {{mn, v2_mn(6)}}, make_special_tx(3, up, 1), "bad-protx-version-downgrade");
+        CProRegTx reg;
+        reg.nVersion = 1;
+        reg.collateralOutpoint.hash = raw256(0x13);
+        reg.netInfo = svc4(7, 7, 7, 7, 9999);
+        reg.keyIDOwner = raw160(0x14);
+        reg.pubKeyOperator = seq_array<48>(0x15);
+        reg.keyIDVoting = raw160(0x16);
+        reg.scriptPayout = pkh(0x17);
+        expect_fail(v24_cfg(), {}, make_special_tx(1, reg, 1), "bad-protx-version-disallowed");
+    }
+    // Operator-key uniqueness: a registration reusing another MN's key.
+    {
+        CProRegTx reg;
+        reg.nVersion = 3;
+        reg.collateralOutpoint.hash = raw256(0x13);
+        reg.extNetInfo = core4(7, 7, 7, 7, 9999);
+        reg.keyIDOwner = raw160(0x14);
+        reg.pubKeyOperator = v2_mn(6).pubKeyOperator;
+        reg.keyIDVoting = raw160(0x16);
+        vv::MasternodePayoutShare po;
+        po.scriptPayout = pkh(0x17);
+        reg.payouts = {po};
+        expect_fail(v24_cfg(), {{mn, v2_mn(6)}}, make_special_tx(1, reg, 1), "bad-protx-dup-key");
+        // ... and a share owner key reusing an MN's owner key.
+        CProRegTx sh;
+        sh.nVersion = 3;
+        sh.collateralOutpoint.hash = raw256(0x18);
+        sh.extNetInfo = core4(7, 7, 7, 8, 9999);
+        sh.pubKeyOperator = seq_array<48>(0x19);
+        sh.keyIDVoting = raw160(0x1a);
+        sh.shares = shares2();
+        sh.shares[0].keyIDOwner = v2_mn(6).keyIDOwner;
+        sh.vchJoinSigs.resize(2);
+        expect_fail(v24_cfg(), {{mn, v2_mn(6)}}, make_special_tx(1, sh, 1), "bad-protx-dup-key");
+    }
+    // An EvoNode with a legacy service cannot be raised by a registrar update.
+    {
+        auto evo = v2_mn(6);
+        evo.nType = MnType::EVO;
+        evo.platformNodeID = raw160(0x31);
+        evo.platformP2PPort = 26656;
+        evo.platformHTTPPort = 443;
+        CProUpRegTx up;
+        up.nVersion = 3;
+        up.proTxHash = mn;
+        up.pubKeyOperator = evo.pubKeyOperator;
+        up.keyIDVoting = evo.keyIDVoting;
+        vv::MasternodePayoutShare po;
+        po.scriptPayout = pkh(0x17);
+        up.payouts = {po};
+        expect_fail(v24_cfg(), {{mn, evo}}, make_special_tx(3, up, 1), "bad-protx-netinfo-version");
+    }
+    // Types 10-12 before DEPLOYMENT_V24: the v23.1.9 type list refuses them.
+    {
+        dash::coin::vendor::CProDisTx dis;
+        dis.proTxHash = mn;
+        dis.vchSigs.resize(1);
+        expect_fail(synth_cfg(), {}, make_special_tx(10, dis, 1), "bad-txns-type");
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REAL TESTNET KATs: Dash Core v24 provider transactions on chain bytes
+// ═══════════════════════════════════════════════════════════════════════════
+// A full-state pre-list at testnet h=1596476 (dashd v24 `protx list` +
+// `protx diff`, format /2: 44 of 409 states are version 3, 6 of them shared
+// masternodes) and the real blocks 1596477..1596480 folded over it, the
+// engine's per-block self-checks as the assertion:
+//   - h=1596477 carries ProDisTx d90acb5d…b7b8 (type 10), signed by all three
+//     shares, spending the shared collateral ec205192…8bec:2. The committed
+//     root fddf052b…84ab only matches when that masternode leaves the list in
+//     the collateral-spend pass (Core v24 FinishListForBlock).
+//   - h=1596478/1596479: no list change, the root carries forward.
+//   - h=1596480 pays the shared masternode f842cce8…eb1e: the coinbase must
+//     carry its owner reward split pro rata over its two shares (890 + 110
+//     DASH), exact amounts (the payee self-check's v24 multiset form).
+// The v3 leaves hash their ExtNetInfo, so the pre-list parity alone proves
+// the v24 SML leaf over 44 real version-3 states.
+namespace testnet_v24_kat {
+
+const char* kRoot1596476 = "40c9082bedbc7c6183a088ee8d981c88a61651aca50785aa7647df7c8b71187c";
+const char* kRoot1596477 = "fddf052bb6ae0967e001d97c11e249a96fa4b319a36fef5768a319300d1584ab";
+const char* kDissolvedMN = "ec2051922135e29cd27f32f0d4789641c74826046dca5a11dacaa1cc55708bec";
+const char* kProDisTxid  = "d90acb5d2ae53da77d1ca4256f9fa6b1874e5f1adefd8ae5cdc9cf69d271b7b8";
+const char* kSharedPayee = "f842cce8ab3040d16ba3708312ed3450b6c8de78a2c7eb5e2e6274384273eb1e";
+// A version-3 EvoNode: ExtNetInfo with all three purposes.
+const char* kV3Evo       = "763ca29ff79683e7572451311c9ca4a83cd0df930a7db19416efe5dd825c0b80";
+
+std::vector<unsigned char> script_hex(const char* hex)
+{
+    std::vector<uint8_t> b;
+    EXPECT_TRUE(hex_to_bytes(hex, b)) << hex;
+    return {b.begin(), b.end()};
+}
+
+DmlFoldEngine seeded()
+{
+    auto fx = parse_prestate(kDashReplayPrestateTestnet1596476);
+    EXPECT_EQ(fx.network, "testnet");
+    EXPECT_EQ(fx.height, 1596476u);
+    EXPECT_EQ(fx.mnroot_display, kRoot1596476);
+    return seed_from_fixture(fx);   // asserts pre-list root parity
+}
+
+} // namespace testnet_v24_kat
+
+TEST(DashReplayFoldReal, TestnetV24PrestateRootParity1596476)
+{
+    using namespace testnet_v24_kat;
+    auto fx = parse_prestate(kDashReplayPrestateTestnet1596476);
+    ASSERT_EQ(fx.entries.size(), 409u);
+    size_t v3 = 0, shared = 0;
+    for (const auto& [p, st] : fx.entries) {
+        if (st.nVersion >= ProTxVersion::EXT_ADDR) ++v3;
+        if (st.v24.IsShared()) ++shared;
+    }
+    EXPECT_EQ(v3, 44u);
+    EXPECT_EQ(shared, 6u);
+    auto eng = seed_from_fixture(fx);
+    EXPECT_EQ(eng.compute_sml_root().GetHex(), kRoot1596476);
+
+    // The runtime loader reads the same text to the same states.
+    const auto ps = dash::coin::replay::parse_prestate_text(kDashReplayPrestateTestnet1596476);
+    ASSERT_TRUE(ps.ok) << ps.error;
+    ASSERT_EQ(ps.entries.size(), fx.entries.size());
+    for (size_t i = 0; i < fx.entries.size(); ++i) {
+        EXPECT_EQ(ps.entries[i].first, fx.entries[i].first);
+        EXPECT_TRUE(ps.entries[i].second == fx.entries[i].second) << fx.entries[i].first.GetHex();
+    }
+
+    // The v24 fields, against the values dashd printed for them.
+    const ReplayMNState* dis = eng.find(from_display(kDissolvedMN));
+    ASSERT_NE(dis, nullptr);
+    EXPECT_EQ(dis->nVersion, ProTxVersion::EXT_ADDR);
+    EXPECT_TRUE(dis->keyIDOwner.IsNull());
+    EXPECT_TRUE(dis->scriptPayout.m_data.empty());
+    EXPECT_EQ(dis->nOperatorReward, 1000);
+    EXPECT_FALSE(dis->scriptOperatorPayout.m_data.empty());
+    EXPECT_EQ(dis->collateralOutpoint.hash, from_display(kDissolvedMN));
+    EXPECT_EQ(dis->collateralOutpoint.index, 2u);
+    ASSERT_EQ(dis->v24.shares.size(), 3u);
+    EXPECT_EQ(dis->v24.shares[0].amount, 29000000000);
+    EXPECT_EQ(dis->v24.shares[1].amount, 35000000000);
+    EXPECT_EQ(dis->v24.shares[2].amount, 36000000000);
+    EXPECT_EQ(dis->v24.shares[0].scriptRefund.m_data,
+              script_hex("76a9145e0be533e9cd10575f921f611eb0bcbe494058c388ac"));
+    EXPECT_EQ(dis->v24.shares[0].RewardScript().m_data,
+              script_hex("76a914a15196105f81b34071a87d2286864343bc5c6d5e88ac"));
+    EXPECT_EQ(dis->v24.nEarlyPeriodBlocks, 52560u);
+    EXPECT_EQ(dis->v24.nEarlyPenalty, 200000000);
+    EXPECT_EQ(dis->v24.extNetInfo.to_string(), "core_p2p=78.187.175.70:19999");
+
+    const ReplayMNState* sp = eng.find(from_display(kSharedPayee));
+    ASSERT_NE(sp, nullptr);
+    ASSERT_EQ(sp->v24.shares.size(), 2u);
+    EXPECT_EQ(sp->v24.shares[0].amount, 89000000000);
+    EXPECT_EQ(sp->v24.shares[1].amount, 11000000000);
+    // dashd prints the reward script as RewardScript(); one equal to the
+    // refund script is "not set" in the fixture.
+    EXPECT_TRUE(sp->v24.shares[0].scriptReward.m_data.empty());
+    EXPECT_EQ(sp->v24.shares[0].RewardScript().m_data,
+              script_hex("76a9144ba27378bbf5842caac11bc76d134a7388ba583b88ac"));
+
+    const ReplayMNState* evo = eng.find(from_display(kV3Evo));
+    ASSERT_NE(evo, nullptr);
+    EXPECT_EQ(evo->nType, MnType::EVO);
+    EXPECT_EQ(evo->nVersion, ProTxVersion::EXT_ADDR);
+    EXPECT_EQ(evo->v24.extNetInfo.to_string(),
+              "core_p2p=162.35.243.85:19997;platform_p2p=162.35.243.85:36656;"
+              "platform_https=162.35.243.85:1443");
+    EXPECT_TRUE(evo->netInfo == LegacyNetService{});
+    EXPECT_EQ(evo->platformHTTPPort, 0);
+    ASSERT_EQ(evo->v24.payouts.size(), 1u);
+    EXPECT_EQ(evo->v24.payouts[0].reward, 10000);
+    EXPECT_EQ(evo->v24.payouts[0].scriptPayout.m_data,
+              script_hex("76a91418d05f474a776383ac3aebbfb978ae29da144ed088ac"));
+}
+
+TEST(DashReplayFoldReal, TestnetV24ProDisTx1596477FoldsToCommittedRoot)
+{
+    using namespace testnet_v24_kat;
+    auto eng = seeded();
+    const uint256 dissolved = from_display(kDissolvedMN);
+    const ReplayMNState* pre = eng.find(dissolved);
+    ASSERT_NE(pre, nullptr);
+    ASSERT_TRUE(pre->v24.IsShared());
+    const auto collateral = pre->collateralOutpoint;
+    const size_t n_shares = pre->v24.shares.size();
+    const size_t n_pre = eng.size();
+
+    // The block's one provider tx: a ProDisTx of that masternode, signed by
+    // every share, spending its collateral.
+    const auto blk = parse_block(kDashReplayBlockTestnet1596477);
+    size_t n_dis = 0;
+    for (const auto& tx : blk.m_txs) {
+        if (tx.type != dash::coin::vendor::CProDisTx::SPECIALTX_TYPE) continue;
+        ++n_dis;
+        EXPECT_EQ(v24_fold_kat::txid(tx).GetHex(), kProDisTxid);
+        dash::coin::vendor::CProDisTx dp;
+        ASSERT_TRUE(dash::coin::vendor::parse_protx_payload(
+            std::vector<uint8_t>(tx.extra_payload.begin(), tx.extra_payload.end()), dp));
+        EXPECT_EQ(dp.proTxHash, dissolved);
+        EXPECT_EQ(dp.vchSigs.size(), n_shares);
+        ASSERT_EQ(tx.vin.size(), 1u);
+        EXPECT_EQ(tx.vin[0].prevout.hash, collateral.hash);
+        EXPECT_EQ(tx.vin[0].prevout.index, collateral.index);
+    }
+    ASSERT_EQ(n_dis, 1u);
+
+    const auto r = eng.fold_block(blk, 1596477);
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.committed_root.GetHex(), kRoot1596477);
+    EXPECT_EQ(r.computed_root.GetHex(), kRoot1596477);
+    EXPECT_EQ(r.collateral_spent, 1u);
+    EXPECT_EQ(r.registered, 0u);
+    EXPECT_EQ(eng.find(dissolved), nullptr);
+    EXPECT_EQ(eng.size(), n_pre - 1);
+    EXPECT_TRUE(r.payee_paid_verified);
+}
+
+TEST(DashReplayFoldReal, TestnetV24SharedPayee1596480FoldsWithExactShareSplit)
+{
+    using namespace testnet_v24_kat;
+    auto eng = seeded();
+    const char* seq[] = {kDashReplayBlockTestnet1596477, kDashReplayBlockTestnet1596478,
+                         kDashReplayBlockTestnet1596479, kDashReplayBlockTestnet1596480};
+    uint32_t h = 1596477;
+    FoldResult last;
+    for (const char* bh : seq) {
+        const auto blk = parse_block(bh);
+        last = eng.fold_block(blk, h);
+        ASSERT_TRUE(last.ok) << "h=" << h << ": " << last.error;
+        EXPECT_EQ(last.computed_root.GetHex(), kRoot1596477) << "h=" << h;
+        EXPECT_TRUE(last.payee_paid_verified) << "h=" << h;
+        ++h;
+    }
+    // h=1596480: the projected payee is the shared masternode and the
+    // coinbase carries its exact share split (dashd: 99340806 + 12278078
+    // duffs to the two share reward scripts).
+    ASSERT_TRUE(last.payee.has_value());
+    EXPECT_EQ(last.payee->GetHex(), kSharedPayee);
+    EXPECT_TRUE(last.payee_amounts_verified);
+    const auto blk = parse_block(kDashReplayBlockTestnet1596480);
+    std::multiset<std::pair<int64_t, std::vector<unsigned char>>> paid;
+    for (const auto& o : blk.m_txs[0].vout) paid.emplace(o.value, o.scriptPubKey.m_data);
+    EXPECT_EQ(paid.count({99340806, script_hex("76a9144ba27378bbf5842caac11bc76d134a7388ba583b88ac")}), 1u);
+    EXPECT_EQ(paid.count({12278078, script_hex("76a914667ea67141dc92d0364313606f5eb609a7f2084188ac")}), 1u);
+    EXPECT_EQ(eng.height(), 1596480u);
 }

@@ -10,11 +10,15 @@
 // launcher, which never defines C2POOL_DASH_BLS).
 
 #include <impl/dash/coin/vendor/bls_verify.hpp>
+#include <impl/dash/coin/vendor/bls_canonical.hpp>
 
 #include <core/pack.hpp>       // PackStream, WriteCompactSize
 #include <core/hash.hpp>       // CHash256
 
+#include <algorithm>
 #include <cstring>
+#include <optional>
+#include <vector>
 #include <span>
 
 #ifdef C2POOL_DASH_BLS
@@ -185,13 +189,14 @@ bool verify_final_commitment(const CFinalCommitment& c,
 bool verify_govvote_operator_sig(
     const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& pubkey_operator,
     bool key_legacy_scheme, const uint256& digest,
-    const std::vector<uint8_t>& vch_sig)
+    const std::vector<uint8_t>& vch_sig, bool pubkey_scheme_fallback)
 {
 #ifndef C2POOL_DASH_BLS
     (void)pubkey_operator;
     (void)key_legacy_scheme;
     (void)digest;
     (void)vch_sig;
+    (void)pubkey_scheme_fallback;
     return false;   // no BLS backend → fail closed (vote never tallied → dashd)
 #else
     // dashcore CGovernanceVote::CheckSignature: a BLS signature is 96 bytes.
@@ -239,7 +244,10 @@ bool verify_govvote_operator_sig(
         // fallback. (Pinned against the real from-wire testnet vote:
         // legacy-encoded pubkey + basic-encoded sig + basic DST verifies; a
         // forged/tampered sig or wrong key verifies under NO pubkey encoding.)
+        // With pubkey_scheme_fallback = false only the declared scheme is
+        // tried (P-3: canonical-basic projection keys).
         for (bool pk_legacy : {key_legacy_scheme, !key_legacy_scheme}) {
+            if (pk_legacy != key_legacy_scheme && !pubkey_scheme_fallback) break;
             bls::G1Element pk;
             try {
                 pk = bls::G1Element::FromBytes(
@@ -253,6 +261,53 @@ bool verify_govvote_operator_sig(
         return false;
     } catch (...) {
         return false;   // any relic/dashbls throw → fail closed
+    }
+#endif // C2POOL_DASH_BLS
+}
+
+// ── B.9: ProUpServTx / ProUpRevTx operator-signature verify ─────────────────
+
+bool verify_protx_operator_sig(
+    const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& pubkey_operator,
+    bool key_legacy_scheme, const uint256& sign_hash,
+    const std::array<uint8_t, CFinalCommitment::BLS_SIG_SIZE>& sig,
+    bool sig_legacy_scheme)
+{
+#ifndef C2POOL_DASH_BLS
+    (void)pubkey_operator;
+    (void)key_legacy_scheme;
+    (void)sign_hash;
+    (void)sig;
+    (void)sig_legacy_scheme;
+    return false;   // no BLS backend -> fail closed (the tx is never served)
+#else
+    // A revoked / reset operator key is the null key: nothing can verify.
+    bool key_null = true;
+    for (uint8_t b : pubkey_operator) if (b != 0) { key_null = false; break; }
+    if (key_null) return false;
+
+    const bls::Bytes msg(sign_hash.data(), 32);   // SerializeHash(proTx) bytes
+    try {
+        bls::G2Element g2;
+        try {
+            g2 = bls::G2Element::FromBytes(bls::Bytes(sig.data(), sig.size()),
+                                           sig_legacy_scheme);
+        } catch (...) {
+            return false;   // not canonical under the payload's scheme
+        }
+        for (bool pk_legacy : {key_legacy_scheme, !key_legacy_scheme}) {
+            bls::G1Element pk;
+            try {
+                pk = bls::G1Element::FromBytes(
+                    bls::Bytes(pubkey_operator.data(), pubkey_operator.size()),
+                    pk_legacy);
+            } catch (...) { continue; }
+            if (!pk.IsValid()) continue;
+            if (bls::BasicSchemeMPL().Verify(pk, msg, g2)) return true;
+        }
+        return false;
+    } catch (...) {
+        return false;   // any relic/dashbls throw -> fail closed
     }
 #endif // C2POOL_DASH_BLS
 }
@@ -317,6 +372,20 @@ make_commitment_bls_verifier(MemberKeysProvider provider)
         if (!members) return false;   // member set uncertain → fail closed
         return verify_final_commitment(c, *members);
     };
+}
+
+// ── Dash Core's BLS encoding rules for provider payloads (bls_canonical.hpp) ──
+
+// The rules are header-only (bls_canonical.hpp); exported here so the
+// default BlsEncodingChecks has a linkable address.
+std::optional<bool> bls_pubkey_core_valid(const std::array<uint8_t, 48>& key, bool legacy)
+{
+    return bls_pubkey_core_valid_inline(key, legacy);
+}
+
+std::optional<bool> bls_sig_core_decodes(const std::array<uint8_t, 96>& sig, bool legacy)
+{
+    return bls_sig_core_decodes_inline(sig, legacy);
 }
 
 } // namespace vendor
