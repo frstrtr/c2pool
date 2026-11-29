@@ -332,10 +332,11 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
         // died on its side.
         //   KEEP-LIVE (p2pool's "duplicate connection"): while the old connection
         //   had traffic within PING_DELAY + 15 s it is live, so the new one is
-        //   dropped and the link stays up. When the two run in opposite
-        //   directions (each side dialed once, e.g. both at startup), both
-        //   sides keep the one dialed by the node with the lower nonce: they
-        //   see the same pair, so exactly one link survives.
+        //   dropped and the link stays up. One exception: an opposite-direction
+        //   duplicate from the same IP (each side dialed once, e.g. both at
+        //   startup) keeps the one dialed by the node with the lower nonce on
+        //   both sides: they see the same pair, so exactly one link survives.
+        //   Any other duplicate keeps the live link.
         //   REPLACE-STALE: an old connection quiet for longer is likely
         //   half-dead (not yet timed out, up to PEER_TIMEOUT_TIME away); close
         //   it and accept the new one, so a redialing peer is not held off.
@@ -346,10 +347,12 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                 if (dup->second && old_addr != peer->addr()
                     && std::chrono::steady_clock::now() - dup->second->m_last_recv < live_window)
                 {
+                        const bool same_ip = old_addr.address() == peer->addr().address();
                         const bool old_out = m_outbound_addrs.contains(old_addr);
                         const bool new_out = m_outbound_addrs.contains(peer->addr());
                         // The link we dialed is the outbound one; keep it iff our nonce is lower.
-                        const bool keep_new = (old_out != new_out) && (new_out == (m_nonce < msg->m_nonce));
+                        const bool keep_new = same_ip && (old_out != new_out)
+                                              && (new_out == (m_nonce < msg->m_nonce));
                         if (!keep_new)
                         {
                                 LOG_INFO << "[Pool] Duplicate connection for peer "
@@ -360,7 +363,7 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                         }
                         LOG_INFO << "[Pool] Duplicate connection for peer "
                                  << msg->m_addr_from.m_endpoint.to_string()
-                                 << " (nonce match, opposite directions): keeping the one dialed by the lower nonce, "
+                                 << " (nonce match, same IP, opposite directions): keeping the one dialed by the lower nonce, "
                                  << peer->addr().to_string() << "; closing " << old_addr.to_string();
                 }
                 else

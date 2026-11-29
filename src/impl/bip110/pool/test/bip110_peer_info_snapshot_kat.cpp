@@ -31,6 +31,11 @@
 //       anyway (the duplicate behind the live swap): on a live link both sides
 //       keep one link, the one dialed by the lower nonce, and it stays (e1);
 //       an old link quiet past PING_DELAY + 15 s is replaced by the new one (e2).
+//   (f) a live link dialed by the higher nonce and a duplicate of the lower
+//       node's nonce from another IP: dropped, the live link stays.
+//   (g) a half-open old link (far side silent, no FIN): the peer's redials are
+//       dropped while it is fresh, the next one is accepted once it is quiet
+//       past PING_DELAY + 15 s; one link afterwards, no later swap.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -233,6 +238,20 @@ uint16_t free_port()
     tcp::acceptor a(io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
     return a.local_endpoint().port();
 }
+
+// A communicator with the sharechain prefix, for a raw test connection that
+// speaks the wire itself (section f). Incoming messages are ignored.
+struct PrefixCommunicator : public core::ICommunicator
+{
+    std::vector<std::byte> prefix;
+    explicit PrefixCommunicator(std::vector<std::byte> p) : prefix(std::move(p)) {}
+    void error(const message_error_type&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void error(const boost::system::error_code&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
+    const std::vector<std::byte>& get_prefix() const override { return prefix; }
+};
 
 std::string link_of(const std::map<uint64_t, std::string>& m, uint64_t nonce)
 {
@@ -478,6 +497,177 @@ int main()
 
         on_io(lioc, [&] { A->shutdown(); B->shutdown(); return 0; });
         lioc.stop();
+        io.join();
+    }
+
+    // (f) A live link dialed by the node with the HIGHER nonce (H dials L once;
+    //     neither runs the dial loop), then a version carrying L's nonce from
+    //     ANOTHER IP (127.0.0.2) to H: an opposite-direction duplicate whose IP
+    //     differs from the link's. H drops it; the live link stays on both sides.
+    {
+        const uint16_t pC = free_port(), pD = free_port();
+        const auto dirC = tmp / "node_c", dirD = tmp / "node_d";
+        std::filesystem::create_directories(dirC, ec);
+        std::filesystem::create_directories(dirD, ec);
+
+        boost::asio::io_context fioc;
+        auto work = boost::asio::make_work_guard(fioc);
+        core::filesystem::set_data_dir(dirC);
+        Config cfgC;
+        auto C = std::make_shared<LinkNode>(&fioc, &cfgC);
+        core::filesystem::set_data_dir(dirD);
+        Config cfgD;
+        auto D = std::make_shared<LinkNode>(&fioc, &cfgD);
+        for (const auto& n : {C, D}) {
+            n->set_lifetime(n);
+            n->set_target_outbound_peers(0);          // no dial loop
+            n->set_seed_escalation_enabled(false);
+        }
+        C->core::Server::listen(pC);
+        D->core::Server::listen(pD);
+        const bool c_high = C->own_nonce() > D->own_nonce();
+        auto H = c_high ? C : D;
+        auto L = c_high ? D : C;
+        const uint16_t pH = c_high ? pC : pD, pL = c_high ? pD : pC;
+        const uint64_t nH = H->own_nonce(), nL = L->own_nonce();
+        std::thread io([&] { fioc.run(); });
+
+        on_io(fioc, [&] { H->dial(NetService("127.0.0.1", pL)); return 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        const std::string h0 = link_of(on_io(fioc, [&] { return H->links(); }), nL);
+        const std::string l0 = link_of(on_io(fioc, [&] { return L->links(); }), nH);
+        expect_true("[f] H (higher nonce) dialed L: the link is H's outbound",
+                    h0 == NetService("127.0.0.1", pL).to_string() && !l0.empty());
+
+        // The duplicate: a raw connection from 127.0.0.2 sends H a version with L's nonce.
+        PrefixCommunicator comm(cfgC.m_pool.m_prefix);
+        std::shared_ptr<core::Socket> stranger;
+        bool bound = false;
+        {
+            auto raw = std::make_unique<tcp::socket>(fioc);
+            boost::system::error_code bec;
+            raw->open(tcp::v4(), bec);
+            if (!bec) raw->bind(tcp::endpoint(boost::asio::ip::make_address("127.0.0.2"), 0), bec);
+            if (!bec) raw->connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), pH), bec);
+            bound = !bec;
+            if (bound)
+                stranger = std::make_shared<core::Socket>(std::move(raw), core::outgoing, &comm,
+                                                          std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        }
+        expect_true("[f] a connection from 127.0.0.2 reached H", bound);
+        if (bound) {
+            on_io(fioc, [&] {
+                stranger->init();
+                stranger->write(bip110::pool::message_version::make_raw(
+                    bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION, 1,
+                    addr_t{1, NetService("127.0.0.1", pH)}, addr_t{1, NetService("0.0.0.0", 9337)},
+                    nL, std::string("/c2pool:0.1/"), 1, uint256()));
+                return 0;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            const auto lh = on_io(fioc, [&] { return H->links(); });
+            const auto ll = on_io(fioc, [&] { return L->links(); });
+            std::printf("  [info] (f) after a duplicate of L's nonce from 127.0.0.2: H->L via %s, L->H via %s\n",
+                        link_of(lh, nL).c_str(), link_of(ll, nH).c_str());
+            expect_true("[f] H keeps the live link to L", link_of(lh, nL) == h0 && lh.size() == 1);
+            expect_true("[f] L keeps the live link to H", link_of(ll, nH) == l0 && ll.size() == 1);
+            expect_true("[f] H dropped the connection from 127.0.0.2",
+                        on_io(fioc, [&] { return H->connection_count(); }) == 1);
+        }
+
+        on_io(fioc, [&] { C->shutdown(); D->shutdown(); return 0; });
+        fioc.stop();
+        io.join();
+    }
+
+    // (g) HALF-OPEN old link: Q holds a link for P's nonce whose far side went
+    //     silent without a FIN (a raw connection that sends P's version once,
+    //     then nothing). The real P's dial loop (1 s) redials Q: dropped while
+    //     that link heard something within PING_DELAY + 15 s; once it is quiet
+    //     past that, the next redial is accepted within one dial cycle: one
+    //     link, no later swap.
+    {
+        const uint16_t pQ = free_port(), pP = free_port();
+        const auto dirQ = tmp / "node_q", dirP = tmp / "node_p";
+        std::filesystem::create_directories(dirQ, ec);
+        std::filesystem::create_directories(dirP, ec);
+
+        boost::asio::io_context gioc;
+        auto work = boost::asio::make_work_guard(gioc);
+        core::filesystem::set_data_dir(dirQ);
+        Config cfgQ;
+        auto Q = std::make_shared<LinkNode>(&gioc, &cfgQ);
+        core::filesystem::set_data_dir(dirP);
+        Config cfgP;
+        cfgP.m_pool.m_bootstrap_addrs = {NetService("127.0.0.1", pQ)};
+        auto P = std::make_shared<LinkNode>(&gioc, &cfgP);
+        Q->set_lifetime(Q);
+        Q->set_target_outbound_peers(0);              // Q never dials
+        Q->set_seed_escalation_enabled(false);
+        P->set_lifetime(P);
+        P->set_target_outbound_peers(1);
+        P->set_seed_escalation_enabled(false);
+        P->set_connect_interval(1);
+        Q->core::Server::listen(pQ);
+        P->core::Server::listen(pP);
+        const uint64_t nQ = Q->own_nonce(), nP = P->own_nonce();
+        std::thread io([&] { gioc.run(); });
+
+        // The old link: a raw connection that says it is P, then goes silent.
+        PrefixCommunicator comm(cfgQ.m_pool.m_prefix);
+        std::shared_ptr<core::Socket> ghost;
+        {
+            auto raw = std::make_unique<tcp::socket>(gioc);
+            boost::system::error_code gec;
+            raw->connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), pQ), gec);
+            if (!gec)
+                ghost = std::make_shared<core::Socket>(std::move(raw), core::outgoing, &comm,
+                                                       std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        }
+        expect_true("[g] the silent old connection reached Q", static_cast<bool>(ghost));
+        if (ghost) {
+            on_io(gioc, [&] {
+                ghost->init();
+                ghost->write(bip110::pool::message_version::make_raw(
+                    bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION, 1,
+                    addr_t{1, NetService("127.0.0.1", pQ)}, addr_t{1, NetService("0.0.0.0", 9337)},
+                    nP, std::string("/c2pool:0.1/"), 1, uint256()));
+                return 0;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            const std::string q0 = link_of(on_io(gioc, [&] { return Q->links(); }), nP);
+            expect_true("[g] Q holds the old link for P's nonce", !q0.empty());
+
+            // The real P starts its dial loop: while the old link is fresh, every redial is dropped.
+            on_io(gioc, [&] { P->start_outbound_connections(); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));   // >= 2 dial cycles
+            {
+                const std::string q1 = link_of(on_io(gioc, [&] { return Q->links(); }), nP);
+                const auto lp = on_io(gioc, [&] { return P->links(); });
+                std::printf("  [info] (g) old link fresh: Q->P via %s (old %s), P linked to Q: %d\n",
+                            q1.c_str(), q0.c_str(), lp.count(nQ) ? 1 : 0);
+                expect_true("[g] fresh old link: Q keeps it, P's redials are dropped",
+                            q1 == q0 && lp.count(nQ) == 0);
+            }
+
+            // The old link goes quiet past PING_DELAY + 15 s: the next redial is accepted.
+            on_io(gioc, [&] { Q->quiet_for(nP, std::chrono::seconds(200)); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // <= one dial cycle + handshake
+            const auto lq = on_io(gioc, [&] { return Q->links(); });
+            const auto lp = on_io(gioc, [&] { return P->links(); });
+            const std::string q2 = link_of(lq, nP), p2 = link_of(lp, nQ);
+            std::printf("  [info] (g) old link quiet: Q->P via %s, P->Q via %s\n", q2.c_str(), p2.c_str());
+            expect_true("[g] quiet old link: P's next redial is accepted (one link each way)",
+                        !q2.empty() && q2 != q0 && p2 == NetService("127.0.0.1", pQ).to_string()
+                        && lq.size() == 1 && lp.size() == 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000));   // 3 more dial cycles
+            expect_true("[g] no further swap on the next dial cycles",
+                        link_of(on_io(gioc, [&] { return Q->links(); }), nP) == q2 &&
+                        link_of(on_io(gioc, [&] { return P->links(); }), nQ) == p2);
+        }
+
+        on_io(gioc, [&] { Q->shutdown(); P->shutdown(); return 0; });
+        gioc.stop();
         io.join();
     }
 

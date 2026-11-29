@@ -27,8 +27,8 @@ struct Peer
     std::chrono::steady_clock::time_point m_connected_at{std::chrono::steady_clock::now()};
     // When a message last arrived on this connection (stamped at the receive
     // choke point, Node::handle). A link with traffic within PING_DELAY + 15 s
-    // is live: a duplicate-nonce connection replaces it only by the lower-nonce
-    // tie-break (NodeImpl::handle_version).
+    // is live: a duplicate-nonce connection replaces it only by the same-IP
+    // lower-nonce tie-break (NodeImpl::handle_version).
     std::chrono::steady_clock::time_point m_last_recv{std::chrono::steady_clock::now()};
     // Where the peer accepts connections: this connection's IP and the port it
     // advertises (version addr_from, then its addrme). The dialer skips an
