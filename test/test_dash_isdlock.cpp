@@ -571,6 +571,47 @@ TEST(DashIsdlockPass2, QuorumManagerRetainsRecentlyRetiredQuorumsPerType)
     EXPECT_TRUE(q.retired_entries().empty());
 }
 
+// The reorg wipe keeps the retained set and retires the wiped active entries;
+// the cold resync's full snapshot brings the current cycle back to the active
+// set and out of the retained one, leaving the previous cycle retained.
+TEST(DashIsdlockPass2, ReorgWipeKeepsTheRetainedSetThroughTheSnapshot)
+{
+    QuorumManager q;
+    constexpr uint8_t kIs = 103;
+    auto retired_of = [&](uint8_t tag) {
+        size_t n = 0;
+        for (const auto& e : q.retired_entries())
+            n += (e.key.llmqType == kIs && e.key.quorumHash.data()[0] == tag);
+        return n;
+    };
+    dash::coin::vendor::QuorumTail a;
+    for (uint8_t i = 0; i < 32; ++i) a.newQuorums.push_back(commit(kIs, 0xA0, i));
+    q.apply(a);
+    dash::coin::vendor::QuorumTail rot;
+    for (uint8_t i = 0; i < 32; ++i) {
+        rot.deletedQuorums.emplace_back(kIs, qhash(0xA0, i));
+        rot.newQuorums.push_back(commit(kIs, 0xB0, i));
+    }
+    q.apply(rot);
+    ASSERT_EQ(retired_of(0xA0), 32u);
+    const uint64_t seq = q.fold_seq();
+
+    q.clear_for_reorg();
+    EXPECT_EQ(q.active_count(), 0u) << "the wipe empties the active set";
+    EXPECT_GT(q.fold_seq(), seq) << "the wipe mutates the active set";
+    EXPECT_EQ(retired_of(0xA0), 32u) << "the previous cycle must survive the wipe";
+    EXPECT_EQ(retired_of(0xB0), 32u) << "the wiped active cycle is retained too";
+
+    // The snapshot path wipes again before applying a ZERO-base diff.
+    q.clear_for_reorg();
+    dash::coin::vendor::QuorumTail snap;
+    for (uint8_t i = 0; i < 32; ++i) snap.newQuorums.push_back(commit(kIs, 0xB0, i));
+    q.apply(snap);
+    EXPECT_EQ(q.active_count(), 32u);
+    EXPECT_EQ(retired_of(0xB0), 0u) << "a quorum back in the active set is not retained";
+    EXPECT_EQ(retired_of(0xA0), 32u);
+}
+
 TEST(DashIsdlockPass2, TwoPassSelectsThePreviousCycleOnlyWhenTheLockNamesIt)
 {
     const auto* p = islock_params(LlmqNetwork::Mainnet);
@@ -636,6 +677,98 @@ TEST(DashIsdlockPass2, TwoPassSelectsThePreviousCycleOnlyWhenTheLockNamesIt)
     EXPECT_EQ(verify_islock_two_pass(*p, active, previous, late_tip, prev_cycle, inputs, txid, signed_by(0xA0)),
               IslockVerifyPass::None);
     EXPECT_EQ(calls, 0);
+}
+
+// The per-type cap holds at a wipe: with two rotated-out cycles already
+// retained (the cap of 64), the wipe's retired active cycle pushes out the
+// oldest one; the cycle just before the active one stays.
+TEST(DashIsdlockPass2, ReorgWipeKeepsThePerTypeCap)
+{
+    QuorumManager q;
+    constexpr uint8_t kIs = 103;
+    auto retired_of = [&](uint8_t tag) {
+        size_t n = 0;
+        for (const auto& e : q.retired_entries())
+            n += (e.key.llmqType == kIs && e.key.quorumHash.data()[0] == tag);
+        return n;
+    };
+    auto rotate = [&](uint8_t from, uint8_t to) {
+        dash::coin::vendor::QuorumTail t;
+        for (uint8_t i = 0; i < 32; ++i) {
+            t.deletedQuorums.emplace_back(kIs, qhash(from, i));
+            t.newQuorums.push_back(commit(kIs, to, i));
+        }
+        q.apply(t);
+    };
+    dash::coin::vendor::QuorumTail a;
+    for (uint8_t i = 0; i < 32; ++i) a.newQuorums.push_back(commit(kIs, 0xA0, i));
+    q.apply(a);
+    rotate(0xA0, 0xB0);
+    rotate(0xB0, 0xC0);
+    ASSERT_EQ(retired_of(0xA0), 32u);
+    ASSERT_EQ(retired_of(0xB0), 32u);
+
+    q.clear_for_reorg();
+    EXPECT_EQ(q.retired_entries().size(), 64u) << "the per-type cap must hold at a wipe";
+    EXPECT_EQ(retired_of(0xA0), 0u) << "the oldest cycle (N-2) leaves";
+    EXPECT_EQ(retired_of(0xB0), 32u) << "the cycle before the active one (N-1) stays";
+    EXPECT_EQ(retired_of(0xC0), 32u) << "the wiped active cycle is retained";
+}
+
+// The live sequence: a rotation, then within a few blocks a reorg wipe and the
+// full-snapshot resync. A lock signed by the previous cycle after the reorg is
+// accepted by pass 2; with clear() at the wipe it is refused.
+TEST(DashIsdlockPass2, PreviousCycleLockVerifiesAfterAReorgWipeRightAfterARotation)
+{
+    const auto* p = islock_params(LlmqNetwork::Mainnet);
+    ASSERT_NE(p, nullptr);
+    const uint8_t T = static_cast<uint8_t>(p->type);
+    const uint32_t I = p->dkg_interval;
+    const uint32_t prev_cycle = I * 9000;
+    const uint32_t cur_cycle  = I * 9001;
+    const uint32_t tip        = cur_cycle + 40;
+    const std::vector<std::pair<uint256, uint32_t>> inputs{{raw256(0x10), 1u}};
+    const uint256 txid = raw256(0x20);
+    auto signed_by_prev = [](const auto& pubkey, const uint256&) { return pubkey[0] == 0xA0; };
+
+    // The node's candidate build: base height from the quorum's own cycle.
+    auto to_cands = [&](const std::vector<QuorumManager::Entry>& entries) {
+        std::vector<RotatedQuorumCandidate> out;
+        for (const auto& e : entries) {
+            if (e.key.llmqType != T) continue;
+            RotatedQuorumCandidate c;
+            c.quorum_hash = e.key.quorumHash;
+            c.base_height = (e.key.quorumHash.data()[0] == 0xA0 ? prev_cycle : cur_cycle)
+                            + e.key.quorumHash.data()[1];
+            c.quorum_index = static_cast<uint16_t>(e.commitment.quorumIndex);
+            c.quorum_public_key = e.commitment.quorumPublicKey;
+            out.push_back(c);
+        }
+        return out;
+    };
+    auto run = [&](bool keep_retained) {
+        QuorumManager q;
+        dash::coin::vendor::QuorumTail a;
+        for (uint8_t i = 0; i < 32; ++i) a.newQuorums.push_back(commit(T, 0xA0, i));
+        q.apply(a);
+        dash::coin::vendor::QuorumTail rot;
+        for (uint8_t i = 0; i < 32; ++i) {
+            rot.deletedQuorums.emplace_back(T, qhash(0xA0, i));
+            rot.newQuorums.push_back(commit(T, 0xB0, i));
+        }
+        q.apply(rot);
+        // The reorg wipe, then the ZERO-base snapshot (which wipes again).
+        for (int k = 0; k < 2; ++k) {
+            if (keep_retained) q.clear_for_reorg(); else q.clear();
+        }
+        dash::coin::vendor::QuorumTail snap;
+        for (uint8_t i = 0; i < 32; ++i) snap.newQuorums.push_back(commit(T, 0xB0, i));
+        q.apply(snap);
+        return verify_islock_two_pass(*p, to_cands(q.active_entries()), to_cands(q.retired_entries()),
+                                      tip, prev_cycle, inputs, txid, signed_by_prev);
+    };
+    EXPECT_EQ(run(true), IslockVerifyPass::Previous);
+    EXPECT_EQ(run(false), IslockVerifyPass::None) << "clear() at the wipe loses the previous cycle";
 }
 
 // ═══ 3. USE — the G4 red/green KAT ════════════════════════════════════════════
@@ -921,6 +1054,149 @@ TEST(DashIsdlockN2, RefreshCoalescerFiresOncePerGapWithOneTrailing)
         << "the trailing refresh counts as the last fire";
     co.on_trailing_fired(t0 + seconds(2));
     EXPECT_EQ(co.on_trigger(t0 + seconds(3)).act, C::Act::FireNow);
+}
+
+// ═══ Revoke on reject — a refused lock keeps no relay-lane effect ════════════
+//
+// The relay lane applies every isdlock unverified (hold short-circuit, G4
+// outpoint exclusion, eviction) before the BLS lane checks it. Dash Core acts
+// only on locks it verified, so when the BLS lane refuses a lock its
+// relay-lane effects are undone (Mempool::revoke_unverified_islock). The real
+// path is driven: on_islock (relay lane) then on_new_isdlock (BLS lane), as the
+// isdlock handler does.
+
+namespace {
+
+struct RevokeRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    UtxoLane lane;
+    uint256 cbid;
+    std::array<uint8_t, 96> sig{};
+    explicit RevokeRig(uint32_t salt)
+    {
+        lane.open("");
+        lane.attach(st.mempool());
+        auto cb = make_coinbase({100'000, 90'000, 80'000, 70'000}, salt);
+        lane.on_block_connected(make_block({cb}, salt), /*height=*/1);
+        cbid = dash_txid(cb);
+        sig.fill(0xab);
+    }
+    void verifier(bool pass)
+    {
+        m.set_islock_verify_fn(
+            [pass](const std::vector<std::pair<uint256, uint32_t>>&, const uint256&,
+                   const uint256&, const std::array<uint8_t, 96>&) { return pass; });
+    }
+    // What the isdlock handler does with one lock: relay lane, then BLS lane.
+    void deliver(const uint256& txid, const std::vector<std::pair<uint256, uint32_t>>& in)
+    {
+        m.on_islock(txid, in);
+        m.on_new_isdlock(in, txid, raw256(0x33), sig);
+    }
+};
+
+} // namespace
+
+TEST(DashIsdlockRevoke, AForgedLockCannotLiftTheHoldOffAYoungTx)
+{
+    RevokeRig r(7);
+    Mempool& mp = r.st.mempool();
+    mp.set_instantsend_mining_hold(true);
+    // A live feed (an unrelated honest lock) arms the hold.
+    r.m.on_islock(raw256(0x44), {{raw256(0x45), 0u}});
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/71);
+    ASSERT_TRUE(mp.add_tx(A));
+    const uint256 a = dash_txid(A);
+    ASSERT_FALSE(selected_contains(mp, a)) << "fixture: a young unlocked tx is held";
+
+    // A forged isdlock(A): the relay lane applies it, the BLS lane refuses it.
+    r.verifier(false);
+    r.deliver(a, {{r.cbid, 0u}});
+    EXPECT_FALSE(mp.islock_txid_known(a)) << "the refused lock must not stay a hold short-circuit";
+    EXPECT_FALSE(selected_contains(mp, a))
+        << "a refused lock must not lift the 600 s hold";
+    // The hold is still ARMED (the revocation did not make the feed look
+    // dark): another young unlocked tx is held too.
+    const auto Y = make_spend(r.cbid, 3, 60'000, /*salt=*/72);
+    ASSERT_TRUE(mp.add_tx(Y));
+    EXPECT_FALSE(selected_contains(mp, dash_txid(Y))) << "a revocation disarmed the hold";
+
+    // The same lock, VERIFIED: A is safe to mine at once (dashd IsLocked).
+    r.verifier(true);
+    r.deliver(a, {{r.cbid, 0u}});
+    EXPECT_TRUE(selected_contains(mp, a));
+
+    // A later forged copy naming the verified txid with junk inputs changes nothing.
+    r.verifier(false);
+    r.deliver(a, {{raw256(0x66), 3u}});
+    EXPECT_TRUE(mp.islock_txid_known(a));
+    EXPECT_TRUE(selected_contains(mp, a));
+}
+
+TEST(DashIsdlockRevoke, AMalformedLockIsNeverApplied)
+{
+    RevokeRig r(10);
+    Mempool& mp = r.st.mempool();
+    mp.set_instantsend_mining_hold(true);
+    r.m.on_islock(raw256(0x44), {{raw256(0x45), 0u}});   // live feed
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/101);
+    ASSERT_TRUE(mp.add_tx(A));
+    const uint256 a = dash_txid(A);
+    // No inputs: Dash Core's TriviallyValid refuses it; it must not become a
+    // hold short-circuit (it never reaches the BLS lane, so nothing revokes it).
+    r.m.on_islock(a, {});
+    EXPECT_FALSE(mp.islock_txid_known(a));
+    EXPECT_FALSE(selected_contains(mp, a));
+    // Null txid: no eviction, no exclusion.
+    r.m.on_islock(uint256{}, {{r.cbid, 0u}});
+    EXPECT_EQ(mp.islock_outpoint_count(), 1u) << "only the live-feed lock's entry";
+    mp.set_instantsend_mining_hold(false);
+    EXPECT_TRUE(selected_contains(mp, a)) << "a null-txid lock evicted or excluded a tx";
+}
+
+TEST(DashIsdlockRevoke, AForgedLocksOutpointExclusionIsCleared)
+{
+    RevokeRig r(8);
+    Mempool& mp = r.st.mempool();
+    mp.set_instantsend_mining_hold(false);   // isolate G4 from the hold
+    const auto Y = make_spend(r.cbid, 1, 80'000, /*salt=*/81);
+    const uint256 y = dash_txid(Y);
+    ASSERT_TRUE(mp.add_tx(Y));
+    ASSERT_TRUE(selected_contains(mp, y));
+
+    // A forged lock claims Y's outpoint for another txid: the relay lane evicts
+    // Y (not undone: it is re-relayed) and excludes the outpoint; the refusal
+    // clears the exclusion.
+    r.verifier(false);
+    r.deliver(raw256(0x77), {{r.cbid, 1u}});
+    EXPECT_EQ(mp.islock_outpoint_count(), 0u) << "the forged lock's G4 entry must be cleared";
+    ASSERT_TRUE(mp.add_tx(Y)) << "re-relayed";
+    EXPECT_TRUE(selected_contains(mp, y)) << "a refused lock must not keep its outpoint excluded";
+}
+
+TEST(DashIsdlockRevoke, AForgedLockCannotOverwriteAVerifiedOutpoint)
+{
+    RevokeRig r(9);
+    Mempool& mp = r.st.mempool();
+    mp.set_instantsend_mining_hold(false);
+    const std::pair<uint256, uint32_t> O{r.cbid, 2u};
+    const uint256 x = raw256(0x88);            // the network's verified winner for O
+
+    r.verifier(true);
+    r.deliver(x, {O});
+    ASSERT_EQ(mp.verified_islock_outpoint_count(), 1u);
+
+    // A refused lock claiming O for W: the relay lane leaves a verified
+    // outpoint alone, and after the refusal O still points at X (G4 keeps
+    // excluding what the emit belt refuses).
+    r.verifier(false);
+    r.deliver(raw256(0x99), {O});
+    const auto T = make_spend(r.cbid, 2, 70'000, /*salt=*/91);   // spends O, txid != X
+    ASSERT_TRUE(mp.add_tx(T));
+    EXPECT_FALSE(selected_contains(mp, dash_txid(T)))
+        << "O's exclusion must point at the verified lock again after the forged one is refused";
+    EXPECT_EQ(mp.islock_outpoint_count(), 1u);
 }
 
 // ═══ 4. FAIL-CLOSED — real BLS (gated on the dashbls backend) ════════════════

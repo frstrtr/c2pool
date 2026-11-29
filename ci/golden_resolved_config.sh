@@ -43,8 +43,10 @@ VECTORS=(
   "dash|v1|"
   "dash|v2|--testnet --stratum 0.0.0.0:17903 --web-port 8081 --coin-p2p-discover --embedded-serve-mempool-txs=false --redistribute pplns"
   "dash|v3|-f 0.5 --give-author 0.2 --node-owner-address XyZmoneyDest"
+  "dash|v4|--stratum 3333 --stratum-tls 3334 --stratum-tls-cert /etc/c2pool/fullchain.pem --stratum-tls-key /etc/c2pool/privkey.pem --stratum-tls-rate-per-ip 10 --stratum-tls-burst-per-ip 40 --stratum-tls-handshakes 64 --stratum-tls-handshakes-per-ip 16"
   "ltc|v1|"
   "ltc|v2|--testnet --no-embedded-doge --web-port 8081 --worker-port 9327"
+  "ltc|v3|--stratum-tls 3334 --stratum-tls-cert /etc/c2pool/fullchain.pem --stratum-tls-key /etc/c2pool/privkey.pem --stratum-tls-rate-per-ip 2.5 --stratum-tls-handshakes-per-ip 0"
   "btc|v1|"
   "btc|v2|--testnet4 --sharechain-port 9334 --coin-p2p-discover"
   "dgb|v1|"
@@ -184,6 +186,34 @@ if [ -x "$BINDIR/c2pool-ltc" ]; then
   fbi_case 0 "two files, flag twice" --import-found-blocks "$fbi_dd/a.json" --import-found-blocks "$fbi_dd/b.json"
   fbi_case 0 "two files, comma list" --import-found-blocks "$fbi_dd/a.json,$fbi_dd/b.json"
   rm -rf "$fbi_dd"
+fi
+
+# c2pool-btc --import-found-blocks FILE: the same refusals, while the flags are
+# parsed (src/impl/btc/found_block_ledger.hpp take_import_flags).
+echo "== btc --import-found-blocks values (bad value => exit 1, no dump) =="
+if [ -x "$BINDIR/c2pool-btc" ]; then
+  fbb_dd="$(mktemp -d)"
+  printf '[]' > "$fbb_dd/a.json"; printf '[]' > "$fbb_dd/b.json"
+  fbb_case() {  # want_rc label args...
+    local want="$1" label="$2"; shift 2
+    local out; out="$("$BINDIR/c2pool-btc" --data-dir "$fbb_dd" "$@" --dump-resolved-config 2>/dev/null)"
+    local rc=$?
+    local dumped=0; printf '%s' "$out" | grep -q "$BEGIN" && dumped=1
+    local ok=0   # a refusal prints no dump; an accepted value dumps
+    if [ "$want" -eq 0 ]; then [ "$dumped" -eq 1 ] && ok=1; else [ "$dumped" -eq 0 ] && ok=1; fi
+    if [ "$rc" -eq "$want" ] && [ "$ok" -eq 1 ]; then
+      echo "ok   btc $label (exit $rc)"
+    else
+      echo "FAIL btc $label exit=$rc (want $want) dumped=$dumped"; fails=$((fails+1))
+    fi
+  }
+  fbb_case 1 "value is an option (--testnet)" --import-found-blocks --testnet
+  fbb_case 1 "missing file" --import-found-blocks "$fbb_dd/none.json"
+  fbb_case 1 "a directory" --import-found-blocks "$fbb_dd"
+  fbb_case 1 "second file without its own flag" --import-found-blocks "$fbb_dd/a.json" "$fbb_dd/b.json"
+  fbb_case 0 "two files, flag twice" --import-found-blocks "$fbb_dd/a.json" --import-found-blocks "$fbb_dd/b.json"
+  fbb_case 0 "two files, comma list" --import-found-blocks "$fbb_dd/a.json,$fbb_dd/b.json"
+  rm -rf "$fbb_dd"
 fi
 
 if [ "$fails" -eq 0 ]; then echo; echo "golden_resolved_config: ALL PASS"; exit 0; fi

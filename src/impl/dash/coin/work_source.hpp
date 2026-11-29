@@ -102,6 +102,9 @@ struct EmbeddedWorkInputs {
     const Mempool*        mempool{nullptr};
     uint32_t              bits_for_next{0};
     uint32_t              mtp_at_tip{0};
+    // false: mtp_at_tip is not over a full 11-header window, so the template
+    // carries mintime 0 (no submit floor) instead of mtp_at_tip + 1.
+    bool                  mtp_window_complete{true};
     uint8_t               address_version{0};
     uint8_t               address_p2sh_version{0};
     // Optional seams. 0 => use build_embedded_workdata's own SAFE-ADDITIVE
@@ -185,6 +188,13 @@ struct EmbeddedWorkInputs {
     // => byte-unchanged (types 1-4 excluded). Set by
     // NodeCoinState::make_embedded_work_inputs from set_include_mn_special_txs.
     bool                             include_mn_special_txs{false};
+
+    // --embedded-include-v24-provider-txs (default true): with the superset
+    // above armed and v24 active, false keeps the shared-masternode types
+    // 10-12 and every type 1-4 tx but a parsed v1/v2 ProTx out of selection;
+    // v1/v2 ProTx still ride. Set by
+    // NodeCoinState::make_embedded_work_inputs from set_include_v24_provider_txs.
+    bool                             include_v24_provider_txs{true};
 
     // #143 / Dash Core v24: the type-9 asset unlocks the credit-pool follower
     // admitted for this template (credit_pool_lane.hpp admit: version-2 gate,
@@ -375,10 +385,16 @@ inline WorkSelection select_dash_work(
                 // Dash Core's CheckMNHFTx for type-7 signals (null => none rides).
                 emb.mnhf_check_env,
                 // GBT-xcheck label aid (false => nothing kept).
-                emb.want_xcheck_aid);
+                emb.want_xcheck_aid,
+                // v24 provider types 10-12 (true => byte-unchanged).
+                emb.include_v24_provider_txs);
             // Testnet min-difficulty: bits for the template's own curtime.
             if (emb.bits_at_time)
                 if (auto b = emb.bits_at_time(w.m_previous_block, w.m_curtime)) w.m_bits = *b;
+            // An MTP over fewer than 11 headers can be later than the
+            // network's: no mintime floor from it (0 = unknown).
+            if (!emb.mtp_window_complete)
+                w.m_mintime = 0;
             return w;
         },
         dashd_fallback);
