@@ -59,6 +59,12 @@
 namespace dgb::stratum {
 
 namespace {
+std::string lower_hex(std::string x)
+{
+    for (auto& c : x)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return x;
+}
 constexpr uint32_t kDogeChainId = 98;   // the DOGE AuxPoW chain id (--merged DOGE:98)
 constexpr uint64_t kDustThreshold = 100000;   // DUST_THRESHOLD 0.001 DGB (params.hpp p.dust_threshold)
 } // namespace
@@ -394,12 +400,12 @@ std::string DGBWorkSource::work_hold() const
     return work_hold_;
 }
 
-nlohmann::json DGBWorkSource::get_current_work_template() const
+DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) const
 {
     // The work gate (no sharechain peers, lost contact with digibyted): no
     // template, so the stratum layer sends no job.
     if (!work_hold().empty())
-        return nlohmann::json::object();
+        return {nlohmann::json::object(), nullptr};
     // Stage 4c (coinbasevalue wire): the full GBT-shaped template
     // (previousblockhash, bits, version, curtime, mintime, transactions[])
     // is assembled by the embedded dgb::coin::TemplateBuilder in a following
@@ -499,7 +505,7 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
         // fabricating -- fail-closed, never a known-wrong target on the wire.
         auto nb = chain_.next_scrypt_bits();
         if (!nb)
-            return nlohmann::json::object();  // hold work until the window fills.
+            return {nlohmann::json::object(), nullptr};  // hold work until the window fills.
         // Work from the embedded chain only once it is at its tip
         // (embedded_chain_serves); behind: digibyted's template when the GBT
         // fallback is bound, else no work.
@@ -530,7 +536,7 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
                 LOG_WARNING << "[DGB-STRATUM] header chain behind its tip (median time " << tip_age()
                             << " s old > " << tip_recent_sec_.load() << " s) and no digibyted template:"
                                " work held until it syncs";
-            return nlohmann::json::object();
+            return {nlohmann::json::object(), nullptr};
         }
     }
     if (embedded_behind && from_gbt && tip_state_.exchange(2) != 2)
@@ -541,19 +547,13 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
     //    coinbasevalue), as python takes it;
     //  - an embedded header that digibyted's fresh published template agrees
     //    with (the same prevhash and height): that body;
-    //  - else an embedded header: the embedded mempool's selection
-    //    (fee-known, inputs in the UTXO view) when --embedded-txs is on,
-    //    else none.
-    // None: coinbase-only, the subsidy alone.
+    //  - else none (the embedded mempool's transactions are not used yet).
+    // None: coinbase-only, the subsidy alone. The body is the template's
+    // parsed set (attach_parsed): the JSON copy only when asked for.
     if (!from_gbt && in.previousblockhash) {
         int state = 0;
         if (auto pub = fresh_published_gbt()) {
-            const auto lower = [](std::string x) {
-                for (auto& c : x)
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                return x;
-            };
-            if (lower(pub->previousblockhash) == lower(*in.previousblockhash) && pub->height == in.next_height) {
+            if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash) && pub->height == in.next_height) {
                 gbt_body = *pub;
                 state = 1;
             } else {
@@ -571,14 +571,12 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
                 LOG_WARNING << "[DGB-STRATUM] no fresh digibyted template: its transactions are not used";
         }
     }
+    std::shared_ptr<const dgb::coin::TemplateBody> body;
     if (gbt_body && gbt_body->coinbasevalue) {
-        in.transactions  = gbt_body->transactions.is_array() ? gbt_body->transactions : nlohmann::json::array();
+        in.transactions  = with_tx_json && gbt_body->transactions.is_array() ? gbt_body->transactions
+                                                                             : nlohmann::json::array();
         in.coinbasevalue = *gbt_body->coinbasevalue;
-    } else if (!from_gbt && embedded_txs_.load()) {
-        const dgb::coin::EmbeddedTxSelection tx_sel =
-            dgb::coin::make_mempool_tx_source(mempool_, dgb::PoolConfig::BLOCK_MAX_WEIGHT)();
-        in.transactions  = tx_sel.transactions;
-        in.coinbasevalue = coinbase_value(in.next_height, tx_sel.total_fees, std::nullopt);
+        body = gbt_body->parsed ? gbt_body->parsed : dgb::coin::parse_template_body(gbt_body->transactions);
     } else {
         in.transactions  = nlohmann::json::array();
         in.coinbasevalue = coinbase_value(in.next_height, /*total_fees=*/0, std::nullopt);
@@ -598,7 +596,12 @@ nlohmann::json DGBWorkSource::get_current_work_template() const
         }
     } catch (...) {
     }
-    return t;
+    return {std::move(t), std::move(body)};
+}
+
+nlohmann::json DGBWorkSource::get_current_work_template() const
+{
+    return current_template(/*with_tx_json=*/true).tmpl;
 }
 
 std::optional<DGBWorkSource::TemplateSummary> DGBWorkSource::last_template_summary() const
@@ -1009,7 +1012,8 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // coinbase claims python's share subsidy for them (coin::python_inclusion:
     // coinbasevalue less the fees of any left out). No transactions: the
     // subsidy alone.
-    const nlohmann::json tmpl = get_current_work_template();
+    const TemplateView view = current_template(/*with_tx_json=*/false);
+    const nlohmann::json& tmpl = view.tmpl;
     JobBlock block;
     std::string tmpl_prev, tmpl_bits;
     try {
@@ -1027,33 +1031,40 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     }
     if (block.bits == 0)
         return held();
-    {
-        const uint64_t base_subsidy = coinbase_value(block.height, /*total_fees=*/0, /*gbt_coinbasevalue=*/std::nullopt);
-        std::vector<dgb::coin::JobTx> desired;
-        uint64_t template_value = base_subsidy;
-        try {
-            if (auto it = tmpl.find("transactions"); it != tmpl.end() && it->is_array()) {
-                for (const auto& e : *it) {
-                    std::optional<uint64_t> fee;
-                    if (e.contains("fee") && e["fee"].is_number_unsigned())
-                        fee = e["fee"].get<uint64_t>();
-                    desired.push_back(dgb::coin::make_job_tx(ParseHex(e.at("data").get<std::string>()), fee));
-                }
-            }
-            if (auto it = tmpl.find("coinbasevalue"); it != tmpl.end() && it->is_number_unsigned())
-                template_value = it->get<uint64_t>();
-        } catch (const std::exception& e) {
-            static std::atomic<int64_t> s_last_tx_log{0};
-            const int64_t now = static_cast<int64_t>(std::time(nullptr));
-            int64_t last = s_last_tx_log.load();
-            if (now - last >= 60 && s_last_tx_log.compare_exchange_strong(last, now))
-                LOG_ERROR << "[DGB-STRATUM] template transactions unreadable (" << e.what() << "): no job";
-            return held();
-        }
-        auto inc = dgb::coin::python_inclusion(desired, template_value, base_subsidy);
-        block.txs = std::move(inc.included);
-        block.value = inc.subsidy;
+    const auto log_once_a_minute = [](std::atomic<int64_t>& last_log) {
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        int64_t last = last_log.load();
+        return now - last >= 60 && last_log.compare_exchange_strong(last, now);
+    };
+    const std::shared_ptr<const dgb::coin::TemplateBody>& body = view.body;
+    if (body && !body->error.empty()) {
+        static std::atomic<int64_t> s_last_tx_log{0};
+        if (log_once_a_minute(s_last_tx_log))
+            LOG_ERROR << "[DGB-STRATUM] template transactions unreadable (" << body->error << "): no job";
+        return held();
     }
+    const std::span<const dgb::coin::JobTx> all_txs =
+        body ? std::span<const dgb::coin::JobTx>(body->txs) : std::span<const dgb::coin::JobTx>{};
+    const uint64_t base_subsidy = coinbase_value(block.height, /*total_fees=*/0, /*gbt_coinbasevalue=*/std::nullopt);
+    const uint64_t template_value = tmpl.contains("coinbasevalue") && tmpl["coinbasevalue"].is_number_unsigned()
+                                        ? tmpl["coinbasevalue"].get<uint64_t>()
+                                        : base_subsidy;
+    // python's inclusion over the template, then (below) DigiByte's limits
+    // with this job's own coinbase. A template whose coinbasevalue is below
+    // the fees left out (python raises): coinbase-only.
+    dgb::coin::Inclusion inc = dgb::coin::python_inclusion(all_txs, template_value, base_subsidy);
+    if (inc.malformed) {
+        static std::atomic<int64_t> s_last_cbv_log{0};
+        if (log_once_a_minute(s_last_cbv_log))
+            LOG_ERROR << "[DGB-STRATUM] template coinbasevalue " << template_value
+                      << " is below the fees of the transactions left out: coinbase-only jobs";
+    }
+    const auto set_body = [&](const dgb::coin::Inclusion& i) {
+        block.body = i.count ? body : nullptr;
+        block.tx_count = i.count;
+        block.value = i.subsidy;
+    };
+    set_body(inc);
     block.local_hash_rate = local_hash_rate;
     block.share_donation = share_donation;
 
@@ -1063,16 +1074,64 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // io handler: no job instead, logged at most once a minute.
     std::optional<dgb::coin::ConnCoinbasePplnsInputs> inputs;
     dgb::coin::ConnCoinbaseParts parts;
-    try {
+    const auto produce = [&]() -> bool {
         inputs = fn(prev_share_hash, extranonce1_hex, eff_payout_script, eff_merged_addrs, aux_mm_scriptsig, block);
         if (!inputs)
-            return held();  // producer declined (no or unknown prev share, tracker busy): no job.
+            return false;   // producer declined (no or unknown prev share, tracker busy): no job.
         parts = dgb::coin::build_connection_coinbase_from_pplns(*inputs);
+        return true;
+    };
+    // The block's room beside this job's coinbase (DigiByte's weight and
+    // sigop cost limits), and whether its coinbase commits to witnesses.
+    const auto room_now = [&]() {
+        const bool segwit = inputs->segwit_commitment_script.has_value();
+        uint64_t cb_sigops = 0;
+        try {
+            PackStream ps(parts.gentx.bytes);
+            dgb::coin::MutableTransaction cb;
+            dgb::coin::UnserializeTransaction(cb, ps, dgb::coin::TX_WITH_WITNESS);
+            cb_sigops = dgb::coin::tx_legacy_sigop_cost(cb);
+        } catch (const std::exception&) {
+            cb_sigops = dgb::coin::kDgbMaxBlockSigopsCost;   // unreadable: no room
+        }
+        // The witness form adds marker, flag and the 32-byte reserved value.
+        const uint64_t cb_weight = 4 * parts.gentx.bytes.size() + (segwit ? 2 + 1 + 1 + 32 : 0);
+        return std::pair<dgb::coin::BlockRoom, bool>{dgb::coin::block_room(cb_weight, cb_sigops), segwit};
+    };
+    try {
+        if (!produce())
+            return held();
+        // The body fits the coinbase built for it: within the limits, and
+        // without witness transactions when the coinbase carries no witness
+        // commitment (a V36 share). Else a shorter prefix (its parents stay
+        // in), its subsidy recomputed, and the coinbase built again for it:
+        // a coinbase never claims fees of transactions the block leaves out.
+        auto [room, segwit] = room_now();
+        const std::size_t fit = dgb::coin::fitting_prefix(all_txs, inc.count, room, segwit);
+        if (fit < inc.count) {
+            const auto sub = dgb::coin::subsidy_for_prefix(all_txs, fit, template_value, base_subsidy);
+            const std::size_t was = inc.count;
+            inc.count = sub ? fit : 0;
+            inc.subsidy = sub ? *sub : base_subsidy;
+            set_body(inc);
+            if (!produce())
+                return held();
+            auto [room2, segwit2] = room_now();
+            if (segwit2 != segwit || dgb::coin::fitting_prefix(all_txs, inc.count, room2, segwit2) < inc.count) {
+                static std::atomic<int64_t> s_last_fit_log{0};
+                if (log_once_a_minute(s_last_fit_log))
+                    LOG_ERROR << "[DGB-STRATUM] the job's coinbase changed with its body: no job";
+                return held();
+            }
+            static std::atomic<int64_t> s_last_cut_log{0};
+            if (log_once_a_minute(s_last_cut_log))
+                LOG_INFO << "[DGB-STRATUM] job body " << inc.count << " of " << was << " template transaction(s)"
+                         << (segwit ? "" : " (a coinbase without the witness commitment takes none with a witness)")
+                         << " within the block limits beside its coinbase";
+        }
     } catch (const std::exception& e) {
         static std::atomic<int64_t> s_last_log{0};
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
-        int64_t last = s_last_log.load();
-        if (now - last >= 60 && s_last_log.compare_exchange_strong(last, now))
+        if (log_once_a_minute(s_last_log))
             LOG_ERROR << "[DGB-STRATUM] job coinbase build failed (" << e.what() << "): no job";
         return held();
     }
@@ -1129,17 +1188,19 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // The job's transactions: the stratum branches over their txids (the
     // header's merkle root), their bytes for the block, and the segwit_data
     // root the share and its commitment carry. None: coinbase-only, as before.
-    if (!block.txs.empty()) {
-        const auto branch = dgb::coin::stratum_branch_of(block.txs);
-        const auto sd = dgb::coin::segwit_data_of(block.txs);
+    if (block.tx_count > 0) {
+        const auto txs = block.txs();
+        const auto branch = dgb::coin::stratum_branch_of(txs);
+        const auto sd = dgb::coin::segwit_data_of(txs);
         out.snapshot.merkle_branches.reserve(branch.size());
         for (const uint256& b : branch)   // the internal byte order
             out.snapshot.merkle_branches.push_back(HexStr(Span<const unsigned char>(b.data(), 32)));
-        auto data = std::make_shared<std::vector<std::string>>();
-        data->reserve(block.txs.size());
-        for (const auto& t : block.txs)
-            data->push_back(HexStr(Span<const unsigned char>(t.data.data(), t.data.size())));
-        out.snapshot.tx_data = std::move(data);
+        // The template's shared hex when the job takes all of it.
+        if (block.tx_count == block.body->hex->size())
+            out.snapshot.tx_data = block.body->hex;
+        else
+            out.snapshot.tx_data = std::make_shared<std::vector<std::string>>(
+                block.body->hex->begin(), block.body->hex->begin() + static_cast<std::ptrdiff_t>(block.tx_count));
         out.snapshot.witness_root = sd.m_wtxid_merkle_root;
         out.snapshot.frozen_ref.frozen_merkle_branches = branch;
         out.snapshot.frozen_ref.frozen_witness_root = sd.m_wtxid_merkle_root;
@@ -1298,6 +1359,7 @@ nlohmann::json DGBWorkSource::mining_submit(
                                     : "[DGB-STRATUM-SHARE]";
         MintShareInputs in;
         in.header_bytes    = header;
+        in.won_block       = won_block;
         // #884/#902: hand the mint the coinbase SCRIPTSIG (share.m_coinbase is
         // the scriptSig, bounded 2..100B by share_init_verify), extracted from
         // the reconstructed coinbase tx -- NOT the full gentx `coinbase`, which
@@ -1708,12 +1770,45 @@ void DGBWorkSource::set_gbt_tip_fn(GbtTipFn fn)
     gbt_tip_fail_time_ = 0;
 }
 
+void DGBWorkSource::attach_parsed(GbtTip& tip)
+{
+    if (!tip.parsed)
+        tip.parsed = dgb::coin::parse_template_body(tip.transactions);
+}
+
 void DGBWorkSource::publish_gbt(const GbtTip& tip)
 {
-    auto v = std::make_shared<const GbtTip>(tip);
-    std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
-    published_gbt_time_ = gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
-    published_gbt_ = std::move(v);
+    // Parsed here, on the publisher's thread, once per template.
+    GbtTip copy = tip;
+    attach_parsed(copy);
+    auto v = std::make_shared<const GbtTip>(std::move(copy));
+    bool bump = false;
+    {
+        std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
+        const int64_t now = gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
+        // The work moves with digibyted's template: another block at once,
+        // another transaction set at most once per kGbtTxRefreshSec.
+        const auto& old = published_gbt_;
+        const auto same_txs = [](const GbtTip& a, const GbtTip& b) {
+            if (!a.parsed || !b.parsed || a.parsed->txs.size() != b.parsed->txs.size())
+                return a.parsed == b.parsed;
+            for (std::size_t i = 0; i < a.parsed->txs.size(); ++i)
+                if (a.parsed->txs[i].txid != b.parsed->txs[i].txid)
+                    return false;
+            return true;
+        };
+        if (!old || lower_hex(old->previousblockhash) != lower_hex(v->previousblockhash) || old->height != v->height
+            || old->bits != v->bits || old->coinbasevalue != v->coinbasevalue) {
+            bump = true;
+        } else if (!same_txs(*old, *v) && now - last_tx_bump_ >= kGbtTxRefreshSec) {
+            bump = true;
+            last_tx_bump_ = now;
+        }
+        published_gbt_time_ = now;
+        published_gbt_ = std::move(v);
+    }
+    if (bump)
+        bump_work_generation();
 }
 
 std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt() const
@@ -1766,6 +1861,8 @@ std::optional<DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fallback() c
     // unreachable host can block ~2 min, longer than the TTL, and a stamp
     // from before the call would have expired already.
     const int64_t done = now_sec();
+    if (tip)
+        attach_parsed(*tip);   // one parse per cached template, outside the lock
     {
         std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
         if (tip) {

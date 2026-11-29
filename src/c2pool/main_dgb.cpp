@@ -175,8 +175,6 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--regtest-force-won-share] [--no-p2p-relay]\n"
         << "       [--redistribute SPEC] [--node-owner-address ADDR] [--node-owner-merged-address DOGEADDR]\n"
         << "       [--v36-ratchet]   enable the V36 share ratchet (default: shares held at V35)\n"
-        << "       [--embedded-txs]  include embedded-mempool transactions in blocks\n"
-        << "                         (default: coinbase-only without digibyted)\n"
         << "       [--give-author PCT] [-f|--fee PCT]\n"
         << "       [--sharechain-port P] [--sharechain-addnode HOST:PORT ...]\n"
         << "       [--embedded-serve-mempool-txs[=true|false]]\n"
@@ -323,10 +321,7 @@ int run_node(const core::CoinParams& params, bool testnet,
              const std::string& node_owner_merged_address = "",
              // --v36-ratchet / sharechain.v36_ratchet: enable the V36 AutoRatchet
              // (off: DGB is held at V35, dgb::DgbVersionPolicy).
-             bool v36_ratchet = false,
-             // --embedded-txs / embedded.dgb_txs: blocks carry the embedded
-             // mempool's transactions (off: coinbase-only without digibyted).
-             bool embedded_txs = false)
+             bool v36_ratchet = false)
 {
     // Held at V35 (no --v36-ratchet): V36 shares are refused too, from peers
     // and from the store (share_init_verify), before any is loaded.
@@ -1639,9 +1634,6 @@ int run_node(const core::CoinParams& params, bool testnet,
     // uses the "dgbrt" bech32 HRP). Pass it through so a legitimate --regtest
     // payout address is accepted rather than rejected as Foreign.
     work_source->set_regtest(regtest);
-    // Embedded-mempool transactions in blocks only when enabled (the embedded
-    // mempool has no script validation yet): coinbase-only otherwise.
-    work_source->set_embedded_txs(embedded_txs);
     // The best share stratum jobs build on (wire_best_share below).
     auto stratum_best_share = std::make_shared<dgb::BestShareCell>();
     // #961 cross-lane (B4): publish DGB's REGISTRY-SOURCED own-coin payout-address
@@ -1887,7 +1879,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.payout_script     = payout_script;
                 req.merged_addrs      = merged_addrs;
                 req.next_block_height = block.height;   // the job template's block
-                req.segwit_data       = dgb::coin::segwit_data_of(block.txs);   // the job's transactions
+                req.segwit_data       = dgb::coin::segwit_data_of(block.txs());   // the job's transactions
                 req.block_bits        = block.bits;
                 req.block_value       = block.value;
                 req.local_hash_rate   = block.local_hash_rate;
@@ -1973,17 +1965,19 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // A share that is a block: its body (the job's
+                    // transactions) for the won-block rebuild, whose header
+                    // hash is the share's only with these. Recorded before
+                    // the tracker lock is released, so the share is never
+                    // found (think) before its body.
+                    if (!share_hash.IsNull() && in.won_block && in.tx_data && !in.tx_data->empty()) {
+                        nlohmann::json txs = nlohmann::json::array();
+                        for (const auto& hex : *in.tx_data)
+                            txs.push_back({{"data", hex}});
+                        template_capture.capture(share_hash, std::move(txs));
+                    }
                     lk.unlock();
                     if (!share_hash.IsNull()) {
-                        // The share's block body (the job's transactions),
-                        // for the won-block rebuild of this share: its
-                        // header hash is the share's only with these.
-                        if (in.tx_data && !in.tx_data->empty()) {
-                            nlohmann::json txs = nlohmann::json::array();
-                            for (const auto& hex : *in.tx_data)
-                                txs.push_back({{"data", hex}});
-                            template_capture.capture(share_hash, std::move(txs));
-                        }
                         p2p_node.broadcast_share(share_hash);
                         p2p_node.notify_local_share(share_hash);
                         LOG_INFO << "[DGB-MINT] share "
@@ -3183,7 +3177,6 @@ int main(int argc, char** argv)
     std::string node_owner_address;        // --node-owner-address ADDR (operator payout identity for --redistribute fee, #307; also -f/--fee destination)
     std::string node_owner_merged_address; // --node-owner-merged-address / --merged-operator-address DOGEADDR (LTC spelling)
     bool v36_ratchet = false;              // --v36-ratchet: enable the V36 AutoRatchet (default: held at V35)
-    bool embedded_txs = false;             // --embedded-txs: embedded-mempool transactions in blocks (default off)
     // Author/dev donation + node-owner fee (ported from BTC/DASH). The built-in
     // author default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66);
     // --give-author overrides the AMOUNT only. Node-owner fee defaults 0 (off).
@@ -3321,7 +3314,6 @@ int main(int argc, char** argv)
             node_owner_address = argv[++i];    // operator payout addr -> "fee" identity (#307 fee arm + -f/--fee destination)
         }
         else if (std::strcmp(argv[i], "--v36-ratchet") == 0) v36_ratchet = true;
-        else if (std::strcmp(argv[i], "--embedded-txs") == 0) embedded_txs = true;
         else if ((std::strcmp(argv[i], "--node-owner-merged-address") == 0
                   || std::strcmp(argv[i], "--merged-operator-address") == 0) && i + 1 < argc) {
             node_owner_merged_address = argv[++i];   // the owner's DOGE address (P2SH split owner half, node-fee shares)
@@ -3490,8 +3482,6 @@ int main(int argc, char** argv)
             node_owner_merged_address = rc.get_string("money.merged_operator_address").value_or(node_owner_merged_address);
         if (rc.file_set("sharechain.v36_ratchet") && rc.get_string("sharechain.v36_ratchet").value_or("") == "true")
             v36_ratchet = true;
-        if (rc.file_set("embedded.dgb_txs") && rc.get_string("embedded.dgb_txs").value_or("") == "true")
-            embedded_txs = true;
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         // embedded.serve_mempool_txs (S1 fee-proof lane): a [dgb] settings-file
@@ -3541,7 +3531,7 @@ int main(int argc, char** argv)
                         sharechain_addnodes,
                         coind_p2p_port,
                         node_owner_merged_address,
-                        v36_ratchet, embedded_txs);
+                        v36_ratchet);
 
     // --selftest, or a bare invocation: drive the live score path so the
     // binary exercises real consensus code, then exit cleanly.

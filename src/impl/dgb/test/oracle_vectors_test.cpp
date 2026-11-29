@@ -148,7 +148,7 @@ struct OracleRig {
             req.payout_script = payout;
             req.merged_addrs = merged;
             req.next_block_height = block.height;
-            req.segwit_data = dgb::coin::segwit_data_of(block.txs);   // main_dgb's producer
+            req.segwit_data = dgb::coin::segwit_data_of(block.txs());   // main_dgb's producer
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;

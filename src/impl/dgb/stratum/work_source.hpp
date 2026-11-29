@@ -53,6 +53,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <span>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -136,6 +137,8 @@ public:
         uint256                    witness_root;
         std::vector<uint256>       share_merkle_branch;
         std::shared_ptr<const std::vector<std::string>> tx_data;
+        /// The solve also meets the block target (the won-block arm).
+        bool                       won_block = false;
     };
 
     /// Callback invoked when `mining_submit` validates a submission whose
@@ -347,10 +350,18 @@ public:
         uint32_t height = 0;
         uint32_t bits   = 0;
         uint64_t value  = 0;
-        /// The block's transactions after python's inclusion rule (none:
-        /// coinbase-only): the producer's segwit_data and the job's branches
-        /// and body all come from these.
-        std::vector<dgb::coin::JobTx> txs;
+        /// The block's transactions: the first `tx_count` of the template's
+        /// parsed body (none: coinbase-only), after python's inclusion rule
+        /// and DigiByte's block limits with this job's coinbase. The
+        /// producer's segwit_data and the job's branches and body all come
+        /// from these.
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+        std::size_t tx_count = 0;
+        std::span<const dgb::coin::JobTx> txs() const
+        {
+            return body ? std::span<const dgb::coin::JobTx>(body->txs.data(), tx_count)
+                        : std::span<const dgb::coin::JobTx>{};
+        }
         double   local_hash_rate = 0.0;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
@@ -389,6 +400,9 @@ public:
         /// `height` and no transactions).
         nlohmann::json              transactions = nlohmann::json::array();
         std::optional<uint64_t>     coinbasevalue;
+        /// `transactions` parsed once (publish_gbt / the fallback's cache):
+        /// every job built on this template shares it.
+        std::shared_ptr<const dgb::coin::TemplateBody> parsed;
     };
     using GbtTipFn = std::function<std::optional<GbtTip>()>;
     void set_gbt_tip_fn(GbtTipFn fn);
@@ -414,11 +428,6 @@ public:
     /// GBT fallback's template is served when bound, else no work: the
     /// embedded template would be for an old height and prevhash.
     void set_tip_recent_sec(uint32_t sec) { tip_recent_sec_.store(sec); }
-    /// Blocks from the embedded header chain carry the embedded mempool's
-    /// transactions (python's inclusion rule) only when on (--embedded-txs);
-    /// off, the default: coinbase-only. digibyted's transactions never mix
-    /// with an embedded header.
-    void set_embedded_txs(bool on) { embedded_txs_.store(on); }
     /// The tip-age clock (seconds), a test seam; unset: std::time.
     void set_tip_clock(std::function<int64_t()> fn)
     {
@@ -608,7 +617,6 @@ private:
     mutable std::mutex          pplns_inputs_mutex_;
     PplnsInputsFn               pplns_inputs_fn_;
     std::atomic<uint32_t>       tip_recent_sec_{0};
-    std::atomic<bool>           embedded_txs_{false};
     mutable std::mutex          work_hold_mutex_;
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;
@@ -620,6 +628,22 @@ private:
     mutable std::mutex          local_rate_mutex_;
     LocalRateFn                 local_rate_fn_;
     std::function<double()>     node_rate_fn_;   // under local_rate_mutex_
+    /// The template served now, and its parsed body (none: coinbase-only):
+    /// get_current_work_template's choice of header and body. With
+    /// `with_tx_json` false the JSON carries no transactions (the job build
+    /// reads the parsed body).
+    struct TemplateView {
+        nlohmann::json tmpl;
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+    };
+    TemplateView current_template(bool with_tx_json) const;
+    /// Parse `tip.transactions` into `tip.parsed` unless already done.
+    static void attach_parsed(GbtTip& tip);
+    /// Published template changes that move the work: the block
+    /// (prevhash, height) at once; the transaction set at most once per
+    /// kGbtTxRefreshSec (python's work refresh, about every 15 s).
+    static constexpr int64_t kGbtTxRefreshSec = 15;
+    int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_
     core::stratum::CoinbaseResult build_coinbase(
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,

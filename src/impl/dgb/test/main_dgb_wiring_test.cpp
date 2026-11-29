@@ -125,12 +125,16 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string s = ss.str();
+    const auto cap = s.find("template_capture.capture(share_hash, std::move(txs));");
+    ASSERT_NE(cap, std::string::npos);
+    EXPECT_NE(s.find("in.won_block && in.tx_data"), std::string::npos) << "a body recorded for a share that is no block";
+    EXPECT_LT(cap, s.find("lk.unlock();", s.find("share_hash = dgb::mint_local_share_at_frozen_version(")))
+        << "the body is recorded after the tracker lock is released";
     for (const char* line : {"template_capture.capture(share_hash, std::move(txs));",
                              "work_source->set_gbt_poller_bound(true);",
                              "ws->publish_gbt(tip);",
                              "if (gbt_poller) gbt_poller->stop();",
-                             "work_source->set_embedded_txs(embedded_txs);",
-                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs);"})
+                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
 }

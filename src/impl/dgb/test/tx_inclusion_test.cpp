@@ -20,6 +20,7 @@
 #include <btclibs/util/strencodings.h>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <span>
 #include <string>
@@ -142,24 +143,89 @@ TEST(DgbTxInclusion, InclusionAndSubsidyAreThePythonRules)
         fees += *t.fee;
     // Everything fits: coinbasevalue as the subsidy.
     auto all = python_inclusion(set, 10'000 + fees, 10'000);
-    EXPECT_EQ(all.included.size(), 5u);
+    EXPECT_EQ(all.count, 5u);
+    EXPECT_FALSE(all.malformed);
     EXPECT_EQ(all.subsidy, 10'000 + fees);
     // A size limit that fits two: the first one past it stops the walk, and
     // the removed fees come off coinbasevalue.
     const uint64_t two = set[0].stripped_size + set[1].stripped_size + 80 + 50'000 + 500;
     auto cut = python_inclusion(set, 10'000 + fees, 10'000, two, dgb::coin::kBlockMaxWeight);
-    ASSERT_EQ(cut.included.size(), 2u);
-    EXPECT_EQ(cut.included[1].txid, set[1].txid);
+    ASSERT_EQ(cut.count, 2u);
     EXPECT_EQ(cut.subsidy, 10'000 + *set[0].fee + *set[1].fee);
     // The same by weight (4 x stripped, 4 x 80 + 200000 + 2000).
     const uint64_t two_w = 4 * (set[0].stripped_size + set[1].stripped_size) + 320 + 200'000 + 2'000;
     auto cut_w = python_inclusion(set, 10'000 + fees, 10'000, dgb::coin::kBlockMaxSize, two_w);
-    EXPECT_EQ(cut_w.included.size(), 2u);
+    EXPECT_EQ(cut_w.count, 2u);
     // A removed transaction with an unknown fee: SUBSIDY + the known included fees.
     auto unk = python_inclusion(oracle_set({100, std::nullopt, 300, std::nullopt, 500}), 999'999, 10'000, two,
                                 dgb::coin::kBlockMaxWeight);
-    ASSERT_EQ(unk.included.size(), 2u);
+    ASSERT_EQ(unk.count, 2u);
     EXPECT_EQ(unk.subsidy, 10'000 + 100) << "an unknown included fee counts 0";
     // Nothing desired: coinbasevalue.
     EXPECT_EQ(python_inclusion({}, 7'000, 6'000).subsidy, 7'000u);
+    // coinbasevalue below the fees left out (python raises): coinbase-only,
+    // never a wrapped-around value.
+    auto bad = python_inclusion(set, 100, 10'000, two, dgb::coin::kBlockMaxWeight);
+    EXPECT_TRUE(bad.malformed);
+    EXPECT_EQ(bad.count, 0u);
+    EXPECT_EQ(bad.subsidy, 10'000u);
+    EXPECT_FALSE(dgb::coin::subsidy_for_prefix(set, 2, 100, 10'000).has_value());
+}
+
+// DigiByte's block limits beside the job's coinbase: a prefix of the
+// template's order (parents first) within the weight and the sigop cost, and
+// with no witness transaction when the coinbase has no witness commitment.
+TEST(DgbTxInclusion, ABodyIsThePrefixWithinTheBlockLimits)
+{
+    using dgb::coin::fitting_prefix;
+    const auto set = oracle_set();
+    ASSERT_FALSE(set[0].has_witness);
+    ASSERT_TRUE(set[1].has_witness);
+    const uint64_t w01 = dgb::coin::tx_weight(set[0]) + dgb::coin::tx_weight(set[1]);
+    EXPECT_EQ(dgb::coin::tx_weight(set[0]), 4 * set[0].stripped_size) << "no witness: 4 x size";
+    EXPECT_GT(dgb::coin::tx_weight(set[1]), 4 * set[1].stripped_size);
+    EXPECT_EQ(fitting_prefix(set, 5, {w01, 1'000'000}, true), 2u) << "weight";
+    EXPECT_EQ(fitting_prefix(set, 5, {w01 - 1, 1'000'000}, true), 1u);
+    EXPECT_EQ(fitting_prefix(set, 5, {1'000'000, 1'000'000}, false), 1u) << "no witness transactions";
+    EXPECT_EQ(fitting_prefix(set, 3, {1'000'000, 1'000'000}, true), 3u) << "never past the given count";
+    // Sigop cost: the legacy count x 4 when GBT gives none (a P2PKH output: 4).
+    EXPECT_EQ(set[0].sigops, 4u);
+    EXPECT_EQ(fitting_prefix(set, 5, {1'000'000, 8}, true), 2u);
+    EXPECT_EQ(fitting_prefix(set, 5, {1'000'000, 7}, true), 1u);
+    // The room DigiByte leaves beside a coinbase.
+    const auto room = dgb::coin::block_room(4 * 250, 8);
+    EXPECT_EQ(room.weight, 4'000'000u - 320 - 12 - 1000);
+    EXPECT_EQ(room.sigops, 80'000u - 8);
+    EXPECT_EQ(dgb::coin::block_room(5'000'000, 90'000).weight, 0u);
+    EXPECT_EQ(dgb::coin::block_room(5'000'000, 90'000).sigops, 0u);
+    // Legacy sigops (GetSigOpCount(false)).
+    EXPECT_EQ(dgb::coin::script_legacy_sigops(ParseHex("76a914" + std::string(40, '1') + "88ac")), 1u);
+    EXPECT_EQ(dgb::coin::script_legacy_sigops(ParseHex("5121" + std::string(66, '2') + "51ae")), 20u);
+    EXPECT_EQ(dgb::coin::script_legacy_sigops(ParseHex("4cffac")), 0u) << "a truncated push ends the count";
+    EXPECT_EQ(dgb::coin::script_legacy_sigops(ParseHex("acadacae")), 23u);
+}
+
+// A GBT transactions[] is parsed once: a fee or sigops a non-negative integer
+// (signed or unsigned JSON), else unknown; an unreadable entry sets error;
+// the hex is the served data.
+TEST(DgbTxInclusion, TheTemplateBodyIsParsedOnce)
+{
+    nlohmann::json txs = nlohmann::json::array();
+    txs.push_back({{"data", kOracleTxs[0].data}, {"fee", int64_t(700)}, {"sigops", int64_t(12)}});
+    txs.push_back({{"data", kOracleTxs[1].data}, {"fee", uint64_t(800)}});
+    txs.push_back({{"data", kOracleTxs[2].data}, {"fee", int64_t(-1)}});
+    txs.push_back({{"data", kOracleTxs[3].data}, {"fee", "900"}});
+    const auto body = dgb::coin::parse_template_body(txs);
+    ASSERT_TRUE(body->error.empty()) << body->error;
+    ASSERT_EQ(body->txs.size(), 4u);
+    EXPECT_EQ(body->txs[0].fee, std::optional<uint64_t>(700)) << "a signed JSON fee is a fee";
+    EXPECT_EQ(body->txs[0].sigops, 12u) << "GBT's sigop cost";
+    EXPECT_EQ(body->txs[1].fee, std::optional<uint64_t>(800));
+    EXPECT_FALSE(body->txs[2].fee.has_value()) << "a negative fee is unknown";
+    EXPECT_FALSE(body->txs[3].fee.has_value()) << "a string fee is unknown";
+    ASSERT_EQ(body->hex->size(), 4u);
+    EXPECT_EQ((*body->hex)[1], kOracleTxs[1].data);
+    nlohmann::json bad = nlohmann::json::array({{{"data", kOracleTxs[0].data + "00"}}});
+    EXPECT_FALSE(dgb::coin::parse_template_body(bad)->error.empty());
+    EXPECT_TRUE(dgb::coin::parse_template_body(nlohmann::json::array())->txs.empty());
 }

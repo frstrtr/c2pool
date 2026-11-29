@@ -1068,18 +1068,13 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     fx.mempool.set_tx_fee(dgb::coin::compute_txid(ta), 700);
     fx.mempool.set_tx_fee(dgb::coin::compute_txid(tb), 300);
     const uint64_t subsidy = kSubsidyFunc(24155942);
-    // Default (no --embedded-txs): an embedded header carries none.
+    // An embedded header with no digibyted template carries none: the
+    // embedded mempool's transactions are not used.
     auto bare = ws->get_current_work_template();
     ASSERT_TRUE(bare.contains("bits"));
-    EXPECT_TRUE(bare["transactions"].empty()) << "embedded transactions without --embedded-txs";
+    EXPECT_TRUE(bare["transactions"].empty()) << "the embedded mempool's transactions in a template";
     EXPECT_EQ(bare["coinbasevalue"].get<uint64_t>(), subsidy);
-    // --embedded-txs: the embedded selection, its fees in coinbasevalue.
-    ws->set_embedded_txs(true);
-    auto with = ws->get_current_work_template();
-    EXPECT_EQ(with["transactions"].size(), 2u);
-    EXPECT_EQ(with["coinbasevalue"].get<uint64_t>(), subsidy + 1000);
-    // digibyted's header (the chain behind its tip): digibyted's own body,
-    // never the embedded selection, even with --embedded-txs.
+    // digibyted's header (the chain behind its tip): digibyted's own body.
     int64_t late = fx.chain.median_time_past() + 7200;
     ws->set_tip_clock([&late]() { return late; });
     ws->set_tip_recent_sec(3600);
@@ -1104,10 +1099,9 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
     EXPECT_EQ(plain["coinbasevalue"].get<uint64_t>(), kSubsidyFunc(24200000));
     ws->set_gbt_tip_fn(nullptr);
     ws->set_tip_clock(nullptr);
-    ws->set_embedded_txs(false);
 
     // A bound GBT poller's fresh template that agrees with the embedded
-    // header (prevhash and height): its body, even without --embedded-txs;
+    // header (prevhash and height): its body;
     // one for another block: not used.
     ws->set_tip_recent_sec(0);
     ws->set_gbt_poller_bound(true);

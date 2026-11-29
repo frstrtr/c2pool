@@ -277,3 +277,51 @@ TEST(DgbGbtPoller, TheWorkSourceReadsOnlyThePublishedTemplate)
     EXPECT_FALSE(ws.get_current_work_template().contains("previousblockhash")) << "a stale published template was served";
     EXPECT_EQ(calls.load(), 0) << "the IO thread asked digibyted itself";
 }
+
+// A published template that is another block moves the work at once (the
+// work generation the stratum sessions follow); another transaction set at
+// most once per kGbtTxRefreshSec; the same template not at all.
+TEST(DgbGbtPoller, APublishedTemplateMovesTheWork)
+{
+    using WS = dgb::stratum::DGBWorkSource;
+    c2pool::dgb::HeaderChain chain;
+    dgb::coin::Mempool mempool;
+    auto submit = [](const std::vector<unsigned char>&, uint32_t) -> bool { return false; };
+    WS ws(chain, mempool, false, submit, [](uint32_t h) -> uint64_t { return dgb::CoinParams::subsidy(h); });
+    int64_t now = 1'800'000'000;
+    ws.set_gbt_clock([&now]() { return now; });
+    ws.set_gbt_poller_bound(true);
+    const std::string tx0 = "01000000012020202020202020202020202020202020202020202020202020202020202020000000000151ffffffff01e8030000000000001976a914404040404040404040404040404040404040404088ac00000000";
+    const std::string tx2 = "010000000122222222222222222222222222222222222222222222222222222222222222220200000003515151ffffffff01b80b0000000000001976a914424242424242424242424242424242424242424288ac02000000";
+    WS::GbtTip t{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+    t.transactions = nlohmann::json::array({{{"data", tx0}, {"fee", 100}}});
+    t.coinbasevalue = 1000;
+    const auto gen = [&ws]() { return ws.get_work_generation(); };
+    uint64_t g = gen();
+    ws.publish_gbt(t);
+    EXPECT_EQ(gen(), g + 1) << "the first template did not move the work";
+    g = gen();
+    now += 2;
+    ws.publish_gbt(t);
+    EXPECT_EQ(gen(), g) << "the same template moved the work";
+    // Another transaction set: once, then not again within kGbtTxRefreshSec.
+    WS::GbtTip more = t;
+    more.transactions.push_back({{"data", tx2}, {"fee", 300}});
+    ws.publish_gbt(more);
+    EXPECT_EQ(gen(), g + 1) << "a new transaction set did not move the work";
+    g = gen();
+    now += 2;
+    ws.publish_gbt(t);
+    EXPECT_EQ(gen(), g) << "the transaction set moved the work again within the refresh period";
+    now += WS::kGbtTxRefreshSec;
+    ws.publish_gbt(more);
+    EXPECT_EQ(gen(), g + 1);
+    g = gen();
+    // Another block: at once.
+    now += 1;
+    WS::GbtTip next = more;
+    next.previousblockhash = std::string(56, '0') + "0badf00e";
+    next.height = 24200001;
+    ws.publish_gbt(next);
+    EXPECT_EQ(gen(), g + 1) << "a new block did not move the work at once";
+}
