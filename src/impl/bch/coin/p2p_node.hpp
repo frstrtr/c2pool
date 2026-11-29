@@ -937,14 +937,16 @@ private:
         txids.reserve(block.m_txs.size());
         for (const auto& tx : block.m_txs)
             txids.push_back(compute_txid(tx));
-        const uint256 computed = compute_merkle_root(txids);
+        bool mutated = false;
+        const uint256 computed = compute_merkle_root(txids, &mutated);
 
-        if (computed != block.m_merkle_root) {
+        if (computed != block.m_merkle_root || mutated) {
             LOG_WARNING << "[" << m_chain_label << "] Block "
                         << blockhash.GetHex().substr(0, 16) << "... merkle mismatch (header "
                         << block.m_merkle_root.GetHex().substr(0, 16) << "... vs computed "
                         << computed.GetHex().substr(0, 16) << "...) over "
-                        << block.m_txs.size() << " txs -- dropping, full_block NOT emitted";
+                        << block.m_txs.size() << " txs" << (mutated ? " (mutated)" : "")
+                        << " -- dropping, full_block NOT emitted";
             return false;
         }
         m_coin->full_block.happened(block);
@@ -1136,8 +1138,9 @@ private:
                         m_peer->get_header(inv.m_hash, BlockHeaderType{});
                     } catch (...) {}
                 }
-                // A body the peer does not have frees its window slot and
-                // counts as a rejected body (requeued, bounded retries).
+                // A notfound frees only a requested hash: its window slot is
+                // freed and it counts as a rejected body (requeued, bounded
+                // retries). Any other hash leaves the window unchanged.
                 m_block_dl.on_block_rejected(inv.m_hash);
                 break;
             default:

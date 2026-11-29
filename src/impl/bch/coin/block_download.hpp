@@ -182,6 +182,7 @@ public:
                 if (*qit == h) { m_queue.erase(qit); break; }
             }
         }
+        m_rejects.erase(h);     // a valid body ends its reject tally
         auto it = m_in_flight.find(h);
         if (it == m_in_flight.end()) {
             // Unsolicited or already handled: still remember it so a later
@@ -207,17 +208,17 @@ public:
     bool on_block_rejected(const uint256& h,
                            std::size_t max_rejects = DEFAULT_MAX_BLOCK_REJECTS)
     {
+        // Only a requested hash (in flight, or expired and awaiting re-arrival)
+        // is acted on; any other hash leaves the window unchanged.
+        if (!m_in_flight.count(h) && !m_evicted.count(h))
+            return false;
         m_in_flight.erase(h);   // free the window slot (no-op if not in flight)
         m_evicted.erase(h);     // a rejected body also clears any stale eviction marker
         ++m_reject_count;
         if (++m_rejects[h] > max_rejects) {
-            // Give up: leave it in m_known so it is neither re-queued nor
-            // re-counted, and stop hammering the peer.
+            m_rejects.erase(h);  // abandoned: stays deduped in m_known
             return false;
         }
-        // Re-download: push to the FRONT (retry before fresh tip blocks), but
-        // only if not already pending -- expire() may have requeued it. m_known
-        // still holds it, so a parallel headers batch won't add a second copy.
         for (const auto& q : m_queue) if (q == h) return true;
         m_queue.push_front(h);
         return true;
@@ -277,6 +278,8 @@ public:
     /// (merkle mismatch) and were routed through on_block_rejected. 0 on a clean
     /// sync; non-zero means a peer served a corrupt body. Read-only IBD evidence.
     std::size_t reject_count() const { return m_reject_count; }
+    /// Hashes with a pending reject tally (bounded by the requested set).
+    std::size_t rejects_tracked() const { return m_rejects.size(); }
 
 private:
     std::size_t m_max_in_flight;

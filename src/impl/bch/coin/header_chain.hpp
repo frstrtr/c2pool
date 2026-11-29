@@ -495,6 +495,11 @@ public:
     /// seed's nBits only feeds displays (the network difficulty at the seed).
     void set_dynamic_checkpoint(uint32_t height, const uint256& hash, uint32_t time,
                                 uint32_t bits) {
+        if (m_params.root_height() != 0) {
+            LOG_WARNING << "[EMB-BCH] dynamic checkpoint refused: the chain roots at "
+                        << m_params.root_height();
+            return;   // a non-genesis root is the only root
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         if (height > m_tip_height) {
             IndexEntry entry;
@@ -915,8 +920,15 @@ private:
                     << " does not match the chain root; moved to " << bad.string()
                     << (ec ? " (rename failed: " + ec.message() + ")" : std::string())
                     << ", starting from the root";
-        if (ec)
-            fs::remove_all(path, ec);
+        if (ec) {
+            std::error_code ec2;
+            fs::remove_all(path, ec2);
+            if (ec2) {
+                LOG_WARNING << "[EMB-BCH] header store at " << m_db_path
+                            << " can be neither moved nor removed (" << ec2.message() << ")";
+                return false;
+            }
+        }
         core::LevelDBOptions opts;
         opts.write_buffer_size = 2 * 1024 * 1024;
         opts.block_cache_size = 4 * 1024 * 1024;

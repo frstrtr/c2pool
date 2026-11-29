@@ -11,7 +11,9 @@
 //      bodies in the window, behind every tip-follow body, never above
 //      tip - MAX_HEADERS_BEHIND;
 //   4. a body passes emit_full_block's merkle check before it is folded; a
-//      body whose txs do not match its merkle root is dropped;
+//      body whose txs do not match its merkle root, or whose tx list is
+//      mutated (same root, duplicated subtree), is dropped;
+//   4b. a notfound frees only a requested hash;
 //   5. restart: headers, the root's time and the ABLA cursor reload from
 //      <state_dir>; no body at or below the cursor is requested again; a
 //      cursor file on a stale index row above the tip, or with a State
@@ -180,6 +182,52 @@ void policy_through_the_p2p_paths() {
     CHECK(d.abla().tracker().cursor_height() == Rec::height + 2);
     CHECK(!d.wants_tip_body(kAnchor));
     CHECK(!d.wants_tip_body(old[0].hash));
+
+    // 5. A notfound frees only a requested hash: one for an unknown hash and
+    //    for a queued (never requested) one leaves the window unchanged.
+    {
+        const auto& w = d.node().p2p()->block_window();
+        const auto before_q = queued(d);
+        const auto before_rejects = w.reject_count();
+        const auto before_tracked = w.rejects_tracked();
+        const auto before_flight = w.in_flight();
+        CHECK(!before_q.empty());
+        uint256 unknown;
+        unknown.SetHex("abcdef");
+        std::vector<p2pm::inventory_type> invs = {
+            p2pm::inventory_type(p2pm::inventory_type::block, unknown)};
+        if (!before_q.empty())
+            invs.emplace_back(p2pm::inventory_type::block, before_q.back());
+        d.node().p2p()->handle(p2pm::message_notfound::make_raw(invs), NetService());
+        CHECK(queued(d) == before_q);
+        CHECK(w.reject_count() == before_rejects);
+        CHECK(w.rejects_tracked() == before_tracked);
+        CHECK(w.in_flight() == before_flight);
+    }
+
+    // 6. A body whose tx list is mutated (a duplicated last tx: same merkle
+    //    root) is not emitted; the honest body is.
+    {
+        int emitted = 0;
+        auto sub = d.node().full_block.subscribe([&](const bch::coin::BlockType&) { ++emitted; });
+        bch::coin::BlockType b;
+        b.m_version = 0x20000000;
+        b.m_previous_block = t2[0].hash;
+        b.m_timestamp = t2[0].block.m_timestamp + 600;
+        b.m_bits = test_params().params.pow_limit.GetCompact();
+        b.m_txs = {bch::test::synth_coinbase(41, 1), bch::test::synth_coinbase(42, 2),
+                   bch::test::synth_coinbase(43, 3)};
+        b.m_merkle_root = bch::coin::compute_merkle_root(
+            {bch::coin::compute_txid(b.m_txs[0]), bch::coin::compute_txid(b.m_txs[1]),
+             bch::coin::compute_txid(b.m_txs[2])});
+        auto mutated = b;
+        mutated.m_txs.push_back(mutated.m_txs.back());
+        send_block(d, mutated);
+        CHECK(emitted == 0);
+        send_block(d, b);
+        CHECK(emitted == 1);
+        sub->dispose();
+    }
     d.stop();
 }
 

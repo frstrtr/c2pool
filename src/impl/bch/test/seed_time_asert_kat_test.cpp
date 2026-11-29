@@ -8,7 +8,10 @@
 //   * the root entry carries the record's time, nBits and chain work; the
 //     MTP at the root is the record's median time;
 //   * a header that fails PoW is rejected;
-//   * a child of genesis is rejected, and so is the genesis block itself.
+//   * a child of genesis is rejected, and so is the genesis block itself;
+//   * ASERT bits: the real 955701 and 955702 headers connect; the same 955701
+//     header on a root whose time differs by 3600 s (ASERT expects other bits)
+//     is rejected; a dynamic checkpoint never moves the anchored root.
 // On minable params rooted at the record's height, hash, time and median time:
 //   * the header on the root with time <= 1781697829 is rejected, with
 //     1781697830 it is accepted;
@@ -82,6 +85,55 @@ void mainnet_root_and_the_real_next_header() {
     CHECK(chain.height() == Rec::height + 1);
 }
 
+// Block 955702 (chain metadata): 2026-06-17 12:50:46 UTC, nBits 0x18025850.
+bch::coin::BlockHeaderType header_955702() {
+    bch::coin::BlockHeaderType h;
+    h.m_version = 0x30000000;
+    h.m_previous_block.SetHex("00000000000000000024baea7c79c7b84f9fc71e5aeb046c4b4aeb5d72e64a54");
+    h.m_merkle_root.SetHex("ef5648eda00177cf9b01b692daa04be057ad17f3851b36c07f5f48ecbff6d2ee");
+    h.m_timestamp = 1781700646u;
+    h.m_bits = 0x18025850u;
+    h.m_nonce = 818718503u;
+    return h;
+}
+
+void asert_bits_on_real_params() {
+    // Right bits: the real 955701 and 955702 headers connect.
+    {
+        HeaderChain chain(bch::coin::anchored_mainnet_params());
+        CHECK(chain.init());
+        CHECK(chain.add_headers({header_955701()}) == 1);
+        const auto h2 = header_955702();
+        CHECK(bch::coin::block_hash(h2).GetHex()
+              == "0000000000000000003c9055ead01e5135ff1749f5eb81f40762f177b873c8ce");
+        CHECK(chain.add_headers({h2}) == 1);
+        CHECK(chain.height() == Rec::height + 2);
+    }
+    // Wrong bits: the same 955701 header (valid PoW, time > MTP) on a root
+    // whose time differs by 3600 s, so ASERT expects other bits: rejected.
+    {
+        auto p = bch::coin::anchored_mainnet_params();
+        p.fast_start_checkpoint->time = Rec::time + 3600;
+        CHECK(bch::coin::get_next_work_required(Rec::height, Rec::time + 3600, kTime955701, p)
+              != kBits955701);
+        HeaderChain chain(p);
+        CHECK(chain.init());
+        CHECK(chain.add_headers({header_955701()}) == 0);
+        CHECK(chain.height() == Rec::height);
+    }
+    // A dynamic checkpoint never moves an anchored root.
+    {
+        HeaderChain chain(bch::coin::anchored_mainnet_params());
+        CHECK(chain.init());
+        uint256 x;
+        x.SetHex("1234");
+        chain.set_dynamic_checkpoint(Rec::height + 100, x);
+        chain.set_dynamic_checkpoint(Rec::height + 100, x, Rec::time, Rec::bits);
+        CHECK(chain.height() == Rec::height);
+        CHECK(chain.tip() && chain.tip()->block_hash == kAnchor);
+    }
+}
+
 void nothing_below_the_root() {
     HeaderChain chain(bch::coin::anchored_mainnet_params());
     CHECK(chain.init());
@@ -133,6 +185,7 @@ void time_rules() {
 int run_seed_time_asert_checks() {
     failures = 0;
     mainnet_root_and_the_real_next_header();
+    asert_bits_on_real_params();
     nothing_below_the_root();
     time_rules();
     if (failures == 0)

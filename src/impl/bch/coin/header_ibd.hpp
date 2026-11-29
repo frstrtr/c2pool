@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 // bch::coin::headers_caught_up -- the "header IBD is over" rule of the embedded
-// BCH daemon, shared by the ABLA backfill and the stratum work source:
+// BCH daemon (the ABLA backfill and the non-anchored ABLA floor pin):
 //   * the header chain is synced (tip time within DEFAULT_MAX_TIP_AGE, i.e.
 //     HeaderChain::is_synced);
 //   * a peer-reported height counts only when it is plausible: at most
@@ -10,7 +10,7 @@
 //     than MAX_HEADERS_BEHIND above the tip means the headers are still
 //     catching up. No claim (0) never holds.
 // Tip-follow bodies do not use this rule (they depend on the node's own header
-// tip only). Pure; no PoW / share surface.
+// tip only). Pure.
 
 #include <cstdint>
 

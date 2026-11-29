@@ -38,6 +38,7 @@
 #include "../coin/block_download.hpp"
 #include "../coin/header_chain.hpp"
 #include "../coin/header_ibd.hpp"
+#include "../coin/merkle.hpp"
 #include "synthetic_chain.hpp"
 
 namespace {
@@ -261,6 +262,21 @@ void cursor_above_the_best_tip_falls_back() {
     CHECK(t.cursor_height() == Rec::height + 10);
 }
 
+void merkle_mutation_flag() {
+    // {a, b, c, c} has the same root as {a, b, c}; the flag marks it.
+    bool m = true;
+    const auto r3 = bch::coin::compute_merkle_root({h_of(1), h_of(2), h_of(3)}, &m);
+    CHECK(!m);
+    const auto r4 = bch::coin::compute_merkle_root({h_of(1), h_of(2), h_of(3), h_of(3)}, &m);
+    CHECK(m);
+    CHECK(r3 == r4);
+    CHECK(bch::coin::compute_merkle_root({h_of(1), h_of(2), h_of(3)}) == r3);
+    bch::coin::compute_merkle_root({h_of(1), h_of(1)}, &m);
+    CHECK(m);
+    bch::coin::compute_merkle_root({h_of(1)}, &m);
+    CHECK(!m);
+}
+
 void tracker_rewind_contract() {
     // Positions folded without a hash never match a rewind.
     AblaTracker t = AblaTracker::floor_anchored(false, 100);
@@ -286,6 +302,7 @@ int run_abla_catchup_kat_checks() {
     body_off_best_chain_never_folded_and_order_held();
     reorg_rewinds_inside_ring_and_falls_back_beyond_it();
     cursor_above_the_best_tip_falls_back();
+    merkle_mutation_flag();
     tracker_rewind_contract();
     if (failures == 0)
         std::cout << "abla_catchup_kat_test: ALL PASS\n";
