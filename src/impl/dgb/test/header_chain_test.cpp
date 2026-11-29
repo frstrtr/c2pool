@@ -1362,3 +1362,57 @@ TEST(HeaderChainValidate, TheNbitsCheckStartsAtTheOdoHeight)
         << "the V4 nBits check below the Odo height";
     EXPECT_EQ(hc.bits_unchecked(), 0u);
 }
+
+// What a refusal is for (HeaderRefusal), and the checks that need no PoW
+// digest (cheap_refusal) giving the same reason validate_and_append would.
+TEST(HeaderChainValidate, ARefusalSaysWhatItIsFor)
+{
+    HeaderChain hc(dgb_live_header_params(false), 0);
+    hc.set_base_height(9'000'000u);   // Scrypt-only rules, BIP heights passed
+    int64_t t = 1'600'000'000;
+    const auto scrypt = [&](uint32_t nbits) {
+        HeaderSample s;
+        s.n_version = SCRYPT;
+        s.n_time = (t += 15);
+        s.n_bits = nbits;
+        s.target = dgb::coin::compact_to_target(nbits);
+        return s;
+    };
+    for (int i = 0; i < 12; ++i)
+        ASSERT_EQ(hc.validate_and_append(scrypt(0x1b0404cbu)), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::NONE);
+    const uint32_t h = hc.next_block_height();
+    // Unknown algo bits / an outdated nVersion.
+    auto s = scrypt(0x1b0404cbu);
+    s.n_version = UNKNOWN_ALGO;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    s.n_version = 3;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    // A target above powLimit.
+    s = scrypt(0x207fffffu);
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_TARGET);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_TARGET);
+    // A digest above the target: only after the digest.
+    s = scrypt(0x1b0404cbu);
+    s.pow_hash = s.target;
+    s.pow_hash += u256(1);
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::NONE);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_POW);
+    // time-too-old: on the tip only.
+    s = scrypt(0x1b0404cbu);
+    s.n_time = 1'600'000'000;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::TIME_TOO_OLD);
+    EXPECT_EQ(hc.cheap_refusal(s, h, false), HeaderRefusal::NONE) << "a fork's median time is its own";
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::TIME_TOO_OLD);
+    // time-too-new.
+    hc.set_clock([] { return int64_t(1'600'000'000); });
+    s = scrypt(0x1b0404cbu);
+    s.n_time = 1'600'007'201;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::TIME_TOO_NEW);
+    EXPECT_EQ(hc.size(), 12u);
+}

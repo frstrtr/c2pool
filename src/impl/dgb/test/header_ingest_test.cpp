@@ -214,3 +214,137 @@ TEST(HeaderIngest, AMessageOfMoreThan20000HeadersIsIgnored)
     }
     EXPECT_EQ(c2pool::dgb::kMaxHeadersPerMessage, 20000u);
 }
+
+// ── A coin peer's misbehaviour on headers (DigiByte Core v9.26.7
+// MaybePunishNodeForBlock / Misbehaving, 100 to disconnect) ─────────────────
+namespace {
+// A Scrypt header on `prev` whose scrypt digest does NOT meet its target
+// (EASY_BITS: about one nonce in two fails).
+BlockHeaderType unmet_scrypt_header(uint32_t timestamp, const uint256& prev = uint256())
+{
+    BlockHeaderType h = satisfiable_scrypt_header(0, timestamp, prev);
+    for (uint32_t n = 1; n < 1000000u; ++n) {
+        h.m_nonce = n;
+        const auto s = make_header_sample(h);
+        if (s.pow_hash > s.target)
+            return h;
+    }
+    ADD_FAILURE() << "no failing nonce";
+    return h;
+}
+struct Wired {
+    HeaderChain chain;
+    dgb::interfaces::Node node;
+    std::shared_ptr<c2pool::dgb::HeaderIngestState> state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    std::vector<std::string> disconnects;
+    std::shared_ptr<EventDisposable> sub;
+    void wire()
+    {
+        c2pool::dgb::HeaderIngestOptions o;
+        o.state = state;
+        o.on_misbehaving = [this](const std::string& why) { disconnects.push_back(why); };
+        sub = wire_header_ingest(node, chain, o);
+    }
+};
+} // namespace
+
+// A header whose PoW digest does not meet its target: the peer is asked to
+// be disconnected (100), the header kept refused; sent again it is refused
+// without its digest (and the peer punished again).
+TEST(HeaderIngestMisbehaviour, AnInvalidPowHeaderDisconnectsThePeer)
+{
+    Wired w;
+    w.wire();
+    const BlockHeaderType bad = unmet_scrypt_header(1231006505u);
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{bad});
+    EXPECT_FALSE(w.chain.tip_height().has_value());
+    ASSERT_EQ(w.disconnects.size(), 1u);
+    EXPECT_NE(w.disconnects[0].find("high-hash"), std::string::npos) << w.disconnects[0];
+    EXPECT_TRUE(w.state->is_refused(make_header_sample(bad).block_hash));
+    EXPECT_EQ(w.state->digests, 1u);
+    EXPECT_EQ(w.state->misbehavior, 0) << "the score starts again for the next peer";
+    // Sent again: no digest.
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{bad});
+    EXPECT_EQ(w.state->digests, 1u) << "a refused id hashed again";
+    EXPECT_EQ(w.disconnects.size(), 2u);
+    // Its child: refused without a digest too.
+    BlockHeaderType child = satisfiable_scrypt_header(0, 1231006600u, c2pool::dgb::wire_hash(make_header_sample(bad).block_hash));
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{child});
+    EXPECT_EQ(w.state->digests, 1u);
+    EXPECT_EQ(w.disconnects.size(), 3u);
+    EXPECT_FALSE(w.chain.tip_height().has_value());
+}
+
+// time-too-new: refused, not kept, the peer not punished (Core
+// BLOCK_TIME_FUTURE; the clock may be off).
+TEST(HeaderIngestMisbehaviour, ATimeFutureHeaderIsRefusedWithoutPunishment)
+{
+    Wired w;
+    w.chain.set_clock([] { return int64_t(1'231'000'000); });
+    w.wire();
+    const BlockHeaderType h = satisfiable_scrypt_header(0, 1'231'000'000u + 7201u);
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{h});
+    EXPECT_FALSE(w.chain.tip_height().has_value());
+    EXPECT_TRUE(w.disconnects.empty());
+    EXPECT_EQ(w.state->misbehavior, 0);
+    EXPECT_FALSE(w.state->is_refused(make_header_sample(h).block_hash)) << "kept refused";
+    EXPECT_EQ(w.state->digests, 0u) << "time-too-new is a check before the digest";
+    // Once the clock reaches it: taken.
+    w.chain.set_clock([] { return int64_t(1'231'000'000 + 7201); });
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{h});
+    EXPECT_TRUE(w.chain.tip_height().has_value());
+}
+
+// The checks that need no digest refuse before any is computed: an unknown
+// algo (bad-algo) and a target above powLimit, each 100.
+TEST(HeaderIngestMisbehaviour, ACheapRefusalComesBeforeAnyDigest)
+{
+    {
+        Wired w;
+        w.wire();
+        w.node.new_headers.happened(std::vector<BlockHeaderType>{unknown_algo_header()});
+        EXPECT_EQ(w.state->digests, 0u);
+        ASSERT_EQ(w.disconnects.size(), 1u);
+        EXPECT_NE(w.disconnects[0].find("bad-algo"), std::string::npos);
+    }
+    {
+        Wired w;
+        w.chain = HeaderChain(c2pool::dgb::dgb_live_header_params(false), 0);   // powLimit 0x1e0fffff
+        w.wire();
+        BlockHeaderType h = satisfiable_scrypt_header(0, 1231006505u);   // EASY_BITS 0x207fffff: above it
+        w.node.new_headers.happened(std::vector<BlockHeaderType>{h});
+        EXPECT_EQ(w.state->digests, 0u);
+        ASSERT_EQ(w.disconnects.size(), 1u);
+        EXPECT_NE(w.disconnects[0].find("bad target"), std::string::npos);
+    }
+}
+
+// A message: not a chain of parents, or more than 20000 headers: 20 points,
+// nothing ingested. Ten in a row whose first header does not connect: 20
+// points.
+TEST(HeaderIngestMisbehaviour, MalformedAndUnconnectingMessagesCost20)
+{
+    Wired w;
+    w.wire();
+    const BlockHeaderType a = satisfiable_scrypt_header(0, 1231006505u);
+    const BlockHeaderType b = satisfiable_scrypt_header(7, 1231006600u);   // not on a
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{a, b});
+    EXPECT_EQ(w.state->misbehavior, 20);
+    EXPECT_FALSE(w.chain.tip_height().has_value());
+    w.node.new_headers.happened(std::vector<BlockHeaderType>(20001, a));
+    EXPECT_EQ(w.state->misbehavior, 40);
+    EXPECT_EQ(w.state->digests, 0u);
+    // On a chain: messages whose first header's parent is unknown.
+    w.state->new_peer();
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{a});
+    ASSERT_TRUE(w.chain.tip_height().has_value());
+    uint256 other;
+    other.SetHex("c0ffee");
+    const BlockHeaderType off = satisfiable_scrypt_header(0, 1231006700u, other);
+    for (int i = 1; i <= 9; ++i)
+        w.node.new_headers.happened(std::vector<BlockHeaderType>{off});
+    EXPECT_EQ(w.state->misbehavior, 0);
+    w.node.new_headers.happened(std::vector<BlockHeaderType>{off});
+    EXPECT_EQ(w.state->misbehavior, 20) << "the 10th unconnecting message";
+    EXPECT_TRUE(w.disconnects.empty());
+}

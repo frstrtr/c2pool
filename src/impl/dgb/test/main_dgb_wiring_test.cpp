@@ -157,3 +157,26 @@ TEST(DgbMainWiring, StratumIsBoundOnce)
     EXPECT_EQ(s.find("web_server->set_stratum_port(stratum_port)"), std::string::npos);
     EXPECT_NE(s.find("mi->set_worker_port(stratum_port);"), std::string::npos) << "the dashboard's worker port";
 }
+
+// A coin peer misbehaving on headers: the ingest's state and callback bound;
+// the standalone source penalises it, disconnects it off the peer's own
+// handler (posted) and dials the next; a new dial starts its score again.
+TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto state = s.find("header_opts.state = header_state;");
+    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving]");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(state, std::string::npos);
+    ASSERT_NE(cb, std::string::npos);
+    EXPECT_LT(state, ingest);
+    EXPECT_LT(cb, ingest);
+    const auto set = s.find("*coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,");
+    ASSERT_NE(set, std::string::npos) << "the standalone source keeps a misbehaving peer";
+    const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
+    for (const char* line : {"boost::asio::post(ioc,", "coin_peer_mgr->notify_misbehaving(peer);",
+                             "coin_p2p->disconnect();", "dial_standalone_peer();"})
+        EXPECT_NE(body.find(line), std::string::npos) << line;
+    EXPECT_NE(s.find("header_state->new_peer();   // a new peer: its own misbehaviour score"), std::string::npos);
+}

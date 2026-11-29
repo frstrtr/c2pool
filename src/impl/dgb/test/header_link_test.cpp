@@ -278,11 +278,14 @@ TEST(DgbHeaderLink, ARejectedForkLeavesTheChainUnchanged)
         Mixed m;
         build_mixed(m, 10);   // above a[7]: a[8] (w)
         auto f = branch(m.a[7].block_hash, 3, 1790000200, 1000, [](int i) { return i != 0; });
-        f[0].n_version = 0x20000100;   // unknown algo nibble: REJECT (no work)
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[2]), LinkResult::REJECTED) << "2 w > w: switched, then refused";
-        EXPECT_TRUE(unchanged(m)) << "a rejected switch changed the chain or its index";
+        f[0].n_version = 0x20000100;   // unknown algo nibble: refused where it arrives
+        c2pool::dgb::LinkRefusal why;
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED);
+        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_VERSION_OR_ALGO);
+        EXPECT_EQ(why.height, 9u);
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::UNCONNECTED) << "its child";
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[2]), LinkResult::UNCONNECTED);
+        EXPECT_TRUE(unchanged(m)) << "a refused fork header changed the chain or its index";
         const auto next = sample(5000, m.a[9].block_hash, 1790000300, true);
         EXPECT_EQ(ingest_linked(m.chain, m.fork, next), LinkResult::APPENDED);
         EXPECT_EQ(m.chain.tip_height(), std::optional<uint32_t>(11u));
@@ -295,7 +298,12 @@ TEST(DgbHeaderLink, ARejectedForkLeavesTheChainUnchanged)
         auto f = branch(m.a[17].block_hash, 2, 1790000400, 1000, [](int) { return true; });
         f[0].n_time = m.a[0].n_time;   // below the fork context's median time
         EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::REJECTED);
+        c2pool::dgb::LinkRefusal why;
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1], 0, nullptr, &why), LinkResult::REJECTED);
+        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::TIME_TOO_OLD) << "refused at the switch";
+        EXPECT_EQ(why.height, 19u);
+        ASSERT_EQ(why.ids.size(), 2u) << "the failing fork header and the one after it";
+        EXPECT_TRUE(why.ids[0] == f[0].block_hash && why.ids[1] == f[1].block_hash);
         EXPECT_TRUE(unchanged(m));
     }
 }
@@ -717,4 +725,20 @@ TEST(DgbHeaderLink, TheOdoIntervalPerNetwork)
     EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::MAINNET), 864000u);
     EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::TESTNET), 86400u);
     EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::REGTEST), 864000u);
+}
+
+// A fork header whose PoW digest misses its target is refused where it
+// arrives (Core CheckProofOfWork per header), not kept aside work-neutral.
+TEST(DgbHeaderLink, AForkHeaderFailingItsPowIsRefusedOnArrival)
+{
+    Mixed m;
+    build_mixed(m, 10);
+    auto f = branch(m.a[7].block_hash, 1, 1790000200, 1000, [](int) { return true; });
+    f[0].pow_hash = f[0].target;
+    f[0].pow_hash += c2pool::dgb::u256(1);
+    c2pool::dgb::LinkRefusal why;
+    EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED);
+    EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_POW);
+    EXPECT_EQ(why.height, 9u);
+    EXPECT_TRUE(m.fork.headers.empty());
 }

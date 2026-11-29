@@ -1194,6 +1194,20 @@ int run_node(const core::CoinParams& params, bool testnet,
         coin_p2p->send_getheaders(70019, c2pool::dgb::getheaders_locator(header_chain, dgb_genesis, header_fork.get()), uint256::ZERO);
     };
     header_opts.on_tip = [header_tip_pub](uint32_t h) { header_tip_pub->store(h); };
+    // A coin peer misbehaving on headers (header_ingest.hpp: DigiByte Core's
+    // Misbehaving, 100 to disconnect): the standalone header source drops it
+    // and dials the next (set below, posted: not inside the peer's own
+    // message handler); a --coin-daemon peer (the operator's digibyted) is
+    // kept and logged.
+    auto header_state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    header_opts.state = header_state;
+    auto coin_peer_misbehaving = std::make_shared<std::function<void(const std::string&)>>();
+    header_opts.on_misbehaving = [coin_peer_misbehaving](const std::string& why) {
+        if (*coin_peer_misbehaving)
+            (*coin_peer_misbehaving)(why);
+        else
+            LOG_WARNING << "[DGB-HEADERS] the coin peer misbehaved (" << why << "): kept (--coin-daemon)";
+    };
     auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);
     // Pass the fee-proof UTXO view (nullptr when the lane is disarmed) so a
     // relayed tx is fee-proved at ingest against the SAME view selection uses.
@@ -1492,8 +1506,9 @@ int run_node(const core::CoinParams& params, bool testnet,
         // re-sweep once the banked set is exhausted so a dead first pick — or a
         // peer that later drops — never wedges header sync at genesis.
         auto standalone_tried = std::make_shared<std::set<std::string>>();
+        auto standalone_current = std::make_shared<std::string>();
         auto dial_standalone_peer =
-            [&coin_p2p, &coin_peer_mgr, standalone_tried]() -> bool {
+            [&coin_p2p, &coin_peer_mgr, standalone_tried, standalone_current, header_state]() -> bool {
                 if (!coin_peer_mgr) return false;
                 auto cands = coin_peer_mgr->get_peers_to_connect(*standalone_tried);
                 if (cands.empty()) {
@@ -1507,6 +1522,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 }
                 const auto& ep = cands.front();
                 standalone_tried->insert(ep.to_string());
+                *standalone_current = ep.to_string();
+                header_state->new_peer();   // a new peer: its own misbehaviour score
                 std::cout << "[DGB] standalone header source: dialing coin peer "
                           << ep.to_string() << " (no external digibyted)"
                           << std::endl;
@@ -1515,6 +1532,20 @@ int run_node(const core::CoinParams& params, bool testnet,
             };
         // Initial dial now so the driver's first tick finds a handshaking peer.
         dial_standalone_peer();
+        // A peer that sent invalid headers: penalised in the peer set (not
+        // dialled again for a day), disconnected, the next one dialled.
+        *coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,
+                                  dial_standalone_peer](const std::string& why) {
+            const std::string peer = *standalone_current;
+            boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, dial_standalone_peer]() {
+                LOG_WARNING << "[DGB-HEADERS] disconnecting coin peer " << peer << ": " << why;
+                if (coin_peer_mgr && !peer.empty())
+                    coin_peer_mgr->notify_misbehaving(peer);
+                if (coin_p2p)
+                    coin_p2p->disconnect();
+                dial_standalone_peer();
+            });
+        };
 
         // ── Standalone header-sync driver ────────────────────────────────────
         //   (a) kickstart: getheaders(locator=[genesis]) on a fresh handshake so
