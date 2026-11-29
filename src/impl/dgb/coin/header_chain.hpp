@@ -425,11 +425,12 @@ public:
         // header's nTime must be STRICTLY GREATER than the median of the tip
         // and its 10 nearest ancestors. Genesis (empty chain) is
         // unconstrained: median_time_past() returns INT64_MIN. A chain from
-        // genesis (base height 0) checks every header; one started at a
-        // checkpoint checks once 11 headers are retained (fewer are not the
-        // real ancestors' median, and a block may be older than its parent).
-        // A rejection never mutates the chain (checked before push_back).
-        if ((m_base_height == 0 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past())
+        // genesis (base height 0, or 1 when the ingest starts on genesis's
+        // child) checks every header; one started at a checkpoint checks once
+        // 11 headers are retained (fewer are not the real ancestors' median,
+        // and a block may be older than its parent). A rejection never
+        // mutates the chain (checked before push_back).
+        if ((m_base_height <= 1 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past())
             return IngestResult::REJECTED;
 
         // ContextualCheckBlockHeader "bad-diffbits": once the V4 window below
