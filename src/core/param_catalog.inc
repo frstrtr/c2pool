@@ -683,6 +683,9 @@ C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "non
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)
 
+C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
+  C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
+
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)
 

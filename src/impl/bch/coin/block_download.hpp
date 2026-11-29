@@ -40,6 +40,7 @@
 // skip-green).
 // ---------------------------------------------------------------------------
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -76,6 +77,42 @@ class BlockDownloadWindow {
 public:
     explicit BlockDownloadWindow(std::size_t max_in_flight = DEFAULT_MAX_BLOCKS_IN_FLIGHT)
         : m_max_in_flight(max_in_flight ? max_in_flight : 1) {}
+
+    /// Tip-follow lane: as enqueue(), but the new hashes go AHEAD of
+    /// everything already queued, in the given order, so a new tip body is the
+    /// next request issued and waits only for bodies already in flight.
+    std::size_t enqueue_front(const std::vector<uint256>& hashes)
+    {
+        std::vector<uint256> fresh;
+        for (const auto& h : hashes) {
+            if (m_known.count(h)) continue;
+            m_known.insert(h);
+            fresh.push_back(h);
+        }
+        m_queue.insert(m_queue.begin(), fresh.begin(), fresh.end());
+        return fresh.size();
+    }
+
+    /// Backfill lane: as enqueue() (behind everything queued), but a body
+    /// received before is requested again -- an ABLA rewind or reanchor needs
+    /// bodies it already folded once. Hashes queued or in flight are left alone.
+    std::size_t enqueue_again(const std::vector<uint256>& hashes)
+    {
+        for (const auto& h : hashes) {
+            if (m_in_flight.count(h)) continue;
+            if (std::find(m_queue.begin(), m_queue.end(), h) != m_queue.end()) continue;
+            m_known.erase(h);
+            m_rejects.erase(h);
+        }
+        return enqueue(hashes);
+    }
+
+    /// The queued (not yet issued) hashes, in the order they will be issued.
+    /// Test/diagnostic view.
+    std::vector<uint256> queued_order() const
+    {
+        return std::vector<uint256>(m_queue.begin(), m_queue.end());
+    }
 
     /// Enqueue block hashes learned from a headers batch, in chain order.
     /// Skips any hash already queued, in flight, or already received so a

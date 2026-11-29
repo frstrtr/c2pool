@@ -49,6 +49,10 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
+    # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
+    # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
+    target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
@@ -225,6 +229,14 @@ if(BUILD_TESTING)
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage c2pool_difficulty
         btclibs)
     add_test(NAME bch_embedded_daemon_assembly_test COMMAND bch_embedded_daemon_assembly_test)
+
+    # Cold-start KATs (bch.voidbind 2026-11-29) ride this allowlisted target
+    # (no new executable, no build.yml change): the pool-mode header origin at
+    # the BCHN anchor, the tip-follow / backfill body policy, and the restart
+    # reload of headers + ABLA cursor; main() calls run_cold_start_*_checks().
+    target_sources(bch_embedded_daemon_assembly_test PRIVATE
+        cold_start_origin_kat_test.cpp
+        cold_start_restart_kat_test.cpp)
 
     # M5 embedded-daemon body tests (#156): EmbeddedDaemon / EmbeddedCoinNode /
     # CoinNode-seam coverage that was authored alongside the body but never wired
