@@ -17,6 +17,8 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include <map>
 #include <string>
 #include <vector>
@@ -65,10 +67,13 @@ struct Rig {
             return {{don, static_cast<double>(subsidy)}};
         });
         mi.set_ref_hash_fn([this](const uint256&, const std::vector<unsigned char>&,
-                                  const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t,
+                                  const std::vector<unsigned char>&, const core::stratum::PayoutKey&,
+                                  uint64_t, uint32_t, uint32_t,
                                   bool, const std::string&, const uint256&,
                                   const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&,
-                                  const std::vector<uint256>&) {
+                                  const std::vector<uint256>&,
+                                  const std::optional<uint16_t>&,
+                                  const std::optional<double>&) {
             MiningInterface::RefHashResult r;
             if (ref_busy)
                 return r;   // the tracker try-lock failed: {}

@@ -458,6 +458,36 @@ target_link_libraries(bip110_local_mint_verify_kat
 )
 add_test(NAME bip110_local_mint_verify_kat COMMAND bip110_local_mint_verify_kat)
 
+# bip110_merged_payout_hash_memo_kat: ShareTracker::compute_merged_payout_hash is
+# memoized by (prev share hash, chain_len, network flag); randomised forests, the
+# chain_len cap and reader threads compare the memo with the direct computation
+# (the LTC/BTC/DGB gtest scenarios, sharechain/test/merged_payout_hash_memo_harness.hpp).
+# Same lean ShareTracker link closure as bip110_local_mint_verify_kat.
+add_executable(bip110_merged_payout_hash_memo_kat
+    test/bip110_merged_payout_hash_memo_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+)
+target_compile_definitions(bip110_merged_payout_hash_memo_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_link_libraries(bip110_merged_payout_hash_memo_kat
+    bip110_coin
+    c2pool_payout
+    c2pool_merged_mining
+    c2pool_hashrate
+    core
+    ltc
+    ltc_coin
+    pool
+    sharechain
+    c2pool_storage
+    btclibs
+    yaml-cpp::yaml-cpp
+    nlohmann_json::nlohmann_json
+    ${Boost_LIBRARIES}
+    ${SECP256K1_LIBRARIES}
+    Threads::Threads
+)
+add_test(NAME bip110_merged_payout_hash_memo_kat COMMAND bip110_merged_payout_hash_memo_kat)
+
 # bip110_persistence_roundtrip_kat: FINDING C round-trip. Drives a REAL NodeImpl
 # over an isolated LevelDB dir: mint N (<50) shares -> verify_and_persist each ->
 # shutdown() -> destroy -> reopen -> load_persisted_shares must reload them
