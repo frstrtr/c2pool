@@ -46,13 +46,16 @@ namespace p2p
 
 std::string parse_net_error(const boost::system::error_code& ec);
 
-// Whether a message read from `from` is the current connection's (`current`,
-// none when no peer is connected): only then is it handled. A message whose
-// socket read completed before its connection was dropped, delivered after,
-// is not.
-inline bool from_current_peer(const std::optional<NetService>& current, const NetService& from)
+// Whether a message is the current connection's: core::Socket hands every
+// message it reads with a reference to its own address member, so `from`
+// is the reading socket's identity, and `current` the current connection's
+// (Connection::socket_addr; null when none). Only then is it handled. A
+// message whose socket read completed before its connection was dropped,
+// delivered after, is not -- even when the next connection is to the same
+// IP:port (a different socket).
+inline bool from_current_peer(const NetService* current, const NetService& from)
 {
-    return current.has_value() && *current == from;
+    return current != nullptr && current == &from;
 }
 
 //-core::ICommmunicator:
@@ -270,7 +273,7 @@ public:
         // A message read on a connection already dropped (its socket's read
         // completed before the close, delivered after) is not the current
         // peer's: dropped, never charged to or acted on for the next peer.
-        if (!from_current_peer(m_peer ? std::optional<NetService>(m_peer->get_addr()) : std::nullopt, service)) {
+        if (!from_current_peer(m_peer ? m_peer->socket_addr() : nullptr, service)) {
             ++m_stale_messages;
             return;
         }

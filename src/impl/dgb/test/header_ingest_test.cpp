@@ -482,10 +482,14 @@ TEST(HeaderIngestMisbehaviour, OneDropPerMisbehavingPeer)
 TEST(HeaderIngestMisbehaviour, AScoreIsPerConnection)
 {
     using dgb::coin::p2p::from_current_peer;
-    const NetService a(std::string("10.0.0.1"), 12024), b(std::string("10.0.0.2"), 12024);
-    EXPECT_TRUE(from_current_peer(a, a));
-    EXPECT_FALSE(from_current_peer(b, a)) << "a message of the dropped connection, after the next one";
-    EXPECT_FALSE(from_current_peer(std::nullopt, a)) << "no peer connected";
+    // Two sockets' own address members: the dropped connection's and the
+    // next one's, to the same IP:port.
+    const NetService old_socket(std::string("10.0.0.1"), 12024), next_socket(std::string("10.0.0.1"), 12024);
+    ASSERT_TRUE(old_socket == next_socket) << "the same IP:port";
+    EXPECT_TRUE(from_current_peer(&next_socket, next_socket));
+    EXPECT_FALSE(from_current_peer(&next_socket, old_socket))
+        << "a message of the dropped connection, after a re-dial to the same address";
+    EXPECT_FALSE(from_current_peer(nullptr, old_socket)) << "no peer connected";
 
     HeaderChain chain;
     dgb::interfaces::Node node;
