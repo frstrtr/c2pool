@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 // ---------------------------------------------------------------------------
-// DGB multi-algo block-version classifier  (M3 §7b — SCRYPT-ONLY VALIDATION).
-//
+// DGB multi-algo block-version classifier.
 // DigiByte is a multi-algo chain (Scrypt, SHA256d, Skein, Qubit, Odocrypt;
 // legacy Groestl). The mining algorithm is encoded in 4 bits of the block
-// nVersion field. c2pool-dgb (V36) validates the SCRYPT path ONLY:
-//   - Scrypt header        -> full PoW validate          (DgbAlgo::SCRYPT)
-//   - known non-Scrypt     -> accept-by-continuity        (work-neutral: it
-//                             extends the header chain but contributes ZERO
-//                             cumulative work / best-chain weight; see the
-//                             THIRD INVARIANT note in coin/header_chain.hpp)
-//   - unknown algo bits    -> reject                      (DgbAlgo::UNKNOWN)
-// Full 5-algo PoW validation is V37 scope — do NOT add the other PoW lanes.
-//
+// nVersion field. The header chain (header_chain.hpp, HeaderPolicy):
+//   - an active algo (the five since the Odo fork) -> PoW validated
+//     (dgb_header_disposition_all_algos: VALIDATE_SCRYPT / VALIDATE_ALGO);
+//   - GROESTL (inactive) and unknown algo bits       -> reject.
+// The Scrypt-only chain (dgb_header_disposition, synthetic test chains)
+// appends the other known algos by continuity, work-neutral.
 // SSOT: DigiByte Core src/primitives/block.h (ALGO_* + BLOCK_VERSION_* enums)
 // and block.cpp CBlockHeader::GetAlgo(). The constants below are independent
 // literals so this header is the single consensus pin for the algo decode;

@@ -3,42 +3,34 @@
 // DGB header-chain validation. Mirrors src/impl/btc/coin/header_chain.hpp,
 // shares the Scrypt PoW path with src/impl/ltc (identical Scrypt to LTC).
 //
-// >>> SCRYPT-ONLY VALIDATION POINT (M1 §2, project_v36_dgb_scrypt_only) <<<
-// DGB is a 5-algo chain (Scrypt, SHA256d, Skein, Qubit, Odocrypt). In V36
-// c2pool-dgb validates the SCRYPT path ONLY:
-//   - Scrypt block header        -> full PoW validate (this slice)
-//   - non-Scrypt block header     -> accept-by-continuity (extend headers,
-//                                    do NOT PoW-validate) OR ignore
-//   - malformed / wrong-magic     -> reject
-// Algo is selected from the DGB version field (multi-algo encoding). Full
-// 5-algo validation is V37 scope — do NOT add Skein/Qubit/Odocrypt/SHA256d
-// PoW here.
+// >>> EVERY ALGO VALIDATED (DigiByte Core's header checks, HeaderPolicy) <<<
+// DGB is a 5-algo chain (SHA256d, Scrypt, Skein, Qubit, Odocrypt; GROESTL
+// inactive since the Odo fork). The chain validates every active algo:
+//   - its PoW digest (make_header_sample: dgb_pow's GetPoWAlgoHash, the Odo
+//     key from the network's shapechange interval) meets its nBits, a target
+//     at most pow_limit (CheckProofOfWork);
+//   - its nTime is above the median of the 11 before it (time-too-old);
+//   - once the MultiShield V4 window below it is full, its nBits are the V4
+//     next bits for its algo (bad-diffbits; mainnet: HeaderPolicy::v4_bits);
+//   - GROESTL and unknown algo bits are refused, that header only.
+// Every header is credited the multi-algo work DigiByte Core's chain
+// selection sums (GetBlockProof, multialgo_block_proof: the geometric mean
+// of the five algos' next targets after its parent); the tip follows the
+// branch with the most of it, a fork's headers credited in the fork's own
+// context (credit_on). While the V4 window below a parent is short (after a
+// checkpoint start) a header is credited its own target's work.
 //
-// >>> THIRD INVARIANT: ACCEPT-BY-CONTINUITY HEADERS ARE WORK-NEUTRAL <<<
-// (PR #60, dash-consensus review)
-// A non-Scrypt header accepted by continuity extends the header chain, but its
-// un-validated PoW MUST NOT contribute to sharechain cumulative work or
-// best-chain selection. Continuity headers carry zero weight in work
-// accounting. Otherwise an attacker feeds cheap non-Scrypt headers to inflate
-// cumulative work — a consensus divergence vs p2pool-merged-v36 AND a DoS
-// surface. This is the multi-algo analogue of the DASH case where DGW fully
-// overrides the base 2016-block retarget (the base path is never reached).
-// M3 MUST honor this in BOTH HeaderChain::validate() (no work credited for
-// continuity headers) and the DigiShield window (continuity headers excluded
-// from the retarget walk — see below).
+// HeaderPolicy{all_algos=false} keeps the earlier Scrypt-only chain, which
+// synthetic test chains use: Scrypt headers validated and credited, the
+// other algos appended by continuity, unchecked and work-neutral (they never
+// move the tip), so their cheap headers cannot add work.
 //
-// >>> DIGISHIELD INSERTION POINT (M1 §2) <<<
-// DGB uses DigiShield/MultiShield per-algo difficulty retarget, NOT BTC's
-// 2016-block retarget. The Scrypt-only ancestor selection for that window is
-// implemented + guarded in coin/dgb_digishield.hpp (scrypt_window_ancestors +
-// header_credits_work). THIS header lands the validate() body that drives the
-// chain: per-header disposition (Scrypt validate / continuity / reject),
-// work-neutral accounting, and the Scrypt-only retarget-window ASSEMBLY
-// (averaged target + actual timespan over the Scrypt samples). The damped
-// DigiShield/MultiShield multiply (bnNew = avg * f(timespan)/target_timespan,
-// arith_uint256, clamp + adjustment) layers on top of RetargetWindow in the
-// following slice — its inputs are pinned here so the multiply cannot reach a
-// continuity header.
+// >>> DIGISHIELD / MULTISHIELD <<<
+// DGB uses MultiShield V4 per-algo retargeting over a global 5-algo window
+// (dgb_multishield.hpp), NOT BTC's 2016-block retarget. The Scrypt-only
+// DigiShield window helpers (next_retarget_window, dgb_digishield.hpp)
+// remain as test scaffolding; the served template's bits and the ingest's
+// nBits check are the V4 walk.
 
 #include <algorithm>
 #include <cstddef>
@@ -126,10 +118,9 @@ struct HeaderPolicy {
     bool v4_bits = true;
 };
 
-// Inputs the DigiShield/MultiShield damped multiply consumes. Assembled over
-// SCRYPT ancestors ONLY — a continuity header can never reach `avg_target` or
-// `actual_timespan`, which is precisely the corruption the THIRD INVARIANT and
-// the DIGISHIELD INSERTION POINT warn against.
+// Inputs of the Scrypt-only DigiShield window helper (test scaffolding, see
+// the DIGISHIELD / MULTISHIELD note above): assembled over Scrypt ancestors
+// only.
 struct RetargetWindow {
     std::size_t scrypt_samples  = 0;     // Scrypt headers folded in (<= window)
     u256        avg_target      = 0;     // mean expanded target over samples
