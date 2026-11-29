@@ -71,6 +71,7 @@ struct DropTailsResult
     int layers{0};               // iterations that found something to remove
     bool cached{false};          // the call used the head-height cache
     bool cache_mismatch{false};  // the end-of-call height check failed (cache now off)
+    int exempted{0};             // tail checks the supersede exemption skipped (per tail, per layer)
 };
 
 /// One clean_tracker pass, timed on the compute thread with steady_clock: the
@@ -150,8 +151,10 @@ DropTailsResult drop_tails(Tracker& tracker, const Hint& supersede_hint, int32_t
             // (chain.get_last(target_head)). The earlier guard required
             // chain.contains(tail_hash), which a missing parent never is, so
             // the exemption never fired.
-            if (supersede_hint.active && tail_hash == supersede_hint.target_segment_last)
+            if (supersede_hint.active && tail_hash == supersede_hint.target_segment_last) {
+                ++res.exempted;
                 continue;
+            }
 
             int32_t min_height = 0;  // default 0 → skip if no valid heads
             for (auto& hh : head_hashes) {

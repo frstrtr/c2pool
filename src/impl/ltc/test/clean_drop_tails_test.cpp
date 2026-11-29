@@ -114,10 +114,12 @@ struct CacheOff {
     ~CacheOff() { ltc::drop_tails_height_cache_disabled().store(false); }
 };
 
-// ── Master's Step 3, verbatim (node.cpp clean_tracker) ───────────────────────
-// m_tracker -> tracker, m_supersede_hint -> hint; the [drop-tails-QUALIFY]
-// warning and the [drop-tails-PRE] stderr marker removed; `removed` records
-// each share chain.remove() took.
+// ── The reference loop: master's Step 3 (node.cpp clean_tracker) with the
+// supersede exemption as fixed (#2242: the tail key compared with the hint's
+// segment id; the earlier chain.contains(tail) guard never fired). Otherwise
+// verbatim: m_tracker -> tracker, m_supersede_hint -> hint; the
+// [drop-tails-QUALIFY] warning and the [drop-tails-PRE] stderr marker
+// removed; `removed` records each share chain.remove() took.
 void old_drop_tails(ltc::ShareTracker& tracker, const ltc::SupersedeHint& hint, int32_t CL,
                     std::vector<uint256>* removed)
 {
@@ -586,7 +588,7 @@ TEST_F(LtcCleanDropTails, RandomForestsCachedRemovesWhatTheMasterLoopRemoves)
 {
     QuietLog quiet;
     ASSERT_FALSE(ltc::drop_tails_height_cache_disabled().load());
-    size_t total_removed = 0, drained_cases = 0;
+    size_t total_removed = 0, drained_cases = 0, hinted_tail_qualified = 0;
     // 48 seeds x 3 variants (24 under the sanitizers: the same forests, fewer).
     const uint64_t kSeeds = C2POOL_SANITIZED ? 24 : 48;
     for (uint64_t seed = 1; seed <= kSeeds; ++seed) {
@@ -596,13 +598,14 @@ TEST_F(LtcCleanDropTails, RandomForestsCachedRemovesWhatTheMasterLoopRemoves)
             // keep the minimum head low).
             const int32_t CL = 3 + static_cast<int32_t>(seed % 9) * 4;
             const bool draining = seed % 2 == 1;
-            ltc::ShareTracker a, b, c;
+            ltc::ShareTracker a, b, c, d;
             auto grow = [&](ltc::ShareTracker& t) {
                 return draining ? grow_draining_forest(t, seed, CL) : grow_tracker_forest(t, seed, 420, 70);
             };
             const auto ua = grow(a);
             const auto ub = grow(b);
             const auto uc = grow(c);
+            grow(d);
             ASSERT_EQ(snapshot(a.chain, ua), snapshot(b.chain, ub)) << "seed " << seed;
             // Variant 2 runs with the supersede hint on, naming one of the
             // forest's tails: that tail is exempt (#2242), in the reference
@@ -615,6 +618,18 @@ TEST_F(LtcCleanDropTails, RandomForestsCachedRemovesWhatTheMasterLoopRemoves)
             std::vector<uint256> rem_old, rem_cached, rem_uncached;
             old_drop_tails(a, ha, CL, &rem_old);
             const auto res = ltc::drop_tails(b, hb, CL, /*diag_log=*/false, &rem_cached);
+            if (variant == 2) {
+                // The hinted tail qualified (would have been trimmed): the
+                // same forest with no hint removes more.
+                std::vector<uint256> rem_nohint;
+                old_drop_tails(d, ltc::SupersedeHint{}, CL, &rem_nohint);
+                if (rem_nohint.size() > rem_old.size()) {
+                    ++hinted_tail_qualified;
+                    EXPECT_GT(res.exempted, 0) << "seed " << seed;
+                }
+            } else {
+                EXPECT_EQ(res.exempted, 0) << "seed " << seed << " variant " << variant;
+            }
             ltc::DropTailsResult res_off;
             {
                 CacheOff off;
@@ -636,6 +651,8 @@ TEST_F(LtcCleanDropTails, RandomForestsCachedRemovesWhatTheMasterLoopRemoves)
         }
     }
     EXPECT_GT(drained_cases, kSeeds / 2) << "the forests must actually drain";
+    EXPECT_GT(hinted_tail_qualified, 0u)
+        << "variant 2 must exercise the exemption: some seed's hinted tail has to qualify";
     EXPECT_FALSE(ltc::drop_tails_height_cache_disabled().load());
     std::printf("[LtcCleanDropTails] %zu removals identical across %zu draining cases\n",
                 total_removed, drained_cases);
@@ -770,6 +787,7 @@ TEST_F(LtcCleanDropTails, SupersedeExemptionKeepsChallengerSegment)
     old_drop_tails(a, hint, /*CL=*/5, &rem_old);
     const auto res = ltc::drop_tails(b, hint, /*CL=*/5, false, &rem_new);
     EXPECT_TRUE(rem_new.empty()) << "the challenger segment was trimmed";
+    EXPECT_GT(res.exempted, 0) << "the exemption counts its skips";
     EXPECT_EQ(rem_new, rem_old);
     EXPECT_FALSE(res.cache_mismatch);
     EXPECT_EQ(b.chain.size(), 60u) << "full depth kept";
@@ -809,8 +827,10 @@ TEST_F(LtcCleanDropTails, ChallengerSurvivesTrimSiblingTrimmed)
         CacheOff off;
         ltc::drop_tails(c, hint, CL, false, &rem_uncached);
     }
-    ltc::drop_tails(nohint, ltc::SupersedeHint{}, CL, false, &rem_nohint);
+    const auto res_nohint = ltc::drop_tails(nohint, ltc::SupersedeHint{}, CL, false, &rem_nohint);
     ASSERT_FALSE(res.cache_mismatch);
+    EXPECT_GT(res.exempted, 0);
+    EXPECT_EQ(res_nohint.exempted, 0);
     EXPECT_EQ(rem_new, rem_old);
     EXPECT_EQ(rem_uncached, rem_old);
     ASSERT_FALSE(rem_new.empty()) << "the sibling must trim";
