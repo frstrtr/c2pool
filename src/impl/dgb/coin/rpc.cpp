@@ -8,6 +8,12 @@
 #include <core/log.hpp>
 #include <core/hash.hpp>
 #include <core/coin/submitblock_result.hpp>
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/time.h>
+#endif
+
 namespace dgb
 {
 
@@ -79,6 +85,8 @@ void NodeRPC::connect(NetService address, std::string userpass)
                     {
                         try
                         {
+                            // The I/O deadline before check()'s first request.
+                            apply_socket_timeouts();
                             if (check())
                             {
                                 m_connected = true;
@@ -142,7 +150,35 @@ void NodeRPC::sync_reconnect()
 		LOG_WARNING << "CoindRPC sync_reconnect connect failed: " << ec.message();
 		return;
 	}
+	apply_socket_timeouts();   // the deadline on the fresh socket
 	LOG_INFO << "CoindRPC reconnected (sync)";
+}
+
+void NodeRPC::close_stream()
+{
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
+	beast::error_code ec;
+	m_stream.socket().shutdown(io::ip::tcp::socket::shutdown_both, ec);
+	m_stream.close();
+}
+
+void NodeRPC::apply_socket_timeouts()
+{
+	std::lock_guard<std::recursive_mutex> lk(m_io_mutex);
+#ifndef _WIN32
+	if (!m_stream.socket().is_open())
+		return;
+	boost::system::error_code ec;
+	m_stream.socket().non_blocking(false, ec);   // SO_*TIMEO bounds blocking I/O only
+	if (ec)
+		LOG_WARNING << "CoindRPC: could not set blocking mode: " << ec.message();
+	struct timeval tv;
+	tv.tv_sec = m_io_timeout_sec;
+	tv.tv_usec = 0;
+	const int fd = m_stream.socket().native_handle();
+	::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 }
 
 std::string NodeRPC::Send(const std::string &request)
@@ -166,6 +202,7 @@ std::string NodeRPC::Send(const std::string &request)
 				sync_reconnect();
 				continue;
 			}
+			close_stream();   // a partly written request is never answered into a later one
 			return {};
 		}
 
@@ -184,6 +221,9 @@ std::string NodeRPC::Send(const std::string &request)
 				sync_reconnect();
 				continue;
 			}
+			// The request was written and its reply not read (the deadline):
+			// on this connection the next request would read this reply.
+			close_stream();
 			return {};
 		}
 

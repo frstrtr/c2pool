@@ -90,6 +90,25 @@ private:
     // a failed request's reconnect send from inside it.
     std::recursive_mutex m_io_mutex;
 
+    // A deadline on Send()'s synchronous I/O, so a digibyted that keeps the
+    // socket open but sends nothing cannot hold a caller (and m_io_mutex,
+    // and the other thread behind it) forever. beast's synchronous
+    // read/write call the socket directly and ignore tcp_stream's
+    // expires_after (an async-only timer), so the bound is the kernel's
+    // SO_RCVTIMEO / SO_SNDTIMEO on a socket put back in blocking mode
+    // (async_connect leaves asio's non_blocking flag set, under which they
+    // do nothing). An inactivity bound per operation: a large template
+    // arriving steadily does not trip it. Set after every connect
+    // (apply_socket_timeouts); POSIX only (a no-op on Windows).
+    static constexpr int RPC_IO_TIMEOUT_SECONDS = 12;
+    int m_io_timeout_sec = RPC_IO_TIMEOUT_SECONDS;
+    void apply_socket_timeouts();
+    // Closes the stream after a request's last attempt failed: its reply may
+    // still come, and on the same connection the next request would read it
+    // (the id is the constant "curltest" and replies are not matched to
+    // requests). The next Send() then reconnects. Caller holds m_io_mutex.
+    void close_stream();
+
     std::string Send(const std::string &request) override;
     nlohmann::json CallAPIMethod(const std::string& method, const jsonrpccxx::positional_parameter& params = {});
 
@@ -101,6 +120,9 @@ public:
     void connect(NetService address, std::string userpass);
     void reconnect();
     void sync_reconnect();
+    // The I/O deadline in seconds (default RPC_IO_TIMEOUT_SECONDS); applied
+    // at the next connect. Tests use a short one.
+    void set_io_timeout_sec(int sec) { m_io_timeout_sec = sec; }
     bool check();
     bool check_blockheader(uint256 header);
     rpc::WorkData getwork();
