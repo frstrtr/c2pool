@@ -166,6 +166,7 @@ c2pool::dgb::HeaderChain testnet_chain()
     c2pool::dgb::HeaderChain chain;
     c2pool::dgb::HeaderPolicy p;
     p.v4_bits = false;
+    p.all_algos_from_height = c2pool::dgb::kDgbTestnetOdoHeight;   // as main_dgb runs testnet
     chain.set_policy(p);
     chain.set_base_height(dgb_test::kTestnetChainBase);
     return chain;

@@ -479,6 +479,10 @@ int run_node(const core::CoinParams& params, bool testnet,
     {
         c2pool::dgb::HeaderPolicy policy;
         policy.v4_bits = !testnet && !regtest;
+        // From the network's Odo activation (below it, the Scrypt-only rules:
+        // the sync from genesis passes the GROESTL era).
+        policy.all_algos_from_height =
+            testnet || regtest ? c2pool::dgb::kDgbTestnetOdoHeight : c2pool::dgb::kDgbMainnetOdoHeight;
         header_chain.set_policy(policy);
     }
 

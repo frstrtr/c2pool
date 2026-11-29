@@ -608,6 +608,7 @@ TEST(DgbHeaderLinkAllAlgos, ABranchOfAnyAlgoWithMoreWorkIsFollowed)
     HeaderChain chain(c2pool::dgb::dgb_live_header_params(false), 0);
     c2pool::dgb::HeaderPolicy policy;
     policy.v4_bits = false;
+    policy.all_algos_from_height = 0;   // these synthetic heights are low
     chain.set_policy(policy);
     c2pool::dgb::ForkBuffer fork;
     const int32_t versions[] = {0x20000202, 0x20000002, 0x20000602, 0x20000802, 0x20000e02};

@@ -113,9 +113,17 @@ enum class IngestResult {
 ///  - v4_bits: once the MultiShield V4 window below a header is full, its
 ///    nBits must be the V4 next bits for its algo; while it fills the
 ///    header is accepted (counted in bits_unchecked()).
+///  - all_algos_from_height: the first height the all-algos rules apply
+///    at, the network's Odo activation (DigiByte Core IsAlgoActive: the five
+///    algos above, GROESTL below; the multi-algo work and V4 below differ
+///    too). Below it the chain runs the Scrypt-only rules, so a sync from
+///    genesis passes the GROESTL era.
+inline constexpr uint32_t kDgbMainnetOdoHeight = 9'112'320;   // chainparams.cpp OdoHeight (mainnet)
+inline constexpr uint32_t kDgbTestnetOdoHeight = 600;         // testnet / regtest OdoHeight
 struct HeaderPolicy {
     bool all_algos = true;
     bool v4_bits = true;
+    uint32_t all_algos_from_height = kDgbMainnetOdoHeight;
 };
 
 // Inputs of the Scrypt-only DigiShield window helper (test scaffolding, see
@@ -393,7 +401,8 @@ public:
     // does neither.
     IngestResult validate_and_append(const HeaderSample& h)
     {
-        const HeaderDisposition d = disposition(h.n_version);
+        const uint32_t height = next_block_height();
+        const HeaderDisposition d = disposition(h.n_version, height);
         if (d == HeaderDisposition::REJECT)
             return IngestResult::REJECTED;
         if (d == HeaderDisposition::ACCEPT_BY_CONTINUITY) {
@@ -409,7 +418,7 @@ public:
         // (make_header_sample: dgb_pow's hash of the header). pow_hash == 0
         // is the standalone proxy for "not evaluated here" and meets any
         // target, so chain-helper tests stay unconstrained.
-        if (!pow_ok(h))
+        if (!pow_ok(h, height))
             return IngestResult::REJECTED;
 
         // MTP monotonicity (ContextualCheckBlockHeader "time-too-old"): the
@@ -428,7 +437,7 @@ public:
         // the header is full, its nBits are the MultiShield V4 next bits for
         // its algo (GetNextWorkRequired). While the window fills (after a
         // checkpoint start) the header is accepted and counted.
-        if (m_policy.v4_bits) {
+        if (m_policy.v4_bits && all_algos_at(height)) {
             const auto expected = next_bits(::dgb::coin::dgb_block_algo(h.n_version));
             if (expected) {
                 if (*expected != h.n_bits)
@@ -454,19 +463,27 @@ public:
     /// nBits check possible).
     uint64_t bits_unchecked() const { return m_bits_unchecked; }
 
-    /// A header's disposition under the policy.
-    HeaderDisposition disposition(int32_t n_version) const
+    /// Whether the all-algos rules apply to a header at `height`.
+    bool all_algos_at(uint32_t height) const
     {
-        return m_policy.all_algos ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
-                                  : dgb_header_disposition(n_version);
+        return m_policy.all_algos && height >= m_policy.all_algos_from_height;
+    }
+
+    /// A header's disposition under the policy, at `height` (default: the
+    /// next height on the tip).
+    HeaderDisposition disposition(int32_t n_version, std::optional<uint32_t> height = std::nullopt) const
+    {
+        return all_algos_at(height ? *height : next_block_height())
+                   ? ::dgb::coin::dgb_header_disposition_all_algos(n_version)
+                   : dgb_header_disposition(n_version);
     }
 
     /// The context-free checks (CheckProofOfWork): a validated disposition,
     /// a target neither zero, negative nor overflowing, at most pow_limit
     /// (when set), and met by the header's PoW digest.
-    bool pow_ok(const HeaderSample& h) const
+    bool pow_ok(const HeaderSample& h, std::optional<uint32_t> height = std::nullopt) const
     {
-        const HeaderDisposition d = disposition(h.n_version);
+        const HeaderDisposition d = disposition(h.n_version, height);
         if (d != HeaderDisposition::VALIDATE_SCRYPT && d != HeaderDisposition::VALIDATE_ALGO)
             return false;
         if (h.target.is_zero() || compact_negative_or_overflow(h.n_bits))
@@ -497,11 +514,10 @@ public:
     /// own target's work. 0 for a header failing pow_ok.
     u256 credit_on(std::size_t parent_index, const std::vector<HeaderSample>& before, const HeaderSample& h) const
     {
-        if (!pow_ok(h))
-            return u256{};
-        if (!m_policy.all_algos)
-            return header_work(h.target);
-        if (parent_index >= m_chain.size())
+        const uint32_t height = static_cast<uint32_t>(m_base_height + parent_index + 1 + before.size());
+        if (!pow_ok(h, height))
+            return u256{};   // also a work-neutral continuity header (Scrypt-only rules)
+        if (!all_algos_at(height) || parent_index >= m_chain.size())
             return header_work(h.target);
         const std::size_t depth = parent_index + 1 + before.size();
         const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {

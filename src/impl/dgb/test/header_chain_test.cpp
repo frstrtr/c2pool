@@ -364,6 +364,11 @@ TEST(HeaderChainValidate, IngestGateRejectsTargetAbovePowLimit)
 TEST(HeaderChainValidate, IngestGateRejectsInsufficientScryptPoW)
 {
     HeaderChain hc;   // gate + ceiling unconfigured: only the PoW check can fire
+    {
+        HeaderPolicy all;
+        all.all_algos_from_height = 0;   // the all-algos rules at these low heights
+        hc.set_policy(all);
+    }
 
     // pow_hash strictly ABOVE the declared target: the header does not satisfy
     // its own difficulty. REJECT, no work credited, chain not extended.
@@ -933,4 +938,24 @@ TEST(HeaderChainTipHash, ContinuityHeaderHashIsTip)
     c1.block_hash = dgb::coin::u256::from_u64(0xbbbbull);
     ASSERT_EQ(hc.validate_and_append(c1), IngestResult::ACCEPTED_CONTINUITY);
     EXPECT_TRUE(hc.tip_hash().value() == dgb::coin::u256::from_u64(0xbbbbull));
+}
+// The all-algos rules apply from the network's Odo activation
+// (HeaderPolicy::all_algos_from_height, mainnet 9,112,320): below it the
+// Scrypt-only rules, so a sync from genesis passes the GROESTL era (GROESTL
+// active there, DigiByte Core IsAlgoActive); from it GROESTL is refused and
+// every active algo validated.
+TEST(HeaderChainValidate, TheAllAlgosRulesStartAtTheOdoHeight)
+{
+    HeaderChain hc;   // the default policy: mainnet's Odo height
+    EXPECT_EQ(hc.policy().all_algos_from_height, kDgbMainnetOdoHeight);
+    hc.set_base_height(kDgbMainnetOdoHeight - 2);
+    const int32_t GROESTL = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_GROESTL;
+    // Heights 9,112,318 and 9,112,319: GROESTL appended by continuity.
+    EXPECT_EQ(hc.validate_and_append({GROESTL, 1000, 100}), IngestResult::ACCEPTED_CONTINUITY);
+    EXPECT_EQ(hc.validate_and_append({SCRYPT, 1001, 100}), IngestResult::VALIDATED_SCRYPT);
+    // Height 9,112,320: refused; an active non-Scrypt algo validated.
+    EXPECT_EQ(hc.next_block_height(), kDgbMainnetOdoHeight);
+    EXPECT_EQ(hc.validate_and_append({GROESTL, 1002, 100}), IngestResult::REJECTED);
+    EXPECT_EQ(hc.validate_and_append({SHA256D, 1002, 100}), IngestResult::VALIDATED);
+    EXPECT_EQ(hc.size(), 3u);
 }
