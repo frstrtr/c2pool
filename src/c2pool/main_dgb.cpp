@@ -2073,13 +2073,23 @@ int run_node(const core::CoinParams& params, bool testnet,
                       << node_owner_address << "\" -> hash160" << std::endl;
         } else if (!node_owner_address.empty()) {
             std::cout << "[DGB] WARNING: --node-owner-address \"" << node_owner_address
-                      << "\" is not an own-network DGB P2PKH/P2SH address; fee arm "
+                      << "\" is not an own-network DGB P2PKH/P2SH/P2WPKH address; fee arm "
                          "stays null (empty script, no burn)" << std::endl;
         }
-        // The pick walks the PPLNS window (Redistributor::refresh_pplns_cache):
-        // under the tracker read guard, from the submit path (it was an
-        // unguarded read). Busy: no fallback payout this time (the empty
-        // payout's fail-safe: nothing is burned).
+        if (!redistributor->can_ever_pay())
+            std::cout << "[DGB] WARNING: --redistribute \"" << redistributor_spec
+                      << "\" pays nobody: its fee terms need a usable --node-owner-address; a login with no "
+                         "usable DGB address is refused at authorize" << std::endl;
+        else if (!redistributor->has_operator_identity() && !redistributor->pays_without_window())
+            std::cout << "[DGB] redistribute \"" << redistributor_spec
+                      << "\" with no node owner: until the PPLNS window has shares, a login with no usable "
+                         "DGB address is refused at authorize" << std::endl;
+        // The pick walks the PPLNS window (Redistributor::refresh_pplns_cache)
+        // under the tracker read guard, when a job with no payout is built
+        // (decide_job_payout) and at authorize (the refusal below), both on
+        // the stratum server's io_context thread (the Redistributor is not
+        // thread-safe). Busy: no payout this time (the job is held; nothing
+        // is burned).
         work_source->set_fallback_payout_fn(
             [redistributor, &p2p_node, ws = work_source.get()]()
                 -> std::vector<unsigned char> {
@@ -2088,27 +2098,28 @@ int run_node(const core::CoinParams& params, bool testnet,
                 auto guard = p2p_node.read_tracker();
                 if (!guard)
                     return {};
-                const dgb::RedistributeResult r = redistributor->pick(*guard, best);
-                if (r.pubkey_hash.IsNull())
-                    return {};   // unconfigured identity -> fail-safe (no burn)
-                // Build the scriptPubKey from the RAW 20-byte hash (storage
-                // order). NB: do NOT route through uint160::GetHex() -- it
-                // emits reversed (big-endian) hex, which would stamp a byte-
-                // reversed hash. .data() gives the script-order bytes verbatim.
-                unsigned char hb[20];
-                std::memcpy(hb, r.pubkey_hash.data(), 20);
-                std::vector<unsigned char> script;
-                if (r.pubkey_type == 2) {            // P2SH: a9 14 <hash160> 87
-                    script = {0xa9, 0x14};
-                    script.insert(script.end(), hb, hb + 20);
-                    script.push_back(0x87);
-                } else {                             // P2PKH: 76 a9 14 <hash160> 88 ac
-                    script = {0x76, 0xa9, 0x14};
-                    script.insert(script.end(), hb, hb + 20);
-                    script.push_back(0x88);
-                    script.push_back(0xac);
-                }
-                return script;
+                // P2PKH, P2WPKH or P2SH of the pick's raw 20 bytes, by its
+                // type; a null pick (an unconfigured identity): the empty
+                // script, the fail-safe (no burn).
+                return dgb::redistribute_script_of(redistributor->pick(*guard, best));
+            });
+        // A login with no payout is refused at authorize while the policy can
+        // pay nobody (no term with an identity, an empty PPLNS window); busy:
+        // not refused (the job's pick decides; none: held).
+        work_source->set_fallback_refusal_fn(
+            [redistributor, &p2p_node, ws = work_source.get()]() -> std::string {
+                if (!redistributor->can_ever_pay())
+                    return "the node's --redistribute policy pays only the node owner (fee) and the node has no "
+                           "usable --node-owner-address: a DGB payout address is required";
+                uint256 best;
+                if (auto bf = ws->get_best_share_hash_fn()) best = bf();
+                auto guard = p2p_node.read_tracker();
+                if (!guard)
+                    return {};
+                if (!dgb::redistribute_script_of(redistributor->pick(*guard, best)).empty())
+                    return {};
+                return "the node's --redistribute policy has no one to pay yet (no share in the PPLNS window, "
+                       "no node owner): a DGB payout address is required";
             });
         std::cout << "[DGB] redistribute policy ENABLED: \"" << redistributor_spec
                   << "\" (node-local payout for unnamed miners, chosen when the job is built; consensus-safe)"

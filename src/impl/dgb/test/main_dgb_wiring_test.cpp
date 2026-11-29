@@ -114,6 +114,19 @@ TEST(DgbMainWiring, TrackerReadsFromCallbacksAreGuarded)
     const std::string body = s.substr(fb, s.find("});", fb) - fb);
     EXPECT_NE(body.find("auto guard = p2p_node.read_tracker();"), std::string::npos);
     EXPECT_NE(body.find("redistributor->pick(*guard, best)"), std::string::npos);
+    // The pick is paid as its own script type (P2WPKH as 0014, P2SH as
+    // a914..87), by the one builder, never a P2PKH for every non-P2SH type.
+    EXPECT_NE(body.find("return dgb::redistribute_script_of(redistributor->pick(*guard, best));"),
+              std::string::npos);
+    EXPECT_EQ(body.find("0x88"), std::string::npos) << "a hand-built script in the closure";
+    // A login with no payout is refused while the policy can pay nobody.
+    const auto rf = s.find("work_source->set_fallback_refusal_fn(");
+    ASSERT_NE(rf, std::string::npos);
+    const std::string refusal = s.substr(rf, s.find("});", rf) - rf);
+    EXPECT_NE(refusal.find("redistributor->can_ever_pay()"), std::string::npos);
+    EXPECT_NE(refusal.find("auto guard = p2p_node.read_tracker();"), std::string::npos);
+    EXPECT_NE(refusal.find("redistributor->pick(*guard, best)"), std::string::npos);
+    EXPECT_NE(s.find("\" pays nobody: its fee terms need a usable --node-owner-address"), std::string::npos);
     const auto hr = s.find("mi->set_pool_hashrate_fn(");
     ASSERT_NE(hr, std::string::npos);
     EXPECT_EQ(s.substr(hr, s.find("});", hr) - hr).find("p2p_node.tracker()"), std::string::npos);

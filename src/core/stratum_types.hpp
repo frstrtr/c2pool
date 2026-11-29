@@ -221,6 +221,13 @@ struct StratumConfig {
     // source (decide_job_payout), as p2pool does. Off: such logins are
     // refused (#961) — for work sources that do not redistribute.
     bool redistribute_unusable_logins{false};
+    // A work source that pays a job with no payout a share can carry itself
+    // (decide_job_payout, with this off; DGB): such a job's payout is p2pool's
+    // case 4 parent, from a merged address this login named itself
+    // (core::merged_addr::case4_parent over the session's login_given_), when
+    // it names one, never one carried over from another login on the
+    // connection. Off: the payout is the login's, as before.
+    bool case4_from_login_given{false};
 };
 
 /// The 20-byte key of a payout: the hash160 (P2PKH, P2SH) or witness program

@@ -31,6 +31,13 @@
 #include <core/uint256.hpp>
 
 #include <boost/asio/executor_work_guard.hpp>
+#include <sstream>
+#include <boost/log/core.hpp>
+#include <boost/log/expressions.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
@@ -824,10 +831,11 @@ TEST(DgbStratumJobs, AnEmptyLoginUnderAPolicyIsAcceptedAndPolicyPaid)
 }
 
 // A dgb1 P2WSH / P2TR login (a share cannot carry it), a policy bound:
-// accepted; its job is case 4 when the login names a legacy DOGE address
-// (the DGB parent paid to that address's own script), else the policy's
-// (split: the node owner, half to the donation). With no policy bound it is
-// still refused at authorize (EmptyAndUncarriableLoginsAreRefusedAtAuthorize).
+// accepted; its job is the policy's (split: the node owner, half to the
+// donation). The work source reads no merged entry for case 4: that is the
+// core's, from the addresses the login named itself
+// (ACaseFourParentIsOnlyTheLoginsOwn). With no policy bound it is still
+// refused at authorize (EmptyAndUncarriableLoginsAreRefusedAtAuthorize).
 TEST(DgbStratumJobs, AnUncarriableLoginIsCaseFourOrThePolicy)
 {
     JobRig rig;
@@ -849,9 +857,8 @@ TEST(DgbStratumJobs, AnUncarriableLoginIsCaseFourOrThePolicy)
         {
             Bytes p = uncarried;
             std::vector<std::pair<uint32_t, Bytes>> m{{98, doge}};
-            EXPECT_FALSE(rig.ws->decide_job_payout(p, m).has_value()) << "case 4: the node's donation";
-            EXPECT_EQ(p, doge) << "the DGB parent is not the named DOGE address's script";
-            ASSERT_EQ(m.size(), 1u);
+            EXPECT_EQ(rig.ws->decide_job_payout(p, m), std::optional<uint16_t>(core::kSplitShareDonation));
+            EXPECT_EQ(p, owner) << "a merged entry the work source was given is not case 4";
         }
         {
             Bytes p = uncarried;
@@ -859,5 +866,188 @@ TEST(DgbStratumJobs, AnUncarriableLoginIsCaseFourOrThePolicy)
             EXPECT_EQ(rig.ws->decide_job_payout(p, m), std::optional<uint16_t>(core::kSplitShareDonation));
             EXPECT_EQ(p, owner) << "nothing usable named: split";
         }
+    }
+}
+
+namespace {
+// Every log record written while it lives, as text.
+class LogCapture {
+public:
+    LogCapture()
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(os_);
+        backend->auto_flush(true);
+        sink_ = boost::make_shared<Sink>(backend);
+        sink_->set_formatter(boost::log::expressions::stream << boost::log::expressions::smessage);
+        boost::log::core::get()->add_sink(sink_);
+    }
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink_); }
+    size_t count(const std::string& needle)
+    {
+        sink_->flush();
+        const std::string t = os_->str();
+        size_t n = 0;
+        for (auto p = t.find(needle); p != std::string::npos; p = t.find(needle, p + 1))
+            ++n;
+        return n;
+    }
+
+private:
+    using Sink = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> os_ = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink_;
+};
+} // namespace
+
+// An uncarriable login under a policy is told once per address in the node
+// log (at authorize), not at each re-authorize.
+TEST(DgbStratumJobs, AnUncarriableLoginIsToldOncePerAddress)
+{
+    JobRig rig;
+    const Bytes owner{0x76, 0xa9, 0x14, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+                      0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x88, 0xac};
+    rig.ws->set_split_owner(owner);
+    auto wsh_of = [](unsigned char fill) {
+        Bytes s{0x00, 0x20};
+        s.insert(s.end(), 32, fill);
+        return core::script_to_address(s, "dgb", 30, 63);
+    };
+    const std::string a = wsh_of(0x61), b = wsh_of(0x62);
+    const std::string told = "cannot be carried by a DGB share";
+    LogCapture log;
+    EXPECT_TRUE(rig.ws->authorize_refusal(a).empty());
+    EXPECT_TRUE(rig.ws->authorize_refusal(a).empty());
+    EXPECT_EQ(log.count(told), 1u) << "the same address told twice";
+    EXPECT_TRUE(rig.ws->authorize_refusal(b).empty());
+    EXPECT_EQ(log.count(told), 2u) << "another address not told";
+    EXPECT_TRUE(rig.ws->authorize_refusal(a).empty());
+    EXPECT_EQ(log.count(told), 2u);
+}
+
+// A policy that can pay nobody now (no split owner; its refusal: no owner's
+// or donation term, an empty PPLNS window) refuses a login with no payout at
+// authorize, with its reason, an empty one and an uncarriable one alike;
+// with a split owner the owner is paid and nothing is refused.
+TEST(DgbStratumJobs, APolicyThatCanPayNobodyRefusesALoginWithNoPayout)
+{
+    JobRig rig;
+    Bytes wsh{0x00, 0x20};
+    wsh.insert(wsh.end(), 32, 0x63);
+    const std::string p2wsh = core::script_to_address(wsh, "dgb", 30, 63);
+    std::string why = "the node's --redistribute policy has no one to pay yet";
+    rig.ws->set_fallback_payout_fn([]() { return Bytes{}; });
+    rig.ws->set_fallback_refusal_fn([&]() { return why; });
+    EXPECT_EQ(rig.ws->authorize_refusal(""), why);
+    EXPECT_EQ(rig.ws->authorize_refusal(p2wsh), why);
+    why.clear();
+    EXPECT_TRUE(rig.ws->authorize_refusal("").empty()) << "the policy can pay: accepted";
+    EXPECT_TRUE(rig.ws->authorize_refusal(p2wsh).empty());
+    why = "nobody";
+    const Bytes owner{0x76, 0xa9, 0x14, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+                      0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x88, 0xac};
+    rig.ws->set_split_owner(owner);
+    EXPECT_TRUE(rig.ws->authorize_refusal("").empty()) << "split pays the owner: never refused";
+    EXPECT_TRUE(rig.ws->authorize_refusal(p2wsh).empty());
+}
+
+// Case 4 through a real core::StratumServer with DOGE configured: a P2WSH
+// login naming a legacy DOGE address ("P2WSH,DOGE") has its DGB parent paid
+// to that address's script; a login that names none gets the policy's job
+// (split), even when the connection's earlier login gave a DOGE address with
+// mining.set_merged_addresses: an address carried from another login never
+// becomes the parent key (core::merged_addr::case4_parent over login_given_).
+TEST(DgbStratumJobs, ACaseFourParentIsOnlyTheLoginsOwn)
+{
+    const Bytes owner{0x76, 0xa9, 0x14, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+                      0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x88, 0xac};
+    const Bytes doge_p2pkh{0x76, 0xa9, 0x14, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c,
+                           0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x4c, 0x88, 0xac};
+    const std::string doge = core::script_to_address(doge_p2pkh, "", 30, 22);   // DOGE mainnet P2PKH
+    Bytes wsh{0x00, 0x20};
+    wsh.insert(wsh.end(), 32, 0x64);
+    const std::string p2wsh = core::script_to_address(wsh, "dgb", 30, 63);
+    const Bytes dgb_p2pkh{0x76, 0xa9, 0x14, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d,
+                          0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x88, 0xac};
+    const std::string dgb_addr = core::script_to_address(dgb_p2pkh, "", 30, 63);
+    ASSERT_FALSE(doge.empty());
+    ASSERT_FALSE(p2wsh.empty());
+    ASSERT_FALSE(dgb_addr.empty());
+
+    struct Rig {
+        JobRig rig;
+        boost::asio::io_context mioc;
+        dgb_test::MergedMiningManager mm{mioc};
+    };
+    auto start = [&](Rig& r) {
+        dgb_test::add_doge(r.mm);
+        r.rig.ws->set_merged_mining_manager(&r.mm);
+        r.rig.ws->set_split_owner(owner);
+        const uint256 best(std::vector<unsigned char>(32, 0x5b));
+        {
+            std::lock_guard<std::mutex> l(r.rig.mu);
+            r.rig.known_share = best;
+        }
+        r.rig.ws->set_best_share_hash_fn([best]() { return best; });
+    };
+    // Authorizes `login`; the jobs built for it after the authorize.
+    auto jobs_after = [](JobRig& rig, RigClient& c, const std::string& login, int id) {
+        size_t before = 0;
+        {
+            std::lock_guard<std::mutex> l(rig.mu);
+            before = rig.payouts.size();
+        }
+        c.send({{"id", id}, {"method", "mining.authorize"}, {"params", {login, "x"}}});
+        auto auth = c.pump(2000, id);
+        EXPECT_TRUE(auth.has_value() && (*auth)["result"].is_boolean() && (*auth)["result"].get<bool>())
+            << (auth ? auth->dump() : std::string("no reply"));
+        for (int i = 0; i < 40; ++i) {
+            c.pump(100);
+            std::lock_guard<std::mutex> l(rig.mu);
+            if (rig.payouts.size() > before)
+                break;
+        }
+        std::lock_guard<std::mutex> l(rig.mu);
+        std::vector<std::pair<Bytes, std::optional<uint16_t>>> out;
+        for (size_t i = before; i < rig.payouts.size(); ++i)
+            out.push_back({rig.payouts[i], rig.donations[i]});
+        return out;
+    };
+    {
+        SCOPED_TRACE("P2WSH,DOGE");
+        Rig r;
+        start(r);
+        RigClient c(r.rig.port);
+        ASSERT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        ASSERT_TRUE(c.pump(2000, 1).has_value());
+        for (int i = 0; i < 40 && c.notifies.empty(); ++i)
+            c.pump(100);
+        const auto jobs = jobs_after(r.rig, c, p2wsh + "," + doge, 2);
+        ASSERT_FALSE(jobs.empty()) << "no job for the accepted login";
+        EXPECT_EQ(jobs.back().first, doge_p2pkh) << "the DGB parent is not the named DOGE address's script";
+        EXPECT_FALSE(jobs.back().second.has_value()) << "case 4 carries the node's donation";
+    }
+    {
+        SCOPED_TRACE("an earlier login's set_merged_addresses");
+        Rig r;
+        start(r);
+        RigClient c(r.rig.port);
+        ASSERT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        ASSERT_TRUE(c.pump(2000, 1).has_value());
+        for (int i = 0; i < 40 && c.notifies.empty(); ++i)
+            c.pump(100);
+        jobs_after(r.rig, c, dgb_addr, 2);
+        c.send({{"id", 3}, {"method", "mining.set_merged_addresses"}, {"params", {{{"98", doge}}}}});
+        c.pump(2000, 3);
+        for (int i = 0; i < 5; ++i)
+            c.pump(100);   // a job the earlier login's addresses gave
+        const auto jobs = jobs_after(r.rig, c, "", 4);
+        ASSERT_FALSE(jobs.empty()) << "no job for the empty login";
+        for (const auto& [payout, donation] : jobs)
+            EXPECT_NE(payout, doge_p2pkh) << "the earlier login's DOGE address became the parent key";
+        EXPECT_EQ(jobs.back().first, owner) << "the empty login's job is not split";
+        EXPECT_EQ(jobs.back().second, std::optional<uint16_t>(core::kSplitShareDonation));
     }
 }
