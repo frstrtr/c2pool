@@ -63,6 +63,7 @@
 // LTC implementation
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
+#include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
 #include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
@@ -7843,62 +7844,8 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
-                    // Chain position from tracker
-                    LOG_TRACE << "[ref_hash_fn] looking up chain position...";
-                    auto& tracker = *guard;
-                    if (!params.prev_share.IsNull() && tracker.chain.contains(params.prev_share)) {
-                        // Timestamp: clip to at least previous_share.timestamp + 1 (matches Python)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            params.absheight = prev->m_absheight + 1;
-                            if (params.timestamp <= prev->m_timestamp)
-                                params.timestamp = prev->m_timestamp + 1;
-                        });
-
-                        // Recompute share target with the clipped timestamp
-                        // Must use same desired_target as the initial computation
-                        {
-                            auto [sm, sb] = tracker.compute_share_target(
-                                params.prev_share, params.timestamp, desired_target);
-                            params.max_bits = sm;
-                            params.bits = sb;
-                        }
-
-                        // abswork: prev_abswork + target_to_average_attempts(THIS share's bits)
-                        tracker.chain.get(params.prev_share).share.invoke([&](auto* prev) {
-                            auto attempts = chain::target_to_average_attempts(
-                                chain::bits_to_target(params.bits));
-                            params.abswork = prev->m_abswork + uint128(attempts.GetLow64());
-                        });
-
-                        // far_share_hash: 99th ancestor (matches Python: get_nth_parent_hash(prev, 99))
-                        LOG_TRACE << "[ref_hash_fn] getting far_share (99th parent)...";
-                        {
-                            auto [prev_height, last] = tracker.chain.get_height_and_last(params.prev_share);
-                            if (prev_height < 99) {
-                                // Chain too short (cold-start, fragmented) — no 99th ancestor
-                                params.far_share_hash = uint256();
-                            } else {
-                                try {
-                                    params.far_share_hash = tracker.chain.get_nth_parent_key(params.prev_share, 99);
-                                } catch (const std::exception&) {
-                                    params.far_share_hash = uint256();
-                                }
-                            }
-                        }
-
-                        // Merged payout hash: deterministic V36 PPLNS commitment (V36 only).
-                        if (share_version >= 36) {
-                            LOG_TRACE << "[ref_hash_fn] computing merged_payout_hash...";
-                            params.merged_payout_hash = tracker.compute_merged_payout_hash(
-                                params.prev_share, chain::bits_to_target(bits));
-                            LOG_TRACE << "[ref_hash_fn] merged_payout_hash done";
-                        }
-                    } else {
-                        // Genesis: p2pool always does (0 + 1) for absheight, (0 + aps) for abswork
-                        params.absheight = 1;
-                        params.abswork = uint128(chain::target_to_average_attempts(
-                            chain::bits_to_target(params.bits)).GetLow64());
-                    }
+                    // Chain position from tracker (ref_hash_chain_position.hpp)
+                    ltc::ref_hash_chain_position(*guard, params, desired_target, bits, share_version);
 
                     LOG_TRACE << "[ref_hash_fn] chain position done, collecting MM coinbase info...";
                     // V36: Collect merged coinbase info from MM manager.
