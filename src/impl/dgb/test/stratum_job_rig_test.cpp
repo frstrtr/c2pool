@@ -677,31 +677,42 @@ TEST(DgbStratumJobs, ASplitJobPaysTheOwnerWithHalfToTheDonation)
         << "the share does not carry the donation its ref committed to";
 }
 
-// A login with no DGB payout that names a DOGE address
+// A login with no DGB payout that names a DOGE address itself
 // (",DOGEADDR", "/98:DOGEADDR", or an empty login then
-// mining.set_merged_addresses: all reach the job as an empty payout plus a
-// chain-98 entry) is case 4, never split: its DGB parent is paid to that
-// address's own script (P2PKH stays P2PKH, P2SH stays P2SH) with the node's
-// donation, and the named entry is kept. Split only when nothing usable is
-// named (#2347).
-TEST(DgbStratumJobs, ANamedDogeAddressIsCaseFourNotSplit)
+// mining.set_merged_addresses) is case 4, never split: the core gives its
+// job that address's own script as the payout (P2PKH stays P2PKH, P2SH stays
+// P2SH; case4_from_login_given, NamedDogeLoginFormsAreCaseFourThroughTheServer),
+// and the work source keeps it with the node's donation and the named entry.
+// A DOGE entry the work source is given with an empty payout is not case 4
+// (it may be another login's: ACaseFourParentIsOnlyTheLoginsOwn): split.
+// Split only when nothing usable is named (#2347).
+TEST(DgbStratumJobs, ACaseFourPayoutIsKeptNotSplit)
 {
     JobRig rig;
     const Bytes owner{0x76, 0xa9, 0x14, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
                       0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x88, 0xac};
     rig.ws->set_split_owner(owner);
+    EXPECT_TRUE(rig.ws->get_stratum_config().case4_from_login_given) << "the core does not decide case 4";
     const Bytes doge_p2pkh{0x76, 0xa9, 0x14, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a,
                            0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x3a, 0x88, 0xac};
     const Bytes doge_p2sh{0xa9, 0x14, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b,
                           0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x4b, 0x87};
     for (const Bytes& named : {doge_p2pkh, doge_p2sh}) {
         SCOPED_TRACE(named.size());
-        Bytes p;
-        std::vector<std::pair<uint32_t, Bytes>> m{{98, named}};
-        EXPECT_FALSE(rig.ws->decide_job_payout(p, m).has_value()) << "a named DOGE address was split";
-        EXPECT_EQ(p, named) << "the DGB parent is not the named address's script";
-        ASSERT_EQ(m.size(), 1u) << "the named DOGE entry was dropped";
-        EXPECT_EQ(m[0].second, named);
+        {
+            Bytes p = named;   // the core's case-4 payout
+            std::vector<std::pair<uint32_t, Bytes>> m{{98, named}};
+            EXPECT_FALSE(rig.ws->decide_job_payout(p, m).has_value()) << "a case-4 payout was split";
+            EXPECT_EQ(p, named) << "the DGB parent is not the named address's script";
+            ASSERT_EQ(m.size(), 1u) << "the named DOGE entry was dropped";
+            EXPECT_EQ(m[0].second, named);
+        }
+        {
+            Bytes p;
+            std::vector<std::pair<uint32_t, Bytes>> m{{98, named}};
+            EXPECT_EQ(rig.ws->decide_job_payout(p, m), std::optional<uint16_t>(core::kSplitShareDonation));
+            EXPECT_EQ(p, owner) << "a DOGE entry the work source was given became the parent key";
+        }
     }
     // Another chain's entry is not DOGE's: nothing usable named, split.
     Bytes p;
