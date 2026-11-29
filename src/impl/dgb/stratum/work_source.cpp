@@ -532,7 +532,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
             in.previousblockhash = pub->previousblockhash;
             in.bits              = pub->bits;
             in.next_height       = pub->height;
-            gbt_body             = *pub;
+            gbt_body             = pub;
             from_gbt             = true;
         }
     }
