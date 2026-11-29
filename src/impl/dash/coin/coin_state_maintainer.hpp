@@ -201,20 +201,51 @@ public:
     }
 
     /// C4: chainparams nSuperblockMaturityWindow (Dash Core v24
-    /// chainparams.cpp: mainnet 1662, testnet 8). Two legs per superblock H:
+    /// chainparams.cpp: mainnet 1662, testnet 8). Three legs per superblock H:
     ///   A  tip == H - window (masternodes start creating triggers for H —
     ///      governance/signing.cpp CreateSuperblockCandidate): per-trigger vote
     ///      re-sync for every trigger held at H;
     ///   B  tip == H - late_lead() (= max(3, window/8): testnet H-3, mainnet
     ///      H-207): a FRESH nProp=0 re-prime of every peer (the coin-P2P
     ///      client enforces its once-per-hour-per-peer window), which re-opens
-    ///      every peer's coverage proof, plus the vote re-sync again. Leg B is
-    ///      deliberately NOT H-1: the vote burst it triggers re-arms R5
-    ///      quiescence, and the proof must re-close before H's template.
-    /// 0 (default) disables both legs.
+    ///      every peer's coverage proof, plus the vote re-sync again (left to
+    ///      leg C when leg C is on the next block: testnet);
+    ///   C  tip == H - last_call_lead() (= 2): the per-trigger vote re-sync
+    ///      ONLY — no re-prime, so no peer's coverage proof re-opens. Dash
+    ///      Core 24.0.1 (#8131, governance/signing.cpp NO_VOTE_DEADLINE_BLOCKS
+    ///      = 3) makes a masternode whose own candidate matches no trigger
+    ///      hold its NO-FUNDING votes until nHeight + 3 >= H, then NO every
+    ///      active trigger it has not voted on, so they are cast at tip H-3
+    ///      (later only if the masternode itself is late). Those NOs can drop
+    ///      the winner below the threshold or, when the voters already voted
+    ///      on some triggers, change the winner (max yes - no); a node that
+    ///      missed their relay would build H from a stale tally and lose the
+    ///      block. Leg C asks for them once they exist.
+    ///      LIMIT: a peer answers a vote sync through its inv relay, which
+    ///      drops every inv it already announced to us on this connection
+    ///      (Core PushInv, m_tx_inventory_known_filter). Leg C therefore
+    ///      recovers votes a peer never announced to us — a reconnect or a
+    ///      new peer after the H-3 burst, a connectivity gap — but not a
+    ///      vote whose inv we received and whose getdata then failed.
+    /// No leg fires at H-1: a vote burst there re-arms R5 quiescence right
+    /// when H's template is built. Leg C's burst is only the votes we lacked
+    /// (the verified-vote memo drops the rest without re-arming), and it has
+    /// a whole block interval to quiesce.
+    /// The client's once-per-(peer, object) window (dashd's fulfilled-request
+    /// expiry: mainnet 3600 s, testnet 300 s) still applies: on mainnet leg C
+    /// runs ~9 h after leg B, but a peer is skipped when the object's vote
+    /// sync went to it inside the window (a trigger accepted in the last
+    /// hour). On testnet leg B leaves its vote re-sync to leg C on the next
+    /// block, so the window does not suppress leg C.
+    /// Relay of the votes as they are cast stays the primary path.
+    /// 0 (default) disables every leg.
     void set_superblock_maturity_window(int32_t w) { m_sb_maturity_window = w > 0 ? w : 0; }
     int32_t late_lead() const {
         return m_sb_maturity_window > 0 ? std::max<int32_t>(3, m_sb_maturity_window / 8) : 0;
+    }
+    static constexpr int32_t SB_VOTE_LAST_CALL_LEAD = 2;
+    int32_t last_call_lead() const {
+        return m_sb_maturity_window > 0 ? SB_VOTE_LAST_CALL_LEAD : 0;
     }
 
     /// Leg B re-prime seam (main_dash: CoinClient::send_govsync_prime() and
@@ -922,7 +953,10 @@ public:
         // R1-guarded) forward full-resync over held state.
         if (diff.baseBlockHash.IsNull()) {
             m_state.sml().mnList.clear();
-            m_state.qmgr().clear();
+            // Keeps the retained (recently rotated-out) quorums for isdlock
+            // pass 2: any ZERO-base snapshot (after a reorg wipe or a forward
+            // full resync over held state) must not empty them.
+            m_state.qmgr().clear_for_reorg();
         }
 
         // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
@@ -1200,24 +1234,54 @@ public:
     /// our templates — the same threat model as the ChainLock coinbase fields
     /// (on_new_chainlock above). When no verifier is installed, or
     /// verification FAILS, we adopt NOTHING: the map stays exactly as it was
-    /// and selection is unchanged (the pre-existing behaviour). A refusal
-    /// costs only parity with dashd's conflict handling — islock exclusion is
-    /// an optimization, not consensus for us; an erroneous acceptance costs
-    /// template fees on demand.
+    /// and selection is unchanged (the pre-existing behaviour). An erroneous
+    /// acceptance costs template fees on demand.
+    ///
+    /// Islock exclusion is NOT only an optimization: Dash Core rejects a block
+    /// carrying a tx that conflicts with a known islock unless that block is
+    /// already ChainLocked (v24.0.2 validation.cpp:2811-2829,
+    /// conflict-tx-lock), and a freshly found block never is. A VERIFIED
+    /// adoption therefore also goes into the mempool's verified map (the emit
+    /// gate refuses a body conflicting with it) and is handed to the
+    /// on_verified_islock sink, which main_dash points at a forced clean work
+    /// refresh when the SERVED template spends one of the locked outpoints
+    /// (N2: a template built before the lock arrived). Only this verified
+    /// lane may drive those two actions.
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
                         const std::array<uint8_t, 96>& sig) {
         if (!m_islock_verify) return;                     // no verifier => fail closed
         if (!m_islock_verify(inputs, txid, cycle_hash, sig)) {
+            // The relay lane (on_islock) has already applied this lock,
+            // unverified, a moment ago in the same isdlock handler. Undo that:
+            // a refused lock keeps neither the hold short-circuit nor its
+            // outpoint exclusion (Mempool::revoke_unverified_islock). The
+            // feed-liveness tick stays.
+            const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
             LOG_WARNING << "[ISLOCK] rejected unverified isdlock txid="
                         << txid.GetHex().substr(0, 16) << "... cycle="
-                        << cycle_hash.GetHex().substr(0, 16) << "...";
+                        << cycle_hash.GetHex().substr(0, 16) << "... -- relay-lane"
+                        << " effects revoked (hold_restored=" << rv.hold_restored
+                        << " g4_cleared=" << rv.g4_cleared
+                        << " g4_restored=" << rv.g4_restored << ")";
             return;
         }
         LOG_INFO << "[ISLOCK] adopted VERIFIED isdlock txid="
                  << txid.GetHex().substr(0, 16) << "... inputs="
                  << inputs.size();
-        on_islock(txid, inputs);
+        m_state.mempool().add_verified_islock(txid, inputs);
+        if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
+    }
+
+    /// N2 sink: called after every VERIFIED isdlock adoption with the locked
+    /// txid and outpoints. main_dash checks the served template against them
+    /// and forces a clean work refresh on a conflict. Unset (KAT posture) is a
+    /// no-op.
+    using VerifiedIslockFn = std::function<void(
+        const uint256& locked_txid,
+        const std::vector<std::pair<uint256, uint32_t>>& inputs)>;
+    void set_on_verified_islock(VerifiedIslockFn fn) {
+        m_on_verified_islock = std::move(fn);
     }
 
     /// Verifier seam for DSTX adoption (W5-B CoinJoin broadcast tx):
@@ -1295,7 +1359,7 @@ public:
                      << " block(s) no longer on the active chain"
                         " (external-collateral proof)";
         m_state.sml().mnList.clear();
-        m_state.qmgr().clear();
+        m_state.qmgr().clear_for_reorg();   // keeps the isdlock pass-2 retained set
         m_have_mn_sml = false;
         m_state.set_have_sml(false);
         // Drop the SML's current-at marker so (a) the freshness gate fails until
@@ -1435,6 +1499,10 @@ public:
     /// behaviour is unchanged (empty map, hold self-disarmed).
     void on_islock(const uint256& locked_txid,
                    const std::vector<std::pair<uint256, uint32_t>>& inputs) {
+        // Dash Core's TriviallyValid refusals: a lock with no inputs or a null
+        // txid is never applied (it could never be verified, so nothing would
+        // ever revoke it).
+        if (inputs.empty() || locked_txid.IsNull()) return;
         m_state.mempool().add_islock(locked_txid, inputs);
     }
 
@@ -1508,11 +1576,13 @@ public:
     void on_new_tip(uint32_t prev_height, const uint256& prev_hash,
                     uint32_t bits_for_next, uint32_t mtp_at_tip,
                     uint8_t address_version, uint8_t address_p2sh_version,
-                    uint32_t curtime = 0, uint32_t version = 0) {
+                    uint32_t curtime = 0, uint32_t version = 0,
+                    bool mtp_window_complete = true) {
         m_hdr_prev_height          = prev_height;
         m_hdr_prev_hash            = prev_hash;
         m_hdr_bits_for_next        = bits_for_next;
         m_hdr_mtp_at_tip           = mtp_at_tip;
+        m_hdr_mtp_window_complete  = mtp_window_complete;
         m_hdr_address_version      = address_version;
         m_hdr_address_p2sh_version = address_p2sh_version;
         m_hdr_curtime              = curtime;
@@ -1685,7 +1755,8 @@ private:
         // fallback, and log loudly.
         cross_check_superblock_on_block(block, height);
         // Every block: prune executed/expired triggers, retry held signature
-        // checks, and fire the C4 vote re-syncs at H - window and H - 1.
+        // checks, and fire the C4 vote re-syncs at H - window, H - late lead
+        // and H - 2.
         governance_on_block(height);
 
         // E2c snapshot fence: blocks the payout-bearing snapshot already
@@ -2824,7 +2895,8 @@ private:
     /// Governance bookkeeping on EVERY connected block (after the R6/C5
     /// cross-check): prune executed/expired triggers (restart-resynced
     /// history included), retry held signature checks, and fire the C4
-    /// re-syncs at H - maturity window and H - 1.
+    /// re-syncs at H - maturity window, H - late lead and H - 2 (legs A, B,
+    /// C: see set_superblock_maturity_window).
     void governance_on_block(uint32_t height) {
         // MED-5: keep a trigger resolvable GOV_REORG_KEEP blocks past its
         // height, so a reorg re-folding the superblock block resolves the
@@ -2838,12 +2910,26 @@ private:
         const uint32_t lead = static_cast<uint32_t>(late_lead());
         if (m_sb_is_fn(height + win))
             request_trigger_votes(height + win, "A:H-maturity-window");
+        // late_lead() >= 3 > last_call_lead(), so legs B and C never share a
+        // block.
+        const uint32_t last = static_cast<uint32_t>(last_call_lead());
         if (lead != win && m_sb_is_fn(height + lead)) {
             // Leg B: fresh full-sync re-prime FIRST (re-opens every peer's
-            // coverage proof), then the per-trigger vote re-sync.
+            // coverage proof), then the per-trigger vote re-sync — unless leg
+            // C follows on the very next block (testnet: H-3 and H-2). The
+            // client's per-(peer, object) window (300 s + margin) would then
+            // suppress leg C, and leg C is the one that sees the deferred NO
+            // votes cast on block H-3.
             if (m_on_gov_reprime) m_on_gov_reprime();
-            request_trigger_votes(height + lead, "B:H-late-lead");
+            if (lead > last + 1)
+                request_trigger_votes(height + lead, "B:H-late-lead");
         }
+        // Leg C: votes only, after the deferred 24.0.1 NO votes are cast.
+        // Skipped when leg A already asked on this block. It fires on every
+        // connect of a block at H-2, so a reorg re-connect asks again; the
+        // client window absorbs the repeat.
+        if (last != win && m_sb_is_fn(height + last))
+            request_trigger_votes(height + last, "C:H-2-late-no-votes");
     }
 
     /// The superblock at `height` is connected: end the cycle's unknown-height
@@ -3153,6 +3239,7 @@ private:
         m_prev_hash            = m_hdr_prev_hash;
         m_bits_for_next        = m_hdr_bits_for_next;
         m_mtp_at_tip           = m_hdr_mtp_at_tip;
+        m_mtp_window_complete  = m_hdr_mtp_window_complete;
         m_address_version      = m_hdr_address_version;
         m_address_p2sh_version = m_hdr_address_p2sh_version;
         m_curtime              = m_hdr_curtime;
@@ -3366,7 +3453,7 @@ private:
         if (m_have_tip && m_have_mn)
             m_state.set_tip(m_prev_height, m_prev_hash, m_bits_for_next,
                             m_mtp_at_tip, m_address_version, m_address_p2sh_version,
-                            m_curtime, m_version);
+                            m_curtime, m_version, m_mtp_window_complete);
         // DASHBOARD ONLY: publish the header-tip work bits for the daemonless
         // network-difficulty graph feed. Runs on the coin-p2p io thread; the
         // web/think thread reads it via published_bits_for_next() (atomic). Does
@@ -3458,6 +3545,7 @@ private:
         m_on_new_quorum_commitments;
     ChainLockVerifyFn     m_chainlock_verify; // unset => live ChainLocks never adopted (fail closed)
     IslockVerifyFn        m_islock_verify;    // unset => isdlocks never adopted (fail closed, G4 stays dormant)
+    VerifiedIslockFn      m_on_verified_islock;  // N2: verified adoption -> served-template conflict check
     DstxVerifyFn          m_dstx_verify;      // unset => DSTX-es never admitted (fail closed, W5-B stays dormant)
     // E2: independent DIP-0027 credit-pool accrual, advanced per ingested block
     // (on_block_connected) and re-anchored per accepted mnlistdiff. Verified
@@ -3512,6 +3600,7 @@ private:
     uint256  m_prev_hash;
     uint32_t m_bits_for_next{0};
     uint32_t m_mtp_at_tip{0};
+    bool     m_mtp_window_complete{true};
     uint8_t  m_address_version{0};
     uint8_t  m_address_p2sh_version{0};
     uint32_t m_curtime{0};
@@ -3531,6 +3620,7 @@ private:
     uint256  m_hdr_prev_hash;
     uint32_t m_hdr_bits_for_next{0};
     uint32_t m_hdr_mtp_at_tip{0};
+    bool     m_hdr_mtp_window_complete{true};
     uint8_t  m_hdr_address_version{0};
     uint8_t  m_hdr_address_p2sh_version{0};
     uint32_t m_hdr_curtime{0};

@@ -218,6 +218,17 @@ if (BUILD_TESTING AND GTest_FOUND)
     # tip is not a confirmation, a best-chain block confirms once 6 deep.
     # Same folding rule.
     #
+    # dashboard_found_block_test.cpp: one LTC find -> the same /recent_blocks
+    # row on the finder (ltc::dashboard::row_from_submit, fed by the stratum
+    # submit that minted the share) and on every peer (row_from_share, off the
+    # gossiped share): BIP34 block height (never the share absheight), the
+    # payout address (never raw pubkey-hash hex), the share's own hash (never
+    # the winner's parent). Field share of LTC 3211872. Same folding rule.
+    #
+    # found_block_wiring_test.cpp: source-structural guard that main_ltc.cpp's
+    # two LTC record sites use those builders and label the finder this_node.
+    # Same folding rule.
+    #
     # merged_found_record_test.cpp: a merged find on a stale job is recorded
     # as the block the share committed to (its hash and height from the
     # frozen snapshot), not the current work. Same folding rule.
@@ -243,6 +254,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # chain's own block size limit; one slow or throwing submit neither delays
     # nor aborts the others; the chain merkle tree height is capped. Same
     # folding rule.
+    #
+    # merged_donation_kat_test.cpp: the aux coinbase's donation output pays the
+    # single P2PKH key (c2pool/merged/merged_donation.hpp), the LTC providers
+    # give the split that script, an old combined P2SH entry is folded into the
+    # donation, the addresses follow from the bytes, and the LTC share donation
+    # is unchanged. Reads main_ltc.cpp through C2POOL_IMPL_DIR. Same folding
+    # rule.
     #
     # merged_rebuild_payouts_test.cpp: the merged work is always buildable: a
     # rebuild without payouts never commits to the parent's hash (keeps the
@@ -395,6 +413,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # caller's guard when it holds one), driven on a REAL ltc::NodeImpl against
     # a compute thread moving the best share. Same folding rule.
     #
+    # redistribute_split_test.cpp: --redistribute split (the default): a share
+    # of work the node cannot attribute pays the node owner with donation
+    # 32768/65535, and PPLNS gives the owner and the donation half of its
+    # weight each, on the parent (V36 decayed weights) and on DOGE (flat
+    # merged weights, the share's merged address), for V36 and 3601 shares.
+    # REAL ShareTracker. Same folding rule.
+    #
     # redistribute_script_type_test.cpp: a redistribution recipient taken from
     # an address share keeps the (hash, type) the share carries; a P2WSH / P2TR
     # / bare script is not a recipient (never its first bytes as P2PKH). Same
@@ -403,6 +428,50 @@ if (BUILD_TESTING AND GTest_FOUND)
     # solo_payouts_test.cpp: --solo pays each miner to its login's own script
     # (P2SH, P2WPKH, P2WSH, P2TR; never P2PKH of a script hash, never the zero
     # key) and the outputs add up to the subsidy. Same folding rule.
+    #
+    # head_score_block_solution_test.cpp: think() head selection as in
+    # p2pool-merged-v36 (data.py:1690-1696, 2933-2967): a head whose share
+    # solved an LTC block is punish -1, one share of work ahead of an
+    # equal-work sibling and level with a branch one share longer; a full tie
+    # goes to the larger hash; Phase 5 walks back only while punish > 0; a
+    # merged-only (DOGE) solution earns nothing. REAL ShareTracker::think().
+    # Same folding rule.
+    #
+    # node_fee_job_target_test.cpp: --fee pays the operator the fee. A node-fee
+    # job (decide_job_payout gave its payout to the operator) has its miner's
+    # share bits (the login's rate key -> job_desired_share_target ->
+    # the REAL ShareTracker::compute_share_target band clip), and over many
+    # seeded jobs the operator's expected PPLNS weight equals the jobs the fee
+    # drew (was ~0.64 of them; field 0.08% of the block for --fee 1). Same
+    # folding rule.
+    #
+    # local_share_block_hook_test.cpp: a locally minted share that solves a
+    # block reaches the found-block and merged-block hooks with the share
+    # readable. notify_local_share verifies under its own EXCLUSIVE lock and
+    # the hooks read through read_tracker(): a shared try-lock by the owning
+    # thread (undefined; glibc refuses it) made them bail. The startup block
+    # scan fires the same hooks under its own shared guard and now reads
+    # through it too. REAL NodeImpl, REAL minted and verified share. Same
+    # folding rule.
+    #
+    # think_best_change_notify_test.cpp + think_gate_test.cpp: every
+    # best-share change reaches m_on_best_share_changed once — one made by
+    # clean_tracker Step 1 (compared away by Step 4) included, re-advertised
+    # to the peers as after a think — and a
+    # run_think() skipped while a cycle holds the slot is served by one think
+    # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
+    # REAL NodeImpl with its compute thread and a test io_context, plus the
+    # slot protocol under thread contention. Same folding rule.
+    #
+    # ltc_stratum_merkle_fold_test.cpp: core compute_merkle_branches over the
+    # embedded template's m_hashes folds back to the txid merkle root
+    # [coinbase, tx1..txN], N = 0..9 and 33. Same folding rule.
+    #
+    # clean_drop_tails_test.cpp: clean_tracker's drop-tails step with a
+    # per-pass head-height cache (clean_drop_tails.hpp, X1 A3): master's loop
+    # verbatim against it over random forests, the safety net, the REAL
+    # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
+    # recorded store. Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -415,10 +484,12 @@ if (BUILD_TESTING AND GTest_FOUND)
         build_stops_test.cpp
         chain_topology_endpoints_kat_test.cpp
         chain_walk_window_test.cpp
+        clean_drop_tails_test.cpp
         cmpct_litecoind_vector_test.cpp
         cmpct_v3_mweb_state_test.cpp
         compact_block_merkle_test.cpp
         compact_block_mweb_relay_test.cpp
+        dashboard_found_block_test.cpp
         desired_request_pacer_test.cpp
         desired_version_tally_test.cpp
         doge_auxpow_witness_test.cpp
@@ -440,7 +511,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         f11_donation_invariance_test.cpp
         found_block_peer_txid_test.cpp
         found_block_verify_test.cpp
+        found_block_wiring_test.cpp
         head_retention_test.cpp
+        head_score_block_solution_test.cpp
         header_pow_always_test.cpp
         hogaddr_spend_guard_test.cpp
         ingest_bounds_test.cpp
@@ -449,9 +522,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         invalid_pow_score_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
+        local_share_block_hook_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
+        ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
         ltc_utxo_full_rerun_test.cpp
         ltc_utxo_lane_rerun_test.cpp
@@ -459,8 +534,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         merged_aux_hardening_test.cpp
+        merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
+        merged_payout_hash_memo_test.cpp
         merged_rebuild_payouts_test.cpp
         merged_refresh_request_test.cpp
         merged_weights_threads_test.cpp
@@ -470,12 +547,14 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_next_header_test.cpp
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
+        node_fee_job_target_test.cpp
         own_share_reject_marks_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
         redistribute_script_type_test.cpp
+        redistribute_split_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
         self_connection_ban_test.cpp
@@ -494,6 +573,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_mweb_ext_merge_test.cpp
         template_sigop_budget_test.cpp
         template_topology_spend_test.cpp
+        think_best_change_notify_test.cpp
+        think_gate_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
         version_switch_floor_test.cpp
@@ -515,6 +596,28 @@ if (BUILD_TESTING AND GTest_FOUND)
     include(GoogleTest)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     gtest_add_tests(share_test "" AUTO)
+
+    # ltc_walk_replay_test: differential replay of X1 stage A1 (get_chain's
+    # bounds check by has_depth) over a RECORDED LTC mainnet share chain, old
+    # and new code side by side, every output byte-compared: heights, lasts,
+    # chains, think(), PPLNS / merged payouts, and the drop-tails step.
+    # L1 runs the committed topology fixture (fixtures/); L2 the full store
+    # named by C2POOL_REPLAY_STORE_LTC (skipped when unset). Listed in
+    # build.yml's --target allowlists.
+    # merged_payout_hash_memo_replay_test.cpp: the compute_merged_payout_hash
+    # memo against the direct computation over the same fixture (L1) and the
+    # same recorded store (L2, $C2POOL_REPLAY_STORE_LTC).
+    add_executable(ltc_walk_replay_test
+        merged_payout_hash_memo_replay_test.cpp
+        walk_replay_test.cpp
+    )
+    target_link_libraries(ltc_walk_replay_test PRIVATE
+        GTest::gtest_main GTest::gtest
+        core ltc
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    target_compile_definitions(ltc_walk_replay_test PRIVATE
+        LTC_REPLAY_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ltc_sharechain_topology_mainnet_20261127.txt")
+    gtest_add_tests(ltc_walk_replay_test "" AUTO)
 endif()
 
 if (BUILD_TESTING)
