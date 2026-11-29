@@ -1776,7 +1776,9 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     }
 
     // #950 F1: remote cap. The peer already counts its standing set for us
-    // (m_remote_remembered_size); the bracket rides on top of it. Canonical
+    // (m_remote_remembered_size); the bracket rides on top of it. The standing
+    // set stays below MAX_STANDING_REMEMBERED_SIZE, so a bracket of up to
+    // STANDING_BRACKET_HEADROOM bytes always passes this check. Canonical
     // sendShares refuses the whole batch when the sum would pass the cap
     // (p2p.py:379-381, `>`), but its receiver raises at `>=` (p2p.py:488), so a
     // bracket landing EXACTLY on the cap is refused here too. Refused means
@@ -2022,7 +2024,9 @@ void NodeImpl::sync_standing_remembered(const peer_ptr& peer, bool bodies_only)
     // Then arrivals, in template order (p2p.py:260-263). Diffing against the
     // peer's standing set, not the previous template, is what retries an arrival
     // skipped earlier for lack of room. Canonical asserts the cap (:262); we skip
-    // the entry instead and keep going, so the peer never reaches it (:488).
+    // the entry instead and keep going, and stop STANDING_BRACKET_HEADROOM short
+    // of the cap, so the peer never reaches it (:488) and a send_shares bracket
+    // always has room on top.
     std::vector<uint256> by_hash;
     std::vector<coin::MutableTransaction> bodies;
     std::size_t skipped = 0;
@@ -2030,7 +2034,7 @@ void NodeImpl::sync_standing_remembered(const peer_ptr& peer, bool bodies_only)
         if (standing.count(h))
             continue;
         const std::size_t charge = remembered_tx_size(tx);
-        if (peer->m_remote_remembered_size + charge >= MAX_REMEMBERED_TXS_SIZE) {
+        if (peer->m_remote_remembered_size + charge >= MAX_STANDING_REMEMBERED_SIZE) {
             ++skipped;
             continue;
         }
@@ -2049,8 +2053,10 @@ void NodeImpl::sync_standing_remembered(const peer_ptr& peer, bool bodies_only)
         if (skip_log++ % 20 == 0)
             LOG_INFO << "[standing_remember] " << skipped << " template tx(s) not remembered to "
                      << peer->addr().to_string() << ": the peer's count ("
-                     << peer->m_remote_remembered_size << " B) would reach its "
-                     << MAX_REMEMBERED_TXS_SIZE << " B cap (p2p.py:488); retried next template";
+                     << peer->m_remote_remembered_size << " B) would reach the "
+                     << MAX_STANDING_REMEMBERED_SIZE << " B standing limit ("
+                     << MAX_REMEMBERED_TXS_SIZE << " B cap, p2p.py:488, minus "
+                     << STANDING_BRACKET_HEADROOM << " B bracket headroom); retried next template";
     }
 }
 
@@ -2058,16 +2064,17 @@ void NodeImpl::register_template_txs(const std::vector<coin::Transaction>& txs,
                                      const std::vector<uint256>& hashes)
 {
     // THREAD-CONFINEMENT (enforced, not assumed): every m_known_txs mutator in
-    // this lane must run OFF the compute thread — the two remember_tx ingests
+    // this lane runs ON the IO thread — the two remember_tx ingests
     // (protocol_actual.cpp:263 / protocol_legacy.cpp:299) are IO-thread by
     // construction, and so is this one (producer-job cache miss on the stratum
-    // path). advertise_known_txs() reads the map from the IO thread on exactly
-    // that basis. A compute-thread caller here would turn that read into a
-    // genuine data race, so trip loudly in debug builds rather than let it be
-    // discovered in production.
-    assert(!is_compute_thread() &&
-           "register_template_txs must not run on the compute thread — "
-           "m_known_txs is IO-thread-confined (see advertise_known_txs)");
+    // path, which shares the node's io_context). advertise_known_txs() reads the
+    // map from the IO thread on exactly that basis, and the standing-set sync
+    // below walks m_peers and writes to each peer. Any other caller (the compute
+    // thread, a worker pool) would turn those into data races, so trip loudly in
+    // debug builds rather than let it be discovered in production.
+    assert(is_io_thread() && !is_compute_thread() &&
+           "register_template_txs must run on the IO thread — "
+           "m_known_txs and m_peers are IO-thread-confined (see advertise_known_txs)");
 
     if (txs.size() != hashes.size()) {
         LOG_WARNING << "[register_template_txs] size mismatch txs=" << txs.size()

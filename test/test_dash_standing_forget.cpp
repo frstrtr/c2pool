@@ -129,18 +129,6 @@ TEST(DashStandingForget, ShareBroadcastDoesNotForgetStandingSeededTx)
 
     dash::NodeImpl node(&pair.ioc_node, &cfg);
 
-    // An OLDER template: its tx stays retained in m_known_txs (backable) but is
-    // no longer current once template 2 lands, so it is never standing.
-    const auto old = make_tx(0x52);
-    const uint256 h_old = txid(old);
-    node.register_template_txs({dash::coin::Transaction(old)}, {h_old});
-
-    // Template 2 is current when the peer connects: its tx becomes the standing
-    // seed.
-    const auto standing = make_tx(0x51);
-    const uint256 h_standing = txid(standing);
-    node.register_template_txs({dash::coin::Transaction(standing)}, {h_standing});
-
     auto peer = make_socket_peer(pair, stub);
     IoThread io(pair.ioc_node);
     // Stop the io thread on EVERY exit, including an ASSERT_* early return: the
@@ -151,6 +139,23 @@ TEST(DashStandingForget, ShareBroadcastDoesNotForgetStandingSeededTx)
         boost::asio::io_context& ioc;
         ~StopOnExit() { io.stop(ioc); }
     } stop_on_exit{io, pair.ioc_node};
+
+    // Templates are registered on the io thread, where register_template_txs
+    // asserts it runs (it is IO-thread-confined).
+    // An OLDER template: its tx stays retained in m_known_txs (backable) but is
+    // no longer current once template 2 lands, so it is never standing.
+    const auto old = make_tx(0x52);
+    const uint256 h_old = txid(old);
+    run_on_io(pair.ioc_node,
+              [&] { node.register_template_txs({dash::coin::Transaction(old)}, {h_old}); });
+
+    // Template 2 is current when the peer connects: its tx becomes the standing
+    // seed.
+    const auto standing = make_tx(0x51);
+    const uint256 h_standing = txid(standing);
+    run_on_io(pair.ioc_node, [&] {
+        node.register_template_txs({dash::coin::Transaction(standing)}, {h_standing});
+    });
 
     const auto type = node.handle_version(
         make_version(0x950F'0A6E'7000'0001ull, "c2pool-dash-standing-forget-kat"), peer);

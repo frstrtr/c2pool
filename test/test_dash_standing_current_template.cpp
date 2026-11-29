@@ -72,6 +72,11 @@ using namespace std::chrono_literals;
 using MTx = dash::coin::MutableTransaction;
 
 constexpr std::size_t kCap = 2500000;   // canonical max_remembered_txs_size, p2p.py:30
+// The room the standing set leaves under kCap for send_shares brackets
+// (NodeImpl::STANDING_BRACKET_HEADROOM): standing arrivals stop strictly below
+// kLimit, so a bracket of up to kHeadroom bytes always fits on top.
+constexpr std::size_t kHeadroom = 100000;
+constexpr std::size_t kLimit = kCap - kHeadroom;
 
 // ── txs ─────────────────────────────────────────────────────────────────────
 MTx make_tx(std::uint32_t salt, std::size_t script_len = 0)
@@ -394,7 +399,8 @@ struct Rig
             t.emplace_back(x);
             h.push_back(txid(x));
         }
-        n().register_template_txs(t, h);
+        // On the io thread: register_template_txs asserts it runs there.
+        run_on_io(pair.ioc_node, [&] { n().register_template_txs(t, h); });
     }
 
     bool handshake(std::uint64_t nonce)
@@ -544,29 +550,32 @@ TEST(DashStandingCurrentTemplate, HandshakeSeedIsCurrentTemplateOnly)
 }
 
 // (c1) Remote-size cap on the send_shares bracket (canonical sendShares
-// p2p.py:379-382 refuses the whole batch). Seed the peer to 2 490 000 of
-// 2 500 000, then: a bracket that would overshoot is refused; one that would land
-// EXACTLY on the cap is refused too (receiver `>=`, p2p.py:488 — canonical's
-// sender `>` at :380 would send it and be disconnected); one that fits goes out
-// with its full bracket and the peer never reaches the cap.
+// p2p.py:379-382 refuses the whole batch). Seed the peer to 2 390 000 of
+// 2 500 000 (just under the 2 400 000 standing limit), then: a bracket that
+// would overshoot the cap is refused; one that would land EXACTLY on the cap is
+// refused too (receiver `>=`, p2p.py:488 — canonical's sender `>` at :380 would
+// send it and be disconnected); one that fits goes out with its full bracket and
+// the peer never reaches the cap.
 TEST(DashStandingCurrentTemplate, BracketThatWouldReachPeerCapIsRefused)
 {
     Rig rig("dash-950f1-cap-bracket-kat");
 
     std::vector<MTx> fillers;
-    for (std::uint32_t i = 0; i < 24; ++i)
+    for (std::uint32_t i = 0; i < 23; ++i)
         fillers.push_back(make_tx_charged(0xF000 + i, 100000));
-    fillers.push_back(make_tx_charged(0xF0FF, 90000));   // seed total 2 490 000
-    const MTx over = make_tx_charged(0x0B16, 20000);     // 2 510 000 > cap
-    const MTx edge = make_tx_charged(0x0ED6, 10000);     // 2 500 000 == cap
-    const MTx fits = make_tx_charged(0x0F17, 5000);      // 2 495 000 < cap
+    fillers.push_back(make_tx_charged(0xF0FF, 90000));   // seed total 2 390 000
+    const MTx over = make_tx_charged(0x0B16, 120000);    // 2 510 000 > cap
+    const MTx edge = make_tx_charged(0x0ED6, 110000);    // 2 500 000 == cap
+    const MTx fits = make_tx_charged(0x0F17, 105000);    // 2 495 000 < cap
+    constexpr std::size_t kSeed = kCap - 110000;
 
     rig.reg(fillers);
     ASSERT_TRUE(rig.handshake(0x950F'1C00'0000'0001ull));
     const auto hs = rig.step();
     ASSERT_EQ(frames_of(hs, "remember_tx").size(), 1u);
     EXPECT_EQ(ids(decode_remember(*frames_of(hs, "remember_tx")[0]).txs), ids(fillers));
-    ASSERT_EQ(rig.far.size, kCap - 10000) << "fixture: seed must leave exactly 10 000 B of room";
+    ASSERT_EQ(rig.far.size, kSeed) << "fixture: seed must leave exactly 110 000 B of room";
+    ASSERT_LT(rig.far.size, kLimit) << "fixture: the seed is under the standing limit";
 
     // The template flaps to another set and back, so over/edge/fits end up in
     // the retained window (backable) but NOT current, and the peer again holds
@@ -576,11 +585,11 @@ TEST(DashStandingCurrentTemplate, BracketThatWouldReachPeerCapIsRefused)
     rig.reg(fillers);
     rig.step();
     EXPECT_TRUE(standing_is(*rig.peer, ids(fillers)));
-    ASSERT_EQ(rig.far.size, kCap - 10000) << "fixture: back to exactly 10 000 B of room";
+    ASSERT_EQ(rig.far.size, kSeed) << "fixture: back to exactly 110 000 B of room";
     const auto tracked0 = tracked_remote_size(*rig.peer);
     EXPECT_TRUE(tracked0.has_value()) << "#950 F1: no per-peer remote remembered-size accounting";
     if (tracked0)
-        EXPECT_EQ(*tracked0, kCap - 10000);
+        EXPECT_EQ(*tracked0, kSeed);
 
     const uint256 s_over = rig.add_share(0x950F1C01u, {txid(over)});
     const uint256 s_edge = rig.add_share(0x950F1C02u, {txid(edge)});
@@ -612,34 +621,35 @@ TEST(DashStandingCurrentTemplate, BracketThatWouldReachPeerCapIsRefused)
     EXPECT_TRUE(rig.far.violations.empty()) << "canonical receiver:" << rig.far.report();
     EXPECT_LT(rig.far.peak, kCap) << "the peer must never reach its cap";
     EXPECT_EQ(rig.far.peak, kCap - 5000);
-    EXPECT_EQ(rig.far.size, kCap - 10000) << "bracket fully forgotten again";
+    EXPECT_EQ(rig.far.size, kSeed) << "bracket fully forgotten again";
     const auto tracked = tracked_remote_size(*rig.peer);
     ASSERT_TRUE(tracked.has_value());
-    EXPECT_EQ(*tracked, kCap - 10000);
+    EXPECT_EQ(*tracked, kSeed);
     EXPECT_LT(*tracked, kCap);
 }
 
-// (c2) An arrival that does not fit under the cap is SKIPPED — kept out of the
-// standing set, so a later transition never forgets it (forgetting a hash the
-// peer does not hold is a KeyError, p2p.py:495). Canonical asserts instead
-// (p2p.py:262); that is the documented divergence. Skip-and-continue: a smaller
-// arrival behind it in template order still fits. A skipped tx is retried at the
-// next transition once room frees up.
+// (c2) An arrival that does not fit under the standing limit (the cap minus the
+// bracket headroom) is SKIPPED — kept out of the standing set, so a later
+// transition never forgets it (forgetting a hash the peer does not hold is a
+// KeyError, p2p.py:495). Canonical asserts instead (p2p.py:262); that is the
+// documented divergence. Skip-and-continue: a smaller arrival behind it in
+// template order still fits. A skipped tx is retried at the next transition
+// once room frees up.
 TEST(DashStandingCurrentTemplate, ArrivalOverCapIsSkippedAndNeverForgotten)
 {
     Rig rig("dash-950f1-cap-arrival-kat");
 
     std::vector<MTx> fillers;
-    for (std::uint32_t i = 0; i < 24; ++i)
+    for (std::uint32_t i = 0; i < 23; ++i)
         fillers.push_back(make_tx_charged(0xE000 + i, 100000));
-    fillers.push_back(make_tx_charged(0xE0FF, 90000));   // 2 490 000
+    fillers.push_back(make_tx_charged(0xE0FF, 90000));   // 2 390 000
     const MTx huge = make_tx_charged(0x4A6E, 20000);
     const MTx small = make_tx_charged(0x5A11, 5000);
 
     rig.reg(fillers);
     ASSERT_TRUE(rig.handshake(0x950F'1D00'0000'0001ull));
     rig.step();
-    ASSERT_EQ(rig.far.size, kCap - 10000) << "fixture: 10 000 B of room";
+    ASSERT_EQ(rig.far.size, kLimit - 10000) << "fixture: 10 000 B of room under the standing limit";
 
     auto t2 = fillers;
     t2.push_back(huge);    // first in template order, does not fit
@@ -655,7 +665,7 @@ TEST(DashStandingCurrentTemplate, ArrivalOverCapIsSkippedAndNeverForgotten)
     EXPECT_FALSE(rig.peer->m_standing_remembered.count(txid(huge)))
         << "a skipped arrival must stay OUT of the standing set";
     EXPECT_TRUE(rig.peer->m_standing_remembered.count(txid(small)));
-    EXPECT_LT(rig.far.peak, kCap);
+    EXPECT_LT(rig.far.peak, kLimit);
 
     rig.reg(fillers);   // huge and small both leave
     const auto f3 = rig.step();
@@ -676,7 +686,7 @@ TEST(DashStandingCurrentTemplate, ArrivalOverCapIsSkippedAndNeverForgotten)
     EXPECT_EQ(ids(decode_remember(*frames_of(f4, "remember_tx")[0]).txs), ids({huge}));
 
     EXPECT_TRUE(rig.far.violations.empty()) << "canonical receiver:" << rig.far.report();
-    EXPECT_LT(rig.far.peak, kCap);
+    EXPECT_LT(rig.far.peak, kLimit);
     const auto tracked = tracked_remote_size(*rig.peer);
     ASSERT_TRUE(tracked.has_value()) << "#950 F1: no per-peer remote remembered-size accounting";
     EXPECT_EQ(*tracked, rig.far.size);
@@ -749,5 +759,66 @@ TEST(DashStandingCurrentTemplate, BracketNeverForgetsStandingAcrossTemplateChang
     EXPECT_EQ(rig.far.holds(), ids({b, x})) << "after both sends the peer holds the standing set only";
     const auto tracked = tracked_remote_size(*rig.peer);
     ASSERT_TRUE(tracked.has_value()) << "#950 F1: no per-peer remote remembered-size accounting";
+    EXPECT_EQ(*tracked, rig.far.size);
+}
+
+// (e) Bracket headroom on a FULL template. A template whose txs add up past the
+// peer's cap fills the standing set only to just under the standing limit
+// (kCap - kHeadroom), not to just under the cap, so a share minted on that
+// template whose bracket carries a template tx the standing set had no room for
+// still reaches the peer. Were the standing set filled to just under the cap,
+// every bracket to this peer would be refused until the template changed.
+TEST(DashStandingCurrentTemplate, FullTemplateLeavesRoomForBracket)
+{
+    Rig rig("dash-950f1-headroom-kat");
+
+    // Template order: 23 x 100 000 + 99 999 (standing total kLimit - 1, the most
+    // the standing set may hold); then 9 x 10 000, which would still fit under
+    // the cap but not under the standing limit; then one tx of exactly kHeadroom
+    // bytes, which fits under neither. Total 2 589 999 > kCap.
+    std::vector<MTx> standing;
+    for (std::uint32_t i = 0; i < 23; ++i)
+        standing.push_back(make_tx_charged(0xD000 + i, 100000));
+    standing.push_back(make_tx_charged(0xD0FF, 99999));
+    std::vector<MTx> full = standing;
+    for (std::uint32_t i = 0; i < 9; ++i)
+        full.push_back(make_tx_charged(0xD100 + i, 10000));
+    const MTx late = make_tx_charged(0xD1FF, kHeadroom);
+    full.push_back(late);
+
+    rig.reg(full);
+    ASSERT_TRUE(rig.handshake(0x950F'1F00'0000'0001ull));
+    const auto hs = rig.step();
+    ASSERT_EQ(frames_of(hs, "remember_tx").size(), 1u) << "handshake must emit ONE standing seed";
+    EXPECT_EQ(ids(decode_remember(*frames_of(hs, "remember_tx")[0]).txs), ids(standing))
+        << "#950 F1: the standing seed must stop at the standing limit (cap - bracket "
+           "headroom), not just under the cap";
+    EXPECT_EQ(rig.far.size, kLimit - 1) << "fixture: the standing set is full";
+    EXPECT_GT(kCap - rig.far.size, kHeadroom)
+        << "#950 F1: a full standing set must leave more than " << kHeadroom
+        << " B under the cap for brackets, left " << (kCap - rig.far.size) << " B";
+    EXPECT_TRUE(standing_is(*rig.peer, ids(standing)));
+
+    // A new share on this template: one ref is standing (stays out of the
+    // bracket), the other is the tx the standing set had no room for.
+    const uint256 s = rig.add_share(0x950F1F01u, {txid(standing[0]), txid(late)});
+    EXPECT_EQ(rig.n().send_shares(rig.peer, {s}), std::vector<uint256>{s})
+        << "#950 F1: a share whose bracket fits the headroom must still reach a peer "
+           "whose standing set is full";
+    const auto f = rig.step();
+    ASSERT_EQ(frames_of(f, "remember_tx").size(), 1u) << "the bracket must go out";
+    ASSERT_EQ(frames_of(f, "forget_tx").size(), 1u) << "the bracket must be closed";
+    EXPECT_NE(index_of(f, "shares"), -1) << "the share must go out";
+    const auto rem = decode_remember(*frames_of(f, "remember_tx")[0]);
+    EXPECT_TRUE(rem.hashes.empty());
+    EXPECT_EQ(ids(rem.txs), ids({late})) << "the bracket carries only the non-standing ref";
+    EXPECT_EQ(decode_forget(*frames_of(f, "forget_tx")[0]), std::vector<uint256>{txid(late)});
+
+    EXPECT_TRUE(rig.far.violations.empty()) << "canonical receiver:" << rig.far.report();
+    EXPECT_EQ(rig.far.peak, kCap - 1)
+        << "a kHeadroom-byte bracket on a full standing set peaks just under the cap";
+    EXPECT_EQ(rig.far.size, kLimit - 1) << "bracket fully forgotten again";
+    const auto tracked = tracked_remote_size(*rig.peer);
+    ASSERT_TRUE(tracked.has_value());
     EXPECT_EQ(*tracked, rig.far.size);
 }

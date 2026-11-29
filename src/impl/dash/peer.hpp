@@ -58,8 +58,9 @@ struct Peer
     // #950 F1: what this peer counts in its remembered_txs_size for us
     // (canonical remote_remembered_txs_size, p2p.py:78) = the sum of the
     // standing charges above. The peer raises at >= 2 500 000 (p2p.py:30/:488),
-    // so a standing arrival or a send_shares bracket is admitted only while the
-    // total stays STRICTLY below that cap.
+    // so a send_shares bracket is admitted only while the total stays STRICTLY
+    // below that cap, and a standing arrival only while it stays strictly below
+    // the cap minus the bracket headroom (NodeImpl::MAX_STANDING_REMEMBERED_SIZE).
     std::size_t m_remote_remembered_size{0};
 
     // Send side of the tx-pool advertisement: our reconstruction of what this

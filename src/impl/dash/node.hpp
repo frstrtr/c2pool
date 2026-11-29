@@ -444,6 +444,17 @@ protected:
     // disconnects if an inbound remember_tx pushes its remembered_txs_size
     // over this (p2p.py:488), so the standing-remember seed stays under it.
     static constexpr std::size_t MAX_REMEMBERED_TXS_SIZE = 2500000;
+    // #950 F1: room the standing set always leaves under that cap for the
+    // send_shares bracket. A standing arrival is admitted only while the
+    // peer's count stays strictly below MAX_STANDING_REMEMBERED_SIZE, so any
+    // bracket of up to STANDING_BRACKET_HEADROOM bytes still fits on top of a
+    // full standing set (count + bracket < MAX_REMEMBERED_TXS_SIZE). Without
+    // it a template that fills the standing set to just under the cap refuses
+    // every bracket to that peer until the template changes.
+    static constexpr std::size_t STANDING_BRACKET_HEADROOM = 100000;
+    static constexpr std::size_t MAX_STANDING_REMEMBERED_SIZE =
+        MAX_REMEMBERED_TXS_SIZE - STANDING_BRACKET_HEADROOM;
+    static_assert(STANDING_BRACKET_HEADROOM < MAX_REMEMBERED_TXS_SIZE);
     std::deque<std::set<uint256>> m_recent_template_tx_sets;
     // #950 F1: the CURRENT template's txs in template order (canonical
     // mining_txs_var) and its tx-hash set (the template's identity). Every
@@ -1700,8 +1711,9 @@ public:
 
     /// #950: seed a freshly-connected peer's STANDING remembered set with the
     /// CURRENT template, all as bodies (canonical p2p.py:267-269), each entry
-    /// admitted only while the peer's count stays below MAX_REMEMBERED_TXS_SIZE
-    /// (p2p.py:30/:488). IO-THREAD ONLY (handle_version handler). Defined in
+    /// admitted only while the peer's count stays below
+    /// MAX_STANDING_REMEMBERED_SIZE, the cap (p2p.py:30/:488) minus the bracket
+    /// headroom. IO-THREAD ONLY (handle_version handler). Defined in
     /// node.cpp because it serializes tx bytes (pack / TX_WITH_WITNESS) to
     /// size the per-peer cap.
     void send_standing_remember(const peer_ptr& peer);
@@ -1709,10 +1721,11 @@ public:
     /// #950 F1: bring one peer's standing set to the current template —
     /// forget_tx the hashes that left, then remember_tx the arrivals (by hash
     /// when the peer advertised the tx and !bodies_only, else as a body),
-    /// skipping any arrival that would take the peer's count to or past the
-    /// cap (canonical p2p.py:254-264; it asserts at :262 where we skip). A
-    /// skipped tx stays out of the standing set, so it is never forgotten, and
-    /// is retried at the next transition. IO-THREAD ONLY.
+    /// skipping any arrival that would take the peer's count to or past
+    /// MAX_STANDING_REMEMBERED_SIZE (canonical p2p.py:254-264; it asserts the
+    /// full cap at :262 where we skip). A skipped tx stays out of the standing
+    /// set, so it is never forgotten, and is retried at the next transition.
+    /// IO-THREAD ONLY.
     void sync_standing_remembered(const peer_ptr& peer, bool bodies_only);
 
     /// Broadcast a new best-block notification to every connected pool peer.
@@ -1839,6 +1852,13 @@ public:
     /// True if the calling thread is the compute thread (m_think_pool).
     bool is_compute_thread() const {
         return std::this_thread::get_id() == m_compute_thread_id.load(std::memory_order_relaxed);
+    }
+
+    /// True if the calling thread is running m_context (the IO thread). A node
+    /// built without an io_context (the rig-free ctor) has no IO thread, so
+    /// there every caller counts as it.
+    bool is_io_thread() const {
+        return !m_context || m_context->get_executor().running_in_this_thread();
     }
 
     /// Preferred tracker accessor for IO-thread callbacks. On the IO thread it
