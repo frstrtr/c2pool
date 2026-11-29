@@ -1283,7 +1283,9 @@ TEST(DgbMintRoundTrip, JobsOnOneTemplateShareItsBody)
 // difficulty_to_target(N)) is the job's desired share target in place of the
 // per-login 1.67% cap (get_work runs the cap only when no "/N" is given), and
 // compute_share_target clips it into [pool/30, pool] like any desired target.
-// An N python's difficulty_to_target raises on sets none: the cap applies.
+// An N python's difficulty_to_target raises on sets none: the cap applies;
+// "/0" and "/inf" get the cap too (a node-local difference, see
+// job_desired_share_target).
 TEST(DgbMintRoundTrip, ALoginShareDifficultyReplacesTheCapInsideTheBand)
 {
     RtRig rig;
@@ -1320,7 +1322,10 @@ TEST(DgbMintRoundTrip, ALoginShareDifficultyReplacesTheCapInsideTheBand)
     const auto floor30 = rig.chain.tracker.compute_share_target(rig.chain.tip, rig.last_inputs->frozen_timestamp,
                                                                 uint256(), 36);
     EXPECT_EQ(job_bits(1e30).first, floor30.bits);
-    // No target from N: the cap.
+    // No target from N: the cap. -5 and 1e-300 as python (it raises); 0 is
+    // a deliberate node-local difference (python takes 2**256-1, the pool
+    // target after the clip; the shared core parser refuses "/0" and
+    // "/inf" before the job is built).
     for (double bad : {0.0, -5.0, 1e-300})
         EXPECT_EQ(job_bits(bad).first, capped.first) << bad;
 
