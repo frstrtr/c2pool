@@ -15,6 +15,7 @@
 #include <set>
 #include <map>
 #include <unordered_map>
+#include <vector>
 #include <array>
 #include <iomanip>
 #include <sstream>
@@ -33,12 +34,15 @@
 #include <core/hashrate_ring.hpp>
 #include <core/featured_node.hpp>
 #include <core/stratum_types.hpp>
+#include <core/stratum_http.hpp>
+#include <core/stratum_tls.hpp>
 #include <core/hashing_elsewhere.hpp>
 #include <core/stratum_work_source.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 #include <c2pool/hashrate/tracker.hpp>
 #include <core/address_utils.hpp>
 #include <core/found_block_submit.hpp>
+#include <core/found_block_import.hpp>
 #include <core/graph_history.hpp>
 #include <core/pool_luck.hpp>
 #include <core/template_refresh.hpp>
@@ -66,16 +70,63 @@ using tcp = net::ip::tcp;
 class MiningInterface;
 class StratumServer;
 
+/// How an HttpSession serves its connection. The default is the web port.
+struct HttpSessionOptions {
+    /// The connection came in on the stratum port (core/stratum_http.hpp):
+    /// - GET and HEAD only; any other method 405 (Allow: GET, HEAD);
+    /// - no request is direct local, whatever the peer address: the local-only
+    ///   and loopback-only routes answer it as a remote client (403);
+    /// - /sharechain/stream: 405 with an empty Allow, never handed off;
+    /// - one response per connection; a body of at most kStratumPortBodyLimit
+    ///   bytes.
+    bool stratum_port = false;
+    /// The response write is closed at write start + write_timeout, whatever
+    /// it has sent: a whole-write bound counted from the write start stored
+    /// once per response, not a progress window. One term of the write
+    /// deadline's min(). 0: no term. On the stratum port
+    /// WebServer::adopt_stratum_http sets it to the web idle timeout, and to
+    /// 30 s when that is 0.
+    std::chrono::milliseconds write_timeout{0};
+    /// When the request started (the stratum hand-off): the read deadlines
+    /// count from here. {}: from run().
+    std::chrono::steady_clock::time_point started{};
+    /// The owner's end of the whole exchange (the stratum handshake deadline),
+    /// fixed at construction. Every expiry the session arms, reading or
+    /// writing, is min(that expiry, deadline); a session that runs at or
+    /// after it closes without reading. nullopt: none.
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    /// With `deadline`, on the stratum port: at the deadline a timer on the
+    /// stratum io_context shuts the connection down (both directions); the
+    /// session marks it closed before it closes the socket, and the slot is
+    /// released when it does.
+    std::shared_ptr<StratumHttpDeadlineShutdown> deadline_shutdown;
+    /// Called once per response with the method, the target without its
+    /// query string, and the status.
+    std::function<void(const std::string& method, const std::string& target, unsigned status)> on_response;
+    /// Called instead of the per-error warning with where and why the request
+    /// failed.
+    std::function<void(const std::string& what)> on_error;
+};
+
 /// HTTP Session handler for incoming connections
 class HttpSession : public std::enable_shared_from_this<HttpSession>
 {
-    // The session's place under WebServer's HTTP cap: declared first, so it
-    // is released after the socket is closed.
+    // The slot the session holds: on the web port its place under WebServer's
+    // HTTP cap, on the stratum port its place under the stratum caps
+    // (StratumServer::acquire_http_slot). Declared first: released after the
+    // socket is closed, when the session ends.
     std::shared_ptr<void> slot_;
     tcp::socket socket_;
     beast::flat_buffer buffer_;
     http::request<http::string_body> request_;
     std::shared_ptr<MiningInterface> mining_interface_;
+    HttpSessionOptions opts_;
+    bool head_request_{false};   // HEAD: the GET response's header, no body
+    // Writing the response: closed at the expiry arm_write_deadline() sets.
+    // write_started_: set once per response, by begin_write().
+    net::steady_timer write_deadline_;
+    std::chrono::steady_clock::time_point write_started_{};
+    bool writing_{false};
     // Reading the request: the parser (beast's default limits, as
     // http::async_read: an 8 KB head, a 1 MB body) and its deadlines. The
     // connection is closed when no byte arrives for idle_timeout_, or when
@@ -92,21 +143,52 @@ class HttpSession : public std::enable_shared_from_this<HttpSession>
 public:
     static constexpr std::chrono::milliseconds kIdleTimeout{30000};
     static constexpr std::chrono::milliseconds kRequestTimeout{120000};
+    /// Request body bound on the stratum port.
+    static constexpr std::uint64_t kStratumPortBodyLimit = 4096;
 
     explicit HttpSession(tcp::socket socket, std::shared_ptr<MiningInterface> mining_interface,
                          std::shared_ptr<void> slot = {},
                          std::chrono::milliseconds idle_timeout = kIdleTimeout,
-                         std::chrono::milliseconds request_timeout = kRequestTimeout);
-    void run();
+                         std::chrono::milliseconds request_timeout = kRequestTimeout,
+                         HttpSessionOptions options = {});
+    ~HttpSession();
+    HttpSession(const HttpSession&) = delete;
+    HttpSession& operator=(const HttpSession&) = delete;
+    /// Serve one request. `initial`: bytes already read from the socket (the
+    /// stratum port's sniff), parsed before anything more is read.
+    void run(std::string initial = {});
+    /// Close the connection and release its slot now. Called only once the
+    /// HTTP thread has been joined.
+    void abandon();
 
 private:
     void read_request();
+    // Feed buffer_ to the parser; then answer, read more, or end on an error.
+    void on_bytes(std::size_t bytes_transferred);
     void arm_deadline();
     void end_reading();
+    // `at`, or opts_.deadline when that is earlier.
+    std::chrono::steady_clock::time_point no_later_than_owner(
+        std::chrono::steady_clock::time_point at) const;
+    // Stores the write start, then arms the write deadline. Once per response.
+    void begin_write();
+    // The write deadline: min(opts_.deadline, write_started_ +
+    // opts_.write_timeout), each term when set; none when neither is. Every
+    // call gives the same expiry.
+    void arm_write_deadline();
+    void end_writing();
+    // Mark the connection closed (opts_.deadline_shutdown), then shut down and
+    // close the socket.
+    void close_socket();
     void process_request();
+    // The status line and headers every response carries (server, content
+    // type, CORS when configured, security headers).
+    http::response<http::string_body> base_response(http::status status) const;
     void send_response(http::response<http::string_body> response);
     void handle_error(beast::error_code ec, char const* what);
     bool is_direct_local() const;
+    // Test access (core_test).
+    friend struct HttpSessionTestAccess;
 };
 
 /// True when an HTTP request came straight from this host: the peer address
@@ -319,6 +401,7 @@ public:
     nlohmann::json rest_miner_stats(const std::string& address);  // /miner_stats/<addr> — detailed per-miner stats
     nlohmann::json rest_best_share();               // /best_share — node-wide best share (BitAxe style)
     nlohmann::json rest_miner_payouts(const std::string& address); // /miner_payouts/<addr> — payout history per miner
+    nlohmann::json rest_merged_miner_payouts(const std::string& address); // /merged_miner_payouts/<addr> — merged (aux) blocks per miner
     nlohmann::json rest_version_signaling(const nlohmann::json* cached_sc = nullptr); // /version_signaling — V36 version tracking
     nlohmann::json rest_v36_status();                // /v36_status — V36 diagnostic
     nlohmann::json rest_patron_sendmany(const std::string& total); // /patron_sendmany/<total> — sendmany text
@@ -443,13 +526,20 @@ public:
 
     // Fully self-contained difficulty calculation: all template data passed in.
     // Does NOT acquire m_work_mutex — safe to call from any thread.
+    // pow_out (optional): receives the 80-byte header hashed and its scrypt
+    // digest (not valid when the header could not be built).
     static double calculate_share_difficulty(
         const std::string& coinb1, const std::string& coinb2,
         const std::string& extranonce1, const std::string& extranonce2,
         const std::string& ntime, const std::string& nonce,
         uint32_t version, const std::string& prevhash_hex,
         const std::string& nbits_hex,
-        const std::vector<std::string>& merkle_branches);
+        const std::vector<std::string>& merkle_branches,
+        core::stratum::SharePow* pow_out = nullptr);
+
+    /// Scrypt computations over a block header in this file's code, since
+    /// process start: the KAT seam that counts the submit path's hashes.
+    static uint64_t header_scrypt_count();
 
     /// IWorkSource virtual override: LTC uses scrypt, so delegate to the
     /// existing scrypt-based static `calculate_share_difficulty` directly.
@@ -465,6 +555,22 @@ public:
         return calculate_share_difficulty(coinb1, coinb2, extranonce1, extranonce2,
                                           ntime, nonce, version, prevhash_hex,
                                           nbits_hex, merkle_branches);
+    }
+
+    /// The same, handing back the header and its scrypt digest, which the
+    /// stratum session passes to mining_submit (JobSnapshot::gate_pow).
+    double compute_share_difficulty_pow(
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches,
+        core::stratum::SharePow& pow) const override
+    {
+        return calculate_share_difficulty(coinb1, coinb2, extranonce1, extranonce2,
+                                          ntime, nonce, version, prevhash_hex,
+                                          nbits_hex, merkle_branches, &pow);
     }
 
     // Hook: returns the best share hash from the share tracker (for prev_hash wiring)
@@ -507,7 +613,13 @@ public:
         bool segwit_active, const std::string& witness_commitment_hex,
         const uint256& witness_root,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-        const std::vector<uint256>& merkle_branches)>;
+        const std::vector<uint256>& merkle_branches,
+        // The job's share donation (decide_job_payout: a split job); none:
+        // the node's own. The ref_hash commits to the one the share carries.
+        const std::optional<uint16_t>& share_donation,
+        // The login's "/N" (IWorkSource::build_connection_coinbase_for
+        // desired_share_difficulty); none: no "/N".
+        const std::optional<double>& desired_share_difficulty)>;
     void set_ref_hash_fn(ref_hash_fn_t fn) { m_ref_hash_fn = std::move(fn); }
 
     // Atomically snapshot work-related fields under m_work_mutex.
@@ -529,13 +641,17 @@ public:
         const std::vector<unsigned char>& payout_script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const override;
     // The same for the stratum connection whose login key is `login_key`:
-    // the share target is sized by the local rate of `login_key`.
+    // the share target is sized by the local rate of `login_key`, or by the
+    // login's "/N" (`desired_share_difficulty`), and the shares carry
+    // `share_donation` (decide_job_payout's; none: the node's).
     CoinbaseResult build_connection_coinbase_for(
         const core::stratum::PayoutKey& login_key,
         const uint256& prev_share_hash,
         const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
-        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const override;
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        const std::optional<uint16_t>& share_donation = std::nullopt,
+        const std::optional<double>& desired_share_difficulty = std::nullopt) const override;
 
     // Hook: called by mining_submit() pool path to create a share in the tracker.
     // All block template data needed by create_local_share() is passed through.
@@ -579,6 +695,11 @@ public:
         // AutoRatchet share version (V35 or V36) — determined at template time
         int64_t  share_version{36};
         uint64_t desired_version{36};
+
+        // The share's donation when its job set one (decide_job_payout: a
+        // split job, core::kSplitShareDonation); none: the node's own
+        // (--give-author). The ref_hash of the job committed to it.
+        std::optional<uint16_t> share_donation;
     };
     /// Returns the hash of the share it minted, or a null hash when none was
     /// (#946: an own-find DOGE row names the share its submit produced).
@@ -835,6 +956,25 @@ public:
         std::lock_guard<std::mutex> l(m_redistribute_mu);
         m_redistribute_fn = std::move(fn);
     }
+    // --redistribute split: work the node cannot attribute to a payout
+    // address (no usable login address, a payout a share cannot carry, the
+    // job built before the login) pays the node owner and the donation half
+    // and half. decide_job_payout gives such a job the owner's `script`
+    // (P2PKH / P2SH / P2WPKH) with core::kSplitShareDonation as its shares'
+    // donation, and, for every merged chain the job names no address for,
+    // the owner's script there (`merged_scripts` by chain id, else the
+    // owner's key converted: P2PKH and P2WPKH as P2PKH; a P2SH owner's key
+    // is not converted, that chain's half goes to `merged_donation_script`).
+    // It replaces set_redistribute_fn for those jobs. An empty or unusable
+    // `script`, or a P2SH one without a merged donation script, turns it off
+    // (returns false).
+    bool set_split_owner(const std::vector<unsigned char>& script,
+                         std::map<uint32_t, std::vector<unsigned char>> merged_scripts,
+                         std::vector<unsigned char> merged_donation_script);
+    bool has_split_owner() const {
+        std::lock_guard<std::mutex> l(m_redistribute_mu);
+        return !m_split_owner_script.empty();
+    }
     // Donation script used by get_expected_payouts (p2pool protocol)
     void set_donation_script(const std::vector<unsigned char>& script) {
         m_donation_script = script;
@@ -989,6 +1129,7 @@ public:
     // refresh_work() path can push the current distribution here so
     // /current_payouts reflects the live sharechain.
     void set_cached_pplns_outputs(std::vector<std::pair<std::string, uint64_t>> v) {
+        note_pplns_payees(v);
         std::lock_guard<std::mutex> lock(m_work_mutex);
         m_cached_pplns_outputs = std::move(v);
     }
@@ -1230,6 +1371,25 @@ public:
         // false: its difficulty is unknown until the aux header chain names
         // it. Persisted (fblk extension byte). Meaningless on a parent row.
         bool aux_difficulty_known{false};
+        // The row came from an import of another node's history
+        // (import_found_blocks), not from this node's own observation of
+        // the block: served as provenance "imported", found_locally false.
+        // A later record of the block by this node clears it. Persisted (fblk
+        // extension byte).
+        bool imported{false};
+        // Another node's measured effort of the round that ends in this block
+        // (import_found_blocks: the source row's effort / history_coverage /
+        // prev_block_hash; taken only where it was integrated, the source was
+        // watching when the block was found, it is plausibly the pool's, and
+        // it covered more of the same round than this node's own history
+        // did). An INPUT, kept when the node later records the block itself:
+        // luck uses it while it still covers more of the round than this
+        // node's own integral and the round still runs from
+        // imported_prev_hash (core::luck::imported_effort_wins). 0 = none.
+        // Persisted (fblk extension tail, behind an extension-byte bit).
+        double      imported_effort{0};
+        double      imported_coverage{0};   // the source's history_coverage, (0, 1]
+        std::string imported_prev_hash;     // the block the source timed the round from
         // ── Luck (core/pool_luck.hpp). DERIVED, never persisted: recomputed
         // from the inputs above and the pool rate history on every insert,
         // load, input repair and read, so a stored bad input heals. effort is
@@ -1526,6 +1686,37 @@ public:
     void correct_found_block_heights(const block_height_lookup_fn& height_fn,
                                      uint64_t tip_height);
 
+    /// Import found-block history from another node (core/found_block_import.hpp):
+    /// ONE pass. A row gets in only when the source's header chain for its
+    /// chain holds its hash on the best chain; height, time and difficulty
+    /// are then the header's. A block the ledger holds is merged fill-only.
+    /// Rows whose header chain is not ready come back in Report::deferred.
+    /// New rows are provenance "imported", confirmed when 6 deep (pending and
+    /// verified like a find before), and take part in luck like any row; an
+    /// at-find pool rate that is not plausibly the pool's is not stored.
+    /// Persists what it changes; records no checkpoint and ends no round.
+    /// NO LOCK MAY BE HELD (the lookups run with the ledger unlocked).
+    core::found_block_import::Report import_found_blocks(
+        const std::vector<core::found_block_import::Row>& rows,
+        const core::found_block_import::Source& source);
+
+    /// The startup one-shot (--import-found-blocks): the files in the order
+    /// given, each to the end before the next -- import_found_blocks now,
+    /// then every `retry` on the io_context for the rows still waiting for a
+    /// header chain, until none wait. Logs a summary line per file and the
+    /// total; `on_done` (optional) gets the total.
+    void start_found_block_import(
+        std::vector<core::found_block_import::File> files,
+        core::found_block_import::Source source,
+        std::chrono::milliseconds retry = std::chrono::seconds(30),
+        std::function<void(const core::found_block_import::Report&)> on_done = {});
+    /// One file.
+    void start_found_block_import(
+        core::found_block_import::Parsed parsed,
+        core::found_block_import::Source source,
+        std::chrono::milliseconds retry = std::chrono::seconds(30),
+        std::function<void(const core::found_block_import::Report&)> on_done = {});
+
     /// A found-block row of THIS node's own (parent) chain, as opposed to a
     /// merged/aux child (DOGE on an LTC node) that rides the same ledger. A
     /// merged row carries its parent block (#946 parent_hash) or a chain
@@ -1547,6 +1738,23 @@ public:
     /// shares) decodes back to that address; a bare 20-byte pubkey hash
     /// (v36) cannot be rendered without its script type and reads "".
     static std::string found_block_miner_display(const std::string& stored);
+    /// A row's miner is this address's payee: the same address, another
+    /// spelling of the same script, or a pre-fix raw 20-byte pubkey hash
+    /// (uint160::GetHex, byte-reversed) that is the hash of the address's
+    /// P2PKH, P2WPKH or P2SH script. An empty address matches every row.
+    static bool found_block_miner_pays(const std::string& stored,
+                                       const std::string& address);
+    /// The miner a found-block row is shown and counted under: the stored
+    /// miner when it renders; for a pre-fix raw pubkey-hash row, the payee
+    /// address this node has seen in a PPLNS distribution whose script pays
+    /// that hash; otherwise (no miner known) the parent coinbase's donation
+    /// address. "" on a coin with no address form for it.
+    /// *unknown (optional) is set when no miner is known and the donation
+    /// address stands in for it (API: "miner_unknown": true).
+    std::string found_block_row_miner(const std::string& stored, bool* unknown = nullptr) const;
+    /// Remember the payee addresses of a PPLNS distribution (bounded) so a
+    /// pre-fix pubkey-hash row can be shown under its address.
+    void note_pplns_payees(const std::vector<std::pair<std::string, uint64_t>>& outputs);
     /// Block-explorer prefix for a merged (aux) chain label ("" = none known,
     /// emitted as null). The parent prefix (block_explorer_prefix) must never
     /// link an aux hash: blockchair/litecoin answers "not found" for a DOGE id.
@@ -1688,6 +1896,22 @@ public:
     /// The gross pool rate right now: the estimator's non-stale rate over
     /// (1 - the newest sampled stale proportion). 0 = no estimator reading.
     double gross_pool_hashrate() const;
+    /// The gross pool rate as a reading AT `block_ts`: gross_pool_hashrate()
+    /// when the block is no more than kLiveRateAtFindMaxLag from `now` (a
+    /// peer's share relayed as it is found), else 0 -- a block learned long
+    /// after it was found (the startup scan of the share chain) is not
+    /// measured at today's rate. What a merged block learned from a peer is
+    /// stored with (DiscoveredMergedBlock::pool_hashrate), and what
+    /// record_found_block stores for a row recorded with pool_hashrate 0.
+    /// KNOWN LIMIT: on a FRESH node's first share-chain sync a block whose
+    /// share is under kLiveRateAtFindMaxLag old gets the estimator's reading
+    /// over a chain still filling its lookbehind; nothing checks it when it
+    /// is stored, and without rate history the display lets it stand (one
+    /// row, display only; a restart never re-stores a held block).
+    double gross_pool_hashrate_at(double block_ts, double now) const;
+    /// How far a block's time may be from now for the live rate to stand as
+    /// its rate at find.
+    static constexpr double kLiveRateAtFindMaxLag = 600.0;
 
 private:
     /// The luck rate history is bounded like the year-scale graph store that
@@ -1738,6 +1962,10 @@ private:
     /// plausibly a pool rate, else the history's at the block's own time,
     /// else none. CALLER MUST HOLD m_luck_history_mutex.
     RateAtFind rate_at_find_locked(const FoundBlock& b) const;
+    /// The same for a rate `recorded` with a block of time `ts` whose
+    /// winning share had `share_difficulty` (0 = not known): a merged block
+    /// the merged manager holds. CALLER MUST HOLD m_luck_history_mutex.
+    RateAtFind rate_at_find_locked(double recorded, double share_difficulty, double ts) const;
     /// The aux header chain's difficulty for a merged block (0 = no lookup
     /// wired for the chain, or it does not hold the header). Takes
     /// m_blocks_mutex for the lookup, calls it with the lock released.
@@ -1976,13 +2204,16 @@ private:
     // Needs only the 80-byte parent header (first 160 hex chars of header_hex),
     // the coinbase parts and the merkle branches — never the block body.
     // Returns true if a merged block was found (for twin block detection)
+    // parent_pow: the header's scrypt digest when the caller has it (used only
+    // for the header bytes it was computed from); else it is computed here.
     bool check_merged_mining(const std::string& header_hex,
                              const std::string& extranonce1,
                              const std::string& extranonce2,
                              const JobSnapshot* job = nullptr,
                              const std::string& miner = "",
                              const uint256& share_hash = uint256(),
-                             const std::vector<unsigned char>& miner_script = {});
+                             const std::vector<unsigned char>& miner_script = {},
+                             const core::stratum::SharePow* parent_pow = nullptr);
     
     // Internal state
     uint64_t m_work_id_counter;
@@ -2082,6 +2313,10 @@ private:
     std::string             m_cached_coinb1;
     std::string             m_cached_coinb2;
     mutable std::mutex      m_work_mutex;
+    // Payee addresses seen in PPLNS distributions (note_pplns_payees). Leaf
+    // lock: nothing else is taken while it is held.
+    mutable std::mutex      m_pplns_payees_mutex;
+    std::set<std::string>   m_pplns_payees;
 
     // Recent-won-block dedup state (#886) — see already_submitted_block().
     mutable std::mutex      m_recent_submit_mutex;
@@ -2232,11 +2467,14 @@ private:
     std::atomic<uint64_t> m_refresh_without_pplns{0};
     void note_job_held(const char* why) const;
     // build_connection_coinbase(_for): the job's share target is sized by the
-    // local hash rate of `rate_key` (passed to ref_hash_fn).
+    // local hash rate of `rate_key`, or by the login's "/N"
+    // (`desired_share_difficulty`), both passed to ref_hash_fn.
     CoinbaseResult build_job_coinbase(const uint256& prev_share_hash, const std::string& extranonce1_hex,
                                       const std::vector<unsigned char>& payout_script,
                                       const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-                                      const core::stratum::PayoutKey& rate_key) const;
+                                      const core::stratum::PayoutKey& rate_key,
+                                      const std::optional<uint16_t>& share_donation,
+                                      const std::optional<double>& desired_share_difficulty) const;
 public:
     uint64_t jobs_held() const { return m_jobs_held.load(std::memory_order_relaxed); }
     uint64_t refreshes_without_pplns() const { return m_refresh_without_pplns.load(std::memory_order_relaxed); }
@@ -2367,7 +2605,11 @@ private:
     std::string m_node_fee_address;                 // node operator address (display/logging)
     std::map<uint32_t, std::vector<unsigned char>> m_operator_merged_scripts;
     std::function<std::pair<std::string, uint8_t>()> m_redistribute_fn;
-    mutable std::mutex m_redistribute_mu;   // m_redistribute_fn, m_address_fallback_fn
+    // --redistribute split: the node owner's parent script and merged scripts.
+    std::vector<unsigned char> m_split_owner_script;
+    std::map<uint32_t, std::vector<unsigned char>> m_split_owner_merged_scripts;
+    std::vector<unsigned char> m_split_owner_merged_floor;   // a merged chain without a script above
+    mutable std::mutex m_redistribute_mu;   // m_redistribute_fn, m_address_fallback_fn, m_split_owner_*
     std::vector<unsigned char> m_donation_script;   // protocol donation scriptPubKey
     std::function<double()> m_stratum_hashrate_fn;  // callback to get stratum total hashrate
     std::function<RateStats()> m_stratum_rate_stats_fn;  // callback to get rate monitor stats
@@ -2428,8 +2670,9 @@ private:
 public:
     void set_stratum_config(const StratumConfig& cfg) { m_stratum_config = cfg; }
     bool merged_ready() const override { return !m_stratum_config.merged_chains_expected || m_mm_manager != nullptr; }
-    void decide_job_payout(std::vector<unsigned char>& payout_script,
-                           std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override;
+    std::optional<uint16_t> decide_job_payout(
+        std::vector<unsigned char>& payout_script,
+        std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override;
     const StratumConfig& get_stratum_config() const override { return m_stratum_config; }
     void set_cors_origin(const std::string& origin) { m_cors_origin = origin; }
     const std::string& get_cors_origin() const { return m_cors_origin; }
@@ -2651,16 +2894,34 @@ public:
     // miner, which is not an achieved hash and must not reach the Best Share
     // card (p2pool work.py records target_to_difficulty(pow_hash) of local
     // submits only).
+    // net_diff_at_share: the network difficulty the hash was checked against
+    // (the job's block bits), passed to update_best_difficulty; <= 0: the
+    // node's network difficulty at record time.
     void record_share_difficulty(double difficulty, const std::string& miner,
                                  const std::string& share_hash = "",
-                                 bool update_best = true);
+                                 bool update_best = true,
+                                 double net_diff_at_share = 0.0);
     void record_merged_share_difficulty(double difficulty, const std::string& miner);
     // Best Share card legs only (no ring / counters). Raises the primary
     // all_time / session / round legs and, when update_merged, the merged
     // all_time / round legs. Python p2pool work.py update_best_difficulty.
+    // Each raised leg keeps the network difficulty in effect for the hash:
+    // net_diff_at_share for the primary legs (the difficulty of the job's
+    // block bits; <= 0: the node's network difficulty at record time) and,
+    // for the merged legs, the difficulty of the current aux work (the
+    // target try_submit_merged_blocks compares against).
     void update_best_difficulty(double difficulty, const std::string& miner,
                                 const std::string& pow_hash_hex = "",
-                                bool update_merged = true);
+                                bool update_merged = true,
+                                double net_diff_at_share = 0.0);
+    // Difficulty of compact block bits given as 8-char BE hex (stratum /
+    // GBT "bits"): target_to_difficulty(bits_to_target(bits)), the value the
+    // stratum block check and refresh_work compute. 0 on malformed input.
+    static double bits_hex_to_difficulty(const std::string& nbits_hex);
+    // True when update_best_difficulty(difficulty, ..., update_merged) would
+    // raise a leg: the cheap gate a caller runs before it rebuilds the share's
+    // hash for the card.
+    bool beats_best_difficulty(double difficulty, bool update_merged = true) const;
     // Median of the per-share target difficulties in a sharechain window
     // (p2pool web.py best_share median_pct). 0 for an empty window.
     static double median_share_difficulty(std::vector<double> diffs);
@@ -2676,6 +2937,11 @@ public:
         uint32_t version, const std::string& prevhash_hex,
         const std::string& nbits_hex,
         const std::vector<std::string>& merkle_branches) override;
+    // This binary fed the Best Share primary legs from its share tracker hook
+    // before sidecar v3 (bip110; DASH is detected from its blockchain): a
+    // v1/v2 primary all-time leg is a share target and is dropped at load.
+    // Call before load_stat_log.
+    void set_best_share_tracker_fed_before_v3(bool fed) { m_best_share_tracker_fed_before_v3 = fed; }
     // A pool block was won -> the sharechain round boundary moved. Reset the
     // round-level best-share tracker (all_time / session are left untouched).
     // See #922: round previously only ever raised, degenerating into a
@@ -2768,9 +3034,27 @@ private:
         std::string merged_round_miner;
         uint64_t merged_round_ts{0};
         uint64_t merged_round_start{0};
+        // Network difficulty in effect for each leg's hash when it was
+        // recorded (update_best_difficulty); 0 = unknown (an all-time leg
+        // loaded from a sidecar older than v3). pct_of_block reads these.
+        double all_time_net_diff{0.0};
+        double session_net_diff{0.0};
+        double round_net_diff{0.0};
+        double merged_all_time_net_diff{0.0};
+        double merged_round_net_diff{0.0};
     };
     BestDifficulty m_best_difficulty;
     mutable std::mutex m_best_diff_mutex;
+    // Difficulty of the first aux chain's current work (2^224 / target), the
+    // aux network difficulty /best_share serves; 0 without merged mining.
+    // symbol (optional) receives that chain's symbol. Takes the merged
+    // manager's lock: never call with m_best_diff_mutex held.
+    double merged_network_difficulty_now(std::string* symbol = nullptr) const;
+    // One served Best Share leg: difficulty, network_difficulty_at_share,
+    // pct_of_block and pct_basis. pct_of_block is against at_share when it
+    // is known (pct_basis "at_share"), else against live (pct_basis
+    // "current"); 0 when neither is known.
+    static nlohmann::json best_share_leg_json(double difficulty, double at_share, double live);
     // ── ALL-TIME best-share persistence ─────────────────────────────────
     // Measured (primary node, 2026-08-05, uptime 36 min): /local_stats
     // best_share showed all_time == session == round — the "all-time" leg
@@ -2784,6 +3068,7 @@ private:
     }
     void save_best_share_all_time();
     void load_best_share_all_time();
+    bool m_best_share_tracker_fed_before_v3{false};
 
     // Per-miner rolling hashrate ring populated by
     // record_share_difficulty; consumed by rest_pplns_current
@@ -2952,6 +3237,7 @@ public:
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
     void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
+    void update_stratum_worker_payout_warning(const std::string& session_id, const std::string& warning) override;
     std::map<std::string, WorkerInfo> get_stratum_workers() const;
 
     // #959 worker liveness. An authorized Stratum session that stops sending
@@ -2981,6 +3267,16 @@ public:
     //   stalled  -- shared on this connection, then went silent, and no
     //               evidence that it hashes elsewhere
     static const char* session_state(const WorkerLiveness& lv);
+    // Local hash rate counts only sessions that are currently submitting, i.e.
+    // in the "hashing" state above. A session's registry hashrate is updated
+    // only on an accepted share, so it stays frozen when the rig stops
+    // submitting; standby (failover, failback) and stalled sessions therefore
+    // contribute nothing. Returns {miner_hash_rates, miner_dead_hash_rates},
+    // keyed by the full stratum username (ADDRESS.worker, else ADDRESS).
+    static bool is_submitting(const WorkerLiveness& lv) { return lv.has_shared && !lv.silent; }
+    static std::pair<nlohmann::json, nlohmann::json> submitting_miner_rates(
+        const std::map<std::string, WorkerInfo>& workers,
+        const std::map<std::string, WorkerLiveness>& liveness);
     // Failback: set hashing_elsewhere on every session that is not hashing
     // here when the shared rule (core/hashing_elsewhere.hpp) holds for its
     // payout address: a share minted on another node newer than the session's
@@ -3053,7 +3349,7 @@ class WebServer
     std::string bind_address_;
     uint16_t port_;
     uint16_t stratum_port_;  // Explicit Stratum port configuration
-    bool running_;
+    std::atomic<bool> running_;   // read by the HTTP thread's loop
     bool rpc_refresh_armed_{false};
     uint256 last_parent_block_;   // refresh_on_parent_block dedup
     bool testnet_;
@@ -3067,6 +3363,24 @@ class WebServer
     std::atomic<int64_t> http_request_timeout_ms_{HttpSession::kRequestTimeout.count()};
     std::thread server_thread_;
     std::unique_ptr<StratumServer> stratum_server_;
+    // HTTP on the stratum port (core/stratum_http.hpp): the mode this
+    // server's own stratum acceptor resolves (--stratum-http), whether the
+    // HTTP thread is serving, and the gate a stratum server's handler goes
+    // through (cleared in stop(); a cleared gate declines).
+    StratumHttpMode stratum_http_mode_ = StratumHttpMode::Off;
+    StratumHttpLimits stratum_http_limits_{};
+    // --stratum-tls for this server's own stratum acceptor (core/stratum_tls.hpp).
+    StratumTlsSettings stratum_tls_{};
+    std::atomic<bool> http_serving_{false};
+    struct StratumHttpGate {
+        std::mutex mutex;
+        WebServer* web = nullptr;
+    };
+    std::shared_ptr<StratumHttpGate> stratum_http_gate_ = std::make_shared<StratumHttpGate>();
+    // The stratum-port sessions handed to the HTTP thread (weak): stop()
+    // closes the ones still open and releases their slots.
+    std::mutex stratum_http_sessions_mutex_;
+    std::vector<std::weak_ptr<HttpSession>> stratum_http_sessions_;
 
     // Solo mining configuration
     bool solo_mode_;
@@ -3146,6 +3460,28 @@ public:
     }
     size_t http_sessions() const { return http_live_->load(); }
 
+    /// --stratum-http for the stratum acceptor this server starts itself
+    /// (start() / start_solo(): the LTC lane). Set before start().
+    void set_stratum_http_mode(StratumHttpMode mode) { stratum_http_mode_ = mode; }
+    /// --stratum-http-budget / --stratum-http-per-ip for that acceptor. Set
+    /// before start().
+    void set_stratum_http_limits(StratumHttpLimits limits) { stratum_http_limits_ = limits; }
+    StratumHttpMode get_stratum_http_mode() const { return stratum_http_mode_; }
+    /// --stratum-tls / --stratum-tls-cert / --stratum-tls-key for that
+    /// acceptor: its TLS listener is opened when it starts (unset: none). Set
+    /// before start().
+    void set_stratum_tls(StratumTlsSettings tls) { stratum_tls_ = std::move(tls); }
+    /// The HTTP listener is up and its thread is serving.
+    bool is_http_serving() const { return http_serving_.load(); }
+    const std::string& get_bind_address() const { return bind_address_; }
+    /// The handler a StratumServer hands HTTP connections to: each is served
+    /// by an HttpSession on this server's HTTP thread, in stratum-port mode
+    /// (HttpSessionOptions::stratum_port). It declines (false) while this
+    /// server is not serving or after it stopped.
+    StratumHttpHandler stratum_http_handler();
+    /// The stratum server's own StratumServer (null when not started).
+    StratumServer* get_stratum_server() const { return stratum_server_.get(); }
+
     // Dashboard directory for static file serving
     void set_dashboard_dir(const std::string& dir);
     void set_analytics_id(const std::string& id);
@@ -3209,6 +3545,8 @@ public:
 private:
     void accept_connections();
     void handle_accept(beast::error_code ec, tcp::socket socket);
+    // Move a stratum-port HTTP connection onto the HTTP thread and serve it.
+    bool adopt_stratum_http(StratumHttpRequest& req);
     // Body of a debounced work refresh (capture prev tip → refresh → caches →
     // SSE). Runs on the leading edge and on the trailing coalesced timer.
     void execute_debounced_work_refresh(core::RefreshCause cause);
@@ -3217,6 +3555,23 @@ private:
 };
 
 // StratumSession and StratumServer — see stratum_server.hpp
+
+/// Turn HTTP on the stratum port on or off for `stratum` (core/stratum_http.hpp)
+/// and log the resolved state ("stratum HTTP: ON (web bound to 0.0.0.0)"):
+/// `web` is the node's web server (null when it has none); auto follows its
+/// bind address and the stratum server's (resolve_stratum_http). Returns the
+/// decision. Call once both are set up (after web->start()); until then the
+/// stratum port keeps the legacy behaviour. `limits`: --stratum-http-budget
+/// and --stratum-http-per-ip (stratum_http_budget).
+StratumHttpDecision configure_stratum_http(StratumServer& stratum, WebServer* web,
+                                           StratumHttpMode mode,
+                                           StratumHttpLimits limits = StratumHttpLimits{});
+
+/// A timer on `stratum_executor` that calls shutdown->fire() at `at`;
+/// shutdown->mark_closed() cancels it.
+void arm_stratum_http_deadline_shutdown(const net::any_io_executor& stratum_executor,
+                                        std::chrono::steady_clock::time_point at,
+                                        std::shared_ptr<StratumHttpDeadlineShutdown> shutdown);
 
 /// Per-coin payout-scheme relabel of one served static text asset (used only
 /// when MiningInterface::get_payout_scheme_label() is non-empty). Every literal

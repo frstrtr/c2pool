@@ -359,6 +359,12 @@ struct DiscoveredMergedBlock
     // The aux chain's own network difficulty at find, read off the aux
     // block's bits (0 = not known). Display only (the block's luck).
     double      difficulty{0.0};
+    // The GROSS parent-chain pool rate when the block was found (the
+    // sharechain estimator, MiningInterface::gross_pool_hashrate_at); 0 = not
+    // known: a record from before it was kept, or a block learned long after
+    // its find. Display only: served as pool_hashrate_at_find, the
+    // single-sample fallback of the block's luck.
+    double      pool_hashrate{0.0};
 };
 
 // ─── Integrated Merged Mining Manager ────────────────────────────────────────
@@ -648,7 +654,10 @@ public:
     // ─── Shared helpers (used by both build_multiaddress_block and rebuild_cached_blocks) ───
 
     // Build canonical merged coinbase TX hex from PPLNS payouts.
-    // Matches p2pool's build_canonical_merged_coinbase output ordering.
+    // Matches p2pool's build_canonical_merged_coinbase output ordering. The
+    // donation output (last) pays merged_donation_script(); payout entries
+    // with that script or the old combined P2SH are folded into it
+    // (merged_donation.hpp).
     static std::string build_pplns_coinbase_hex(
         int height,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,

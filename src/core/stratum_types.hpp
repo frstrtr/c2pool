@@ -26,9 +26,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <cctype>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,6 +59,18 @@ struct StratumConfig {
     // max_stratum_connections (YAML) / --max-stratum-connections (CLI).
     // Admission control only — zero wire-byte change for admitted sessions.
     size_t max_stratum_connections = 100;
+    // Per-source-IP share of that cap: at most this many live sessions from
+    // one remote address, so one host cannot take every slot. A refused
+    // connection is closed cleanly and counted apart from the node cap
+    // (StratumServer::get_refused_per_ip). 0 = unlimited (the default, so
+    // every coin is unchanged; a farm behind one NAT address shares it).
+    size_t max_stratum_connections_per_ip = 0;
+    // The refusal WARN lines of either cap: the first one after a quiet
+    // window is logged at once, then at most one summary line per window per
+    // cap (core/stratum_refusal_log.hpp). The refusal counters still count
+    // every refusal. 0 = a line per refusal (the old behaviour). Log-volume
+    // only.
+    uint32_t refusal_log_interval_sec = 10;
     // Runtime coin tag for coin-agnostic core log lines (e.g. the "waiting
     // for block template" warning). Set by each coin's work source / main so
     // a DASH binary never logs "[LTC]" (issue #732 secondary defect). Empty
@@ -100,6 +115,21 @@ struct StratumConfig {
     // control. Default: every other coin byte-identical.
     uint32_t version_rolling_pool_mask{0x1fffe000};
 
+    // A repeated mining.submit of the same (extranonce2, ntime, nonce,
+    // version) on a job, among the submissions that pass the pseudoshare
+    // (vardiff) gate, is refused with [22, "Duplicate share"]: not counted,
+    // not dispatched (p2pool work.py received_header_hashes, filled only
+    // after pow <= pseudoshare target). Off (default): every lane
+    // byte-identical (a repeat is accepted and counted again).
+    // With it on, a submission is also refused [20, "Invalid parameters"]
+    // unless its fields have their one canonical spelling
+    // (canonical_submit_fields), so one header has one key.
+    bool reject_duplicate_submits{false};
+    // At most this many submissions are remembered per job (bounded memory
+    // on a public port); past it a job's new submissions are checked against
+    // the ones remembered but not added.
+    size_t duplicate_submit_keys_per_job{256};
+
     // ── Live-session hygiene (production ZOMBIE-SESSION LEAK fix) ──────────
     // A NAT-dropped miner's TCP connection is frequently never FIN/RST'd, so
     // StratumSession::is_connected() (socket_.is_open()) stays true FOREVER and
@@ -107,9 +137,11 @@ struct StratumConfig {
     // immortal subscribed session that keeps drawing full per-notify job builds
     // (observed: 66 sockets for ~23 rigs). At the default cap these zombies also
     // lock real rigs out (admission control). These knobs bound that leak. ALL
-    // default OFF/neutral so LTC/BTC/DGB behaviour is BYTE-UNCHANGED; DASH opts
-    // in (impl/dash/stratum/work_source.cpp ctor). Transport/liveness only --
-    // zero wire-byte change and consensus-neutral.
+    // default OFF/neutral; DASH, BTC and LTC opt in (impl/dash/stratum/
+    // work_source.cpp, impl/btc/stratum/work_source.cpp,
+    // impl/ltc/stratum_defaults.hpp). At the miner cap the same deadlines also
+    // free a slot on the spot (StratumSession::reclaim_reason). Transport/
+    // liveness only -- zero wire-byte change and consensus-neutral.
     //
     // (a) OS TCP keepalive: the kernel probes an idle peer and errors the
     //     pending async_read on a dead NAT path, which runs the normal
@@ -118,6 +150,17 @@ struct StratumConfig {
     uint32_t tcp_keepalive_idle_sec     = 60;   // begin probing after 60 s idle
     uint32_t tcp_keepalive_interval_sec = 10;   // 10 s between probes
     uint32_t tcp_keepalive_count        = 3;    // drop after 3 failed probes
+    //     Linux sends no keepalive probe while sent data is unacknowledged, and
+    //     the idle keepalive-notify (e) keeps data in flight to an authorized
+    //     rig: behind a dead NAT such a session would otherwise only fail on
+    //     retransmission exhaustion (tcp_retries2, ~15 min), and the reaper
+    //     skips it meanwhile. TCP_USER_TIMEOUT aborts the connection once
+    //     sent data stays unacknowledged this long; while set, it also
+    //     decides when failed keepalive probes end an idle connection
+    //     (instead of tcp_keepalive_count). A dead peer then goes in ~2 min
+    //     whether it was idle or being fed notifies. Linux only, set with
+    //     keepalive; 0 = leave the kernel default.
+    uint32_t tcp_user_timeout_sec       = 120;
     // (b) Handshake deadline: drop a session that has not completed
     //     mining.authorize within N s (a live rig authorizes in << 1 s). 0=off.
     uint32_t handshake_timeout_sec      = 0;
@@ -212,6 +255,28 @@ inline PayoutKey payout_script_key(const std::vector<unsigned char>& script)
 /// creation, which refused its PoW, whenever the last job built was easier.
 /// The work source's mining_submit gets the same bits (JobSnapshot::share_bits;
 /// BTC/BCH classify the submission against them).
+/// The submission fields in their one canonical spelling, as python p2pool's
+/// stratum parses them (bitcoin/stratum.py rpc_submit: extranonce2 decoded
+/// from hex and asserted to be COINBASE_NONCE_LENGTH-4 bytes, ntime and nonce
+/// unpacked from exactly 4 bytes, version_bits at most 4 bytes): extranonce2
+/// exactly 2*extranonce2_size hex digits, ntime and nonce exactly 8, and
+/// version_bits empty or 1..8. Hex digits of either case.
+inline bool canonical_submit_fields(const std::string& extranonce2, const std::string& ntime,
+                                    const std::string& nonce, const std::string& version_bits,
+                                    size_t extranonce2_size)
+{
+    auto hex = [](const std::string& v, size_t min, size_t max) {
+        if (v.size() < min || v.size() > max)
+            return false;
+        for (unsigned char c : v)
+            if (!std::isxdigit(c))
+                return false;
+        return true;
+    };
+    return hex(extranonce2, 2 * extranonce2_size, 2 * extranonce2_size) && hex(ntime, 8, 8)
+        && hex(nonce, 8, 8) && (version_bits.empty() || hex(version_bits, 1, 8));
+}
+
 inline uint32_t pool_share_bits(uint32_t job_frozen_bits, uint32_t live_bits)
 {
     return job_frozen_bits != 0 ? job_frozen_bits : live_bits;
@@ -245,6 +310,25 @@ struct RefHashResult {
     std::vector<unsigned char> frozen_merged_coinbase_info;
 };
 
+/// The PoW hash the vardiff gate computed for a submission: the 80-byte
+/// header it hashed and the 32-byte digest (the hash function's raw output),
+/// from IWorkSource::compute_share_difficulty_pow. The stratum session hands
+/// it to mining_submit (JobSnapshot::gate_pow), which uses it in place of
+/// hashing a header only when that header is byte-equal to `header`.
+struct SharePow {
+    bool valid{false};
+    std::array<unsigned char, 80> header{};
+    std::array<unsigned char, 32> digest{};
+
+    // The digest of `hdr` if it is the header the gate hashed, else nullptr.
+    const unsigned char* digest_for(const unsigned char* hdr, std::size_t len) const
+    {
+        if (!valid || len != header.size() || !std::equal(header.begin(), header.end(), hdr))
+            return nullptr;
+        return digest.data();
+    }
+};
+
 /// All template data frozen at the time a mining job was sent, plus the
 /// share-target bits the miner actually hashed against. Passed back into
 /// IWorkSource::mining_submit() so the work source can validate without
@@ -273,6 +357,13 @@ struct JobSnapshot {
     // merged scripts it committed to are the map passed with the snapshot.
     bool has_payout{false};
     std::vector<unsigned char> payout_script;
+    // The donation the job's shares carry when decide_job_payout set one (a
+    // split job: work the node cannot attribute, core::kSplitShareDonation);
+    // none: the node's own (--give-author). The job's ref_hash committed to it.
+    std::optional<uint16_t> share_donation;
+    // The vardiff gate's PoW hash of this submission (not valid when the work
+    // source gives none, or for a caller without a gate).
+    SharePow gate_pow;
 };
 
 /// Atomic snapshot of work-related fields under the work source's mutex.
