@@ -45,6 +45,9 @@
 #include <impl/bip110/coin/utxo_follow.hpp>        // UtxoFollower: the UTXO view on the active chain (keep, catch up, re-anchor)
 #include <impl/bip110/stratum/work_source.hpp>
 #include <impl/bip110/stratum/sharechain_wiring.hpp>   // mint_submitted_share, job_ref_hash (the sharechain seams)
+#ifdef C2POOL_BIP110_TEST_SEAMS
+#error "test seam must not be compiled into c2pool-bip110"
+#endif
 
 // ── M3 sharechain MINT lane (behind --bip110-sharechain; default OFF) ────────
 #include <impl/bip110/pool/node.hpp>               // bip110::pool::Node / Config
