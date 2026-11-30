@@ -1252,7 +1252,7 @@ jobs:
                     v37_xmr_follow_only_kat v37_xmr_mainnet_refusal_kat \
                     xmr_native_anchor_gate4_kat \
                     xmr_native_snapshot_resume_kat \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
                  # xmr_provenance_gate: previously omitted here because
                  # -fsanitize=undefined rejected its constexpr pointer comparison
                  # (kManifest[i].upstream == &kP2pool). Fixed by replacing the
@@ -1673,7 +1673,7 @@ jobs:
                     bch_g2_block_assembly_roundtrip_test \
                     bch_dashboard_pplns_current_test \
                     bch_coin_peer_manager_kat_test \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
 
       - name: Run BCH tests under sanitizers
         working-directory: build_bch_asan
