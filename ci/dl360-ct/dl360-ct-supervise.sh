@@ -1,5 +1,5 @@
 #!/bin/bash
-# dl360-ct-supervise.sh — runs on the BRIDGE (gh is authenticated there), so no
+# dl360-ct-supervise.sh — runs on the supervising machine (gh is authenticated there), so no
 # GitHub token ever lands on the build host. One loop per slot: mint a
 # single-use JIT runner config, pipe it over ssh into one ephemeral container,
 # wait for that job to end, repeat. Nothing here survives a reboot of either

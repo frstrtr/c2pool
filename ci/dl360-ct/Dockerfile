@@ -1,4 +1,4 @@
-# c2pool CI build runner image for dl360g10 (ephemeral, one job per container).
+# c2pool CI build runner image (ephemeral, one job per container).
 # dl360-ct.sh build downloads the actions-runner tarball into the build
 # context and checks its sha256 before this runs.
 FROM ubuntu:24.04

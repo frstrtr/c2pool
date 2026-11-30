@@ -1,5 +1,5 @@
 #!/bin/bash
-# dl360-ct.sh — c2pool CI build runners as ephemeral containers on dl360g10.
+# dl360-ct.sh — c2pool CI build runners as ephemeral containers on the build host.
 # Runs as the build host's docker-group user. Touches no host package, no
 # other container and no host path: only its image, its containers and its
 # two named volumes.
@@ -14,7 +14,7 @@
 #                                     the single-use JIT config is read from stdin
 #   dl360-ct.sh test [REF]            one manual c2pool-bch build in a slot-sized
 #                                     container (no registration); prints timings
-#   dl360-ct.sh stop [N]              stop slot N (or all dl360-ct-* containers)
+#   dl360-ct.sh stop [N|holder]       stop slot N, the ccache holder, or all slot containers
 #   dl360-ct.sh status                containers, caps, volume usage
 set -euo pipefail
 
@@ -105,7 +105,8 @@ case "${1:-}" in
     ;;
   stop)
     # Slots only; the ccache holder stays unless "stop holder" (stopping it empties the cache).
-    if [ -n "${2:-}" ]; then docker stop "dl360-ct-$2"; \
+    if [ "${2:-}" = holder ]; then docker stop dl360-ct-ccache-holder; \
+    elif [ -n "${2:-}" ]; then docker stop "dl360-ct-$2"; \
     else docker ps --filter name=dl360-ct- --format "{{.Names}}" | grep -v ccache-holder | xargs -r docker stop; fi
     ;;
   status)

@@ -18,7 +18,7 @@ job and is then removed.
 - `--cap-drop ALL`, `no-new-privileges`, user uid 1001; no docker socket, no host path, no restart policy, `--rm`.
 - The shared ccache is a 30 GB tmpfs volume (`dl360-ct-ccache`, `CCACHE_MAXSIZE=28G`). The conan cache is a disk volume (`dl360-ct-conan`, one `CONAN_HOME` per runner name).
 
-All of these are environment variables of `dl360-ct.sh` (`CPUS`, `MEM`, `WORK_TMPFS`, `CCACHE_SIZE`, ...).
+The CPU, memory, pids, `_work` and ccache sizes are environment variables of `dl360-ct.sh` (`CPUS`, `MEM`, `PIDS`, `WORK_TMPFS`, `CCACHE_SIZE`); the 8 GB `/tmp` is fixed in the script, and `CCACHE_MAXSIZE` in the `Dockerfile`.
 
 ## Nothing starts on its own
 
@@ -28,7 +28,7 @@ nothing runs until someone starts it by hand.
 
 ## Start (first time, or after a restart)
 
-On the build host, in the directory that holds these files:
+On the build host, with these files in `~/dl360-ct/` (the supervisor runs `~/dl360-ct/dl360-ct.sh` over ssh):
 
 1. Check free memory first. Each slot needs 80 GB and the ccache 30 GB; start only as many slots as fit next to the host's other workloads.
 2. Image: load the saved one (`zstd -dc <saved>.tar.zst | docker load`, after `sha256sum -c <saved>.tar.zst.sha256`), or rebuild with `./dl360-ct.sh build`.
@@ -43,7 +43,7 @@ On the supervising machine (where `gh` is logged in with admin rights on the rep
 ## Stop
 
 - `CT_HOST=<alias> ./dl360-ct-supervise.sh stop` stops the slot loops and then the running slot containers.
-- The runners are ephemeral JIT registrations, so they disappear from the repository once their containers stop; there is no label to remove.
+- The runners are single-use JIT registrations: each is removed after its job. A container stopped before it took a job can leave an offline registration; the slot loop deletes it before it re-uses that name. There is no label to remove.
 - `./dl360-ct.sh stop holder` on the build host also drops the ccache.
 
 ## Rebuild the image
@@ -60,6 +60,6 @@ To save an image for a later `docker load`:
 
 ## When a job fails because of the runner
 
-Stop the loops first (`dl360-ct-supervise.sh stop`), so the failure doesn't
+Stop the loops first (`CT_HOST=<alias> ./dl360-ct-supervise.sh stop`), so the failure doesn't
 spread to more pull requests. Add the missing tool to the `Dockerfile`,
 rebuild, then re-run the failed jobs.
