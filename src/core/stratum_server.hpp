@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "accept_backoff.hpp"
 #include "merged_chain_addr.hpp"
 #include "stratum_http.hpp"
 #include "stratum_refusal_log.hpp"
@@ -547,6 +548,18 @@ class StratumServer
 {
     net::io_context& ioc_;
     tcp::acceptor acceptor_;
+    // After a failed accept the next one waits (accept_backoff.hpp); the plain
+    // and the TLS listener each have their own.
+    core::AcceptBackoff accept_backoff_;
+    core::AcceptBackoff tls_accept_backoff_;
+    std::unique_ptr<net::steady_timer> accept_retry_timer_;
+    std::unique_ptr<net::steady_timer> tls_accept_retry_timer_;
+    // A failed accept on either listener: report it (rate-limited) and arm
+    // `timer` to run `rearm` after the back-off.
+    void retry_accept_after_failure(const boost::system::error_code& ec, const char* what,
+                                    core::AcceptBackoff& backoff,
+                                    std::unique_ptr<net::steady_timer>& timer,
+                                    std::function<void()> rearm);
     std::shared_ptr<IWorkSource> mining_interface_;
     std::string bind_address_;
     uint16_t port_;
@@ -673,6 +686,8 @@ public:
 
     /// Connections refused by the strict per-node miner cap (fix #5).
     uint64_t get_refused_connections() const { return refused_connections_.load(); }
+    const core::AcceptBackoff& accept_backoff() const { return accept_backoff_; }
+    const core::AcceptBackoff& tls_accept_backoff() const { return tls_accept_backoff_; }
     /// Connections refused by the per-source-IP cap.
     uint64_t get_refused_per_ip() const { return refused_per_ip_.load(); }
     /// Refusal WARN lines written (full + summary), both caps: rate-limited,

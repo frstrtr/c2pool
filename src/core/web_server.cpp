@@ -15348,6 +15348,8 @@ void WebServer::handle_accept(beast::error_code ec, tcp::socket socket)
 {
 
     if (!ec) {
+        if (const uint64_t n = accept_backoff_.on_accepted())
+            LOG_INFO << "HTTP accepting again after " << n << " failed accept(s)";
         const size_t cap = max_http_connections_.load();
         if (cap > 0 && http_live_->load() >= cap) {
             // At the cap the node's fd plan gives HTTP: closed at once.
@@ -15371,8 +15373,27 @@ void WebServer::handle_accept(beast::error_code ec, tcp::socket socket)
                                           std::chrono::milliseconds(http_request_timeout_ms_.load()))
                 ->run();
         }
-    } else {
-        LOG_ERROR << "HTTP accept error: " << ec.message();
+    } else if (ec != net::error::operation_aborted) {
+        // A failed accept is retried after a wait (100 ms doubling to 1 s) and
+        // reported at most once a minute: out of descriptors (EMFILE), an
+        // immediate retry fails again at once and the loop spins.
+        // The retry is armed before the report: a log sink that throws must
+        // not leave the listener deaf.
+        const auto f = accept_backoff_.on_failed(core::AcceptBackoff::clock::now());
+        if (running_) {
+            if (!accept_retry_timer_)
+                accept_retry_timer_ = std::make_unique<net::steady_timer>(http_ioc_);
+            accept_retry_timer_->expires_after(f.delay);
+            accept_retry_timer_->async_wait([this](beast::error_code wait_ec) {
+                if (!wait_ec && running_)
+                    accept_connections();
+            });
+        }
+        if (f.report)
+            LOG_ERROR << "HTTP accept error: " << ec.message()
+                      << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+                      << "; next accept in " << f.delay.count() << " ms";
+        return;
     }
     
     // Continue accepting new connections
