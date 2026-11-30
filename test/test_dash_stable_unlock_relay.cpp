@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Share relay of Dash Core v24 version 2 asset unlocks to peers that key txs by
-// instance hash (src/impl/dash/tx_wire_identity.hpp, NodeImpl::send_shares).
+// Share relay of Dash Core v24 version 2 asset unlocks
+// (src/impl/dash/tx_wire_identity.hpp, NodeImpl::send_shares).
+//
+// The rule: a share whose new-transaction list names a version 2 asset unlock
+// by its stable txid is not pushed to peers whose subversion does not start
+// with "c2pool"; they fetch it by sharereq.
 //
 // A version 2 unlock's txid (CTransaction::GetHash, dash_txid) zeroes its
 // quorum signing info; the SHA256d of all of its bytes is its instance hash.
-// c2pool keys known and remembered txs by the txid. p2pool-dash keys them by
-// the SHA256d of the bytes (p2p.py handle_remember_tx: hash256(tx_type.pack(tx))).
-// A v16 share lists its new txs by the ids its merkle_link folds (the txids, or
-// the block is bad-txnmrklroot), so a share that carries a version 2 unlock
-// lists an id a p2pool-dash peer cannot find. That peer disconnects on the
-// unknown transaction (p2p.py handle_shares), and the closing forget_tx raises
-// KeyError (handle_forget_tx). So send_shares does not push such a share to a
-// peer whose subversion is not "c2pool...".
 //
 //   * on the real bytes of testnet block 1599900 (Dash Core 24.0.2, 11 version 2
 //     unlocks): dashd's txid equals the instance hash for every tx but a
@@ -31,7 +27,7 @@
 //       - an instance-keyed peer is pushed a share that lists the unlock by
 //         its instance hash (an id that peer derives from the body).
 //
-// FOLDED into the EXISTING allowlisted `test_dash_node` target (the #769 rule).
+// Folded into the existing `test_dash_node` target.
 
 #include "dash_socket_harness.hpp"
 

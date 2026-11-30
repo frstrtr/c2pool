@@ -1723,15 +1723,10 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     }
 
     // ── Peer-identity gate (Dash Core v24 version 2 asset unlocks) ──────────
-    // A peer that keys txs by instance hash (p2pool-dash: any peer whose
-    // subversion is not "c2pool...") cannot find a version 2 unlock that a
-    // share lists by its stable txid, the id the block's merkle root needs. It
-    // would disconnect us on the unknown transaction (p2p.py handle_shares),
-    // and the closing forget_tx would raise KeyError (handle_forget_tx), which
-    // also disconnects. Such a share is not pushed to that peer. The peer
-    // fetches it by sharereq as the parent of the next share it is pushed: a
-    // share reply carries no tx bodies, and Share.check needs none. See
-    // tx_wire_identity.hpp. c2pool peers key by txid and get every share.
+    // A share whose new-transaction list names a version 2 asset unlock by its
+    // stable txid is not pushed to a peer whose subversion does not start with
+    // "c2pool"; that peer fetches it by sharereq. c2pool peers get every
+    // share. See tx_wire_identity.hpp.
     if (dash::peer_keys_txs_by_instance_hash(peer->m_other_subversion)) {
         std::vector<ShareType> resolvable;
         resolvable.reserve(shares.size());
