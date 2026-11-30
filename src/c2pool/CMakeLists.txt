@@ -528,6 +528,9 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
 # into this EXISTING allowlisted target rather than a new add_executable -- a new
 # one would silently report "Not Run" (see merged PR #868).
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
@@ -549,6 +552,7 @@ target_link_libraries(bip110_m3_serving_kat
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
+    Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 
