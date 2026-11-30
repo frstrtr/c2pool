@@ -6094,6 +6094,13 @@ int main(int argc, char* argv[]) {
                 if (!payout_address.empty())
                     web_server.get_mining_interface()->set_solo_address(payout_address);
             }
+            // /local_stats payment_scheme and min_payout_threshold. The payout
+            // floor is the one the share target applies (PoolConfig::
+            // dust_threshold: a share's expected payout is kept at or above
+            // it, p2pool DUST_THRESHOLD 0.03 LTC on mainnet).
+            web_server.get_mining_interface()->set_payment_scheme(
+                (solo_mode || custodial_mode) ? "SOLO" : "PPLNS");
+            web_server.get_mining_interface()->set_min_payout_threshold_sat(ltc::PoolConfig::dust_threshold());
 
             // V36-compatible node fee: probabilistic address replacement at share
             // creation time.  The node operator's address accumulates PPLNS weight

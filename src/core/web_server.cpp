@@ -8197,6 +8197,59 @@ nlohmann::json MiningInterface::rest_local_stats()
         result["merged_rebuild"]["jobs_merged_other_best"] = m_merged_basis_mismatch_jobs.load();
     }
 
+    // Pool-stats-site fields, additive (the fields p2pool forks serve for
+    // pool listing monitors; p2poolBCH web.py local_stats):
+    //   network_height       the height of the block the template builds
+    //                        (getblocktemplate "height"); null without one.
+    //   payment_scheme       set_payment_scheme ("PPLNS" unless the node
+    //                        pays one address: "SOLO").
+    //   last_block_found     ts of the newest CONFIRMED found block of this
+    //                        node's primary chain in the found-block ledger
+    //                        (pending, orphaned and stale rows skipped); null
+    //                        if none.
+    //   miner_count          distinct miner addresses among the connected
+    //                        stratum workers (a rig suffix is not a miner).
+    //   min_payout_threshold the smallest payout, in coins
+    //                        (set_min_payout_threshold_sat); null when unset.
+    {
+        nlohmann::json network_height = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_work_mutex);
+            if (!m_cached_template.is_null() && m_cached_template.contains("height")
+                && m_cached_template["height"].is_number_integer())
+                network_height = m_cached_template["height"].get<int64_t>();
+        }
+        if (network_height.is_null() && coin_work.valid && coin_work.height > 0)
+            network_height = static_cast<int64_t>(coin_work.height);
+        result["network_height"] = std::move(network_height);
+        {
+            std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
+            result["payment_scheme"] = m_payment_scheme;
+        }
+        {
+            uint64_t last_ts = 0;
+            std::lock_guard<std::mutex> lock(m_blocks_mutex);
+            for (const auto& b : m_found_blocks) {
+                if (b.status != BlockStatus::confirmed || !is_primary_found_block(b))
+                    continue;
+                if (b.ts > last_ts) last_ts = b.ts;
+            }
+            result["last_block_found"] = last_ts ? nlohmann::json(last_ts) : nlohmann::json(nullptr);
+        }
+        {
+            std::set<std::string> miners;
+            for (const auto& [sid, w] : effective_stratum_workers()) {
+                const std::string base = w.username.substr(0, w.username.find('.'));
+                if (!base.empty())
+                    miners.insert(base);
+            }
+            result["miner_count"] = static_cast<uint64_t>(miners.size());
+        }
+        const int64_t dust = m_min_payout_threshold_sat.load(std::memory_order_relaxed);
+        result["min_payout_threshold"] = dust >= 0 ? nlohmann::json(static_cast<double>(dust) / 1e8)
+                                                   : nlohmann::json(nullptr);
+    }
+
     // Coin-side metrics (LTC embedded: "ltc_mweb" — the MWEB state window,
     // compact-block and full-block fetch counters).
     coin_metrics_fn_t coin_metrics;
