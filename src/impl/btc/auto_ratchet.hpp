@@ -82,11 +82,14 @@ public:
     }
     int64_t target_version() const { return target_version_; }
 
-    /// The share version this node mints now: the version get_share_version
-    /// last returned (it is called for every job and every mint), read
-    /// without stepping the ratchet and safe from any thread. Not the state
-    /// alone: CONFIRMED mints the current version while a full window votes
-    /// below the deactivation threshold, ACTIVATED does with no chain.
+    /// The share version this node mints now, read without stepping the
+    /// ratchet and safe from any thread: the version get_share_version last
+    /// returned for a best share in the chain (it is called for every job
+    /// and every mint); before the first such call, what the loaded state
+    /// mints. A call with a null best share or one not in the chain (the
+    /// start-up warm-up) leaves it unchanged. Not the state alone: CONFIRMED
+    /// mints the current version while a full window votes below the
+    /// deactivation threshold.
     int64_t mint_version_peek() const
     {
         return last_minted_version_.load(std::memory_order_relaxed);

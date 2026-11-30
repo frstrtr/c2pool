@@ -3098,13 +3098,8 @@ int main(int argc, char* argv[])
              halving = chain_params.subsidy_halving_interval, testnet, last_payouts]()
             -> nlohmann::json {
                 if (!p2p_node_raw) return nlohmann::json::object();
-                // best_share_hash() takes its OWN try-shared-lock; read it BEFORE
-                // read_tracker() so we never re-enter the same shared_mutex from a
-                // thread already holding it (the nested-acquire hazard the DASH
-                // lane calls out at main_dash.cpp).
-                const uint256 best = p2p_node_raw->best_share_hash();
                 const uint32_t tip = header_chain.height();
-                if (best.IsNull() || tip == 0) return nlohmann::json::object();
+                if (tip == 0) return nlohmann::json::object();
                 // Difficulty epoch bits: GBT block bits when a stratum session has
                 // built work; on a zero-rig relay that never built any, fall back
                 // to the header follower's own tip bits.
@@ -3116,6 +3111,11 @@ int main(int argc, char* argv[])
                     std::lock_guard<std::mutex> l(last_payouts->m);
                     return last_payouts->j;
                 }
+                // btc::NodeImpl::best_share_hash() takes no lock of its own: it
+                // reads the tracker's verified chain, so it is read under the
+                // guard.
+                const uint256 best = p2p_node_raw->best_share_hash();
+                if (best.IsNull()) return nlohmann::json::object();
                 auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
                 (void)dv;
                 auto out = btc::dashboard::pplns_payouts_current(

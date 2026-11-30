@@ -536,21 +536,34 @@ TEST(AuxPre36ParentKey, P2pkhAndP2wpkhOfOneHashMerge)
     EXPECT_EQ(sum(m), kValue);
 }
 
-// The version policy's peek is the version get_share_version last minted:
-// before the first mint, what the state mints; after it, the mint itself
-// (CONFIRMED mints V35 on a full window voting below 50 %, ACTIVATED on an
-// empty chain), so the rule is on whenever the node mints V35.
-TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
+namespace {
+// An AutoRatchet loaded from a state file {"state": st[, "activated_height": h]}.
+std::unique_ptr<btc::AutoRatchet> ratchet_in(const char* st, int activated_height = 0)
 {
     const char* dir_env = std::getenv("TMPDIR");
-    const std::string dir = dir_env ? dir_env : "/tmp";
-    auto ratchet_in = [&](const char* st) {
-        const std::string path = dir + "/aux_pre36_peek_" + st + ".json";
-        std::ofstream(path) << "{\"state\":\"" << st << "\"}";
-        auto r = std::make_unique<btc::AutoRatchet>(path);
-        std::remove(path.c_str());
-        return r;
-    };
+    const std::string path = std::string(dir_env ? dir_env : "/tmp") + "/aux_pre36_peek_" + st + "_" +
+                             std::to_string(activated_height) + ".json";
+    {
+        std::ofstream f(path);
+        f << "{\"state\":\"" << st << "\"";
+        if (activated_height)
+            f << ",\"activated_height\":" << activated_height;
+        f << "}";
+    }
+    auto r = std::make_unique<btc::AutoRatchet>(path);
+    std::remove(path.c_str());
+    return r;
+}
+} // namespace
+
+// The version policy's peek is the version get_share_version last returned
+// for a best share in the chain: before the first such call, what the loaded
+// state mints; a call with a null best share or one not in the chain (the
+// start-up warm-up) leaves it; a real call stores its own answer (CONFIRMED
+// mints V35 on a full window voting below 50 %), so the rule is on whenever
+// the node mints V35.
+TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
+{
     btc::ShareTracker empty;
     {
         auto r = ratchet_in("activated");
@@ -558,6 +571,9 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
         // A call with no best share (the start-up warm-up) mints nothing:
         // the peek keeps what the state mints.
         EXPECT_EQ(r->get_share_version(empty, uint256()).first, 35);
+        EXPECT_EQ(r->mint_version_peek(), 36);
+        // Nor does a call whose best share is not in the chain.
+        EXPECT_EQ(r->get_share_version(empty, hx(999)).first, 35);
         EXPECT_EQ(r->mint_version_peek(), 36);
     }
     {
@@ -693,25 +709,62 @@ TEST(AuxPre36ParentKey, WiredProviderBuildsTheNmcBlock)
     EXPECT_TRUE(provider(kNmc, kValue).empty());
 }
 
+TEST(AuxPre36ParentKey, ProviderForwardsTheMintVersion)
+{
+    // The registered provider splits at the version its mint_version() says
+    // on each call: V35 pays the vote-35 shares at their parent keys, V36 is
+    // the canonical split (the named V36 address only).
+    btc::ShareTracker t;
+    t.set_pre_v36_parent_key_payouts(true);
+    FakeNode node{&t, build(t, {{p2pkh(0xd1)}, {p2wpkh(0xd2)}, {p2pkh(0xd3), 36, true, p2pkh(0xd4)}})};
+    c2pool::merged::AuxP2shSplit rule;
+    rule.owner_script = p2pkh(0xdf);
+    const auto split = std::make_shared<const c2pool::merged::AuxP2shSplit>(rule);
+    int64_t version = 35;
+    const auto provider = btc::make_nmc_payout_provider(&node, [&version] { return version; }, split);
+    const auto at35 = provider(kNmc, kValue);
+    EXPECT_EQ(at35, btc::nmc_merged_payouts(t, node.best, kNmc, kValue, 35, rule));
+    version = 36;
+    const auto at36 = provider(kNmc, kValue);
+    EXPECT_EQ(at36, btc::nmc_merged_payouts(t, node.best, kNmc, kValue, 36, rule));
+    ASSERT_FALSE(at35.empty());
+    ASSERT_FALSE(at36.empty());
+    EXPECT_NE(at35, at36) << "the version is read per call, not fixed at wiring";
+    auto pays = [](const btc::NmcPayouts& out, const Script& s) {
+        for (const auto& [k, v] : out)
+            if (k == s) return v > 0;
+        return false;
+    };
+    EXPECT_TRUE(pays(at35, p2pkh(0xd1)));
+    EXPECT_TRUE(pays(at35, p2pkh(0xd2)));
+    EXPECT_FALSE(pays(at36, p2pkh(0xd1))) << "a vote-35 share earns nothing on V36";
+    EXPECT_TRUE(pays(at36, p2pkh(0xd4)));
+}
+
 TEST(AuxPre36ParentKey, RatchetSafeAcrossJobThreads)
 {
     // The job builds call get_share_version under the SHARED tracker lock,
-    // several at once, while the merged-mining thread reads the peek: the
-    // ratchet serializes its own state (run under TSan on vm905).
+    // several at once, while the merged-mining thread reads the peek and the
+    // state: the ratchet serializes its own state (run under TSan on vm905).
+    // An ACTIVATED ratchet (activated_height 1) on a window shorter than the
+    // chain length stays ACTIVATED and writes its confirmation counters on
+    // every call; a VOTING one below the threshold would write nothing.
     btc::ShareTracker t;
     std::vector<Spec> window(64, Spec{p2pkh(0xc1)});
     const auto tip = build(t, window);
-    btc::AutoRatchet r;
+    ASSERT_LT(window.size(), btc::PoolConfig::chain_length());
+    auto rp = ratchet_in("activated", 1);
+    auto& r = *rp;
     std::atomic<int> bad{0};
     std::vector<std::thread> threads;
     for (int k = 0; k < 4; ++k)
         threads.emplace_back([&] {
             for (int i = 0; i < 200; ++i)
-                if (r.get_share_version(t, tip).first != 35) ++bad;
+                if (r.get_share_version(t, tip).first != 36) ++bad;
         });
     threads.emplace_back([&] {
         for (int i = 0; i < 2000; ++i)
-            if (r.mint_version_peek() != 35 || r.state() != btc::RatchetState::VOTING) ++bad;
+            if (r.mint_version_peek() != 36 || r.state() != btc::RatchetState::ACTIVATED) ++bad;
     });
     for (auto& th : threads) th.join();
     EXPECT_EQ(bad.load(), 0);

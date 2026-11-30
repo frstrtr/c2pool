@@ -107,7 +107,10 @@ NmcPayouts nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t c
 // The payout provider main_btc registers: the split at the node's best share
 // under a non-blocking tracker read guard; `mint_version` is the version
 // policy's (AutoRatchet::mint_version_peek). NodeT: best_share_hash() and
-// read_tracker() (a guard that tests false when the tracker is busy).
+// read_tracker() (a guard that tests false when the tracker is busy). The
+// guard is taken first and the best share read under it, as on the DGB lane:
+// btc::NodeImpl::best_share_hash reads the tracker's verified chain and takes
+// no lock of its own, and this runs on the merged-mining thread.
 template <typename NodeT>
 c2pool::merged::MergedMiningManager::PayoutProvider
 make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
@@ -117,11 +120,11 @@ make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
                uint32_t chain_id, uint64_t coinbase_value) -> NmcPayouts {
         if (!node || !split)
             return {};
-        const auto best = node->best_share_hash();
-        if (best.IsNull())
-            return {};
         auto guard = node->read_tracker();
         if (!guard)
+            return {};
+        const auto best = node->best_share_hash();
+        if (best.IsNull())
             return {};
         try {
             return nmc_merged_payouts(*guard, best, chain_id, coinbase_value, mint_version(), *split);
