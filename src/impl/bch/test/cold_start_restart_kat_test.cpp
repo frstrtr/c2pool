@@ -220,6 +220,11 @@ void policy_through_the_p2p_paths() {
         b.m_merkle_root = bch::coin::compute_merkle_root(
             {bch::coin::compute_txid(b.m_txs[0]), bch::coin::compute_txid(b.m_txs[1]),
              bch::coin::compute_txid(b.m_txs[2])});
+        b.m_nonce = 0;   // mined on the test powLimit, like every header here
+        while (!bch::coin::check_pow(
+                   bch::coin::block_hash(static_cast<const bch::coin::BlockHeaderType&>(b)),
+                   b.m_bits, test_params().params.pow_limit))
+            ++b.m_nonce;
         auto mutated = b;
         mutated.m_txs.push_back(mutated.m_txs.back());
         send_block(d, mutated);
