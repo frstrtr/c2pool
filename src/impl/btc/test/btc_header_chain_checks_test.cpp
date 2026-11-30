@@ -14,8 +14,14 @@
 
 #include <impl/btc/coin/header_chain.hpp>
 
+#include <core/leveldb_store.hpp>
+#include <core/pack.hpp>
+
 #include <cstdint>
+#include <filesystem>
+#include <string>
 #include <vector>
+#include <unistd.h>
 
 namespace {
 
@@ -215,4 +221,155 @@ TEST(BtcHeaderChainChecks, CheckpointRootTrustedOnlyWhereTheRuleReadsIt)
     EXPECT_FALSE(chain.add_header(h102_off)) << "the second header after a checkpoint follows the rule";
     const auto h102 = make_header(btc::coin::block_hash(h101), t0 + 600 * 101, kEasyBits);
     EXPECT_TRUE(chain.add_header(h102));
+}
+
+TEST(BtcHeaderChainChecks, TargetRangeIsCheckedOnItsOwn)
+{
+    const auto p = easy_params(2016);
+    uint256 low;
+    low.SetHex("0000000000000000000000000000000000000000000000000000000000000001");
+    EXPECT_TRUE(btc::coin::check_pow(low, kEasyBits, p.pow_limit));
+    EXPECT_FALSE(btc::coin::check_pow(low, 0x2100ffffu, p.pow_limit)) << "above the pow limit";
+    EXPECT_FALSE(btc::coin::check_pow(low, 0x04923456u, p.pow_limit)) << "negative";
+    EXPECT_FALSE(btc::coin::check_pow(low, 0xff123456u, p.pow_limit)) << "overflow";
+    EXPECT_FALSE(btc::coin::check_pow(low, 0u, p.pow_limit)) << "zero";
+
+    // The first header on a checkpoint root: its nBits rule reads the root,
+    // so only the range check stands between a target above the limit and
+    // the chain.
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const auto root = chain.tip();
+    const auto over = make_header(root->block_hash, 1700000000, 0x2100ffffu);
+    EXPECT_FALSE(chain.add_header(over));
+    EXPECT_EQ(chain.height(), 0u);
+}
+
+namespace {
+std::string temp_dir(const char* tag)
+{
+    return (std::filesystem::temp_directory_path() / (std::string(tag) + "_" + std::to_string(::getpid()))).string();
+}
+
+// A stored chain (interval 4): the root at 0 and heights 1..7, ten minutes
+// apart; returns the branch for the rule.
+Branch store_chain(const BTCChainParams& p, const std::string& dir)
+{
+    HeaderChain chain(p, dir);
+    EXPECT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, 1700000000, kStartBits);
+    for (uint32_t h = 2; h <= 7; ++h)
+        EXPECT_TRUE(chain.add_header(b.extend(1700000000 + 600 * (h - 1))));
+    return b;
+}
+
+std::string header_key(const uint256& hash)
+{
+    std::string k = "h";
+    k.append(reinterpret_cast<const char*>(hash.data()), 32);
+    return k;
+}
+} // namespace
+
+TEST(BtcHeaderChainChecks, MissingOrMisplacedAncestorRefusesTheRetarget)
+{
+    // Height 8 retargets over heights 4..7. With height 5's stored entry
+    // missing, or stored at another height, the rule cannot read its window:
+    // the header is refused.
+    const auto p = easy_params(4);
+    for (int variant = 0; variant < 3; ++variant) {
+        const auto dir = temp_dir("btc_hdr_gap");
+        std::filesystem::remove_all(dir);
+        Branch b = store_chain(p, dir);
+        const IndexEntry h5 = b.entries[5 - 1];
+        if (variant > 0) {
+            core::LevelDBOptions o;
+            core::LevelDBStore st(dir, o);
+            ASSERT_TRUE(st.open());
+            if (variant == 1) {
+                ASSERT_TRUE(st.remove(header_key(h5.block_hash)));
+            } else {
+                IndexEntry moved = h5;
+                moved.height = 9;
+                auto packed = pack(btc::coin::IndexEntryDiskV1::from_entry(moved));
+                std::vector<uint8_t> data(reinterpret_cast<const uint8_t*>(packed.data()),
+                                          reinterpret_cast<const uint8_t*>(packed.data()) + packed.size());
+                ASSERT_TRUE(st.put(header_key(h5.block_hash), data));
+            }
+        }
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        ASSERT_EQ(chain.height(), 7u);
+        const auto h8 = b.extend(1700000000 + 600 * 7);
+        if (variant == 0)
+            EXPECT_TRUE(chain.add_header(h8)) << "the whole window";
+        else
+            EXPECT_FALSE(chain.add_header(h8)) << (variant == 1 ? "height 5 missing" : "height 5 stored at 9");
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST(BtcHeaderChainChecks, RetargetWindowBelowACheckpointRoot)
+{
+    // A chain seeded at a checkpoint at 101 (interval 4): the retarget at 104
+    // reads height 100, below the root, so its nBits stand; height 105 follows
+    // the rule.
+    const auto p = easy_params(4, /*root_height=*/101);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_EQ(chain.height(), 101u);
+    Branch b = start_branch(chain, p, 1700000000, kStartBits);   // 102
+    ASSERT_TRUE(chain.add_header(b.extend(1700000600)));          // 103
+    const auto h104 = make_header(b.entries.back().block_hash, 1700001200, 0x2000f00fu);
+    EXPECT_TRUE(chain.add_header(h104)) << "the window starts below the root";
+    IndexEntry e;
+    e.header = h104;
+    e.block_hash = btc::coin::block_hash(h104);
+    e.height = 104;
+    b.entries.push_back(e);
+    const auto off = make_header(e.block_hash, 1700001800, kStartBits);
+    EXPECT_FALSE(chain.add_header(off)) << "105 repeats 104's nBits";
+    EXPECT_TRUE(chain.add_header(b.extend(1700001800)));
+}
+
+TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
+{
+    // Minimum-difficulty rule (testnet), interval 4. The retarget at 4 reads
+    // the root, so each branch picks its own nBits there: the main branch
+    // keeps kStartBits, a side branch forked at 3 takes kSideBits. On the side
+    // branch, a block at the minimum (late) and then a block close to it:
+    // the rule walks back to the last block not at the minimum, the side
+    // branch's height 4, not the main branch's.
+    auto p = easy_params(4);
+    p.allow_min_difficulty = true;
+    constexpr uint32_t kSideBits = 0x2000f00fu;
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const uint32_t t0 = 1700000000;
+    Branch main_b = start_branch(chain, p, t0, kStartBits);          // 1
+    ASSERT_TRUE(chain.add_header(main_b.extend(t0 + 600)));           // 2
+    ASSERT_TRUE(chain.add_header(main_b.extend(t0 + 1200)));          // 3
+    Branch side_b = main_b;                                           // fork at 3
+    for (uint32_t h = 4; h <= 8; ++h)
+        ASSERT_TRUE(chain.add_header(main_b.extend(t0 + 600 * (h - 1)))) << "main " << h;
+    ASSERT_EQ(main_b.entries[4 - 1].header.m_bits, kStartBits);
+
+    auto side_add = [&](uint32_t time, uint32_t bits) {
+        const auto h = make_header(side_b.entries.back().block_hash, time, bits, true, 5);
+        IndexEntry e;
+        e.header = h;
+        e.block_hash = btc::coin::block_hash(h);
+        e.height = side_b.entries.back().height + 1;
+        side_b.entries.push_back(e);
+        return chain.add_header(h);
+    };
+    ASSERT_TRUE(side_add(t0 + 1800, kSideBits)) << "side 4 (reads the root)";
+    ASSERT_TRUE(side_add(t0 + 1800 + 1300, kEasyBits)) << "side 5, late: at the minimum";
+    ASSERT_EQ(chain.height(), 8u) << "the main branch is the best chain";
+    const uint32_t t6 = t0 + 1800 + 1300 + 300;
+    ASSERT_EQ(side_b.next_bits(t6), kSideBits);
+    EXPECT_FALSE(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kStartBits, true, 6)))
+        << "the main branch's last non-minimum nBits";
+    EXPECT_TRUE(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kSideBits, true, 7)))
+        << "the side branch's own";
 }

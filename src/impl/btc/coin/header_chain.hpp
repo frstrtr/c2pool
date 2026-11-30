@@ -254,6 +254,8 @@ struct BTCChainParams {
 /// On BTC the PoW hash and the block-identity hash are the same value
 /// (both SHA256d). LTC distinguishes them: scrypt for PoW, SHA256d for
 /// identity. Function name retained for callsite symmetry across coins.
+/// The header chain checks a header's proof of work against block_hash()
+/// (the same SHA256d value).
 inline uint256 scrypt_hash(const BlockHeaderType& header) {
     auto packed = pack(header);
     return Hash(packed.get_span());
@@ -460,8 +462,9 @@ public:
             entry.status = HEADER_VALID_CHAIN;
             // Minimal header — we don't have the actual header data, but we
             // have the hash. Peers will send headers AFTER this point. The
-            // null prev_block doubles as the "trusted root" marker for the
-            // chain walk in get_header_by_height_internal().
+            // null prev_block (and no nBits) marks it as the checkpoint root:
+            // validate_difficulty accepts a header whose nBits rule reads it
+            // (is_seeded_root), on this root's branch only.
             entry.header.m_previous_block.SetNull();
 
             put_header_internal(cp.hash, entry);
@@ -1266,8 +1269,8 @@ private:
     uint32_t   m_tip_height{0};
     uint256    m_best_work;
 
-    // Peer-reported tip height for fast-sync scrypt skip.
-    // Set from version message; headers below (tip - 2100) skip scrypt PoW.
+    // Peer-reported tip height (version message): paces add_headers'
+    // sub-batches and the sync-progress log. No validation reads it.
     std::atomic<uint32_t> m_peer_tip_height{0};
 
     std::unique_ptr<core::LevelDBStore> m_db;
