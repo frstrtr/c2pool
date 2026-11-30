@@ -356,6 +356,12 @@
         .hash-link:hover {
             text-decoration: underline;
         }
+        span.hash-link {
+            color: var(--text);
+        }
+        span.hash-link:hover {
+            text-decoration: none;
+        }
         
         .worker-name {
             font-family: 'Courier New', monospace;
@@ -640,6 +646,13 @@
         }
         
         var currency_info = {};
+
+        // Explorer links come only from /web/currency_info. No prefix: no
+        // link, never another chain's explorer.
+        function mergedAddressHref(addr) {
+            var p = currency_info.merged_child_address_explorer_url_prefix;
+            return (p && addr) ? p + encodeURIComponent(addr) : null;
+        }
         
         // Load currency info
         d3.json('../web/currency_info', function(info) {
@@ -901,20 +914,21 @@
                     .text(miner.address);
                 
                 // Add external blockchain explorer link
-                addr_div.append('a')
-                    .attr('href', currency_info.address_explorer_url_prefix + miner.address)
-                    .attr('target', '_blank')
-                    .attr('style', 'margin-left: 10px; font-size: 0.8rem;')
-                    .text('↗');
+                if (currency_info.address_explorer_url_prefix)
+                    addr_div.append('a')
+                        .attr('href', currency_info.address_explorer_url_prefix + miner.address)
+                        .attr('target', '_blank')
+                        .attr('style', 'margin-left: 10px; font-size: 0.8rem;')
+                        .text('↗');
                 
                 // Show merged mining (DOGE) address if present
                 if (miner.mergedAddress) {
                     var mergedDiv = header.append('div')
                         .attr('style', 'font-size: 0.8rem; color: #c3a634; margin-top: 4px; font-family: "Courier New", monospace;');
                     mergedDiv.append('span').text('🐕 ');
-                    mergedDiv.append('a')
-                        .attr('href', 'https://blockchair.com/dogecoin/address/' + encodeURIComponent(miner.mergedAddress))
-                        .attr('target', '_blank')
+                    var mergedHref = mergedAddressHref(miner.mergedAddress);
+                    (mergedHref ? mergedDiv.append('a').attr('href', mergedHref).attr('target', '_blank')
+                                : mergedDiv.append('span'))
                         .attr('style', 'color: #c3a634; text-decoration: none;')
                         .text(miner.mergedAddress);
                     if (miner.mergedAutoConverted) {
@@ -923,11 +937,12 @@
                             .attr('title', 'Auto-converted from parent address (same pubkey hash)')
                             .text('(auto)');
                     }
-                    mergedDiv.append('a')
-                        .attr('href', 'https://blockchair.com/dogecoin/address/' + encodeURIComponent(miner.mergedAddress))
-                        .attr('target', '_blank')
-                        .attr('style', 'margin-left: 5px; font-size: 0.7rem; color: #c3a634;')
-                        .text('↗');
+                    if (mergedHref)
+                        mergedDiv.append('a')
+                            .attr('href', mergedHref)
+                            .attr('target', '_blank')
+                            .attr('style', 'margin-left: 5px; font-size: 0.7rem; color: #c3a634;')
+                            .text('↗');
                 }
                 
                 // Worker count badge
@@ -1106,10 +1121,12 @@
                     
                     // Block Hash (link uses SHA256d hash for explorer, display shows PoW hash)
                     var tdHash = document.createElement('td');
-                    var hashLink = document.createElement('a');
+                    var hashLink = document.createElement(currency_info.block_explorer_url_prefix ? 'a' : 'span');
                     hashLink.className = 'hash-link';
-                    hashLink.href = (currency_info.block_explorer_url_prefix || '#') + block.hash;
-                    hashLink.target = '_blank';
+                    if (currency_info.block_explorer_url_prefix) {
+                        hashLink.href = currency_info.block_explorer_url_prefix + block.hash;
+                        hashLink.target = '_blank';
+                    }
                     hashLink.textContent = (block.pow_hash_hex || block.hash || '-').substring(0, 16) + '...';
                     if (block.pow_hash_hex) hashLink.title = 'SHA256d: ' + block.hash + '\nPoW: ' + block.pow_hash_hex;
                     tdHash.appendChild(hashLink);
