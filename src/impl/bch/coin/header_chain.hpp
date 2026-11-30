@@ -260,16 +260,20 @@ inline uint256 target_from_bits(uint32_t bits) {
     return target;
 }
 
-/// Check that a SHA256d PoW hash meets the target specified by nBits.
-inline bool check_pow(const uint256& sha256d_hash_val, uint32_t bits, const uint256& pow_limit) {
+/// nBits decodes to a target that is not negative, not zero, does not
+/// overflow and is not above powLimit (BCHN CheckProofOfWork range rule).
+inline bool target_in_range(uint32_t bits, const uint256& pow_limit) {
     bool negative, overflow;
     uint256 target;
     target.SetCompact(bits, &negative, &overflow);
+    return !negative && !overflow && !target.IsNull() && !(target > pow_limit);
+}
 
-    if (negative || target.IsNull() || overflow || target > pow_limit)
+/// Check that a SHA256d PoW hash meets the target specified by nBits.
+inline bool check_pow(const uint256& sha256d_hash_val, uint32_t bits, const uint256& pow_limit) {
+    if (!target_in_range(bits, pow_limit))
         return false;
-
-    return sha256d_hash_val <= target;
+    return sha256d_hash_val <= target_from_bits(bits);
 }
 
 /// Compute work represented by a compact target.
@@ -284,6 +288,12 @@ inline uint256 get_block_proof(uint32_t bits) {
 
     // work = ~target / (target + 1) + 1
     return (~target / (target + uint256::ONE)) + uint256::ONE;
+}
+
+/// Work of a header on a chain with this powLimit: zero unless nBits is in
+/// range (target_in_range).
+inline uint256 get_block_proof(uint32_t bits, const uint256& pow_limit) {
+    return target_in_range(bits, pow_limit) ? get_block_proof(bits) : uint256::ZERO;
 }
 
 // ─── BCH Difficulty (ASERT / aserti3-2d) ─────────────────────────────────────
@@ -355,7 +365,9 @@ public:
             LOG_INFO << "[EMB-BCH] HeaderChain LevelDB opened at " << m_db_path;
             load_from_db();
             const bool orphan_rows = m_tip.IsNull() && !m_height_index.empty();
-            if (orphan_rows || (!m_tip.IsNull() && !store_matches_root())) {
+            if (orphan_rows
+                || (!m_tip.IsNull() && (!store_matches_root() || !verify_stored_chain()
+                                        || !prune_off_chain_rows()))) {
                 if (!set_aside_store())
                     return false;
             }
@@ -635,11 +647,14 @@ private:
                 return false; // wrong genesis
             }
 
+            if (!target_in_range(header.m_bits, m_params.pow_limit))
+                return false;
+
             IndexEntry entry;
             entry.header = header;
             entry.block_hash = bhash;
             entry.height = 0;
-            entry.chain_work = get_block_proof(header.m_bits);
+            entry.chain_work = get_block_proof(header.m_bits, m_params.pow_limit);
             entry.status = HEADER_VALID_CHAIN;
 
             put_header_internal(bhash, entry);
@@ -669,6 +684,14 @@ private:
         if (new_height <= m_params.root_height()) {
             LOG_WARNING << "[EMB-BCH] REJECT header at height=" << new_height
                         << " (at or below the root " << m_params.root_height() << ")";
+            return false;
+        }
+
+        // Target range: every header, before any work is credited.
+        if (!target_in_range(header.m_bits, m_params.pow_limit)) {
+            LOG_WARNING << "[EMB-BCH] nBits out of range at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " bits=0x" << std::hex << header.m_bits << std::dec;
             return false;
         }
 
@@ -711,7 +734,7 @@ private:
         entry.header = header;
         entry.block_hash = bhash;
         entry.height = new_height;
-        entry.chain_work = prev.chain_work + get_block_proof(header.m_bits);
+        entry.chain_work = prev.chain_work + get_block_proof(header.m_bits, m_params.pow_limit);
         entry.status = HEADER_VALID_CHAIN;
 
         put_header_internal(bhash, entry);
@@ -800,7 +823,9 @@ private:
         // asert.hpp asserts tip_height >= anchor.height. nBits of a header whose
         // parent is below the ASERT anchor is not checked here (the earlier DAA
         // is not implemented); on mainnet the chain root (955700) is above the
-        // ASERT anchor (661647), so no such header is accepted there.
+        // ASERT anchor (661647), so no such header is accepted there. Every
+        // header's target range and PoW are checked (add_header_internal), so
+        // such a header adds only the work its hash carries.
         if (static_cast<int64_t>(tip.height) < m_params.asert.anchor.height)
             return true;
 
@@ -885,6 +910,97 @@ private:
             if (!cp->chain_work.IsNull() && root->chain_work != cp->chain_work)
                 return false;
         }
+        return true;
+    }
+
+    /// The stored chain is re-verified on load. Every index row from the root
+    /// to the tip holds the header whose hash is its key, at that height. Above
+    /// the root, the header's prev is the row below, its nBits is in range and
+    /// met by its hash, and its chain work is the row below's plus its proof.
+    /// The root's chain work is the checkpoint's (ONE when none), or the
+    /// genesis header's own proof. The tip's chain work is the best work.
+    bool verify_stored_chain() const {
+        const uint32_t root_h = m_params.root_height();
+        const auto& cp = m_params.fast_start_checkpoint;
+        uint256 prev_hash;
+        uint256 prev_work;
+        for (uint32_t h = root_h; h <= m_tip_height; ++h) {
+            auto it = m_height_index.find(h);
+            if (it == m_height_index.end())
+                return false;
+            IndexEntry e;
+            if (!try_load_header_from_db_internal(it->second, e))
+                return false;
+            if (e.height != h || e.block_hash != it->second)
+                return false;
+            if (h == root_h) {
+                uint256 want;
+                if (root_h == 0 && block_hash(e.header) == m_params.genesis_hash) {
+                    if (!target_in_range(e.header.m_bits, m_params.pow_limit))
+                        return false;
+                    want = get_block_proof(e.header.m_bits, m_params.pow_limit);
+                } else {
+                    if (!e.header.m_previous_block.IsNull())
+                        return false;
+                    want = (cp && !cp->chain_work.IsNull()) ? cp->chain_work : uint256::ONE;
+                }
+                if (e.chain_work != want)
+                    return false;
+            } else {
+                if (block_hash(e.header) != it->second)
+                    return false;
+                if (e.header.m_previous_block != prev_hash)
+                    return false;
+                if (!check_pow(it->second, e.header.m_bits, m_params.pow_limit))
+                    return false;
+                if (e.chain_work != prev_work + get_block_proof(e.header.m_bits, m_params.pow_limit))
+                    return false;
+            }
+            prev_hash = it->second;
+            prev_work = e.chain_work;
+        }
+        if (prev_work != m_best_work) {
+            LOG_WARNING << "[EMB-BCH] stored chain: tip chain work differs from the best work";
+            return false;
+        }
+        return true;
+    }
+
+    /// Header rows off the indexed chain are removed from the store: only
+    /// re-verified rows stay (an off-chain header is fetched again when a peer
+    /// announces it). False when the store cannot be scanned.
+    bool prune_off_chain_rows() {
+        std::vector<std::string> drop;
+        const bool scanned = m_db->for_each_prefix("h",
+            [&](const std::string& key, const std::vector<uint8_t>& value) {
+                if (key.size() != 33) {
+                    drop.push_back(key);
+                    return true;
+                }
+                uint256 hash;
+                memcpy(hash.data(), key.data() + 1, 32);
+                try {
+                    PackStream ps(value);
+                    IndexEntryDiskV1 disk;
+                    ps >> disk;
+                    const IndexEntry e = disk.to_entry();
+                    auto it = m_height_index.find(e.height);
+                    if (it == m_height_index.end() || it->second != hash)
+                        drop.push_back(key);
+                } catch (const std::exception&) {
+                    drop.push_back(key);
+                }
+                return true;
+            });
+        if (!scanned) {
+            LOG_WARNING << "[EMB-BCH] stored chain: header rows cannot be scanned";
+            return false;
+        }
+        for (const auto& k : drop)
+            m_db->remove(k);
+        if (!drop.empty())
+            LOG_INFO << "[EMB-BCH] stored chain: removed " << drop.size()
+                     << " header rows off the indexed chain";
         return true;
     }
 
