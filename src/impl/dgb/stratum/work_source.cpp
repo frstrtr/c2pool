@@ -270,9 +270,15 @@ bool DGBWorkSource::embedded_chain_serves() const
     // old height and prevhash: digibyted's template when bound, else no work
     // (no latch).
     // Only a tip whose own PoW the chain verified (template_tip_hash): a
-    // continuity header on the tip is no parent to build on.
-    if (!chain_.template_tip_hash())
+    // header appended unchecked on the tip is no parent to build on. Told
+    // once while it lasts.
+    if (!chain_.template_tip_hash()) {
+        if (chain_.tip_hash() && tip_state_.exchange(3) != 3)
+            LOG_WARNING << "[DGB-STRATUM] header chain tip " << u256_be_display_hex(*chain_.tip_hash())
+                        << " was appended without its proof of work checked: no work from the header chain "
+                           "until a verified header tops it";
         return false;
+    }
     const uint32_t recent = tip_recent_sec_.load();
     if (recent == 0)
         return true;
@@ -296,12 +302,12 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
 {
     // The tip block id as GBT-conventional big-endian display hex, drawn from
     // the SAME source as get_current_work_template()'s previousblockhash field
-    // (chain_.tip_hash(), the #216 HeaderChain accessor) through the SAME
-    // u256_be_display_hex formatter -- ONE truthful source, so the dedicated
-    // getter and the assembled template can never silently diverge. Empty
-    // string when the chain carries no real tip hash (tip_hash() == nullopt:
-    // an empty chain, or the block_hash==0 sentinel from the not-yet-wired
-    // embedded P2P header ingest) -- a truthful absence, never a fabricated id.
+    // (chain_.template_tip_hash(): the HeaderChain tip, when its own PoW was
+    // verified) through the SAME u256_be_display_hex formatter -- ONE truthful
+    // source, so the dedicated getter and the assembled template can never
+    // silently diverge. Empty string when the chain carries no verified real
+    // tip hash (an empty chain, the block_hash==0 sentinel, or a tip appended
+    // unchecked) -- a truthful absence, never a fabricated id.
     // The same source choice as the template (embedded_chain_serves): while
     // the embedded chain is behind its tip, the job push follows digibyted's
     // tip, not the syncing chain's.

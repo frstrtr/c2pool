@@ -120,6 +120,7 @@ TEST(DgbTemplateTip, AContinuityTipIsNeverThePrevhash)
     const std::string y_hex = dgb::coin::u256_be_display_hex(dgb::coin::u256(0x2222));
     EXPECT_NE(ws.get_current_gbt_prevhash(), y_hex) << "an unproved header became the job's parent";
     EXPECT_TRUE(ws.get_current_gbt_prevhash().empty()) << "no digibyted bound: no work";
+    EXPECT_FALSE(ws.template_servable()) << "the work gate takes an unproved tip for a servable template";
     ws.set_gbt_tip_fn([]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
         return dgb::stratum::DGBWorkSource::GbtTip{std::string(64, '7'), "1a00ffff", 20000000};
     });
@@ -129,6 +130,7 @@ TEST(DgbTemplateTip, AContinuityTipIsNeverThePrevhash)
     z.block_hash = dgb::coin::u256(0x3333);
     ASSERT_EQ(hc.validate_and_append(z), c2pool::dgb::IngestResult::VALIDATED_SCRYPT);
     EXPECT_EQ(ws.get_current_gbt_prevhash(), dgb::coin::u256_be_display_hex(dgb::coin::u256(0x3333)));
+    EXPECT_TRUE(ws.template_servable());
 }
 
 // A failed getblocktemplate is cached as long as a

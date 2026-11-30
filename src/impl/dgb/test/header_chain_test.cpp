@@ -97,6 +97,14 @@ TEST(HeaderChainValidate, AContinuityTipIsNoTemplateTip)
     ASSERT_EQ(hc.validate_and_append(z), IngestResult::VALIDATED_SCRYPT);
     ASSERT_TRUE(hc.template_tip_hash().has_value());
     EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x3333));
+    // A restored verified header stays verified.
+    const auto verified_tail = hc.tail_after(1);   // Z
+    hc.truncate_after(1);
+    EXPECT_FALSE(hc.tip_verified());
+    hc.restore_tail(verified_tail);
+    EXPECT_TRUE(hc.tip_verified()) << "a restored verified header was taken as unchecked";
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x3333));
 
     HeaderChain seeded;
     HeaderSample t{SCRYPT, 2000, 100};

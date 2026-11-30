@@ -389,8 +389,9 @@ public:
     /// dashd_fallback closure (#726). Returns nullopt when the seam is unbound,
     /// no digibyted creds are armed, or the RPC call fails -- both fields then
     /// stay a truthful ABSENCE exactly as before (never a fabricated tip/bits).
-    /// Consumed ONLY when the embedded chain has no tip; a real embedded tip
-    /// always wins (single truthful source, never a prevhash/bits height split).
+    /// Consumed ONLY when the embedded chain serves no tip (none, behind, or one
+    /// appended unchecked: HeaderChain::template_tip_hash); a verified embedded
+    /// tip always wins (single truthful source, never a prevhash/bits height split).
     struct GbtTip {
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
@@ -626,7 +627,7 @@ private:
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;
     mutable std::optional<TemplateSummary> summary_;   // under summary_mutex_
-    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT
+    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT, 3 unverified tip
     mutable std::mutex          tip_clock_mutex_;
     std::function<int64_t()>    tip_clock_;      // under tip_clock_mutex_
     int64_t tip_age() const;   // seconds since the chain's median time past
@@ -680,7 +681,8 @@ private:
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
-    // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
+    // get_current_gbt_prevhash() ONLY when the embedded chain serves no tip
+    // (embedded_chain_serves(): no verified tip, or behind).
     std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)
