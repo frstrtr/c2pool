@@ -317,6 +317,9 @@ public:
 
     /// Whether the handshake with the peer is complete.
     bool is_handshake_complete() const { return m_handshake_complete; }
+    /// The address this transport dials (the connected peer once the
+    /// handshake is complete).
+    const NetService& target_address() const { return m_target_addr; }
 
     /// Send BIP 35 mempool request — ask peer to announce all mempool txs via inv.
     void send_mempool() {

@@ -876,15 +876,21 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   /api/node_topology -- BCHN embedded daemon peers + synced height.
         mi->set_node_topology_fn([&daemon]() { return daemon.dashboard_topology(); });
         //   /api/coin_peers -- the CoinAddrMan tried-peer set (good-citizen,
-        //   default-ON feed shaped after the DGB wire). Empty array unless
-        //   --coin-p2p-discover armed the manager; keyed "bch" (the feed key that
-        //   http_fetch_coin_peers and other lanes select on).
+        //   default-ON feed shaped after the DGB wire), keyed "bch" (the feed
+        //   key that http_fetch_coin_peers and other lanes select on). Without
+        //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
+        //   explicit --peer transport's connected peer is listed instead, so the
+        //   feed is not empty while the node is connected to the BCH network.
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();
             if (auto* pm = daemon.peer_manager()) {
                 for (const auto& pe : pm->get_tried_peers(25))
                     bch_arr.push_back(pe.to_string());
+            }
+            if (bch_arr.empty()) {
+                if (const auto peer = daemon.connected_peer())
+                    bch_arr.push_back(peer->to_string());
             }
             r["bch"] = bch_arr;
             return r;
