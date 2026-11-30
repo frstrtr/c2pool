@@ -225,6 +225,11 @@ public:
     void update_stratum_worker(const std::string& session_id,
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
+    /// Refresh the session's TCP round-trip latency (ms). The stratum session
+    /// samples it from the kernel on every accepted submit; without this
+    /// override the base no-op kept the value sampled at authorize, so the
+    /// dashboard's Latency column froze at the connect-time reading.
+    void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
 
     /// Best Share card feed. The stratum session calls record_best_pseudoshare
     /// for every accepted pseudoshare with its achieved difficulty and the

@@ -53,6 +53,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_remove_owns_data_test.cpp
         share_test.cpp
         stratum_merkle_branch_test.cpp
+        stratum_worker_rtt_test.cpp
         submit_flood_gate_test.cpp
         template_capture_test.cpp
         template_other_txs_test.cpp
