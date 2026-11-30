@@ -318,8 +318,9 @@ public:
         }
     }
 
-    /// Tests: called on each new slot's driver before it dials (the dial
-    /// interval, a handle to the driver).
+    /// Tests only: called on each new slot's driver before it dials (the dial
+    /// interval, a handle to the driver). It runs under m_mutex (connect_peer),
+    /// so it must not call back into the broadcaster.
     using SlotConfigurator = std::function<void(ltc::coin::p2p::NodeP2P<BroadcasterConfig>&)>;
     void set_slot_configurator(SlotConfigurator f) { m_slot_configurator = std::move(f); }
 

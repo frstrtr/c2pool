@@ -22,7 +22,10 @@
 //   (G) a dial that ends (refused, or connected and then closed by the peer)
 //       is no longer in flight: the next tick dials again;
 //   (H) ltc::coin::Node::start_p2p stops the driver it replaces: its late
-//       connection is closed unused.
+//       connection is closed unused;
+//   (I) a dial whose completion never reports stops holding the next tick
+//       after DIAL_IN_FLIGHT_MAX (shortened here);
+//   (J) connect() on a stopped driver dials nothing.
 // (D) and (F) count SYN-SENT sockets in /proc/net/tcp: Linux only. Every
 // stop() here runs on the driver's io_context thread (on_io), as in the
 // nodes: the broadcaster is stopped on that thread or after its loop.
@@ -147,6 +150,21 @@ size_t read_until(tcp::socket& s, std::chrono::milliseconds limit, bool& eof)
     return got;
 }
 
+// Accept one connection on `lis` within `limit` (non-blocking polls): a
+// driver that never dials makes the test fail, not hang.
+bool accept_within(tcp::acceptor& lis, tcp::socket& s, std::chrono::milliseconds limit)
+{
+    boost::system::error_code ec;
+    lis.non_blocking(true, ec);
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+        lis.accept(s, ec);
+        if (!ec) return true;
+        std::this_thread::sleep_for(20ms);
+    }
+    return false;
+}
+
 struct IoRunner {
     boost::asio::io_context& ioc;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> guard;
@@ -215,9 +233,7 @@ TEST(LtcCoinDialInFlight, AStoppedDriverClosesALateConnectionUnused)
         });
         boost::asio::io_context pio;
         tcp::socket peer(pio);
-        boost::system::error_code ec;
-        lis.accept(peer, ec);
-        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(accept_within(lis, peer, 5000ms)) << "the pending connect never completed";
         got = read_until(peer, 3000ms, eof);
     }
     EXPECT_EQ(got, 0u) << "no version on a stopped driver's connection";
@@ -244,9 +260,13 @@ TEST(LtcCoinDialInFlight, TheBroadcasterStopsASlotItDropsWhileItDials)
     int configured = 0;
     size_t got = 0;
     bool eof = false, reached = false;
+    // Declared before the io thread: on a failing ASSERT the IoRunner stops
+    // the ioc first, then the broadcaster goes on this thread with nothing
+    // running.
+    std::unique_ptr<c2pool::merged::CoinBroadcaster> bc;
     {
         IoRunner run(ioc);
-        auto bc = std::make_unique<c2pool::merged::CoinBroadcaster>(
+        bc = std::make_unique<c2pool::merged::CoinBroadcaster>(
             ioc, "LTC", std::vector<std::byte>(8, std::byte{0}), NetService("127.0.0.1", bh.port),
             dir.string(), pm);
         bc->set_slot_configurator([&](ltc::coin::p2p::NodeP2P<c2pool::merged::BroadcasterConfig>& n) {
@@ -344,8 +364,7 @@ TEST(LtcCoinDialInFlight, ADialThatEndsLetsTheNextTickDial)
             boost::system::error_code ec;
             {
                 tcp::socket first(pio);
-                lis.accept(first, ec);
-                ASSERT_FALSE(ec) << ec.message();
+                ASSERT_TRUE(accept_within(lis, first, 5000ms)) << "the first dial never arrived";
             }   // the peer closes the first connection
             lis.non_blocking(true, ec);
             const auto end = std::chrono::steady_clock::now() + 3500ms;
@@ -405,4 +424,57 @@ TEST(LtcCoinDialInFlight, TheCoinNodeStopsTheDriverItReplaces)
     ASSERT_TRUE(reached) << "the replaced driver's pending connect completed";
     EXPECT_EQ(got, 0u) << "the replaced driver sent nothing: it was stopped";
     EXPECT_TRUE(eof);
+}
+
+// (I) A dial that never completes (a connect stuck in SYN-SENT) holds the
+// tick only for DIAL_IN_FLIGHT_MAX (2 s here, 180 s in the nodes): then the
+// tick dials again.
+TEST(LtcCoinDialInFlight, AStuckDialStopsHoldingTheTickAfterTheExpiry)
+{
+    if (!have_proc_net_tcp()) GTEST_SKIP() << "no /proc/net/tcp";
+    QuietLog quiet;
+    Blackhole bh;
+    boost::asio::io_context ioc;
+    TestConfig cfg;
+    ltc::interfaces::Node coin;
+    auto node = make_driver(ioc, cfg, coin);
+    node->set_dial_in_flight_max(std::chrono::seconds(2));
+    {
+        IoRunner run(ioc);
+        on_io(ioc, [&] { node->connect(NetService("127.0.0.1", bh.port)); });
+        std::this_thread::sleep_for(1500ms);
+        EXPECT_EQ(syn_sent_to(bh.port), 1) << "held while the dial is younger than the expiry";
+        std::this_thread::sleep_for(3000ms);
+        const int n = syn_sent_to(bh.port);
+        EXPECT_GE(n, 2) << "dialed again after the expiry";
+        EXPECT_LE(n, 3) << "once per expiry, not once per tick";
+        on_io(ioc, [&] { node->stop(); });
+    }
+    node.reset();
+}
+
+// (J) connect() on a stopped driver: no dial.
+TEST(LtcCoinDialInFlight, ConnectAfterStopDialsNothing)
+{
+    QuietLog quiet;
+    boost::asio::io_context ioc;
+    tcp::acceptor lis(ioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    const uint16_t port = lis.local_endpoint().port();
+    TestConfig cfg;
+    ltc::interfaces::Node coin;
+    auto node = make_driver(ioc, cfg, coin);
+    bool reached = false;
+    {
+        IoRunner run(ioc);
+        on_io(ioc, [&] {
+            node->stop();
+            node->connect(NetService("127.0.0.1", port));
+        });
+        boost::asio::io_context pio;
+        tcp::socket s(pio);
+        reached = accept_within(lis, s, 2500ms);
+    }
+    EXPECT_FALSE(reached) << "a stopped driver does not dial";
+    EXPECT_TRUE(node->stopped());
+    node.reset();
 }

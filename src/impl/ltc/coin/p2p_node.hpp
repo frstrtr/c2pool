@@ -74,6 +74,7 @@ private:
     // never reported must not stop redials); counting, not a flag, so the end
     // of the older dial does not count as the end of the newer one.
     static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    std::chrono::seconds m_dial_in_flight_max{DIAL_IN_FLIGHT_MAX};   // tests shorten it
     int m_dials_in_flight = 0;
     std::chrono::steady_clock::time_point m_dial_started{};
     // stop(): the owner dropped this driver; no dial starts, a dial that still
@@ -196,11 +197,13 @@ public:
     bool dial_in_flight() const
     {
         return m_dials_in_flight > 0
-            && std::chrono::steady_clock::now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+            && std::chrono::steady_clock::now() - m_dial_started < m_dial_in_flight_max;
     }
 
     /// Tests: the reconnect tick (default 30 s). Before connect().
     void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    /// Tests: DIAL_IN_FLIGHT_MAX (default 180 s).
+    void set_dial_in_flight_max(std::chrono::seconds s) { m_dial_in_flight_max = s; }
     bool stopped() const { return m_stopped; }
 
     // INetwork
