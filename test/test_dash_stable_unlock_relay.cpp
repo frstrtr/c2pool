@@ -25,7 +25,12 @@
 //         with its full remember/forget bracket;
 //       - a c2pool peer is pushed both, with the unlock in the bracket;
 //       - an instance-keyed peer is pushed a share that lists the unlock by
-//         its instance hash (an id that peer derives from the body).
+//         its instance hash (an id that peer derives from the body);
+//   * the REAL broadcast_share with several loopback peers: a share listing a
+//     version 2 unlock by its txid is counted as sent (marked) when a c2pool
+//     peer is pushed it, and stays unmarked when every peer is non-c2pool;
+//   * the REAL Legacy sharereq handler serves that withheld share to a
+//     non-c2pool peer: a good sharereply that carries the share and no tx body.
 //
 // Folded into the existing `test_dash_node` target.
 
@@ -33,6 +38,7 @@
 
 #include <impl/dash/node.hpp>
 #include <impl/dash/config.hpp>
+#include <impl/dash/messages.hpp>
 #include <impl/dash/share.hpp>
 #include <impl/dash/tx_wire_identity.hpp>
 #include <impl/dash/coin/block.hpp>
@@ -49,7 +55,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "data/dash_block_testnet_1599900.inc"
@@ -290,8 +300,7 @@ TEST(DashStableUnlockRelay, InstanceKeyedPeerIsNotPushedAShareListingAnUnlockByT
     ASSERT_NE(shares, nullptr) << "control: the ordinary share must still go out";
     EXPECT_TRUE(payload_contains(*shares, h_plain));
     EXPECT_FALSE(payload_contains(*shares, h_unlock))
-        << "a share listing a version 2 unlock by its txid reached an instance-keyed "
-           "peer: it disconnects on the unknown transaction (p2p.py handle_shares)";
+        << "a share listing a version 2 unlock by its txid was pushed to a non-c2pool peer";
 
     const Frame* remember = find_frame(frames, "remember_tx");
     ASSERT_NE(remember, nullptr) << "control: the ordinary tx is remembered first";
@@ -302,8 +311,7 @@ TEST(DashStableUnlockRelay, InstanceKeyedPeerIsNotPushedAShareListingAnUnlockByT
     ASSERT_NE(forget, nullptr) << "control: the ordinary tx is forgotten after";
     EXPECT_TRUE(payload_contains(*forget, h_plain));
     EXPECT_FALSE(payload_contains(*forget, h_unlock))
-        << "forget_tx of an id the peer never stored raises KeyError there "
-           "(p2p.py handle_forget_tx), which disconnects";
+        << "no forget_tx entry for a tx this peer was not sent";
 }
 
 TEST(DashStableUnlockRelay, InstanceKeyedPeerGetsNothingWhenEveryShareListsAnUnlock)
@@ -386,4 +394,160 @@ TEST(DashStableUnlockRelay, InstanceKeyedPeerIsPushedAnUnlockListedByInstanceHas
     const Frame* remember = find_frame(frames, "remember_tx");
     ASSERT_NE(remember, nullptr);
     EXPECT_TRUE(payload_contains(*remember, tx_bytes(unlock)));
+}
+
+// ── node: broadcast_share and the sharereq handler, several loopback peers ───
+
+namespace {
+
+// dash::Node (NodeImpl plus the Legacy/Actual message handlers) with the
+// broadcast mark set (m_shared_share_hashes) readable.
+struct RelayNode : dash::Node {
+    RelayNode(boost::asio::io_context* ctx, dash::Config* cfg)
+        : dash::NodeImpl(ctx, cfg), dash::Node(ctx, cfg) {}
+    bool marked_shared(const uint256& h) const { return m_shared_share_hashes.count(h) != 0; }
+    dash::Legacy& legacy() { return *this; }
+};
+
+// One loopback connection to the node, its own io thread draining our writes.
+struct PeerEnd {
+    LoopbackPair pair;
+    StubCommunicator stub;
+    dash::NodeImpl::peer_ptr peer;
+    std::unique_ptr<IoThread> io;
+    std::optional<pool::PeerConnectionType> type;
+
+    std::vector<Frame> frames() { return read_frames(*pair.theirs, std::chrono::milliseconds(400)); }
+};
+
+// One node and one handshaken peer per (nonce, subversion). The ends are
+// declared first so they outlive the node, whose peers' sockets run on their
+// io_contexts. Handshake frames are drained before the test starts.
+struct MultiPeerRig {
+    std::vector<std::unique_ptr<PeerEnd>> ends;
+    dash::Config cfg{"dash-stable-unlock-relay-kat"};
+    std::unique_ptr<RelayNode> node;
+
+    explicit MultiPeerRig(const std::vector<std::pair<std::uint64_t, std::string>>& peers)
+    {
+        cfg.pool()->m_prefix = test_prefix();
+        for (std::size_t i = 0; i < peers.size(); ++i)
+            ends.push_back(std::make_unique<PeerEnd>());
+        node = std::make_unique<RelayNode>(&ends.front()->pair.ioc_node, &cfg);
+        for (std::size_t i = 0; i < peers.size(); ++i) {
+            PeerEnd& e = *ends[i];
+            e.peer = make_socket_peer(e.pair, e.stub);
+            e.io = std::make_unique<IoThread>(e.pair.ioc_node);
+            e.type = node->handle_version(make_version(peers[i].first, peers[i].second), e.peer);
+            EXPECT_TRUE(e.type.has_value()) << "handshake " << i << " must be accepted at the cold floor";
+        }
+        for (auto& e : ends)
+            (void)read_frames(*e->pair.theirs, std::chrono::milliseconds(300));
+    }
+
+    ~MultiPeerRig()
+    {
+        for (auto& e : ends)
+            e->io->stop(e->pair.ioc_node);
+        node.reset();
+    }
+};
+
+struct UnlockShare {
+    dash::coin::MutableTransaction unlock;
+    uint256 txid;
+};
+
+// The first version 2 unlock of block 1599900, registered as a template tx
+// under its stable txid, and a share listing it by that txid.
+UnlockShare add_unlock_share(RelayNode& node, const uint256& share_hash)
+{
+    const RealBlock& b = block_1599900();
+    const size_t iu = first_index(b, true);
+    EXPECT_NE(iu, 0u);
+    UnlockShare u{b.block.m_txs[iu], b.txids[iu]};
+    node.register_template_txs({dash::coin::Transaction(u.unlock)}, {u.txid});
+    node.tracker().add(make_share(share_hash, {u.txid}));
+    return u;
+}
+
+} // namespace
+
+TEST(DashStableUnlockRelay, BroadcastCountsAnUnlockShareSentWhenAC2poolPeerGetsIt)
+{
+    MultiPeerRig rig({{0x2c2c'0a6e'7000'0005ull, "17.0-kat"},
+                      {0x2c2c'0a6e'7000'0006ull, "c2pool"}});
+    const uint256 s(0x9401u);
+    const UnlockShare u = add_unlock_share(*rig.node, s);
+    ASSERT_FALSE(rig.node->marked_shared(s));
+
+    rig.node->broadcast_share(s);
+    EXPECT_TRUE(rig.node->marked_shared(s))
+        << "pushed to the c2pool peer, so counted as sent";
+
+    const auto other = rig.ends[0]->frames();
+    EXPECT_EQ(find_frame(other, "shares"), nullptr) << "not pushed to the non-c2pool peer";
+    EXPECT_EQ(find_frame(other, "remember_tx"), nullptr);
+    EXPECT_EQ(find_frame(other, "forget_tx"), nullptr);
+
+    const auto c2 = rig.ends[1]->frames();
+    const Frame* shares = find_frame(c2, "shares");
+    ASSERT_NE(shares, nullptr) << "the c2pool peer is pushed the share";
+    EXPECT_TRUE(payload_contains(*shares, u.txid));
+    const Frame* remember = find_frame(c2, "remember_tx");
+    ASSERT_NE(remember, nullptr);
+    EXPECT_TRUE(payload_contains(*remember, tx_bytes(u.unlock)));
+}
+
+TEST(DashStableUnlockRelay, BroadcastLeavesAnUnlockShareUnmarkedWithOnlyNonC2poolPeers)
+{
+    MultiPeerRig rig({{0x2c2c'0a6e'7000'0007ull, "17.0-kat"},
+                      {0x2c2c'0a6e'7000'0008ull, "p2pool-dash"}});
+    const uint256 s(0x9501u);
+    (void)add_unlock_share(*rig.node, s);
+
+    rig.node->broadcast_share(s);
+    EXPECT_FALSE(rig.node->marked_shared(s))
+        << "pushed to no peer, so not counted as sent (the next broadcast retries it)";
+    for (std::size_t i = 0; i < rig.ends.size(); ++i) {
+        const auto frames = rig.ends[i]->frames();
+        EXPECT_EQ(find_frame(frames, "shares"), nullptr) << "peer " << i;
+        EXPECT_EQ(find_frame(frames, "remember_tx"), nullptr) << "peer " << i;
+        EXPECT_EQ(find_frame(frames, "forget_tx"), nullptr) << "peer " << i;
+    }
+}
+
+TEST(DashStableUnlockRelay, NonC2poolPeerIsServedTheWithheldShareBySharereq)
+{
+    MultiPeerRig rig({{0x2c2c'0a6e'7000'0009ull, "17.0-kat"}});
+    PeerEnd& e = *rig.ends[0];
+    ASSERT_TRUE(e.type.has_value());
+    ASSERT_EQ(*e.type, pool::PeerConnectionType::legacy)
+        << "a non-c2pool peer at the cold floor speaks the legacy protocol";
+    const uint256 s(0x9601u);
+    const UnlockShare u = add_unlock_share(*rig.node, s);
+
+    ASSERT_TRUE(rig.node->send_shares(e.peer, {s}).empty()) << "control: withheld from the push";
+
+    const uint256 req_id(0x7701u);
+    rig.node->legacy().handle_message(
+        dash::message_sharereq::make_raw(req_id, std::vector<uint256>{s}, uint64_t{0},
+                                         std::vector<uint256>{}),
+        e.peer);
+
+    const auto frames = e.frames();
+    EXPECT_EQ(find_frame(frames, "shares"), nullptr);
+    EXPECT_EQ(find_frame(frames, "remember_tx"), nullptr);
+    EXPECT_EQ(find_frame(frames, "forget_tx"), nullptr);
+    const Frame* reply = find_frame(frames, "sharereply");
+    ASSERT_NE(reply, nullptr) << "the sharereq is answered";
+    PackStream ps{std::span<const std::byte>(reply->payload)};
+    const auto parsed = dash::message_sharereply::make(ps);
+    EXPECT_EQ(parsed->m_id, req_id);
+    EXPECT_EQ(parsed->m_result, dash::ShareReplyResult::good);
+    ASSERT_EQ(parsed->m_shares.size(), 1u) << "the withheld share is served";
+    EXPECT_TRUE(payload_contains(*reply, u.txid))
+        << "the served share lists the unlock by its stable txid";
+    EXPECT_FALSE(payload_contains(*reply, tx_bytes(u.unlock)))
+        << "a share reply carries no tx body";
 }
