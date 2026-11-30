@@ -23,9 +23,11 @@
 //       header keeps it catching up (main_bip110 reads the chain after the
 //       batch); a full batch that added nothing leaves the work gate open;
 //   [G] caught up and still below the view: the wait ends after
-//       kBelowViewWaitSec of consecutive caught-up rounds (the reorg path),
-//       not before; a round while header sync catches up, or the view
-//       following again, restarts the clock;
+//       kBelowViewWaitSec (2 h) of consecutive caught-up rounds in which the
+//       peers report heights below the view too (the reorg path), not
+//       before; a peer at the view's height or above, or none reporting a
+//       height, means no deadline; a round while header sync catches up, or
+//       the view following again, restarts the clock;
 //   [H] a best the chain holds off its active branch, with the tip below the
 //       view: a reorg, rolled back (not a wait);
 //   [I] the boundary: a tip exactly at the view's height with another block
@@ -86,6 +88,7 @@ struct Rig {
     uint32_t tip{0};
     std::map<uint32_t, uint256> active;   // the header chain's active blocks by height
     std::map<uint256, uint32_t> held;     // blocks the chain holds off its active branch
+    uint32_t peer_height{0};              // the best height the peers report (0 = none)
     int rollbacks{0}, reanchors{0};
     size_t fetched{0};
     UtxoFollowHost::Clock::time_point clock{UtxoFollowHost::Clock::time_point{} + std::chrono::hours(1)};
@@ -108,6 +111,7 @@ struct Rig {
             return std::nullopt;
         };
         h.now = [this]() { return clock; };
+        h.peer_best_height = [this]() { return peer_height; };
         h.connect = [](const BlockType&, uint32_t) { return false; };
         h.rollback = [this]() { ++rollbacks; return false; };
         h.reanchor = [this]() { ++reanchors; coins = 0; view_best.SetNull(); view_height = 0; return true; };
@@ -366,67 +370,123 @@ int run_utxo_resync_kat()
         CHECK(!header_batch_more_follow(1999, true), "[F] a short batch: caught up");
     }
     {
+        CHECK(below_view_deadline_counts(995, 1000), "[G] peers below the view: the deadline counts");
+        CHECK(!below_view_deadline_counts(1000, 1000) && !below_view_deadline_counts(1200, 1000),
+              "[G] a peer at the view's height or above: no deadline");
+        CHECK(!below_view_deadline_counts(0, 1000), "[G] no peer height reported: no deadline");
+    }
+    using std::chrono::seconds;
+    constexpr int64_t W = UtxoFollower::kBelowViewWaitSec;
+    CHECK(W == 2 * 60 * 60, "[G] the deadline is 2 h");
+    {
+        // Caught up below the view, the peers below it too.
         Rig r;
         r.view_best = id(1000);
         r.view_height = 1000;
+        r.peer_height = 995;
         UtxoFollower f(r.host());
-        r.headers_to(990);   // header sync caught up, below the view
+        r.headers_to(990);
         const auto t0 = r.clock;
         bool waited = true;
-        for (int m : {0, 10, 29}) {
-            r.clock = t0 + std::chrono::minutes(m);
+        for (int64_t at : {int64_t{0}, W / 2, W - 60}) {
+            r.clock = t0 + seconds(at);
             waited &= f.on_tick(/*header_sync_caught_up=*/true).step == UtxoFollower::Step::None;
         }
-        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0, "[G] caught up below the view: waits for 29 min");
-        r.clock = t0 + std::chrono::seconds(UtxoFollower::kBelowViewWaitSec + 1);
+        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0, "[G] caught up below the view, peers below it: waits");
+        r.clock = t0 + seconds(W + 1);
         f.on_tick(true);
-        CHECK(r.rollbacks == 1 && r.reanchors == 1, "[G] ... then the reorg path (rollback, re-anchor)");
+        CHECK(r.rollbacks == 1 && r.reanchors == 1, "[G] ... then the reorg path after 2 h (rollback, re-anchor)");
     }
     {
-        // Caught up for 29 min, then catching up again, then caught up again:
-        // the deadline counts from the last caught-up start.
+        // A peer reports the view's height or more: the headers are still to
+        // come, no deadline; it starts once the peers report below the view.
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        r.peer_height = 1200;
+        UtxoFollower f(r.host());
+        r.headers_to(990);
+        const auto t0 = r.clock;
+        bool waited = true;
+        for (int64_t at : {int64_t{0}, W / 2, W + 1, 2 * W + 1}) {
+            r.clock = t0 + seconds(at);
+            waited &= f.on_tick(true).step == UtxoFollower::Step::None;
+        }
+        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0,
+              "[G] caught up below the view, a peer at or above it: no rollback after over 2 h");
+        r.peer_height = 995;
+        bool waited2 = true;
+        for (int64_t at : {2 * W + 2, 3 * W - 60}) {
+            r.clock = t0 + seconds(at);
+            waited2 &= f.on_tick(true).step == UtxoFollower::Step::None;
+        }
+        CHECK(waited2 && r.rollbacks == 0, "[G] ... the peers then below the view: the 2 h start then");
+        r.clock = t0 + seconds(3 * W + 3);
+        f.on_tick(true);
+        CHECK(r.rollbacks == 1, "[G] ... and end 2 h later: the reorg path");
+    }
+    {
+        // No peer reports a height: no deadline.
         Rig r;
         r.view_best = id(1000);
         r.view_height = 1000;
         UtxoFollower f(r.host());
         r.headers_to(990);
         const auto t0 = r.clock;
+        bool waited = true;
+        for (int64_t at : {int64_t{0}, W + 1, 2 * W + 1}) {
+            r.clock = t0 + seconds(at);
+            waited &= f.on_tick(true).step == UtxoFollower::Step::None;
+        }
+        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0, "[G] no peer height reported: no rollback after over 2 h");
+    }
+    {
+        // Caught up for almost 2 h, then catching up again, then caught up
+        // again: the deadline counts from the last caught-up start.
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        r.peer_height = 995;
+        UtxoFollower f(r.host());
+        r.headers_to(990);
+        const auto t0 = r.clock;
         f.on_tick(true);
-        r.clock = t0 + std::chrono::minutes(29);
+        r.clock = t0 + seconds(W - 60);
         f.on_tick(true);
-        r.clock = t0 + std::chrono::minutes(30);
+        r.clock = t0 + seconds(W);
         f.on_tick(/*header_sync_caught_up=*/false);
         bool waited = true;
-        for (int m : {31, 45, 59}) {
-            r.clock = t0 + std::chrono::minutes(m);
+        for (int64_t at : {W + 60, W + W / 2, W + 60 + W - 60}) {
+            r.clock = t0 + seconds(at);
             waited &= f.on_tick(true).step == UtxoFollower::Step::None;
         }
         CHECK(waited && r.rollbacks == 0 && r.reanchors == 0,
               "[G] a round while header sync catches up restarts the deadline");
-        r.clock = t0 + std::chrono::minutes(31) + std::chrono::seconds(UtxoFollower::kBelowViewWaitSec + 1);
+        r.clock = t0 + seconds(W + 60 + W + 1);
         f.on_tick(true);
-        CHECK(r.rollbacks == 1, "[G] ... which then ends 30 min after the caught-up rounds resumed");
+        CHECK(r.rollbacks == 1, "[G] ... which then ends 2 h after the caught-up rounds resumed");
     }
     {
-        // Caught up below the view for 20 min, then the headers reach the view
-        // and it follows; a later wait below the view starts afresh.
+        // Caught up below the view for almost 2 h, then the headers reach the
+        // view and it follows; a later wait below the view starts afresh.
         Rig r;
         r.view_best = id(1000);
         r.view_height = 1000;
+        r.peer_height = 995;
         UtxoFollower f(r.host());
         r.headers_to(990);
         const auto t0 = r.clock;
         f.on_tick(true);
-        r.clock = t0 + std::chrono::minutes(20);
+        r.clock = t0 + seconds(W - 600);
         f.on_tick(true);
         r.headers_to(1005);
-        r.clock = t0 + std::chrono::minutes(21);
+        r.clock = t0 + seconds(W - 540);
         const bool followed = f.on_tick(true).step == UtxoFollower::Step::Fetch;
         r.active.clear();   // a new resync from below the view
         r.headers_to(990);
         bool waited = true;
-        for (int m : {22, 35, 50}) {
-            r.clock = t0 + std::chrono::minutes(m);
+        for (int64_t at : {W - 480, W + 600, W - 480 + W - 60}) {
+            r.clock = t0 + seconds(at);
             waited &= f.on_tick(true).step == UtxoFollower::Step::None;
         }
         CHECK(followed && waited && r.rollbacks == 0 && r.reanchors == 0,
@@ -468,6 +528,11 @@ int run_utxo_resync_kat()
         CHECK(main_src.find("if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash)))")
                   != std::string::npos,
               "[F] main_bip110 keeps catching up only after a full batch that extended the chain");
+        const auto ph = main_src.find("fh.peer_best_height = [&coin_pool]() -> uint32_t {");
+        CHECK(ph != std::string::npos
+                  && main_src.find("best = std::max(best, r.start_height);", ph) != std::string::npos
+                  && main_src.find("best = std::max(best, r.start_height);", ph) < ph + 300,
+              "[G] main_bip110 feeds the follower the pooled peers' best version height");
     }
 #endif
 #ifdef BIP110_WORK_SOURCE_SRC

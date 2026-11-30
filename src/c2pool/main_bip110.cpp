@@ -1149,6 +1149,15 @@ int run_embedded(bool coin_p2p_discover,
             if (coin_pool)
                 coin_pool->fetch_bodies(ids);
         };
+        // The best height the pooled peers reported (their version height):
+        // the below-the-view deadline counts only while it is below the view.
+        fh.peer_best_height = [&coin_pool]() -> uint32_t {
+            uint32_t best = 0;
+            if (coin_pool)
+                for (const auto& r : coin_pool->rows())
+                    best = std::max(best, r.start_height);
+            return best;
+        };
         utxo_follower = std::make_shared<bip110::coin::UtxoFollower>(std::move(fh));
     }
     auto utxo_connect_block = [utxo_follower](const bip110::coin::BlockType& block) {

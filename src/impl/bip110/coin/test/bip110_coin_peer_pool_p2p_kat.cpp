@@ -569,7 +569,9 @@ int run_coin_peer_pool_p2p_kat()
         for (size_t at = src.find("coin_pool->rows()"); at != std::string::npos;
              at = src.find("coin_pool->rows()", at + 1))
             ++rows;
-        CHECK(rows == 2 && has(src, "coin_pool ? coin_pool->live_count() : 0"),
+        // Two for the dashboard, one for the UTXO follower's best peer height.
+        CHECK(rows == 3 && has(src, "coin_pool ? coin_pool->live_count() : 0")
+                  && has(src, "for (const auto& r : coin_pool->rows())"),
               "[F] the dashboard lists and counts the pooled peers");
     }
 

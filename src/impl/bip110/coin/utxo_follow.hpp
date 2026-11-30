@@ -54,11 +54,14 @@
 //     neither rolled back nor re-anchored: it waits, and following resumes
 //     once the chain reaches the view's best. headers_reached_view() is the
 //     work gate's term for it. Once header sync reports caught up, the wait
-//     is bounded: below the view for kBelowViewWaitSec of consecutive
-//     caught-up rounds (a WARNING every kBelowViewLogSec meanwhile), the view
-//     takes the reorg path (an ERROR, the rollback, else the re-anchor). A
-//     round while header sync is catching up, or the view following again,
-//     restarts that clock. header_batch_more_follow
+//     is bounded, but only while the peers agree: below the view for
+//     kBelowViewWaitSec of consecutive caught-up rounds in which the best
+//     peer-reported height is below the view's height too
+//     (below_view_deadline_counts), the view takes the reorg path (an ERROR,
+//     the rollback, else the re-anchor). A WARNING every kBelowViewLogSec
+//     meanwhile. A round while header sync is catching up, a round in which
+//     a peer reports the view's height or more (or none reports a height),
+//     or the view following again, restarts that clock. header_batch_more_follow
 //     is main's header-sync term: only a full batch that extended the chain
 //     to its last header keeps the sync catching up.
 //   - fresh(): the serve gate's view term: the view's best is on the active
@@ -85,6 +88,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -155,6 +159,14 @@ inline bool header_batch_more_follow(size_t batch_size, bool chain_holds_last)
     return batch_size >= 2000 && chain_holds_last;
 }
 
+/// While header sync is caught up below the view: does the round count
+/// toward the view's deadline? Only if a peer reported a height
+/// (`peer_best_height` > 0) and the best one is below the view's height too.
+inline bool below_view_deadline_counts(uint32_t peer_best_height, uint32_t view_height)
+{
+    return peer_best_height > 0 && peer_best_height < view_height;
+}
+
 /// What the follower needs from main_bip110.cpp.
 struct UtxoFollowHost {
     using Clock = std::chrono::steady_clock;
@@ -183,6 +195,10 @@ struct UtxoFollowHost {
     std::function<void(const std::vector<uint256>&)>       fetch;
     /// The clock (optional; tests drive it).
     std::function<Clock::time_point()>                      now;
+    /// The best height the connected peers report (their version height; 0 =
+    /// none reported). Optional; unset = 0, so the below-the-view wait never
+    /// ends by its deadline.
+    std::function<uint32_t()>                               peer_best_height;
 };
 
 class UtxoFollower {
@@ -196,7 +212,7 @@ public:
     static constexpr int64_t  kRefetchSec       = 30;
     static constexpr int64_t  kReanchorRetrySec = 60;
     static constexpr int64_t  kStuckReanchorSec = 20 * 60;
-    static constexpr int64_t  kBelowViewWaitSec = 30 * 60;
+    static constexpr int64_t  kBelowViewWaitSec = 2 * 60 * 60;
     static constexpr int64_t  kBelowViewLogSec  = 5 * 60;
 
     enum class Step { None, Anchor, Fetch, Rollback, Reanchor, ReanchorFailed };
@@ -304,23 +320,32 @@ public:
             if (headers_below_view(best, height)) {
                 reset_stuck();
                 // Header sync is caught up and the chain is still below the
-                // view: wait, but not forever.
+                // view: wait. The deadline counts only while the peers report
+                // heights below the view too (a peer at the view's height or
+                // above has the headers still to come).
                 const auto t = now();
-                if (m_below_since == Clock::time_point{}) {
-                    m_below_since = t;
+                if (m_below_logged == Clock::time_point{})
                     m_below_logged = t;
-                }
-                const int64_t waited = secs(t - m_below_since);
+                const uint32_t peers = m_host.peer_best_height ? m_host.peer_best_height() : 0;
+                const bool counts = below_view_deadline_counts(peers, height);
+                if (!counts)
+                    m_below_since = Clock::time_point{};
+                else if (m_below_since == Clock::time_point{})
+                    m_below_since = t;
+                const int64_t waited = counts ? secs(t - m_below_since) : 0;
                 if (waited < kBelowViewWaitSec) {
                     if (secs(t - m_below_logged) >= kBelowViewLogSec) {
                         m_below_logged = t;
                         LOG_WARNING << "[EMB-BIP110] UTXO view at h=" << height << " still waits: header sync is"
-                                    << " caught up at h=" << tip() << ", below it, for " << waited << "s";
+                                    << " caught up at h=" << tip() << ", below it; best peer height=" << peers
+                                    << (counts ? ", below it too, for " : ", no deadline")
+                                    << (counts ? std::to_string(waited) + "s" : std::string());
                     }
                     return out;   // wait for the headers to reach the view
                 }
                 LOG_ERROR << "[EMB-BIP110] UTXO view at h=" << height << ": header sync caught up at h=" << tip()
-                          << " and still below it after " << waited << "s; the view takes the reorg path";
+                          << " and every peer below it (best peer height=" << peers << ") for " << waited
+                          << "s; the view takes the reorg path";
                 reset_below_clock();
             }
             if (m_host.rollback && m_host.rollback()) {
