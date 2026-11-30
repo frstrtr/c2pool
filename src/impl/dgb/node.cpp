@@ -473,21 +473,21 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // Non-blocking mutex: if think() holds the exclusive lock on the compute
     // thread, queue this batch for processing after think() releases. The IO
     // thread never blocks — keepalive timers and network I/O continue.
-    {
-        std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            LOG_INFO << "[ASYNC-DEFER] processing_shares_phase2: mutex busy, queuing "
-                     << data.m_items.size() << " shares from " << addr.to_string()
-                     << " (pending=" << m_pending_adds.size() + 1 << ")";
-            m_pending_adds.push_back(PendingShareBatch{
-                std::make_unique<HandleSharesData>(std::move(data)), addr});
-            return;
-        }
+    //
+    // The lock is HELD across the whole body below, as LTC/BTC/BCH do (LTC
+    // f445db8e): once think() has been posted to the compute thread it can take
+    // the exclusive lock at any moment, so a body run after a released
+    // try_to_lock was adding to the chain while think() read it and
+    // clean_tracker() freed from it. Released just before run_think().
+    std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        LOG_INFO << "[ASYNC-DEFER] processing_shares_phase2: mutex busy, queuing "
+                 << data.m_items.size() << " shares from " << addr.to_string()
+                 << " (pending=" << m_pending_adds.size() + 1 << ")";
+        m_pending_adds.push_back(PendingShareBatch{
+            std::make_unique<HandleSharesData>(std::move(data)), addr});
+        return;
     }
-    // Lock released — proceed with normal processing.
-    // No lock needed for the rest: we only enter here when think() is NOT
-    // running (m_tracker_mutex was available), and ASIO single-thread
-    // guarantees no other IO handler overlaps.
 
     // Step 1: collect verified shares (skip any that failed verification, hash still null)
     std::vector<ShareType> valid_shares;
@@ -647,6 +647,10 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
                  << source << "... (dup=" << dup_count
                  << " chain=" << m_tracker.chain.size() << ")";
     }
+
+    // Every chain change above is done: release before run_think() posts the
+    // think and prune job, which needs the exclusive lock.
+    lock.unlock();
 
     // Trigger think() after every share batch (p2pool: set_best_share after handle_shares).
     // p2pool calls set_best_share() after EVERY batch with new_count > 0 — no size gate.
@@ -1129,24 +1133,32 @@ uint256 NodeImpl::advertised_best_share()
     // the peer never downloads and broadcast can't backfill (head shares are
     // already de-dup-marked).  Advertising the raw head breaks that deadlock
     // without touching work creation.
-    uint256 v = best_share_hash();
-    if (!v.IsNull())
-        return v;
-
-    // Verified chain still empty — advertise our tallest RAW head instead.
-    if (m_chain && m_chain->size() > 0) {
-        uint256 best;
+    //
+    // best_share_hash() and the raw heads are the tracker's: read under the
+    // tracker guard (the compute thread already holds the lock; elsewhere a
+    // shared try-lock). While think() holds it, the head last read under the
+    // lock is advertised; the next best change and the re-advert timer push the
+    // current one.
+    auto guard = read_tracker();
+    if (!guard) {
+        std::lock_guard<std::mutex> g(m_last_advertised_mtx);
+        return m_last_advertised;
+    }
+    uint256 head = best_share_hash();
+    if (head.IsNull() && m_chain && m_chain->size() > 0) {
+        // Verified chain still empty — advertise our tallest RAW head instead.
         int32_t best_height = -1;
         for (const auto& [head_hash, tail_hash] : m_chain->get_heads()) {
             auto h = m_chain->get_height(head_hash);
             if (h > best_height) {
-                best = head_hash;
+                head = head_hash;
                 best_height = h;
             }
         }
-        return best;
     }
-    return uint256::ZERO;
+    std::lock_guard<std::mutex> g(m_last_advertised_mtx);
+    m_last_advertised = head;
+    return head;
 }
 
 void NodeImpl::readvertise_best_share()
@@ -1264,15 +1276,33 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // logic above stays here. The std::set<uint256> ordering inside the SSOT
     // reproduces this region's prior inline std::set insert + ordered-iteration
     // (and 100-cap survivor selection) exactly.
-    std::vector<uint256> heads;
-    for (auto& [head_hash, tail_hash] : m_tracker.chain.get_heads())
-        heads.push_back(head_hash);
-    std::vector<uint256> stops = dgb::compute_download_stops(
-        heads,
-        [this](const uint256& h) { return m_tracker.chain.get_acc_height(h); },
-        [this](const uint256& h, int nth) {
-            return m_tracker.chain.get_nth_parent_via_skip(h, nth);
-        });
+    //
+    // The stops are read from the tracker, so under the tracker guard, as LTC
+    // (#1562): get_heads() is the live heads container, which clean_tracker()
+    // erases from on the compute thread. Never a blocking lock on the IO
+    // thread: when think() holds the tracker the request is abandoned, not sent
+    // with no stops (an unbounded reply), and the next think() asks again.
+    std::vector<uint256> stops;
+    {
+        auto guard = read_tracker();
+        if (!guard) {
+            m_downloading_shares.erase(target_hash);
+            const uint64_t busy = ++m_stops_lock_busy;
+            if (busy % 100 == 1)
+                LOG_INFO << "[Pool] stops build deferred (tracker busy): download abandoned, "
+                         << "retried next think(); count=" << busy;
+            return;
+        }
+        std::vector<uint256> heads;
+        for (auto& [head_hash, tail_hash] : m_tracker.chain.get_heads())
+            heads.push_back(head_hash);
+        stops = dgb::compute_download_stops(
+            heads,
+            [this](const uint256& h) { return m_tracker.chain.get_acc_height(h); },
+            [this](const uint256& h, int nth) {
+                return m_tracker.chain.get_nth_parent_via_skip(h, nth);
+            });
+    }
 
     auto req_id = core::random::random_uint256();
     std::vector<uint256> hashes = { target_hash };
@@ -1329,7 +1359,13 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             uint256 oldest_parent;
             reply.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
 
-            if (!oldest_parent.IsNull() && !m_chain->contains(oldest_parent))
+            // Read under the tracker guard; busy: left to the next think()'s
+            // desired set, which asks for it again.
+            bool parent_unknown = false;
+            if (!oldest_parent.IsNull())
+                if (auto guard = read_tracker())
+                    parent_unknown = !m_chain->contains(oldest_parent);
+            if (parent_unknown)
             {
                 auto locked = weak_peer.lock();
                 if (locked)
