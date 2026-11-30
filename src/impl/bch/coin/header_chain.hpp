@@ -357,9 +357,13 @@ public:
             core::LevelDBOptions opts;
             opts.write_buffer_size = 2 * 1024 * 1024;  // 2MB
             opts.block_cache_size = 4 * 1024 * 1024;    // 4MB
+            m_init_lock_held = false;
             m_db = std::make_unique<core::LevelDBStore>(m_db_path, opts);
             if (!m_db->open()) {
-                LOG_WARNING << "[EMB-BCH] HeaderChain LevelDB open FAILED at " << m_db_path;
+                m_init_lock_held = m_db->lock_held();
+                LOG_WARNING << "[EMB-BCH] HeaderChain LevelDB open FAILED at " << m_db_path
+                            << (m_init_lock_held ? " (held by another open)" : "");
+                m_db.reset();
                 return false;
             }
             LOG_INFO << "[EMB-BCH] HeaderChain LevelDB opened at " << m_db_path;
@@ -385,6 +389,8 @@ public:
                                         std::chrono::steady_clock::now() - t0).count() << " ms";
                 }
             }
+            if (read_error && why.empty())
+                why = "store cannot be read";
             m_store_verdict = why;
             if (read_error) {
                 LOG_WARNING << "[EMB-BCH] header store at " << m_db_path << " cannot be read"
@@ -397,6 +403,16 @@ public:
             }
             if (!keep && !set_aside_store(why))
                 return false;
+            if (keep && !m_tip.IsNull()) {
+                for (const auto& k : m_stale_index_keys)
+                    m_db->remove(k);
+                if (!m_stale_index_keys.empty())
+                    LOG_INFO << "[EMB-BCH] load_from_db: dropped " << m_stale_index_keys.size()
+                             << " index rows above the tip";
+                m_stale_index_keys.clear();
+                if (!m_dirty_heights.empty())
+                    flush_dirty();   // a rebuilt height index
+            }
         }
         // Fast-start checkpoint: if chain is empty and a checkpoint is configured,
         // seed it as the starting point.  All headers before this height are
@@ -426,6 +442,12 @@ public:
                      << cp.height << " hash=" << cp.hash.GetHex().substr(0, 16) << "...";
         }
         return true;
+    }
+
+    /// True when the last init() failed because another open holds the store.
+    bool init_lock_held() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_init_lock_held;
     }
 
     /// The rule the stored chain failed at the last init() (height and rule),
@@ -1405,78 +1427,85 @@ private:
         flush_dirty();
     }
 
+    /// Loads the index and the tip without writing to the store. A read error
+    /// sets m_load_read_error and stops the load. Index rows above the tip are
+    /// dropped from the in-memory index; their keys are removed from the store
+    /// only once the stored chain is kept (init()).
     void load_from_db() {
         if (!m_db || !m_db->is_open()) return;
 
         auto t0 = std::chrono::steady_clock::now();
 
-        // Phase 1C fast path: load m_height_index directly from "i:" entries.
-        // This skips the full m_headers RAM residency that pre-Phase-1C used.
-        auto i_keys = m_db->list_keys("i", 10000000);
+        // Height index: "i" + 4-byte BE height -> 32-byte hash.
         int hi_loaded = 0;
-        if (!i_keys.empty()) {
-            m_height_index.reserve(i_keys.size());
-            for (auto& k : i_keys) {
-                uint32_t h = parse_height_key(k);
-                if (h == UINT32_MAX) continue;
-                std::vector<uint8_t> data;
-                bool found = false;
-                if (!m_db->lookup(k, data, found)) {
-                    m_load_read_error = true;
-                    continue;
-                }
-                if (!found || data.size() != 32) continue;
+        const bool scanned = m_db->for_each_prefix("i",
+            [&](const std::string& k, const std::vector<uint8_t>& data) {
+                const uint32_t h = parse_height_key(k);
+                if (h == UINT32_MAX || data.size() != 32) return true;
                 uint256 hash;
                 memcpy(hash.data(), data.data(), 32);
                 m_height_index[h] = hash;
                 ++hi_loaded;
-            }
-            LOG_INFO << "[EMB-BCH] load_from_db: loaded " << hi_loaded
-                     << " height-index entries directly (Phase 1C fast path)";
+                return true;
+            });
+        if (!scanned) {
+            m_load_read_error = true;
+            LOG_WARNING << "[EMB-BCH] load_from_db: the height index cannot be scanned";
+            return;
         }
+        if (hi_loaded > 0)
+            LOG_INFO << "[EMB-BCH] load_from_db: loaded " << hi_loaded << " height-index entries";
 
-        // Load tip
+        // Tip
         bool need_migration = false;
         std::vector<uint8_t> tip_data;
         bool tip_found = false;
-        if (!m_db->lookup("tip", tip_data, tip_found))
+        if (!m_db->lookup("tip", tip_data, tip_found)) {
             m_load_read_error = true;
+            return;
+        }
         if (tip_found && tip_data.size() == 32) {
             memcpy(m_tip.data(), tip_data.data(), 32);
-            IndexEntry probe;
-            if (read_row(m_tip, probe) == RowRead::read_error)
+            IndexEntry tip_row;
+            switch (read_row(m_tip, tip_row)) {
+            case RowRead::read_error:
                 m_load_read_error = true;
-            // Lazy-load tip header into the cache so subsequent queries (e.g.
-            // is_synced()) don't need to hit disk.
-            auto tip_opt = lookup_header_internal(m_tip);
-            if (tip_opt) {
-                m_tip_height = tip_opt->height;
-                m_best_work  = tip_opt->chain_work;
-                if (hi_loaded == 0) {
-                    // Phase 1C migration: older on-disk data has no "i:" entries.
-                    // Do the legacy walk ONCE to populate m_height_index, persist,
-                    // and let subsequent restarts use the fast path.
-                    need_migration = true;
-                }
-            } else {
-                LOG_WARNING << "[EMB-BCH] Tip hash in DB not found — resetting";
+                return;
+            case RowRead::ok:
+                insert_into_cache_internal(m_tip, IndexEntry(tip_row));
+                m_tip_height = tip_row.height;
+                m_best_work  = tip_row.chain_work;
+                // Stores without "i" rows: the index is rebuilt from the tip
+                // in memory (written once the stored chain is kept).
+                need_migration = (hi_loaded == 0);
+                break;
+            default:
+                LOG_WARNING << "[EMB-BCH] load_from_db: the tip row is missing or undecodable";
                 m_tip.SetNull();
+                break;
             }
         }
 
         if (need_migration) {
-            LOG_INFO << "[EMB-BCH] load_from_db: legacy data detected, running one-time "
-                     << "height-index migration (walks back from tip)";
-            rebuild_height_index(m_tip);
-            for (auto& [h, _] : m_height_index) mark_height_dirty_internal(h);
-            // Flush right away so the next restart hits the fast path.
-            flush_dirty();
-            LOG_INFO << "[EMB-BCH] load_from_db: migration done, " << m_height_index.size()
-                     << " height-index entries persisted";
+            LOG_INFO << "[EMB-BCH] load_from_db: no height index; rebuilding it from the tip";
+            uint256 cur = m_tip;
+            while (!cur.IsNull()) {
+                IndexEntry e;
+                const RowRead r = read_row(cur, e);
+                if (r == RowRead::read_error) {
+                    m_load_read_error = true;
+                    return;
+                }
+                if (r != RowRead::ok)
+                    break;
+                m_height_index[e.height] = cur;
+                mark_height_dirty_internal(e.height);
+                cur = e.header.m_previous_block;
+            }
         }
 
-        // Index rows above the tip are stale (left by a reorg to a shorter
-        // chain): drop them from the index and the store.
+        // Index rows above the tip (left by a reorg to a shorter chain).
+        m_stale_index_keys.clear();
         if (!m_tip.IsNull()) {
             std::vector<uint32_t> stale;
             for (const auto& [h, hash] : m_height_index) {
@@ -1486,11 +1515,8 @@ private:
             for (uint32_t h : stale) {
                 m_height_index.erase(h);
                 m_dirty_heights.erase(h);
-                m_db->remove(make_height_key(h));
+                m_stale_index_keys.push_back(make_height_key(h));
             }
-            if (!stale.empty())
-                LOG_INFO << "[EMB-BCH] load_from_db: dropped " << stale.size()
-                         << " index rows above the tip";
         }
 
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1498,7 +1524,6 @@ private:
         LOG_INFO << "[EMB-BCH] load_from_db: ready in " << elapsed << "ms"
                  << " tip_height=" << m_tip_height
                  << " tip=" << (m_tip.IsNull() ? "(null)" : m_tip.GetHex().substr(0, 16) + "...")
-                 << " m_headers_cached=" << m_headers.size()
                  << " m_height_index=" << m_height_index.size();
     }
 
@@ -1507,6 +1532,8 @@ private:
     BCHChainParams m_params;
     std::string    m_db_path;
     bool           m_load_read_error = false;   // a read error while loading the store
+    bool           m_init_lock_held = false;    // last init(): the store is held by another open
+    std::vector<std::string> m_stale_index_keys;  // index rows above the tip, removed once kept
     std::string    m_store_verdict;             // last stored-chain check: failed rule, or empty
 
     mutable std::mutex m_mutex;

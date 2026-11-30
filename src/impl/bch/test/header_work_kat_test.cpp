@@ -20,6 +20,12 @@
 //     one row changed, are moved aside with the rule named: row height, row
 //     hash, header hash, prev link, hash above target, chain work, root chain
 //     work, index contiguity.
+//   StoreHeldByAnotherOpenIsNotSetAside: with the store open elsewhere, init()
+//     fails with init_lock_held() and nothing is set aside; once released, the
+//     chain loads at height 10.
+//   StoreThatCannotBeMovedStays: a store that fails the check, in a directory
+//     where it cannot be renamed, stays in place and init() fails without
+//     init_lock_held(); with the directory writable it is set aside.
 //   OffChainRowsAreRemovedOnLoad: a store with a 10-header chain and a
 //     2-header branch off height 5 reloads with the chain and without the
 //     branch rows; a third open keeps the chain, sets nothing aside and keeps
@@ -36,6 +42,7 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <core/leveldb_store.hpp>
@@ -313,6 +320,54 @@ void StoredRowsAreCheckedRuleByRule(const fs::path& dir) {
              });
 }
 
+void StoreHeldByAnotherOpenIsNotSetAside(const fs::path& dir) {
+    const fs::path case_dir = dir / "held";
+    fs::create_directories(case_dir);
+    const std::string db = (case_dir / "embedded_headers").string();
+    write_good_store(db);
+    HeaderChain c(BCHChainParams::regtest(), db);
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore other(db, o);
+        CHECK(other.open());
+        CHECK(!c.init());
+        CHECK(c.init_lock_held());
+        CHECK(bad_copies(case_dir) == 0);
+        other.close();
+    }
+    CHECK(c.init());
+    CHECK(!c.init_lock_held());
+    CHECK(c.height() == 10);
+}
+
+void StoreThatCannotBeMovedStays(const fs::path& dir) {
+    if (::geteuid() == 0)
+        return;   // directory permissions do not bind root
+    const fs::path case_dir = dir / "unmovable";
+    fs::create_directories(case_dir);
+    const std::string db = (case_dir / "embedded_headers").string();
+    const GoodStore g = write_good_store(db);
+    edit_store(db, [&](core::LevelDBStore& s) {
+        edit_row(s, g.chain[5], [](IndexEntryDiskV1& d) { d.chain_work = d.chain_work + uint256::ONE; });
+    });
+    CHECK(::chmod(case_dir.c_str(), 0555) == 0);
+    {
+        HeaderChain c(BCHChainParams::regtest(), db);
+        CHECK(!c.init());
+        CHECK(!c.init_lock_held());
+        CHECK(c.stored_chain_verdict() == "height 5: chain work is not the row below's plus its proof");
+    }
+    CHECK(fs::exists(db));
+    CHECK(bad_copies(case_dir) == 0);
+    CHECK(::chmod(case_dir.c_str(), 0755) == 0);
+    {
+        HeaderChain c(BCHChainParams::regtest(), db);
+        CHECK(c.init());
+        CHECK(c.height() == 0);
+    }
+    CHECK(bad_copies(case_dir) == 1);
+}
+
 void OffChainRowsAreRemovedOnLoad(const fs::path& dir) {
     const fs::path case_dir = dir / "off_chain";
     fs::create_directories(case_dir);
@@ -346,6 +401,8 @@ int run_header_work_checks() {
     fs::create_directories(dir);
     StoredChainIsReverifiedOnLoad(dir);
     StoredRowsAreCheckedRuleByRule(dir);
+    StoreHeldByAnotherOpenIsNotSetAside(dir);
+    StoreThatCannotBeMovedStays(dir);
     OffChainRowsAreRemovedOnLoad(dir);
     fs::remove_all(dir);
     if (failures == 0)
