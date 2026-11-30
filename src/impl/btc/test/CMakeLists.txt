@@ -13,6 +13,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         block_broadcast_guard_test.cpp
         broadcast_gate_test.cpp
         broadcast_lock_discipline_test.cpp
+        btc_header_chain_checks_test.cpp
         cmpct_bitcoind_vector_test.cpp
         coin_peer_manager_test.cpp
         coin_peer_pool_p2p_test.cpp
