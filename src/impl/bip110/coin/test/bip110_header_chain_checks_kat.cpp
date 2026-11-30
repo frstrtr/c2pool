@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// bip110_header_chain_checks_kat -- bip110::coin::HeaderChain connect rules
+// below the BLAKE2b fork (the shared Bitcoin Core pow.cpp / validation.cpp
+// ContextualCheckBlockHeader rules), the BIP-110 twin of the btc
+// BtcHeaderChainChecks suite:
+//   [A] every header's hash meets its own nBits, and the target is in range;
+//   [B] the nBits rule reads the ancestors of the header's own branch;
+//   [C] a header whose rule reads a checkpoint root (stored without its header
+//       fields) is accepted; any other header follows the rule;
+//   [D] a stored ancestor that is missing, or stored at another height,
+//       refuses the retarget that reads it;
+//   [E] a retarget window that starts below a checkpoint root;
+//   [F] the minimum-difficulty walk reads the header's own branch.
+// Synthetic v1 (SHA256d) chains on easy-target params (small retarget
+// interval), mined in the test. Rides bip110_explorer_getblock_kat.
+
+#include <impl/bip110/coin/header_chain.hpp>
+
+#include <core/leveldb_store.hpp>
+#include <core/pack.hpp>
+
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace bip110::coin;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { std::printf("FAIL: %s\n", msg); ++g_fail; } \
+    else         { std::printf("ok:   %s\n", msg); } \
+} while (0)
+
+constexpr uint32_t kEasyBits = 0x207fffffu;    // the pow limit
+constexpr uint32_t kStartBits = 0x1f7fffffu;   // 1/256 of it: a retarget can go either way
+
+uint256 root_hash()
+{
+    uint256 h;
+    h.SetHex("00000000000000000000000000000000000000000000000000000000000c0ffe");
+    return h;
+}
+
+// Easy pow limit, retargeting on, no min-difficulty, no fork; `interval`
+// blocks a retarget window; the chain seeded at a root of height `root_height`.
+BTCChainParams easy_params(int64_t interval, uint32_t root_height = 0)
+{
+    BTCChainParams p = BTCChainParams::regtest();
+    p.blake2b_height = UINT32_MAX;
+    p.target_spacing = 600;
+    p.target_timespan = 600 * interval;
+    p.allow_min_difficulty = false;
+    p.no_retargeting = false;
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.fast_start_checkpoint = BTCChainParams::Checkpoint{root_height, root_hash()};
+    return p;
+}
+
+// A v1 header on `prev` at `time` with `bits`, its nonce searched until the
+// hash meets the target (`meet`) or misses it (!`meet`).
+BlockHeaderType make_header(const uint256& prev, uint32_t time, uint32_t bits, bool meet = true, uint32_t salt = 0)
+{
+    BlockHeaderType h;
+    h.m_version = 0x20000000;
+    h.m_previous_block = prev;
+    h.m_merkle_root.SetHex("00000000000000000000000000000000000000000000000000000000000000aa");
+    *h.m_merkle_root.begin() = static_cast<unsigned char>(salt);
+    h.m_timestamp = time;
+    h.m_bits = bits;
+    uint256 target;
+    target.SetCompact(bits);
+    for (uint32_t n = 0; n < 1000000; ++n) {
+        h.m_nonce = n;
+        if ((block_hash(h) <= target) == meet)
+            return h;
+    }
+    std::printf("FAIL: no nonce found\n");
+    ++g_fail;
+    return h;
+}
+
+IndexEntry entry_of(const BlockHeaderType& h, uint32_t height)
+{
+    IndexEntry e;
+    e.header = h;
+    e.block_hash = block_hash(h);
+    e.height = height;
+    return e;
+}
+
+// A branch of headers, kept as the rule sees it (entries by height).
+struct Branch {
+    std::vector<IndexEntry> entries;   // entries[i].height == base + i
+    const BTCChainParams* params;
+
+    uint32_t next_bits(uint32_t time) const
+    {
+        const IndexEntry& tip = entries.back();
+        const uint32_t base = entries.front().height;
+        return get_next_work_required(
+            [this, base](uint32_t h) -> std::optional<IndexEntry> {
+                if (h < base || h - base >= entries.size()) return std::nullopt;
+                return entries[h - base];
+            },
+            tip.height, tip.header.m_bits, tip.header.m_timestamp, time, *params);
+    }
+    BlockHeaderType extend(uint32_t time, uint32_t salt = 0)
+    {
+        const auto h = make_header(entries.back().block_hash, time, next_bits(time), true, salt);
+        entries.push_back(entry_of(h, entries.back().height + 1));
+        return h;
+    }
+};
+
+// The chain's first real header after the root, and the branch for the rule.
+Branch start_branch(HeaderChain& chain, const BTCChainParams& p, uint32_t t0, uint32_t bits = kEasyBits)
+{
+    const auto root = chain.tip();
+    const auto first = make_header(root->block_hash, t0, bits);
+    CHECK(chain.add_header(first), "the first header on the root");
+    return Branch{{entry_of(first, root->height + 1)}, &p};
+}
+
+std::string header_key(const uint256& hash)
+{
+    std::string k = "h";
+    k.append(reinterpret_cast<const char*>(hash.data()), 32);
+    return k;
+}
+
+void every_header_is_proof_checked()
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    chain.init();
+    Branch b = start_branch(chain, p, 1700000000);
+    for (uint32_t i = 1; i <= 5; ++i)
+        chain.add_header(b.extend(1700000000 + 600 * i));
+    const uint32_t tip_height = chain.height();
+    chain.set_peer_tip_height(tip_height + 1000000);   // paces the sync only
+    const uint32_t t = 1700000000 + 600 * 6;
+    const auto bits = b.next_bits(t);
+    CHECK(bits == kEasyBits, "[A] the header follows the nBits rule");
+    CHECK(!chain.add_header(make_header(b.entries.back().block_hash, t, bits, false)),
+          "[A] a hash above its target is refused");
+    CHECK(chain.height() == tip_height, "[A] the tip is unchanged");
+    CHECK(chain.add_header(make_header(b.entries.back().block_hash, t, bits, true)), "[A] the mined header is admitted");
+}
+
+void target_range_is_checked_on_its_own()
+{
+    const auto p = easy_params(2016);
+    uint256 low;
+    low.SetHex("0000000000000000000000000000000000000000000000000000000000000001");
+    CHECK(check_pow(low, kEasyBits, p.pow_limit), "[A] a hash under an in-range target");
+    CHECK(!check_pow(low, 0x2100ffffu, p.pow_limit), "[A] a target above the pow limit");
+    CHECK(!check_pow(low, 0x04923456u, p.pow_limit), "[A] a negative target");
+    CHECK(!check_pow(low, 0xff123456u, p.pow_limit), "[A] an overflowing target");
+    CHECK(!check_pow(low, 0u, p.pow_limit), "[A] a zero target");
+    HeaderChain chain(p);
+    chain.init();
+    const auto root = chain.tip();
+    CHECK(!chain.add_header(make_header(root->block_hash, 1700000000, 0x2100ffffu)),
+          "[A] the first header on a root, above the pow limit, is refused");
+    CHECK(chain.height() == 0, "[A] the tip is the root");
+}
+
+void side_branch_judged_on_its_own_ancestors()
+{
+    const auto p = easy_params(4);
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    Branch main_b = start_branch(chain, p, t0, kStartBits);
+    chain.add_header(main_b.extend(t0 + 600));
+    Branch side_b = main_b;   // fork at 2
+    bool ok = true;
+    for (uint32_t h = 3; h <= 10; ++h) ok &= chain.add_header(main_b.extend(t0 + 600 * (h - 1)));
+    for (uint32_t h = 3; h <= 7; ++h) ok &= chain.add_header(side_b.extend(t0 + 600 + 1200 * (h - 2), 7));
+    CHECK(ok && chain.height() == 10, "[B] the main branch (10) and a side branch forked at 2 (to 7)");
+    const uint32_t t8 = t0 + 600 + 1200 * 6;
+    const uint32_t own = side_b.next_bits(t8);
+    Branch mixed = side_b;
+    mixed.entries[4 - 1] = main_b.entries[4 - 1];
+    const uint32_t from_main = mixed.next_bits(t8);
+    CHECK(own != from_main, "[B] the two windows give different nBits");
+    CHECK(!chain.add_header(make_header(side_b.entries.back().block_hash, t8, from_main)),
+          "[B] the main branch's window does not judge the side branch");
+    CHECK(chain.add_header(side_b.extend(t8, 7)), "[B] the side branch's own window does");
+}
+
+void checkpoint_root_trusted_only_where_the_rule_reads_it()
+{
+    const auto p = easy_params(4);
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    Branch b = start_branch(chain, p, t0);
+    for (uint32_t h = 2; h <= 3; ++h) chain.add_header(b.extend(t0 + 600 * (h - 1)));
+    const auto at4 = make_header(b.entries.back().block_hash, t0 + 600 * 3, 0x207000ffu);
+    CHECK(chain.add_header(at4), "[C] the retarget at 4 reads the root: its nBits stand");
+    b.entries.push_back(entry_of(at4, 4));
+    const uint32_t t5 = t0 + 600 * 4;
+    CHECK(!chain.add_header(make_header(b.entries.back().block_hash, t5, kEasyBits)),
+          "[C] height 5 repeats its parent's nBits");
+    CHECK(chain.add_header(b.extend(t5)), "[C] height 5 with them");
+    chain.set_dynamic_checkpoint(100, root_hash() + uint256::ONE);
+    const auto cp = chain.tip();
+    CHECK(cp && cp->height == 100, "[C] a dynamic checkpoint at 100");
+    const auto h101 = make_header(cp->block_hash, t0 + 600 * 100, kEasyBits);
+    CHECK(chain.add_header(h101), "[C] the header on the checkpoint");
+    CHECK(!chain.add_header(make_header(block_hash(h101), t0 + 600 * 101, 0x207000ffu)),
+          "[C] the second header after the checkpoint follows the rule");
+    CHECK(chain.add_header(make_header(block_hash(h101), t0 + 600 * 101, kEasyBits)), "[C] with its parent's nBits");
+}
+
+void missing_or_misplaced_ancestor_refuses_the_retarget()
+{
+    const auto p = easy_params(4);
+    const char* what[] = {"[D] the whole window: the retarget at 8 is admitted",
+                          "[D] height 5 missing: the retarget at 8 is refused",
+                          "[D] height 5 stored at 9: the retarget at 8 is refused"};
+    for (int variant = 0; variant < 3; ++variant) {
+        const auto dir = (std::filesystem::temp_directory_path() /
+                          ("bip110_hdr_gap_" + std::to_string(::getpid()))).string();
+        std::filesystem::remove_all(dir);
+        Branch b{{}, &p};
+        {
+            HeaderChain chain(p, dir);
+            chain.init();
+            b = start_branch(chain, p, 1700000000, kStartBits);
+            for (uint32_t h = 2; h <= 7; ++h) chain.add_header(b.extend(1700000000 + 600 * (h - 1)));
+        }
+        const IndexEntry h5 = b.entries[5 - 1];
+        if (variant > 0) {
+            core::LevelDBOptions o;
+            core::LevelDBStore st(dir, o);
+            st.open();
+            if (variant == 1) {
+                st.remove(header_key(h5.block_hash));
+            } else {
+                IndexEntry moved = h5;
+                moved.height = 9;
+                auto packed = pack(IndexEntryDiskV1::from_entry(moved));
+                std::vector<uint8_t> data(reinterpret_cast<const uint8_t*>(packed.data()),
+                                          reinterpret_cast<const uint8_t*>(packed.data()) + packed.size());
+                st.put(header_key(h5.block_hash), data);
+            }
+        }
+        HeaderChain chain(p, dir);
+        chain.init();
+        const bool added = chain.add_header(b.extend(1700000000 + 600 * 7));
+        CHECK(chain.height() >= 7 && added == (variant == 0), what[variant]);
+        std::filesystem::remove_all(dir);
+    }
+}
+
+void retarget_window_below_a_checkpoint_root()
+{
+    const auto p = easy_params(4, /*root_height=*/101);
+    HeaderChain chain(p);
+    chain.init();
+    CHECK(chain.height() == 101, "[E] a chain seeded at a checkpoint at 101");
+    Branch b = start_branch(chain, p, 1700000000, kStartBits);   // 102
+    chain.add_header(b.extend(1700000600));                       // 103
+    const auto h104 = make_header(b.entries.back().block_hash, 1700001200, 0x2000f00fu);
+    CHECK(chain.add_header(h104), "[E] the retarget at 104 reads below the root: its nBits stand");
+    b.entries.push_back(entry_of(h104, 104));
+    CHECK(!chain.add_header(make_header(b.entries.back().block_hash, 1700001800, kStartBits)),
+          "[E] 105 repeats 104's nBits");
+    CHECK(chain.add_header(b.extend(1700001800)), "[E] 105 with them");
+}
+
+void minimum_difficulty_walk_on_the_side_branch()
+{
+    auto p = easy_params(4);
+    p.allow_min_difficulty = true;
+    constexpr uint32_t kSideBits = 0x2000f00fu;
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    Branch main_b = start_branch(chain, p, t0, kStartBits);
+    chain.add_header(main_b.extend(t0 + 600));
+    chain.add_header(main_b.extend(t0 + 1200));
+    Branch side_b = main_b;   // fork at 3
+    for (uint32_t h = 4; h <= 8; ++h) chain.add_header(main_b.extend(t0 + 600 * (h - 1)));
+    auto side_add = [&](uint32_t time, uint32_t bits) {
+        const auto h = make_header(side_b.entries.back().block_hash, time, bits, true, 5);
+        side_b.entries.push_back(entry_of(h, side_b.entries.back().height + 1));
+        return chain.add_header(h);
+    };
+    CHECK(side_add(t0 + 1800, kSideBits), "[F] side 4 reads the root: its own nBits");
+    CHECK(side_add(t0 + 1800 + 1300, kEasyBits), "[F] side 5, late: at the minimum");
+    CHECK(chain.height() == 8, "[F] the main branch is the best chain");
+    const uint32_t t6 = t0 + 1800 + 1300 + 300;
+    CHECK(side_b.next_bits(t6) == kSideBits, "[F] the walk reaches side 4");
+    CHECK(!chain.add_header(make_header(side_b.entries.back().block_hash, t6, kStartBits, true, 6)),
+          "[F] the main branch's last non-minimum nBits are refused");
+    CHECK(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kSideBits, true, 7)),
+          "[F] the side branch's own are admitted");
+}
+
+} // namespace
+
+int run_header_chain_checks_kat()
+{
+    g_fail = 0;
+    std::printf("\n== bip110 header chain checks ==\n");
+    every_header_is_proof_checked();
+    target_range_is_checked_on_its_own();
+    side_branch_judged_on_its_own_ancestors();
+    checkpoint_root_trusted_only_where_the_rule_reads_it();
+    missing_or_misplaced_ancestor_refuses_the_retarget();
+    retarget_window_below_a_checkpoint_root();
+    minimum_difficulty_walk_on_the_side_branch();
+    return g_fail;
+}
