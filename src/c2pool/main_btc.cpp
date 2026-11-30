@@ -926,8 +926,9 @@ int main(int argc, char* argv[])
 
                 // Who is asked for headers, and when (Core-style, as the LTC
                 // lane's DOGE arm): one peer per tick while catching up and
-                // only with no ask unanswered, every peer once synced; a batch
-                // asks its sender for more only when it brought new headers.
+                // only with no ask unanswered, every peer once synced; a full
+                // batch with new headers asks its sender for more; a chain
+                // that stops growing sets the peers asked aside (stall rule).
                 using NmcHeaderSync = nmc::coin::HeaderSync<c2pool::merged::CoinBroadcaster>;
                 auto nmc_sync = std::make_shared<NmcHeaderSync>(bcaster_ptr);
 
@@ -963,10 +964,10 @@ int main(int argc, char* argv[])
                                     LOG_INFO << "[EMB-NMC] admitted " << acc << "/"
                                              << total << " headers from " << peer
                                              << ", height=" << nc->height();
-                                boost::asio::post(ioc, [acc, peer, nc, nmc_sync]() {
+                                boost::asio::post(ioc, [acc, total, peer, nc, nmc_sync]() {
                                     try {
-                                        nmc_sync->taken(peer, acc, [nc] { return nc->get_locator(); },
-                                                        NmcHeaderSync::Clock::now());
+                                        nmc_sync->taken(peer, acc, total, [nc] { return nc->get_locator(); },
+                                                        nc->height(), NmcHeaderSync::Clock::now());
                                     } catch (const std::exception& e) {
                                         LOG_WARNING << "[EMB-NMC] post-process: " << e.what();
                                     }
@@ -985,7 +986,8 @@ int main(int argc, char* argv[])
                     nmc_sync_timer->async_wait(*nmc_sync_fn);
                     try {
                         const std::string asked = nmc_sync->tick(
-                            [nc] { return nc->get_locator(); }, synced, NmcHeaderSync::Clock::now());
+                            [nc] { return nc->get_locator(); }, synced, nc->height(),
+                            NmcHeaderSync::Clock::now());
                         if (!synced && !asked.empty())
                             LOG_INFO << "[EMB-NMC] getheaders -> " << asked
                                      << " (catching up, height=" << nc->height()

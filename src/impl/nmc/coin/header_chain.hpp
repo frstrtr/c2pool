@@ -1120,7 +1120,11 @@ public:
         std::vector<uint256> locator;
         if (m_tip.IsNull()) return locator;
 
-        if (refresh_best_chain_locked()) {
+        // A tip and index size whose walk found a dangling link: the fallback
+        // locator computed for them, not another full walk per call.
+        const bool dangling = m_fallback_valid && m_fallback_tip == m_tip
+                           && m_fallback_size == m_index.size();
+        if (!dangling && refresh_best_chain_locked()) {
             int64_t step = 1;
             for (int64_t h = static_cast<int64_t>(m_best_chain.size()) - 1; h >= 0; h -= step) {
                 locator.push_back(m_best_chain[static_cast<size_t>(h)]);
@@ -1131,19 +1135,29 @@ public:
                 locator.push_back(m_best_chain.front());
             return locator;
         }
+        if (dangling)
+            return m_fallback_locator;
 
-        // A dangling parent link (not produced by connect_locked): the full
-        // walk, stopping cleanly at the gap.
+        // A dangling parent link (not produced by connect_locked; a damaged
+        // store could): the full walk, stopping cleanly at the gap, kept until
+        // the tip or the index changes.
+        if (!m_dangling_logged) {
+            m_dangling_logged = true;
+            LOG_WARNING << "[EMB-NMC] get_locator: the tip's ancestry has a dangling parent link;"
+                        << " the locator stops at the gap";
+        }
         // Materialise the tip's ancestry (tip..root) via parent links.
         std::vector<uint256> ancestry;
         uint256 cursor = m_tip;
         while (true) {
+            ++m_locator_steps;
             auto it = m_index.find(cursor);
             if (it == m_index.end()) break;        // dangling link -- stop cleanly
             ancestry.push_back(cursor);
             if (it->second.height == 0) break;     // reached chain root
             cursor = it->second.header.m_previous_block;
         }
+        if (ancestry.empty()) return locator;
 
         // BIP 31-style exponential backoff over the ancestry.
         int64_t step = 1;
@@ -1155,6 +1169,10 @@ public:
         // Guarantee the chain root anchors the locator.
         if (locator.back() != ancestry.back())
             locator.push_back(ancestry.back());
+        m_fallback_valid = true;
+        m_fallback_tip = m_tip;
+        m_fallback_size = m_index.size();
+        m_fallback_locator = locator;
         return locator;
     }
 
@@ -1545,6 +1563,7 @@ private:
         std::vector<uint256> segment;   // tip downward
         uint256 cursor = m_tip;
         while (true) {
+            ++m_locator_steps;
             auto it = m_index.find(cursor);
             if (it == m_index.end()) {
                 m_best_chain.clear();
@@ -1570,10 +1589,26 @@ public:
     /// AuxPoW proofs checked by add_auxpow_header (a header already stored
     /// is answered before its proof is checked and is not counted).
     uint64_t auxpow_checks() const { return m_auxpow_checks.load(std::memory_order_relaxed); }
+    /// Index lookups get_locator has made walking parent links (KAT: a call
+    /// whose tip has not changed makes none).
+    uint64_t locator_walk_steps() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_locator_steps;
+    }
 
 private:
     std::atomic<uint64_t> m_auxpow_checks{0};
-    mutable std::vector<uint256> m_best_chain;   // get_locator's cache (refresh_best_chain_locked)
+    // get_locator's cache (refresh_best_chain_locked), under m_mutex. Filled
+    // on the first get_locator call only (the embedded NMC sync's): 32 bytes
+    // a header, ~27 MB at 850k; a binary that never asks NMC peers for
+    // headers allocates none of it.
+    mutable std::vector<uint256> m_best_chain;
+    mutable uint64_t m_locator_steps{0};          // index lookups by get_locator (KAT)
+    mutable bool m_fallback_valid{false};         // a dangling walk's locator, for:
+    mutable uint256 m_fallback_tip;               //   this tip
+    mutable size_t m_fallback_size{0};            //   and this index size
+    mutable std::vector<uint256> m_fallback_locator;
+    mutable bool m_dangling_logged{false};
 
     NMCChainParams m_params;
     std::string    m_db_path;
