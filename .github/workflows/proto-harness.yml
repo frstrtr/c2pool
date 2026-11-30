@@ -39,9 +39,9 @@ env:
 jobs:
   proto-harness:
     name: proto harness corpus
-    # Self-hosted for trusted events; fork PRs fall back to GitHub-hosted
-    # (never run untrusted fork code self-hosted) -- the libmrr-go.yml pattern.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: stdlib python3 harness corpus, no
+    # build, no LAN data.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
