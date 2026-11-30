@@ -3159,6 +3159,16 @@ nlohmann::json MiningInterface::getinfo(const std::string& request_id)
         if (!m_cached_template.is_null() && m_cached_template.contains("height"))
             block_height = m_cached_template["height"].get<uint64_t>();
     }
+    // #891 coin-side: coin targets that drive their own work pipeline (DASH)
+    // never fill m_cached_template, so "blocks" stayed 0 on a node synced to
+    // the mainnet tip while networkhashps was already live. Fall back to the
+    // same coin-work summary /local_stats reads for block_value_height. Called
+    // after the block above so m_work_mutex is not held across the hook.
+    if (block_height == 0 && m_coin_work_fn) {
+        auto cw = m_coin_work_fn();
+        if (cw.valid)
+            block_height = cw.height;
+    }
     // Real network hashrate -- same source as /global_rate (net_difficulty
     // * 2^32 / block_period, template fallback). Previously left at 0.0,
     // which made the dashboard graphs/stats tabs report networkhashps:0
@@ -3608,6 +3618,9 @@ std::string MiningInterface::block_explorer_prefix() const
         for (auto& ch : label) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
         if (label == "BCH") return "https://blockchair.com/bitcoin-cash/block/";
         if (label == "NMC") return "https://nmc.tokenview.io/en/blockdetail/";
+        // BIP-110 runs on Blockchain::BITCOIN, but a Bitcoin explorer holds
+        // none of its fork blocks: the node's own explorer, or no link.
+        if (label == "BIP110") return own_explorer_block_prefix();
     }
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -3621,6 +3634,16 @@ std::string MiningInterface::block_explorer_prefix() const
     case Blockchain::DIGIBYTE: return "https://digiexplorer.info/block/";
     default:                   return "";   // unknown coin -> caller emits null
     }
+}
+
+std::string MiningInterface::own_explorer_block_prefix() const
+{
+    if (!m_explorer_enabled)
+        return "";
+    std::string base = m_explorer_url.empty() ? std::string("/explorer") : m_explorer_url;
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
+    return base + "/block?q=";
 }
 
 std::string MiningInterface::merged_block_explorer_prefix(const std::string& chain_label,
@@ -5373,8 +5396,18 @@ void MiningInterface::record_found_block(uint64_t height, const uint256& hash, u
     // every node records the same block with, and the rate luck is defined
     // over. It is the round's rate only where no rate history covers the
     // round (effort_method "single_sample").
+    // Only while the block's time is within kLiveRateAtFindMaxLag of now
+    // (gross_pool_hashrate_at, the rule a merged row learned from a peer is
+    // stored by): a block recorded later than that (the startup scan of the
+    // share chain, a win relayed after downtime) stores 0, never the rate of
+    // the moment it is recorded. A row stored with 0 is served the history's
+    // reading at its own time (rate_at_find_locked, in memory), and
+    // repair_found_block_inputs_locked writes back the sample of its own
+    // minute when the history is rebuilt; with no history near its time it
+    // has no rate at find (pool_hashrate_at_find null, no single-sample luck).
     if (blk.pool_hashrate <= 0.0)
-        blk.pool_hashrate = gross_pool_hashrate();
+        blk.pool_hashrate = gross_pool_hashrate_at(static_cast<double>(ts),
+                                                   static_cast<double>(std::time(nullptr)));
     // A merged (aux) row recorded with a difficulty carries the aux chain's
     // own (record_merged_found_block); the flag tells it from a row stored
     // earlier, which holds the parent's.
@@ -7513,7 +7546,36 @@ nlohmann::json MiningInterface::rest_local_stats()
     // set_stratum_hashrate_fn only once it is actually listening. Display
     // only; reads a std::function set at startup, no tracker or peer state,
     // so no new lock surface.
-    result["node_role"] = m_stratum_hashrate_fn ? "mining" : "relay";
+    //
+    // Daemonless basis (#942 residual): an acceptor with no template source
+    // cannot hand a miner any work, so that node is a relay too. "none" is
+    // asserted ONLY when a coin node is attached and reports neither an
+    // embedded template source nor an RPC client. Lanes that never attach one
+    // (btc, dgb, bch, dash without dashd) emit template_source null, meaning
+    // unknown, and keep the Stratum basis: a missing signal is not evidence
+    // that there is no daemon. Same flags /api/node_topology reads on this
+    // thread; no tracker or peer state, so no new lock surface.
+    const bool ts_embedded = m_embedded_display_override.value_or(
+        m_coin_node && m_coin_node->is_embedded());
+    const bool ts_rpc = (m_coin_node && m_coin_node->has_rpc())
+                        || m_coin_rpc_available.load(std::memory_order_relaxed);
+    const char* template_source = nullptr;
+    if (ts_embedded && ts_rpc) template_source = "embedded+rpc";
+    else if (ts_embedded)      template_source = "embedded";
+    else if (ts_rpc)           template_source = "rpc";
+    else if (m_coin_node)      template_source = "none";
+    if (template_source)
+        result["template_source"] = template_source;
+    else
+        result["template_source"] = nullptr;
+
+    const bool has_acceptor = static_cast<bool>(m_stratum_hashrate_fn);
+    const bool no_template  = template_source
+                              && std::string(template_source) == "none";
+    result["node_role"] = (has_acceptor && !no_template) ? "mining" : "relay";
+    result["node_role_basis"] = !has_acceptor ? "no_stratum"
+                              : no_template   ? "no_template_source"
+                                              : "stratum";
 
     // #959 active/total: a session count alone hides dead rigs that stay
     // authorized, so the headline splits live contributors from SILENT
@@ -8059,20 +8121,24 @@ nlohmann::json MiningInterface::rest_local_stats()
     // close did the best share get to a block" metric inline. Display only.
     {
         std::lock_guard<std::mutex> lock(m_best_diff_mutex);
-        auto pct = [&](double d) { return net_diff > 0 ? d / net_diff * 100.0 : 0.0; };
-        auto bs_entry = [&](double diff, const std::string& miner,
+        auto bs_entry = [&](double diff, double at_share, const std::string& miner,
                             const std::string& hash, uint64_t ts) {
-            return nlohmann::json{
-                {"difficulty", diff}, {"pct_of_block", pct(diff)},
-                {"miner", miner}, {"hash", hash}, {"timestamp", ts}};
+            auto e = best_share_leg_json(diff, at_share, net_diff);
+            e["miner"] = miner;
+            e["hash"] = hash;
+            e["timestamp"] = ts;
+            return e;
         };
         result["best_share"] = {
             {"network_difficulty", net_diff},
-            {"round", bs_entry(m_best_difficulty.round, m_best_difficulty.miner,
+            {"round", bs_entry(m_best_difficulty.round, m_best_difficulty.round_net_diff,
+                               m_best_difficulty.miner,
                                m_best_difficulty.hash, m_best_difficulty.timestamp)},
-            {"session", bs_entry(m_best_difficulty.session, m_best_difficulty.session_miner,
+            {"session", bs_entry(m_best_difficulty.session, m_best_difficulty.session_net_diff,
+                                 m_best_difficulty.session_miner,
                                  m_best_difficulty.session_hash, m_best_difficulty.session_ts)},
-            {"all_time", bs_entry(m_best_difficulty.all_time, m_best_difficulty.all_time_miner,
+            {"all_time", bs_entry(m_best_difficulty.all_time, m_best_difficulty.all_time_net_diff,
+                                  m_best_difficulty.all_time_miner,
                                   m_best_difficulty.all_time_hash, m_best_difficulty.all_time_ts)}
         };
     }
@@ -8129,6 +8195,59 @@ nlohmann::json MiningInterface::rest_local_stats()
     if (m_mm_manager) {
         result["merged_rebuild"] = m_mm_manager->get_rebuild_stats_json();
         result["merged_rebuild"]["jobs_merged_other_best"] = m_merged_basis_mismatch_jobs.load();
+    }
+
+    // Pool-stats-site fields, additive (the fields p2pool forks serve for
+    // pool listing monitors; p2poolBCH web.py local_stats):
+    //   network_height       the height of the block the template builds
+    //                        (getblocktemplate "height"); null without one.
+    //   payment_scheme       set_payment_scheme ("PPLNS" unless the node
+    //                        pays one address: "SOLO").
+    //   last_block_found     ts of the newest CONFIRMED found block of this
+    //                        node's primary chain in the found-block ledger
+    //                        (pending, orphaned and stale rows skipped); null
+    //                        if none.
+    //   miner_count          distinct miner addresses among the connected
+    //                        stratum workers (a rig suffix is not a miner).
+    //   min_payout_threshold the smallest payout, in coins
+    //                        (set_min_payout_threshold_sat); null when unset.
+    {
+        nlohmann::json network_height = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_work_mutex);
+            if (!m_cached_template.is_null() && m_cached_template.contains("height")
+                && m_cached_template["height"].is_number_integer())
+                network_height = m_cached_template["height"].get<int64_t>();
+        }
+        if (network_height.is_null() && coin_work.valid && coin_work.height > 0)
+            network_height = static_cast<int64_t>(coin_work.height);
+        result["network_height"] = std::move(network_height);
+        {
+            std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
+            result["payment_scheme"] = m_payment_scheme;
+        }
+        {
+            uint64_t last_ts = 0;
+            std::lock_guard<std::mutex> lock(m_blocks_mutex);
+            for (const auto& b : m_found_blocks) {
+                if (b.status != BlockStatus::confirmed || !is_primary_found_block(b))
+                    continue;
+                if (b.ts > last_ts) last_ts = b.ts;
+            }
+            result["last_block_found"] = last_ts ? nlohmann::json(last_ts) : nlohmann::json(nullptr);
+        }
+        {
+            std::set<std::string> miners;
+            for (const auto& [sid, w] : effective_stratum_workers()) {
+                const std::string base = w.username.substr(0, w.username.find('.'));
+                if (!base.empty())
+                    miners.insert(base);
+            }
+            result["miner_count"] = static_cast<uint64_t>(miners.size());
+        }
+        const int64_t dust = m_min_payout_threshold_sat.load(std::memory_order_relaxed);
+        result["min_payout_threshold"] = dust >= 0 ? nlohmann::json(static_cast<double>(dust) / 1e8)
+                                                   : nlohmann::json(nullptr);
     }
 
     // Coin-side metrics (LTC embedded: "ltc_mweb" — the MWEB state window,
@@ -8378,10 +8497,14 @@ nlohmann::json MiningInterface::rest_web_currency_info()
             result["address_explorer_url_prefix"] = m_custom_address_explorer;
             result["block_explorer_url_prefix"]   = m_custom_block_explorer;
             result["tx_explorer_url_prefix"]      = m_custom_tx_explorer;
+        } else if (const std::string own = own_explorer_block_prefix(); !own.empty()) {
+            // No public explorer indexes the BIP-110 fork. The node's bundled
+            // explorer serves blocks (/block?q=); it has no address page and
+            // resolves mempool txs only, so those two prefixes stay absent.
+            result["block_explorer_url_prefix"] = own;
         }
-        // else: no public BIP-110 fork explorer exists yet -> omit the prefixes
-        // entirely (honesty rule: the frontend renders NO explorer link rather
-        // than a wrong mainnet-Bitcoin URL for a fork-chain hash).
+        // else (explorer off): no prefixes -> the frontend renders no explorer
+        // link, never a mainnet-Bitcoin URL for a fork-chain hash.
     } else
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -8569,10 +8692,12 @@ nlohmann::json MiningInterface::rest_web_currency_info()
                 {"name",   result.value("name",   std::string())},
                 {"primary", true},
             };
-            if (result.contains("address_explorer_url_prefix")) {
-                primary["address_explorer_url_prefix"] = result["address_explorer_url_prefix"];
-                primary["block_explorer_url_prefix"]   = result["block_explorer_url_prefix"];
-                primary["tx_explorer_url_prefix"]      = result["tx_explorer_url_prefix"];
+            // Each prefix on its own: a coin may carry a block prefix alone.
+            for (const char* key : {"address_explorer_url_prefix",
+                                    "block_explorer_url_prefix",
+                                    "tx_explorer_url_prefix"}) {
+                if (result.contains(key))
+                    primary[key] = result[key];
             }
             coins.push_back(primary);
         }
@@ -9758,6 +9883,30 @@ nlohmann::json MiningInterface::rest_miner_stats(const std::string& address)
     return result;
 }
 
+/*static*/
+nlohmann::json MiningInterface::best_share_leg_json(double difficulty, double at_share,
+                                                    double live)
+{
+    const bool known = at_share > 0.0;
+    const double basis = known ? at_share : live;
+    nlohmann::json e;
+    e["difficulty"] = difficulty;
+    e["network_difficulty_at_share"] = known ? at_share : 0.0;
+    e["pct_of_block"] = (basis > 0.0) ? (difficulty / basis * 100.0) : 0.0;
+    e["pct_basis"] = known ? "at_share" : "current";
+    return e;
+}
+
+double MiningInterface::merged_network_difficulty_now(std::string* symbol) const
+{
+    if (!m_mm_manager || !m_mm_manager->has_chains()) return 0.0;
+    const auto chain_infos = m_mm_manager->get_chain_infos();
+    if (chain_infos.empty()) return 0.0;
+    if (symbol && !chain_infos.front().symbol.empty())
+        *symbol = chain_infos.front().symbol;
+    return chain_infos.front().difficulty;
+}
+
 nlohmann::json MiningInterface::rest_best_share()
 {
     nlohmann::json result = nlohmann::json::object();
@@ -9784,26 +9933,27 @@ nlohmann::json MiningInterface::rest_best_share()
         double best_sess = m_best_difficulty.session;
         double best_round = m_best_difficulty.round;
 
-        auto make_entry = [&](double diff, const std::string& miner, uint64_t ts,
-                              const std::string& hash) {
-            nlohmann::json e;
-            e["difficulty"] = diff;
-            e["pct_of_block"] = (net_diff > 0) ? (diff / net_diff * 100.0) : 0.0;
+        // pct_of_block is against the network difficulty in effect when the
+        // record's hash was found (network_difficulty_at_share); the live
+        // network_difficulty above only when that is unknown (pct_basis).
+        auto make_entry = [&](double diff, double at_share, const std::string& miner,
+                              uint64_t ts, const std::string& hash) {
+            auto e = best_share_leg_json(diff, at_share, net_diff);
             e["miner"] = miner;
             e["timestamp"] = ts;
             e["hash"] = hash;   // pow-hash of the record share (empty until wired)
             return e;
         };
 
-        result["all_time"] = make_entry(best_all,
+        result["all_time"] = make_entry(best_all, m_best_difficulty.all_time_net_diff,
             m_best_difficulty.all_time_miner, m_best_difficulty.all_time_ts,
             m_best_difficulty.all_time_hash);
-        auto session = make_entry(best_sess,
+        auto session = make_entry(best_sess, m_best_difficulty.session_net_diff,
             m_best_difficulty.session_miner, m_best_difficulty.session_ts,
             m_best_difficulty.session_hash);
         session["started"] = m_start_time.time_since_epoch().count() / 1000000000ULL;
         result["session"] = session;
-        auto round = make_entry(best_round,
+        auto round = make_entry(best_round, m_best_difficulty.round_net_diff,
             m_best_difficulty.miner, m_best_difficulty.timestamp,
             m_best_difficulty.hash);
         round["started"] = m_best_difficulty.round_start;
@@ -9816,36 +9966,25 @@ nlohmann::json MiningInterface::rest_best_share()
     }
 
     // ── Merged (aux) chain best share stats - symbol from the real aux chain, never hardcoded ──
-    double merged_net_diff = 0.0;
     std::string merged_symbol;  // empty until sourced from the live aux chain
-    if (m_mm_manager && m_mm_manager->has_chains()) {
-        auto chain_infos = m_mm_manager->get_chain_infos();
-        if (!chain_infos.empty()) {
-            merged_net_diff = chain_infos.front().difficulty;
-            if (!chain_infos.front().symbol.empty())
-                merged_symbol = chain_infos.front().symbol;
-        }
-    }
+    const double merged_net_diff = merged_network_difficulty_now(&merged_symbol);
 
     if (merged_net_diff > 0 || merged_all_time_seen > 0) {
         std::lock_guard<std::mutex> lock(m_best_diff_mutex);
-        auto pct = [](double d, double nd) { return nd > 0 ? d / nd * 100.0 : 0.0; };
+        auto all_time = best_share_leg_json(m_best_difficulty.merged_all_time,
+            m_best_difficulty.merged_all_time_net_diff, merged_net_diff);
+        all_time["miner"] = m_best_difficulty.merged_all_time_miner;
+        all_time["timestamp"] = m_best_difficulty.merged_all_time_ts;
+        auto round = best_share_leg_json(m_best_difficulty.merged_round,
+            m_best_difficulty.merged_round_net_diff, merged_net_diff);
+        round["miner"] = m_best_difficulty.merged_round_miner;
+        round["timestamp"] = m_best_difficulty.merged_round_ts;
+        round["started"] = m_best_difficulty.merged_round_start;
         result["merged"] = {
             {"network_difficulty", merged_net_diff},
             {"symbol", merged_symbol},
-            {"all_time", {
-                {"difficulty", m_best_difficulty.merged_all_time},
-                {"pct_of_block", pct(m_best_difficulty.merged_all_time, merged_net_diff)},
-                {"miner", m_best_difficulty.merged_all_time_miner},
-                {"timestamp", m_best_difficulty.merged_all_time_ts}
-            }},
-            {"round", {
-                {"difficulty", m_best_difficulty.merged_round},
-                {"pct_of_block", pct(m_best_difficulty.merged_round, merged_net_diff)},
-                {"miner", m_best_difficulty.merged_round_miner},
-                {"timestamp", m_best_difficulty.merged_round_ts},
-                {"started", m_best_difficulty.merged_round_start}
-            }}
+            {"all_time", std::move(all_time)},
+            {"round", std::move(round)}
         };
     }
 
@@ -9968,16 +10107,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
         nlohmann::json blocks_arr = nlohmann::json::array();
         int blocks_found = 0;
         double confirmed_rewards = 0, maturing_rewards = 0;
-        // Block explorer URL prefix — use custom if set, else Blockchair
-        std::string explorer_prefix;
-        if (!m_custom_block_explorer.empty()) {
-            explorer_prefix = m_custom_block_explorer;
-        } else {
-            bool is_ltc = (m_blockchain == Blockchain::LITECOIN);
-            explorer_prefix = is_ltc
-                ? (m_testnet ? "https://blockchair.com/litecoin/testnet/block/" : "https://blockchair.com/litecoin/block/")
-                : "https://blockchair.com/bitcoin/block/";
-        }
+        // The coin's own block explorer (the /recent_blocks prefix); none
+        // known -> explorer_url null.
+        const std::string explorer_prefix = block_explorer_prefix();
 
         // One payee, however the address is spelled: compared by the script
         // it pays (found_block_miner_pays; a pre-fix raw-hex row by the hash
@@ -10004,7 +10136,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
                         {"block_height", b.height},
                         {"block_hash", b.hash},
                         {"block_reward", payout_estimate},
-                        {"explorer_url", explorer_prefix + b.hash},
+                        {"explorer_url", explorer_prefix.empty()
+                                             ? nlohmann::json(nullptr)
+                                             : nlohmann::json(explorer_prefix + b.hash)},
                         {"status", status_str[static_cast<int>(b.status)]},
                         {"estimated_payout", payout_estimate},
                         {"confirmations", b.confirmations},
@@ -12560,18 +12694,21 @@ void MiningInterface::reset_best_difficulty_round(uint64_t ts)
     m_best_difficulty.miner.clear();
     m_best_difficulty.hash.clear();
     m_best_difficulty.timestamp = 0;
+    m_best_difficulty.round_net_diff = 0.0;
     m_best_difficulty.round_start = ts;
     // Merged (aux) round leg shares the same sharechain -> same boundary. A
     // node without merged mining leaves these at 0, so this is a no-op there.
     m_best_difficulty.merged_round = 0.0;
     m_best_difficulty.merged_round_miner.clear();
     m_best_difficulty.merged_round_ts = 0;
+    m_best_difficulty.merged_round_net_diff = 0.0;
     m_best_difficulty.merged_round_start = ts;
 }
 
 void MiningInterface::record_share_difficulty(double difficulty, const std::string& miner,
                                               const std::string& share_hash,
-                                              bool update_best)
+                                              bool update_best,
+                                              double net_diff_at_share)
 {
     // Feed the rolling-hashrate ring. Independent of the best-diff
     // tracking below; the ring has its own internal lock.
@@ -12590,17 +12727,27 @@ void MiningInterface::record_share_difficulty(double difficulty, const std::stri
     if (difficulty > 0)
         m_recent_share_difficulty.store(difficulty, std::memory_order_relaxed);
 
-    // Primary legs only: the callers that still feed the card through here
-    // (DASH stratum + tracker, bip110 tracker) never fed the merged legs.
+    // Primary legs only: the caller that feeds the card through here (the
+    // DASH stratum feed) has no merged legs. Share tracker hooks pass
+    // update_best=false.
     if (update_best)
-        update_best_difficulty(difficulty, miner, share_hash, /*update_merged=*/false);
+        update_best_difficulty(difficulty, miner, share_hash, /*update_merged=*/false,
+                               net_diff_at_share);
 }
 
 void MiningInterface::update_best_difficulty(double difficulty, const std::string& miner,
                                              const std::string& pow_hash_hex,
-                                             bool update_merged)
+                                             bool update_merged,
+                                             double net_diff_at_share)
 {
     if (!(difficulty > 0.0)) return;
+    // The network difficulty each raised leg is measured against: the job's
+    // block bits when the caller has them, else the node's difficulty now.
+    // Both read before the lock (the merged manager takes its own).
+    const double net_diff = (net_diff_at_share > 0.0)
+        ? net_diff_at_share
+        : m_network_difficulty.load(std::memory_order_relaxed);
+    const double merged_net_diff = update_merged ? merged_network_difficulty_now() : 0.0;
     std::lock_guard<std::mutex> lock(m_best_diff_mutex);
     auto now_ts = static_cast<uint64_t>(std::time(nullptr));
     if (difficulty > m_best_difficulty.all_time) {
@@ -12608,18 +12755,21 @@ void MiningInterface::update_best_difficulty(double difficulty, const std::strin
         m_best_difficulty.all_time_miner = miner;
         m_best_difficulty.all_time_hash = pow_hash_hex;
         m_best_difficulty.all_time_ts = now_ts;
+        m_best_difficulty.all_time_net_diff = net_diff;
     }
     if (difficulty > m_best_difficulty.session) {
         m_best_difficulty.session = difficulty;
         m_best_difficulty.session_miner = miner;
         m_best_difficulty.session_hash = pow_hash_hex;
         m_best_difficulty.session_ts = now_ts;
+        m_best_difficulty.session_net_diff = net_diff;
     }
     if (difficulty > m_best_difficulty.round) {
         m_best_difficulty.round = difficulty;
         m_best_difficulty.miner = miner;
         m_best_difficulty.hash = pow_hash_hex;
         m_best_difficulty.timestamp = now_ts;
+        m_best_difficulty.round_net_diff = net_diff;
     }
     if (!update_merged) return;
     // Merged (aux) chain: the same scrypt pow-hash, read against the aux
@@ -12628,12 +12778,33 @@ void MiningInterface::update_best_difficulty(double difficulty, const std::strin
         m_best_difficulty.merged_all_time = difficulty;
         m_best_difficulty.merged_all_time_miner = miner;
         m_best_difficulty.merged_all_time_ts = now_ts;
+        m_best_difficulty.merged_all_time_net_diff = merged_net_diff;
     }
     if (difficulty > m_best_difficulty.merged_round) {
         m_best_difficulty.merged_round = difficulty;
         m_best_difficulty.merged_round_miner = miner;
         m_best_difficulty.merged_round_ts = now_ts;
+        m_best_difficulty.merged_round_net_diff = merged_net_diff;
     }
+}
+
+/*static*/
+double MiningInterface::bits_hex_to_difficulty(const std::string& nbits_hex)
+{
+    if (nbits_hex.size() != 8) return 0.0;
+    uint32_t bits = 0;
+    for (const char c : nbits_hex) {
+        uint32_t v;
+        if (c >= '0' && c <= '9') v = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v = static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v = static_cast<uint32_t>(c - 'A' + 10);
+        else return 0.0;
+        bits = (bits << 4) | v;
+    }
+    // A negative or oversized compact value is not a target.
+    if ((bits & 0x00800000u) != 0 || (bits >> 24) > 32) return 0.0;
+    const double d = chain::target_to_difficulty(chain::bits_to_target(bits));
+    return (std::isfinite(d) && d > 0.0) ? d : 0.0;
 }
 
 bool MiningInterface::beats_best_difficulty(double difficulty, bool update_merged) const
@@ -12648,17 +12819,20 @@ bool MiningInterface::beats_best_difficulty(double difficulty, bool update_merge
 
 void MiningInterface::record_merged_share_difficulty(double difficulty, const std::string& miner)
 {
+    const double merged_net_diff = merged_network_difficulty_now();
     std::lock_guard<std::mutex> lock(m_best_diff_mutex);
     auto now_ts = static_cast<uint64_t>(std::time(nullptr));
     if (difficulty > m_best_difficulty.merged_all_time) {
         m_best_difficulty.merged_all_time = difficulty;
         m_best_difficulty.merged_all_time_miner = miner;
         m_best_difficulty.merged_all_time_ts = now_ts;
+        m_best_difficulty.merged_all_time_net_diff = merged_net_diff;
     }
     if (difficulty > m_best_difficulty.merged_round) {
         m_best_difficulty.merged_round = difficulty;
         m_best_difficulty.merged_round_miner = miner;
         m_best_difficulty.merged_round_ts = now_ts;
+        m_best_difficulty.merged_round_net_diff = merged_net_diff;
     }
 }
 
@@ -12689,7 +12863,9 @@ void MiningInterface::record_best_pseudoshare(
         memcpy(pow_hash.begin(), out, 32);
         pow_hex = pow_hash.GetHex();
     }
-    update_best_difficulty(share_difficulty, miner, pow_hex, /*update_merged=*/true);
+    // The job's block bits: the parent target this hash was checked against.
+    update_best_difficulty(share_difficulty, miner, pow_hex, /*update_merged=*/true,
+                           bits_hex_to_difficulty(nbits_hex));
 }
 
 /*static*/
@@ -13638,8 +13814,35 @@ void MiningInterface::load_stat_log()
 // hash beat it (hours to days for a small miner). On LTC a v1 primary leg is
 // dropped (a v1 file has no merged leg). Other coins' feeds did not change at
 // v2, so their v1 files load as before.
+//
+// "v": 3 adds network_difficulty_at_share to each all-time leg: the network
+// difficulty pct_of_block is measured against. An older file loads with it
+// unknown (0), and /best_share then measures that leg against the live
+// difficulty and says so (pct_basis "current").
+//
+// v3 is also the first version written after the DASH and bip110 share
+// tracker hooks stopped feeding the Best Share legs (every verified share of
+// any member, with its share target). On DASH, and on a binary that calls
+// set_best_share_tracker_fed_before_v3 (bip110, served as BITCOIN), a v1/v2
+// primary leg is dropped. The merged leg is loaded as before.
 namespace {
-constexpr int kBestShareSidecarVersion = 2;
+constexpr int kBestShareSidecarVersion = 3;
+// The first version whose LTC primary leg is a hash this node found.
+constexpr int kBestShareAchievedVersion = 2;
+// The first version whose DASH / bip110 primary leg is a hash this node found.
+constexpr int kBestShareTrackerFreeVersion = 3;
+// The first version that stores network_difficulty_at_share.
+constexpr int kBestShareAtShareVersion = 3;
+
+// A stored at-share difficulty: a positive finite number, else 0 (unknown).
+double sidecar_at_share(const nlohmann::json& leg, int v)
+{
+    if (v < kBestShareAtShareVersion) return 0.0;
+    const auto it = leg.find("network_difficulty_at_share");
+    if (it == leg.end() || !it->is_number()) return 0.0;
+    const double d = it->get<double>();
+    return (std::isfinite(d) && d > 0.0) ? d : 0.0;
+}
 }  // namespace
 
 void MiningInterface::save_best_share_all_time()
@@ -13655,12 +13858,15 @@ void MiningInterface::save_best_share_all_time()
              {"difficulty", m_best_difficulty.all_time},
              {"miner", m_best_difficulty.all_time_miner},
              {"hash", m_best_difficulty.all_time_hash},
-             {"ts", m_best_difficulty.all_time_ts}};
+             {"ts", m_best_difficulty.all_time_ts},
+             {"network_difficulty_at_share", m_best_difficulty.all_time_net_diff}};
         // Merged (aux) all-time leg rides in the same sidecar.
         if (m_best_difficulty.merged_all_time > 0.0)
             j["merged"] = {{"difficulty", m_best_difficulty.merged_all_time},
                            {"miner", m_best_difficulty.merged_all_time_miner},
-                           {"ts", m_best_difficulty.merged_all_time_ts}};
+                           {"ts", m_best_difficulty.merged_all_time_ts},
+                           {"network_difficulty_at_share",
+                            m_best_difficulty.merged_all_time_net_diff}};
     }
     try {
         const std::string tmp = path + ".new";
@@ -13683,23 +13889,32 @@ void MiningInterface::load_best_share_all_time()
             std::istreambuf_iterator<char>()));
         if (!j.is_object()) return;
         const int v = j.value("v", 1);
-        if (v < kBestShareSidecarVersion && m_blockchain == Blockchain::LITECOIN) {
+        if (v < kBestShareAchievedVersion && m_blockchain == Blockchain::LITECOIN) {
             LOG_INFO << "[BestShare] v" << v << " sidecar " << path
                      << " dropped: its all-time difficulty="
                      << j.value("difficulty", 0.0)
                      << " is a sharechain share target, not a hash this node found";
             return;
         }
-        const double d = j.value("difficulty", 0.0);
+        const bool tracker_fed = m_blockchain == Blockchain::DASH
+                              || m_best_share_tracker_fed_before_v3;
+        const bool drop_primary = tracker_fed && v < kBestShareTrackerFreeVersion;
+        if (drop_primary)
+            LOG_INFO << "[BestShare] v" << v << " sidecar " << path
+                     << ": all-time difficulty=" << j.value("difficulty", 0.0)
+                     << " dropped (fed by the share tracker hook: a share target,"
+                        " not a hash this node found)";
+        const double d = drop_primary ? 0.0 : j.value("difficulty", 0.0);
         std::lock_guard<std::mutex> lock(m_best_diff_mutex);
         if (j.contains("merged") && j["merged"].is_object()) {
             const auto& m = j["merged"];
             const double md = m.value("difficulty", 0.0);
             // Same raise-only rule as the primary leg below.
             if (md > m_best_difficulty.merged_all_time) {
-                m_best_difficulty.merged_all_time       = md;
-                m_best_difficulty.merged_all_time_miner = m.value("miner", std::string());
-                m_best_difficulty.merged_all_time_ts    = m.value("ts", uint64_t(0));
+                m_best_difficulty.merged_all_time          = md;
+                m_best_difficulty.merged_all_time_miner    = m.value("miner", std::string());
+                m_best_difficulty.merged_all_time_ts       = m.value("ts", uint64_t(0));
+                m_best_difficulty.merged_all_time_net_diff = sidecar_at_share(m, v);
             }
         }
         if (d <= 0.0) return;
@@ -13710,6 +13925,7 @@ void MiningInterface::load_best_share_all_time()
             m_best_difficulty.all_time_miner = j.value("miner", std::string());
             m_best_difficulty.all_time_hash  = j.value("hash", std::string());
             m_best_difficulty.all_time_ts    = j.value("ts", uint64_t(0));
+            m_best_difficulty.all_time_net_diff = sidecar_at_share(j, v);
             LOG_INFO << "[BestShare] all-time best RESTORED: difficulty=" << d
                      << " miner=" << m_best_difficulty.all_time_miner
                      << " — the card's 'all time' now actually spans restarts";

@@ -152,6 +152,18 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # coinbase value, txs, degraded mark), over JSON-RPC to a direct local
     # client only; the call without "chain" is unchanged. Same
     # fold-into-core_test reasoning as every TU here.
+    # web_server_best_share_at_time_test.cpp: /best_share pct_of_block is
+    # against the network difficulty in effect when the record's hash was
+    # found (job block bits / record-time difficulty; the current aux work
+    # for the merged legs), served as network_difficulty_at_share with
+    # pct_basis, per leg in /best_share and /local_stats; sidecar v3 round
+    # trip, v2 fallback to the live difficulty; a pre-v3 DASH / bip110
+    # primary leg is dropped; every main_*.cpp share tracker hook calls
+    # record_share_difficulty with update_best=false and the BTC / BCH / DASH
+    # stratum sinks pass the job's block bits (source scans under
+    # C2POOL_SRC_ROOT). Real
+    # MiningInterface + MergedMiningManager; same fold-into-core_test
+    # reasoning as every TU here.
     # web_server_block_budget_test.cpp: the LTC block weight (bad-blk-weight):
     # a REAL TemplateBuilder template over a mempool above 4 MWU, built within
     # the embedded node's budget over the web server's coinbase reserve,
@@ -250,6 +262,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # one; the outside operator's re-import fills once, a third changes
     # nothing. Only API that predates the change, so it builds (and fails)
     # against the earlier code. Same fold-into-core_test reasoning.
+    # local_stats_pool_site_fields_test.cpp: the /local_stats fields pool
+    # listing monitors read from p2pool forks (network_height, payment_scheme,
+    # last_block_found, miner_count, min_payout_threshold), additive only.
+    # FOLDED into the EXISTING core_test target.
+    #
     # pool_luck_test.cpp, web_server_luck_test.cpp, web_server_luck_inputs_test.cpp:
     # pool luck as effort (core/pool_luck.hpp). The first pins the model on
     # hand-computed fixtures (integrated effort over a piecewise-constant
@@ -298,8 +315,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # merged and block checks share one hash, and the blocks submitted are
     # the same with and without it (MiningInterface::header_scrypt_count).
     # Same fold-into-core_test reasoning as every TU here.
+    # address_encoder_test.cpp: a registered display encoder that returns ""
+    # leaves every built-in address form byte-identical (BTC / LTC). Same
+    # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
+        address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
         stratum_empty_login_refusal_test.cpp
         stratum_duplicate_submit_test.cpp
@@ -366,6 +387,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         view_block_hashes_test.cpp
         version_gate_test.cpp
         web_server_aux_template_test.cpp
+        web_server_best_share_at_time_test.cpp
         web_server_block_budget_test.cpp
         web_server_block_rows_test.cpp
         web_server_config_endpoint_test.cpp
@@ -381,6 +403,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_local_only_test.cpp
         web_server_local_share_hash_rates_test.cpp
         web_server_luck_inputs_test.cpp
+        local_stats_pool_site_fields_test.cpp
         web_server_luck_test.cpp
         web_server_merged_drop_test.cpp
         web_server_merged_payout_source_test.cpp

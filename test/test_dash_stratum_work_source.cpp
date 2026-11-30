@@ -392,6 +392,60 @@ TEST(DashStratumWorkSource, TemplateServesFixtureFieldsWithCorrectEncodings)
     EXPECT_EQ(ws->get_current_gbt_prevhash(), std::string(kPrevHashHex));
 }
 
+// ── /embedded_template superblock field ─────────────────────────────────────
+// The field reports the treasury payees the served coinbase actually pays. It
+// was a hardcoded {active:false, payouts:[]} placeholder, so at mainnet
+// superblock 2558864 the node served all six treasury payees while the field
+// said none.
+
+static std::string fixture_script_payee(unsigned char fill)
+{
+    std::vector<unsigned char> s = {0x76, 0xa9, 0x14};
+    s.insert(s.end(), 20, fill);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return "!" + HexStr(std::span<const unsigned char>(s.data(), s.size()));
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonReportsServedSuperblockPayees)
+{
+    Fixture fx(true);
+    dash::coin::PackedPayment t1, t2;
+    t1.payee = fixture_script_payee(0x33); t1.amount = 6'000'000'000ULL;
+    t2.payee = fixture_script_payee(0x44); t2.amount =   100'000'000ULL;
+    for (const auto& t : {t1, t2}) {
+        fx.fallback_work.m_packed_payments.push_back(t);
+        fx.fallback_work.m_superblock_payments.push_back(t);
+        fx.fallback_work.m_payment_amount += t.amount;
+        fx.fallback_work.m_coinbase_value += t.amount;
+    }
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto j = ws->embedded_template_json();
+    ASSERT_EQ(j.value("state", ""), "ok");
+    const auto& sb = j.at("superblock");
+    EXPECT_TRUE(sb.at("active").get<bool>());
+    ASSERT_EQ(sb.at("payouts").size(), 2u);
+    EXPECT_EQ(sb["payouts"][0].at("payee").get<std::string>(), t1.payee);
+    EXPECT_EQ(sb["payouts"][0].at("amount_duffs").get<uint64_t>(), t1.amount);
+    EXPECT_EQ(sb["payouts"][1].at("payee").get<std::string>(), t2.payee);
+    EXPECT_EQ(sb["payouts"][1].at("amount_duffs").get<uint64_t>(), t2.amount);
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), t1.amount + t2.amount);
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonOrdinaryBlockReportsNoSuperblock)
+{
+    Fixture fx(true);   // masternode payee only -- it must not read as treasury
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto sb = ws->embedded_template_json().at("superblock");
+    EXPECT_FALSE(sb.at("active").get<bool>());
+    EXPECT_TRUE(sb.at("payouts").empty());
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), 0u);
+}
+
 TEST(DashStratumWorkSource, MerkleBranchesFoldToTheBlockMerkleRoot)
 {
     Fixture fx(true);
@@ -4692,4 +4746,47 @@ TEST(DashBlsModeGuard, StratumObjectsShareTheBuildsBlsMode)
 #else
     EXPECT_EQ(bls_modes(), kBlsModeStub);
 #endif
+}
+
+// The Best Share feed carries the job's block nbits: record_best_pseudoshare
+// forwards the nbits the stratum session passed (the header's nBits, the
+// block target the hash was checked against), so the dashboard measures the
+// record against the difficulty of that job, not the node's difficulty when
+// the submit is processed (one retarget off for a share of an older job).
+TEST(DashStratumWorkSource, BestPseudoshareForwardsTheJobsBlockBits)
+{
+    Fixture f;
+    auto ws = f.make();
+    int calls = 0;
+    double got_diff = 0.0;
+    std::string got_miner, got_bits;
+    core::MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                             c2pool::address::Blockchain::DASH);
+    ws->set_on_share_difficulty_fn(
+        [&](double diff, const std::string& miner, const uint256& pow_hash,
+            const std::string& nbits_hex) {
+            ++calls;
+            got_diff = diff;
+            got_miner = miner;
+            got_bits = nbits_hex;
+            // As main_dash.cpp binds it.
+            mi.record_share_difficulty(diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                                       core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
+        });
+    const std::string job_bits = "1b0404cb";
+    const double job_diff = chain::target_to_difficulty(chain::bits_to_target(0x1b0404cbu));
+    ASSERT_GT(job_diff, 0.0);
+    mi.update_network_difficulty(job_diff * 2.0, "test");   // the template moved on
+
+    ws->record_best_pseudoshare(1234.5, "Xminer", "", "", "", "", "", "", 0, "", job_bits, {});
+    ASSERT_EQ(calls, 1);
+    EXPECT_DOUBLE_EQ(got_diff, 1234.5);
+    EXPECT_EQ(got_miner, "Xminer");
+    EXPECT_EQ(got_bits, job_bits);
+
+    const auto bs = mi.rest_best_share();
+    EXPECT_DOUBLE_EQ(bs["round"]["network_difficulty_at_share"].get<double>(), job_diff);
+    EXPECT_DOUBLE_EQ(bs["round"]["pct_of_block"].get<double>(), 1234.5 / job_diff * 100.0);
+    EXPECT_EQ(bs["round"]["pct_basis"].get<std::string>(), "at_share");
+    EXPECT_DOUBLE_EQ(bs["network_difficulty"].get<double>(), job_diff * 2.0);
 }

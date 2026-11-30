@@ -83,6 +83,7 @@
 #include <impl/dgb/redistribute.hpp>    // Redistribute V2 node-local payout policy (#307)
 #include <impl/dgb/config_pool.hpp>     // PoolConfig::COMBINED_DONATION_SCRIPT (donate identity)
 #include <impl/dgb/coin/p2p_node.hpp>
+#include <impl/dgb/coin/gbt_poller.hpp> // GbtPoller: digibyted GBT on its own thread
 #include <impl/dgb/coin/rpc.hpp>        // NodeRPC — external-daemon submitblock arm (#82)
 #include <impl/dgb/coin/rpc_conf.hpp>   // digibyte.conf creds resolution (rpcpassword off argv)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
@@ -878,6 +879,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         }
     }
     std::unique_ptr<dgb::coin::NodeRPC> rpc;
+    std::unique_ptr<dgb::coin::GbtPoller> gbt_poller;   // started once the work source exists
     if (rpc_conf.armed()) {
         rpc = std::make_unique<dgb::coin::NodeRPC>(&ioc, /*coin=*/nullptr, testnet,
                                                   /*dev_relax_algo_softforks=*/dev_relax_algo_softforks);
@@ -909,12 +911,21 @@ int run_node(const core::CoinParams& params, bool testnet,
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
     p2p_node.core::Server::listen(effective_p2p_port);
-    std::cout << "[DGB] sharechain peer listening on port "
-              << effective_p2p_port
-              << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
-              << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-              << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
-              << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+        std::cout << "[DGB] sharechain peer listening on port "
+                  << *bound
+                  << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    else
+        std::cout << "[DGB] sharechain NOT listening (bind :"
+                  << effective_p2p_port << " failed), outbound only, no addrme"
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
     p2p_node.start_outbound_connections();  // no-op until seed hosts exist
 
     // ── #82 dual-path won-block CLOSER: sharechain (pool) arm ─────────────
@@ -1840,48 +1851,37 @@ int run_node(const core::CoinParams& params, bool testnet,
     // dashd_fallback); stratum/ holds only the std::function seam. UNARMED (no
     // digibyte.conf creds) -> seam left unbound -> truthful absence, byte-identical
     // to the daemon-less default build. A real embedded tip always wins over this.
-    if (rpc) {
-        auto* rpc_ptr = rpc.get();
-        work_source->set_gbt_tip_fn(
-            [rpc_ptr]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-                try {
-                    // DGB GBT: "segwit" BIP9 rule; NodeRPC::getblocktemplate injects
-                    // the mandatory separate Scrypt "algo" param (V36 Scrypt-only).
-                    nlohmann::json tmpl = rpc_ptr->getblocktemplate({"segwit"});
-                    if (!tmpl.is_object())
-                        return std::nullopt;
-                    auto ph = tmpl.find("previousblockhash");
-                    auto bt = tmpl.find("bits");
-                    if (ph == tmpl.end() || !ph->is_string() ||
-                        bt == tmpl.end() || !bt->is_string())
-                        return std::nullopt;
-                    dgb::stratum::DGBWorkSource::GbtTip tip;
-                    tip.previousblockhash = ph->get<std::string>();
-                    tip.bits              = bt->get<std::string>();
-                    if (auto ht = tmpl.find("height"); ht != tmpl.end() && ht->is_number_unsigned())
-                        tip.height = ht->get<uint32_t>();
-                    // GBT previousblockhash is 64-hex big-endian display -- the
-                    // exact u256_be_display_hex convention the embedded path emits,
-                    // so it flows verbatim (parity by the daemon's own GBT contract).
-                    // Width-guard so a malformed reply is a truthful absence, never a
-                    // fabricated short id.
-                    if (tip.previousblockhash.size() != 64)
-                        return std::nullopt;
-                    return tip;
-                } catch (const std::exception& e) {
-                    std::cerr << "[DGB-STRATUM] GBT tip fallback RPC failed: "
-                              << e.what() << " -- prevhash/bits held absent"
-                              << std::endl;
-                    return std::nullopt;
-                }
+    // digibyted's getblocktemplate comes from the GBT poller: its own thread
+    // and its own connection (connect 5 s / request 10 s bounds, backoff to
+    // 30 s), polling every 2 s and publishing into the work source, which
+    // reads only the published value: the stratum IO thread never waits on
+    // digibyted. Unarmed (no digibyted creds): nothing bound, as before.
+    if (rpc_conf.armed()) {
+        dgb::coin::GbtPollerConfig gcfg;
+        gcfg.host = rpc_conf.host;
+        gcfg.port = rpc_conf.port;
+        gcfg.userpass = rpc_conf.userpass();
+        gbt_poller = std::make_unique<dgb::coin::GbtPoller>(
+            gcfg, [weak = std::weak_ptr<dgb::stratum::DGBWorkSource>(work_source)](
+                      std::shared_ptr<const dgb::coin::GbtBody> b) {
+                auto ws = weak.lock();   // the work source may be gone at shutdown
+                if (!ws)
+                    return;
+                dgb::stratum::DGBWorkSource::GbtTip tip;
+                tip.previousblockhash = b->previousblockhash;
+                tip.bits = b->bits;
+                tip.height = b->height;
+                tip.transactions = b->transactions;
+                tip.coinbasevalue = b->coinbasevalue;
+                ws->publish_gbt(tip);
             });
-        std::cout << "[DGB] stratum GBT tip fallback ARMED: previousblockhash+bits "
-                     "<- digibyted getblocktemplate (embedded-empty-chain path)"
+        work_source->set_gbt_poller_bound(true);
+        gbt_poller->start();
+        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << rpc_conf.host << ":" << rpc_conf.port
+                  << ", every 2 s): its template, and its transactions when it agrees with the header chain"
                   << std::endl;
     } else {
-        std::cout << "[DGB] stratum GBT tip fallback UNARMED (no digibyted creds) "
-                     "-- prevhash/bits truthful-absent until embedded chain feeds"
-                  << std::endl;
+        std::cout << "[DGB] digibyted getblocktemplate poller UNARMED (no digibyted creds)" << std::endl;
     }
 
     // -- Phase-B producer bind: per-connection coinbase PPLNS inputs ----------
@@ -1939,6 +1939,17 @@ int run_node(const core::CoinParams& params, bool testnet,
             LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
                         << " exists and is IGNORED while --v36-ratchet is off";
     }
+#ifdef AUX_DOGE
+    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
+    // node's own DOGE payouts count them at their DGB payout key (operator
+    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
+    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
+    // only while the node mints V35 (the version policy). Node-local: the V36
+    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
+    if (mm_manager)
+        p2p_node.tracker().set_pre_v36_parent_key_payouts(
+            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
+#endif // AUX_DOGE
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
@@ -1965,6 +1976,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.payout_script     = payout_script;
                 req.merged_addrs      = merged_addrs;
                 req.next_block_height = block.height;   // the job template's block
+                req.segwit_data       = dgb::coin::segwit_data_of(block.txs());   // the job's transactions
                 req.block_bits        = block.bits;
                 req.block_value       = block.value;
                 req.local_hash_rate   = block.local_hash_rate;
@@ -2013,7 +2025,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -2034,7 +2046,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, in,
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, in,
                                 hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
@@ -2049,6 +2061,17 @@ int run_node(const core::CoinParams& params, bool testnet,
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
+                    }
+                    // A share that is a block: its body (the job's
+                    // transactions) for the won-block rebuild, whose header
+                    // hash is the share's only with these. Recorded before
+                    // the tracker lock is released, so the share is never
+                    // found (think) before its body.
+                    if (!share_hash.IsNull() && in.won_block && in.tx_data && !in.tx_data->empty()) {
+                        nlohmann::json txs = nlohmann::json::array();
+                        for (const auto& hex : *in.tx_data)
+                            txs.push_back({{"data", hex}});
+                        template_capture.capture(share_hash, std::move(txs));
                     }
                     lk.unlock();
                     if (!share_hash.IsNull()) {
@@ -3203,6 +3226,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);
     stratum_server.reset();
