@@ -845,7 +845,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: standup_pool_run binds its own
+        // core::StratumServer on stratum_port (BCHWorkSource, with
+        // --stratum-http / --stratum-tls); a nonzero value here makes
+        // WebServer::start() build a second one on the same port
+        // (start_stratum_server), whose bind fails "Address already in use".
+        // The call stays: the WebServer ctor's default stratum port is
+        // http_port + 10. The dashboard's worker port is set_worker_port
+        // below (as main_dgb, main_bip110 and main_dash).
+        web_server->set_stratum_port(0);
         // Advertise the REAL stratum bind as worker_port (was the LTC-template
         // default 9327). The sharechain listener IS now stood up (step 5b above,
         // core::Server::listen(P2P_PORT)), so advertise the real 9349 p2p_port
@@ -876,15 +884,21 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   /api/node_topology -- BCHN embedded daemon peers + synced height.
         mi->set_node_topology_fn([&daemon]() { return daemon.dashboard_topology(); });
         //   /api/coin_peers -- the CoinAddrMan tried-peer set (good-citizen,
-        //   default-ON feed shaped after the DGB wire). Empty array unless
-        //   --coin-p2p-discover armed the manager; keyed "bch" (the feed key that
-        //   http_fetch_coin_peers and other lanes select on).
+        //   default-ON feed shaped after the DGB wire), keyed "bch" (the feed
+        //   key that http_fetch_coin_peers and other lanes select on). Without
+        //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
+        //   explicit --peer transport's connected peer is listed instead, so the
+        //   feed is not empty while the node is connected to the BCH network.
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();
             if (auto* pm = daemon.peer_manager()) {
                 for (const auto& pe : pm->get_tried_peers(25))
                     bch_arr.push_back(pe.to_string());
+            }
+            if (bch_arr.empty()) {
+                if (const auto peer = daemon.connected_peer())
+                    bch_arr.push_back(peer->to_string());
             }
             r["bch"] = bch_arr;
             return r;

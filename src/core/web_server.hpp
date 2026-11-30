@@ -307,6 +307,10 @@ public:
     // Honors an operator custom explorer, else the per-coin default; empty when
     // the coin is unknown so callers emit null rather than a wrong-coin link.
     std::string block_explorer_prefix() const;
+    // Block page of the node's bundled explorer (explorer/explorer.py
+    // /block?q=<hash|height>) under the explorer URL, default "/explorer".
+    // "" when the explorer is disabled.
+    std::string own_explorer_block_prefix() const;
 
     // THE checkpoint endpoints
     nlohmann::json rest_checkpoint();    // latest verified checkpoint
@@ -931,6 +935,20 @@ public:
     nlohmann::json getmessageblob(const std::string& request_id = "");
     void set_pool_payout_address(const std::string& address);
     void set_pool_fee_percent(double fee_percent);
+
+    // /local_stats pool-stats-site fields (p2pool forks' network_height,
+    // payment_scheme, last_block_found, miner_count, min_payout_threshold).
+    // The payout scheme this node runs: "PPLNS" (default), "SOLO" when all
+    // of the coinbase goes to one address. The smallest payout the coinbase
+    // carries, in the coin's base unit (CoinParams::dust_threshold); unset:
+    // min_payout_threshold is null.
+    void set_payment_scheme(std::string scheme) {
+        std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
+        m_payment_scheme = std::move(scheme);
+    }
+    void set_min_payout_threshold_sat(uint64_t sat) {
+        m_min_payout_threshold_sat.store(static_cast<int64_t>(sat), std::memory_order_relaxed);
+    }
 
     // V36-compatible probabilistic node fee: at share creation time,
     // with probability fee%, the share's payout address is replaced with
@@ -1901,7 +1919,8 @@ public:
     /// peer's share relayed as it is found), else 0 -- a block learned long
     /// after it was found (the startup scan of the share chain) is not
     /// measured at today's rate. What a merged block learned from a peer is
-    /// stored with (DiscoveredMergedBlock::pool_hashrate).
+    /// stored with (DiscoveredMergedBlock::pool_hashrate), and what
+    /// record_found_block stores for a row recorded with pool_hashrate 0.
     /// KNOWN LIMIT: on a FRESH node's first share-chain sync a block whose
     /// share is under kLiveRateAtFindMaxLag old gets the estimator's reading
     /// over a chain still filling its lookbehind; nothing checks it when it
@@ -2597,6 +2616,11 @@ private:
 
     // Pool fee percent (set via set_pool_fee_percent)
     double m_pool_fee_percent{0.0};
+
+    // set_payment_scheme / set_min_payout_threshold_sat (-1: unset).
+    mutable std::mutex m_local_stats_meta_mutex;
+    std::string m_payment_scheme{"PPLNS"};
+    std::atomic<int64_t> m_min_payout_threshold_sat{-1};
 
     // V36 probabilistic node fee
     double m_node_fee_percent{0.0};

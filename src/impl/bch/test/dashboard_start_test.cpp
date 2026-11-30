@@ -173,6 +173,18 @@ void entrypoint_never_frees_a_hooked_server()
     CHECK(code.find("web_server->start()") == std::string::npos);
 }
 
+// One stratum listener: standup_pool_run's own core::StratumServer on
+// stratum_port; the web server's built-in one is off (set_stratum_port(0)),
+// else its second bind on the same port fails ("Address already in use").
+void entrypoint_binds_stratum_once()
+{
+    const std::string code = code_of(slurp(BCH_POOL_ENTRYPOINT_SRC));
+    CHECK(code.find("stratum_server = std::make_unique<core::StratumServer>(") != std::string::npos);
+    CHECK(code.find("web_server->set_stratum_port(0);") != std::string::npos);
+    CHECK(code.find("web_server->set_stratum_port(stratum_port)") == std::string::npos);
+    CHECK(code.find("mi->set_worker_port(stratum_port);") != std::string::npos);
+}
+
 } // namespace
 
 int run_dashboard_start_checks()
@@ -180,6 +192,7 @@ int run_dashboard_start_checks()
     bind_failure_keeps_the_server();
     free_port_starts();
     entrypoint_never_frees_a_hooked_server();
+    entrypoint_binds_stratum_once();
     if (failures == 0)
         std::cout << "bch dashboard start (bind failure keeps the server): ALL PASS\n";
     else

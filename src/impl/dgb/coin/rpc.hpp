@@ -26,6 +26,7 @@
 // moves); this file + rpc.cpp are additive coin-layer source on master.
 // ---------------------------------------------------------------------------
 
+#include <chrono>
 #include <mutex>
 #include "block.hpp"
 #include "rpc_data.hpp"
@@ -90,6 +91,25 @@ private:
     // a failed request's reconnect send from inside it.
     std::recursive_mutex m_io_mutex;
 
+    // One deadline on each Send() call, its retry included, so a digibyted
+    // that keeps the socket open but sends nothing cannot hold a caller (and
+    // m_io_mutex, and the other thread behind it) longer. beast's
+    // synchronous read/write ignore tcp_stream's expires_after (an
+    // async-only timer), and a kernel SO_RCVTIMEO does not bound them
+    // either: asio's synchronous recv takes the EAGAIN it gives for
+    // would_block and waits in poll(fd, -1). So the socket is in user
+    // non-blocking mode (apply_socket_timeouts, after every connect) and
+    // Send() reads and writes through a stream that waits for readiness for
+    // at most the time left (rpc.cpp DeadlineStream; BTC's NodeRPC the same).
+    static constexpr int RPC_IO_TIMEOUT_SECONDS = 30;
+    std::chrono::milliseconds m_io_timeout{std::chrono::seconds(RPC_IO_TIMEOUT_SECONDS)};
+    void apply_socket_timeouts();
+    // Closes the stream after a request's last attempt failed: its reply may
+    // still come, and on the same connection the next request would read it
+    // (the id is the constant "curltest" and replies are not matched to
+    // requests). The next Send() then reconnects. Caller holds m_io_mutex.
+    void close_stream();
+
     std::string Send(const std::string &request) override;
     nlohmann::json CallAPIMethod(const std::string& method, const jsonrpccxx::positional_parameter& params = {});
 
@@ -101,6 +121,9 @@ public:
     void connect(NetService address, std::string userpass);
     void reconnect();
     void sync_reconnect();
+    // The per-call deadline (default RPC_IO_TIMEOUT_SECONDS). Tests use a
+    // short one.
+    void set_io_timeout(std::chrono::milliseconds timeout) { m_io_timeout = timeout; }
     bool check();
     bool check_blockheader(uint256 header);
     rpc::WorkData getwork();
