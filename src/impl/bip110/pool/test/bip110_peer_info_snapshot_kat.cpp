@@ -43,7 +43,9 @@
 //       duplicate against a token link is dropped; new Y and old X swap with
 //       no gap. (a2) only the first addrme sets the listen address.
 //   (s) a node whose bootstrap holds its own listen address: it dials itself
-//       once and never again.
+//       once and never again, and bans no host; (s2) the same with the address
+//       configured as a name (localhost:port). (m1c) a newcomer with the token
+//       against a tokenless live link is dropped. (a2b) a port-0 addrme is ignored.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -318,15 +320,7 @@ struct SelfNode : public bip110::pool::Node
     void set_connect_interval(time_t s) { this->m_connect_interval = s; }
     uint64_t self_connections() const { return this->m_self_connections; }
     bool is_self_addr(const NetService& a) const { return this->m_self_addrs.contains(a); }
-    void ban_self(const NetService& a) { this->ban_self_connection(a); }
-    // Seconds left on a host's IP ban (0 if none).
-    long long ip_ban_left(const std::string& host) const
-    {
-        auto it = this->m_ip_ban_list.find(host);
-        if (it == this->m_ip_ban_list.end()) return 0;
-        return std::chrono::duration_cast<std::chrono::seconds>(
-                   it->second - std::chrono::steady_clock::now()).count();
-    }
+    bool any_ip_ban() const { return !this->m_ip_ban_list.empty(); }
 };
 
 template <typename F>
@@ -864,6 +858,23 @@ int main()
             expect_true("[m1b] tokenless duplicate against a token link: dropped, the live link stays",
                         yw == NetService("127.0.0.1", lp3).to_string());
         }
+        // (m1c) a tokenless live link, then a newcomer WITH the token (same nonce):
+        //       the newcomer is dropped, the live link stays.
+        {
+            const uint64_t nV = 0x1234123412341234ULL;
+            uint16_t lp5 = 0, lp6 = 0;
+            auto v1 = raw_connect(mioc, comm, pY, nullptr, &lp5);
+            keep.push_back(v1);
+            on_io(mioc, [&] { if (!v1) return 0; v1->init(); raw_version(v1, pY, nV, tokenless); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            auto v2 = raw_connect(mioc, comm, pY, nullptr, &lp6);
+            keep.push_back(v2);
+            on_io(mioc, [&] { if (!v2) return 0; v2->init(); raw_version(v2, pY, nV, with_token); return 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string yv = link_of(on_io(mioc, [&] { return Y->links(); }), nV);
+            expect_true("[m1c] token newcomer against a tokenless live link: dropped, the live link stays",
+                        yv == NetService("127.0.0.1", lp5).to_string());
+        }
         // (a2) version + its own addrme(1111) + a forwarded addrme(2222).
         {
             const uint64_t nR = 0x9999aaaabbbbccccULL;
@@ -882,6 +893,24 @@ int main()
             std::printf("  [info] (a2) listen address after addrme 1111 then 2222: %s\n", la.c_str());
             expect_true("[a2] the first addrme sets the listen address; a forwarded one does not",
                         la == NetService("127.0.0.1", 1111).to_string());
+        }
+        // (a2b) an addrme with port 0 is ignored: the next one still sets the listen address.
+        {
+            const uint64_t nU = 0xddddeeeeffff0000ULL;
+            auto u = raw_connect(mioc, comm, pY);
+            keep.push_back(u);
+            on_io(mioc, [&] {
+                if (!u) return 0;
+                u->init();
+                raw_version(u, pY, nU, with_token);
+                u->write(bip110::pool::message_addrme::make_raw(0));
+                u->write(bip110::pool::message_addrme::make_raw(1111));
+                return 0;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string lu = on_io(mioc, [&] { return Y->listen_of(nU); });
+            expect_true("[a2b] a port-0 addrme is ignored; the next addrme sets the listen address",
+                        lu == NetService("127.0.0.1", 1111).to_string());
         }
         // (m2) Y dials X (Y outbound), then X dials Y: no gap, both on X's connection.
         {
@@ -940,25 +969,41 @@ int main()
         expect_true("[s] its own address is dialed once, not every cycle (<= 2 handshake ends)", n <= 2);
         expect_true("[s] its own address is remembered as ours",
                     self_on_io(sioc, [&] { return S->is_self_addr(NetService("127.0.0.1", pS)); }));
-        // The host ban (btc's ban_self_connection): a loopback host is never
-        // banned; another host is, for 3600 * score^2 s, rising per repeat.
-        self_on_io(sioc, [&] {
-            S->ban_self(NetService("127.0.0.1", pS));
-            S->ban_self(NetService("10.11.12.13", 9337));
-            return 0;
-        });
-        const long long first = self_on_io(sioc, [&] { return S->ip_ban_left("10.11.12.13"); });
-        self_on_io(sioc, [&] { S->ban_self(NetService("10.11.12.13", 9337)); return 0; });
-        const long long second = self_on_io(sioc, [&] { return S->ip_ban_left("10.11.12.13"); });
-        std::printf("  [info] (s) host ban: first %lld s, second %lld s\n", first, second);
-        expect_true("[s] a loopback self-connection bans nothing",
-                    !self_on_io(sioc, [&] { return S->is_banned(NetService("127.0.0.1", 1234)); }));
-        expect_true("[s] a self-connection bans its host for ~3600 s (any port)",
-                    first > 3500 && first <= 3600 &&
-                    self_on_io(sioc, [&] { return S->is_banned(NetService("10.11.12.13", 1234)); }));
-        expect_true("[s] a repeat raises it to ~4 * 3600 s", second > 14300 && second <= 14400);
+        expect_true("[s] a self-connection bans no host",
+                    !self_on_io(sioc, [&] { return S->any_ip_ban(); }));
         self_on_io(sioc, [&] { S->shutdown(); return 0; });
         sioc.stop();
+        io.join();
+    }
+
+    // (s2) The same with the own address configured as a NAME (localhost:port):
+    //      the configured name is remembered too, so it is not redialed.
+    {
+        const uint16_t pN = self_free_port();
+        const auto dirN = tmp / "node_sn";
+        std::filesystem::create_directories(dirN, ec);
+        boost::asio::io_context nioc;
+        auto work = boost::asio::make_work_guard(nioc);
+        core::filesystem::set_data_dir(dirN);
+        Config cfgN;
+        cfgN.m_pool.m_bootstrap_addrs = {NetService("localhost", pN)};
+        auto SN = std::make_shared<SelfNode>(&nioc, &cfgN);
+        SN->set_lifetime(SN);
+        SN->set_target_outbound_peers(1);
+        SN->set_seed_escalation_enabled(false);
+        SN->set_connect_interval(1);
+        SN->core::Server::listen(pN);
+        std::thread io([&] { nioc.run(); });
+        self_on_io(nioc, [&] { SN->start_outbound_connections(); return 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+        const uint64_t n = self_on_io(nioc, [&] { return SN->self_connections(); });
+        std::printf("  [info] (s2) self-connection handshakes via localhost in ~5 dial cycles: %llu\n",
+                    static_cast<unsigned long long>(n));
+        expect_true("[s2] the name-configured own address is dialed once (<= 2 handshake ends)", n >= 1 && n <= 2);
+        expect_true("[s2] the configured name is remembered as ours",
+                    self_on_io(nioc, [&] { return SN->is_self_addr(NetService("localhost", pN)); }));
+        self_on_io(nioc, [&] { SN->shutdown(); return 0; });
+        nioc.stop();
         io.join();
     }
 

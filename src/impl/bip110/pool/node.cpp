@@ -156,6 +156,8 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
+    if (is_outbound)
+        peer->m_dialed = dialed;
     send_version(peer);
 }
 
@@ -320,11 +322,16 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
         {
                 LOG_WARNING << "[Pool] was connected to self";
                 ++m_self_connections;
-                // The address we dialed leads back to us: never dial it again.
-                if (m_outbound_addrs.contains(peer->addr()) && m_self_addrs.insert(peer->addr()).second)
-                        LOG_INFO << "[Pool] " << peer->addr().to_string()
+                // The address we dialed leads back to us: never dial it again,
+                // as configured (a HOST:PORT name) and as resolved.
+                if (m_outbound_addrs.contains(peer->addr()))
+                {
+                        m_self_addrs.insert(peer->addr());
+                        if (peer->m_dialed)
+                                m_self_addrs.insert(*peer->m_dialed);
+                        LOG_INFO << "[Pool] " << (peer->m_dialed ? *peer->m_dialed : peer->addr()).to_string()
                                  << " is this node's own listen address: not dialed again";
-                ban_self_connection(peer->addr());
+                }
                 return std::nullopt;
         }
 
@@ -1958,20 +1965,6 @@ bool NodeImpl::linked_to_listen_addr(const NetService& addr) const
         if (p && p->m_listen_addr && same_endpoint(*p->m_listen_addr, addr))
             return true;
     return false;
-}
-
-void NodeImpl::ban_self_connection(const NetService& addr)
-{
-    const std::string host = addr.address();
-    if (host == "127.0.0.1")
-        return;
-
-    const long long score = ++m_self_banscores[host];
-    const auto duration = std::chrono::seconds(3600LL * score * score);
-    m_ip_ban_list[host] = std::chrono::steady_clock::now() + duration;
-    LOG_WARNING << "[Pool] Self-connection via " << addr.to_string()
-                << ": banning host " << host << " for " << duration.count()
-                << "s (banscore " << score << ")";
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)

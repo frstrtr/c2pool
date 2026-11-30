@@ -34,7 +34,10 @@ struct Peer
     // advertises (version addr_from, then its first addrme). The dialer skips
     // an address a connected peer listens on.
     std::optional<NetService> m_listen_addr;
-    bool m_addrme_seen{false};   // only the first addrme on a connection is the peer's own
+    bool m_addrme_seen{false};   // only the first addrme (port != 0) on a connection is the peer's own
+    // For an outbound connection: the address we dialed, as configured (a
+    // HOST:PORT name stays a name); the socket's endpoint is the resolved one.
+    std::optional<NetService> m_dialed;
     // The peer's version subversion carries DUPKEEP_TOKEN: it keeps a live
     // link on a duplicate nonce (NodeImpl::handle_version) instead of
     // accepting the newest connection.

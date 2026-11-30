@@ -831,13 +831,9 @@ protected:
     // silence after which the peer timeout reaps it (DUP_STALE_AFTER).
     std::chrono::seconds dup_stale_after() const { return std::chrono::seconds(PEER_TIMEOUT_TIME); }
     uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
-    // Addresses we dialed that led back to this node: never dialed again.
+    // Addresses we dialed that led back to this node (as configured and as
+    // resolved): never dialed again.
     std::set<NetService> m_self_addrs;
-    // Per-host escalation for ban_self_connection (btc's banscore rule).
-    std::map<std::string, int> m_self_banscores;
-    // Ban the host of a self-connection for 3600 * score^2 s (score counts its
-    // self-connections); a loopback host is never banned (btc ban_self_connection).
-    void ban_self_connection(const NetService& addr);
 
     // Peer banning: maps address → ban expiry time
 
