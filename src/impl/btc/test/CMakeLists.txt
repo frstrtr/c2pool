@@ -4,6 +4,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
         auto_ratchet_sim_test.cpp
+        aux_pre36_parent_key_test.cpp
+        aux_witness_commitment_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
         block_body_check_test.cpp
@@ -37,6 +39,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_donation_kat_test.cpp
         merged_payout_hash_memo_test.cpp
         merged_spec_test.cpp
+        nmc_aux_block_test.cpp
+        nmc_regtest_e2e_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
@@ -49,6 +53,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_remove_owns_data_test.cpp
         share_test.cpp
         stratum_merkle_branch_test.cpp
+        stratum_worker_rtt_test.cpp
         submit_flood_gate_test.cpp
         template_capture_test.cpp
         template_other_txs_test.cpp
@@ -81,6 +86,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target rather than a new add_executable -- a new one would
     # silently report "Not Run" (see merged PR #868).
     target_link_libraries(btc_share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage btc_coin btc_stratum btclibs pool sharechain ${SECP256K1_LIBRARIES})  # OBJECT-lib SCC direct-naming (#22/#39), btc twin
+    # nmc_aux_block_test.cpp: the embedded NMC template + AuxChainEmbedded
+    # under the BTC work source (nmc_coin: the out-of-line Transaction ctors).
+    target_link_libraries(btc_share_test PRIVATE nmc_coin)
 
     # legacy_addrme_self_probe_test.cpp (#1716, sibling half of #882): drives the
     # REAL btc::Legacy / btc::Actual addrme handlers over a REAL loopback socket.

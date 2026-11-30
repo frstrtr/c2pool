@@ -40,7 +40,11 @@ jobs:
   # ------------------------------------------------------------------------
   changes:
     name: PR path filter
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: a source scan with no build, no LAN data
+    # and no self-hosted tool. It is a required context and the needs: of
+    # linux-asan, web-static and qt-webengine, so it must not queue behind
+    # the self-hosted build pool.
+    runs-on: ubuntu-24.04
     outputs:
       web: ${{ steps.filter.outputs.web }}
       qt: ${{ steps.filter.outputs.qt }}
@@ -73,7 +77,9 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   test-allowlist-guard:
     name: Test allowlist drift-guard
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: stdlib python3 over the tree, no build.
+    # Required context; it must not queue behind the self-hosted build pool.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Check coin test targets vs build.yml --target allowlist
@@ -360,6 +366,7 @@ jobs:
               f1_finalize_kat_btc \
               genesis_check_test \
               header_chain_test \
+              ltc_doge_regtest_net_kat \
               ltc_g3a_populated_test \
               ltc_walk_replay_test \
               multishield_v4_kat_test \
@@ -1169,7 +1176,7 @@ jobs:
                     test_pplns_consensus \
                     test_v36_script_sorting test_v36_cross_impl_refhash \
                     test_phase4_embedded \
-                    test_mweb_builder ltc_g3a_populated_test ltc_walk_replay_test \
+                    test_mweb_builder ltc_g3a_populated_test ltc_doge_regtest_net_kat ltc_walk_replay_test \
                     test_address_resolution test_compute_share_target test_web_honesty_regression test_ltc_work_target \
                     test_utxo test_dgb_subsidy test_dgb_coinbase_value dgb_share_test dgb_redistribute_test dgb_block_assembly_test dgb_witness_commitment_test dgb_header_sample_build_test dgb_header_ingest_test dgb_mempool_ingest_test \
                     dgb_gentx_coinbase_test dgb_connection_coinbase_test dgb_won_block_serialize_test dgb_pplns_payout_split_test nmc_auxpow_merkle_test nmc_template_builder_test nmc_underfill_guard_test nmc_auxpow_wire_test nmc_reconstruct_won_block_test nmc_mempool_name_test nmc_block_broadcast_test nmc_host_dualpath_test nmc_fallback_path_conformance_test nmc_header_sync_golden_test dgb_gentx_share_path_test dgb_conn_pplns_producer_test dgb_other_tx_resolver_test \
@@ -1697,9 +1704,11 @@ jobs:
     name: Web-static verify
     needs: changes
     if: ${{ needs.changes.outputs.web == 'true' || github.event_name != 'pull_request' }}
-    # Route to self-hosted for trusted events; fork PRs fall back to
-    # GitHub-hosted ubuntu-24.04 (never run untrusted fork code self-hosted).
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: Node typecheck/build/unit tests and the
+    # headless-Chrome pixel diff of two render paths against a local mock
+    # server. No C++ build, no Conan, no LAN data. The github-hosted branches
+    # of the steps below (apt Chrome, actions/cache npm) apply.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web-static/sharechain-explorer
@@ -2230,11 +2239,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # Per-job Conan home under $RUNNER_TEMP so concurrent jobs never tear each
-      # other's cache. Export via $GITHUB_ENV (job-level env fails to parse).
+      # github-hosted: ephemeral per-job home, warmed by actions/cache below.
+      # self-hosted:   PERSISTENT home keyed on the runner instance, as in the
+      # Linux job. A runner executes one job at a time, so it is never contended,
+      # and an actions/cache miss no longer re-fetches every source from GitHub.
+      # Anchored at the runner root (two levels above RUNNER_TEMP, outside _work):
+      # the service account's profile path can be long, and MSVC source builds
+      # under a Conan home are sensitive to the 260-character path limit.
+      # Export via $GITHUB_ENV (job-level env fails to parse).
       # PowerShell form (inherits the job's ExecutionPolicy-Bypass shell).
       - name: Set per-job Conan home
-        run: echo "CONAN_HOME=$env:RUNNER_TEMP/conan2" | Out-File -FilePath $env:GITHUB_ENV -Append
+        run: |
+          if ("${{ runner.environment }}" -eq "github-hosted") {
+            $conanHome = "$env:RUNNER_TEMP/conan2"
+          } else {
+            $runnerRoot = Split-Path -Parent (Split-Path -Parent $env:RUNNER_TEMP)
+            $conanHome = "$runnerRoot/.conan2-ci/$env:RUNNER_NAME"
+          }
+          Write-Host "Conan home: $conanHome"
+          echo "CONAN_HOME=$conanHome" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - uses: actions/setup-python@v6
         if: ${{ runner.environment == 'github-hosted' }}
@@ -2279,11 +2302,30 @@ jobs:
           $profile = conan profile path default
           (Get-Content $profile) -replace 'compiler.cppstd=14','compiler.cppstd=20' | Set-Content $profile
 
-      - name: Restore Conan cache
+      - name: Restore Conan cache (github-hosted only)
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/conan2
           key: conan2-windows-msvc194-${{ hashFiles('conanfile.txt') }}
+
+      # Written after the cache restore so a restored global.conf cannot undo it.
+      # tools.files.download:* governs recipe source() downloads (the step that
+      # failed on 504/503 bursts, at its defaults of 2 retries, 5s apart);
+      # core.download:* governs fetches from Conan remotes. retry_wait is a fixed
+      # interval, so 10 x 30s rides out about 5 minutes of errors per file.
+      # There is no core.net.http:retry_wait: Conan rejects unknown core.* keys
+      # at startup, which would fail every install.
+      - name: Raise Conan download retries
+        run: |
+          @(
+            'core.net.http:max_retries=4',
+            'core.download:retry=10',
+            'core.download:retry_wait=30',
+            'tools.files.download:retry=10',
+            'tools.files.download:retry_wait=30'
+          ) | Set-Content -Path "$env:CONAN_HOME/global.conf" -Encoding ascii
+          conan config show "*retry*"
 
       - name: Conan install
         run: conan install . --build=missing --output-folder=build_ci
@@ -2624,7 +2666,15 @@ jobs:
         # DashCreditPoolIdxDb, DashCreditPoolLane) are folded into the
         # test_dash_chainlock_verify binary, but no name above matched them, so
         # ctest never ran them here.
-        run: ctest --output-on-failure --no-tests=error -j8 -R 'DashBlsVerify|DashQuorumMembers|DashQuorumMemberSource|DashGovVoteBLS|DashChainLockVerify|DashIsdlockBls|DashCreditPoolIdx|DashCreditPoolLane'
+        # test_dash_govvote_bls likewise carries four suites beyond DashGovVoteBLS
+        # (DashV24ProTxCheck 16, DashV24AllTx 44, DashProTxSigBls 2,
+        # DashSupersetSpecialTx 3). It is built only in this leg, so before they
+        # were named here those 65 cases ran in no CI job at all.
+        # DashSupersetSpecialTx is pinned to its three govvote_bls cases: the
+        # same suite name carries 21 more cases in test_dash_embedded_gbt, which
+        # this leg does not build, so a bare name would register them as Not Run
+        # and turn the step red.
+        run: ctest --output-on-failure --no-tests=error -j8 -R 'DashBlsVerify|DashQuorumMembers|DashQuorumMemberSource|DashGovVoteBLS|DashChainLockVerify|DashIsdlockBls|DashCreditPoolIdx|DashCreditPoolLane|DashV24ProTxCheck|DashV24AllTx|DashProTxSigBls|DashSupersetSpecialTx\.(ProUpServTxWithStaleOperatorKeyIsRefused|ProUpRevTxWithWrongOperatorKeyIsRefused|RealMainnetProUpServTxRidesOnlyUnderItsOperatorKey)'
 
       # The Dash Core v24 provider-payload rules with the real backend: Core's
       # BLS operator-key and signature decoding (stub lanes run the same

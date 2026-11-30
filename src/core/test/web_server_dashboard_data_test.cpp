@@ -1289,6 +1289,135 @@ TEST(Bip110Dashboard, CurrencyInfoEmbeddedTrueViaDisplayOverride)
     EXPECT_TRUE(mi.rest_web_currency_info().value("embedded", false));
 }
 
+// BIP-110 explorer links: no public explorer indexes the fork, so with the
+// bundled explorer on the block prefix is its /block?q= page under /explorer
+// (or the configured explorer URL), and the address / tx prefixes are absent
+// (the bundled explorer has no address page and resolves mempool txs only).
+// With it off every prefix is absent. Never a Bitcoin or Litecoin explorer.
+namespace {
+const char* const kBip110Hash =
+    "00000000000000000dbc9b6d3a2e40ebbbeeb5c65f750a26f05616f5097ffb53";
+const char* const kBip110Miner = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+void make_bip110(MiningInterface& mi, bool explorer)
+{
+    mi.set_coin_label("BIP110");
+    mi.set_explorer_enabled(explorer);
+    mi.record_found_block(984099, uint256S(kBip110Hash), 1795000000, "BIP110",
+                          kBip110Miner, kBip110Hash, 0.0, 0.0, 0.0, 312500000,
+                          MiningInterface::BlockAuthorship::this_node);
+}
+} // namespace
+
+TEST(Bip110Dashboard, ExplorerOnLinksBlocksToTheOwnExplorerOnly)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/true);
+
+    const auto ci = mi.rest_web_currency_info();
+    EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()), "/explorer/block?q=");
+    EXPECT_FALSE(ci.contains("address_explorer_url_prefix")) << ci.dump();
+    EXPECT_FALSE(ci.contains("tx_explorer_url_prefix")) << ci.dump();
+    EXPECT_TRUE(ci.value("explorer_enabled", false));
+    ASSERT_TRUE(ci["coins"].is_array());
+    ASSERT_EQ(ci["coins"].size(), 1u);
+    EXPECT_EQ(ci["coins"][0].value("symbol", std::string()), "BIP110");
+    EXPECT_EQ(ci["coins"][0].value("block_explorer_url_prefix", std::string()),
+              "/explorer/block?q=");
+    EXPECT_FALSE(ci["coins"][0].contains("address_explorer_url_prefix"));
+    EXPECT_FALSE(ci["coins"][0].contains("tx_explorer_url_prefix"));
+
+    const std::string want = std::string("/explorer/block?q=") + kBip110Hash;
+    const auto blk = find_block(mi.rest_recent_blocks(), kBip110Hash);
+    ASSERT_TRUE(blk.is_object());
+    EXPECT_EQ(blk["explorer_url"].get<std::string>(), want);
+    const auto mp = mi.rest_miner_payouts(kBip110Miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_EQ(mp["blocks"][0]["explorer_url"].get<std::string>(), want);
+
+    // A configured explorer URL is the base (a trailing '/' is dropped).
+    mi.set_explorer_url("https://bip110.example/explorer/");
+    EXPECT_EQ(mi.rest_web_currency_info().value("block_explorer_url_prefix", std::string()),
+              "https://bip110.example/explorer/block?q=");
+    EXPECT_EQ(find_block(mi.rest_recent_blocks(), kBip110Hash)["explorer_url"].get<std::string>(),
+              std::string("https://bip110.example/explorer/block?q=") + kBip110Hash);
+}
+
+TEST(Bip110Dashboard, ExplorerOffPublishesNoExplorerLinks)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/false);
+
+    const auto ci = mi.rest_web_currency_info();
+    for (const char* key : {"address_explorer_url_prefix", "block_explorer_url_prefix",
+                            "tx_explorer_url_prefix"}) {
+        EXPECT_FALSE(ci.contains(key)) << key << " in " << ci.dump();
+        EXPECT_FALSE(ci["coins"][0].contains(key)) << key;
+    }
+    const auto blk = find_block(mi.rest_recent_blocks(), kBip110Hash);
+    ASSERT_TRUE(blk.is_object());
+    EXPECT_TRUE(blk["explorer_url"].is_null()) << blk["explorer_url"].dump();
+    const auto mp = mi.rest_miner_payouts(kBip110Miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_TRUE(mp["blocks"][0]["explorer_url"].is_null());
+}
+
+TEST(Bip110Dashboard, OperatorExplorerLinksWinOverTheOwnExplorer)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/true);
+    mi.set_custom_explorer_links("https://x.example/a/", "https://x.example/b/",
+                                 "https://x.example/t/");
+    const auto ci = mi.rest_web_currency_info();
+    EXPECT_EQ(ci.value("address_explorer_url_prefix", std::string()), "https://x.example/a/");
+    EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()), "https://x.example/b/");
+    EXPECT_EQ(ci.value("tx_explorer_url_prefix", std::string()), "https://x.example/t/");
+}
+
+// The same fields on the Bitcoin-enum coins are unchanged by the explorer
+// switch: BTC keeps blockchair/bitcoin, BCH blockchair/bitcoin-cash.
+TEST(Bip110Dashboard, BtcAndBchExplorerLinksIgnoreTheExplorerSwitch)
+{
+    for (const char* label : {"", "BCH"}) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::BITCOIN);
+        if (*label) mi.set_coin_label(label);
+        mi.set_explorer_enabled(true);
+        const std::string slug = *label ? "bitcoin-cash" : "bitcoin";
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_EQ(ci.value("address_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/address/");
+        EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/block/");
+        EXPECT_EQ(ci.value("tx_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/transaction/");
+        EXPECT_EQ(ci["coins"][0].value("block_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/block/");
+    }
+}
+
+// /miner_payouts links a block through the coin's own block explorer (the
+// /recent_blocks prefix), not Bitcoin's on every non-LTC coin.
+TEST(DashboardData, MinerPayoutsLinkTheCoinsOwnBlockExplorer)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    const std::string h =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string miner = "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu";
+    mi.record_found_block(2516911, uint256S(h), 1785955172, "DASH", miner, h,
+                          0.0, 0.0, 0.0, 0, MiningInterface::BlockAuthorship::this_node);
+    const auto mp = mi.rest_miner_payouts(miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_EQ(mp["blocks"][0]["explorer_url"].get<std::string>(),
+              "https://blockchair.com/dash/block/" + h);
+    EXPECT_EQ(find_block(mi.rest_recent_blocks(), h)["explorer_url"].get<std::string>(),
+              "https://blockchair.com/dash/block/" + h);
+}
+
 // ---------------------------------------------------------------------------
 // bip110 dashboard-completeness KATs (display-only). version_signaling warning
 // gates + node_info runtime endpoint. Reference = LTC.
