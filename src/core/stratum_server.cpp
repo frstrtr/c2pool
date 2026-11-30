@@ -2905,6 +2905,17 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
                 &snapshot);
             LOG_INFO << "[Stratum] Pseudoshare IS A BLOCK from " << username_
                      << " (diff=" << share_difficulty << " >= block=" << block_difficulty << ")";
+        } else if (const double merged_difficulty = mining_interface_->merged_check_difficulty();
+                   merged_difficulty > 0.0 && share_difficulty >= merged_difficulty) {
+            // At or above an aux target but not a pool share (the share bits
+            // may not be known yet, or the pool target is the harder one):
+            // the merged check alone, no share. mining_submit, above, runs it
+            // for pool shares and blocks.
+            mining_interface_->check_merged_submission(username_, extranonce1_, extranonce2, ntime, nonce,
+                                                       &snapshot);
+            LOG_INFO << "[Stratum] Pseudoshare meets a merged target from " << username_
+                     << " (diff=" << share_difficulty << " >= merged=" << merged_difficulty
+                     << ", pool=" << pool_difficulty << ")";
         }
     }
 
