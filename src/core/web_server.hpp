@@ -2218,6 +2218,11 @@ private:
     void note_template_tx_refusal(const std::string& code, uint32_t height, size_t index,
                                   const std::string& txid, const std::string& detail, bool held);
 
+    // The miner mining_submit names for a login in the node's mode (solo: the
+    // solo address, else the login; pool: the login's primary address); the
+    // merged check of either submit path records it on a found aux block.
+    std::string submit_miner(const std::string& username) const;
+
     // Try submitting to merged-mined aux chains if their target is met.
     // Needs only the 80-byte parent header (first 160 hex chars of header_hex),
     // the coinbase parts and the merkle branches — never the block body.

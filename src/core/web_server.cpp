@@ -14015,6 +14015,13 @@ std::string stratum_primary_address(const std::string& username)
 }
 } // namespace
 
+std::string MiningInterface::submit_miner(const std::string& username) const
+{
+    if (m_solo_mode)
+        return m_solo_address.empty() ? username : m_solo_address;
+    return stratum_primary_address(username);
+}
+
 double MiningInterface::merged_check_difficulty() const
 {
     return m_mm_manager ? m_mm_manager->check_difficulty() : 0.0;
@@ -14034,7 +14041,7 @@ void MiningInterface::check_merged_submission(const std::string& username,
     const core::stratum::SharePow header_pow =
         submission_pow(header_bytes, job ? &job->gate_pow : nullptr);
     check_merged_mining(header_hex, extranonce1, extranonce2, job,
-                        stratum_primary_address(username), uint256(), {}, &header_pow);
+                        submit_miner(username), uint256(), {}, &header_pow);
 }
 
 nlohmann::json MiningInterface::mining_submit(const std::string& username, const std::string& job_id, const std::string& extranonce1, const std::string& extranonce2, const std::string& ntime, const std::string& nonce, const std::string& request_id,
@@ -14079,7 +14086,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
         LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
-        std::string payout_address = m_solo_address.empty() ? username : m_solo_address;
+        std::string payout_address = submit_miner(username);
         
         // Calculate payout allocation if we have a payout manager
         if (m_payout_manager_ptr) {
@@ -14196,7 +14203,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
         // Extract primary address from multiaddress username format.
         // Format: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME]
-        std::string primary_addr = stratum_primary_address(username);
+        std::string primary_addr = submit_miner(username);
         // The share's payout and merged addresses. A stratum job carries the
         // ones its ref_hash committed to (decide_job_payout, at job time: the
         // node fee draw and the redistribution of an empty login happen there,

@@ -723,19 +723,24 @@ TEST(MergedCheckSubmission, GateIsTheAuxTargetsDifficultyAndFollowsTheWork)
         EXPECT_EQ(bare.merged_check_difficulty(), 0.0) << "a manager without chains";
     }
     AuxRig r;
+    constexpr double kMargin = c2pool::merged::MergedMiningManager::kCheckDifficultyMargin;
     const double easy = chain::target_to_difficulty(chain::bits_to_target(kAuxBits));
-    EXPECT_GT(r.mi.merged_check_difficulty(), 0.0);
-    EXPECT_LE(r.mi.merged_check_difficulty(), easy);
-    EXPECT_GE(r.mi.merged_check_difficulty(), easy * (1.0 - 1e-6));
+    EXPECT_EQ(r.mi.merged_check_difficulty(), easy * (1.0 - kMargin));
+    EXPECT_LT(r.mi.merged_check_difficulty(), easy) << "no margin below the target";
     EXPECT_EQ(r.mi.merged_check_difficulty(), r.mm.check_difficulty());
 
-    // New aux work at another target: the gate moves with it.
+    // New aux work at a harder target: the gate rises with it.
     r.doge->bits = 0x1d00ffffu;
     r.doge->tip = std::string(62, '0') + "c2";
     r.mm.refresh_aux_work();
     const double hard = chain::target_to_difficulty(chain::bits_to_target(0x1d00ffffu));
-    EXPECT_LE(r.mi.merged_check_difficulty(), hard);
-    EXPECT_GE(r.mi.merged_check_difficulty(), hard * (1.0 - 1e-6));
+    EXPECT_EQ(r.mi.merged_check_difficulty(), hard * (1.0 - kMargin));
+
+    // Then at the easy target again: the gate drops with it.
+    r.doge->bits = kAuxBits;
+    r.doge->tip = std::string(62, '0') + "c3";
+    r.mm.refresh_aux_work();
+    EXPECT_EQ(r.mi.merged_check_difficulty(), easy * (1.0 - kMargin)) << "the gate did not drop";
 }
 
 // Two chains: the gate is the easier chain's target, whichever was added first.
@@ -773,8 +778,8 @@ TEST(MergedCheckSubmission, GateIsTheEasiestChainsTarget)
             ASSERT_EQ(ci.target, chain::bits_to_target(ci.chain_id == 99 ? 0x1d00ffffu : kAuxBits))
                 << ci.symbol << " has no work at its target";
         const double e = chain::target_to_difficulty(chain::bits_to_target(kAuxBits));
-        EXPECT_LE(mm.check_difficulty(), e);
-        EXPECT_GE(mm.check_difficulty(), e * (1.0 - 1e-6));
+        EXPECT_EQ(mm.check_difficulty(),
+                  e * (1.0 - c2pool::merged::MergedMiningManager::kCheckDifficultyMargin));
     }
 }
 
@@ -794,10 +799,15 @@ TEST(MergedCheckSubmission, SubmitsTheOraclesAuxBlocksAndNoParentBlock)
     for (uint32_t n = 0; n < kNonces; ++n) {
         const std::string nonce = nonce_hex(n);
         auto j = job;
-        if (n % 2 == 0)
+        const bool gated = n % 2 == 0;
+        if (gated)
             gate(r.mi, j, nonce, j.gate_pow);   // with the gate's digest and without
         const size_t before = r.doge->submitted.size();
+        const uint64_t hashed_before = MiningInterface::header_scrypt_count();
         r.mi.check_merged_submission("aux-oracle-miner", kEn1, kEn2, kNtime, nonce, &j);
+        // The gate's digest of these bytes is used: no second scrypt.
+        EXPECT_EQ(MiningInterface::header_scrypt_count() - hashed_before, gated ? 0u : 1u)
+            << "nonce " << nonce;
         const size_t made = r.doge->submitted.size() - before;
         if (oracle[n]) {
             ++hits;
@@ -814,6 +824,42 @@ TEST(MergedCheckSubmission, SubmitsTheOraclesAuxBlocksAndNoParentBlock)
     EXPECT_GT(misses, 0);
     EXPECT_EQ(r.mi.get_aux_checks(), uint64_t(kNonces));
     EXPECT_TRUE(r.ltc.submitted.empty()) << "the merged check submitted a parent block";
+}
+
+// A found aux block names the miner mining_submit would: pool mode, the
+// login's primary address; solo mode, the solo address, else the login.
+TEST(MergedCheckSubmission, FoundAuxBlockNamesTheMinerMiningSubmitWould)
+{
+    const std::string login = "LPrimaryAddrAAAAAAAAAAAAAAAAAAAAA,DMergedAddrBBBBBBBB.rig1";
+    struct Case { const char* name; bool solo; std::string solo_address; std::string expect; };
+    const Case cases[] = {
+        {"pool", false, "", "LPrimaryAddrAAAAAAAAAAAAAAAAAAAAA"},
+        {"solo with a solo address", true, "LSoloAddrCCCCCCCCCCCCCCCCCCCCCCCC", "LSoloAddrCCCCCCCCCCCCCCCCCCCCCCCC"},
+        {"solo without one", true, "", login},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        AuxRig r;
+        // As main_ltc wires it: the found aux block is recorded by the interface.
+        r.mm.set_on_merged_block_found([&r](const std::string& symbol, int height,
+                                            const std::string& block_hash, bool accepted,
+                                            uint64_t coinbase_value) {
+            r.mi.record_merged_found_block(symbol, height, block_hash, accepted, coinbase_value);
+        });
+        r.mi.set_solo_mode(c.solo);
+        r.mi.set_solo_address(c.solo_address);
+        const auto job = r.job();
+        const auto oracle = aux_oracle(job, 64);
+        uint32_t n = 0;
+        while (n < oracle.size() && !oracle[n]) ++n;
+        ASSERT_LT(n, oracle.size());
+        r.mi.check_merged_submission(login, kEn1, kEn2, kNtime, nonce_hex(n), &job);
+        const auto found = r.mm.get_discovered_blocks();
+        ASSERT_FALSE(found.empty());
+        const auto rec = r.mi.rest_found_block(found.back().block_hash);
+        ASSERT_TRUE(rec.is_object());
+        EXPECT_EQ(rec.value("miner", std::string()), c.expect);
+    }
 }
 
 // Without a merged manager the call does nothing (and counts no check).
