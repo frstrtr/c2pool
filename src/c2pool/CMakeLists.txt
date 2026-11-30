@@ -101,7 +101,7 @@ target_link_libraries(c2pool_node_enhanced INTERFACE
 # a header on every build; copy_if_different keeps its mtime stable when the
 # version is unchanged, so a no-op rebuild does not relink. Each c2pool-* target
 # depends on this target and gets the generated header on its include path; the
-# five mains + bch/pool_entrypoint.hpp include it under an __has_include guard,
+# coin mains + bch/pool_entrypoint.hpp include it under an __has_include guard,
 # so their existing `#ifdef C2POOL_VERSION` blocks work unchanged.
 set(C2POOL_VERSION_HEADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_custom_target(c2pool_version_header

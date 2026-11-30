@@ -3608,6 +3608,9 @@ std::string MiningInterface::block_explorer_prefix() const
         for (auto& ch : label) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
         if (label == "BCH") return "https://blockchair.com/bitcoin-cash/block/";
         if (label == "NMC") return "https://nmc.tokenview.io/en/blockdetail/";
+        // BIP-110 runs on Blockchain::BITCOIN, but a Bitcoin explorer holds
+        // none of its fork blocks: the node's own explorer, or no link.
+        if (label == "BIP110") return own_explorer_block_prefix();
     }
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -3621,6 +3624,16 @@ std::string MiningInterface::block_explorer_prefix() const
     case Blockchain::DIGIBYTE: return "https://digiexplorer.info/block/";
     default:                   return "";   // unknown coin -> caller emits null
     }
+}
+
+std::string MiningInterface::own_explorer_block_prefix() const
+{
+    if (!m_explorer_enabled)
+        return "";
+    std::string base = m_explorer_url.empty() ? std::string("/explorer") : m_explorer_url;
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
+    return base + "/block?q=";
 }
 
 std::string MiningInterface::merged_block_explorer_prefix(const std::string& chain_label,
@@ -5373,8 +5386,18 @@ void MiningInterface::record_found_block(uint64_t height, const uint256& hash, u
     // every node records the same block with, and the rate luck is defined
     // over. It is the round's rate only where no rate history covers the
     // round (effort_method "single_sample").
+    // Only while the block's time is within kLiveRateAtFindMaxLag of now
+    // (gross_pool_hashrate_at, the rule a merged row learned from a peer is
+    // stored by): a block recorded later than that (the startup scan of the
+    // share chain, a win relayed after downtime) stores 0, never the rate of
+    // the moment it is recorded. A row stored with 0 is served the history's
+    // reading at its own time (rate_at_find_locked, in memory), and
+    // repair_found_block_inputs_locked writes back the sample of its own
+    // minute when the history is rebuilt; with no history near its time it
+    // has no rate at find (pool_hashrate_at_find null, no single-sample luck).
     if (blk.pool_hashrate <= 0.0)
-        blk.pool_hashrate = gross_pool_hashrate();
+        blk.pool_hashrate = gross_pool_hashrate_at(static_cast<double>(ts),
+                                                   static_cast<double>(std::time(nullptr)));
     // A merged (aux) row recorded with a difficulty carries the aux chain's
     // own (record_merged_found_block); the flag tells it from a row stored
     // earlier, which holds the parent's.
@@ -8382,10 +8405,14 @@ nlohmann::json MiningInterface::rest_web_currency_info()
             result["address_explorer_url_prefix"] = m_custom_address_explorer;
             result["block_explorer_url_prefix"]   = m_custom_block_explorer;
             result["tx_explorer_url_prefix"]      = m_custom_tx_explorer;
+        } else if (const std::string own = own_explorer_block_prefix(); !own.empty()) {
+            // No public explorer indexes the BIP-110 fork. The node's bundled
+            // explorer serves blocks (/block?q=); it has no address page and
+            // resolves mempool txs only, so those two prefixes stay absent.
+            result["block_explorer_url_prefix"] = own;
         }
-        // else: no public BIP-110 fork explorer exists yet -> omit the prefixes
-        // entirely (honesty rule: the frontend renders NO explorer link rather
-        // than a wrong mainnet-Bitcoin URL for a fork-chain hash).
+        // else (explorer off): no prefixes -> the frontend renders no explorer
+        // link, never a mainnet-Bitcoin URL for a fork-chain hash.
     } else
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -8573,10 +8600,12 @@ nlohmann::json MiningInterface::rest_web_currency_info()
                 {"name",   result.value("name",   std::string())},
                 {"primary", true},
             };
-            if (result.contains("address_explorer_url_prefix")) {
-                primary["address_explorer_url_prefix"] = result["address_explorer_url_prefix"];
-                primary["block_explorer_url_prefix"]   = result["block_explorer_url_prefix"];
-                primary["tx_explorer_url_prefix"]      = result["tx_explorer_url_prefix"];
+            // Each prefix on its own: a coin may carry a block prefix alone.
+            for (const char* key : {"address_explorer_url_prefix",
+                                    "block_explorer_url_prefix",
+                                    "tx_explorer_url_prefix"}) {
+                if (result.contains(key))
+                    primary[key] = result[key];
             }
             coins.push_back(primary);
         }
@@ -9986,16 +10015,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
         nlohmann::json blocks_arr = nlohmann::json::array();
         int blocks_found = 0;
         double confirmed_rewards = 0, maturing_rewards = 0;
-        // Block explorer URL prefix — use custom if set, else Blockchair
-        std::string explorer_prefix;
-        if (!m_custom_block_explorer.empty()) {
-            explorer_prefix = m_custom_block_explorer;
-        } else {
-            bool is_ltc = (m_blockchain == Blockchain::LITECOIN);
-            explorer_prefix = is_ltc
-                ? (m_testnet ? "https://blockchair.com/litecoin/testnet/block/" : "https://blockchair.com/litecoin/block/")
-                : "https://blockchair.com/bitcoin/block/";
-        }
+        // The coin's own block explorer (the /recent_blocks prefix); none
+        // known -> explorer_url null.
+        const std::string explorer_prefix = block_explorer_prefix();
 
         // One payee, however the address is spelled: compared by the script
         // it pays (found_block_miner_pays; a pre-fix raw-hex row by the hash
@@ -10022,7 +10044,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
                         {"block_height", b.height},
                         {"block_hash", b.hash},
                         {"block_reward", payout_estimate},
-                        {"explorer_url", explorer_prefix + b.hash},
+                        {"explorer_url", explorer_prefix.empty()
+                                             ? nlohmann::json(nullptr)
+                                             : nlohmann::json(explorer_prefix + b.hash)},
                         {"status", status_str[static_cast<int>(b.status)]},
                         {"estimated_payout", payout_estimate},
                         {"confirmations", b.confirmations},

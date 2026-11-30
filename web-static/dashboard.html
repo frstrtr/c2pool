@@ -15,17 +15,26 @@
     <script src="sharechain-explorer/dist/layout.js?v=be69538d"></script>
     <style>
         :root {
-            --primary: #008de4;
-            --primary-dark: #0066a9;
-            --success: #28a745;
+            --primary: #4aa8ff;
+            --primary-dark: #0a6fc2;
+            --primary-fill: #0a6fc2;
+            --success: #3ecf6e;
+            --success-fill: #1c7a3a;
             --warning: #ffc107;
-            --danger: #dc3545;
-            --dark: #1a1a2e;
-            --darker: #16162a;
-            --card-bg: #252540;
-            --text: #e0e0e0;
-            --text-muted: #8888a0;
-            --border: #3a3a5a;
+            --danger: #ff6b78;
+            --danger-fill: #b3261e;
+            --aux: #d9b84a;
+            --aux-fill: #b79cff;
+            --on-fill: #0b1020;
+            --dark: #14142a;
+            --darker: #15152c;
+            --card-bg: #1f1f3a;
+            --text: #e6e6f0;
+            --text-primary: #e6e6f0;
+            --text-secondary: #c2c2d6;
+            --text-muted: #a6a6c2;
+            --muted: #a6a6c2;
+            --border: #34345a;
             --pace-fast: #00d4ff;
             --pace-slow: #a78bfa;
         }
@@ -582,7 +591,14 @@
         .hash-link:hover {
             text-decoration: underline;
         }
-        
+        /* A hash or address the node has no explorer page for: plain text. */
+        span.hash-link {
+            color: var(--text);
+        }
+        span.hash-link:hover {
+            text-decoration: none;
+        }
+
         /* Full address shown via native tooltip only — no expansion on hover */
         
         /* Scrollable table wrapper */
@@ -1332,28 +1348,6 @@
                 flex: 0 0 auto;
             }
             
-            /* Ensure all cards match the main-layout width on mobile */
-            .main-layout,
-            .table-section,
-            .table-container,
-            .shares-section,
-            .graph-section,
-            .stat-card,
-            .two-col {
-                width: calc(100vw - 30px);
-                max-width: calc(100vw - 30px);
-                margin-left: 0;
-                margin-right: 0;
-            }
-            
-            .two-col {
-                grid-template-columns: 1fr;
-            }
-            
-            .two-col > * {
-                width: 100%;
-                max-width: 100%;
-            }
         }
 
         /* Narrow phones (<=480px): the header info boxes carry INLINE
@@ -1390,55 +1384,6 @@
                table still scrolls in place (p2pool-dash adjustTableHeight). */
             .table-panel { height: auto; }
             .table-panel .table-scroll { flex: 0 1 auto; max-height: 400px; }
-        }
-        
-        /* New Main Layout: 4 columns with graph spanning 2x3 */
-        .main-layout {
-            display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            grid-auto-rows: 1fr;
-            gap: 15px;
-            margin-bottom: 20px;
-        }
-        
-        .left-column {
-            display: contents;
-        }
-        
-        .right-column {
-            display: contents;
-        }
-        
-        .right-column .stats-grid {
-            display: contents;
-        }
-        
-        .right-column .graph-section {
-            grid-column: 2 / 5;
-            grid-row: 2 / 4;
-        }
-        
-        @media (max-width: 1200px) {
-            .main-layout {
-                grid-template-columns: repeat(2, 1fr);
-                grid-auto-rows: auto;
-            }
-            .right-column .graph-section {
-                grid-column: 1 / -1;
-                grid-row: auto;
-            }
-        }
-        
-        @media (max-width: 768px) {
-            .main-layout {
-                grid-template-columns: 1fr;
-                width: 100%;
-                max-width: 100%;
-            }
-            .right-column .graph-section {
-                grid-column: 1;
-                grid-row: auto;
-            }
         }
         
         /* Hashrate Graph Section */
@@ -1661,61 +1606,6 @@
             stroke-dasharray: 5,3;
         }
         
-        /* Compact graph styles */
-        .graph-section.compact {
-            margin-bottom: 0;
-            padding: 15px;
-            display: flex;
-            flex-direction: column;
-            height: 100%;
-        }
-        
-        .graph-section.compact .graph-header {
-            margin-bottom: 8px;
-        }
-        
-        .graph-section.compact .graph-header h2 {
-            font-size: 1rem;
-        }
-        
-        .graph-section.compact .time-selector {
-            padding: 2px;
-        }
-        
-        .graph-section.compact .time-btn {
-            padding: 4px 8px;
-            font-size: 0.75rem;
-        }
-        
-        .graph-legend.compact {
-            flex-wrap: wrap;
-            gap: 12px;
-            margin-bottom: 6px;
-            font-size: 0.75rem;
-        }
-        
-        .graph-legend.compact .legend-color {
-            width: 10px;
-            height: 10px;
-        }
-        
-        .graph-container.compact {
-            height: 260px;
-        }
-        
-        .graph-stats.compact {
-            gap: 15px;
-            margin-top: 5px;
-        }
-        
-        .graph-stats.compact .graph-stat-label {
-            font-size: 0.65rem;
-        }
-        
-        .graph-stats.compact .graph-stat-value {
-            font-size: 0.85rem;
-        }
-        
         /* Fullscreen button */
         .fullscreen-btn {
             margin-left: 10px !important;
@@ -1806,6 +1696,318 @@
             font-size: 1.3rem;
             font-weight: 600;
         }
+
+        /* ============================================================
+           One-screen layout layer.
+           Tokens: 4 type sizes, one 4px spacing scale, one radius.
+           Desktop (>=1200x720): top bar + node bar + KPI strip + a
+           2x2 fold (chart | blocks / miners | payouts) fill exactly one
+           viewport; everything else follows below the fold.
+           ============================================================ */
+        :root {
+            --fs-xs: 12px;   /* labels, meta, table cells */
+            --fs-sm: 14px;   /* body, panel titles */
+            --fs-md: 16px;   /* logo, section titles below the fold */
+            --fs-lg: 24px;   /* KPI values */
+            --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
+            --radius: 8px;
+            --chrome-h: 124px; /* header + alerts height; kept current by script */
+        }
+        body { font-size: var(--fs-sm); line-height: 1.45; background: var(--dark); }
+        .container { max-width: 2200px; padding: 0 var(--sp-5); }
+        a { color: var(--primary); }
+
+        /* ---- top bar ---- */
+        header { padding: var(--sp-2) 0; margin-bottom: 0; background: var(--card-bg); }
+        .header-content { gap: var(--sp-2) var(--sp-4); flex-wrap: wrap; }
+        .logo { gap: var(--sp-2); }
+        .logo h1 { font-size: var(--fs-md); line-height: 28px; }
+        .pool-tab { font-size: var(--fs-xs); padding: 2px 10px; }
+        .pool-tab.active { background: var(--primary-fill); box-shadow: none; }
+        .version { font-size: var(--fs-xs); padding: 2px 8px; }
+        nav { gap: var(--sp-1); align-items: center; margin-left: auto; }
+        nav a { font-size: var(--fs-xs); padding: 5px 10px; background: transparent; color: var(--text); }
+        nav a:hover, nav a.active { background: var(--primary-fill); color: #fff; }
+        nav .refresh-btn { background: var(--darker); }
+        nav .refresh-btn.active { background: var(--success-fill); border-color: var(--success-fill); color: #fff; }
+        .last-update { margin: 0; font-size: var(--fs-xs); white-space: nowrap; }
+
+        /* ---- node bar: connect / network / topology / crossing ---- */
+        .node-bar {
+            display: flex; gap: 0; margin-top: var(--sp-2);
+            border-top: 1px solid var(--border); padding-top: var(--sp-2);
+            position: relative;
+        }
+        .node-seg {
+            position: relative; min-width: 0; margin: 0; padding: 0 var(--sp-4);
+            border: 0; border-left: 1px solid var(--border); border-radius: 0; background: none;
+            font-size: var(--fs-xs); line-height: 18px; color: var(--text);
+            max-height: 36px; overflow: hidden; flex: 0 1 auto;
+        }
+        #miner-info { flex-shrink: 1; }
+        #network-info, #v36_card { flex-shrink: 0; }
+        #node_topology_card { flex-shrink: 2; }
+        .node-seg:first-child { border-left: 0; padding-left: 0; }
+        .node-seg.transitioning { box-shadow: inset 0 -2px 0 #f59e0b; animation: none; }
+        .node-seg .seg-label {
+            float: left; width: 64px; margin-right: var(--sp-2); color: var(--text-muted); text-transform: uppercase;
+            letter-spacing: 0.4px; font-weight: 600; line-height: 18px; height: 36px;
+        }
+        .node-seg .seg-body { overflow: hidden; }
+        .node-seg .seg-body > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .node-seg .mono { font-family: 'Monaco', 'Consolas', monospace; }
+        .node-seg strong { color: var(--text-muted); font-weight: 600; }
+        .node-seg .seg-more {
+            display: none; position: absolute; right: 2px; bottom: 0; height: 18px; padding: 0 6px;
+            background: var(--card-bg); color: var(--primary); border: 0; cursor: pointer;
+            font-size: var(--fs-xs); line-height: 18px;
+        }
+        .node-seg.is-clipped .seg-more, .node-seg.open .seg-more { display: block; }
+        .node-seg.open {
+            overflow: visible; z-index: 60;
+        }
+        .node-seg.open .seg-body {
+            position: absolute; left: 0; top: calc(100% + var(--sp-2)); min-width: 100%; width: max-content; max-width: min(720px, 92vw);
+            background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius);
+            padding: var(--sp-2) var(--sp-3); box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+        }
+        .node-seg.open .seg-body > div { white-space: normal; overflow-wrap: anywhere; }
+        .node-seg.open .seg-more { z-index: 61; }
+        #v36_status_label { font-weight: 700; }
+        #featured-node-banner:not(:empty) { margin-top: var(--sp-2); }
+
+        /* ---- alerts ---- */
+        .c2p-alerts { padding-top: var(--sp-3); }
+        .c2p-alerts > * { margin-bottom: var(--sp-2) !important; }
+        .c2p-alerts .warnings { margin-bottom: 0 !important; }
+        .warning-item { padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2); font-size: var(--fs-xs); border-radius: var(--radius); }
+        .warning-item::before { font-size: var(--fs-sm); }
+        .version-signaling { padding: var(--sp-2) var(--sp-3); border-width: 1px; border-radius: var(--radius); animation: none; }
+        .signaling-header { margin-bottom: 0; cursor: pointer; }
+        .signaling-header::after { content: "Details \25BE"; color: var(--primary); font-size: var(--fs-xs); }
+        .version-signaling.open .signaling-header::after { content: "Hide \25B4"; }
+        .version-signaling.open .signaling-header { margin-bottom: var(--sp-3); }
+        .signaling-icon { font-size: var(--fs-sm); }
+        .signaling-title { font-size: var(--fs-sm); color: var(--text); }
+        .signaling-badge { font-size: var(--fs-xs); padding: 2px 10px; }
+        /* Collapsed: progress bars and per-version tallies fold away; the
+           status line, transition message, announcements and address
+           warnings stay visible. */
+        .version-signaling:not(.open) #chain-maturity-section,
+        .version-signaling:not(.open) #propagation-section,
+        .version-signaling:not(.open) #signaling-bar-section,
+        .version-signaling:not(.open) #confirmation-bar-section,
+        .version-signaling:not(.open) #countdown-bar-section,
+        .version-signaling:not(.open) .signaling-versions,
+        .version-signaling:not(.open) .share-types-section { display: none !important; }
+        .version-signaling:not(.open) .transition-status-msg { margin: var(--sp-2) 0 0; }
+        .version-signaling:not(.open) .signaling-stats:empty { display: none; }
+
+        /* ---- shared panel chrome ---- */
+        .stat-card, .graph-section, .table-container, .table-section, .shares-section, .panel {
+            background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius);
+            padding: var(--sp-3); margin: 0; box-shadow: none;
+        }
+        .stat-card:hover { transform: none; box-shadow: none; }
+        .section-header {
+            margin-bottom: var(--sp-2); padding-bottom: 0; border-bottom: 0; gap: var(--sp-2) var(--sp-3);
+            flex-direction: row !important; align-items: center !important; flex-wrap: wrap !important;
+            justify-content: flex-start;
+        }
+        .section-header > h2 { margin-right: auto; }
+        .section-header > div { gap: var(--sp-2) !important; }
+        .section-header h2, .graph-header h2, .panel-title {
+            font-size: var(--fs-sm); font-weight: 600; color: var(--text); line-height: 24px;
+        }
+        .section-header h2 span { font-size: var(--fs-xs) !important; color: var(--text-muted) !important; }
+        .section-header label, .section-header a:not(.badge) { font-size: var(--fs-xs) !important; color: var(--text-muted); }
+        .section-header a:not(.badge) { color: var(--primary) !important; }
+        .badge, .section-header .badge {
+            display: inline-block; background: var(--primary); color: var(--on-fill); padding: 1px 8px;
+            border-radius: 10px; font-size: var(--fs-xs) !important; line-height: 18px; font-weight: 600; white-space: nowrap;
+        }
+        .badge.badge-aux { background: var(--aux-fill); }
+        .badge.badge-neutral { background: var(--text-muted); }
+        .badge[style*="var(--warning)"], .badge[style*="var(--success)"], .badge[style*="var(--danger)"],
+        .badge[style*="var(--primary)"], .badge[style*="var(--text-muted)"] { color: var(--on-fill) !important; }
+        /* Text on a fill follows the fill: dark fills take light text. */
+        .badge[style*="rgb(58, 58, 90)"], .badge[style*="#3a3a5a"],
+        .badge[style*="rgb(91, 75, 138)"], .badge[style*="#5b4b8a"],
+        .badge[style*="rgb(111, 66, 193)"], .badge[style*="#6f42c1"],
+        .badge[style*="rgb(99, 102, 241)"], .badge[style*="#6366f1"] { color: #fff !important; }
+        .worker-count-badge { background: var(--primary-fill); color: #fff; font-size: var(--fs-xs); padding: 0 8px; }
+        .pool-tab.active { background: var(--primary-fill) !important; color: #fff !important; }
+        /* Inline text colours set by the page logic, lifted to readable tints. */
+        td[style*="rgb(111, 66, 193)"], td [style*="rgb(111, 66, 193)"]:not(.badge) { color: var(--aux-fill) !important; }
+        td[style*="rgb(102, 102, 102)"], td [style*="rgb(102, 102, 102)"] { color: var(--text-muted) !important; }
+        #defrag-dead { color: var(--danger) !important; }
+        #defrag-fee { color: #d58ae6 !important; }
+        .classic-luck .caption { opacity: 1; }
+
+        /* ---- tables ---- */
+        th { font-size: var(--fs-xs); padding: 5px 8px; letter-spacing: 0.3px; }
+        th:first-child { border-radius: 4px 0 0 4px; }
+        th:last-child { border-radius: 0 4px 4px 0; }
+        td, td.version-cell, .merged-payout-row td { font-size: var(--fs-xs); padding: 5px 8px; }
+        .hash-link, .merged-payout-row .hash-link, .amount { font-size: var(--fs-xs); }
+        .stat-label, .stat-sublabel { font-size: var(--fs-xs); }
+        .table-scroll { max-height: 420px; }
+        .table-panel { height: auto; min-height: 0; }
+        .table-panel .table-scroll { flex: 1 1 auto; max-height: 420px; }
+        .table-container button[id$="_show_more"] {
+            padding: 5px !important; margin-top: var(--sp-2) !important; font-size: var(--fs-xs) !important;
+            border-radius: var(--radius) !important; background: var(--darker) !important; color: var(--text) !important;
+            flex: 0 0 auto;
+        }
+        .loading { font-size: var(--fs-xs); padding: var(--sp-3); }
+        .classic-luck { font-size: var(--fs-xs); line-height: 18px; width: 100%; }
+
+        /* ---- KPI strip ---- */
+        /* Six tiles of one height; the two that carry paired parent/merged
+           figures get the extra width they need. */
+        .kpi-strip { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.5fr) minmax(0, 1.2fr); gap: var(--sp-3); }
+        .kpi { display: flex; flex-direction: column; min-width: 0; padding: var(--sp-3); }
+        .kpi h3 {
+            font-size: var(--fs-xs); line-height: 16px; margin-bottom: var(--sp-1); letter-spacing: 0.4px;
+            display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .kpi .stat-value {
+            font-size: var(--fs-lg); line-height: 30px; font-weight: 700; margin-bottom: var(--sp-1);
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text);
+        }
+        .kpi .stat-value { display: block !important; }
+        .kpi .stat-value small, .kpi .stat-value .kpi-aux { font-size: var(--fs-sm); font-weight: 600; }
+        .kpi .stat-value .kpi-aux { color: var(--aux); margin-left: var(--sp-1); }
+        /* One size inside a KPI value: no enlarged integer part or shrunken decimals. */
+        .kpi [id$="_pct_fancy"] span { font-size: inherit !important; font-weight: inherit !important; opacity: 1 !important; }
+        .kpi #share_versions_line, .kpi #share_versions_line span { opacity: 1 !important; }
+        .kpi-meta { display: flex; flex-wrap: wrap; gap: 0 var(--sp-3); font-size: var(--fs-xs); line-height: 18px; color: var(--text-muted); }
+        .kpi-meta > * { font-size: var(--fs-xs) !important; margin: 0 !important; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+        .kpi-meta .stat-sub span, .kpi-meta .stat-detail span { color: var(--text); }
+        .kpi-meta small { font-size: inherit; }
+        .kpi-meta .aux, .kpi .aux { color: var(--aux) !important; }
+        .kpi-meta #best_share_hash_line { opacity: 1 !important; flex-basis: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        /* ---- the fold ---- */
+        .c2p-fold {
+            display: grid; gap: var(--sp-3); padding-top: var(--sp-3); padding-bottom: var(--sp-3);
+            grid-template-columns: repeat(12, minmax(0, 1fr));
+        }
+        .c2p-fold > .kpi-strip { grid-column: 1 / -1; }
+        .c2p-fold > .graph-section { grid-column: span 6; }
+        .c2p-fold > .fold-blocks { grid-column: span 6; }
+        .c2p-fold > .fold-miners { grid-column: span 8; }
+        .c2p-fold > .fold-payouts { grid-column: span 4; }
+        .c2p-fold > * { min-width: 0; min-height: 0; }
+        .fold-panel { display: flex; flex-direction: column; overflow: hidden; }
+        .fold-panel .table-container { background: none; border: 0; padding: 0; overflow: visible; }
+        .fold-panel > .table-container, .fold-panel .tab-pane > .table-container {
+            display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0;
+        }
+        .fold-panel .table-scroll { flex: 1 1 auto; min-height: 0; }
+        .fold-panel th { white-space: normal; vertical-align: bottom; line-height: 14px; }
+        .fold-panel td { white-space: nowrap; }
+        .fold-panel td, .fold-panel th { padding-left: 6px; padding-right: 6px; }
+        .fold-miners .hash-link { max-width: 150px; }
+
+        /* tabs */
+        .tab-bar { display: flex; gap: var(--sp-1); align-items: center; margin-bottom: var(--sp-2); flex: 0 0 auto; }
+        .tab-btn {
+            background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-muted);
+            font: inherit; font-size: var(--fs-sm); font-weight: 600; line-height: 22px; padding: 0 var(--sp-1); margin-right: var(--sp-3); cursor: pointer;
+        }
+        .tab-btn:hover { color: var(--text); }
+        .tab-btn[aria-selected="true"] { color: var(--text); border-bottom-color: var(--primary); }
+        .tab-btn[hidden] { display: none; }
+        .tab-pane { display: none; flex: 1 1 auto; min-height: 0; flex-direction: column; }
+        .tab-pane.active { display: flex; }
+        .tab-pane .section-header > h2 { display: none; }
+
+        /* ---- chart panel ---- */
+        .graph-section { display: flex; flex-direction: column; width: auto; overflow: hidden; }
+        .graph-header { margin-bottom: var(--sp-1); gap: var(--sp-2) var(--sp-3); flex: 0 0 auto; }
+                .time-selector { gap: 2px; padding: 2px; border-radius: 6px; }
+        .time-btn { padding: 2px 8px; font-size: var(--fs-xs); line-height: 18px; color: var(--text-muted); }
+        .time-btn.active { background: var(--primary-fill); color: #fff; }
+        .fullscreen-btn { margin-left: 2px !important; font-size: var(--fs-xs) !important; }
+        .graph-legend, .graph-legend.compact {
+            display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--sp-3);
+            font-size: var(--fs-xs); line-height: 18px; margin-bottom: var(--sp-1); flex: 0 0 auto;
+        }
+        .graph-legend .legend-item { color: var(--text); gap: 5px; }
+        .graph-legend .legend-color, .graph-legend.compact .legend-color { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
+        /* An off series is dimmed with a hollow swatch, not struck through. */
+        .legend-item.disabled { opacity: 1; text-decoration: none; color: var(--text-muted); }
+        .graph-legend .legend-item.disabled { color: var(--text-muted); }
+        .legend-item.disabled .legend-color { background: transparent !important; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+        .legend-item.luck-empty { opacity: 1; color: var(--text-muted); }
+        .legend-more { display: none; flex-wrap: wrap; gap: 2px var(--sp-3); align-items: center; }
+        .graph-legend.more-open .legend-more { display: flex; }
+        .legend-more-btn {
+            background: none; border: 1px solid var(--border); border-radius: 10px; color: var(--text-muted);
+            font: inherit; font-size: var(--fs-xs); line-height: 16px; padding: 0 8px; cursor: pointer;
+        }
+        .legend-more-btn:hover { color: var(--text); border-color: var(--text-muted); }
+        .graph-container, .graph-container.compact { flex: 1 1 auto; height: auto; min-height: 140px; }
+        .graph-stats, .graph-stats.compact {
+            display: flex; flex-wrap: wrap; gap: 0 var(--sp-4); margin-top: var(--sp-2); flex: 0 0 auto;
+            font-size: var(--fs-xs); line-height: 18px;
+        }
+        .graph-stats .graph-stat { display: flex; gap: 6px; align-items: baseline; text-align: left; }
+        .graph-stats .graph-stat-label, .graph-stats.compact .graph-stat-label { font-size: var(--fs-xs); text-transform: none; color: var(--text-muted); }
+        .graph-stats .graph-stat-value, .graph-stats.compact .graph-stat-value { font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
+        .graph-diagnostic { margin: 0 !important; font-size: var(--fs-xs) !important; line-height: 18px; flex: 0 0 auto; }
+        .graph-history-note { font-size: var(--fs-xs) !important; padding: 0 !important; flex: 0 0 auto; }
+
+        /* ---- below the fold ---- */
+        main.container { display: grid; gap: var(--sp-3); padding-bottom: var(--sp-5); grid-template-columns: minmax(0, 1fr); }
+        .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+        .two-col .table-panel { height: 380px; }
+        .two-col .table-panel .table-scroll { max-height: none; flex: 1 1 0; }
+        .stats-grid { gap: var(--sp-2); margin-bottom: var(--sp-2) !important; }
+        .stats-grid .stat-card { padding: var(--sp-2) var(--sp-3) !important; background: var(--darker); }
+        .stats-grid .stat-value { font-size: var(--fs-md) !important; line-height: 22px; margin: 0; color: var(--text); }
+        .shares-section .section-header { justify-content: space-between; }
+        .shares-section .section-header a, .shares-section .section-header span { font-size: var(--fs-xs) !important; }
+        footer { font-size: var(--fs-xs); padding: var(--sp-4); margin-top: 0; }
+
+        /* ---- desktop: exactly one viewport ---- */
+        @media (min-width: 1200px) and (min-height: 720px) {
+            .c2p-fold {
+                height: calc(100vh - var(--chrome-h));
+                min-height: 560px;
+                grid-template-rows: auto minmax(0, 1.4fr) minmax(0, 1fr);
+            }
+            .fold-panel .table-scroll, .fold-panel.table-panel .table-scroll { max-height: none; flex: 1 1 0; }
+        }
+        /* ---- small desktop / tablet ---- */
+        @media (max-width: 1199px), (max-height: 719px) {
+            .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .c2p-fold > * { grid-column: 1 / -1 !important; }
+            .graph-container, .graph-container.compact { height: 300px; flex: 0 0 auto; }
+            .fold-panel .table-scroll { max-height: 360px; }
+            .node-bar { flex-wrap: wrap; gap: var(--sp-2) 0; }
+            .node-seg { flex: 1 1 45%; }
+            .node-seg:nth-child(odd) { border-left: 0; padding-left: 0; }
+        }
+        /* ---- phone ---- */
+        @media (max-width: 720px) {
+            .container { padding: 0 var(--sp-3); width: 100%; max-width: 100%; }
+            .header-content { flex-direction: row; align-items: center; }
+            nav { width: 100%; margin-left: 0; overflow-x: auto; flex-wrap: nowrap; }
+            nav a { white-space: nowrap; }
+            .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); }
+            .kpi .stat-value { white-space: normal; }
+            .node-seg { flex: 1 1 100%; border-left: 0; padding-left: 0; max-height: none; }
+            .node-seg .seg-body > div { white-space: normal; overflow-wrap: anywhere; }
+            .node-seg .seg-more { display: none !important; }
+            .graph-container, .graph-container.compact { height: 240px; }
+            .two-col { grid-template-columns: minmax(0, 1fr); }
+            .two-col .table-panel { height: auto; }
+            .two-col .table-panel .table-scroll { max-height: 360px; flex: 0 1 auto; }
+            .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+            table { font-size: var(--fs-xs); }
+        }
     </style>
 </head>
 <body>
@@ -1825,24 +2027,44 @@
                     <a href="#sharechain-section">Sharechain</a>
                     <a href="stratum.html">Stratum</a>
                     <a href="miners.html">Miners</a>
-                    <a href="javascript:manualRefresh()" class="refresh-btn" title="Refresh data">🔄 Refresh</a>
+                    <a href="javascript:manualRefresh()" class="refresh-btn" title="Refresh data">Refresh</a>
                     <a href="javascript:toggleAutoRefresh()" id="auto-refresh-btn" class="refresh-btn" title="Toggle auto-refresh">⏸ Auto-Refresh: OFF</a>
                 </nav>
+                <div class="last-update" id="last-update">Last update: loading...</div>
             </div>
-            <div style="display: flex; gap: 15px; margin-top: 15px; flex-wrap: wrap;">
-                <div class="miner-info" id="miner-info" style="flex: 1; min-width: 280px; margin-top: 0;">
-                    <div style="font-size: 0.9rem; font-weight: 600; margin-bottom: 5px;">⛏️ Miner Configuration</div>
-                    <div style="font-size: 0.85rem; font-family: monospace; background: rgba(0,0,0,0.3); padding: 8px; border-radius: 4px;">
+            <!-- Node bar: how to connect, peers, this node's coins, share-version state.
+                 A segment that holds more than two lines opens on its "more" button. -->
+            <div class="node-bar">
+                <div class="node-seg miner-info" id="miner-info">
+                    <div class="seg-label">Connect</div>
+                    <div class="seg-body mono">
                         <div><strong>Stratum URL:</strong> <span id="miner-url">detecting...</span></div>
-                        <div style="margin-top: 3px;"><strong>Username:</strong> <span style="color: #ffc107;">&lt;<span class="parent-symbol-hint">ADDR</span>&gt;</span><span class="merged-child-hint"><span style="color: #888;">,</span><span style="color: #c3a634;">&lt;<span class="merged-child-symbol-hint">DOGE</span>_ADDR&gt;</span></span><span style="color: #888;">.WORKER</span></div>
-                        <div style="margin-top: 3px;"><strong>Password:</strong> <span style="color: #888;">anything</span></div>
+                        <div><strong>Username:</strong> <span style="color: #ffc107;">&lt;<span class="parent-symbol-hint">ADDR</span>&gt;</span><span class="merged-child-hint"><span style="color: var(--text-muted);">,</span><span style="color: #c3a634;">&lt;<span class="merged-child-symbol-hint">DOGE</span>_ADDR&gt;</span></span><span style="color: var(--text-muted);">.WORKER</span> &nbsp;<strong>Password:</strong> <span style="color: var(--text-muted);">anything</span></div>
+                    </div>
+                    <button type="button" class="seg-more" aria-label="Show all connection details">more</button>
+                </div>
+                <div class="node-seg miner-info" id="network-info">
+                    <div class="seg-label">Network</div>
+                    <div class="seg-body">
+                        <div><strong>Peers:</strong> <span id="peers_total">-</span> (Out: <span id="peers_out">-</span> | In: <span id="peers_in">-</span>)</div>
+                        <div><strong>Uptime:</strong> <span id="uptime">-</span></div>
                     </div>
                 </div>
-                <div class="miner-info" id="network-info" style="flex: 0 0 auto; min-width: 220px; margin-top: 0;">
-                    <div style="font-size: 0.9rem; font-weight: 600; margin-bottom: 5px;">🔗 Network</div>
-                    <div style="font-size: 0.85rem; font-family: monospace; background: rgba(0,0,0,0.3); padding: 8px; border-radius: 4px;">
-                        <div><strong>Peers:</strong> <span id="peers_total">-</span> (Out: <span id="peers_out">-</span> | In: <span id="peers_in">-</span>)</div>
-                        <div style="margin-top: 3px;"><strong>Uptime:</strong> <span id="uptime">-</span></div>
+                <!-- Per-node topology: THIS node's REAL coin set from /api/node_topology (config-driven/auto-detected, never a baked-in coin list) -->
+                <div class="node-seg" id="node_topology_card" style="display:none;">
+                    <div class="seg-label">Coins <span id="node_topology_symbol"></span></div>
+                    <div class="seg-body">
+                        <div id="node_topology_coins"></div>
+                        <div id="node_topology_note" style="color: var(--text-muted);"></div>
+                    </div>
+                    <button type="button" class="seg-more" aria-label="Show all coins of this node">more</button>
+                </div>
+                <!-- V36 crossing-state: ratchet visibility from /v36_status -->
+                <div class="node-seg" id="v36_card" style="display:none;">
+                    <div class="seg-label">Share version</div>
+                    <div class="seg-body">
+                        <div><span id="v36_status_label">-</span> &nbsp; <strong>Signalling:</strong> <span id="v36_signal_pct">-</span></div>
+                        <div><span id="v36_cross_detail"><span id="v36_share_label">-</span> &rarr; <span id="v36_target_label">-</span></span> &nbsp; <strong>Live latch:</strong> <span id="v36_active_label" style="font-weight:600;">-</span></div>
                     </div>
                 </div>
             </div>
@@ -1852,17 +2074,16 @@
             <div id="featured-node-banner" style="display: none;"></div>
         </div>
     </header>
-    
-    <main class="container">
-        <div class="last-update" id="last-update">Last update: loading...</div>
+
+    <div class="container c2p-alerts" id="c2p-alerts">
         <div class="warnings" id="warnings"></div>
-        <div id="ratchet-banner" style="display: none; margin-bottom: 20px;"></div>
+        <div id="ratchet-banner" style="display: none;"></div>
         <!-- Share messages: API-only (/msg/*), no dashboard display -->
         
         <!-- Version Signaling Status -->
         <div id="version-signaling" class="version-signaling" style="display: none;">
             <div class="signaling-header">
-                <span class="signaling-icon">🔄</span>
+                <span class="signaling-icon">&#8635;</span>
                 <span class="signaling-title">Version Transition Status</span>
                 <span class="signaling-badge" id="signaling-status">-</span>
             </div>
@@ -1951,173 +2172,232 @@
                 </div>
             </div>
         </div>
-        
-        <!-- New Layout: 4 columns grid -->
-        <div class="main-layout">
-            <!-- First Row: Pool Hash Rate, Local Hash Rate, Shares, Best Share -->
-            <div class="left-column">
-                <div class="stat-card">
-                    <h3><span class="icon">🌐</span> c2pool Hash Rate</h3>
-                    <div class="stat-value primary" id="pool_rate">-</div>
+    </div>
+
+    <!-- The fold: on a desktop the KPI strip, chart, blocks, miners and payouts fill one viewport -->
+    <div class="container c2p-fold" id="c2p-fold">
+        <!-- KPI strip: six equal tiles -->
+        <div class="kpi-strip">
+            <div class="stat-card kpi">
+                <h3>c2pool Hash Rate</h3>
+                <div class="stat-value primary" id="pool_rate">-</div>
+                <div class="kpi-meta">
                     <div class="stat-sub" title="Pool sharechain stale-share rate (orphan + dead shares). High at low share-difficulty and does NOT reduce miner reward -- true lost work is the hashrate DOA meter. Sourced from share counts.">Stale shares: <span id="pool_stale">-</span></div>
                     <div class="stat-detail">Share Difficulty: <span id="difficulty">-</span></div>
                 </div>
-                <!-- V36 crossing-state: truthful ratchet visibility from /v36_status (charter #3) -->
-                <div class="stat-card" id="v36_card" style="display:none;">
-                    <h3><span class="icon">🔀</span> Share-Version Crossing</h3>
-                    <div class="stat-value" id="v36_status_label">-</div>
-                    <div class="stat-sub">Signalling: <span id="v36_signal_pct">-</span></div>
-                    <div class="stat-detail" id="v36_cross_detail"><span id="v36_share_label">-</span> &rarr; <span id="v36_target_label">-</span></div>
-                    <div class="stat-detail">Live latch: <span id="v36_active_label" style="font-weight:600;">-</span></div>
-                </div>
-                <!-- Per-node topology: THIS node's REAL coin set from /api/node_topology (charter #2, config-driven/auto-detected -- never a baked-in coin list) -->
-                <div class="stat-card" id="node_topology_card" style="display:none;">
-                    <h3><span class="icon">🧭</span> Node Topology <span id="node_topology_symbol" style="font-size:0.6em;opacity:0.6;"></span></h3>
-                    <div id="node_topology_coins" class="stat-sub" style="line-height:1.6;"></div>
-                    <div class="stat-detail" id="node_topology_note" style="opacity:0.6;"></div>
+            </div>
+            <div class="stat-card kpi">
+                <h3>Local Hash Rate</h3>
+                <div class="stat-value success" id="local_rate">-</div>
+                <div class="kpi-meta">
+                    <div class="stat-sub" title="Dead-on-arrival = local dead_hashrate / local hashrate -- the true lost-work / unrewarded fraction. Sourced from live hashrate, not share counts.">DOA: <span id="local_doa">-</span></div>
+                    <div class="stat-detail">Expected Share: <span id="time_to_share">-</span></div>
+                    <div class="stat-detail" id="expected_payout_line" style="display: none;" title="This node's expected 24h payout = (local share of pool hashrate) x miner block value x (1 - donation) x blocks expected in 24h">Est. 24h: <span id="expected_payout_amount">-</span> <small class="symbol-small">-</small></div>
                 </div>
             </div>
-            
-            <!-- Right Column: Top stats row + Graph -->
-            <div class="right-column">
-                <!-- Top Stats Row -->
-                <div class="stats-grid">
-                    <div class="stat-card">
-                        <h3><span class="icon">⛏️</span> Local Hash Rate</h3>
-                        <div class="stat-value success" id="local_rate">-</div>
-                        <div class="stat-sub" title="Dead-on-arrival = local dead_hashrate / local hashrate -- the true lost-work / unrewarded fraction. Sourced from live hashrate, not share counts.">DOA: <span id="local_doa">-</span></div>
-                        <div class="stat-detail">Expected Share: <span id="time_to_share">-</span></div>
-                        <!-- #expected_payout_amount was written by renderGlobalStats
-                             but had NO element in this page: c2pool computed the
-                             24h expectation and threw it away. -->
-                        <div class="stat-detail" id="expected_payout_line" style="display: none;" title="This node's expected 24h payout = (local share of pool hashrate) x miner block value x (1 - donation) x blocks expected in 24h">Est. 24h: <span id="expected_payout_amount">-</span> <small class="symbol-small">-</small></div>
-                    </div>
-                    
-                    <div class="stat-card" id="shares_card">
-                        <h3><span class="icon">📊</span> Shares</h3>
-                        <div class="stat-value" style="display: flex; align-items: baseline; justify-content: flex-start; gap: 6px;"><span id="shares_total">-</span><span id="share_versions_line" style="font-size: 0.4em; font-weight: 400; opacity: 0.7;"></span></div>
-                        <div class="stat-sub">Orphan: <span id="shares_orphan">-</span> | Dead: <span id="shares_dead">-</span></div>
-                        <div class="stat-detail" title="Share efficiency = unstale / total sharechain shares. At low share-difficulty, orphan churn lowers this without reducing payout -- PPLNS rewards accepted work.">Efficiency: <span id="efficiency">-</span></div>
-                    </div>
-                    
-                    <div class="stat-card">
-                        <h3><span class="icon">🎯</span> Best Share</h3>
-                        <div class="stat-value" style="display: flex; align-items: baseline; justify-content: flex-start; gap: 4px;"><span id="best_share_round_pct_fancy" style="color: var(--primary);">-</span><span id="best_share_merged_round_part" style="display: none;"> / <span id="best_share_merged_pct_fancy" style="color: #c3a634;">-</span></span></div>
-                        <div class="stat-sub" style="font-size: 0.85em;"><span id="best_share_round_diff" style="color: var(--primary);">-</span> / <span id="best_share_net_diff" style="opacity: 0.55;">-</span><span id="best_share_merged_diff_part" style="display: none;"> &nbsp;·&nbsp; <span id="best_share_merged_round_diff" style="color: #c3a634;">-</span> / <span id="best_share_merged_net_diff" style="opacity: 0.55;">-</span></span></div>
-                        <div class="stat-detail">🏆 <span style="color: var(--primary);"><span id="best_share_alltime_pct_fancy">-</span></span><span id="best_share_merged_record_part" style="display: none;"> / <span style="color: #c3a634;"><span id="best_share_merged_alltime_pct_fancy">-</span></span></span><span id="best_share_median_part" style="display: none;"> &nbsp;· x̃ <span style="color: var(--primary);"><span id="best_share_median_pct_fancy">-</span></span><span id="best_share_merged_median_part" style="display: none;"> / <span style="color: #c3a634;"><span id="best_share_merged_median_pct_fancy">-</span></span></span></span></div>
-                        <div class="stat-detail" style="font-size: 0.75em; opacity: 0.7; font-family: monospace; display: none;" id="best_share_hash_line" title=""></div>
-                    </div>
+            <div class="stat-card kpi" id="shares_card">
+                <h3>Shares</h3>
+                <div class="stat-value"><span id="shares_total">-</span></div>
+                <div class="kpi-meta">
+                    <div class="stat-sub">Orphan: <span id="shares_orphan">-</span> | Dead: <span id="shares_dead">-</span></div>
+                    <div class="stat-detail" title="Share efficiency = unstale / total sharechain shares. At low share-difficulty, orphan churn lowers this without reducing payout -- PPLNS rewards accepted work.">Efficiency: <span id="efficiency">-</span></div>
+                    <div class="stat-detail" title="Share versions in the chain window, and the version the pool is voting for"><span id="share_versions_line"></span></div>
                 </div>
-                
-                <!-- Second Row: Miners Block Value -->
-                <div class="stat-card">
-                    <h3><span class="icon">💰</span> Miners Block Value <small id="block_value_subtitle" style="opacity:0.7;">(after MN + treasury; before pool fee)</small></h3>
-                    <div class="stat-value warning"><span id="block_value_miner">-</span> <small class="symbol-small" id="block_value_symbol">-</small></div>
-                    <div class="stat-sub merged-child-hint" style="color: #c3a634; font-size: 1.1em; margin-top: -4px;">+<span id="merged_block_value">-</span> <span class="merged-child-symbol-hint">DOGE</span></div>
-                    <div class="stat-detail" id="block_value_headline_hint" style="white-space: nowrap;" title="This card headline is the MINERS' share of the block — the DASH subsidy AFTER the masternode payment and the platform/treasury lane (DIP-0027 burn) are deducted. It is chain-truth: a deterministic function of the block HEIGHT, identical on every node, the same split embedded_gbt.hpp uses to build accepted coinbases. 'Gross'/'pre-fee' here means before the POOL fee only; the pool fee is then subtracted to give the NET amount the API reports as block_value_miner.">Fee: <span id="block_value_fee">-</span> &rarr; net <span id="block_value_miner_net">-</span></div>
+            </div>
+            <div class="stat-card kpi">
+                <h3>Best Share</h3>
+                <div class="stat-value" style="display: flex; align-items: baseline; justify-content: flex-start; gap: 4px;"><span id="best_share_round_pct_fancy" style="color: var(--primary);">-</span><span id="best_share_merged_round_part" style="display: none;"> / <span id="best_share_merged_pct_fancy" class="aux">-</span></span></div>
+                <div class="kpi-meta">
+                    <div class="stat-sub"><span id="best_share_round_diff" style="color: var(--primary);">-</span> / <span id="best_share_net_diff" style="color: var(--text-muted);">-</span><span id="best_share_merged_diff_part" style="display: none;"> &nbsp;·&nbsp; <span id="best_share_merged_round_diff" class="aux">-</span> / <span id="best_share_merged_net_diff" style="color: var(--text-muted);">-</span></span></div>
+                    <div class="stat-detail"><span title="All-time record">Record</span> <span style="color: var(--primary);"><span id="best_share_alltime_pct_fancy">-</span></span><span id="best_share_merged_record_part" style="display: none;"> / <span class="aux"><span id="best_share_merged_alltime_pct_fancy">-</span></span></span><span id="best_share_median_part" style="display: none;"> &nbsp;· x̃ <span style="color: var(--primary);"><span id="best_share_median_pct_fancy">-</span></span><span id="best_share_merged_median_part" style="display: none;"> / <span class="aux"><span id="best_share_merged_median_pct_fancy">-</span></span></span></span></div>
+                    <div class="stat-detail" style="font-family: monospace; display: none;" id="best_share_hash_line" title=""></div>
+                </div>
+            </div>
+            <div class="stat-card kpi">
+                <h3>Miners Block Value</h3>
+                <div class="stat-value warning"><span id="block_value_miner">-</span> <small class="symbol-small" id="block_value_symbol">-</small><span class="kpi-aux merged-child-hint">+<span id="merged_block_value">-</span> <span class="merged-child-symbol-hint">DOGE</span></span></div>
+                <div class="kpi-meta">
+                    <div class="stat-detail" id="block_value_headline_hint" title="This card headline is the MINERS' share of the block — the DASH subsidy AFTER the masternode payment and the platform/treasury lane (DIP-0027 burn) are deducted. It is chain-truth: a deterministic function of the block HEIGHT, identical on every node, the same split embedded_gbt.hpp uses to build accepted coinbases. 'Gross'/'pre-fee' here means before the POOL fee only; the pool fee is then subtracted to give the NET amount the API reports as block_value_miner.">Fee: <span id="block_value_fee">-</span> &rarr; net <span id="block_value_miner_net">-</span></div>
                     <!-- #block_value and #block_value_payments were both written
                          by renderLocalStats but had NO elements in this page. The
                          card showed the miner slice with nothing to compare it
                          against, so on DASH there was no way to see that 1.7702
                          total minus 1.3277 of protocol outputs is what leaves
                          miners 0.4426. -->
-                    <div class="stat-detail" style="white-space: nowrap;" title="Full coinbase value of the block being worked on, and the protocol-mandated outputs deducted from it before the miner split (masternode / superblock / platform burn). Shown only on coins that have such a lane.">Block: <span id="block_value">-</span><span id="block_value_payments_part" style="display: none;"> &minus; protocol <span id="block_value_payments">-</span><span id="block_value_burn_part" style="display: none;"> (burn <span id="block_value_burn">-</span>)</span></span><span id="block_value_superblock_part" style="display: none; opacity: 0.7;" title="This height is a DASH governance superblock: the real coinbase also pays the voted treasury budget as extra outputs. A daemonless node cannot know the voted total, so it is NOT included here — but the MINERS' share above is unaffected, since superblock payouts come from the 20% carve-out already deducted from every block."> &nbsp;(+ superblock treasury payouts, not shown)</span></div>
-                    <div class="stat-detail" style="white-space: nowrap;">Expected: <span id="time_to_block">-</span> <span class="merged-child-hint"><span style="color: #c3a634;">|</span> <span style="color: #c3a634;"><span id="time_to_merged_block">-</span></span></span></div>
+                    <div class="stat-detail" title="Full coinbase value of the block being worked on, and the protocol-mandated outputs deducted from it before the miner split (masternode / superblock / platform burn). Shown only on coins that have such a lane.">Block: <span id="block_value">-</span><span id="block_value_payments_part" style="display: none;"> &minus; protocol <span id="block_value_payments">-</span><span id="block_value_burn_part" style="display: none;"> (burn <span id="block_value_burn">-</span>)</span></span><span id="block_value_superblock_part" style="display: none; opacity: 0.7;" title="This height is a DASH governance superblock: the real coinbase also pays the voted treasury budget as extra outputs. A daemonless node cannot know the voted total, so it is NOT included here — but the MINERS' share above is unaffected, since superblock payouts come from the 20% carve-out already deducted from every block."> &nbsp;(+ superblock treasury payouts, not shown)</span></div>
+                    <div class="stat-detail">Expected: <span id="time_to_block">-</span> <span class="merged-child-hint"><span class="aux">|</span> <span class="aux"><span id="time_to_merged_block">-</span></span></span></div>
+                    <span id="block_value_subtitle">(after MN + treasury; before pool fee)</span>
                 </div>
-                
-                <!-- Third Row: Node Owner Payout -->
-                <div class="stat-card">
-                    <h3><span class="icon">💎</span> Node Fee: <span id="node_fee_percent">-</span>%</h3>
-                    <div class="stat-value success"><span id="payout_totamount">-</span> <small class="symbol-small" id="node_payout_symbol">-</small></div>
-                    <div class="stat-sub merged-child-hint" id="node_merged_payout" style="color: #c3a634; font-size: 1.1em; margin-top: -4px;">+<span id="node_merged_amount">0</span> <span id="node_merged_symbol" class="merged-child-symbol-hint">DOGE</span></div>
+            </div>
+            <div class="stat-card kpi">
+                <h3>Node Fee: <span id="node_fee_percent">-</span>%</h3>
+                <div class="stat-value success"><span id="payout_totamount">-</span> <small class="symbol-small" id="node_payout_symbol">-</small><span class="kpi-aux merged-child-hint" id="node_merged_payout">+<span id="node_merged_amount">0</span> <span id="node_merged_symbol" class="merged-child-symbol-hint">DOGE</span></span></div>
+                <div class="kpi-meta">
                     <div class="stat-detail">Per block found now</div>
-                    <!-- The operator's TOTAL entitlement in the current PPLNS
-                         window (mining payout + fee). Distinct from the fee
-                         above; it used to overwrite it. -->
                     <div class="stat-detail" id="node_pplns_total_line" style="display: none;" title="Sum of this node's own addresses (/payout_addrs) in the current PPLNS window — the operator's mining payout AND fee, not the fee alone">PPLNS total: <span id="node_pplns_totamount">-</span> <small class="symbol-small">-</small></div>
-                </div>
-
-                <div class="graph-section compact">
-                    <div class="graph-header">
-                        <h2>📈 Pool Hashrate</h2>
-                        <div class="time-selector">
-                            <button class="time-btn" data-period="hour" onclick="selectGraphPeriod('hour')">1H</button>
-                            <button class="time-btn active" data-period="day" onclick="selectGraphPeriod('day')">1D</button>
-                            <button class="time-btn" data-period="week" onclick="selectGraphPeriod('week')">1W</button>
-                            <button class="time-btn" data-period="month" onclick="selectGraphPeriod('month')">1M</button>
-                            <button class="time-btn" data-period="year" onclick="selectGraphPeriod('year')">1Y</button>
-                            <button class="time-btn fullscreen-btn" onclick="toggleGraphFullscreen()" title="Fullscreen">⛶</button>
-                        </div>
-                    </div>
-                    <div class="graph-legend compact">
-                        <div class="legend-item" data-series="good" onclick="toggleSeries('good', this)" title="Click to toggle Good hashrate"><span class="legend-color" style="background: #008de4;"></span><span>Good</span></div>
-                        <div class="legend-item" data-series="doa" onclick="toggleSeries('doa', this)" title="Click to toggle DOA hashrate"><span class="legend-color" style="background: #ff6b6b;"></span><span>DOA</span></div>
-                        <div class="legend-item" data-series="blocks" onclick="toggleSeries('blocks', this)" title="Click to toggle block markers"><span class="legend-color" style="background: #00ff88;"></span><span>Blocks</span></div>
-                        <div class="legend-item legend-key" title="Orphaned block: another block won its height"><span class="legend-color legend-orphan"></span><span>Orphaned</span></div>
-                        <div class="legend-item disabled" data-series="workers" onclick="toggleSeries('workers', this)" title="Click to toggle worker connections"><span class="legend-color" style="background: #9c27b0;"></span><span>Workers</span></div>
-                        <div class="legend-item" data-series="miners" onclick="toggleSeries('miners', this)" title="Click to toggle unique miner addresses"><span class="legend-color" style="background: #673ab7;"></span><span>Miners</span></div>
-                        <div class="legend-item" data-series="connected" onclick="toggleSeries('connected', this)" title="Click to toggle connected miners (all connections)"><span class="legend-color" style="background: #e91e63;"></span><span>Connected</span></div>
-                        <div class="legend-item" data-series="lucktrend" onclick="toggleSeries('lucktrend', this)" title="Click to toggle the luck line: the pooled luck of the last 10 rounds (blocks found / blocks expected), the open round included"><span class="legend-color" style="background: #ffc107;"></span><span>Luck</span></div>
-                        <div class="legend-item disabled" data-toggle="classiclines" onclick="toggleClassicLines()" title="Classic block lines: a faint vertical line at each pool block, as p2pool.info drew them in 2012. Off by default."><span class="legend-color" style="background: rgba(255, 255, 255, 0.5);"></span><span>Classic lines</span></div>
-                        <div class="legend-item disabled" data-series="netdiff" onclick="toggleSeries('netdiff', this)" title="Click to toggle network difficulty"><span class="legend-color" style="background: #8b5cf6;"></span><span>Net Diff</span></div>
-                        <div class="legend-item" data-series="local" onclick="toggleSeries('local', this)" title="Click to toggle THIS node's own hashrate (as distinct from the pool total)"><span class="legend-color" style="background: #00d4ff;"></span><span>Local</span></div>
-                        <div class="legend-item disabled" data-series="localdoa" onclick="toggleSeries('localdoa', this)" title="Click to toggle this node's dead-on-arrival hashrate"><span class="legend-color" style="background: #ff8800;"></span><span>Local DOA</span></div>
-                    </div>
-                    <div class="graph-container compact" id="hashrate-graph"></div>
-                    <div class="graph-history-note" id="hashrate-graph-note" style="display:none; font-size:12px; color: var(--text-muted); padding: 4px 8px;"></div>
-                    <div class="graph-stats compact">
-                        <div class="graph-stat"><div class="graph-stat-label">Current</div><div class="graph-stat-value" id="graph-current">-</div></div>
-                        <div class="graph-stat"><div class="graph-stat-label">Average</div><div class="graph-stat-value" id="graph-average">-</div></div>
-                        <div class="graph-stat"><div class="graph-stat-label">Peak</div><div class="graph-stat-value" id="graph-peak">-</div></div>
-                        <div class="graph-stat" title="Worker connections / Unique payout addresses"><div class="graph-stat-label">Workers/Miners</div><div class="graph-stat-value" id="graph-miners">-</div></div>
-                        <div class="graph-stat"><div class="graph-stat-label" id="graph-luck-label">Pool Luck</div><div class="graph-stat-value" id="graph-luck">-</div></div>
-                    </div>
-                    <div class="graph-diagnostic" id="hashrate-diagnostic" style="margin: 6px 0 2px; font-size: 12px; color: var(--text-muted);" title="Effective hashrate the pool's found blocks imply (exact Poisson 95% confidence interval on the block rate), versus the hashrate the miners report. If reported sits outside the interval, the rigs are not delivering what they claim.">-</div>
                 </div>
             </div>
         </div>
-        
-        <!-- Fullscreen Graph Overlay -->
-        <div class="graph-fullscreen-overlay" id="graph-fullscreen-overlay">
-            <div class="fullscreen-header">
-                <span class="fullscreen-title">📊 Pool Hashrate</span>
-                <div class="fullscreen-controls">
+
+        <!-- Primary chart: main series in the legend, the rest behind "More series" -->
+        <div class="graph-section compact">
+            <div class="graph-header">
+                <h2>Pool Hashrate</h2>
+                <div class="time-selector">
                     <button class="time-btn" data-period="hour" onclick="selectGraphPeriod('hour')">1H</button>
                     <button class="time-btn active" data-period="day" onclick="selectGraphPeriod('day')">1D</button>
                     <button class="time-btn" data-period="week" onclick="selectGraphPeriod('week')">1W</button>
                     <button class="time-btn" data-period="month" onclick="selectGraphPeriod('month')">1M</button>
                     <button class="time-btn" data-period="year" onclick="selectGraphPeriod('year')">1Y</button>
-                    <span style="margin: 0 15px; color: var(--text-muted);">|</span>
-                    <div class="legend-item" data-series="good" onclick="toggleSeries('good', this)" title="Click to toggle Good hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #008de4; width: 14px; height: 14px;"></span><span>Good</span></div>
-                    <div class="legend-item" data-series="doa" onclick="toggleSeries('doa', this)" title="Click to toggle DOA hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ff6b6b; width: 14px; height: 14px;"></span><span>DOA</span></div>
-                    <div class="legend-item" data-series="blocks" onclick="toggleSeries('blocks', this)" title="Click to toggle block markers" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #00ff88; width: 14px; height: 14px;"></span><span>Blocks</span></div>
-                    <div class="legend-item legend-key" title="Orphaned block: another block won its height" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color legend-orphan" style="width: 14px; height: 14px;"></span><span>Orphaned</span></div>
-                    <div class="legend-item disabled" data-series="workers" onclick="toggleSeries('workers', this)" title="Click to toggle worker connections" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #9c27b0; width: 14px; height: 14px;"></span><span>Workers</span></div>
-                    <div class="legend-item" data-series="miners" onclick="toggleSeries('miners', this)" title="Click to toggle unique miner addresses" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #673ab7; width: 14px; height: 14px;"></span><span>Miners</span></div>
-                    <div class="legend-item" data-series="lucktrend" onclick="toggleSeries('lucktrend', this)" title="Click to toggle the luck line: the pooled luck of the last 10 rounds (blocks found / blocks expected), the open round included" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ffc107; width: 14px; height: 14px;"></span><span>Luck</span></div>
-                    <div class="legend-item disabled" data-toggle="classiclines" onclick="toggleClassicLines()" title="Classic block lines: a faint vertical line at each pool block, as p2pool.info drew them in 2012. Off by default." style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: rgba(255, 255, 255, 0.5); width: 14px; height: 14px;"></span><span>Classic lines</span></div>
-                    <div class="legend-item disabled" data-series="netdiff" onclick="toggleSeries('netdiff', this)" title="Click to toggle network difficulty" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #8b5cf6; width: 14px; height: 14px;"></span><span>Net Diff</span></div>
-                    <div class="legend-item" data-series="local" onclick="toggleSeries('local', this)" title="Click to toggle THIS node's own hashrate (as distinct from the pool total)" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #00d4ff; width: 14px; height: 14px;"></span><span>Local</span></div>
-                    <div class="legend-item disabled" data-series="localdoa" onclick="toggleSeries('localdoa', this)" title="Click to toggle this node's dead-on-arrival hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ff8800; width: 14px; height: 14px;"></span><span>Local DOA</span></div>
+                    <button class="time-btn fullscreen-btn" onclick="toggleGraphFullscreen()" title="Fullscreen">⛶</button>
                 </div>
-                <button class="fullscreen-close" onclick="toggleGraphFullscreen()">✕ Close</button>
             </div>
-            <div class="fullscreen-graph" id="fullscreen-graph"></div>
-            <div class="graph-history-note" id="fs-graph-note" style="display:none; font-size:12px; color: var(--text-muted); padding: 4px 8px;"></div>
-            <div class="fullscreen-stats">
-                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Current</div><div class="fullscreen-stat-value" id="fs-graph-current">-</div></div>
-                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Average</div><div class="fullscreen-stat-value" id="fs-graph-average">-</div></div>
-                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Peak</div><div class="fullscreen-stat-value" id="fs-graph-peak">-</div></div>
-                <div class="fullscreen-stat" title="Worker connections / Unique payout addresses"><div class="fullscreen-stat-label">Workers/Miners</div><div class="fullscreen-stat-value" id="fs-graph-miners">-</div></div>
-                <div class="fullscreen-stat"><div class="fullscreen-stat-label" id="fs-graph-luck-label">Pool Luck</div><div class="fullscreen-stat-value" id="fs-graph-luck">-</div></div>
+            <div class="graph-legend compact" id="graph-legend-main">
+                <div class="legend-item" data-series="good" onclick="toggleSeries('good', this)" title="Click to toggle Good hashrate"><span class="legend-color" style="background: #008de4;"></span><span>Good</span></div>
+                <div class="legend-item" data-series="doa" onclick="toggleSeries('doa', this)" title="Click to toggle DOA hashrate"><span class="legend-color" style="background: #ff6b6b;"></span><span>DOA</span></div>
+                <div class="legend-item" data-series="local" onclick="toggleSeries('local', this)" title="Click to toggle THIS node's own hashrate (as distinct from the pool total)"><span class="legend-color" style="background: #00d4ff;"></span><span>Local</span></div>
+                <div class="legend-item" data-series="blocks" onclick="toggleSeries('blocks', this)" title="Click to toggle block markers"><span class="legend-color" style="background: #00ff88;"></span><span>Blocks</span></div>
+                <div class="legend-item legend-key" title="Orphaned block: another block won its height"><span class="legend-color legend-orphan"></span><span>Orphaned</span></div>
+                <div class="legend-item" data-series="lucktrend" onclick="toggleSeries('lucktrend', this)" title="Click to toggle the luck line: the pooled luck of the last 10 rounds (blocks found / blocks expected), the open round included"><span class="legend-color" style="background: #ffc107;"></span><span>Luck</span></div>
+                <button type="button" class="legend-more-btn" id="legend-more-btn" aria-expanded="false" aria-controls="legend-more" title="Show the other chart series: workers, miners, connected, network difficulty, local DOA, classic block lines">More series &#9662;</button>
+                <span class="legend-more" id="legend-more">
+                    <div class="legend-item disabled" data-series="workers" onclick="toggleSeries('workers', this)" title="Click to toggle worker connections"><span class="legend-color" style="background: #9c27b0;"></span><span>Workers</span></div>
+                    <div class="legend-item disabled" data-series="miners" onclick="toggleSeries('miners', this)" title="Click to toggle unique miner addresses"><span class="legend-color" style="background: #673ab7;"></span><span>Miners</span></div>
+                    <div class="legend-item disabled" data-series="connected" onclick="toggleSeries('connected', this)" title="Click to toggle connected miners (all connections)"><span class="legend-color" style="background: #e91e63;"></span><span>Connected</span></div>
+                    <div class="legend-item disabled" data-series="netdiff" onclick="toggleSeries('netdiff', this)" title="Click to toggle network difficulty"><span class="legend-color" style="background: #8b5cf6;"></span><span>Net Diff</span></div>
+                    <div class="legend-item disabled" data-series="localdoa" onclick="toggleSeries('localdoa', this)" title="Click to toggle this node's dead-on-arrival hashrate"><span class="legend-color" style="background: #ff8800;"></span><span>Local DOA</span></div>
+                    <div class="legend-item disabled" data-toggle="classiclines" onclick="toggleClassicLines()" title="Classic block lines: a faint vertical line at each pool block, as p2pool.info drew them in 2012. Off by default."><span class="legend-color" style="background: rgba(255, 255, 255, 0.5);"></span><span>Classic lines</span></div>
+                </span>
             </div>
-            <div class="fullscreen-diagnostic" id="fs-hashrate-diagnostic" style="margin: 8px 16px; font-size: 13px; color: var(--text-muted);">-</div>
+            <div class="graph-container compact" id="hashrate-graph"></div>
+            <div class="graph-history-note" id="hashrate-graph-note" style="display:none; font-size:12px; color: var(--text-muted); padding: 4px 8px;"></div>
+            <div class="graph-stats compact">
+                <div class="graph-stat"><div class="graph-stat-label">Current</div><div class="graph-stat-value" id="graph-current">-</div></div>
+                <div class="graph-stat"><div class="graph-stat-label">Average</div><div class="graph-stat-value" id="graph-average">-</div></div>
+                <div class="graph-stat"><div class="graph-stat-label">Peak</div><div class="graph-stat-value" id="graph-peak">-</div></div>
+                <div class="graph-stat" title="Worker connections / Unique payout addresses"><div class="graph-stat-label">Workers/Miners</div><div class="graph-stat-value" id="graph-miners">-</div></div>
+                <div class="graph-stat"><div class="graph-stat-label" id="graph-luck-label">Pool Luck</div><div class="graph-stat-value" id="graph-luck">-</div></div>
+            </div>
+            <div class="graph-diagnostic" id="hashrate-diagnostic" style="margin: 6px 0 2px; font-size: 12px; color: var(--text-muted);" title="Effective hashrate the pool's found blocks imply (exact Poisson 95% confidence interval on the block rate), versus the hashrate the miners report. If reported sits outside the interval, the rigs are not delivering what they claim.">-</div>
         </div>
-        
-        <!-- Active Miners -->
-        <div class="table-section">
+
+        <!-- Blocks panel: parent-chain, merged and discovered-merged tables as tabs.
+             A tab shows only while its section is shown by the page logic. -->
+        <div class="panel fold-panel fold-blocks" data-tabs>
+            <div class="tab-bar" role="tablist">
+                <button type="button" class="tab-btn" role="tab" data-tab="blocks" aria-selected="true">Recent Blocks</button>
+                <button type="button" class="tab-btn" role="tab" data-tab="merged" data-tab-section="merged_blocks_section" aria-selected="false" hidden>Merged Blocks</button>
+                <button type="button" class="tab-btn" role="tab" data-tab="discovered" data-tab-section="discovered_merged_section" aria-selected="false" hidden>Discovered Merged</button>
+            </div>
+            <div class="tab-pane active" data-pane="blocks">
+                <div class="table-container table-panel">
+                    <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
+                        <h2>Recent Blocks</h2>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                            <span class="badge" id="blocks_count">0</span>
+                            <span class="badge" id="luck_current_round" style="display: none; cursor: help;" title="Open round: time since the last pool block against the expected time">Round —</span>
+                            <span class="badge" id="luck_seven_days" style="cursor: help;" title="Pool luck, 7 days">7d: —</span>
+                            <span class="badge" id="luck_thirty_days" style="cursor: help;" title="Pool luck, 30 days">30d: —</span>
+                            <span class="badge" id="luck_ninety_days" style="cursor: help;" title="Pool luck, 90 days">90d: —</span>
+                            <a class="badge" id="cz_extraction_link" style="display: none; text-decoration: none;" href="https://chainz.cryptoid.info/dash/extraction.dws?30.htm" target="_blank" rel="noopener" title="Dash blocks that chainz (CryptoID) attributes to P2Pool-DASH, over the chain's history (page id 30, not 30 days). The line counts every p2pool-dash-compatible pool: c2pool's blocks carry /P2Pool-DASH/c2pool/ in the coinbase, legacy p2pool-dash nodes only /P2Pool-DASH/.">P2Pool-DASH on chainz ↗</a>
+                        </div>
+                        <div class="classic-luck" id="classic_luck_strip">
+                            <div><span title="How many blocks were produced relative to how many were expected in each window (p2pool.info, 2012). Numbers larger than 100% mean the pool was lucky.">Pool Luck (7 days, 30 days, 90 days):</span>
+                                <span id="classic_luck_7d" class="luck-none">—</span>
+                                <span id="classic_luck_30d" class="luck-none">—</span>
+                                <span id="classic_luck_90d" class="luck-none">—</span>
+                                <span class="caption">à la p2pool.info, 2012</span></div>
+                            <div><span title="One glyph per round, oldest first: ⚡ found in under ⅓ of the expected time, 🐢 took over 2×, · neither. A fair pool shows ⚡ on 28 % of rounds and 🐢 on 13.5 %, in no pattern.">last 40 rounds:</span>
+                                <span class="glyphs" id="classic_luck_glyphs">—</span>
+                                <label title="Play a short cha-ching when the pool finds a block, as p2pool.info offered. Off by default; remembered in this browser."><input type="checkbox" id="chaching_toggle" onchange="toggleChaChing(this.checked)"> cha-ching</label></div>
+                        </div>
+                    </div>
+                    <div class="table-scroll">
+                        <table id="blocks">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Height</th>
+                                    <th>Block Hash</th>
+                                    <th title="Round duration vs. expected (p2pool.info: 'vs. Expected'). Under 100% the round was faster than expected, i.e. lucky. Luck = 1 / effort is in each cell's tooltip.">Effort</th>
+                                    <th title="Round duration: actual / expected. ⚡ under ⅓ of the expected time, 🐢 over 2×.">Round</th>
+                                    <th title="Network difficulty, shown as the hashrate it implies at this coin's block time (hover a cell for the difficulty)">Net Diff</th>
+                                    <th title="Difficulty the found block hash met, shown as the hashrate it implies at this coin's block time (hover a cell for the difficulty)">Hash Diff</th>
+                                    <th title="Block status">✓</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                    <div class="loading" id="blocks_loading">Loading blocks</div>
+                    <button id="blocks_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
+                </div>
+            </div>
+            <div class="tab-pane" data-pane="merged">
+                <div class="table-container table-panel" id="merged_blocks_section" style="display: none;">
+                    <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
+                        <h2>Merged Mining Blocks</h2>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                            <span class="badge" id="merged_blocks_count">0</span>
+                            <span class="badge badge-aux" id="merged_chain_name">AUX</span>
+                        </div>
+                    </div>
+                    <div class="table-scroll">
+                        <table id="merged_blocks">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Network</th>
+                                    <th>Height</th>
+                                    <th title="Round duration vs. expected on this merged chain, at its own difficulty. Under 100% the round was faster than expected.">Effort</th>
+                                    <th>Block Hash</th>
+                                    <th>Miner</th>
+                                    <th title="Block status">✓</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                    <div class="loading" id="merged_blocks_loading">Loading merged blocks</div>
+                    <button id="merged_blocks_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
+                </div>
+            </div>
+            <div class="tab-pane" data-pane="discovered">
+                <div class="table-container table-panel" id="discovered_merged_section" style="display: none;">
+                    <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
+                        <h2>Discovered Merged Blocks</h2>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                            <span class="badge badge-aux" id="discovered_merged_count">0</span>
+                            <span class="badge badge-neutral" title="Parent blocks whose coinbase contains the fabe6d6d merged‑mining marker. The aux hash links to the merged chain explorer.">heuristic</span>
+                        </div>
+                    </div>
+                    <div class="table-scroll">
+                        <table id="discovered_merged_blocks">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Parent Height</th>
+                                    <th>Parent Block Hash</th>
+                                    <th title="Merged chain block height (resolved via daemon RPC)">Aux Height</th>
+                                    <th>Aux Block Hash</th>
+                                    <th title="Merged chain block reward">Reward</th>
+                                    <th title="Payout address of the miner who found the block">Miner</th>
+                                    <th title="P2Pool node that relayed the share">Node</th>
+                                    <th title="Block status">✓</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                    <div class="loading" id="discovered_merged_loading">Loading discovered merged blocks</div>
+                    <button id="discovered_merged_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show more...</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="table-section fold-panel fold-miners">
             <div class="section-header">
-                <h2>⛏️ Active Miners on This Node <span style="font-size: 14px; color: var(--muted); font-weight: normal;">(Stratum sessions + share-chain hashrate)</span></h2>
+                <h2>Active Miners <span style="font-size: 14px; color: var(--muted); font-weight: normal;">(Stratum sessions + share-chain hashrate)</span></h2>
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <label style="display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none;">
                         <input type="checkbox" id="show_historical_miners" style="cursor: pointer;">
@@ -2125,7 +2405,7 @@
                     </label>
                     <span class="state-chips" id="miners_state_chips" style="display: none;"></span>
                     <span class="badge" id="active_miners_count">0</span>
-                    <a href="miners.html" style="color: var(--primary); text-decoration: none; font-size: 14px;">View Details →</a>
+                    <a href="miners.html" style="color: var(--primary); text-decoration: none; font-size: 14px;">Details →</a>
                 </div>
             </div>
             <div class="table-container">
@@ -2154,145 +2434,77 @@
                 <div class="loading" id="active_miners_loading">Loading miners</div>
             </div>
         </div>
-        
-        <div class="two-col">
-            <!-- Recent Blocks -->
-            <div class="table-container table-panel">
-                <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
-                    <h2>🏆 Recent Blocks</h2>
-                    <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                        <span class="badge" id="blocks_count">0</span>
-                        <span class="badge" id="luck_current_round" style="display: none; background: var(--primary); cursor: help;" title="Open round: time since the last pool block against the expected time">Round —</span>
-                        <span class="badge" id="luck_seven_days" style="background: var(--primary); cursor: help;" title="Pool luck, 7 days">7d: —</span>
-                        <span class="badge" id="luck_thirty_days" style="background: var(--primary); cursor: help;" title="Pool luck, 30 days">30d: —</span>
-                        <span class="badge" id="luck_ninety_days" style="background: var(--primary); cursor: help;" title="Pool luck, 90 days">90d: —</span>
-                        <a class="badge" id="cz_extraction_link" style="display: none; background: var(--primary); text-decoration: none;" href="https://chainz.cryptoid.info/dash/extraction.dws?30.htm" target="_blank" rel="noopener" title="Dash blocks that chainz (CryptoID) attributes to P2Pool-DASH, over the chain's history (page id 30, not 30 days). The line counts every p2pool-dash-compatible pool: c2pool's blocks carry /P2Pool-DASH/c2pool/ in the coinbase, legacy p2pool-dash nodes only /P2Pool-DASH/.">P2Pool-DASH on chainz ↗</a>
-                    </div>
-                    <div class="classic-luck" id="classic_luck_strip">
-                        <div><span title="How many blocks were produced relative to how many were expected in each window (p2pool.info, 2012). Numbers larger than 100% mean the pool was lucky.">Pool Luck (7 days, 30 days, 90 days):</span>
-                            <span id="classic_luck_7d" class="luck-none">—</span>
-                            <span id="classic_luck_30d" class="luck-none">—</span>
-                            <span id="classic_luck_90d" class="luck-none">—</span>
-                            <span class="caption">à la p2pool.info, 2012</span></div>
-                        <div><span title="One glyph per round, oldest first: ⚡ found in under ⅓ of the expected time, 🐢 took over 2×, · neither. A fair pool shows ⚡ on 28 % of rounds and 🐢 on 13.5 %, in no pattern.">last 40 rounds:</span>
-                            <span class="glyphs" id="classic_luck_glyphs">—</span>
-                            <label title="Play a short cha-ching when the pool finds a block, as p2pool.info offered. Off by default; remembered in this browser."><input type="checkbox" id="chaching_toggle" onchange="toggleChaChing(this.checked)"> cha-ching</label></div>
-                    </div>
-                </div>
-                <div class="table-scroll">
-                    <table id="blocks">
-                        <thead>
-                            <tr>
-                                <th>Time</th>
-                                <th>Height</th>
-                                <th>Block Hash</th>
-                                <th title="Round duration vs. expected (p2pool.info: 'vs. Expected'). Under 100% the round was faster than expected, i.e. lucky. Luck = 1 / effort is in each cell's tooltip.">Effort</th>
-                                <th title="Round duration: actual / expected. ⚡ under ⅓ of the expected time, 🐢 over 2×.">Round</th>
-                                <th title="Network difficulty, shown as the hashrate it implies at this coin's block time (hover a cell for the difficulty)">Net Diff</th>
-                                <th title="Difficulty the found block hash met, shown as the hashrate it implies at this coin's block time (hover a cell for the difficulty)">Hash Diff</th>
-                                <th title="Block status">✓</th>
-                            </tr>
-                        </thead>
-                        <tbody></tbody>
-                    </table>
-                </div>
-                <div class="loading" id="blocks_loading">Loading blocks</div>
-                <button id="blocks_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
-            </div>
-            
-            <!-- Merged Mining Blocks -->
-            <div class="table-container table-panel" id="merged_blocks_section" style="display: none;">
-                <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
-                    <h2>⛏️ Merged Mining Blocks</h2>
-                    <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                        <span class="badge" id="merged_blocks_count" style="background: var(--primary);">0</span>
-                        <span class="badge" id="merged_chain_name" style="background: #6f42c1;">AUX</span>
-                    </div>
-                </div>
-                <div class="table-scroll">
-                    <table id="merged_blocks">
-                        <thead>
-                            <tr>
-                                <th>Time</th>
-                                <th>Network</th>
-                                <th>Height</th>
-                                <th title="Round duration vs. expected on this merged chain, at its own difficulty. Under 100% the round was faster than expected.">Effort</th>
-                                <th>Block Hash</th>
-                                <th>Miner</th>
-                                <th title="Block status">✓</th>
-                            </tr>
-                        </thead>
-                        <tbody></tbody>
-                    </table>
-                </div>
-                <div class="loading" id="merged_blocks_loading">Loading merged blocks</div>
-                <button id="merged_blocks_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
-            </div>
-            
-            <!-- Payouts -->
-            <div class="table-container table-panel">
-                <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
-                    <h2>💵 Current Payouts</h2>
-                    <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                        <span class="badge"><span id="payouts_total">0</span> <span class="symbol-small">DASH</span></span>
-                        <span class="badge" id="merged_payouts_badge" style="display: none; background: #6f42c1;"><span id="merged_payouts_total">0</span> <span id="merged_payouts_symbol">AUX</span></span>
-                    </div>
-                    <div id="payout_warning_note" style="display: none; color: var(--warning, #d97706); font-size: 0.85em;"></div>
-                </div>
-                <div class="table-scroll">
-                    <table id="payouts" class="data-table">
-                        <thead>
-                            <tr>
-                                <th>Address</th>
-                                <th style="text-align: center" id="payouts-version-th" title="Share version / desired version from sharechain">V36?</th>
-                                <th style="text-align: right">Amount</th>
-                            </tr>
-                        </thead>
-                        <tbody></tbody>
-                    </table>
-                </div>
-                <div class="loading" id="payouts_loading">Loading payouts</div>
-                <button id="payouts_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
-            </div>
-        </div>
-        
-        <!-- Discovered Merged Blocks (heuristic: fabe6d6d coinbase marker) -->
-        <div class="table-container" id="discovered_merged_section" style="display: none;">
+
+        <div class="table-container table-panel fold-panel fold-payouts">
             <div class="section-header" style="flex-wrap: wrap; flex-direction: column; align-items: flex-start; gap: 6px;">
-                <h2>🔗 Discovered Merged Blocks</h2>
+                <h2>Current Payouts</h2>
                 <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                    <span class="badge" id="discovered_merged_count" style="background: #6f42c1;">0</span>
-                    <span class="badge" style="background: var(--text-muted); font-size: 11px;" title="Parent blocks whose coinbase contains the fabe6d6d merged‑mining marker. The aux hash links to the merged chain explorer.">heuristic</span>
+                    <span class="badge"><span id="payouts_total">0</span> <span class="symbol-small">DASH</span></span>
+                    <span class="badge badge-aux" id="merged_payouts_badge" style="display: none;"><span id="merged_payouts_total">0</span> <span id="merged_payouts_symbol">AUX</span></span>
                 </div>
+                <div id="payout_warning_note" style="display: none; color: var(--warning, #d97706); font-size: 0.85em;"></div>
             </div>
             <div class="table-scroll">
-                <table id="discovered_merged_blocks">
+                <table id="payouts" class="data-table">
                     <thead>
                         <tr>
-                            <th>Time</th>
-                            <th>Parent Height</th>
-                            <th>Parent Block Hash</th>
-                            <th title="Merged chain block height (resolved via daemon RPC)">Aux Height</th>
-                            <th>Aux Block Hash</th>
-                            <th title="Merged chain block reward">Reward</th>
-                            <th title="Payout address of the miner who found the block">Miner</th>
-                            <th title="P2Pool node that relayed the share">Node</th>
-                            <th title="Block status">✓</th>
+                            <th>Address</th>
+                            <th style="text-align: center" id="payouts-version-th" title="Share version / desired version from sharechain">V36?</th>
+                            <th style="text-align: right">Amount</th>
                         </tr>
                     </thead>
                     <tbody></tbody>
                 </table>
             </div>
-            <div class="loading" id="discovered_merged_loading">Loading discovered merged blocks</div>
-            <button id="discovered_merged_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show more...</button>
+            <div class="loading" id="payouts_loading">Loading payouts</div>
+            <button id="payouts_show_more" style="display: none; width: 100%; padding: 10px; margin-top: 10px; background: var(--card-bg); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 14px;">Show 5 more...</button>
         </div>
-        
+    </div>
+
+    <main class="container">
+        <!-- Fullscreen Graph Overlay -->
+        <div class="graph-fullscreen-overlay" id="graph-fullscreen-overlay">
+            <div class="fullscreen-header">
+                <span class="fullscreen-title">📊 Pool Hashrate</span>
+                <div class="fullscreen-controls">
+                    <button class="time-btn" data-period="hour" onclick="selectGraphPeriod('hour')">1H</button>
+                    <button class="time-btn active" data-period="day" onclick="selectGraphPeriod('day')">1D</button>
+                    <button class="time-btn" data-period="week" onclick="selectGraphPeriod('week')">1W</button>
+                    <button class="time-btn" data-period="month" onclick="selectGraphPeriod('month')">1M</button>
+                    <button class="time-btn" data-period="year" onclick="selectGraphPeriod('year')">1Y</button>
+                    <span style="margin: 0 15px; color: var(--text-muted);">|</span>
+                    <div class="legend-item" data-series="good" onclick="toggleSeries('good', this)" title="Click to toggle Good hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #008de4; width: 14px; height: 14px;"></span><span>Good</span></div>
+                    <div class="legend-item" data-series="doa" onclick="toggleSeries('doa', this)" title="Click to toggle DOA hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ff6b6b; width: 14px; height: 14px;"></span><span>DOA</span></div>
+                    <div class="legend-item" data-series="blocks" onclick="toggleSeries('blocks', this)" title="Click to toggle block markers" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #00ff88; width: 14px; height: 14px;"></span><span>Blocks</span></div>
+                    <div class="legend-item legend-key" title="Orphaned block: another block won its height" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color legend-orphan" style="width: 14px; height: 14px;"></span><span>Orphaned</span></div>
+                    <div class="legend-item disabled" data-series="workers" onclick="toggleSeries('workers', this)" title="Click to toggle worker connections" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #9c27b0; width: 14px; height: 14px;"></span><span>Workers</span></div>
+                    <div class="legend-item disabled" data-series="miners" onclick="toggleSeries('miners', this)" title="Click to toggle unique miner addresses" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #673ab7; width: 14px; height: 14px;"></span><span>Miners</span></div>
+                    <div class="legend-item" data-series="lucktrend" onclick="toggleSeries('lucktrend', this)" title="Click to toggle the luck line: the pooled luck of the last 10 rounds (blocks found / blocks expected), the open round included" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ffc107; width: 14px; height: 14px;"></span><span>Luck</span></div>
+                    <div class="legend-item disabled" data-toggle="classiclines" onclick="toggleClassicLines()" title="Classic block lines: a faint vertical line at each pool block, as p2pool.info drew them in 2012. Off by default." style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: rgba(255, 255, 255, 0.5); width: 14px; height: 14px;"></span><span>Classic lines</span></div>
+                    <div class="legend-item disabled" data-series="netdiff" onclick="toggleSeries('netdiff', this)" title="Click to toggle network difficulty" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #8b5cf6; width: 14px; height: 14px;"></span><span>Net Diff</span></div>
+                    <div class="legend-item" data-series="local" onclick="toggleSeries('local', this)" title="Click to toggle THIS node's own hashrate (as distinct from the pool total)" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #00d4ff; width: 14px; height: 14px;"></span><span>Local</span></div>
+                    <div class="legend-item disabled" data-series="localdoa" onclick="toggleSeries('localdoa', this)" title="Click to toggle this node's dead-on-arrival hashrate" style="font-size: 14px; padding: 6px 12px;"><span class="legend-color" style="background: #ff8800; width: 14px; height: 14px;"></span><span>Local DOA</span></div>
+                </div>
+                <button class="fullscreen-close" onclick="toggleGraphFullscreen()">✕ Close</button>
+            </div>
+            <div class="fullscreen-graph" id="fullscreen-graph"></div>
+            <div class="graph-history-note" id="fs-graph-note" style="display:none; font-size:12px; color: var(--text-muted); padding: 4px 8px;"></div>
+            <div class="fullscreen-stats">
+                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Current</div><div class="fullscreen-stat-value" id="fs-graph-current">-</div></div>
+                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Average</div><div class="fullscreen-stat-value" id="fs-graph-average">-</div></div>
+                <div class="fullscreen-stat"><div class="fullscreen-stat-label">Peak</div><div class="fullscreen-stat-value" id="fs-graph-peak">-</div></div>
+                <div class="fullscreen-stat" title="Worker connections / Unique payout addresses"><div class="fullscreen-stat-label">Workers/Miners</div><div class="fullscreen-stat-value" id="fs-graph-miners">-</div></div>
+                <div class="fullscreen-stat"><div class="fullscreen-stat-label" id="fs-graph-luck-label">Pool Luck</div><div class="fullscreen-stat-value" id="fs-graph-luck">-</div></div>
+            </div>
+            <div class="fullscreen-diagnostic" id="fs-hashrate-diagnostic" style="margin: 8px 16px; font-size: 13px; color: var(--text-muted);">-</div>
+        </div>
+
         <!-- Network Peers: Side-by-side layout -->
         <div class="two-col">
             <!-- c2pool Nodes -->
             <div class="table-container table-panel">
                 <div class="section-header">
-                    <h2>🌐 c2pool Nodes</h2>
+                    <h2>c2pool Nodes</h2>
                     <div style="display: flex; gap: 10px; align-items: center;">
                         <span class="badge" id="p2pool_peers_count">0</span>
                         <span class="badge" id="p2pool_status_badge" style="background: var(--success);">✓ Healthy</span>
@@ -2331,7 +2543,7 @@
             <!-- Parent Chain Peers (Broadcaster) -->
             <div class="table-container table-panel">
                 <div class="section-header">
-                    <h2>📡 <span id="parent_chain_peers_title">Parent Chain</span> Peers</h2>
+                    <h2><span id="parent_chain_peers_title">Parent Chain</span> Peers</h2>
                     <div style="display: flex; gap: 10px; align-items: center;">
                         <span class="badge" id="broadcaster_peers_count">0</span>
                         <span class="badge" id="broadcaster_status_badge" style="background: var(--text-muted);">…</span>
@@ -2376,7 +2588,7 @@
         <!-- Merged Mining Broadcasters (Dogecoin, etc.) -->
         <div class="table-section" id="merged_broadcaster_section" style="display: none;">
             <div class="section-header">
-                <h2>🐕 Merged Chain Broadcasters</h2>
+                <h2>Merged Chain Broadcasters</h2>
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <span class="badge" id="merged_broadcaster_status_badge" style="background: #6366f1; color: #fff;">⏳ Loading</span>
                 </div>
@@ -2386,7 +2598,7 @@
             </div>
             <div class="loading" id="merged_broadcaster_loading">Loading merged broadcaster stats...</div>
         </div>
-        
+
         <!-- PPLNS Distribution Treemap -->
         <div class="shares-section" id="pplns-section">
             <div class="section-header" style="display:flex;justify-content:space-between;align-items:center">
@@ -2498,11 +2710,11 @@
                         </div>
                         <div class="legend-item">
                             <div class="legend-swatch" style="background:#1a1400;border:2px solid #ffd700;box-shadow:0 0 5px rgba(255,215,0,0.8);position:relative;box-sizing:border-box"><div style="position:absolute;left:4px;top:4px;width:4px;height:4px;background:#ffd700"></div></div>
-                            <span style="color:#0070dd;font-weight:600"><span class="symbol-small">COIN</span> block</span>
+                            <span style="color:#4aa8ff;font-weight:600"><span class="symbol-small">COIN</span> block</span>
                         </div>
                         <div class="legend-item merged-child-hint">
                             <div class="legend-swatch" style="background:#001a1d;border:2px solid #00e5ff;box-shadow:0 0 5px rgba(0,229,255,0.8);position:relative;box-sizing:border-box"><div style="position:absolute;left:4px;top:4px;width:4px;height:4px;background:#00e5ff"></div></div>
-                            <span style="color:#a335ee;font-weight:600"><span class="merged-child-symbol-hint">DOGE</span> block</span>
+                            <span style="color:#c58bff;font-weight:600"><span class="merged-child-symbol-hint">DOGE</span> block</span>
                         </div>
                         <div class="legend-item merged-child-hint">
                             <div class="legend-swatch" style="background:#1d0e00;border:2px solid #ffaa00;box-shadow:0 0 5px rgba(255,170,0,0.8);position:relative;box-sizing:border-box"><div style="position:absolute;left:4px;top:4px;width:4px;height:4px;background:#ffaa00"></div></div>
@@ -3121,9 +3333,7 @@
                         var mergedDiv = addressCell.append('div')
                             .attr('style', 'font-size: 0.7rem; color: #c3a634; margin-top: 2px; margin-left: 20px;');
                         mergedDiv.append('span').text('🐕 ');
-                        mergedDiv.append('a')
-                            .attr('href', ((typeof currency_info!=="undefined" && currency_info.merged_child_address_explorer_url_prefix) || 'https://blockchair.com/dogecoin/address/') + encodeURIComponent(miner.mergedAddress))
-                            .attr('target', '_blank')
+                        c2pLinkOrText(mergedDiv, c2pMergedAddressHref(currency_info, currency_info.merged_child_symbol, miner.mergedAddress))
                             .attr('onclick', 'event.stopPropagation()')
                             .attr('style', 'color: #c3a634; text-decoration: none;')
                             .text(miner.mergedAddress);
@@ -3377,6 +3587,41 @@
         
         var currency_info = {};
         window.currency_info = currency_info;
+
+        // BEGIN c2pExplorer
+        // Explorer links come only from /web/currency_info: the node's own
+        // chain from its top-level *_explorer_url_prefix fields, another chain
+        // (a merged child) from its currency_info.coins row. A prefix the node
+        // does not publish gives null and the caller shows plain text, never
+        // another chain's explorer.
+        function c2pExplorerHref(ci, kind, value) {
+            var p = ci && ci[kind + '_explorer_url_prefix'];
+            return (p && value) ? p + value : null;
+        }
+        function c2pCoinExplorerHref(ci, symbol, kind, value) {
+            var sym = String(symbol || '').toUpperCase();
+            if (!sym || !ci) return null;
+            if (sym === String(ci.symbol || '').toUpperCase()) return c2pExplorerHref(ci, kind, value);
+            var coins = Array.isArray(ci.coins) ? ci.coins : [];
+            for (var i = 0; i < coins.length; i++)
+                if (coins[i] && String(coins[i].symbol || '').toUpperCase() === sym)
+                    return c2pExplorerHref(coins[i], kind, value);
+            return null;
+        }
+        // A merged-child payout address: merged_child_address_explorer_url_prefix,
+        // else that chain's currency_info.coins row.
+        function c2pMergedAddressHref(ci, symbol, addr) {
+            if (!addr) return null;
+            var p = ci && ci.merged_child_address_explorer_url_prefix;
+            if (p) return p + encodeURIComponent(addr);
+            return c2pCoinExplorerHref(ci, symbol, 'address', encodeURIComponent(addr));
+        }
+        // d3: an <a> that opens href in a new tab, or a <span> when href is null.
+        function c2pLinkOrText(sel, href) {
+            return href ? sel.append('a').attr('href', href).attr('target', '_blank')
+                        : sel.append('span');
+        }
+        // END c2pExplorer
         var parentBlockPeriodMs = 150000; // default, updated from currency_info
         window.parentBlockPeriodMs = parentBlockPeriodMs;
 
@@ -4879,12 +5124,12 @@
                     }
                 });
                 var hashTd = tr.append('td');
-                hashTd.append('a')
-                    .attr('class', 'hash-link')
-                    .attr('href', function(b) { return currency_info.block_explorer_url_prefix + b.hash; })
-                    .attr('target', '_blank')
-                    .attr('title', function(b) { return b.hash; })
-                    .text(function(b) { return '...' + b.hash.substr(-8); });
+                hashTd.each(function(b) {
+                    c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'block', b.hash))
+                        .attr('class', 'hash-link')
+                        .attr('title', b.hash)
+                        .text('...' + b.hash.substr(-8));
+                });
                 // DASH: a second explorer next to the configured one, so a lagging
                 // explorer index ("block not found" minutes after the find) has a
                 // fallback one click away.
@@ -5043,14 +5288,6 @@
                 window.allMergedBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.mergedBlocksDisplayCount = Math.min(10, window.allMergedBlocks.length);
                 
-                // Block explorer URLs for different merged mining chains
-                var merged_explorers = {
-                    98: {  // Dogecoin (chainid 98)
-                        testnet: 'https://blockchair.com/dogecoin/block/',
-                        mainnet: 'https://blockchair.com/dogecoin/block/',
-                    },
-                };
-                
                 // Function to render merged blocks
                 function renderMergedBlocks() {
                     var displayBlocks = window.allMergedBlocks.slice(0, window.mergedBlocksDisplayCount);
@@ -5072,12 +5309,9 @@
                         .style('font-weight', 'bold')
                         .each(function(b) {
                             if (!b.height) { d3.select(this).text('-'); return; }
-                            var chain = (b.symbol || '').toLowerCase() === 'doge' ? 'dogecoin' : 'litecoin';
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.symbol || b.network, 'block', b.height))
                                 .attr('class', 'hash-link')
                                 .style('color', '#6f42c1')
-                                .attr('href', 'https://blockchair.com/' + chain + '/block/' + b.height)
-                                .attr('target', '_blank')
                                 .attr('title', (b.symbol || 'AUX') + ' block #' + b.height)
                                 .text('#' + b.height);
                         });
@@ -5106,30 +5340,19 @@
                             }
                         })
                         .attr('title', function(b) { return c2pEffortCellTip(b, mergedPaceOf(b)); });
-                    tr.append('td').append('a')
-                        .attr('class', 'hash-link')
-                        .attr('href', function(b) {
-                            var chain = (b.symbol || '').toLowerCase() === 'doge' ? 'dogecoin' : 'litecoin';
-                            if (b.pow_hash) return 'https://blockchair.com/' + chain + '/block/' + b.pow_hash;
-                            return '#';
-                        })
-                        .attr('target', '_blank')
-                        .attr('title', function(b) {
-                            return 'Block Hash: ' + (b.pow_hash || 'N/A');
-                        })
-                        .text(function(b) {
-                            var hash = b.pow_hash || '-';
-                            return '...' + hash.substr(-12);
-                        });
+                    tr.append('td').each(function(b) {
+                        c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.symbol || b.network, 'block', b.pow_hash))
+                            .attr('class', 'hash-link')
+                            .attr('title', 'Block Hash: ' + (b.pow_hash || 'N/A'))
+                            .text('...' + (b.pow_hash || '-').substr(-12));
+                    });
                     tr.append('td')
                         .style('font-family', 'monospace')
                         .style('font-size', '11px')
                         .each(function(b) {
                             if (!b.miner) { d3.select(this).text('-'); return; }
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'address', b.miner))
                                 .attr('class', 'hash-link')
-                                .attr('href', 'https://blockchair.com/litecoin/address/' + b.miner)
-                                .attr('target', '_blank')
                                 .attr('title', b.miner)
                                 .text(b.miner.substr(0, 8) + '...');
                         });
@@ -5206,10 +5429,8 @@
                     tr.append('td').each(function(b) {
                         var td = d3.select(this);
                         if (b.number) {
-                            td.append('a')
+                            c2pLinkOrText(td, c2pExplorerHref(currency_info, 'block', b.hash))
                                 .attr('class', 'hash-link')
-                                .attr('href', currency_info.block_explorer_url_prefix + b.hash)
-                                .attr('target', '_blank')
                                 .attr('title', b.hash)
                                 .text('...' + b.hash.substr(-8));
                         } else {
@@ -5231,13 +5452,13 @@
                             if (b.aux_block_height) return (b.aux_symbol || 'AUX') + ' block #' + b.aux_block_height + (b.aux_confirmations ? ' (' + b.aux_confirmations + ' confirmations)' : '');
                             return 'Pending daemon lookup';
                         });
-                    tr.append('td').append('a')
-                        .attr('class', 'hash-link')
-                        .style('color', '#6f42c1')
-                        .attr('href', function(b) { return 'https://blockchair.com/dogecoin/block/' + b.aux_hash; })
-                        .attr('target', '_blank')
-                        .attr('title', function(b) { return 'Aux hash: ' + b.aux_hash; })
-                        .text(function(b) { return '...' + b.aux_hash.substr(-12); });
+                    tr.append('td').each(function(b) {
+                        c2pLinkOrText(d3.select(this), c2pCoinExplorerHref(currency_info, b.aux_symbol, 'block', b.aux_hash))
+                            .attr('class', 'hash-link')
+                            .style('color', '#6f42c1')
+                            .attr('title', 'Aux hash: ' + b.aux_hash)
+                            .text('...' + (b.aux_hash || '').substr(-12));
+                    });
                     tr.append('td')
                         .style('font-family', 'monospace')
                         .style('font-size', '11px')
@@ -5255,10 +5476,8 @@
                         .style('font-size', '11px')
                         .each(function(b) {
                             if (!b.miner) { d3.select(this).text('-'); return; }
-                            d3.select(this).append('a')
+                            c2pLinkOrText(d3.select(this), c2pExplorerHref(currency_info, 'address', b.miner))
                                 .attr('class', 'hash-link')
-                                .attr('href', 'https://blockchair.com/litecoin/address/' + b.miner)
-                                .attr('target', '_blank')
                                 .attr('title', b.miner)
                                 .text(b.miner.substr(0, 8) + '...');
                         });
@@ -5469,10 +5688,8 @@
                 // Main row for parent chain
                 var mainRow = tbody.append('tr');
                 var addrTd = mainRow.append('td');
-                addrTd.append('a')
+                c2pLinkOrText(addrTd, c2pExplorerHref(currency_info, 'address', addr))
                     .attr('class', 'hash-link')
-                    .attr('href', currency_info.address_explorer_url_prefix + addr)
-                    .attr('target', '_blank')
                     .attr('title', (((typeof currency_info !== 'undefined' && currency_info.symbol) || 'LTC')) + ': ' + addr)
                     .text(addr);
                 var role = c2pPayoutRole(addr, entry, currency_info);
@@ -5504,10 +5721,8 @@
                             .style('margin-right', '6px')
                             .style('font-size', '0.7rem')
                             .text('↳');
-                        addrCell.append('a')
+                        c2pLinkOrText(addrCell, c2pMergedAddressHref(currency_info, merged.symbol, merged.address))
                             .attr('class', 'hash-link')
-                            .attr('href', getMergedExplorerUrl(merged.symbol, merged.address))
-                            .attr('target', '_blank')
                             .attr('title', merged.symbol + ': ' + merged.address)
                             .text(merged.address);
                         // Source labels (/current_merged_payouts "source"):
@@ -5696,22 +5911,6 @@
             });
         }
         
-        function getMergedExplorerUrl(symbol, address) {
-            // Merged-chain address explorer: prefer the topology-sourced prefix
-            // from currency_info (per-node truthful, never hardcoded); fall back
-            // to a static map only when the backend supplied none.
-            var ci = (typeof currency_info !== 'undefined') ? currency_info : {};
-            var prefix = ci.merged_child_address_explorer_url_prefix;
-            if (!prefix) {
-                var explorers = {
-                    'tDOGE': 'https://blockchair.com/dogecoin/address/',
-                    'DOGE': 'https://blockchair.com/dogecoin/address/',
-                };
-                prefix = explorers[symbol] || '#';
-            }
-            return prefix + address;
-        }
-        
         function renderSimplePayouts(pays) {
             // Fallback simple payout rendering with show more
             var arr = [];
@@ -5752,10 +5951,8 @@
             display.forEach(function(addr) {
                 var tr = tbody.append('tr');
                 var addrTd = tr.append('td');
-                addrTd.append('a')
+                c2pLinkOrText(addrTd, c2pExplorerHref(currency_info, 'address', addr))
                     .attr('class', 'hash-link')
-                    .attr('href', currency_info.address_explorer_url_prefix + addr)
-                    .attr('target', '_blank')
                     .attr('title', addr)
                     .text(addr);
                 var role = c2pPayoutRole(addr, null, currency_info);
@@ -8123,8 +8320,8 @@
                         return { x: r.x, y: r.y, w: r.w, h: r.h, addr: d.addr, pct: d.pct, amt: d.amt, doge: d.doge, dogeAddr: d.dogeAddr };
                     });
 
-                var addrPrefix = (typeof currency_info !== 'undefined' && currency_info.address_explorer_url_prefix)
-                    ? currency_info.address_explorer_url_prefix : 'https://blockchair.com/litecoin/address/';
+                // No address explorer published: the cells open nothing.
+                var addrPrefix = (typeof currency_info !== 'undefined' && currency_info.address_explorer_url_prefix) || '';
 
                 rects.forEach(function(r) {
                     var mv = getMinerVersion(r.addr);
@@ -8224,8 +8421,8 @@
                         cell.appendChild(el);
                     }
 
-                    // Click → blockchair
-                    cell.addEventListener('click', function() {
+                    // Click → the coin's address explorer
+                    if (addrPrefix) cell.addEventListener('click', function() {
                         window.open(addrPrefix + r.addr, '_blank');
                     });
                     // Tooltip
@@ -8277,7 +8474,7 @@
                                 '<div style="color:var(--primary);font-weight:700;margin-bottom:4px">' + r.addr + '</div>' +
                                 '<div style="font-weight:600">' + (r.pct*100).toFixed(2) + '% \u2014 ' + r.amt.toFixed(8) + ' ' + _pplnsSym + '</div>' +
                                 dogeLine + hrLine + verLine +
-                                '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view on Blockchair</div>';
+                                (addrPrefix ? '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view in the explorer</div>' : '');
                             tooltip.style.display = 'block';
                             positionTip(ev);
                         });
@@ -8510,7 +8707,7 @@
         var graphLocalDeadData = [];
         var isFullscreen = false;
         var fullscreenChart = null;
-        var seriesVisibility = { good: true, doa: true, blocks: true, workers: false, miners: true, connected: true, lucktrend: true, netdiff: false, local: true, localdoa: false };
+        var seriesVisibility = { good: true, doa: true, blocks: true, workers: false, miners: false, connected: false, lucktrend: true, netdiff: false, local: true, localdoa: false };
         
         function toggleSeries(seriesName, element) {
             seriesVisibility[seriesName] = !seriesVisibility[seriesName];
@@ -11690,6 +11887,96 @@
                     console.error('[c2pool bundled] failed to load bundle', err);
                 });
         }
+    </script>
+    <script>
+        // Layout-only behaviour: tabs, the legend's "More series", node-bar
+        // overflow, the collapsible version panel, and the fold height.
+        (function() {
+            function each(sel, fn, root) { Array.prototype.forEach.call((root || document).querySelectorAll(sel), fn); }
+            // Tabs. A tab button bound to a section follows that section's
+            // own display state, which the page logic sets.
+            each('[data-tabs]', function(box) {
+                function select(name) {
+                    each('.tab-btn', function(b) { b.setAttribute('aria-selected', b.dataset.tab === name ? 'true' : 'false'); }, box);
+                    each('.tab-pane', function(p) { p.classList.toggle('active', p.dataset.pane === name); }, box);
+                }
+                function sync() {
+                    var current = box.querySelector('.tab-btn[aria-selected="true"]');
+                    each('.tab-btn[data-tab-section]', function(b) {
+                        var s = document.getElementById(b.dataset.tabSection);
+                        b.hidden = !s || s.style.display === 'none';
+                    }, box);
+                    if (!current || current.hidden) select(box.querySelector('.tab-btn:not([hidden])').dataset.tab);
+                }
+                box.addEventListener('click', function(ev) {
+                    var b = ev.target.closest ? ev.target.closest('.tab-btn') : null;
+                    if (b && !b.hidden) select(b.dataset.tab);
+                });
+                if (window.MutationObserver) {
+                    each('.tab-btn[data-tab-section]', function(b) {
+                        var s = document.getElementById(b.dataset.tabSection);
+                        if (s) new MutationObserver(sync).observe(s, { attributes: true, attributeFilter: ['style'] });
+                    }, box);
+                }
+                sync();
+            });
+            // Chart legend: secondary series behind a toggle.
+            var moreBtn = document.getElementById('legend-more-btn'), legend = document.getElementById('graph-legend-main');
+            if (moreBtn && legend) moreBtn.addEventListener('click', function() {
+                var open = legend.classList.toggle('more-open');
+                moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+                moreBtn.innerHTML = open ? 'Fewer series &#9652;' : 'More series &#9662;';
+            });
+            // Version panel: header toggles the detail bars.
+            var vs = document.getElementById('version-signaling');
+            if (vs) vs.querySelector('.signaling-header').addEventListener('click', function() { vs.classList.toggle('open'); });
+            // Node bar: a segment taller than two lines gets a "more" button.
+            function markClipped() {
+                each('.node-seg', function(seg) {
+                    if (seg.classList.contains('open')) return;
+                    var body = seg.querySelector('.seg-body');
+                    seg.classList.toggle('is-clipped', !!body && (body.scrollHeight > seg.clientHeight + 2 || body.scrollWidth > body.clientWidth + 2
+                        || Array.prototype.some.call(body.children, function(c) { return c.scrollWidth > c.clientWidth + 2; })));
+                });
+            }
+            document.addEventListener('click', function(ev) {
+                var btn = ev.target.closest ? ev.target.closest('.seg-more') : null;
+                each('.node-seg.open', function(seg) {
+                    if (!btn || btn.parentNode !== seg) { if (!seg.contains(ev.target) || btn) { seg.classList.remove('open'); seg.style.width = ''; seg.style.flex = ''; seg.querySelector('.seg-more').textContent = 'more'; } }
+                });
+                if (btn) {
+                    var seg = btn.parentNode, w = seg.getBoundingClientRect().width;
+                    var open = seg.classList.toggle('open');
+                    seg.style.width = open ? w + 'px' : '';
+                    seg.style.flex = open ? '0 0 auto' : '';
+                    btn.textContent = open ? 'less' : 'more';
+                }
+            });
+            // Fold height = viewport minus everything above it.
+            var fold = document.getElementById('c2p-fold');
+            function fit() {
+                if (fold) document.documentElement.style.setProperty('--chrome-h',
+                    Math.round(fold.getBoundingClientRect().top + window.pageYOffset) + 'px');
+                markClipped();
+            }
+            window.addEventListener('resize', fit);
+            if (window.ResizeObserver) {
+                var ro = new ResizeObserver(fit);
+                each('header, #c2p-alerts', function(el) { ro.observe(el); });
+                each('.node-seg .seg-body', function(el) { ro.observe(el); });
+                // The chart follows its panel when the fold changes height.
+                var graph = document.getElementById('hashrate-graph'), reflowTimer = null;
+                if (graph) new ResizeObserver(function() {
+                    clearTimeout(reflowTimer);
+                    reflowTimer = setTimeout(function() {
+                        try { if (typeof hashrateChart !== 'undefined' && hashrateChart && hashrateChart.reflow) hashrateChart.reflow(); } catch (e) { /* chart not ready */ }
+                    }, 150);
+                }).observe(graph);
+            } else {
+                setInterval(fit, 2000);
+            }
+            fit();
+        })();
     </script>
 </body>
 </html>

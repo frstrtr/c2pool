@@ -307,6 +307,10 @@ public:
     // Honors an operator custom explorer, else the per-coin default; empty when
     // the coin is unknown so callers emit null rather than a wrong-coin link.
     std::string block_explorer_prefix() const;
+    // Block page of the node's bundled explorer (explorer/explorer.py
+    // /block?q=<hash|height>) under the explorer URL, default "/explorer".
+    // "" when the explorer is disabled.
+    std::string own_explorer_block_prefix() const;
 
     // THE checkpoint endpoints
     nlohmann::json rest_checkpoint();    // latest verified checkpoint
@@ -1901,7 +1905,8 @@ public:
     /// peer's share relayed as it is found), else 0 -- a block learned long
     /// after it was found (the startup scan of the share chain) is not
     /// measured at today's rate. What a merged block learned from a peer is
-    /// stored with (DiscoveredMergedBlock::pool_hashrate).
+    /// stored with (DiscoveredMergedBlock::pool_hashrate), and what
+    /// record_found_block stores for a row recorded with pool_hashrate 0.
     /// KNOWN LIMIT: on a FRESH node's first share-chain sync a block whose
     /// share is under kLiveRateAtFindMaxLag old gets the estimator's reading
     /// over a chain still filling its lookbehind; nothing checks it when it
