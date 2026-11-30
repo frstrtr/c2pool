@@ -523,7 +523,7 @@ int run_coin_peer_pool_p2p_kat()
                   && has(src, "ph.dial_failed  = [mgr](const std::string& k) { mgr->notify_dial_failed(k); };"),
               "[F] the pool reports to the peer manager");
         // Headers, caught-up, events.
-        CHECK(has(src, "ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };"),
+        CHECK(has(src, "ph.caught_up = [hdr_caught_up]() { return hdr_caught_up->load(); };"),
               "[F] the pool reads the caught-up flag");
         const auto empty = src.find("ph.on_empty_headers = [hdr_caught_up]");
         CHECK(near_after(src, empty, "*hdr_caught_up = true;", 400),

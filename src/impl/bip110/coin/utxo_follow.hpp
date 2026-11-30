@@ -48,6 +48,12 @@
 //         before its parent, at most kCoinPoolMaxBodyGap of them; kInFlight
 //         leaves room for the tip's).
 //     A block is fetched again only after kRefetchSec.
+//   - Headers below the view: while the header chain does not hold the
+//     view's best and its tip is below the view's height (the headers are
+//     still syncing, e.g. after the header store was cleared), the view is
+//     neither rolled back nor re-anchored: it waits, and following resumes
+//     once the chain reaches the view's best. headers_reached_view() is the
+//     work gate's term for it.
 //   - fresh(): the serve gate's view term: the view's best is on the active
 //     chain and at most kServeMaxLag blocks below the tip. kServeMaxLag is 0:
 //     until the tip block's body is connected the mempool still holds the
@@ -213,6 +219,8 @@ public:
         const auto [best, height] = view();
         if (best.IsNull() || on_active(best, height))
             return TipChange::None;
+        if (headers_below_view(best, height))
+            return TipChange::None;   // wait for the headers to reach the view
         if (m_host.rollback && m_host.rollback()) {
             connect_kept();
             return TipChange::RolledBack;
@@ -270,6 +278,10 @@ public:
             return out;
         }
         if (!on_active(best, height)) {
+            if (headers_below_view(best, height)) {
+                reset_stuck();
+                return out;   // wait for the headers to reach the view
+            }
             if (m_host.rollback && m_host.rollback()) {
                 out.step = Step::Rollback;
                 connect_kept();
@@ -320,6 +332,15 @@ public:
                                [this](uint32_t h) { return active_at(h); }, kServeMaxLag);
     }
 
+    /// The work gate's view term (any thread, like fresh()): the header chain
+    /// has reached the view -- an empty view, or a tip at or above the view's
+    /// height. While it is false the headers are behind the view (syncing).
+    bool headers_reached_view() const
+    {
+        const auto [best, height] = view();
+        return best.IsNull() || tip() >= height;
+    }
+
     size_t kept() const { return m_kept.size(); }
     bool keeps(const uint256& id) const { return m_kept.holds(id); }
     /// No connect until a re-anchor (a rollback failed).
@@ -350,6 +371,26 @@ private:
     std::optional<uint256> active_at(uint32_t h) const
     {
         return m_host.active_at ? m_host.active_at(h) : std::nullopt;
+    }
+
+    /// The headers are below the view: the chain does not hold the view's
+    /// best and its tip is below the view's height. A view whose best the
+    /// chain holds off its active branch, or whose height the tip has
+    /// reached on another block, is a reorg (rolled back as before).
+    bool headers_below_view(const uint256& best, uint32_t height)
+    {
+        const bool unknown = !m_host.height_of || !m_host.height_of(best).has_value();
+        const uint32_t t = tip();
+        if (!unknown || t >= height) {
+            m_waiting_logged = false;
+            return false;
+        }
+        if (!m_waiting_logged) {
+            m_waiting_logged = true;
+            LOG_INFO << "[EMB-BIP110] UTXO view at h=" << height << " waits for the header chain (at h="
+                     << t << ") to reach it: no rollback, no re-anchor meanwhile";
+        }
+        return true;
     }
 
     bool on_active(const uint256& best, uint32_t height) const
@@ -486,6 +527,7 @@ private:
     std::map<uint256, Clock::time_point> m_asked;
     Clock::time_point                    m_last_reanchor_fail{};
     bool                                 m_suspended{false};
+    bool                                 m_waiting_logged{false};
     uint256                              m_stuck_best;
     Clock::time_point                    m_stuck_since{};
 };

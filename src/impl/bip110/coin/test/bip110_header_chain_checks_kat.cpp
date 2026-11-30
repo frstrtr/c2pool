@@ -439,6 +439,20 @@ void root_with_its_header_is_rule_checked()
     CHECK(chain.add_header(b.extend(t4)), "[I] ... with the right nBits it is admitted");
 }
 
+void pinned_header_must_hash_to_its_checkpoint()
+{
+    // A checkpoint header that does not hash to the pinned hash is not
+    // adopted: the root is a placeholder (its readers accepted, as before).
+    const uint32_t t0 = 1700000000;
+    auto p = easy_params(4);
+    p.fast_start_checkpoint->header = make_header(uint256(), t0, kStartBits);   // pinned hash: root_hash()
+    HeaderChain chain(p);
+    chain.init();
+    CHECK(chain.tip() && chain.tip()->block_hash == root_hash() && chain.tip()->header.m_bits == 0,
+          "[I] a pinned header that does not hash to the checkpoint is not adopted");
+    CHECK(chain.add_header(make_header(root_hash(), t0, kEasyBits)), "[I] ... the root stays a placeholder");
+}
+
 void checkpoint_height_requires_its_block()
 {
     const uint32_t t0 = 1700000000;
@@ -523,6 +537,7 @@ int run_header_chain_checks_kat()
     v2_header_is_proof_checked_on_blake2b();
     checkpoint_roots_carry_their_headers();
     root_with_its_header_is_rule_checked();
+    pinned_header_must_hash_to_its_checkpoint();
     checkpoint_height_requires_its_block();
     store_rules_and_root_upgrade();
     return g_fail;

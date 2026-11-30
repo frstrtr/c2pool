@@ -242,6 +242,11 @@ public:
     void set_mempool(bip110::coin::Mempool* mp, bool serve, std::function<bool()> ready_fn)
     { mempool_ = mp; serve_txs_ = serve; utxo_ready_fn_ = std::move(ready_fn); }
 
+    // No work (next_work: not ok, so no job) while this returns false: the
+    // header chain is still syncing (main_bip110: header sync not caught up,
+    // or the header tip below the UTXO view's height). Unset: always ready.
+    void set_header_sync_gate(std::function<bool()> ready) { header_sync_gate_ = std::move(ready); }
+
     // Lock-safe copy of the per-connection worker registry for the shared
     // dashboard (set_stratum_workers_fn / set_stratum_hashrate_fn on the web
     // MiningInterface). The stratum sessions register/update here (workers_) but
@@ -301,6 +306,8 @@ private:
     bip110::coin::Mempool*       mempool_{nullptr};
     bool                         serve_txs_{false};
     std::function<bool()>        utxo_ready_fn_;
+    std::function<bool()>        header_sync_gate_;
+    mutable std::atomic<bool>    header_sync_gated_{false};   // the last next_work's gate state (logged on change)
 
     mutable std::mutex           workers_mutex_;
     std::map<std::string, core::stratum::WorkerInfo> workers_;

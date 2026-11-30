@@ -1095,9 +1095,11 @@ private:
     /// it (get_next_work_required asks heights that never increase: the
     /// retarget window's first block once, or the min-difficulty run
     /// downward, so a whole validation walks each parent at most once).
-    /// Remembers whether a walk stopped at a checkpoint root (an entry stored
-    /// without a parent above the height asked, or a seeded root asked for
-    /// itself) or at a parent that is not stored.
+    /// Remembers whether a walk stopped at a placeholder checkpoint root (an
+    /// entry stored with a null parent above the height asked, or a seeded
+    /// root asked for itself) or at a parent that is not stored. A root
+    /// stored with its header is read like any header; its parent is not
+    /// stored, so a walk below it stops as missing.
     class BranchWalker {
     public:
         BranchWalker(const HeaderChain& chain, IndexEntry from) : m_chain(chain), m_cur(std::move(from)) {}
@@ -1106,9 +1108,11 @@ private:
                 return std::nullopt;   // above the walk (never asked by the rule)
             while (m_cur.height > h) {
                 if (m_cur.header.m_previous_block.IsNull()) {
-                    // A stored entry with no parent above height h: only a
-                    // seeded checkpoint root (add_header_internal stores a
-                    // header only on a stored parent, or the genesis at 0).
+                    // A stored entry with a null parent above height h: only a
+                    // placeholder checkpoint root (add_header_internal stores a
+                    // header only on a stored parent, and init / set_dynamic_
+                    // checkpoint store roots; a root with its header carries
+                    // its real parent and is walked past as missing).
                     m_reached_root = true;
                     return std::nullopt;
                 }

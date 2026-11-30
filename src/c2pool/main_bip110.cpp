@@ -1014,7 +1014,15 @@ int run_embedded(bool coin_p2p_discover,
         return bip110::coin::block_hash(hdr);
     };
 
-    auto hdr_caught_up = std::make_shared<bool>(false);
+    // Header sync caught up: the last headers batch was short (the peer had
+    // no more). Read by the work gate from the stratum side, so atomic.
+    auto hdr_caught_up = std::make_shared<std::atomic<bool>>(false);
+    // No work until the header chain is synced: caught up, and its tip at or
+    // above the UTXO view's height (after the header store was cleared the
+    // headers resync from the root, and a job on that stale tip is not work).
+    work_source->set_header_sync_gate([hdr_caught_up, &utxo_follower]() {
+        return hdr_caught_up->load() && (!utxo_follower || utxo_follower->headers_reached_view());
+    });
 
     // ── M3 UTXO maintenance: connect every full block into the own-UTXO view ──
     // The p2p_node auto-requests every inv'd block via getdata(MSG_WITNESS_BLOCK),
@@ -1497,7 +1505,7 @@ int run_embedded(bool coin_p2p_discover,
             auto tip = header_chain.tip();
             return tip ? tip->block_hash : uint256();
         };
-        ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };
+        ph.caught_up = [hdr_caught_up]() { return hdr_caught_up->load(); };
         ph.on_empty_headers = [hdr_caught_up]() {
             if (!*hdr_caught_up)
                 LOG_INFO << "[EMB-BIP110] Header sync caught up (a fork peer has no headers"
