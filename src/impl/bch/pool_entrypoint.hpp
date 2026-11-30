@@ -143,7 +143,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // network-standalone coin-peer discovery arm on the
                              // embedded daemon (independent of any explicit
                              // --peer). Reward-safe (peer discovery + usage only).
-                             bool coin_p2p_discover = false)
+                             bool coin_p2p_discover = false,
+                             // --abla-backfill-kbps: byte cap of the ABLA body
+                             // catch-up between the anchor and the tip (0 = off).
+                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -153,7 +156,23 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     const uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
     // 1+2: embedded daemon up first -- it owns the work source + RPC fallback
     // the pool node consumes, and is the broadcast sink the node wires into.
-    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest);
+    // The embedded chain state lives beside this network's sharechain store:
+    // <data-dir>/bitcoincash[_testnet|_testnet4|_regtest]/embedded_headers and
+    // abla_cursor.json, so a restart resumes instead of syncing again.
+    const std::string chain_state_dir = (core::filesystem::config_path()
+        / (is_regtest ? "bitcoincash_regtest"
+           : config.coin()->m_testnet4 ? "bitcoincash_testnet4"
+           : config.coin()->m_testnet  ? "bitcoincash_testnet"
+                                       : "bitcoincash")).string();
+    {
+        std::error_code mkdir_ec;
+        std::filesystem::create_directories(chain_state_dir, mkdir_ec);   // best effort
+    }
+    LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
+             << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
+             << (abla_backfill_kbps ? "" : ", off") << ")";
+    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest, chain_state_dir);
+    daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
     daemon.run();
