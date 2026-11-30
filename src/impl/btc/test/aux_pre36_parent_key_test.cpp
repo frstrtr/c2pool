@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -894,4 +895,43 @@ TEST(AuxPre36ParentKey, MintVersionFlipMarksTheSplitDirty)
     EXPECT_EQ(flips, 1) << "a warm-up call stores nothing";
     r->set_on_mint_version_changed(nullptr);
     EXPECT_EQ(r->mint_version_peek(), 35);
+}
+
+TEST(AuxPre36ParentKey, WiredProviderRetriesABusyTracker)
+{
+    // main_btc's wiring (btc::wire_nmc_merged_payouts): a rebuild that finds
+    // the tracker busy leaves the split dirty, so the next poll retries.
+    FakeNode busy{nullptr, hx(1)};
+    FakeWorkSource ws;
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    ASSERT_TRUE(btc::wire_nmc_merged_payouts(&mm, &busy, [] { return int64_t(35); },
+                                             std::make_shared<const c2pool::merged::AuxP2shSplit>(), &ws));
+    auto b = std::make_unique<FixedNmcBackend>();
+    auto cfg = b->cfg;
+    mm.add_chain(cfg, std::move(b));
+    mm.refresh_aux_work();   // rebuilds: clears the mark, the busy provider sets it again
+    EXPECT_TRUE(mm.is_pplns_dirty());
+}
+
+TEST(AuxPre36ParentKey, NmcResplitBoundWithoutTheDashboard)
+{
+    // main_btc binds the NMC re-split to the node's best-share hook with the
+    // merged-mining wiring, before (and whatever) the --http block, which
+    // rebinds it chained to the dashboard refresh.
+#ifndef BTC_MAIN_SRC
+    GTEST_SKIP() << "BTC_MAIN_SRC not defined";
+#else
+    std::ifstream f(BTC_MAIN_SRC, std::ios::binary);
+    const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(src.empty());
+    const auto wire = src.find("btc::wire_nmc_merged_payouts(");
+    const auto headless = src.find("p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));");
+    const auto http = src.find("if (http_port != 0) {");
+    ASSERT_NE(wire, std::string::npos);
+    ASSERT_NE(headless, std::string::npos) << "the re-split is bound without the dashboard";
+    ASSERT_NE(http, std::string::npos);
+    EXPECT_LT(wire, headless) << "with the merged-mining wiring";
+    EXPECT_LT(headless, http) << "before the --http block";
+#endif
 }

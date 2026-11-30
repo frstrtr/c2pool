@@ -122,11 +122,12 @@ public:
         return v;
     }
 
-    /// Called (under the ratchet's lock, on the minting thread) when the
-    /// version stored for mint_version_peek changes: main_btc marks the NMC
-    /// payouts dirty, so a flip reaches the NMC split at the next
-    /// merged-mining poll, not at the next best-share change. Must not call
-    /// back into the ratchet.
+    /// Called when the version stored for mint_version_peek changes, under
+    /// the ratchet's lock, on the thread of whichever get_share_version call
+    /// stored it (a job build, the mint, or a dashboard read): main_btc marks
+    /// the NMC payouts dirty (a relaxed atomic store), so a flip reaches the
+    /// NMC split at the next merged-mining poll, not at the next best-share
+    /// change. Must not call back into the ratchet.
     void set_on_mint_version_changed(std::function<void()> fn)
     {
         std::lock_guard<std::mutex> lk(mu_);

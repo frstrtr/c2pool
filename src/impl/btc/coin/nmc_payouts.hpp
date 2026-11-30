@@ -150,21 +150,21 @@ make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
     };
 }
 
-// main_btc's best-share hook with the NMC re-split: `on_best` (the node's
-// tip-driven caches) first, then the NMC payouts marked dirty, so the
-// manager's next poll (1 s) rebuilds the NMC block at the new best share.
-// Without it the NMC coinbase kept the split of the last NMC tip (about ten
-// minutes) or of the wiring's one mark. A null manager (no --merged) adds
-// nothing.
+// main_btc's best-share hook with the NMC re-split: the NMC payouts marked
+// dirty first (as the DGB lane's also_on_best), so the manager's next poll
+// (1 s) rebuilds the NMC block at the new best share, then `on_best` (the
+// node's tip-driven dashboard caches; empty without --http). Without it the
+// NMC coinbase kept the split of the last NMC tip (about ten minutes) or of
+// the wiring's one mark. A null manager (no --merged) adds nothing.
 inline std::function<void()> with_nmc_resplit(std::function<void()> on_best,
                                               c2pool::merged::MergedMiningManager* mm)
 {
     if (!mm)
         return on_best;
     return [on_best = std::move(on_best), mm]() {
+        mm->mark_pplns_dirty();
         if (on_best)
             on_best();
-        mm->mark_pplns_dirty();
     };
 }
 
