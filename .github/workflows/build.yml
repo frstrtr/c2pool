@@ -40,7 +40,11 @@ jobs:
   # ------------------------------------------------------------------------
   changes:
     name: PR path filter
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: a source scan with no build, no LAN data
+    # and no self-hosted tool. It is a required context and the needs: of
+    # linux-asan, web-static and qt-webengine, so it must not queue behind
+    # the self-hosted build pool.
+    runs-on: ubuntu-24.04
     outputs:
       web: ${{ steps.filter.outputs.web }}
       qt: ${{ steps.filter.outputs.qt }}
@@ -73,7 +77,9 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   test-allowlist-guard:
     name: Test allowlist drift-guard
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: stdlib python3 over the tree, no build.
+    # Required context; it must not queue behind the self-hosted build pool.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Check coin test targets vs build.yml --target allowlist
@@ -1697,9 +1703,11 @@ jobs:
     name: Web-static verify
     needs: changes
     if: ${{ needs.changes.outputs.web == 'true' || github.event_name != 'pull_request' }}
-    # Route to self-hosted for trusted events; fork PRs fall back to
-    # GitHub-hosted ubuntu-24.04 (never run untrusted fork code self-hosted).
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: Node typecheck/build/unit tests and the
+    # headless-Chrome pixel diff of two render paths against a local mock
+    # server. No C++ build, no Conan, no LAN data. The github-hosted branches
+    # of the steps below (apt Chrome, actions/cache npm) apply.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web-static/sharechain-explorer
