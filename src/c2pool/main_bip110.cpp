@@ -125,7 +125,8 @@ void print_banner(const char* argv0)
         "  --run                embedded daemonless SPV header-follower\n"
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
-        "  --fork-checkpoint    seed the Knots 961640 checkpoint for a fast proof\n"
+        "  --fork-checkpoint    root the chain at 961632 (with its header) and require the\n"
+        "                       Knots 961640 checkpoint, for a fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
         "                       \"/\", JSON /node_info for health probes)\n"
         "  --analytics-id ID    Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
@@ -262,16 +263,16 @@ int run_embedded(bool coin_p2p_discover,
 
     auto chain_params = bip110::coin::BTCChainParams::mainnet();
     if (fork_checkpoint) {
-        // Seed the Knots consensus checkpoint at the first BLAKE2b block so the
-        // node follows the fork from 961640 without a full genesis IBD. All
-        // pre-fork (SHA256d) history is implicitly trusted; the fork gate then
-        // requires every subsequent header to be v2 BLAKE2b.
-        bip110::coin::BTCChainParams::Checkpoint cp;
-        cp.height = bip110::BLAKE2B_HEIGHT;  // 961640
-        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-        chain_params.fast_start_checkpoint = cp;
-        LOG_INFO << "[EMB-BIP110] fork checkpoint seeded: height=" << cp.height
-                 << " hash=" << cp.hash.GetHex();
+        // Follow the fork without a full genesis IBD (BTCChainParams::
+        // use_fork_checkpoint): rooted at 961632 with its header, the Knots
+        // checkpoint 961640 required; a store kept under another root is
+        // cleared once and syncs again.
+        bip110::coin::BTCChainParams::use_fork_checkpoint(chain_params);
+        const auto& cp = *chain_params.fast_start_checkpoint;
+        LOG_INFO << "[EMB-BIP110] fork checkpoint: root height=" << cp.height
+                 << " hash=" << cp.hash.GetHex() << " (with its header); required "
+                 << chain_params.checkpoints.front().first << "="
+                 << chain_params.checkpoints.front().second.GetHex();
     }
 
     const std::string db_path = std::string(getenv("HOME") ? getenv("HOME") : ".")
