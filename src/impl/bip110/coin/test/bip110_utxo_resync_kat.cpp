@@ -18,7 +18,16 @@
 //       main_bip110's rollback (reorg_disconnect_or_discard) and re-anchor
 //       (UTXOViewCache::reanchor): while the headers resync from below the
 //       view, the records stay as they were; once the headers pass the view
-//       it follows again.
+//       it follows again;
+//   [F] header sync: only a full batch that extended the chain to its last
+//       header keeps it catching up (main_bip110 reads the chain after the
+//       batch); a full batch that added nothing leaves the work gate open;
+//   [G] caught up and still below the view: the wait ends after
+//       kBelowViewWaitSec (the reorg path), not before;
+//   [H] a best the chain holds off its active branch, with the tip below the
+//       view: a reorg, rolled back (not a wait);
+//   [I] the boundary: a tip exactly at the view's height with another block
+//       there is a reorg; with the view's best there, the view is on the chain.
 // Rides bip110_explorer_getblock_kat.
 
 #include <impl/bip110/coin/block.hpp>
@@ -35,6 +44,7 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -73,8 +83,10 @@ struct Rig {
     uint64_t coins{1000};            // what a re-anchor would wipe
     uint32_t tip{0};
     std::map<uint32_t, uint256> active;   // the header chain's active blocks by height
+    std::map<uint256, uint32_t> held;     // blocks the chain holds off its active branch
     int rollbacks{0}, reanchors{0};
     size_t fetched{0};
+    UtxoFollowHost::Clock::time_point clock{UtxoFollowHost::Clock::time_point{} + std::chrono::hours(1)};
 
     UtxoFollowHost host()
     {
@@ -89,8 +101,11 @@ struct Rig {
         h.height_of = [this](const uint256& hash) -> std::optional<uint32_t> {
             for (const auto& [height, hh] : active)
                 if (hh == hash) return height;
+            auto it = held.find(hash);
+            if (it != held.end()) return it->second;
             return std::nullopt;
         };
+        h.now = [this]() { return clock; };
         h.connect = [](const BlockType&, uint32_t) { return false; };
         h.rollback = [this]() { ++rollbacks; return false; };
         h.reanchor = [this]() { ++reanchors; coins = 0; view_best.SetNull(); view_height = 0; return true; };
@@ -342,6 +357,55 @@ int run_utxo_resync_kat()
         CHECK(r.rollbacks == 1, "[C] the view's best is off a chain that reached its height: rolled back");
     }
     real_view_kept_while_the_headers_resync();
+    {
+        CHECK(!header_batch_more_follow(2000, /*chain_holds_last=*/false),
+              "[F] a full batch that added nothing: not catching up again");
+        CHECK(header_batch_more_follow(2000, true), "[F] a full batch that extended the chain: more follow");
+        CHECK(!header_batch_more_follow(1999, true), "[F] a short batch: caught up");
+    }
+    {
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        UtxoFollower f(r.host());
+        r.headers_to(990);   // header sync caught up, below the view
+        const auto t0 = r.clock;
+        bool waited = true;
+        for (int m : {0, 10, 29}) {
+            r.clock = t0 + std::chrono::minutes(m);
+            waited &= f.on_tick(/*header_sync_caught_up=*/true).step == UtxoFollower::Step::None;
+        }
+        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0, "[G] caught up below the view: waits for 29 min");
+        r.clock = t0 + std::chrono::seconds(UtxoFollower::kBelowViewWaitSec + 1);
+        f.on_tick(true);
+        CHECK(r.rollbacks == 1 && r.reanchors == 1, "[G] ... then the reorg path (rollback, re-anchor)");
+    }
+    {
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        UtxoFollower f(r.host());
+        r.headers_to(990, /*branch=*/7);
+        r.held[id(1000)] = 1000;   // the chain holds the view's best, off its active branch
+        f.on_tip_changed();
+        CHECK(r.rollbacks == 1, "[H] a best held off the active branch, tip below the view: rolled back");
+    }
+    {
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        UtxoFollower f(r.host());
+        r.headers_to(1000, /*branch=*/7);   // the tip exactly at the view's height, another block there
+        f.on_tip_changed();
+        CHECK(r.rollbacks == 1, "[I] a tip at the view's height with another block there: a reorg");
+        Rig q;
+        q.view_best = id(1000);
+        q.view_height = 1000;
+        UtxoFollower g(q.host());
+        q.headers_to(1000);
+        CHECK(g.on_tip_changed() == UtxoFollower::TipChange::None && q.rollbacks == 0 && g.headers_reached_view(),
+              "[I] a tip at the view's height holding the view's best: on the chain");
+    }
 #ifdef BIP110_MAIN_SRC
     {
         const std::string main_src = read_file(BIP110_MAIN_SRC);
@@ -349,6 +413,9 @@ int run_utxo_resync_kat()
                   && main_src.find("return hdr_caught_up->load() && (!utxo_follower || utxo_follower->headers_reached_view());")
                          != std::string::npos,
               "[D] main_bip110 gates work on header sync and headers_reached_view()");
+        CHECK(main_src.find("if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash)))")
+                  != std::string::npos,
+              "[F] main_bip110 keeps catching up only after a full batch that extended the chain");
     }
 #endif
 #ifdef BIP110_WORK_SOURCE_SRC

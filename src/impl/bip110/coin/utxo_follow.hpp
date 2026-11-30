@@ -53,7 +53,12 @@
 //     still syncing, e.g. after the header store was cleared), the view is
 //     neither rolled back nor re-anchored: it waits, and following resumes
 //     once the chain reaches the view's best. headers_reached_view() is the
-//     work gate's term for it.
+//     work gate's term for it. Once header sync reports caught up, the wait
+//     is bounded: below the view for kBelowViewWaitSec of catch-up rounds
+//     (a WARNING every kBelowViewLogSec meanwhile), the view takes the reorg
+//     path (an ERROR, the rollback, else the re-anchor). header_batch_more_follow
+//     is main's header-sync term: only a full batch that extended the chain
+//     to its last header keeps the sync catching up.
 //   - fresh(): the serve gate's view term: the view's best is on the active
 //     chain and at most kServeMaxLag blocks below the tip. kServeMaxLag is 0:
 //     until the tip block's body is connected the mempool still holds the
@@ -139,6 +144,15 @@ inline bool utxo_view_fresh(const uint256& view_best, uint32_t view_height, uint
     return at && *at == view_best;
 }
 
+/// After a 'headers' batch of `batch_size` headers: whether header sync is
+/// still catching up (more headers follow). Only a full batch (2000) whose
+/// last header the chain now holds -- the batch extended it -- says so; a full
+/// batch that added nothing leaves the caught-up state as it was.
+inline bool header_batch_more_follow(size_t batch_size, bool chain_holds_last)
+{
+    return batch_size >= 2000 && chain_holds_last;
+}
+
 /// What the follower needs from main_bip110.cpp.
 struct UtxoFollowHost {
     using Clock = std::chrono::steady_clock;
@@ -180,6 +194,8 @@ public:
     static constexpr int64_t  kRefetchSec       = 30;
     static constexpr int64_t  kReanchorRetrySec = 60;
     static constexpr int64_t  kStuckReanchorSec = 20 * 60;
+    static constexpr int64_t  kBelowViewWaitSec = 30 * 60;
+    static constexpr int64_t  kBelowViewLogSec  = 5 * 60;
 
     enum class Step { None, Anchor, Fetch, Rollback, Reanchor, ReanchorFailed };
     struct CatchUp {
@@ -280,7 +296,25 @@ public:
         if (!on_active(best, height)) {
             if (headers_below_view(best, height)) {
                 reset_stuck();
-                return out;   // wait for the headers to reach the view
+                // Header sync is caught up and the chain is still below the
+                // view: wait, but not forever.
+                const auto t = now();
+                if (m_below_since == Clock::time_point{}) {
+                    m_below_since = t;
+                    m_below_logged = t;
+                }
+                const int64_t waited = secs(t - m_below_since);
+                if (waited < kBelowViewWaitSec) {
+                    if (secs(t - m_below_logged) >= kBelowViewLogSec) {
+                        m_below_logged = t;
+                        LOG_WARNING << "[EMB-BIP110] UTXO view at h=" << height << " still waits: header sync is"
+                                    << " caught up at h=" << tip() << ", below it, for " << waited << "s";
+                    }
+                    return out;   // wait for the headers to reach the view
+                }
+                LOG_ERROR << "[EMB-BIP110] UTXO view at h=" << height << ": header sync caught up at h=" << tip()
+                          << " and still below it after " << waited << "s; the view takes the reorg path";
+                m_below_since = Clock::time_point{};
             }
             if (m_host.rollback && m_host.rollback()) {
                 out.step = Step::Rollback;
@@ -382,7 +416,8 @@ private:
         const bool unknown = !m_host.height_of || !m_host.height_of(best).has_value();
         const uint32_t t = tip();
         if (!unknown || t >= height) {
-            m_waiting_logged = false;
+            m_waiting_logged = false;   // a later wait logs again
+            m_below_since = Clock::time_point{};
             return false;
         }
         if (!m_waiting_logged) {
@@ -528,6 +563,8 @@ private:
     Clock::time_point                    m_last_reanchor_fail{};
     bool                                 m_suspended{false};
     bool                                 m_waiting_logged{false};
+    Clock::time_point                    m_below_since{};    // caught up and still below the view since
+    Clock::time_point                    m_below_logged{};
     uint256                              m_stuck_best;
     Clock::time_point                    m_stuck_since{};
 };
