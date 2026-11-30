@@ -34,7 +34,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # at m_max_known_txs over N shares via the clean_tracker IO-phase evictor,
     # plus a node.cpp source guard (reads DGB_NODE_SRC) that the live call
     # exists. RED on the pre-fix tree. Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp)
+    #
+    # listen_port_guard_test.cpp (#925 part b): builds a REAL dgb::Node, puts it
+    # through the real core::Server::listen() bind-failure path, and drives the
+    # real NodeImpl::handle_version: a failed bind must not drop the handshake and
+    # must send no addrme (canonical p2p.py:113). Same folding rule.
+    # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
+    # against the direct computation (forests, the chain_len cap, the job
+    # producer's sessions, threads). Same folding rule.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -354,7 +362,8 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_share_info_test.cpp oracle_vectors_test.cpp start_difficulty_test.cpp
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
-                   header_link_test.cpp dashboard_sharechain_test.cpp)
+                   header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
+                   gbt_poller_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

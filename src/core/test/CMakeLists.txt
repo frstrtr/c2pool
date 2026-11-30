@@ -262,6 +262,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # one; the outside operator's re-import fills once, a third changes
     # nothing. Only API that predates the change, so it builds (and fails)
     # against the earlier code. Same fold-into-core_test reasoning.
+    # local_stats_pool_site_fields_test.cpp: the /local_stats fields pool
+    # listing monitors read from p2pool forks (network_height, payment_scheme,
+    # last_block_found, miner_count, min_payout_threshold), additive only.
+    # FOLDED into the EXISTING core_test target.
+    #
     # pool_luck_test.cpp, web_server_luck_test.cpp, web_server_luck_inputs_test.cpp:
     # pool luck as effort (core/pool_luck.hpp). The first pins the model on
     # hand-computed fixtures (integrated effort over a piecewise-constant
@@ -394,6 +399,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_local_only_test.cpp
         web_server_local_share_hash_rates_test.cpp
         web_server_luck_inputs_test.cpp
+        local_stats_pool_site_fields_test.cpp
         web_server_luck_test.cpp
         web_server_merged_drop_test.cpp
         web_server_merged_payout_source_test.cpp
