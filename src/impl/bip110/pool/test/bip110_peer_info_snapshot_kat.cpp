@@ -46,6 +46,11 @@
 //       once and never again, and bans no host; (s2) the same with the address
 //       configured as a name (localhost:port). (m1c) a newcomer with the token
 //       against a tokenless live link is dropped. (a2b) a port-0 addrme is ignored.
+//   (n1) a bootstrap given as a NAME (localhost:port), linked: over 5 dial
+//       cycles it is dialed once, the same live connection throughout; (n3)
+//       when that link drops, the name is redialed exactly once. (n2) a name
+//       that leads to an endpoint already linked by its IP: dialed once, the
+//       new connection closed, the live one kept, and not dialed again.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -239,6 +244,26 @@ struct LinkNode : public bip110::pool::Node
         return it->second->m_listen_addr->to_string();
     }
     // Make the connection carrying `nonce` look quiet for `s`.
+    // The connection objects we hold, by endpoint.
+    std::map<NetService, const void*> conns() const
+    {
+        std::map<NetService, const void*> out;
+        for (const auto& [a, p] : this->m_connections) out[a] = p.get();
+        return out;
+    }
+    // The connection object held at `a` (nullptr: none).
+    const void* conn_at(const NetService& a) const
+    {
+        auto it = this->m_connections.find(a);
+        return it == this->m_connections.end() ? nullptr : it->second.get();
+    }
+    // Close every connection we hold (the link drops).
+    void drop_all()
+    {
+        std::vector<NetService> all;
+        for (const auto& [a, p] : this->m_connections) all.push_back(a);
+        for (const auto& a : all) this->close_connection(a);
+    }
     void quiet_for(uint64_t nonce, std::chrono::seconds s)
     {
         auto it = this->m_peers.find(nonce);
@@ -1006,6 +1031,136 @@ int main()
         nioc.stop();
         io.join();
     }
+
+    // (n1)/(n3) A bootstrap given as a NAME: A dials B as localhost:<pB> and
+    //      wants 2 outbound links (the default beacon list wants 4), so its
+    //      dial loop keeps running while linked. The link is held under the
+    //      endpoint the name resolved to, so only the dial target shows the
+    //      name is linked. Then the link drops: one redial.
+    std::string n_endpoint_ip;   // the address localhost resolves to here (n2 reuses it)
+    {
+        const uint16_t pA = free_port(), pB = free_port();
+        const auto dirA = tmp / "node_na", dirB = tmp / "node_nb";
+        std::filesystem::create_directories(dirA, ec);
+        std::filesystem::create_directories(dirB, ec);
+        boost::asio::io_context nioc;
+        auto work = boost::asio::make_work_guard(nioc);
+        core::filesystem::set_data_dir(dirA);
+        Config cfgA;
+        const NetService name("localhost", pB);
+        cfgA.m_pool.m_bootstrap_addrs = {name};
+        auto A = std::make_shared<LinkNode>(&nioc, &cfgA);
+        core::filesystem::set_data_dir(dirB);
+        Config cfgB;
+        auto B = std::make_shared<LinkNode>(&nioc, &cfgB);
+        A->set_lifetime(A);
+        A->set_target_outbound_peers(2);
+        A->set_seed_escalation_enabled(false);
+        A->set_connect_interval(1);
+        B->set_lifetime(B);
+        B->set_target_outbound_peers(0);              // B never dials
+        B->set_seed_escalation_enabled(false);
+        // IPv4 listeners: the name lands on 127.0.0.1 (a ::1 try is refused),
+        // so B has one address here (a dual-stack B is also reached as ::1, a
+        // second address A dials as another node and drops as a duplicate).
+        A->core::Server::listen(pA, core::ListenFamily::V4);
+        B->core::Server::listen(pB, core::ListenFamily::V4);
+        std::thread io([&] { nioc.run(); });
+        on_io(nioc, [&] { A->start_outbound_connections(); B->start_outbound_connections(); return 0; });
+
+        auto linked = [&] { return on_io(nioc, [&] { return A->links().size() == 1 ? A->conns() : decltype(A->conns()){}; }); };
+        std::map<NetService, const void*> first;
+        for (int i = 0; i < 30 && first.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            first = linked();
+        }
+        expect_true("[n1] A links to B through the name", first.size() == 1);
+        if (first.size() == 1)
+            n_endpoint_ip = first.begin()->first.address();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));   // 5 dial cycles
+        const int d1 = on_io(nioc, [&] { return A->dials_to(name); });
+        // The connection held at the endpoint the name resolved to (another
+        // address of B, if A learns one, is dialed and dropped as a duplicate
+        // under its own key: not this one).
+        const void* held_after = first.empty() ? nullptr
+            : on_io(nioc, [&] { return A->conn_at(first.begin()->first); });
+        const auto nlinks1 = on_io(nioc, [&] { return A->links().size(); });
+        std::printf("  [info] (n1) dials of %s over 5 cycles while linked: %d; held %s\n",
+                    name.to_string().c_str(), d1, first.empty() ? "-" : first.begin()->first.to_string().c_str());
+        expect_true("[n1] the name is dialed once while linked", d1 == 1);
+        expect_true("[n1] the same live connection throughout (one link)",
+                    !first.empty() && held_after == first.begin()->second && nlinks1 == 1);
+
+        // (n3) The link drops (B closes it): A redials the name exactly once.
+        on_io(nioc, [&] { B->drop_all(); return 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        const int d3 = on_io(nioc, [&] { return A->dials_to(name); });
+        const auto relinked = on_io(nioc, [&] { return A->links().size(); });
+        std::printf("  [info] (n3) dials of the name after the drop: %d; links: %zu\n", d3 - d1, relinked);
+        expect_true("[n3] after the link drops the name is redialed exactly once", d3 - d1 == 1);
+        expect_true("[n3] and the link is back", relinked == 1);
+        on_io(nioc, [&] { A->shutdown(); B->shutdown(); return 0; });
+        nioc.stop();
+        io.join();
+    }
+
+    // (n2) A name that leads to an endpoint already linked by its IP: A links
+    //      to B by IP, then learns the name. The name's one dial lands on the
+    //      held endpoint: the new connection is closed, the live one kept, and
+    //      the name is remembered on it, so it is not dialed again.
+    if (!n_endpoint_ip.empty())
+    {
+        const uint16_t pA = free_port(), pB = free_port();
+        const auto dirA = tmp / "node_n2a", dirB = tmp / "node_n2b";
+        std::filesystem::create_directories(dirA, ec);
+        std::filesystem::create_directories(dirB, ec);
+        boost::asio::io_context nioc;
+        auto work = boost::asio::make_work_guard(nioc);
+        core::filesystem::set_data_dir(dirA);
+        Config cfgA;
+        const NetService ip(n_endpoint_ip, pB), name("localhost", pB);
+        cfgA.m_pool.m_bootstrap_addrs = {ip};
+        auto A = std::make_shared<LinkNode>(&nioc, &cfgA);
+        core::filesystem::set_data_dir(dirB);
+        Config cfgB;
+        auto B = std::make_shared<LinkNode>(&nioc, &cfgB);
+        A->set_lifetime(A);
+        A->set_target_outbound_peers(2);
+        A->set_seed_escalation_enabled(false);
+        A->set_connect_interval(1);
+        B->set_lifetime(B);
+        B->set_target_outbound_peers(0);
+        B->set_seed_escalation_enabled(false);
+        // IPv4 listeners: the name lands on 127.0.0.1 (a ::1 try is refused),
+        // so B has one address here (a dual-stack B is also reached as ::1, a
+        // second address A dials as another node and drops as a duplicate).
+        A->core::Server::listen(pA, core::ListenFamily::V4);
+        B->core::Server::listen(pB, core::ListenFamily::V4);
+        std::thread io([&] { nioc.run(); });
+        on_io(nioc, [&] { A->start_outbound_connections(); B->start_outbound_connections(); return 0; });
+        std::map<NetService, const void*> first;
+        for (int i = 0; i < 30 && first.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            first = on_io(nioc, [&] { return A->links().size() == 1 ? A->conns() : decltype(A->conns()){}; });
+        }
+        expect_true("[n2] A links to B by IP", first.size() == 1);
+        on_io(nioc, [&] { A->got_addr(name, 0, core::timestamp()); return 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));   // 5 dial cycles
+        const int dn = on_io(nioc, [&] { return A->dials_to(name); });
+        const void* held_after = first.empty() ? nullptr
+            : on_io(nioc, [&] { return A->conn_at(first.begin()->first); });
+        const auto nlinks = on_io(nioc, [&] { return A->links().size(); });
+        std::printf("  [info] (n2) dials of %s over 5 cycles while linked by IP: %d; links: %zu\n",
+                    name.to_string().c_str(), dn, nlinks);
+        expect_true("[n2] the name is dialed once", dn == 1);
+        expect_true("[n2] the live connection by IP is kept (same object, one link)",
+                    !first.empty() && held_after == first.begin()->second && nlinks == 1);
+        on_io(nioc, [&] { A->shutdown(); B->shutdown(); return 0; });
+        nioc.stop();
+        io.join();
+    }
+    else
+        expect_true("[n2] an endpoint for localhost from (n1)", false);
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
                                  "sharechain peers; empty only when genuinely none.\n");

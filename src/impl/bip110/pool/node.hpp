@@ -821,6 +821,10 @@ protected:
     // True when a handshaken peer listens on `addr` (Peer::m_listen_addr): we
     // are already linked to that node, in either direction.
     bool linked_to_listen_addr(const NetService& addr) const;
+    // True when a connection we hold was dialed as `addr` (Peer::m_dialed): a
+    // HOST:PORT name is held under the endpoint it resolved to, so
+    // m_connections alone does not show it.
+    bool linked_by_dial_target(const NetService& addr) const;
     // Called for each dial try_connect_peers makes (a KAT counts them).
     virtual void on_dial_attempt(const NetService& /*addr*/) {}
     // true: advertise DUPKEEP_TOKEN and keep a live link on a duplicate nonce.

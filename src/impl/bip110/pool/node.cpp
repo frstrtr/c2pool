@@ -149,6 +149,28 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         return;
     }
 
+    // A second connection on an endpoint we hold a connection on (a dial by
+    // name that lands on a node reached otherwise): the held one is kept while
+    // live (traffic within DUP_STALE_AFTER) and the new socket is closed; the
+    // dial target is remembered on it, so it is not dialed again while linked.
+    // A quiet held connection is closed and replaced.
+    if (auto held = m_connections.find(addr); held != m_connections.end() && held->second)
+    {
+        const auto& old = held->second;
+        if (std::chrono::steady_clock::now() - old->m_last_recv < dup_stale_after())
+        {
+            if (is_outbound && dialed != addr && (!old->m_dialed || same_endpoint(*old->m_dialed, addr)))
+                old->m_dialed = dialed;
+            LOG_INFO << "[Pool] " << dialed.to_string() << " leads to " << addr.to_string()
+                     << ", already linked (live): closing the new connection";
+            socket->close();
+            return;
+        }
+        LOG_INFO << "[Pool] " << addr.to_string() << " connected again; the held connection "
+                    "was quiet: replacing it";
+        close_connection(addr);
+    }
+
     // Let BaseNode create the peer and set up the timeout timer
     base_t::connected(socket);
 
@@ -1927,10 +1949,13 @@ void NodeImpl::start_outbound_connections()
             if (needed == 0)
                 break;
             // Skip if already connected, already dialing, banned, our own
-            // address, or when a peer we hold listens there (its inbound link to
-            // us comes from another port, so m_connections alone does not show it).
+            // address, when a peer we hold listens there (its inbound link to
+            // us comes from another port, so m_connections alone does not show
+            // it), or when a connection we hold was dialed as it (a HOST:PORT
+            // name is held under the endpoint it resolved to).
             if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr)
-                || linked_to_listen_addr(ap.addr) || m_self_addrs.contains(ap.addr))
+                || linked_to_listen_addr(ap.addr) || m_self_addrs.contains(ap.addr)
+                || linked_by_dial_target(ap.addr))
                 continue;
 
             LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
@@ -1957,6 +1982,14 @@ void NodeImpl::start_outbound_connections()
     // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
     m_connect_timer->start(m_connect_interval, try_connect_peers);
+}
+
+bool NodeImpl::linked_by_dial_target(const NetService& addr) const
+{
+    for (const auto& [service, p] : m_connections)
+        if (p && p->m_dialed && same_endpoint(*p->m_dialed, addr))
+            return true;
+    return false;
 }
 
 bool NodeImpl::linked_to_listen_addr(const NetService& addr) const
