@@ -27,8 +27,10 @@
 //     dynamic_cast<ICommunicator*>() succeeds on it — i.e. the freed-vtable
 //     dereference that crashed in prod CANNOT happen.
 //
-// Zero-socket / deterministic: nothing dials, resolves, or accepts. The
-// io_context is constructed but never run.
+// (A)-(C) are zero-socket / deterministic: nothing dials, resolves, or accepts.
+// (D)-(F) dial 127.0.0.1 only: one connect pending at most while reconnect
+// ticks fire; a stopped driver adopts no late connection; the broadcaster
+// stops a slot it prunes.
 //
 // TRUE ACCEPTANCE GATE: this KAT is necessary but NOT sufficient — e527abfe's
 // KAT passed and the fix still failed live. The real gate is a crash-free soak
@@ -36,16 +38,23 @@
 // runs it). Do not over-claim from a green KAT.
 // ---------------------------------------------------------------------------
 
+#include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <future>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <boost/asio.hpp>
 #include <boost/asio/io_context.hpp>
 
 #include <core/inetwork.hpp>
 #include <core/socket.hpp>            // core::make_socket / core::ICommunicator
 #include "../p2p_node.hpp"           // bip110::coin::p2p::NodeP2P (the REAL type)
+#include "../broadcaster.hpp"        // (F) Bip110Broadcaster::prune_dead
 
 using bip110::coin::p2p::NodeP2P;
 
@@ -72,6 +81,63 @@ struct KatConfig {
     bool m_testnet{false};
     KatCoinCfg* coin() { return &m_coin; }
 };
+
+// ── (D)-(F) helpers ──────────────────────────────────────────────────────────
+using boost::asio::ip::tcp;
+
+// A 127.0.0.1 listener that never accepts, its accept queue already full: the
+// kernel drops every further SYN, so a connect to it stays in SYN-SENT (as a
+// connect to a host that never answers does).
+struct Blackhole {
+    boost::asio::io_context io;
+    tcp::acceptor acc{io};
+    tcp::socket filler{io};
+    uint16_t port = 0;
+    Blackhole()
+    {
+        acc.open(tcp::v4());
+        acc.bind(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        acc.listen(0);                        // a queue of one
+        port = acc.local_endpoint().port();
+        filler.connect(acc.local_endpoint()); // fills it
+    }
+};
+
+// Sockets in SYN-SENT towards 127.0.0.1:port (/proc/net/tcp, state 02).
+int syn_sent_to(uint16_t port)
+{
+    std::ifstream in("/proc/net/tcp");
+    std::string line;
+    std::getline(in, line);   // header
+    char want[16];
+    std::snprintf(want, sizeof want, ":%04X", port);
+    int n = 0;
+    while (std::getline(in, line)) {
+        std::istringstream ss(line);
+        std::string sl, local, remote, st;
+        ss >> sl >> local >> remote >> st;
+        if (st == "02" && remote.size() >= 5 && remote.compare(remote.size() - 5, 5, want) == 0)
+            ++n;
+    }
+    return n;
+}
+
+struct IoRunner {
+    boost::asio::io_context& ioc;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> guard;
+    std::thread t;
+    explicit IoRunner(boost::asio::io_context& c)
+        : ioc(c), guard(boost::asio::make_work_guard(c)), t([&c] { c.run(); }) {}
+    ~IoRunner() { guard.reset(); ioc.stop(); if (t.joinable()) t.join(); }
+};
+
+template <typename F>
+void on_io(boost::asio::io_context& ioc, F f)
+{
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { f(); done.set_value(); });
+    done.get_future().wait();
+}
 
 } // namespace
 
@@ -157,6 +223,95 @@ int main()
         // Releasing the last strong ref frees the node cleanly (the ioc-teardown
         // case: the pending handler is destroyed → strong ref released → free).
         captured.reset();
+    }
+
+    // ── (D) ONE DIAL IN FLIGHT: reconnect ticks while a connect is pending ──
+    // Production (contabo, 2026-11-30): a dial to a host that never answers
+    // stays in SYN-SENT for ~127 s, the reconnect tick (30 s) dialed again
+    // anyway, and each pending connect kept a dropped driver alive, which
+    // dialed again: 966 sockets in SYN-SENT, the fd limit hit. Here: a 1 s
+    // tick, 5 ticks, one connect pending at most.
+    {
+        Blackhole bh;
+        boost::asio::io_context dioc;
+        auto node = std::make_shared<NodeP2P<KatConfig>>(&dioc, nullptr, &cfg, "kat-D");
+        node->set_lifetime(node);
+        node->set_reconnect_interval(1);
+        {
+            IoRunner run(dioc);
+            on_io(dioc, [&] { node->connect(NetService("127.0.0.1", bh.port)); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+            const int n = syn_sent_to(bh.port);
+            std::printf("  [info] (D) connects pending after 5 reconnect ticks: %d\n", n);
+            expect_true("[D] reconnect ticks to an unanswering address leave one connect pending", n == 1);
+            on_io(dioc, [&] { node->stop(); });
+        }
+        node.reset();
+    }
+
+    // ── (E) A STOPPED DRIVER adopts no late connection ──
+    // Its owner dropped it while the connect was pending; the connect then
+    // completes: the socket is closed, no version is sent.
+    {
+        boost::asio::io_context eioc;
+        tcp::acceptor lis(eioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        const uint16_t port = lis.local_endpoint().port();
+        auto node = std::make_shared<NodeP2P<KatConfig>>(&eioc, nullptr, &cfg, "kat-E");
+        node->set_lifetime(node);
+        size_t got = 0;
+        bool eof = false;
+        {
+            IoRunner run(eioc);
+            on_io(eioc, [&] {
+                node->connect(NetService("127.0.0.1", port));
+                node->stop();   // before the connect completes
+            });
+            boost::system::error_code ec;
+            boost::asio::io_context pio;
+            tcp::socket peer(pio);
+            lis.accept(peer, ec);
+            struct timeval tv{2, 0};
+            ::setsockopt(peer.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            char buf[256];
+            got = peer.read_some(boost::asio::buffer(buf), ec);
+            eof = (ec == boost::asio::error::eof);
+        }
+        std::printf("  [info] (E) bytes from a stopped driver's late connection: %zu (eof=%d)\n", got, eof ? 1 : 0);
+        expect_true("[E] a stopped driver closes a connection that completes late (no version sent)",
+                    got == 0 && eof);
+        node.reset();
+    }
+
+    // ── (F) THE BROADCASTER STOPS A SLOT IT PRUNES ──
+    // prune_dead() erases a slot that never handshook; a pending connect keeps
+    // that slot alive, and it must not dial again.
+    {
+        Blackhole bh;
+        boost::asio::io_context fioc;
+        bip110::coin::Bip110Broadcaster<KatConfig> pool(&fioc, nullptr, &cfg, 4);
+        std::weak_ptr<core::INetwork> slot_ref;
+        pool.set_slot_configurator([&](NodeP2P<KatConfig>& n) {
+            n.set_reconnect_interval(1);
+            slot_ref = n.weak_from_this();
+        });
+        pool.set_live_predicate([](const NodeP2P<KatConfig>&) { return false; });
+        {
+            IoRunner run(fioc);
+            on_io(fioc, [&] { pool.discover({NetService("127.0.0.1", bh.port)}); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            on_io(fioc, [&] { pool.prune_dead(); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+            bool stopped = false;
+            on_io(fioc, [&] {
+                if (auto s = slot_ref.lock())
+                    if (auto* n = dynamic_cast<NodeP2P<KatConfig>*>(s.get())) stopped = n->stopped();
+            });
+            const int n = syn_sent_to(bh.port);
+            std::printf("  [info] (F) pruned slot: stopped=%d, connects pending 3.5 s later: %d\n",
+                        stopped ? 1 : 0, n);
+            expect_true("[F] a pruned slot still dialing is stopped", stopped);
+            expect_true("[F] and leaves at most its one pending connect", n <= 1);
+        }
     }
 
     if (g_fail == 0) {
