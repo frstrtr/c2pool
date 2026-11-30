@@ -550,7 +550,14 @@ struct AuxPow {
         bool parent_pow_ok = false;
         if (has_parent_header() && aux_bits != 0) {
             uint256 parent_powhash = pow_hash(parent_header);
-            uint256 aux_target     = chain::bits_to_target(aux_bits);
+            // The claimed target must be a target: not negative, not zero, no
+            // overflow. Its upper bound (the chain's pow limit) is the header
+            // chain's check (derive_target), made before this proof is checked.
+            bool negative = false, overflow = false;
+            uint256 aux_target;
+            aux_target.SetCompact(aux_bits, &negative, &overflow);
+            if (negative || overflow || aux_target.IsNull())
+                return CheckResult::INVALID;
             // Valid PoW means hash <= target, i.e. NOT (hash > target) — same
             // ordering convention as the btc work_source block/share gate.
             if (parent_powhash > aux_target)
@@ -590,7 +597,16 @@ struct NMCChainParams {
     int64_t target_timespan{MAINNET_TARGET_TIMESPAN};
     int64_t target_spacing{MAINNET_TARGET_SPACING};
     bool    allow_min_difficulty{false};
+    // consensus.nMinDifficultySince (namecoin-core kernel/chainparams.cpp):
+    // the minimum-difficulty rule applies only to blocks timed after it
+    // (testnet 1394838000, regtest 0).
+    int64_t min_difficulty_since{0};
     bool    no_retargeting{false};
+
+    /// namecoin-core Consensus::Params::AllowMinDifficultyBlocks.
+    bool allow_min_difficulty_at(int64_t block_time) const {
+        return allow_min_difficulty && block_time > min_difficulty_since;
+    }
     uint256 pow_limit;
     uint256 genesis_hash;
     // P2P network magic (Namecoin Core pchMessageStart). The 4-byte frame
@@ -682,6 +698,7 @@ struct NMCChainParams {
         p.target_timespan = TESTNET_TARGET_TIMESPAN;
         p.target_spacing  = TESTNET_TARGET_SPACING;
         p.allow_min_difficulty = TESTNET_ALLOW_MIN_DIFF;
+        p.min_difficulty_since = 1394838000;   // CTestNetParams nMinDifficultySince (15 Mar 2014)
         p.no_retargeting = false;
         // Namecoin testnet powLimit = 2^228-1, PINNED from namecoin-core
         // src/kernel/chainparams.cpp:314 (CTestNetParams consensus.powLimit).
@@ -907,6 +924,18 @@ inline uint256 get_block_proof(uint32_t bits) {
     return (~target / (target + uint256::ONE)) + uint256::ONE;
 }
 
+/// The target `bits` claims, when it is in range: not negative, not zero, no
+/// overflow, not above `pow_limit` (namecoin-core pow.cpp DeriveTarget). Every
+/// header's nBits is checked with it before its proof of work or its work.
+inline std::optional<uint256> derive_target(uint32_t bits, const uint256& pow_limit) {
+    bool negative, overflow;
+    uint256 target;
+    target.SetCompact(bits, &negative, &overflow);
+    if (negative || target.IsNull() || overflow || target > pow_limit)
+        return std::nullopt;
+    return target;
+}
+
 // NMC Difficulty Retarget
 // Mirror of btc::coin::calculate_next_work_required / get_next_work_required
 // (src/impl/btc/coin/header_chain.hpp). Namecoin is a SHA256d Bitcoin fork and
@@ -979,7 +1008,11 @@ inline uint32_t get_next_work_required(
 
     // Only change once per difficulty adjustment interval.
     if (new_height % interval != 0) {
-        if (params.allow_min_difficulty) {
+        if (params.allow_min_difficulty_at(new_time)) {
+            // namecoin-core keeps old namecoind's unsigned time comparison: a
+            // block timed before its parent is also a minimum-difficulty block.
+            if (static_cast<int64_t>(new_time) < static_cast<int64_t>(tip_time))
+                return pow_limit_bits;
             // Testnet special rule: if >2x target spacing since last block,
             // allow a min-difficulty block.
             if (static_cast<int64_t>(new_time) > static_cast<int64_t>(tip_time) + params.target_spacing * 2)
@@ -1002,10 +1035,17 @@ inline uint32_t get_next_work_required(
     if (params.no_retargeting)
         return tip_bits;
 
-    // Bitcoin (and Namecoin) always go back `interval - 1` blocks (= 2015 for
-    // the 2016-block retarget window). The Litecoin "Art Forz" off-by-one is
-    // not part of Namecoin's history.
+    // The retarget window's first block: `interval - 1` blocks back (2015,
+    // as Bitcoin), and `interval` blocks back (2016) once the tip is at or
+    // after the auxpow start height (namecoin-core pow.cpp GetNextWorkRequired:
+    // nAuxpowStartHeight, past the first interval).
     int64_t blocks_to_go_back = interval - 1;
+    if (params.auxpow_activation_height >= 0
+        && static_cast<int64_t>(tip_height) >= params.auxpow_activation_height
+        && static_cast<int64_t>(tip_height) + 1 > interval)
+        blocks_to_go_back = interval;
+    if (blocks_to_go_back > static_cast<int64_t>(tip_height))
+        return tip_bits;   // a chain rooted above its genesis: no window below the root
 
     uint32_t first_height = static_cast<uint32_t>(tip_height - blocks_to_go_back);
     auto first_entry = get_ancestor(first_height);
@@ -1059,9 +1099,15 @@ public:
             return true;
         }
         LOG_INFO << "[EMB-NMC] HeaderChain LevelDB opened at " << m_db_path;
+        ensure_rules_version();
         load_from_db();
         return true;
     }
+
+    /// The header rules a store's headers were admitted under. A store that
+    /// does not carry this version (written before these rules) is cleared,
+    /// and the chain syncs again under them.
+    static constexpr uint8_t HEADER_RULES_VERSION = 1;
 
     /// Current chain tip (best header); std::nullopt on an empty chain.
     std::optional<IndexEntry> tip() const {
@@ -1245,11 +1291,22 @@ public:
     /// blob -- so it survives a reopen. The rejection half still runs first:
     /// nothing unproven (or premature, or orphan) gets in.
     bool add_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
-        // A header already stored is the idempotent reject connect_locked
-        // would return: answered before the proof is checked, so a batch a
-        // second peer re-sends costs a lookup per header, not a verify.
-        if (has_header(block_hash(header)))
-            return false;
+        // Answered before the proof is checked, as connect_locked would answer
+        // them, so they cost a lookup, not a verify: a header already stored
+        // (a batch a second peer re-sends), an orphan, and a header whose
+        // nBits is out of range or is not the required difficulty.
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_index.find(block_hash(header)) != m_index.end())
+                return false;
+            if (!derive_target(header.m_bits, m_params.pow_limit))
+                return false;
+            if (!m_index.empty()) {
+                auto pit = m_index.find(header.m_previous_block);
+                if (pit == m_index.end() || !nbits_rule_ok_locked(header, pit->second))
+                    return false;
+            }
+        }
         m_auxpow_checks.fetch_add(1, std::memory_order_relaxed);
         if (verify_auxpow_header(header, auxpow) != AuxPow::CheckResult::VALID) {
             LOG_WARNING << "[EMB-NMC] reject auxpow header "
@@ -1341,6 +1398,7 @@ private:
 
         int32_t height;
         uint256 parent_work;
+        const IndexEntry* parent = nullptr;
         if (m_index.empty()) {
             height = 0;                         // chain-root seed (checkpoint anchor)
             parent_work.SetNull();
@@ -1352,6 +1410,7 @@ private:
                             << header.m_previous_block.ToString() << " (orphan)";
                 return false;                   // no orphan headers
             }
+            parent      = &pit->second;
             height      = static_cast<int32_t>(pit->second.height) + 1;
             parent_work = pit->second.chain_work;
         }
@@ -1377,21 +1436,30 @@ private:
                 return false;                   // activation unpinned: refuse to build
         }
 
-        // D1 (issue #980): a PLAIN header (no AuxPoW) at/after activation must
-        // demonstrate its OWN proof-of-work — Namecoin still allows non-merge-mined
-        // blocks post-activation, and connect_locked does no other PoW validation,
-        // so without this a peer could feed unbacked plain post-activation headers.
-        // AuxPoW headers are already gated by check_proof (verify_auxpow_header)
-        // BEFORE connect. Plain headers below activation keep the pre-D1 behaviour
-        // (own-PoW not enforced here) so the synthetic sub-activation storage KATs,
-        // which seed placeholder-bits headers, stay valid.
-        if (!has_auxpow && m_params.is_auxpow_active(height)) {
-            if (pow_hash(header) > chain::bits_to_target(header.m_bits)) {
-                LOG_WARNING << "[EMB-NMC] reject plain header " << bh.ToString()
-                            << ": own PoW does not clear target (height "
-                            << height << ")";
-                return false;
-            }
+        // nBits, on every header: a target in range (namecoin-core DeriveTarget).
+        const auto target = derive_target(header.m_bits, m_params.pow_limit);
+        if (!target) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << ": nBits 0x" << std::hex << header.m_bits << std::dec
+                        << " out of range (height " << height << ")";
+            return false;
+        }
+        // A plain header's own proof of work, at every height (an AuxPoW
+        // header's parent proof of work is checked against the same target by
+        // check_proof before connect: add_auxpow_header).
+        if (!has_auxpow && pow_hash(header) > *target) {
+            LOG_WARNING << "[EMB-NMC] reject plain header " << bh.ToString()
+                        << ": own PoW does not clear target (height "
+                        << height << ")";
+            return false;
+        }
+        // nBits is what namecoin-core's GetNextWorkRequired asks of the
+        // header on its own branch ("bad-diffbits").
+        if (parent && !nbits_rule_ok_locked(header, *parent)) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << ": nBits 0x" << std::hex << header.m_bits << std::dec
+                        << " is not the required difficulty (height " << height << ")";
+            return false;
         }
 
         IndexEntry e;
@@ -1497,6 +1565,32 @@ private:
                       << bh.ToString().substr(0, 16);
     }
 
+    // The store's "rules" key: HEADER_RULES_VERSION, else every key is
+    // removed (the headers were admitted under older rules) and the key set.
+    // Caller is init(), before any concurrent access.
+    void ensure_rules_version() {
+        if (!m_db || !m_db->is_open()) return;
+        std::vector<uint8_t> v;
+        if (m_db->get("rules", v) && v.size() == 1 && v[0] == HEADER_RULES_VERSION)
+            return;
+        size_t removed = 0;
+        while (true) {
+            const auto keys = m_db->list_keys("", 10000);
+            if (keys.empty()) break;
+            auto batch = m_db->create_batch();
+            for (const auto& k : keys) batch.remove(k);
+            if (!batch.commit_sync()) {
+                LOG_ERROR << "[EMB-NMC] clearing headers stored under older rules FAILED";
+                return;
+            }
+            removed += keys.size();
+        }
+        if (removed > 0)
+            LOG_WARNING << "[EMB-NMC] cleared " << removed << " keys stored under older header rules;"
+                        << " the chain syncs again";
+        m_db->put("rules", std::vector<uint8_t>{HEADER_RULES_VERSION});
+    }
+
     // P1f: restore m_index / m_tip / m_tip_height / m_best_work from LevelDB.
     // Schema (NMC has no height-index, so NO "i" key):
     //   "h" + block_hash(32 raw bytes) -> serialized IndexEntryDiskV1
@@ -1550,6 +1644,34 @@ private:
         LOG_INFO << "[EMB-NMC] load_from_db: loaded " << loaded << " headers"
                  << " tip=" << (m_tip.IsNull() ? "(null)" : m_tip.ToString().substr(0, 16))
                  << " height=" << m_tip_height;
+    }
+
+    // The nBits rule for `header` on `parent`: get_next_work_required over the
+    // ancestors of the header's own branch, by parent links (not the best
+    // chain). Caller holds m_mutex. An ancestor the rule needs that is not
+    // stored fails the header.
+    bool nbits_rule_ok_locked(const BlockHeaderType& header, const IndexEntry& parent) const {
+        bool missing = false;
+        const IndexEntry* cur = &parent;
+        auto ancestor = [&](uint32_t h) -> std::optional<IndexEntry> {
+            if (h > cur->height) {   // heights asked never increase
+                missing = true;
+                return std::nullopt;
+            }
+            while (cur->height > h) {
+                auto it = m_index.find(cur->header.m_previous_block);
+                if (it == m_index.end() || it->second.height + 1 != cur->height) {
+                    missing = true;
+                    return std::nullopt;
+                }
+                cur = &it->second;
+            }
+            return *cur;
+        };
+        const uint32_t expected = get_next_work_required(
+            ancestor, parent.height, parent.header.m_bits, parent.header.m_timestamp,
+            header.m_timestamp, m_params);
+        return !missing && header.m_bits == expected;
     }
 
     // get_locator's cache: m_best_chain[h] is the best chain's hash at height

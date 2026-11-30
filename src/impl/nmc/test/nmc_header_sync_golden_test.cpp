@@ -48,8 +48,12 @@
 #include "nmc_headers_golden_h19150_h19460.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <map>
 #include <string>
+#include <unistd.h>
+
+#include <core/leveldb_store.hpp>
 
 namespace {
 
@@ -273,13 +277,16 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     // Off the 2011 fixtures the tip is far older than 24h -> NOT synced.
     EXPECT_FALSE(chain.is_synced());
 
-    // Build a synthetic FRESH auxpow header connecting to the current tip.
-    auto tip = chain.tip();
-    ASSERT_TRUE(tip.has_value());
-    const uint32_t aux_bits = 0x207fffffu;   // regtest-style easy target
+    // A FRESH auxpow tip, on a regtest chain (minimum difficulty, so the
+    // test can mine it): from its 2011 genesis (not synced) to a header
+    // timed now (synced).
+    HeaderChain rt(NMCChainParams::regtest());
+    ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+    EXPECT_FALSE(rt.is_synced());
+    const uint32_t aux_bits = 0x207fffffu;   // the regtest pow limit
     BlockHeaderType h{};
     h.m_version        = 0x10100;            // auxpow flag set, chain_id 1
-    h.m_previous_block = tip->block_hash;
+    h.m_previous_block = rt.tip()->block_hash;
     h.m_timestamp      = static_cast<uint32_t>(std::time(nullptr));
     h.m_bits           = aux_bits;
     h.m_nonce          = 0;
@@ -287,13 +294,13 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
 
-    ASSERT_TRUE(chain.add_auxpow_header(h, ap));
-    EXPECT_EQ(chain.height(), 311u);
-    EXPECT_EQ(chain.tip()->block_hash, aux);
+    ASSERT_TRUE(rt.add_auxpow_header(h, ap));
+    EXPECT_EQ(rt.height(), 1u);
+    EXPECT_EQ(rt.tip()->block_hash, aux);
 
     // Fresh tip timestamp -> synced flips true. (Locks the 24h wall-clock gate
     // WITHOUT a static-fixture time bomb.)
-    EXPECT_TRUE(chain.is_synced());
+    EXPECT_TRUE(rt.is_synced());
 }
 
 
@@ -378,26 +385,36 @@ TEST(NmcHeaderSyncGolden, LocatorMatchesFullWalkAcrossBatchesAndReorg) {
     EXPECT_EQ(chain.get_locator(), loc) << "an unchanged tip answers the same";
     EXPECT_EQ(chain.locator_walk_steps(), steps_now);
 
-    // Branch A (3 headers) then a heavier branch B (5) from the same tip.
-    const uint256 fork = chain.tip()->block_hash;
-    uint256 prev = fork;
+    // A reorg, on a regtest chain (minimum difficulty: the test mines it):
+    // 40 headers, then branch A (3 headers) and a heavier branch B (5) from
+    // its tip.
+    HeaderChain rt(NMCChainParams::regtest());
+    ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+    uint256 prev = rt.tip()->block_hash;
+    for (uint32_t i = 1; i <= 40; ++i) {
+        auto [h, ap] = aux_child(prev, i);
+        ASSERT_TRUE(rt.add_auxpow_header(h, ap));
+        prev = block_hash(h);
+    }
+    EXPECT_EQ(rt.get_locator(), walked_locator(rt));
+    const uint256 fork = rt.tip()->block_hash;
     for (uint32_t i = 1; i <= 3; ++i) {
         auto [h, ap] = aux_child(prev, 100 + i);
-        ASSERT_TRUE(chain.add_auxpow_header(h, ap));
+        ASSERT_TRUE(rt.add_auxpow_header(h, ap));
         prev = block_hash(h);
     }
     const uint256 tip_a = prev;
-    EXPECT_EQ(chain.tip()->block_hash, tip_a);
-    EXPECT_EQ(chain.get_locator(), walked_locator(chain));
+    EXPECT_EQ(rt.tip()->block_hash, tip_a);
+    EXPECT_EQ(rt.get_locator(), walked_locator(rt));
     prev = fork;
     for (uint32_t i = 1; i <= 5; ++i) {
         auto [h, ap] = aux_child(prev, 200 + i);
-        ASSERT_TRUE(chain.add_auxpow_header(h, ap));
+        ASSERT_TRUE(rt.add_auxpow_header(h, ap));
         prev = block_hash(h);
     }
-    ASSERT_EQ(chain.tip()->block_hash, prev) << "the heavier branch is the tip";
-    const auto after = chain.get_locator();
-    EXPECT_EQ(after, walked_locator(chain));
+    ASSERT_EQ(rt.tip()->block_hash, prev) << "the heavier branch is the tip";
+    const auto after = rt.get_locator();
+    EXPECT_EQ(after, walked_locator(rt));
     EXPECT_EQ(std::count(after.begin(), after.end(), tip_a), 0) << "no hash of the old branch";
 }
 
@@ -522,6 +539,275 @@ TEST(NmcHeaderSyncGolden, StalledSenderIsReplaced) {
         EXPECT_EQ(slow.tick(locator, false, height, at + 1s), "");
     }
     EXPECT_EQ(slow.stalls(), 0u);
+}
+
+
+// ── Header rules (namecoin-core pow.cpp / validation.cpp): every header's
+// nBits is a target in range, a plain header's own proof of work meets it at
+// every height, and nBits is what GetNextWorkRequired asks on the header's
+// own branch. ──────────────────────────────────────────────────────────────
+
+// A plain header's nonce searched until its own proof of work meets its bits.
+static void mine_plain(BlockHeaderType& h) {
+    const uint256 target = chain::bits_to_target(h.m_bits);
+    for (uint32_t n = 0; n < 50000000u; ++n) {
+        h.m_nonce = n;
+        if (!(pow_hash(h) > target)) return;
+    }
+    ADD_FAILURE() << "no nonce";
+}
+
+static BlockHeaderType plain_on(const uint256& prev, uint32_t time, uint32_t bits, uint32_t salt = 0) {
+    BlockHeaderType h{};
+    h.m_version        = 1;
+    h.m_previous_block = prev;
+    h.m_merkle_root    = leaf_of(static_cast<unsigned char>(salt));
+    h.m_timestamp      = time;
+    h.m_bits           = bits;
+    mine_plain(h);
+    return h;
+}
+
+TEST(NmcHeaderRules, EveryPlainHeaderIsProofChecked) {
+    HeaderChain chain(golden_params());
+    const auto batch = parse_golden();
+    ASSERT_FALSE(batch[1].auxpow.has_value()) << "h19151 is a plain header";
+    ASSERT_TRUE(chain.add_header(batch[0].header));
+    const uint256 root = chain.tip()->block_hash;
+
+    // h19151's fields with another nonce: its nBits are the required ones,
+    // its hash does not meet them.
+    BlockHeaderType no_work = batch[1].header;
+    no_work.m_nonce ^= 0x5a5a5a5au;
+    ASSERT_TRUE(pow_hash(no_work) > chain::bits_to_target(no_work.m_bits));
+    EXPECT_FALSE(chain.add_header(no_work));
+
+    // nBits claiming a target of 1.
+    BlockHeaderType tiny_target = batch[1].header;
+    tiny_target.m_bits = 0x01010000u;
+    EXPECT_FALSE(chain.add_header(tiny_target));
+    EXPECT_EQ(chain.tip()->block_hash, root) << "the tip is unchanged";
+    EXPECT_EQ(chain.height(), 0u);
+
+    EXPECT_TRUE(chain.add_header(batch[1].header)) << "the real h19151";
+}
+
+TEST(NmcHeaderRules, ClaimedTargetIsInRange) {
+    using nmc::coin::derive_target;
+    const auto p = golden_params();
+    EXPECT_TRUE(derive_target(0x1d00ffffu, p.pow_limit).has_value()) << "the pow limit itself";
+    EXPECT_FALSE(derive_target(0x1e00ffffu, p.pow_limit).has_value()) << "above the pow limit";
+    EXPECT_FALSE(derive_target(0x04923456u, p.pow_limit).has_value()) << "negative";
+    EXPECT_FALSE(derive_target(0xff123456u, p.pow_limit).has_value()) << "overflow";
+    EXPECT_FALSE(derive_target(0u, p.pow_limit).has_value()) << "zero";
+
+    HeaderChain chain(p);
+    const auto batch = parse_golden();
+    for (size_t i = 0; i < 50; ++i)   // up to the auxpow start (fixture index 50)
+        ASSERT_TRUE(chain.add_header(batch[i].header));
+    ASSERT_TRUE(batch[50].auxpow.has_value());
+    for (uint32_t bits : {0x1e00ffffu, 0x04923456u, 0xff123456u, 0u}) {
+        BlockHeaderType plain = batch[50].header;
+        plain.m_bits = bits;
+        EXPECT_FALSE(chain.add_header(plain)) << std::hex << bits;
+        BlockHeaderType aux = batch[50].header;
+        aux.m_bits = bits;
+        const uint64_t checks = chain.auxpow_checks();
+        EXPECT_FALSE(chain.add_auxpow_header(aux, *batch[50].auxpow)) << std::hex << bits;
+        EXPECT_EQ(chain.auxpow_checks(), checks) << "refused before its proof is checked";
+    }
+    EXPECT_EQ(chain.height(), 49u);
+}
+
+TEST(NmcHeaderRules, NbitsCheckedBeforeTheProof) {
+    HeaderChain chain(golden_params());
+    const auto batch = parse_golden();
+    for (size_t i = 0; i < 50; ++i)
+        ASSERT_TRUE(chain.add_header(batch[i].header));
+    // h19200 (AuxPoW) with in-range nBits that are not the required ones.
+    BlockHeaderType other = batch[50].header;
+    other.m_bits = 0x1b00ffffu;
+    ASSERT_NE(other.m_bits, batch[49].header.m_bits);
+    EXPECT_FALSE(chain.add_auxpow_header(other, *batch[50].auxpow));
+    EXPECT_EQ(chain.auxpow_checks(), 0u) << "no proof checked";
+    EXPECT_TRUE(chain.add_auxpow_header(batch[50].header, *batch[50].auxpow));
+    EXPECT_EQ(chain.auxpow_checks(), 1u);
+}
+
+// Params whose chains the test mines: interval 4, an easy pow limit, the
+// auxpow start at `auxpow_start`.
+static NMCChainParams small_interval_params(int32_t auxpow_start) {
+    NMCChainParams p = NMCChainParams::mainnet();
+    p.target_timespan = 4 * 600;
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.auxpow_activation_height = auxpow_start;
+    return p;
+}
+
+// The retarget window's first block is `interval - 1` blocks back below the
+// auxpow start and `interval` blocks back from it (namecoin-core
+// GetNextWorkRequired), judged on the chain's own blocks.
+TEST(NmcHeaderRules, RetargetWindowFollowsTheAuxpowStart) {
+    const auto p = small_interval_params(/*auxpow_start=*/8);
+    auto back3 = p; back3.auxpow_activation_height = -1;   // always interval - 1
+    auto back4 = p; back4.auxpow_activation_height = 0;    // interval once past the first
+    HeaderChain chain(p);
+    std::vector<nmc::coin::IndexEntry> entries;   // by height
+    const uint32_t t0 = 1600000000u;
+    auto add_entry = [&](const BlockHeaderType& h) {
+        nmc::coin::IndexEntry e;
+        e.header = h;
+        e.block_hash = block_hash(h);
+        e.height = static_cast<uint32_t>(entries.size());
+        entries.push_back(e);
+    };
+    auto expected = [&](const NMCChainParams& q, uint32_t time) {
+        const auto& tip = entries.back();
+        return nmc::coin::get_next_work_required(
+            [&](uint32_t h) -> std::optional<nmc::coin::IndexEntry> {
+                if (h >= entries.size()) return std::nullopt;
+                return entries[h];
+            },
+            tip.height, tip.header.m_bits, tip.header.m_timestamp, time, q);
+    };
+    const BlockHeaderType root = plain_on(uint256(), t0, 0x2000ffffu);
+    ASSERT_TRUE(chain.add_header(root));
+    add_entry(root);
+    const uint32_t gaps[] = {600, 300, 900, 1200, 200, 700, 1500, 400, 1000, 800, 650, 350};
+    uint32_t t = t0;
+    for (uint32_t height = 1; height <= 12; ++height) {
+        t += gaps[height - 1];
+        const uint32_t want = expected(p, t);
+        if (height == 8 || height == 12) {
+            const uint32_t b3 = expected(back3, t), b4 = expected(back4, t);
+            ASSERT_NE(b3, b4) << "height " << height << ": the two windows differ";
+            EXPECT_EQ(want, height == 8 ? b3 : b4)
+                << "height " << height << ": interval - 1 below the auxpow start, interval from it";
+            const uint32_t wrong = height == 8 ? b4 : b3;
+            EXPECT_FALSE(chain.add_header(plain_on(entries.back().block_hash, t, wrong, 99)))
+                << "height " << height;
+        }
+        const BlockHeaderType h = plain_on(entries.back().block_hash, t, want);
+        ASSERT_TRUE(chain.add_header(h)) << "height " << height;
+        add_entry(h);
+        if (height % 4 != 0) {
+            EXPECT_FALSE(chain.add_header(plain_on(entries[height - 1].block_hash, t, 0x2000fffeu, 7)))
+                << "height " << height << ": between retargets nBits repeat the parent's";
+        }
+    }
+    EXPECT_EQ(chain.height(), 12u);
+}
+
+// The minimum-difficulty rule (testnet): from min_difficulty_since, a block
+// more than 2x the target spacing after its parent, or timed before it, is at
+// the pow limit; any other repeats the last block not at the pow limit.
+TEST(NmcHeaderRules, MinimumDifficultyRules) {
+    NMCChainParams p = NMCChainParams::testnet();
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    const uint32_t kLimit = 0x207fffffu, kH = 0x2000ffffu;
+    const uint32_t t0 = 1600000000u;
+    p.min_difficulty_since = t0 + 5000;
+    HeaderChain chain(p);
+    BlockHeaderType prev = plain_on(uint256(), t0, kH);
+    ASSERT_TRUE(chain.add_header(prev));
+    auto step = [&](uint32_t time, uint32_t refused, uint32_t admitted, const char* what) {
+        EXPECT_FALSE(chain.add_header(plain_on(block_hash(prev), time, refused, 1))) << what;
+        const BlockHeaderType h = plain_on(block_hash(prev), time, admitted, 2);
+        EXPECT_TRUE(chain.add_header(h)) << what;
+        prev = h;
+    };
+    step(t0 + 600, kLimit, kH, "close to its parent: the parent's nBits");
+    step(t0 + 600 + 1300, kLimit, kH, "a late block before min_difficulty_since: not at the limit");
+    step(t0 + 7000, kH, kLimit, "a late block after min_difficulty_since: at the limit");
+    step(t0 + 6900, kH, kLimit, "timed before its parent: at the limit");
+    step(t0 + 7500, kLimit, kH, "close to a block at the limit: the last nBits not at the limit");
+    EXPECT_EQ(chain.height(), 5u);
+}
+
+// calculate_next_work_required on Bitcoin Core's pow_tests vectors (Namecoin
+// keeps Bitcoin's retarget arithmetic).
+TEST(NmcHeaderRules, CorePowVectors) {
+    const auto p = NMCChainParams::mainnet();
+    using nmc::coin::calculate_next_work_required;
+    EXPECT_EQ(calculate_next_work_required(0x1d00ffffu, 1262152739, 1261130161, p), 0x1d00d86au);
+    EXPECT_EQ(calculate_next_work_required(0x1d00ffffu, 1233061996, 1231006505, p), 0x1d00ffffu);
+    EXPECT_EQ(calculate_next_work_required(0x1c05a3f4u, 1279297671, 1279008237, p), 0x1c0168fdu);
+    EXPECT_EQ(calculate_next_work_required(0x1c387f6fu, 1269211443, 1263163443, p), 0x1d00e1fdu);
+}
+
+// Namecoin mainnet retargets, from the headers a node of ours stored (LAN
+// copy): per boundary height, the times of the blocks 2017 and 2016 back, the
+// last block's time and nBits, and the boundary block's nBits. Below the auxpow
+// start (19200) the window starts 2015 blocks back from the last block, from
+// it 2016: get_next_work_required gives the real nBits at every boundary, and
+// the other look-back gives other nBits at 4032 and from 24192 on.
+TEST(NmcHeaderRules, RealChainRetargets) {
+    struct Boundary { uint32_t height, time_2017_back, time_2016_back, last_time, last_bits, bits; };
+    const Boundary boundaries[] = {
+        {4032, 1305128385, 1305129666, 1305726593, 0x1c00e138u, 0x1b6f24bbu},
+        {18144, 1311186700, 1311186958, 1311451984, 0x1b02c9a5u, 0x1b00b269u},
+        {20160, 1311451984, 1311452055, 1318552092, 0x1b00b269u, 0x1b02c9a4u},
+        {22176, 1318552092, 1318552145, 1318761208, 0x1b02c9a4u, 0x1b00b269u},
+        {24192, 1318761208, 1318761282, 1319487998, 0x1b00b269u, 0x1a6b32b1u},
+        {40320, 1326696482, 1326697567, 1327900613, 0x1a208087u, 0x1a205ae8u},
+        {60480, 1338594338, 1338594703, 1339678197, 0x1a1b4735u, 0x1a187148u},
+        {62496, 1339678197, 1339678569, 1340798637, 0x1a187148u, 0x1a16a40eu},
+        {64512, 1340798637, 1340800234, 1341953679, 0x1a16a40eu, 0x1a159ea0u},
+    };
+    const auto p = NMCChainParams::mainnet();
+    auto at = [](uint32_t height, uint32_t time) {
+        nmc::coin::IndexEntry e;
+        e.height = height;
+        e.header.m_timestamp = time;
+        return e;
+    };
+    int other_look_back_differs = 0;
+    for (const auto& b : boundaries) {
+        auto ancestor = [&](uint32_t h) -> std::optional<nmc::coin::IndexEntry> {
+            if (h == b.height - 2017) return at(h, b.time_2017_back);
+            if (h == b.height - 2016) return at(h, b.time_2016_back);
+            return std::nullopt;
+        };
+        EXPECT_EQ(nmc::coin::get_next_work_required(ancestor, b.height - 1, b.last_bits, b.last_time,
+                                                    b.last_time + 600, p),
+                  b.bits)
+            << "boundary " << b.height;
+        const bool after_start = b.height - 1 >= 19200u;
+        const uint32_t other = nmc::coin::calculate_next_work_required(
+            b.last_bits, b.last_time, after_start ? b.time_2016_back : b.time_2017_back, p);
+        if (other != b.bits) ++other_look_back_differs;
+    }
+    EXPECT_GE(other_look_back_differs, 2) << "the look-back choice is visible on the real chain";
+}
+
+// A store written under older header rules is cleared and synced again; one
+// written under these rules keeps its headers.
+TEST(NmcHeaderRules, StoreFromOlderRulesIsCleared) {
+    const auto dir = (std::filesystem::temp_directory_path() /
+                      ("nmc_rules_store_" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    const auto batch = parse_golden();
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        ASSERT_TRUE(st.open());
+        std::string k = "h";
+        k.append(32, '\x01');
+        st.put(k, std::vector<uint8_t>{1, 2, 3});
+        st.put("tip", std::vector<uint8_t>(32, 1));
+    }
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.size(), 0u) << "the old store is cleared";
+        ASSERT_TRUE(chain.add_header(batch[0].header));
+    }
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.size(), 1u) << "a store under these rules keeps its headers";
+    }
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace

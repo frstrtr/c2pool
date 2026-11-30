@@ -811,11 +811,15 @@ int main(int argc, char* argv[])
                     nmc_chain = std::make_unique<nmc::coin::HeaderChain>(*nmc_params_ptr, nmc_db);
                     if (!nmc_chain->init())
                         LOG_WARNING << "[EMB-NMC] HeaderChain init failed - P2P sync will rebuild";
-                    if ((regtest || !testnet) && nmc_chain->size() == 0) {
+                    // The chain's root is the network's genesis header, on
+                    // every network.
+                    if (nmc_chain->size() == 0) {
                         auto g = regtest ? nmc::coin::NMCChainParams::regtest_genesis_header()
+                               : testnet ? nmc::coin::NMCChainParams::testnet_genesis_header()
                                          : nmc::coin::NMCChainParams::mainnet_genesis_header();
                         if (nmc_chain->add_header(g))
-                            LOG_INFO << "[EMB-NMC] seeded " << (regtest ? "regtest" : "mainnet")
+                            LOG_INFO << "[EMB-NMC] seeded "
+                                     << (regtest ? "regtest" : testnet ? "testnet" : "mainnet")
                                      << " genesis header";
                     }
                 }
