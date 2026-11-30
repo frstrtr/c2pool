@@ -2125,6 +2125,9 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // login gave (case 4, update_case4_parent) or are redistributed.
         // force_clean so the miner drops the stale job.
         if (mining_interface_ && (!username_.empty() || !merged_addresses_.empty() || had_identity)) {
+            // A hold begun before the login (a job with no payout yet) is not
+            // the login's job: the hold limit of the job sent now starts afresh.
+            hold_retries_ = 0;
             send_notify_work(true);
         }
         
