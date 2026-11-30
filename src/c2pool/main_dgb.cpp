@@ -42,6 +42,7 @@
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/dgb/catalog_defaults.hpp>  // M0b L0 compiled defaults
 #include <impl/dgb/coin/header_chain.hpp>
+#include <impl/dgb/coin/dgb_checkpoint.hpp>
 #include <impl/dgb/coin/mempool.hpp>
 #include <impl/dgb/coin/coin_node.hpp>
 #include <impl/dgb/coin/embedded_coin_node.hpp>
@@ -473,6 +474,26 @@ int run_node(const core::CoinParams& params, bool testnet,
     // 0x1e0fffff, regtest 0x207fffff): a Scrypt header above it is refused
     // and credits no work.
     c2pool::dgb::HeaderChain header_chain(c2pool::dgb::dgb_live_header_params(regtest), 0);
+    // Every active algo's PoW is checked and credited the multi-algo work
+    // (DigiByte Core v9.26.7, dgb_header_policy): mainnet every rule;
+    // testnet and regtest without the V4 nBits check and the multi-algo
+    // credit (their V4 rules are not ported). The mainnet chain starts on
+    // the trusted checkpoint (dgb_checkpoint.hpp; a fork from below it is
+    // refused); testnet and regtest sync from genesis.
+    const c2pool::dgb::DgbNetwork dgb_net = regtest ? c2pool::dgb::DgbNetwork::REGTEST
+                                          : testnet ? c2pool::dgb::DgbNetwork::TESTNET
+                                                    : c2pool::dgb::DgbNetwork::MAINNET;
+    header_chain.set_policy(c2pool::dgb::dgb_header_policy(dgb_net));
+    // time-too-new: a header more than 2 hours ahead of this clock is refused.
+    header_chain.set_clock([] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+    });
+    if (dgb_net == c2pool::dgb::DgbNetwork::MAINNET && !c2pool::dgb::seed_mainnet_checkpoint(header_chain)) {
+        LOG_ERROR << "[DGB-HEADERS] the mainnet checkpoint does not link: not starting";
+        return 1;
+    }
 
     // Embedded mempool — the in-process pool the work template selects from.
     // Declared HERE (ahead of embedded_coin) because the injected
@@ -890,12 +911,21 @@ int run_node(const core::CoinParams& params, bool testnet,
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
     p2p_node.core::Server::listen(effective_p2p_port);
-    std::cout << "[DGB] sharechain peer listening on port "
-              << effective_p2p_port
-              << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
-              << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-              << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
-              << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+        std::cout << "[DGB] sharechain peer listening on port "
+                  << *bound
+                  << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    else
+        std::cout << "[DGB] sharechain NOT listening (bind :"
+                  << effective_p2p_port << " failed), outbound only, no addrme"
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
     p2p_node.start_outbound_connections();  // no-op until seed hosts exist
 
     // ── #82 dual-path won-block CLOSER: sharechain (pool) arm ─────────────
@@ -1156,6 +1186,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     auto header_tip_pub = std::make_shared<std::atomic<uint32_t>>(0);
     auto last_header_request = std::make_shared<std::chrono::steady_clock::time_point>();
     c2pool::dgb::HeaderIngestOptions header_opts;
+    // The Odo PoW key's interval: mainnet and regtest 10 days, testnet 1 day.
+    header_opts.odo_interval = c2pool::dgb::dgb_odo_interval(dgb_net);
     // The ingest's fork buffer, shared with every getheaders locator.
     auto header_fork = std::make_shared<c2pool::dgb::ForkBuffer>();
     header_opts.fork = header_fork;
@@ -1853,6 +1885,17 @@ int run_node(const core::CoinParams& params, bool testnet,
             LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
                         << " exists and is IGNORED while --v36-ratchet is off";
     }
+#ifdef AUX_DOGE
+    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
+    // node's own DOGE payouts count them at their DGB payout key (operator
+    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
+    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
+    // only while the node mints V35 (the version policy). Node-local: the V36
+    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
+    if (mm_manager)
+        p2p_node.tracker().set_pre_v36_parent_key_payouts(
+            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
+#endif // AUX_DOGE
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
@@ -2177,8 +2220,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         };
+        // Held from the start: no work before a template is first servable
+        // (the header chain at its tip, or digibyted's GBT), so a restart on
+        // a stale tip serves no job on an old prevhash.
         auto gate = std::make_shared<dgb::WorkGateState>();
-        gate->last_contact = steady_sec();
+        dgb::work_gate_start(*work_source);
         stop_work_gate = dgb::start_periodic(ioc, dgb::kWorkGateTick,
             [&p2p_node, &coin_p2p, srv, ws = work_source.get(), cell = stratum_best_share, require_peers,
              steady_sec, gate]() {
@@ -2433,7 +2479,14 @@ int run_node(const core::CoinParams& params, bool testnet,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: run_node binds its own core::StratumServer on
+        // stratum_port (DGBWorkSource, with --stratum-http / --stratum-tls);
+        // a nonzero value here makes WebServer::start() build a second one on
+        // the same port (start_stratum_server), whose bind fails "Address
+        // already in use". The call stays: the WebServer ctor's default
+        // stratum port is http_port + 10. The dashboard's worker port is
+        // set_worker_port below (as main_bip110 / main_dash).
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
