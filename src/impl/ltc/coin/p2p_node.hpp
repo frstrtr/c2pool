@@ -7,6 +7,7 @@
 #include "compact_blocks.hpp"
 #include "mempool.hpp"
 
+#include <chrono>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -63,6 +64,22 @@ private:
     std::unique_ptr<core::Timer> m_timeout_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
@@ -147,26 +164,53 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0
+            && std::chrono::steady_clock::now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+    }
+
+    /// Tests: the reconnect tick (default 30 s). Before connect().
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    bool stopped() const { return m_stopped; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
         // The highest-version fold is per connection.
@@ -202,6 +246,14 @@ public:
         );
 
         m_peer->write(msg_version);
+    }
+
+    // A dial that did not connect (refused, unreachable, resolve failed): it
+    // is no longer in flight, so the next tick dials again. This driver has
+    // no dial-failure hook for its owner (bip110's reports one before this).
+    void connect_failed(const NetService& /*addr*/) override
+    {
+        dial_ended();
     }
 
     void disconnect() override
@@ -513,6 +565,19 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = std::chrono::steady_clock::now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()

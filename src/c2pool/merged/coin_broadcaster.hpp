@@ -318,12 +318,24 @@ public:
         }
     }
 
+    /// Tests: called on each new slot's driver before it dials (the dial
+    /// interval, a handle to the driver).
+    using SlotConfigurator = std::function<void(ltc::coin::p2p::NodeP2P<BroadcasterConfig>&)>;
+    void set_slot_configurator(SlotConfigurator f) { m_slot_configurator = std::move(f); }
+
     void stop()
     {
         m_running = false;
         m_maintenance_timer.cancel();
         m_peer_manager.stop();
         std::lock_guard<std::mutex> lock(m_mutex);
+        // A slot still dialing is kept alive by its pending connect (slot_life):
+        // stop its driver, so it never dials again. stop() runs on the
+        // io_context's thread or after its loop has returned (each main runs
+        // the ioc on its main thread and stops or destroys the broadcaster
+        // after the loop), so the drivers' timers are touched without a post.
+        for (auto& [key, peer] : m_peers)
+            if (peer) peer->node_p2p.stop();
         m_peers.clear();
     }
 
@@ -751,6 +763,8 @@ private:
                 peer->node_p2p.enable_mempool_request();
             }
 
+            if (m_slot_configurator)
+                m_slot_configurator(peer->node_p2p);
             peer->node_p2p.connect(addr);
 
             // Send getaddr after connection for peer discovery
@@ -768,7 +782,12 @@ private:
         LOG_INFO << "[" << m_symbol << "] Disconnecting P2P peer: " << key;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_peers.erase(key);
+            if (auto it = m_peers.find(key); it != m_peers.end()) {
+                // A pending connect keeps the slot alive (slot_life): its
+                // driver is stopped so it never dials again.
+                if (it->second) it->second->node_p2p.stop();
+                m_peers.erase(it);
+            }
         }
         m_peer_manager.notify_disconnected(key);
     }
@@ -857,6 +876,7 @@ private:
     RawHeadersParser     m_raw_headers_parser;
     RawHeadersSink       m_raw_headers_sink;        // NMC AuxPoW header-feed (optional)
     RawBlockParser       m_raw_block_parser;
+    SlotConfigurator     m_slot_configurator;
     BlockLogQuiet        m_block_log_quiet;
     bool                 m_request_mempool{false};  // BIP 35 mempool sync
 };
