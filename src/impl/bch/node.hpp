@@ -23,6 +23,7 @@
 #include "config.hpp"
 #include "share.hpp"
 #include "share_tracker.hpp"
+#include "pool_hashrate.hpp"
 #include "peer.hpp"
 #include "messages.hpp"
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
@@ -146,9 +147,15 @@ protected:
         s.verified_count = static_cast<int>(m_tracker.verified.size());
         s.head_count = static_cast<int>(m_tracker.chain.get_heads().size());
         s.fork_count = s.head_count;
+        s.pool_hashrate = pool_hashrate_estimate();
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
         m_snapshot = s;
     }
+    // Pool hashrate (H/s) for the dashboard: this field was never filled, so
+    // /global_stats pool_hash_rate, the hashrate graph and local_stats read 0
+    // forever with a full sharechain. See pool_hashrate.hpp. Called from
+    // publish_snapshot() under the exclusive tracker lock (run_think).
+    double pool_hashrate_estimate() { return pool_hashrate_hps(m_tracker, m_best_share_hash); }
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
 

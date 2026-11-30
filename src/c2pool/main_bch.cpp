@@ -94,6 +94,7 @@ void print_banner(const char* argv0)
         << "       " << argv0 << " --pool [--testnet|--testnet4|--regtest] [--stratum [HOST:]PORT]\n"
         << "              [--peer HOST:PORT | --coin-p2p-discover] [--http [HOST:]PORT]\n"
         << "              [--sharechain-addnode HOST:PORT ...] [--anchor N] [--rpc-conf PATH]\n"
+        << "              [--abla-backfill-kbps N]\n"
         << "              [--give-author PCT] [-f|--fee PCT] [--node-owner-address ADDR]\n\n"
         << "Coin-network peer (there is NO default; --pool needs --peer OR --coin-p2p-discover):\n"
         << "  --peer HOST:PORT          explicit BCHN coin-network peer to dial. No\n"
@@ -152,6 +153,11 @@ void print_banner(const char* argv0)
         << "                            redialed with back-off (python --p2pool-node);\n"
         << "                            REPEATABLE. Given => no public seed list.\n"
         << "  --anchor N                cold-start ABLA floor anchor height\n"
+        << "  --abla-backfill-kbps N    cap (KiB/s) of the one-time block-body catch-up\n"
+        << "                            between the ABLA anchor and the tip, after header\n"
+        << "                            sync; never delays new tip blocks (default 1024,\n"
+        << "                            0 = off: templates keep the 32 MB floor;\n"
+        << "                            at most 1048576)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
@@ -708,6 +714,16 @@ static std::vector<std::byte> bch_magic_bytes(bool testnet, bool testnet4, bool 
     return ParseHexBytes(hex);
 }
 
+// --abla-backfill-kbps / embedded.abla_backfill_kbps: clamped to
+// [0, AblaBackfill::MAX_KBPS] (0 = off).
+static uint32_t clamp_backfill_kbps(long long v)
+{
+    if (v < 0) return 0;
+    if (v > static_cast<long long>(bch::coin::AblaBackfill::MAX_KBPS))
+        return bch::coin::AblaBackfill::MAX_KBPS;
+    return static_cast<uint32_t>(v);
+}
+
 int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              bool testnet4, bool regtest, uint32_t anchor_height,
              const std::string& stratum_addr, uint16_t stratum_port,
@@ -716,7 +732,8 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
              double dev_donation, double node_owner_fee,
              const std::string& node_owner_address,
-             bool coin_p2p_discover)
+             bool coin_p2p_discover,
+             uint32_t abla_backfill_kbps)
 {
     bch::PoolConfig::is_testnet = testnet;
 
@@ -820,7 +837,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover);
+                              coin_p2p_discover, abla_backfill_kbps);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -847,6 +864,7 @@ int main(int argc, char** argv)
     std::string http_addr = "0.0.0.0";
     uint16_t http_port = 0;           // 0 disables dashboard; --http sets it (H-STATS.944)
     uint32_t anchor_height = 0;       // cold-start ABLA floor anchor
+    uint32_t abla_backfill_kbps = bch::coin::AblaBackfill::DEFAULT_KBPS; // --abla-backfill-kbps
     uint16_t leg_c_p2p_port = 18444;  // BCHN regtest P2P default
     std::string rpc_conf;
     bool testnet = false;
@@ -911,6 +929,8 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--regtest") == 0)  { regtest = true; testnet = true; port = 18444; }
         else if (std::strcmp(argv[i], "--anchor") == 0 && i + 1 < argc)
             anchor_height = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
+            abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             std::string sp = argv[++i];
             const auto c = sp.rfind(char(58));  // ASCII colon
@@ -1095,6 +1115,9 @@ int main(int argc, char** argv)
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
+        if (rc.file_set("embedded.abla_backfill_kbps"))
+            abla_backfill_kbps = clamp_backfill_kbps(
+                rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
@@ -1149,7 +1172,8 @@ int main(int argc, char** argv)
     if (want_pool)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
-                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover);
+                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
+                        abla_backfill_kbps);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);

@@ -49,6 +49,17 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
+    # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
+    # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
+    target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # Header rules on the mainnet anchored root (real 955701 header accepted,
+    # PoW / genesis-child / MTP / future-time rejections): rides the allowlisted
+    # bch_asert_kat_test; its main() calls run_seed_time_asert_checks().
+    target_sources(bch_asert_kat_test PRIVATE seed_time_asert_kat_test.cpp)
+    # Header rules on the anchored root + the stored-chain check (store kept
+    # only when it is this chain's; otherwise moved aside as .bad-<time>).
+    target_sources(bch_asert_kat_test PRIVATE header_store_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
@@ -69,6 +80,16 @@ if(BUILD_TESTING)
     target_compile_definitions(bch_share_remove_owns_data_test PRIVATE
         BCH_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
     add_test(NAME bch_share_remove_owns_data_test COMMAND bch_share_remove_owns_data_test)
+
+    # BIP34 height-push KAT: build_bip34_height_push == BCHN `CScript() << h`
+    # (OP_0 / OP_1..OP_16 / minimal push) for 0,1,16,17,0x7f,0x80,21M + the
+    # validator's OP_n acceptance and non-canonical rejection. Reads
+    # work_source.cpp to pin that stratum calls the one consensus encoder.
+    add_executable(bch_bip34_height_push_kat_test bip34_height_push_kat_test.cpp)
+    target_include_directories(bch_bip34_height_push_kat_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_definitions(bch_bip34_height_push_kat_test PRIVATE
+        BCH_WORK_SOURCE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../stratum/work_source.cpp")
+    add_test(NAME bch_bip34_height_push_kat_test COMMAND bch_bip34_height_push_kat_test)
 
     # Restart-reorg SupersedeHint behavioral KAT (BCH-lane mirror of the
     # dash/btc/dgb/ltc KATs): drives the REAL bch::ShareTracker accounting —
@@ -226,6 +247,14 @@ if(BUILD_TESTING)
         btclibs)
     add_test(NAME bch_embedded_daemon_assembly_test COMMAND bch_embedded_daemon_assembly_test)
 
+    # Cold-start KATs (bch.voidbind 2026-11-29) ride this allowlisted target
+    # (no new executable, no build.yml change): the pool-mode header origin at
+    # the BCHN anchor, the tip-follow / backfill body policy, and the restart
+    # reload of headers + ABLA cursor; main() calls run_cold_start_*_checks().
+    target_sources(bch_embedded_daemon_assembly_test PRIVATE
+        cold_start_origin_kat_test.cpp
+        cold_start_restart_kat_test.cpp)
+
     # M5 embedded-daemon body tests (#156): EmbeddedDaemon / EmbeddedCoinNode /
     # CoinNode-seam coverage that was authored alongside the body but never wired
     # into CMake -> it built locally yet never ran in CI (authored-but-unrun =
@@ -321,6 +350,12 @@ if(BUILD_TESTING)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp"
         BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp")
+    # Dashboard feeds KAT (bch.voidbind 2026-11-29): pool_hash_rate from the
+    # share chain, embedded_peers = a completed handshake, /api/coin_peers
+    # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,

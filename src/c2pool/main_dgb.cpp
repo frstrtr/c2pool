@@ -911,12 +911,21 @@ int run_node(const core::CoinParams& params, bool testnet,
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
     p2p_node.core::Server::listen(effective_p2p_port);
-    std::cout << "[DGB] sharechain peer listening on port "
-              << effective_p2p_port
-              << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
-              << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-              << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
-              << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+        std::cout << "[DGB] sharechain peer listening on port "
+                  << *bound
+                  << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    else
+        std::cout << "[DGB] sharechain NOT listening (bind :"
+                  << effective_p2p_port << " failed), outbound only, no addrme"
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
     p2p_node.start_outbound_connections();  // no-op until seed hosts exist
 
     // ── #82 dual-path won-block CLOSER: sharechain (pool) arm ─────────────
@@ -1876,6 +1885,17 @@ int run_node(const core::CoinParams& params, bool testnet,
             LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
                         << " exists and is IGNORED while --v36-ratchet is off";
     }
+#ifdef AUX_DOGE
+    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
+    // node's own DOGE payouts count them at their DGB payout key (operator
+    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
+    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
+    // only while the node mints V35 (the version policy). Node-local: the V36
+    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
+    if (mm_manager)
+        p2p_node.tracker().set_pre_v36_parent_key_payouts(
+            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
+#endif // AUX_DOGE
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
