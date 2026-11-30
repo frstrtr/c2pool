@@ -28,9 +28,11 @@
 //     dereference that crashed in prod CANNOT happen.
 //
 // (A)-(C) are zero-socket / deterministic: nothing dials, resolves, or accepts.
-// (D)-(F) dial 127.0.0.1 only: one connect pending at most while reconnect
+// (D)-(H) dial 127.0.0.1 only: one connect pending at most while reconnect
 // ticks fire; a stopped driver adopts no late connection; the broadcaster
-// stops a slot it prunes.
+// stops a slot it prunes, which still reports its dial's failure; a dial that
+// ended (refused, or connected then closed) lets the next tick dial; the coin
+// peer pool stops a peer it drops.
 //
 // TRUE ACCEPTANCE GATE: this KAT is necessary but NOT sufficient — e527abfe's
 // KAT passed and the fix still failed live. The real gate is a crash-free soak
@@ -38,6 +40,7 @@
 // runs it). Do not over-claim from a green KAT.
 // ---------------------------------------------------------------------------
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -55,6 +58,10 @@
 #include <core/socket.hpp>            // core::make_socket / core::ICommunicator
 #include "../p2p_node.hpp"           // bip110::coin::p2p::NodeP2P (the REAL type)
 #include "../broadcaster.hpp"        // (F) Bip110Broadcaster::prune_dead
+#include "../coin_peer_pool_p2p.hpp" // (H) make_pool_peer
+
+#include <poll.h>
+#include <sys/socket.h>
 
 using bip110::coin::p2p::NodeP2P;
 
@@ -110,16 +117,36 @@ int syn_sent_to(uint16_t port)
     std::string line;
     std::getline(in, line);   // header
     char want[16];
-    std::snprintf(want, sizeof want, ":%04X", port);
+    std::snprintf(want, sizeof want, "0100007F:%04X", port);
     int n = 0;
     while (std::getline(in, line)) {
         std::istringstream ss(line);
         std::string sl, local, remote, st;
         ss >> sl >> local >> remote >> st;
-        if (st == "02" && remote.size() >= 5 && remote.compare(remote.size() - 5, 5, want) == 0)
+        if (st == "02" && remote == want)
             ++n;
     }
     return n;
+}
+
+// Bytes read from fd until EOF, an error or `ms` (eof: the peer closed).
+size_t read_until(int fd, int ms, bool& eof)
+{
+    size_t got = 0;
+    eof = false;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return got;
+        pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, static_cast<int>(left)) <= 0) return got;
+        char buf[512];
+        const ssize_t n = ::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (n == 0) { eof = true; return got; }
+        if (n < 0) return got;
+        got += static_cast<size_t>(n);
+    }
 }
 
 struct IoRunner {
@@ -270,11 +297,7 @@ int main()
             boost::asio::io_context pio;
             tcp::socket peer(pio);
             lis.accept(peer, ec);
-            struct timeval tv{2, 0};
-            ::setsockopt(peer.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-            char buf[256];
-            got = peer.read_some(boost::asio::buffer(buf), ec);
-            eof = (ec == boost::asio::error::eof);
+            got = read_until(peer.native_handle(), 2000, eof);
         }
         std::printf("  [info] (E) bytes from a stopped driver's late connection: %zu (eof=%d)\n", got, eof ? 1 : 0);
         expect_true("[E] a stopped driver closes a connection that completes late (no version sent)",
@@ -290,8 +313,10 @@ int main()
         boost::asio::io_context fioc;
         bip110::coin::Bip110Broadcaster<KatConfig> pool(&fioc, nullptr, &cfg, 4);
         std::weak_ptr<core::INetwork> slot_ref;
+        std::atomic<int> dial_failed{0};
         pool.set_slot_configurator([&](NodeP2P<KatConfig>& n) {
             n.set_reconnect_interval(1);
+            n.set_on_dial_failed([&](const NetService&) { ++dial_failed; });
             slot_ref = n.weak_from_this();
         });
         pool.set_live_predicate([](const NodeP2P<KatConfig>&) { return false; });
@@ -311,6 +336,107 @@ int main()
                         stopped ? 1 : 0, n);
             expect_true("[F] a pruned slot still dialing is stopped", stopped);
             expect_true("[F] and leaves at most its one pending connect", n <= 1);
+            // The address goes away: the pending connect fails (RST on the
+            // next SYN). The pruned slot still reports it, so the scorer counts
+            // the attempt.
+            {
+                boost::system::error_code ig;
+                bh.filler.close(ig);
+                bh.acc.close(ig);
+            }
+            for (int i = 0; i < 100 && dial_failed.load() == 0; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::printf("  [info] (F) dial failures reported by the pruned slot: %d\n", dial_failed.load());
+            expect_true("[F] a pruned slot reports the failure of its pending dial", dial_failed.load() >= 1);
+        }
+    }
+
+    // ── (G) A DIAL THAT ENDS IS NO LONGER IN FLIGHT ──
+    // A refused dial (connect_failed) and a dropped connection (connected,
+    // then the peer closes) each let the next tick dial again.
+    {
+        boost::asio::io_context gioc;
+        uint16_t closed_port = 0;
+        {
+            tcp::acceptor probe(gioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+            closed_port = probe.local_endpoint().port();
+        }   // closed: a dial there is refused
+        auto node = std::make_shared<NodeP2P<KatConfig>>(&gioc, nullptr, &cfg, "kat-G1");
+        node->set_lifetime(node);
+        node->set_reconnect_interval(1);
+        std::atomic<int> failed{0};
+        node->set_on_dial_failed([&](const NetService&) { ++failed; });
+        {
+            IoRunner run(gioc);
+            on_io(gioc, [&] { node->connect(NetService("127.0.0.1", closed_port)); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(3300));
+            on_io(gioc, [&] { node->stop(); });
+        }
+        std::printf("  [info] (G) refused dials in ~3 s with a 1 s tick: %d\n", failed.load());
+        expect_true("[G] after a refused dial the next tick dials again", failed.load() >= 2);
+        node.reset();
+
+        boost::asio::io_context hioc;
+        tcp::acceptor lis(hioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        const uint16_t port = lis.local_endpoint().port();
+        auto node2 = std::make_shared<NodeP2P<KatConfig>>(&hioc, nullptr, &cfg, "kat-G2");
+        node2->set_lifetime(node2);
+        node2->set_reconnect_interval(1);
+        bool second = false;
+        {
+            IoRunner run(hioc);
+            on_io(hioc, [&] { node2->connect(NetService("127.0.0.1", port)); });
+            boost::asio::io_context pio;
+            boost::system::error_code ec;
+            {
+                tcp::socket first(pio);
+                lis.accept(first, ec);
+            }   // the peer closes the first connection
+            lis.non_blocking(true, ec);
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+            while (!second && std::chrono::steady_clock::now() < end) {
+                tcp::socket again(pio);
+                lis.accept(again, ec);
+                if (!ec) second = true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            on_io(hioc, [&] { node2->stop(); });
+        }
+        expect_true("[G] after a connection the peer closed the next tick dials again", second);
+        node2.reset();
+    }
+
+    // ── (H) THE COIN PEER POOL STOPS A PEER IT DROPS ──
+    // make_pool_peer's peer stops its driver on destruction: a dial still
+    // pending keeps the driver alive, and it must not dial again.
+    {
+        Blackhole bh;
+        boost::asio::io_context pio;
+        std::weak_ptr<core::INetwork> drv;
+        {
+            IoRunner run(pio);
+            std::unique_ptr<bip110::coin::PoolPeer> peer;
+            on_io(pio, [&] {
+                peer = bip110::coin::make_pool_peer<KatConfig>(
+                    &pio, &cfg, NetService("127.0.0.1", bh.port), bip110::coin::PoolPeerHooks{},
+                    [&](NodeP2P<KatConfig>& d) {
+                        d.set_reconnect_interval(1);
+                        drv = d.weak_from_this();
+                    });
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            on_io(pio, [&] { peer.reset(); });   // the pool drops it
+            std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+            bool stopped = false;
+            on_io(pio, [&] {
+                if (auto s = drv.lock())
+                    if (auto* n = dynamic_cast<NodeP2P<KatConfig>*>(s.get())) stopped = n->stopped();
+            });
+            const int n = syn_sent_to(bh.port);
+            std::printf("  [info] (H) dropped pool peer: stopped=%d, connects pending 3.5 s later: %d\n",
+                        stopped ? 1 : 0, n);
+            expect_true("[H] a pool peer dropped while dialing has its driver stopped", stopped);
+            expect_true("[H] and leaves at most its one pending connect", n <= 1);
         }
     }
 

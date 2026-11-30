@@ -121,15 +121,17 @@ private:
     bool m_eviction_enabled{true};
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
-    // One dial at a time: set when a dial starts, cleared when it ends
-    // (connected() / connect_failed()). A TCP connect to a host that never
-    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s), longer
-    // than the reconnect tick; a tick that dialed anyway stacked connects, and
-    // each pending connect also kept a driver its owner had dropped alive, so
-    // that driver kept redialing. A dial older than DIAL_IN_FLIGHT_MAX counts
-    // as ended (a completion that never reported must not stop redials).
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
     static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
-    bool m_dial_in_flight = false;
+    int m_dials_in_flight = 0;
     std::chrono::steady_clock::time_point m_dial_started{};
     // stop(): the owner dropped this driver; no dial starts, a dial that still
     // completes is closed.
@@ -286,7 +288,7 @@ public:
 
     bool dial_in_flight() const
     {
-        return m_dial_in_flight
+        return m_dials_in_flight > 0
             && std::chrono::steady_clock::now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
     }
 
@@ -297,7 +299,7 @@ public:
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
-        m_dial_in_flight = false;
+        dial_ended();
         if (m_stopped) {   // dialed before the owner dropped this driver
             socket->close();
             return;
@@ -376,8 +378,9 @@ public:
     // the driver/reconnect loop owns the actual retry (no retry-storm).
     void connect_failed(const NetService& addr) override
     {
-        m_dial_in_flight = false;
-        if (m_stopped) return;
+        dial_ended();
+        // Reported for a stopped driver too: the scorer counts the attempt
+        // (a dead peer pruned mid-dial is not redrawn as untried).
         if (m_on_dial_failed)
             m_on_dial_failed(addr);
     }
@@ -779,9 +782,15 @@ private:
 
     void start_dial()
     {
-        m_dial_in_flight = true;
+        ++m_dials_in_flight;
         m_dial_started = std::chrono::steady_clock::now();
         core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()
