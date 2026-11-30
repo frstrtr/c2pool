@@ -162,7 +162,13 @@ void NodeImpl::send_ping(peer_ptr peer)
 void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
 {
     auto addr = socket->get_addr();
-    bool is_outbound = m_pending_outbound.erase(addr) > 0;
+    // An outbound dial is pending under the NetService it was made for, which
+    // for a HOST:PORT name is the name, not the endpoint it landed on: clear it
+    // by the dial target the Factory hands over (as bch/node.cpp does).
+    const NetService dialed = socket->dial_target().value_or(addr);
+    bool is_outbound = m_pending_outbound.erase(dialed) > 0;
+    if (dialed != addr)
+        is_outbound = m_pending_outbound.erase(addr) > 0 || is_outbound;
 
     // Reject banned peers
     if (is_banned(addr))
@@ -172,6 +178,45 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         return;
     }
 
+    // One socket per endpoint: m_connections is keyed by it, and
+    // base_t::connected overwrites the entry, so a second socket would replace
+    // the held peer (its traffic then reaches an unknown peer, or the held one
+    // is orphaned). A dial of a HOST:PORT name lands here when the name
+    // resolves to an endpoint we already hold.
+    // The quiet connection a new socket replaces: its dial target and aliases
+    // move to the new peer, as on a duplicate-nonce replace.
+    std::optional<NetService> carried_dialed;
+    std::set<NetService> carried_aliases;
+    if (auto held = m_connections.find(addr); held != m_connections.end() && held->second)
+    {
+        auto& old = held->second;
+        if (std::chrono::steady_clock::now() - old->m_last_recv < dup_stale_after())
+        {
+            // Live: close the new socket (its reads stop without reporting an
+            // error for the endpoint). A name that landed on a link first made
+            // by IP becomes that link's dial target; another name that lands on
+            // a link already dialed by name becomes an alias of it. Either way
+            // it is skipped from now on.
+            if (is_outbound && dialed != addr)
+            {
+                if (!old->m_dialed || same_endpoint(*old->m_dialed, addr))
+                    old->m_dialed = dialed;
+                else if (!same_endpoint(*old->m_dialed, dialed) && old->m_aliases.size() < MAX_PEER_ALIASES)
+                    old->m_aliases.insert(dialed);
+            }
+            LOG_INFO << "[Pool] Already connected to " << addr.to_string()
+                     << (dialed != addr ? " (dialed as " + dialed.to_string() + ")" : std::string{})
+                     << ": closing the new connection";
+            socket->close();
+            return;
+        }
+        // Quiet past DUP_STALE_AFTER: the new socket replaces it.
+        LOG_INFO << "[Pool] Replacing the quiet connection to " << addr.to_string();
+        carried_dialed = old->m_dialed;
+        carried_aliases = old->m_aliases;
+        close_connection(addr);
+    }
+
     // Let BaseNode create the peer and set up the timeout timer
     base_t::connected(socket);
 
@@ -179,6 +224,14 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
+    if (is_outbound)
+        peer->m_dialed = dialed;
+    for (const auto& a : carried_aliases)
+        if (peer->m_aliases.size() < MAX_PEER_ALIASES)
+            peer->m_aliases.insert(a);
+    if (carried_dialed && !(peer->m_dialed && same_endpoint(*peer->m_dialed, *carried_dialed))
+        && peer->m_aliases.size() < MAX_PEER_ALIASES)
+        peer->m_aliases.insert(*carried_dialed);
     send_version(peer);
 }
 
@@ -331,7 +384,8 @@ void NodeImpl::send_version(peer_ptr peer)
         addr_t{1, peer->addr()},              // addr_to (the remote)
         addr_t{1, NetService{"0.0.0.0", m_tracker.m_params->p2p_port}}, // addr_from (us)
         m_nonce,
-        m_software_version,
+        m_dupkeep_enabled ? m_software_version + DUPKEEP_TOKEN   // capability: keep-live on a duplicate nonce
+                          : m_software_version,
         1,                                    // mode (always 1 for legacy compat)
         advertised_best_share()               // verified head, or raw head pre-sync (ROOT-2)
     );
@@ -360,10 +414,24 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         peer->m_other_version = msg->m_version;
         peer->m_other_subversion = msg->m_subversion;
         peer->m_other_services = msg->m_services;
+        peer->m_dupkeep = msg->m_subversion.find(DUPKEEP_TOKEN) != std::string::npos;
+        peer->m_python = python_subversion(msg->m_subversion);
 
         if (m_nonce == msg->m_nonce)
         {
                 LOG_WARNING << "[Pool] was connected to self";
+                ++m_self_connections;
+                // The address we dialed leads back to us: never dial it again,
+                // as configured (a HOST:PORT name) and as resolved. The host
+                // ban below then stays at its first score.
+                if (m_outbound_addrs.contains(peer->addr()) && m_self_addrs.size() < MAX_SELF_ADDRS)
+                {
+                        m_self_addrs.insert(peer->addr());
+                        if (peer->m_dialed)
+                                m_self_addrs.insert(*peer->m_dialed);
+                        LOG_INFO << "[Pool] " << (peer->m_dialed ? *peer->m_dialed : peer->addr()).to_string()
+                                 << " is this node's own listen address: not dialed again";
+                }
                 ban_self_connection(peer->addr());
                 return std::nullopt;
         }
@@ -391,26 +459,114 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
-        // Duplicate-nonce policy: REPLACE-OLD (accept-then-drop busy-loop fix).
-        // A peer redialing with the same (per-process) nonce is signalling its
-        // previous connection is gone from its side. The existing m_peers entry is
-        // very likely a half-dead connection we have not yet timed out (up to
-        // PEER_TIMEOUT_TIME away). Silently dropping the NEW dial — the pre-fix
-        // behaviour — wastes the accepted socket and forces the peer into a ~3s
-        // redial busy-loop, starving it of the bulk chain download it is asking
-        // for. Instead close the stale connection and accept the newest one, so a
-        // behind/fresh peer is actually served. Logged at INFO with the reason.
+        // Duplicate-nonce policy. A second connection with a nonce we already
+        // hold is either the same node dialing us while it is linked to us
+        // (both sides dial each other), or a redial after its old connection
+        // died on its side.
+        //   KEEP-LIVE (p2pool's "duplicate connection"): while the old connection
+        //   had traffic within DUP_STALE_AFTER it is live, so the new one is
+        //   dropped and the link stays up. Between c2pool nodes with
+        //   DUPKEEP_TOKEN, one exception: an opposite-direction duplicate from
+        //   the same IP (each side dialed once, e.g. both at startup) keeps the
+        //   one dialed by the node with the lower nonce on both sides: they see
+        //   the same pair, so exactly one link survives. A python p2pool peer
+        //   always drops the newcomer (p2p.py:188-193), so with it the live link
+        //   is kept, without the tie-break: both ends keep the same one.
+        //   REPLACE-STALE: an old connection quiet for DUP_STALE_AFTER (the
+        //   peer timeout) is the one the timeout reaps; close it and accept the
+        //   new one, so a redialing peer is not held off past the timeout (the
+        //   accept-then-drop busy loop this policy replaced).
+        //   These rules apply when the old link's peer or the newcomer
+        //   advertises DUPKEEP_TOKEN or is python. Between c2pool peers that do
+        //   not, the newest connection is accepted, as those peers do (no gap
+        //   on a swap).
         if (auto dup = m_peers.find(msg->m_nonce); dup != m_peers.end())
         {
                 NetService old_addr = dup->second ? dup->second->addr() : NetService{};
-                LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
-                         << msg->m_addr_from.m_endpoint.to_string()
-                         << " (nonce match): closing previous " << old_addr.to_string()
-                         << ", accepting new " << peer->addr().to_string();
+                // Records an outbound connection's dial target and resolved
+                // endpoint as aliases of the peer that survives the duplicate.
+                auto add_alias = [](const peer_ptr& to, const NetService& a) {
+                        if (to->m_aliases.size() < MAX_PEER_ALIASES)
+                                to->m_aliases.insert(a);
+                };
+                auto add_aliases_of = [&](const peer_ptr& from) {
+                        if (!dup->second || !from) return;
+                        if (from->m_dialed) add_alias(dup->second, *from->m_dialed);
+                        add_alias(dup->second, from->addr());
+                };
+                const bool python = (dup->second && dup->second->m_python) || peer->m_python;
+                const bool keep_live_rules = m_dupkeep_enabled
+                    && (python || (dup->second && dup->second->m_dupkeep) || peer->m_dupkeep);
+                if (keep_live_rules && dup->second && old_addr != peer->addr()
+                    && std::chrono::steady_clock::now() - dup->second->m_last_recv < dup_stale_after())
+                {
+                        const bool same_ip = old_addr.address() == peer->addr().address();
+                        const bool old_out = m_outbound_addrs.contains(old_addr);
+                        const bool new_out = m_outbound_addrs.contains(peer->addr());
+                        // The link we dialed is the outbound one; keep it iff our nonce is lower.
+                        const bool keep_new = !python && same_ip && (old_out != new_out)
+                                              && (new_out == (m_nonce < msg->m_nonce));
+                        if (!keep_new)
+                        {
+                                // Our dial reached a node we are already linked
+                                // to: the address it was dialed as and the one it
+                                // landed on are that peer's, so the dialer skips
+                                // them while the link is held.
+                                if (new_out)
+                                        add_aliases_of(peer);
+                                LOG_INFO << "[Pool] Duplicate connection for peer "
+                                         << msg->m_addr_from.m_endpoint.to_string()
+                                         << " (nonce match" << (python ? ", python peer" : "")
+                                         << "): keeping the live " << old_addr.to_string()
+                                         << ", dropping new " << peer->addr().to_string();
+                                return std::nullopt;
+                        }
+                        LOG_INFO << "[Pool] Duplicate connection for peer "
+                                 << msg->m_addr_from.m_endpoint.to_string()
+                                 << " (nonce match, same IP, opposite directions): keeping the one dialed by the lower nonce, "
+                                 << peer->addr().to_string() << "; closing " << old_addr.to_string();
+                }
+                else
+                {
+                        LOG_INFO << "[Pool] Replacing " << (keep_live_rules ? "stale " : "")
+                                 << "duplicate connection for peer "
+                                 << msg->m_addr_from.m_endpoint.to_string()
+                                 << " (nonce match" << (keep_live_rules ? "" : ", peer accepts the newest")
+                                 << "): closing previous " << old_addr.to_string()
+                                 << ", accepting new " << peer->addr().to_string();
+                }
+                // The tie-break, the stale case and accept-newest drop the old
+                // connection. The new one inherits its aliases, and an old
+                // outbound connection's dial target and endpoint become aliases
+                // of the new one, so the dialer does not reach for the old address.
+                if (dup->second && old_addr != peer->addr())
+                {
+                        for (const auto& a : dup->second->m_aliases)
+                                add_alias(peer, a);
+                        if (m_outbound_addrs.contains(old_addr))
+                        {
+                                if (dup->second->m_dialed) add_alias(peer, *dup->second->m_dialed);
+                                add_alias(peer, old_addr);
+                        }
+                }
                 m_peers.erase(dup);
                 m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
                 if (old_addr != peer->addr())
                         close_connection(old_addr);
+        }
+
+        // Where the peer listens. A c2pool node sends its configured listen
+        // port as addr_from (and its own addrme right after the handshake). A
+        // python node sends the local end of THIS connection (p2p.py:65-68:
+        // transport.getHost()), its listen port only on a connection we dialed.
+        if (peer->m_python)
+        {
+                if (m_outbound_addrs.contains(peer->addr()))
+                        peer->m_listen_addr = peer->m_dialed ? *peer->m_dialed : peer->addr();
+        }
+        else if (msg->m_addr_from.m_endpoint.port() != 0)
+        {
+                peer->m_listen_addr = listen_endpoint(peer->addr(), msg->m_addr_from.m_endpoint.port());
         }
 
         peer->m_nonce = msg->m_nonce;
@@ -723,17 +879,38 @@ bool NodeImpl::admit_or_evict_oldest(std::size_t n, std::size_t admit_bytes, con
 void NodeImpl::ban_self_connection(const NetService& addr)
 {
     const std::string host = addr.address();
-    if (host == "127.0.0.1")
+    // Canonical exempts loopback; here every loopback address is (127.0.0.0/8,
+    // ::1, v4-mapped), by address type rather than one spelling.
+    if (loopback_host(host))
         return;
 
     const auto now = std::chrono::steady_clock::now();
     run_forgiveness(now);
+    // Bounded: a new host past MAX_BANSCORES evicts the lowest score first.
+    if (!m_banscores.contains(host) && m_banscores.size() >= MAX_BANSCORES)
+    {
+        auto lowest = std::min_element(m_banscores.begin(), m_banscores.end(),
+                                       [](const auto& a, const auto& b) { return a.second < b.second; });
+        m_banscores.erase(lowest);
+    }
     const long long score = ++m_banscores[host];
     const auto duration = std::chrono::seconds(3600LL * score * score);
     m_ip_ban_list[host] = now + duration;
     LOG_WARNING << "[Pool] Self-connection via " << addr.to_string()
                 << ": banning host " << host << " for " << duration.count()
                 << "s (banscore " << score << ")";
+}
+
+void NodeImpl::prune_expired_bans(std::chrono::steady_clock::time_point now)
+{
+    for (auto it = m_ban_list.begin(); it != m_ban_list.end(); ) {
+        if (it->second <= now) it = m_ban_list.erase(it);
+        else ++it;
+    }
+    for (auto it = m_ip_ban_list.begin(); it != m_ip_ban_list.end(); ) {
+        if (it->second <= now) it = m_ip_ban_list.erase(it);
+        else ++it;
+    }
 }
 
 // One canonical pass, p2pool-merged-v36 p2p.py:787-791: every scored host loses
@@ -754,9 +931,13 @@ void NodeImpl::forgive_transgressions()
 
 // Canonical runs the pass from a LoopingCall started with the node (:783-784,
 // every 3600 s). Here the passes that fell due since the node started are
-// applied on the next think cycle, or before a new offence is scored.
+// applied on the next think cycle, or before a new offence is scored. Expired
+// bans (m_ban_list, m_ip_ban_list) are pruned on the same calls, so the host
+// ban map holds only bans still inside their window.
 void NodeImpl::run_forgiveness(std::chrono::steady_clock::time_point now)
 {
+    // Expired bans leave both ban maps on the same clock.
+    prune_expired_bans(now);
     if (now <= m_forgiveness_epoch)
         return;
     const auto due = static_cast<uint64_t>(
@@ -2702,8 +2883,12 @@ void NodeImpl::start_outbound_connections()
         {
             if (needed == 0)
                 break;
-            // Skip if already connected, already dialing, or banned
-            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
+            // Skip if already connected (by endpoint, or by an address a held
+            // connection was dialed as or reached under), already dialing, banned, our own
+            // address, or when a peer we hold listens there (its inbound link to
+            // us comes from another port, so m_connections alone does not show it).
+            if (m_connections.contains(ap.addr) || linked_by_dial_target(ap.addr) || m_pending_outbound.contains(ap.addr)
+                || is_banned(ap.addr) || linked_to_listen_addr(ap.addr) || m_self_addrs.contains(ap.addr))
                 continue;
             // A peer refused as too old for share version 3601: not redialed
             // for an hour (it is not banned).
@@ -2713,6 +2898,7 @@ void NodeImpl::start_outbound_connections()
 
             LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
             m_pending_outbound.insert(ap.addr);
+            on_dial_attempt(ap.addr);
             core::Client::connect(ap.addr);
             --needed;
         }
@@ -2721,9 +2907,32 @@ void NodeImpl::start_outbound_connections()
     // Initial burst
     try_connect_peers();
 
-    // Periodic maintenance — every 30 seconds, check if we need more outbound peers
+    // Periodic maintenance — every m_connect_interval (30) seconds, check if we
+    // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
-    m_connect_timer->start(30, try_connect_peers);
+    m_connect_timer->start(m_connect_interval, try_connect_peers);
+}
+
+bool NodeImpl::linked_to_listen_addr(const NetService& addr) const
+{
+    for (const auto& [nonce, p] : m_peers)
+        if (p && p->m_listen_addr && same_endpoint(*p->m_listen_addr, addr))
+            return true;
+    return false;
+}
+
+bool NodeImpl::linked_by_dial_target(const NetService& addr) const
+{
+    for (const auto& [ep, p] : m_connections)
+    {
+        if (!p) continue;
+        if (p->m_dialed && same_endpoint(*p->m_dialed, addr))
+            return true;
+        for (const auto& alias : p->m_aliases)
+            if (same_endpoint(alias, addr))
+                return true;
+    }
+    return false;
 }
 
 void NodeImpl::evict_caches_io_phase()
@@ -3112,11 +3321,6 @@ void NodeImpl::run_think()
                 m_ban_list[bad_addr] = now + m_ban_duration;
             }
 
-            // Expire old bans
-            for (auto it = m_ban_list.begin(); it != m_ban_list.end(); ) {
-                if (it->second <= now) it = m_ban_list.erase(it);
-                else ++it;
-            }
 
 
             // Clear stale download set (p2pool node.py:108-141)

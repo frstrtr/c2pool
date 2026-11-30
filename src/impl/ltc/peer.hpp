@@ -8,6 +8,8 @@
 #include <map>
 #include <set>
 #include <optional>
+#include <string>
+#include <core/netaddress.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/uint256.hpp>
 
@@ -21,6 +23,31 @@ struct Peer
     uint64_t m_other_services;
     uint64_t m_nonce;
     std::chrono::steady_clock::time_point m_connected_at{std::chrono::steady_clock::now()};
+    // When a message last arrived on this connection (stamped at the receive
+    // choke point, pool::Node::handle, next to the peer-timeout restart). A
+    // link not quiet for DUP_STALE_AFTER is live: a duplicate-nonce connection
+    // replaces it only by the rules in NodeImpl::handle_version.
+    std::chrono::steady_clock::time_point m_last_recv{std::chrono::steady_clock::now()};
+    // Where the peer accepts connections: this connection's IP and the port it
+    // listens on. The dialer skips an address a connected peer listens on.
+    std::optional<NetService> m_listen_addr;
+    bool m_addrme_seen{false};   // only the first addrme (port != 0) on a connection is the peer's own
+    // For an outbound connection: the address we dialed, as configured (a
+    // HOST:PORT name stays a name); the socket's endpoint is the resolved one.
+    std::optional<NetService> m_dialed;
+    // Other addresses this peer was reached under (IPv4 and IPv6, NAT and
+    // public): the dial target and resolved endpoint of each outbound
+    // duplicate the duplicate-nonce rule dropped or that replaced this link,
+    // carried over on a replace. The dialer skips them while the peer is
+    // held. At most NodeImpl::MAX_PEER_ALIASES.
+    std::set<NetService> m_aliases;
+    // The peer's subversion carries DUPKEEP_TOKEN: it keeps a live link on a
+    // duplicate nonce instead of accepting the newest connection.
+    bool m_dupkeep{false};
+    // The peer is python p2pool (its subversion is not c2pool's): it keeps
+    // the first connection on a duplicate nonce (p2p.py "Detected duplicate
+    // connection").
+    bool m_python{false};
 
     std::set<uint256> m_remote_txs; // hashes
     // int32_t remote_remembered_txs_size = 0;

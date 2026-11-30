@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <optional>
 #include <source_location>
@@ -239,6 +240,10 @@ public:
             return;
         auto peer = Base::m_connections[service];
         peer->m_timeout->restart();
+        // When the last message arrived, for a lane whose Peer keeps it (the
+        // duplicate-link rule's DUP_STALE_AFTER clock). No code without it.
+        if constexpr (requires { peer->m_last_recv; })
+            peer->m_last_recv = std::chrono::steady_clock::now();
 
         if (peer->type() == PeerConnectionType::unknown)
         {

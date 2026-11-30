@@ -35,6 +35,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl + real loopback peer. Same folding rule: into the existing
     # allowlisted target.
     #
+    # p2p_duplicate_link_test.cpp: the sharechain duplicate-link rules (keep a
+    # live link, the same-IP lower-nonce tie-break, replace a stale one, the
+    # python p2pool arm, the dialer's listen-address skip, own address dialed
+    # once) on REAL ltc::Node instances over 127.0.0.1. Same folding rule:
+    # into the existing allowlisted target.
+    #
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
@@ -549,6 +555,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
         own_share_reject_marks_test.cpp
+        p2p_duplicate_link_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
