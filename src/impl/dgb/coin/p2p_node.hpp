@@ -220,6 +220,14 @@ public:
             socket->close();
             return;
         }
+        // Dialed for a target the owner has since moved this driver off (the
+        // standalone failover dials the next coin peer while the previous
+        // dial is still pending): closed unused, so the previous target never
+        // becomes the connection the owner's current target is judged by.
+        if (socket->dial_target() && *socket->dial_target() != m_target_addr) {
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         ++m_connection_generation;   // a new connection: its messages are its own
         m_handshake_complete = false;
