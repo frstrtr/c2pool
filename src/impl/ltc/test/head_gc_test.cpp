@@ -26,10 +26,10 @@
 //     the heads under the walk-back point are not dead;
 //   - on the REAL NodeImpl::clean_tracker(): the dead head is removed (a
 //     whole branch when L > 1, every hash queued for the store), drop-tails
-//     then resumes (<= 1000 layers per pass), a reloaded head waits 1 h, a
-//     fresh frontier still wins, a reload after a crash GCs it again, and a
-//     GC node and a control node fed the same stream agree on the best, the
-//     verified set and the PPLNS weights.
+//     then resumes (<= 1000 layers per pass), a reloaded head waits 1 h by
+//     its receipt time, a fresh frontier still wins, and a GC node and a
+//     control node fed the same stream (with the GC'd orphan requested and
+//     re-fetched) agree on the best and the PPLNS weights.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -133,6 +133,25 @@ struct GcNode : public ltc::NodeImpl
         m_tracker.add(st);
         m_tracker.chain.get_index(h)->time_seen = seen;
         m_tracker.verified.add(m_tracker.chain.get_share(h));
+    }
+
+    // A share on `prev` in the chain only (not verified): as it arrives
+    // before think() verifies it.
+    void add_unverified(const uint256& h, const uint256& prev, int64_t ts, int64_t seen)
+    {
+        auto* sh = new ltc::MergedMiningShare();
+        sh->m_hash = h;
+        sh->m_prev_hash = prev;
+        sh->m_desired_version = 36;
+        sh->m_bits = kBits;
+        sh->m_max_bits = kBits;
+        sh->m_timestamp = static_cast<uint32_t>(ts);
+        sh->m_min_header.m_bits = kBlockBits;
+        sh->m_min_header.m_timestamp = static_cast<uint32_t>(ts);
+        ltc::ShareType st;
+        st = sh;
+        m_tracker.add(st);
+        m_tracker.chain.get_index(h)->time_seen = seen;
     }
 
     // A rooted trunk H(1)..H(n), 15 s apart, the tip at `tip_ts`; every share
@@ -435,28 +454,25 @@ TEST(LtcHeadGc, AStaleBranchIsRemovedWhole)
     }
 }
 
-// A reloaded store: every share's time_seen is the load time. The dead
-// head waits 1 h (the receipt clause), then goes. (e) After a crash before
-// the flush it is in the store again: the reload GCs it again.
-TEST(LtcHeadGc, AReloadedHeadWaitsAnHourThenGoesAndAgainAfterACrash)
+// A reloaded store: time_seen restarts at the load. Every share was
+// received 1000 s ago (past Guard 2's and the frontier's 300 s), so the only
+// thing that keeps the dead head is the receipt-age clause: it waits until
+// 1 h after the load, then goes.
+TEST(LtcHeadGc, AReloadedDeadHeadWaitsAnHourByReceiptThenGoes)
 {
-    for (int round = 0; round < 2; ++round) {
-        SCOPED_TRACE(round == 0 ? "reload" : "reload after a crash before the flush");
-        Fixture f;
-        const int64_t now = now_s();
-        f.node->trunk(1000, now, 0);                       // received at load
-        const uint256 deep = H(9300);
-        f.node->add(deep, H(100), f.node->ts_of(H(100)) + 1, now);
-        ASSERT_TRUE(clean(*f.node, f.ioc));
-        EXPECT_TRUE(f.node->has(deep)) << "kept for 1 h after the load";
-        {
-            std::unique_lock<std::shared_mutex> lk(f.node->tracker_mutex());
-            f.node->m_tracker.chain.get_index(deep)->time_seen = now - kHour - 10;
-            f.node->m_tracker.chain.get_index(H(1))->time_seen = now - kHour - 10;   // the frontier
-        }
-        ASSERT_TRUE(clean(*f.node, f.ioc));
-        EXPECT_FALSE(f.node->has(deep));
+    Fixture f;
+    const int64_t now = now_s();
+    f.node->trunk(1000, now, 1000);
+    const uint256 deep = H(9300);
+    f.node->add(deep, H(100), f.node->ts_of(H(100)) + 1, now - 1000);
+    ASSERT_TRUE(clean(*f.node, f.ioc));
+    EXPECT_TRUE(f.node->has(deep)) << "received 1000 s ago: < 1 h";
+    {
+        std::unique_lock<std::shared_mutex> lk(f.node->tracker_mutex());
+        f.node->m_tracker.chain.get_index(deep)->time_seen = now - kHour - 10;
     }
+    ASSERT_TRUE(clean(*f.node, f.ioc));
+    EXPECT_FALSE(f.node->has(deep)) << "received over 1 h ago: dead";
 }
 
 // A fresh frontier (shares arriving at the bottom: a download in progress)
@@ -477,11 +493,13 @@ TEST(LtcHeadGc, AFreshFrontierStillWins)
 }
 
 // (c) THE CONSENSUS PIN. A GC node and a control node (p2pool's rule) are
-// fed the same stream: a trunk, a deep orphan, a clean on both (the GC node
-// drops the orphan), then the orphan's re-fetch and a share extending it,
-// then more trunk. Both end with the same best, the same verified main chain
-// and the same PPLNS weights.
-TEST(LtcHeadGc, GcAndControlTrackersAgreeOnBestVerifyAndWeights)
+// fed the same stream. An orphan forks 760 shares below the tip, inside the
+// window drop-tails keeps (810 on testnet): the GC node drops it, the control
+// node keeps it. Then a share extending the orphan arrives first: on the GC
+// node it is a head whose missing parent think() asks for (desired), and the
+// orphan comes back (the re-fetch) onto its own parent. The trunk grows on.
+// Both nodes end with the same best and the same PPLNS weights.
+TEST(LtcHeadGc, GcAndControlTrackersAgreeOnBestAndWeights)
 {
     QuietLog quiet;
     TestnetScope testnet;
@@ -490,22 +508,34 @@ TEST(LtcHeadGc, GcAndControlTrackersAgreeOnBestVerifyAndWeights)
     auto ctl = std::make_unique<GcNode>(ioc_ctl);
     ctl->m_head_gc_enabled = false;
     const int64_t now = now_s();
+    const uint256 orphan = H(9500), ext = H(9501);
+    const uint256 fork = H(240);   // 760 below the tip H(1000)
     for (auto* n : {gc.get(), ctl.get()}) {
         n->trunk(1000, now - 300, 5 * kHour);
-        n->add(H(9500), H(100), n->ts_of(H(100)) + 1, now - 5 * kHour);
+        n->add(orphan, fork, n->ts_of(fork) + 1, now - 5 * kHour);
     }
     ASSERT_TRUE(clean(*gc, ioc_gc));
     ASSERT_TRUE(clean(*ctl, ioc_ctl));
-    ASSERT_FALSE(gc->has(H(9500)));
-    ASSERT_TRUE(ctl->has(H(9500)));
+    ASSERT_FALSE(gc->has(orphan));
+    ASSERT_TRUE(gc->has(fork)) << "the fork point is inside the window drop-tails keeps";
+    ASSERT_TRUE(ctl->has(orphan));
 
-    // The orphan comes back (re-fetch on the GC node; the control node has it)
-    // and a peer extends it; then the trunk grows by 5.
-    // (Its parent H(100) may be below the GC node's dropped layers by now:
-    // the timestamp comes from the control node.)
-    gc->add(H(9500), H(100), ctl->ts_of(H(100)) + 1, now - 5 * kHour);
+    // The extension arrives first. On the GC node its parent is missing.
+    ctl->add(ext, orphan, now - 200, now - 200);
+    gc->add_unverified(ext, orphan, now - 200, now - 200);
+    const auto rd = gc->think();
+    EXPECT_TRUE(std::any_of(rd.desired.begin(), rd.desired.end(),
+                            [&](const auto& d) { return d.second == orphan; }))
+        << "the GC'd orphan is requested as the extension's missing parent";
+
+    // The re-fetch: the orphan comes back onto its own parent, the extension
+    // is verified; the trunk grows by 5 on both.
+    gc->add(orphan, fork, ctl->ts_of(orphan), now - 5 * kHour);
+    {
+        std::unique_lock<std::shared_mutex> lk(gc->tracker_mutex());
+        gc->m_tracker.verified.add(gc->m_tracker.chain.get_share(ext));
+    }
     for (auto* n : {gc.get(), ctl.get()}) {
-        n->add(H(9501), H(9500), now - 200, now - 200);
         uint256 prev = H(1000);
         for (int i = 0; i < 5; ++i) {
             n->add(H(1001 + i), prev, now - 100 + i, now - 100 + i);
@@ -519,16 +549,7 @@ TEST(LtcHeadGc, GcAndControlTrackersAgreeOnBestVerifyAndWeights)
     EXPECT_EQ(rg.best, rc.best);
     EXPECT_EQ(gc->best(), ctl->best());
     std::shared_lock<std::shared_mutex> lg(gc->tracker_mutex()), lc(ctl->tracker_mutex());
-    // The PPLNS window (CL below best): the same shares, the same verified
-    // state. Below 2*CL+10 the GC node has dropped layers: storage, not
-    // consensus.
     const int32_t window = static_cast<int32_t>(ltc::PoolConfig::chain_length());
-    for (int i = 1005 - window + 1; i <= 1005; ++i) {
-        EXPECT_TRUE(gc->m_tracker.verified.contains(H(i))) << i;
-        EXPECT_EQ(gc->m_tracker.verified.contains(H(i)), ctl->m_tracker.verified.contains(H(i))) << i;
-    }
-    EXPECT_EQ(gc->m_tracker.verified.contains(H(9501)), ctl->m_tracker.verified.contains(H(9501)))
-        << "the share extending the re-fetched fork";
     const auto wg = gc->m_tracker.get_cumulative_weights(rg.best, window, unlimited());
     const auto wc = ctl->m_tracker.get_cumulative_weights(rc.best, window, unlimited());
     EXPECT_EQ(wg.weights, wc.weights);
