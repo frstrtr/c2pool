@@ -528,6 +528,10 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
 # into this EXISTING allowlisted target rather than a new add_executable -- a new
 # one would silently report "Not Run" (see merged PR #868).
+# Also (17) the work a miner gets on an EMPTY share chain with mempool serving
+# on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
+# PPLNS producer; with a priced tx the sharechain job is mineable and
+# coinbase-only.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
@@ -549,39 +553,10 @@ target_link_libraries(bip110_m3_serving_kat
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
+    Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 
-# bip110_empty_chain_work_kat: the work a miner gets with --bip110-sharechain on
-# an EMPTY share chain while mempool tx-serving is on, with and without a priced
-# tx (real Mempool + UTXO view pricing, empty ShareTracker behind the PPLNS
-# producer, a real core::StratumServer on 127.0.0.1). Network-free. With the
-# share chain on, the job is coinbase-only and never refused for carrying txs.
-add_executable(bip110_empty_chain_work_kat
-    bip110_empty_chain_work_kat.cpp
-    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
-    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
-)
-target_compile_definitions(bip110_empty_chain_work_kat PRIVATE __C2POOL_COIN_BIP110__=1)
-target_link_libraries(bip110_empty_chain_work_kat
-    bip110_coin
-    c2pool_payout
-    c2pool_merged_mining
-    c2pool_hashrate
-    core
-    ltc
-    ltc_coin
-    pool
-    sharechain
-    c2pool_storage
-    btclibs
-    yaml-cpp::yaml-cpp
-    nlohmann_json::nlohmann_json
-    ${Boost_LIBRARIES}
-    ${SECP256K1_LIBRARIES}
-    Threads::Threads
-)
-add_test(NAME bip110_empty_chain_work_kat COMMAND bip110_empty_chain_work_kat)
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
