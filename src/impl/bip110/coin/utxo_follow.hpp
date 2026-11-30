@@ -54,9 +54,11 @@
 //     neither rolled back nor re-anchored: it waits, and following resumes
 //     once the chain reaches the view's best. headers_reached_view() is the
 //     work gate's term for it. Once header sync reports caught up, the wait
-//     is bounded: below the view for kBelowViewWaitSec of catch-up rounds
-//     (a WARNING every kBelowViewLogSec meanwhile), the view takes the reorg
-//     path (an ERROR, the rollback, else the re-anchor). header_batch_more_follow
+//     is bounded: below the view for kBelowViewWaitSec of consecutive
+//     caught-up rounds (a WARNING every kBelowViewLogSec meanwhile), the view
+//     takes the reorg path (an ERROR, the rollback, else the re-anchor). A
+//     round while header sync is catching up, or the view following again,
+//     restarts that clock. header_batch_more_follow
 //     is main's header-sync term: only a full batch that extended the chain
 //     to its last header keeps the sync catching up.
 //   - fresh(): the serve gate's view term: the view's best is on the active
@@ -233,8 +235,10 @@ public:
         }
         connect_kept();
         const auto [best, height] = view();
-        if (best.IsNull() || on_active(best, height))
+        if (best.IsNull() || on_active(best, height)) {
+            reset_below_wait();
             return TipChange::None;
+        }
         if (headers_below_view(best, height))
             return TipChange::None;   // wait for the headers to reach the view
         if (m_host.rollback && m_host.rollback()) {
@@ -266,8 +270,10 @@ public:
         }
         if (!header_sync_caught_up) {
             // The stuck clock counts catch-up rounds only: the first one after
-            // header sync gets its fetch before any stuck re-anchor.
+            // header sync gets its fetch before any stuck re-anchor. The
+            // below-the-view deadline counts consecutive caught-up rounds only.
             reset_stuck();
+            reset_below_clock();
             return CatchUp{};
         }
         return catch_up();
@@ -287,6 +293,7 @@ public:
         if (best.IsNull()) {
             out.step = Step::Anchor;
             reset_stuck();
+            reset_below_wait();
             connect_kept();
             std::tie(best, height) = view();
             if (best.IsNull())
@@ -314,7 +321,7 @@ public:
                 }
                 LOG_ERROR << "[EMB-BIP110] UTXO view at h=" << height << ": header sync caught up at h=" << tip()
                           << " and still below it after " << waited << "s; the view takes the reorg path";
-                m_below_since = Clock::time_point{};
+                reset_below_clock();
             }
             if (m_host.rollback && m_host.rollback()) {
                 out.step = Step::Rollback;
@@ -326,6 +333,7 @@ public:
                 ? Step::Reanchor : Step::ReanchorFailed;
             return out;
         }
+        reset_below_wait();   // on the active chain: following
         if (height >= t_h) {
             reset_stuck();
             return out;
@@ -416,8 +424,7 @@ private:
         const bool unknown = !m_host.height_of || !m_host.height_of(best).has_value();
         const uint32_t t = tip();
         if (!unknown || t >= height) {
-            m_waiting_logged = false;   // a later wait logs again
-            m_below_since = Clock::time_point{};
+            reset_below_wait();
             return false;
         }
         if (!m_waiting_logged) {
@@ -458,6 +465,20 @@ private:
     {
         m_stuck_best.SetNull();
         m_stuck_since = Clock::time_point{};
+    }
+
+    /// The below-the-view deadline's clock (consecutive caught-up rounds).
+    void reset_below_clock()
+    {
+        m_below_since = Clock::time_point{};
+        m_below_logged = Clock::time_point{};
+    }
+
+    /// The view follows again: a later wait starts afresh and logs again.
+    void reset_below_wait()
+    {
+        m_waiting_logged = false;
+        reset_below_clock();
     }
 
     Tried try_connect(const BlockType& block, bool log_skip)

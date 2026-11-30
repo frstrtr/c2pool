@@ -23,7 +23,9 @@
 //       header keeps it catching up (main_bip110 reads the chain after the
 //       batch); a full batch that added nothing leaves the work gate open;
 //   [G] caught up and still below the view: the wait ends after
-//       kBelowViewWaitSec (the reorg path), not before;
+//       kBelowViewWaitSec of consecutive caught-up rounds (the reorg path),
+//       not before; a round while header sync catches up, or the view
+//       following again, restarts the clock;
 //   [H] a best the chain holds off its active branch, with the tip below the
 //       view: a reorg, rolled back (not a wait);
 //   [I] the boundary: a tip exactly at the view's height with another block
@@ -379,6 +381,56 @@ int run_utxo_resync_kat()
         r.clock = t0 + std::chrono::seconds(UtxoFollower::kBelowViewWaitSec + 1);
         f.on_tick(true);
         CHECK(r.rollbacks == 1 && r.reanchors == 1, "[G] ... then the reorg path (rollback, re-anchor)");
+    }
+    {
+        // Caught up for 29 min, then catching up again, then caught up again:
+        // the deadline counts from the last caught-up start.
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        UtxoFollower f(r.host());
+        r.headers_to(990);
+        const auto t0 = r.clock;
+        f.on_tick(true);
+        r.clock = t0 + std::chrono::minutes(29);
+        f.on_tick(true);
+        r.clock = t0 + std::chrono::minutes(30);
+        f.on_tick(/*header_sync_caught_up=*/false);
+        bool waited = true;
+        for (int m : {31, 45, 59}) {
+            r.clock = t0 + std::chrono::minutes(m);
+            waited &= f.on_tick(true).step == UtxoFollower::Step::None;
+        }
+        CHECK(waited && r.rollbacks == 0 && r.reanchors == 0,
+              "[G] a round while header sync catches up restarts the deadline");
+        r.clock = t0 + std::chrono::minutes(31) + std::chrono::seconds(UtxoFollower::kBelowViewWaitSec + 1);
+        f.on_tick(true);
+        CHECK(r.rollbacks == 1, "[G] ... which then ends 30 min after the caught-up rounds resumed");
+    }
+    {
+        // Caught up below the view for 20 min, then the headers reach the view
+        // and it follows; a later wait below the view starts afresh.
+        Rig r;
+        r.view_best = id(1000);
+        r.view_height = 1000;
+        UtxoFollower f(r.host());
+        r.headers_to(990);
+        const auto t0 = r.clock;
+        f.on_tick(true);
+        r.clock = t0 + std::chrono::minutes(20);
+        f.on_tick(true);
+        r.headers_to(1005);
+        r.clock = t0 + std::chrono::minutes(21);
+        const bool followed = f.on_tick(true).step == UtxoFollower::Step::Fetch;
+        r.active.clear();   // a new resync from below the view
+        r.headers_to(990);
+        bool waited = true;
+        for (int m : {22, 35, 50}) {
+            r.clock = t0 + std::chrono::minutes(m);
+            waited &= f.on_tick(true).step == UtxoFollower::Step::None;
+        }
+        CHECK(followed && waited && r.rollbacks == 0 && r.reanchors == 0,
+              "[G] the view following again restarts the deadline");
     }
     {
         Rig r;
