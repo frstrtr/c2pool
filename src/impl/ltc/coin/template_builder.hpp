@@ -186,13 +186,18 @@ public:
     /// should have filled it. `priced_bytes` is the pool's priced txs
     /// (Mempool::priced_bytes): an unpriced tx enters no template, so it is
     /// no backlog (a partial UTXO view holds hundreds of them).
-    static bool underfill(uint64_t selected_bytes, uint64_t priced_bytes, uint64_t mempool_fees)
+    /// Both sizes are WIRE bytes (base + witness): what a selected tx adds
+    /// to the block, and Mempool::priced_bytes (not Mempool::byte_size, the
+    /// base-only size of the pool's cap).
+    static bool underfill(uint64_t selected_wire_bytes, uint64_t priced_wire_bytes, uint64_t mempool_fees)
     {
-        const bool near_empty  = selected_bytes < UNDERFILL_MIN_FILL_BYTES;
+        const bool near_empty  = selected_wire_bytes < UNDERFILL_MIN_FILL_BYTES;
         const bool has_backlog = mempool_fees > 0
-                              && priced_bytes > selected_bytes + UNDERFILL_BACKLOG_SLACK;
+                              && priced_wire_bytes > selected_wire_bytes + UNDERFILL_BACKLOG_SLACK;
         return near_empty && has_backlog;
     }
+    static_assert(UNDERFILL_MIN_FILL_BYTES == Mempool::LEFT_OUT_SCAN_BELOW_BYTES,
+                  "the selection scans its left-out split exactly when the guard can warn");
 
     /// litecoind's CBlockIndex::GetMedianTimePast (chain.h): the median of the
     /// timestamps of `tip` and up to 10 of its ancestors.
@@ -571,16 +576,16 @@ public:
 
         NewTxBudgetGate budget_gate(new_tx_budget);
         uint64_t included_fees  = 0;  // known fees of the admitted prefix
-        uint64_t selected_bytes = 0;  // wire bytes packed into this template (underfill guard)
+        uint64_t selected_wire_bytes = 0;  // wire bytes (base + witness) packed into this template (underfill guard)
         if (ext)
             for (const auto& t : ext->txs)
-                selected_bytes += t.hex.size() / 2;  // litecoind's txs fill it too
+                selected_wire_bytes += t.hex.size() / 2;  // litecoind's txs fill it too
         for (const auto& stx : selected_txs) {
             auto        packed   = pack(TX_WITH_WITNESS(stx.tx));
             if (!budget_gate.admit(packed.get_span().size()))
                 break;
             uint256     txid     = compute_txid(stx.tx);
-            selected_bytes += packed.get_span().size();
+            selected_wire_bytes += packed.get_span().size();  // TX_WITH_WITNESS: wire bytes
             if (stx.fee_known)
                 included_fees += stx.fee;
             std::string hex_data = HexStr(packed.get_span());
@@ -626,19 +631,20 @@ public:
         // also names the priced txs no block on this view can carry yet (an
         // unselected pool parent, an input absent from the view).
         if (!degraded) {
-            const uint64_t mempool_bytes = static_cast<uint64_t>(pool.byte_size());
-            const uint64_t priced_bytes  = pool.priced_bytes();
-            const uint64_t mempool_fees  = pool.total_fees();
-            if (underfill(selected_bytes, priced_bytes, mempool_fees)) {
+            const uint64_t priced_wire_bytes = pool.priced_bytes();
+            const uint64_t mempool_fees      = pool.total_fees();
+            if (underfill(selected_wire_bytes, priced_wire_bytes, mempool_fees)) {
+                // Every size on the line is wire bytes (base + witness).
                 LOG_WARNING << "[EMB-LTC] TemplateBuilder UNDERFILL: selected "
-                            << tx_hashes.size() << " tx / " << selected_bytes
+                            << tx_hashes.size() << " tx / " << selected_wire_bytes
                             << "B into template while mempool holds " << pool.size()
-                            << " tx / " << mempool_bytes << "B (" << priced_bytes
+                            << " tx (" << priced_wire_bytes
                             << "B priced, " << mempool_fees << " sat fees; left out: "
                             << left_out.parent_unselected.txs << " tx / "
                             << left_out.parent_unselected.bytes << "B with an unselected parent, "
                             << left_out.coin_absent.txs << " tx / "
-                            << left_out.coin_absent.bytes << "B with an input absent from the view)"
+                            << left_out.coin_absent.bytes << "B with an input absent from the view"
+                            << (left_out.capped ? ", view lookups capped" : "") << ")"
                             << " — near-empty block on a non-empty mempool; template-fill regression, gates cutover."
                             << (budget_gate.truncated() ? " (G2 fill-budget cut)" : "");
             }

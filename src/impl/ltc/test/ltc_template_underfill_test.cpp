@@ -22,7 +22,13 @@
 //     (template_left_out.parent_unselected: txs, bytes, fees), and a priced
 //     backlog the selection leaves out still warns, naming that split;
 //   - a priced tx whose input left the view is counted as coin_absent;
-//   - a full selection leaves nothing out and the counters return to 0.
+//   - a full selection leaves nothing out and the counters return to 0;
+//   - both sides of the predicate are wire bytes (base + witness): a
+//     witness-heavy selection is not near-empty, a witness-heavy backlog left
+//     out warns, with its wire bytes on the line;
+//   - the left-out scan runs only for a selection the guard can warn on: a
+//     full block makes no view lookups for its unselected backlog, and a
+//     near-empty one makes at most LEFT_OUT_MAX_COIN_LOOKUPS.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -194,10 +200,17 @@ TEST(LtcTemplateUnderfill, AnUnpricedBacklogDoesNotWarn)
     ASSERT_TRUE(wd);
     EXPECT_EQ(wd->m_data["transactions"].size(), 5u) << "the priced txs, and only them";
     EXPECT_FALSE(log.has(kUnderfill)) << log.text();
-    // The template selected every priced byte; the old rule took the pool's
-    // bytes as the backlog.
-    EXPECT_TRUE(TemplateBuilder::underfill(r.pool.priced_bytes(), r.pool.byte_size(), r.pool.total_fees()))
-        << "the old rule warns here";
+    // The old rule: the template's bytes against every byte of the pool
+    // (these txs carry no witness, so base and wire bytes are the same).
+    uint64_t selected = 0;
+    for (const auto& e : wd->m_data["transactions"])
+        selected += e["data"].get<std::string>().size() / 2;
+    const auto old_rule = [](uint64_t sel, uint64_t pool_bytes, uint64_t fees) {
+        return sel < TemplateBuilder::UNDERFILL_MIN_FILL_BYTES && fees > 0
+            && pool_bytes > sel + TemplateBuilder::UNDERFILL_BACKLOG_SLACK;
+    };
+    EXPECT_TRUE(old_rule(selected, r.pool.byte_size(), r.pool.total_fees())) << "the old rule warns here";
+    EXPECT_FALSE(TemplateBuilder::underfill(selected, r.pool.priced_bytes(), r.pool.total_fees()));
     const auto lo = r.left_out();
     EXPECT_EQ(lo["parent_unselected"]["txs"], 0);
     EXPECT_EQ(lo["coin_absent"]["txs"], 0) << "an unpriced tx is no priced tx left out";
@@ -271,4 +284,115 @@ TEST(LtcTemplateUnderfill, AnInputAbsentFromTheViewIsCountedAndTheCountersFollow
     EXPECT_EQ(sel2.size(), 2u);
     EXPECT_EQ(r.left_out()["coin_absent"]["txs"], 0);
     EXPECT_EQ(r.left_out()["parent_unselected"]["txs"], 0);
+}
+
+namespace {
+using Witness = std::vector<std::vector<unsigned char>>;
+MutableTransaction with_witness(MutableTransaction tx, size_t witness_bytes)
+{
+    for (auto& in : tx.vin)
+        in.scriptWitness.stack = Witness{std::vector<unsigned char>(witness_bytes, 0x5a)};
+    return tx;
+}
+} // namespace
+
+// Wire bytes on both sides. One priced tx of ~100 base bytes and 60 kB of
+// witness, selected: 60 kB went into the block, so it is not near-empty and
+// does not warn (counting it by its base bytes would call it near-empty
+// against a 60 kB priced backlog).
+TEST(LtcTemplateUnderfill, AWitnessHeavySelectionIsNotNearEmpty)
+{
+    Rig r;
+    const auto tx = with_witness(make_tx({r.coin()}, 1'000'000 - 10'000), 60'000);
+    ASSERT_FALSE(r.pool.admit(tx, &r.view));
+    r.clean();
+    ASSERT_GT(r.pool.priced_bytes(), uint64_t{60'000}) << "priced_bytes counts the witness";
+    ASSERT_LT(r.pool.byte_size(), size_t{1'000}) << "byte_size is base bytes only";
+
+    LogCapture log;
+    const auto wd = r.build();
+    ASSERT_TRUE(wd);
+    ASSERT_EQ(wd->m_data["transactions"].size(), 1u);
+    const uint64_t selected = wd->m_data["transactions"][0]["data"].get<std::string>().size() / 2;
+    EXPECT_EQ(selected, r.pool.priced_bytes()) << "the template counts a tx in priced_bytes' unit";
+    EXPECT_FALSE(log.has(kUnderfill)) << log.text();
+}
+
+// A witness-heavy priced backlog left out (60 children of an unpriced
+// parent, ~100 base and 1.5 kB witness bytes each): 90 kB of wire bytes, 6 kB
+// of base bytes. It warns, and the line gives the wire bytes.
+TEST(LtcTemplateUnderfill, AWitnessHeavyBacklogLeftOutWarnsInWireBytes)
+{
+    Rig r;
+    const auto parent = make_tx({r.absent()}, 3'000, 60);
+    ASSERT_FALSE(r.pool.admit(parent, &r.view));
+    const uint256 ptxid = compute_txid(parent);
+    uint64_t base = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        const auto child = with_witness(make_tx({{ptxid, i}}, 2'000), 1'500);
+        ASSERT_FALSE(r.pool.admit(child, &r.view)) << "child " << i;
+        base += pack(TX_NO_WITNESS(child)).get_span().size();
+    }
+    ASSERT_FALSE(r.pool.admit(make_tx({r.coin()}, 1'000'000 - 2'000), &r.view));
+    r.clean();
+
+    LogCapture log;
+    const auto wd = r.build();
+    ASSERT_TRUE(wd);
+    const auto lo = r.left_out();
+    const uint64_t wire = lo["parent_unselected"]["bytes"].get<uint64_t>();
+    EXPECT_EQ(lo["parent_unselected"]["txs"], 60);
+    EXPECT_GT(wire, base + TemplateBuilder::UNDERFILL_BACKLOG_SLACK) << "wire bytes, not base bytes";
+    EXPECT_LT(base, TemplateBuilder::UNDERFILL_BACKLOG_SLACK) << "by base bytes it would be no backlog";
+    EXPECT_TRUE(log.has(kUnderfill)) << log.text();
+    EXPECT_TRUE(log.has("left out: 60 tx / " + std::to_string(wire) + "B with an unselected parent")) << log.text();
+}
+
+// The left-out scan's cost. 2,300 priced txs of 100 bytes, each on its own
+// coin of the view. A full block (600 selected, 60 kB) is not near-empty: no
+// view lookup for the 1,700 left out (one per input before). A near-empty one
+// (100 selected, 10 kB) scans, with at most LEFT_OUT_MAX_COIN_LOOKUPS lookups.
+TEST(LtcTemplateUnderfill, OnlyANearEmptySelectionScansItsLeftOutAndTheLookupsAreCapped)
+{
+    Rig r;
+    constexpr int N = 2'300;
+    for (int i = 0; i < N; ++i)
+        ASSERT_FALSE(r.pool.admit(make_tx({r.coin()}, 1'000'000 - 1'000, 1, 39), &r.view)) << i;
+    r.clean();
+    ASSERT_EQ(r.pool.priced_bytes(), uint64_t{N} * 100) << "100-byte txs";
+
+    Mempool::SelectionLeftOut full;
+    auto [sel, fees] = r.pool.get_sorted_txs_with_fees(600 * 400, std::nullopt, nullptr, &full);
+    ASSERT_EQ(sel.size(), 600u);
+    EXPECT_FALSE(full.scanned);
+    EXPECT_EQ(full.coin_lookups, 0u) << "a full block makes no lookups for its unselected backlog";
+    EXPECT_EQ(r.left_out()["coin_lookups"], 0);
+    EXPECT_EQ(r.left_out()["scanned"], false);
+
+    Mempool::SelectionLeftOut thin;
+    auto [sel2, fees2] = r.pool.get_sorted_txs_with_fees(100 * 400, std::nullopt, nullptr, &thin);
+    ASSERT_EQ(sel2.size(), 100u);
+    EXPECT_TRUE(thin.scanned);
+    EXPECT_EQ(thin.coin_lookups, Mempool::LEFT_OUT_MAX_COIN_LOOKUPS) << "2,200 left out, capped";
+    EXPECT_TRUE(thin.capped);
+    EXPECT_EQ(thin.coin_absent.txs, 0u) << "every coin is in the view";
+    EXPECT_EQ(r.left_out()["capped"], true);
+}
+
+// A tx whose first input is from an unselected pool parent is decided there:
+// no view lookup for its other inputs.
+TEST(LtcTemplateUnderfill, AnUnselectedParentDecidesWithoutALookup)
+{
+    Rig r;
+    const auto parent = make_tx({r.absent()}, 10'000);
+    ASSERT_FALSE(r.pool.admit(parent, &r.view));
+    ASSERT_FALSE(r.pool.admit(make_tx({{compute_txid(parent), 0}, r.coin()}, 1'000'000), &r.view));
+    r.clean();
+
+    Mempool::SelectionLeftOut lo;
+    auto [sel, fees] = r.pool.get_sorted_txs_with_fees(4'000'000, std::nullopt, nullptr, &lo);
+    EXPECT_TRUE(sel.empty());
+    EXPECT_TRUE(lo.scanned);
+    EXPECT_EQ(lo.parent_unselected.txs, 1u);
+    EXPECT_EQ(lo.coin_lookups, 0u) << "the child's coin input is not looked up";
 }
