@@ -44,6 +44,13 @@ if [ "${1:-}" = "--selftest" ]; then
   exit 0
 fi
 
+# A runner without systemd as init (an ephemeral container runner) has no
+# apt-daily timers that could restart it: nothing to check there.
+if [ ! -d /run/systemd/system ]; then
+  echo "skip: no systemd on $(hostname) (container runner); no apt-daily timers to check"
+  exit 0
+fi
+
 pairs=()
 for u in $TIMERS; do
   st=$(systemctl is-enabled "$u" 2>/dev/null || true)
