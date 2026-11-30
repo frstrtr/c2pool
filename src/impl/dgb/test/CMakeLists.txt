@@ -582,10 +582,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # header_chain_test (real scrypt, not synthetic) -- header-only u256, no core
     # / no dgb OBJECT lib, the standalone-guard discipline dgb_arith256.hpp keeps.
     # Same target name, so it stays in BOTH build.yml --target allowlists.
-    add_executable(dgb_scrypt_pow_test scrypt_pow_test.cpp ${_dgb_scrypt_tus})
+    # algo_pow_test.cpp: the five algos' PoW hashes (crypto/dgb_pow.hpp) on
+    # real DigiByte headers; dgb_pow takes SHA-256 / scrypt from these TUs.
+    add_executable(dgb_scrypt_pow_test scrypt_pow_test.cpp algo_pow_test.cpp ${_dgb_scrypt_tus})
     target_include_directories(dgb_scrypt_pow_test PRIVATE ${CMAKE_SOURCE_DIR}/src/btclibs)
     target_link_libraries(dgb_scrypt_pow_test PRIVATE
-        GTest::gtest_main GTest::gtest)
+        dgb_pow GTest::gtest_main GTest::gtest)
     gtest_add_tests(dgb_scrypt_pow_test "" AUTO)
 
     # --- Stage 4b/4c: DGB-Scrypt nonce grinder (coin/nonce_grinder.hpp) -------
