@@ -44,6 +44,7 @@
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
 #include <core/pow.hpp>       // core::SubsidyFunc — embedded coinbasevalue SSOT feed
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/coin/connection_coinbase.hpp>  // ConnCoinbasePplnsInputs (PPLNS->coinbase SSOT)
 
 #include <atomic>
@@ -52,6 +53,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <span>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -128,6 +130,15 @@ public:
         /// The share's donation when its job set one (a split job,
         /// JobSnapshot::share_donation); none: the node's own (--give-author).
         std::optional<uint16_t>    donation;
+        /// The job's transactions (none: coinbase-only): their wtxid merkle
+        /// root (segwit_data, under the P2Pool witness commitment), the
+        /// share's merkle_link branch over their data hashes, and their bytes
+        /// (hex, with witness) for the block.
+        uint256                    witness_root;
+        std::vector<uint256>       share_merkle_branch;
+        std::shared_ptr<const std::vector<std::string>> tx_data;
+        /// The solve also meets the block target (the won-block arm).
+        bool                       won_block = false;
     };
 
     /// Callback invoked when `mining_submit` validates a submission whose
@@ -339,6 +350,18 @@ public:
         uint32_t height = 0;
         uint32_t bits   = 0;
         uint64_t value  = 0;
+        /// The block's transactions: the first `tx_count` of the template's
+        /// parsed body (none: coinbase-only), after python's inclusion rule
+        /// and DigiByte's block limits with this job's coinbase. The
+        /// producer's segwit_data and the job's branches and body all come
+        /// from these.
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+        std::size_t tx_count = 0;
+        std::span<const dgb::coin::JobTx> txs() const
+        {
+            return body ? std::span<const dgb::coin::JobTx>(body->txs.data(), tx_count)
+                        : std::span<const dgb::coin::JobTx>{};
+        }
         double   local_hash_rate = 0.0;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
@@ -372,9 +395,31 @@ public:
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
         uint32_t    height = 0;         ///< GBT height (the next block's); 0 = unknown: no work
+        /// digibyted's block body: GBT transactions[] ({data, txid, hash,
+        /// fee}, in template order) and coinbasevalue (none: the subsidy at
+        /// `height` and no transactions).
+        nlohmann::json              transactions = nlohmann::json::array();
+        std::optional<uint64_t>     coinbasevalue;
+        /// `transactions` parsed once (publish_gbt / the fallback's cache):
+        /// every job built on this template shares it.
+        std::shared_ptr<const dgb::coin::TemplateBody> parsed;
     };
     using GbtTipFn = std::function<std::optional<GbtTip>()>;
     void set_gbt_tip_fn(GbtTipFn fn);
+    /// digibyted's template published by the GBT poller (its own thread and
+    /// connection, coin::GbtPoller), stamped now. Once a poller is bound
+    /// (set_gbt_poller_bound), the GBT fallback reads only this, never
+    /// waiting on digibyted, and an embedded header whose prevhash and height
+    /// it matches takes its body. A published value counts while at most
+    /// kGbtBodyFreshSec old.
+    void publish_gbt(const GbtTip& tip);
+    void set_gbt_poller_bound(bool on) { gbt_poller_bound_.store(on); }
+    static constexpr int64_t kGbtBodyFreshSec = 4;   // two 2 s poll periods
+    /// Published template changes that move the work (the work generation):
+    /// another block (prevhash, height, bits) at once; another body (the
+    /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
+    /// (python's work refresh, about every 15 s).
+    static constexpr int64_t kGbtTxRefreshSec = 15;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -588,6 +633,18 @@ private:
     mutable std::mutex          local_rate_mutex_;
     LocalRateFn                 local_rate_fn_;
     std::function<double()>     node_rate_fn_;   // under local_rate_mutex_
+    /// The template served now, and its parsed body (none: coinbase-only):
+    /// get_current_work_template's choice of header and body. With
+    /// `with_tx_json` false the JSON carries no transactions (the job build
+    /// reads the parsed body).
+    struct TemplateView {
+        nlohmann::json tmpl;
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+    };
+    TemplateView current_template(bool with_tx_json) const;
+    /// Parse `tip.transactions` into `tip.parsed` unless already done.
+    static void attach_parsed(GbtTip& tip);
+    int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_ (kGbtTxRefreshSec)
     core::stratum::CoinbaseResult build_coinbase(
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
@@ -608,17 +665,23 @@ private:
     // template + prevhash accessors can be polled per stratum session heartbeat).
     mutable std::mutex            gbt_tip_mutex_;
     GbtTipFn                      gbt_tip_fn_;
-    mutable std::optional<GbtTip> gbt_tip_cache_;
+    mutable std::shared_ptr<const GbtTip> gbt_tip_cache_;
     mutable int64_t               gbt_tip_cache_time_ = 0;
     mutable int64_t               gbt_tip_fail_time_ = 0;   // last failed GBT (negative cache)
     std::function<int64_t()>      gbt_clock_;               // under gbt_tip_mutex_
     static constexpr int64_t      GBT_TIP_TTL_SECONDS = 5;
+    std::shared_ptr<const GbtTip> published_gbt_;           // under gbt_tip_mutex_
+    int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
+    std::atomic<bool>             gbt_poller_bound_{false};
+    mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
+    std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
     // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
-    std::optional<GbtTip> resolve_gbt_tip_fallback() const;
+    std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)
     // Stage 4c populates these.

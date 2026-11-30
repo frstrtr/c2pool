@@ -337,6 +337,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/header_chain.hpp>
 #include <impl/ltc/coin/mempool.hpp>
 #include <impl/ltc/coin/mweb_builder.hpp>
+#include <c2pool/ltc/mweb_topology_state.hpp>
 #include <impl/ltc/coin/template_builder.hpp>
 
 #include <boost/asio.hpp>
@@ -6093,6 +6094,13 @@ int main(int argc, char* argv[]) {
                 if (!payout_address.empty())
                     web_server.get_mining_interface()->set_solo_address(payout_address);
             }
+            // /local_stats payment_scheme and min_payout_threshold. The payout
+            // floor is the one the share target applies (PoolConfig::
+            // dust_threshold: a share's expected payout is kept at or above
+            // it, p2pool DUST_THRESHOLD 0.03 LTC on mainnet).
+            web_server.get_mining_interface()->set_payment_scheme(
+                (solo_mode || custodial_mode) ? "SOLO" : "PPLNS");
+            web_server.get_mining_interface()->set_min_payout_threshold_sat(ltc::PoolConfig::dust_threshold());
 
             // V36-compatible node fee: probabilistic address replacement at share
             // creation time.  The node operator's address accumulates PPLNS weight
@@ -6698,7 +6706,8 @@ int main(int argc, char* argv[]) {
             // surface embedded-daemon synced/tip. Web/diagnostic layer only.
             web_server.get_mining_interface()->set_node_topology_fn(
                 [coin_peer_sources, &ltc_utxo_cache, &embedded_chain,
-                 &doge_utxo_ptr, blockchain]() {
+                 &doge_utxo_ptr, blockchain,
+                 work_mi = web_server.get_mining_interface()]() {
                 auto upcase = [](std::string s) {
                     for (auto& ch : s)
                         if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
@@ -6754,6 +6763,7 @@ int main(int argc, char* argv[]) {
                     e["peers"]    = 0;
                     coins.push_back(std::move(e));
                 }
+                c2pool::ltc::add_mweb_topology_state(coins, work_mi->get_work_snapshot());
                 nlohmann::json r = nlohmann::json::object();
                 r["node_symbol"]   = primary;
                 r["source"]        = "stats_provider";
@@ -7905,7 +7915,7 @@ int main(int argc, char* argv[]) {
             // Wire the share creation hook so mining_submit() creates a real
             // V36 share in the tracker and broadcasts it to peers.
             web_server.get_mining_interface()->set_create_share_fn(
-                [&p2p_node, dev_donation, &share_creation_ready](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
+                [&p2p_node, dev_donation, &share_creation_ready, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
                 // Counters for periodic status reporting
                 static std::atomic<uint64_t> s_call_count{0};
                 static std::atomic<uint64_t> s_guard_blocked{0};
@@ -8106,6 +8116,13 @@ int main(int argc, char* argv[]) {
                     // Mirrors the release-order fix in main_btc.cpp. All chain
                     // reads/mutations above are complete at this point.
                     tracker_lock.unlock();
+
+                    // G2 fill-budget settle: the one debit, when a share is
+                    // FOUND (DOA/orphan too). Before notify_local_share() so
+                    // the refresh it triggers already sees the advanced ramp.
+                    // Embedded only; RPC mode has no budget (deferred).
+                    if (embedded_node)
+                        embedded_node->settle_found_share(p.merkle_branches);
 
                     // Broadcast to all connected peers
                     try {
