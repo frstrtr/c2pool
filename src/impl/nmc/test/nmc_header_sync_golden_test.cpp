@@ -592,6 +592,16 @@ TEST(NmcHeaderRules, EveryPlainHeaderIsProofChecked) {
     EXPECT_TRUE(chain.add_header(batch[1].header)) << "the real h19151";
 }
 
+// Params whose chains the test mines: interval 4, an easy pow limit, the
+// auxpow start at `auxpow_start`.
+static NMCChainParams small_interval_params(int32_t auxpow_start) {
+    NMCChainParams p = NMCChainParams::mainnet();
+    p.target_timespan = 4 * 600;
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.auxpow_activation_height = auxpow_start;
+    return p;
+}
+
 TEST(NmcHeaderRules, ClaimedTargetIsInRange) {
     using nmc::coin::derive_target;
     const auto p = golden_params();
@@ -601,8 +611,26 @@ TEST(NmcHeaderRules, ClaimedTargetIsInRange) {
     EXPECT_FALSE(derive_target(0xff123456u, p.pow_limit).has_value()) << "overflow";
     EXPECT_FALSE(derive_target(0u, p.pow_limit).has_value()) << "zero";
 
-    HeaderChain chain(p);
     const auto batch = parse_golden();
+    // As a chain's root (no parent, so no nBits rule): only the range check.
+    for (uint32_t bits : {0x1e00ffffu, 0x04923456u, 0xff123456u, 0u}) {
+        HeaderChain empty(p);
+        BlockHeaderType root = batch[0].header;
+        root.m_bits = bits;
+        EXPECT_FALSE(empty.add_header(root)) << "root " << std::hex << bits;
+        EXPECT_EQ(empty.size(), 0u);
+    }
+    // A root whose hash meets the target its nBits claim, above an easy pow
+    // limit: refused by the range check alone.
+    {
+        HeaderChain empty(small_interval_params(0));
+        const BlockHeaderType over = plain_on(uint256(), 1600000000u, 0x2100ffffu);
+        ASSERT_FALSE(pow_hash(over) > chain::bits_to_target(over.m_bits));
+        EXPECT_FALSE(empty.add_header(over)) << "a mined root above the pow limit";
+        EXPECT_EQ(empty.size(), 0u);
+    }
+
+    HeaderChain chain(p);
     for (size_t i = 0; i < 50; ++i)   // up to the auxpow start (fixture index 50)
         ASSERT_TRUE(chain.add_header(batch[i].header));
     ASSERT_TRUE(batch[50].auxpow.has_value());
@@ -632,16 +660,6 @@ TEST(NmcHeaderRules, NbitsCheckedBeforeTheProof) {
     EXPECT_EQ(chain.auxpow_checks(), 0u) << "no proof checked";
     EXPECT_TRUE(chain.add_auxpow_header(batch[50].header, *batch[50].auxpow));
     EXPECT_EQ(chain.auxpow_checks(), 1u);
-}
-
-// Params whose chains the test mines: interval 4, an easy pow limit, the
-// auxpow start at `auxpow_start`.
-static NMCChainParams small_interval_params(int32_t auxpow_start) {
-    NMCChainParams p = NMCChainParams::mainnet();
-    p.target_timespan = 4 * 600;
-    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
-    p.auxpow_activation_height = auxpow_start;
-    return p;
 }
 
 // The retarget window's first block is `interval - 1` blocks back below the
@@ -696,6 +714,30 @@ TEST(NmcHeaderRules, RetargetWindowFollowsTheAuxpowStart) {
         }
     }
     EXPECT_EQ(chain.height(), 12u);
+}
+
+// The first retarget keeps the short window (interval - 1) even at or after
+// the auxpow start: namecoin-core takes the full window only once the tip is
+// past the first interval (tip + 1 > interval).
+TEST(NmcHeaderRules, FirstRetargetKeepsTheShortWindow) {
+    const auto p = small_interval_params(/*auxpow_start=*/0);
+    HeaderChain chain(p);
+    const uint32_t t0 = 1600000000u;
+    std::vector<BlockHeaderType> hs;
+    hs.push_back(plain_on(uint256(), t0, 0x2000ffffu));
+    ASSERT_TRUE(chain.add_header(hs.back()));
+    const uint32_t times[] = {t0 + 300, t0 + 500, t0 + 700};   // heights 1..3: a short period
+    for (uint32_t t : times) {
+        hs.push_back(plain_on(block_hash(hs.back()), t, 0x2000ffffu));
+        ASSERT_TRUE(chain.add_header(hs.back()));
+    }
+    // Height 4: the window is heights 0..3 (3 blocks back from the tip).
+    const uint32_t t4 = t0 + 900;
+    const uint32_t want = nmc::coin::calculate_next_work_required(0x2000ffffu, t0 + 700, t0, p);
+    ASSERT_NE(want, 0x2000ffffu) << "a short period retargets";
+    EXPECT_FALSE(chain.add_header(plain_on(block_hash(hs.back()), t4, 0x2000ffffu, 9)))
+        << "the tip's nBits are not the retarget";
+    EXPECT_TRUE(chain.add_header(plain_on(block_hash(hs.back()), t4, want)));
 }
 
 // The minimum-difficulty rule (testnet): from min_difficulty_since, a block
@@ -777,7 +819,92 @@ TEST(NmcHeaderRules, RealChainRetargets) {
             b.last_bits, b.last_time, after_start ? b.time_2016_back : b.time_2017_back, p);
         if (other != b.bits) ++other_look_back_differs;
     }
-    EXPECT_GE(other_look_back_differs, 2) << "the look-back choice is visible on the real chain";
+    EXPECT_EQ(other_look_back_differs, 6) << "the look-back choice is visible on the real chain";
+}
+
+// The AuxPoW version flag (0x100) and the proof go together (namecoin-core
+// CheckProofOfWork): a flagged header without a proof and a proof on an
+// unflagged header are refused, even with the work they claim.
+TEST(NmcHeaderRules, AuxpowFlagMatchesTheProof) {
+    HeaderChain rt(NMCChainParams::regtest());
+    ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+    const uint256 tip = rt.tip()->block_hash;
+    const uint32_t bits = 0x207fffffu;   // the regtest pow limit
+    const uint32_t time = 1700000000u;
+
+    // Flagged, no proof, its own proof of work met.
+    BlockHeaderType flagged = plain_on(tip, time, bits, 1);
+    flagged.m_version = 0x00010101;
+    mine_plain(flagged);
+    EXPECT_FALSE(rt.add_header(flagged)) << "a flagged header needs its proof";
+
+    // Unflagged, with a valid proof.
+    BlockHeaderType unflagged{};
+    unflagged.m_version = 0x00010001;
+    unflagged.m_previous_block = tip;
+    unflagged.m_timestamp = time;
+    unflagged.m_bits = bits;
+    AuxPow ap = complete_proof(block_hash(unflagged), 0x1d00ffffu);
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(bits)));
+    ASSERT_EQ(rt.verify_auxpow_header(unflagged, ap), AuxPow::CheckResult::VALID);
+    const uint64_t checks = rt.auxpow_checks();
+    EXPECT_FALSE(rt.add_auxpow_header(unflagged, ap)) << "a proof needs the flag";
+    EXPECT_EQ(rt.auxpow_checks(), checks) << "refused before its proof is checked";
+    EXPECT_EQ(rt.height(), 0u);
+
+    // The same pairs, matched: admitted.
+    BlockHeaderType plain = plain_on(tip, time, bits, 2);
+    EXPECT_TRUE(rt.add_header(plain));
+    BlockHeaderType with_flag{};
+    with_flag.m_version = 0x00010101;
+    with_flag.m_previous_block = tip;
+    with_flag.m_timestamp = time + 1;
+    with_flag.m_bits = bits;
+    AuxPow ap2 = complete_proof(block_hash(with_flag), 0x1d00ffffu);
+    ASSERT_TRUE(mine_parent(ap2, chain::bits_to_target(bits)));
+    EXPECT_TRUE(rt.add_auxpow_header(with_flag, ap2));
+}
+
+// A stored chain with a gap between its tip and its root (a header that did
+// not persist, an entry that does not load) is cleared on open and synced
+// again: its retargets would otherwise read a missing ancestor.
+TEST(NmcHeaderRules, StoredChainWithAGapIsCleared) {
+    const auto dir = (std::filesystem::temp_directory_path() /
+                      ("nmc_gap_store_" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    const auto batch = parse_golden();
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        for (size_t i = 0; i < 20; ++i)
+            ASSERT_TRUE(chain.add_header(batch[i].header));
+    }
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.size(), 20u) << "a whole chain loads";
+    }
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        ASSERT_TRUE(st.open());
+        const uint256 gap = block_hash(batch[7].header);
+        std::string k = "h";
+        k.append(reinterpret_cast<const char*>(gap.data()), 32);
+        ASSERT_TRUE(st.remove(k));
+    }
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.size(), 0u) << "a chain with a gap is cleared";
+        ASSERT_TRUE(chain.add_header(batch[0].header));
+    }
+    {
+        HeaderChain chain(golden_params(), dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.size(), 1u) << "and syncs again";
+    }
+    std::filesystem::remove_all(dir);
 }
 
 // A store written under older header rules is cleared and synced again; one

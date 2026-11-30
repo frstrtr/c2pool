@@ -99,6 +99,15 @@ struct Uint256Hasher {
 
 // ─── PoW / identity hashes ───────────────────────────────────────────────────
 
+/// Block version bit Namecoin sets on a header that carries an AuxPoW
+/// (namecoin-core CPureBlockHeader::VERSION_AUXPOW).
+inline constexpr int32_t VERSION_AUXPOW = 1 << 8;
+
+/// Whether `header`'s version carries the AuxPoW flag.
+inline bool has_auxpow_flag(const BlockHeaderType& header) {
+    return (static_cast<int32_t>(header.m_version) & VERSION_AUXPOW) != 0;
+}
+
 /// Compute SHA256d hash of the plain NMC block header (block identification).
 /// Namecoin uses SHA256d for both identity and (own-chain) proof-of-work, so
 /// — as on BTC — the identity hash and the own-PoW hash are the same value.
@@ -1099,8 +1108,28 @@ public:
             return true;
         }
         LOG_INFO << "[EMB-NMC] HeaderChain LevelDB opened at " << m_db_path;
-        ensure_rules_version();
+        if (!ensure_rules_version()) {
+            LOG_ERROR << "[EMB-NMC] the header store at " << m_db_path
+                      << " could not be checked or cleared -- continuing in-memory: NMC headers"
+                      << " will not persist, and the node syncs them again on its next start";
+            m_db.reset();
+            return true;
+        }
         load_from_db();
+        if (!chain_links_to_root()) {
+            LOG_WARNING << "[EMB-NMC] the stored chain has a gap between its tip and its root";
+            m_index.clear();
+            m_tip.SetNull();
+            m_tip_height = 0;
+            m_best_work.SetNull();
+            m_best_chain.clear();
+            m_fallback_valid = false;
+            if (!reset_store("with a gap in the stored chain")) {
+                LOG_ERROR << "[EMB-NMC] continuing in-memory: NMC headers will not persist,"
+                          << " and the node syncs them again on its next start";
+                m_db.reset();
+            }
+        }
         return true;
     }
 
@@ -1293,12 +1322,15 @@ public:
     bool add_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
         // Answered before the proof is checked, as connect_locked would answer
         // them, so they cost a lookup, not a verify: a header already stored
-        // (a batch a second peer re-sends), an orphan, and a header whose
-        // nBits is out of range or is not the required difficulty.
+        // (a batch a second peer re-sends), a header without the AuxPoW
+        // version flag, an orphan, and a header whose nBits is out of range or
+        // is not the required difficulty.
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_index.find(block_hash(header)) != m_index.end())
                 return false;
+            if (!has_auxpow_flag(header))
+                return false;   // a proof on a header without the AuxPoW flag
             if (!derive_target(header.m_bits, m_params.pow_limit))
                 return false;
             if (!m_index.empty()) {
@@ -1436,6 +1468,17 @@ private:
                 return false;                   // activation unpinned: refuse to build
         }
 
+        // The AuxPoW flag and the proof go together (namecoin-core
+        // CheckProofOfWork): a flagged header without a proof, or a proof on
+        // an unflagged header, is refused.
+        if (has_auxpow_flag(header) != has_auxpow) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << (has_auxpow ? ": AuxPoW on a header without the AuxPoW version flag"
+                                       : ": no AuxPoW on a header with the AuxPoW version flag")
+                        << " (height " << height << ")";
+            return false;
+        }
+
         // nBits, on every header: a target in range (namecoin-core DeriveTarget).
         const auto target = derive_target(header.m_bits, m_params.pow_limit);
         if (!target) {
@@ -1455,10 +1498,16 @@ private:
         }
         // nBits is what namecoin-core's GetNextWorkRequired asks of the
         // header on its own branch ("bad-diffbits").
-        if (parent && !nbits_rule_ok_locked(header, *parent)) {
-            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
-                        << ": nBits 0x" << std::hex << header.m_bits << std::dec
-                        << " is not the required difficulty (height " << height << ")";
+        bool missing_ancestor = false;
+        if (parent && !nbits_rule_ok_locked(header, *parent, &missing_ancestor)) {
+            if (missing_ancestor)
+                LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                            << ": an ancestor its nBits rule reads is not stored (height "
+                            << height << ")";
+            else
+                LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                            << ": nBits 0x" << std::hex << header.m_bits << std::dec
+                            << " is not the required difficulty (height " << height << ")";
             return false;
         }
 
@@ -1567,28 +1616,68 @@ private:
 
     // The store's "rules" key: HEADER_RULES_VERSION, else every key is
     // removed (the headers were admitted under older rules) and the key set.
-    // Caller is init(), before any concurrent access.
-    void ensure_rules_version() {
-        if (!m_db || !m_db->is_open()) return;
+    // false: the store could not be read or cleared (the caller then runs
+    // in memory, without loading it). Caller is init(), before any
+    // concurrent access.
+    bool ensure_rules_version() {
+        if (!m_db || !m_db->is_open()) return true;
         std::vector<uint8_t> v;
         if (m_db->get("rules", v) && v.size() == 1 && v[0] == HEADER_RULES_VERSION)
-            return;
-        size_t removed = 0;
-        while (true) {
-            const auto keys = m_db->list_keys("", 10000);
-            if (keys.empty()) break;
-            auto batch = m_db->create_batch();
-            for (const auto& k : keys) batch.remove(k);
-            if (!batch.commit_sync()) {
-                LOG_ERROR << "[EMB-NMC] clearing headers stored under older rules FAILED";
-                return;
-            }
-            removed += keys.size();
+            return true;
+        return reset_store("stored under older header rules");
+    }
+
+    // Every key of the store removed (scanned with for_each_prefix, which
+    // reports a read error, then removed in synced batches), then the
+    // "rules" key written. false on a read error or a failed write.
+    bool reset_store(const char* why) {
+        std::vector<std::string> keys;
+        const bool read_ok = m_db->for_each_prefix(
+            "", [&keys](const std::string& k, const std::vector<uint8_t>&) {
+                keys.push_back(k);
+                return true;
+            });
+        if (!read_ok) {
+            LOG_ERROR << "[EMB-NMC] reading the header store to clear it (" << why << ") FAILED";
+            return false;
         }
-        if (removed > 0)
-            LOG_WARNING << "[EMB-NMC] cleared " << removed << " keys stored under older header rules;"
-                        << " the chain syncs again";
-        m_db->put("rules", std::vector<uint8_t>{HEADER_RULES_VERSION});
+        constexpr size_t kBatch = 10000;
+        for (size_t i = 0; i < keys.size(); i += kBatch) {
+            auto batch = m_db->create_batch();
+            for (size_t j = i; j < keys.size() && j < i + kBatch; ++j)
+                batch.remove(keys[j]);
+            if (!batch.commit_sync()) {
+                LOG_ERROR << "[EMB-NMC] clearing the header store (" << why << ") FAILED";
+                return false;
+            }
+        }
+        if (!keys.empty())
+            LOG_WARNING << "[EMB-NMC] cleared " << keys.size() << " keys " << why
+                        << "; the chain syncs again";
+        if (!m_db->put("rules", std::vector<uint8_t>{HEADER_RULES_VERSION})) {
+            LOG_ERROR << "[EMB-NMC] writing the header store's rules key FAILED";
+            return false;
+        }
+        return true;
+    }
+
+    // The loaded best chain is whole: every header from the tip down to the
+    // root (height 0) is stored, each one height above its parent. A header
+    // that failed to persist, or a corrupt entry skipped on load, leaves a gap
+    // the nBits rule would meet at the first retarget whose window spans it.
+    // Caller is init(), before any concurrent access.
+    bool chain_links_to_root() const {
+        if (m_index.empty()) return true;
+        if (m_tip.IsNull()) return false;            // headers without a tip
+        auto it = m_index.find(m_tip);
+        while (it != m_index.end()) {
+            if (it->second.height == 0) return true;
+            auto parent = m_index.find(it->second.header.m_previous_block);
+            if (parent == m_index.end() || parent->second.height + 1 != it->second.height)
+                return false;
+            it = parent;
+        }
+        return false;
     }
 
     // P1f: restore m_index / m_tip / m_tip_height / m_best_work from LevelDB.
@@ -1650,7 +1739,8 @@ private:
     // ancestors of the header's own branch, by parent links (not the best
     // chain). Caller holds m_mutex. An ancestor the rule needs that is not
     // stored fails the header.
-    bool nbits_rule_ok_locked(const BlockHeaderType& header, const IndexEntry& parent) const {
+    bool nbits_rule_ok_locked(const BlockHeaderType& header, const IndexEntry& parent,
+                              bool* missing_ancestor = nullptr) const {
         bool missing = false;
         const IndexEntry* cur = &parent;
         auto ancestor = [&](uint32_t h) -> std::optional<IndexEntry> {
@@ -1671,6 +1761,7 @@ private:
         const uint32_t expected = get_next_work_required(
             ancestor, parent.height, parent.header.m_bits, parent.header.m_timestamp,
             header.m_timestamp, m_params);
+        if (missing_ancestor) *missing_ancestor = missing;
         return !missing && header.m_bits == expected;
     }
 

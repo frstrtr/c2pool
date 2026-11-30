@@ -881,6 +881,23 @@ static BlockHeaderType plain_header(const uint256& prev, uint32_t bits, uint32_t
     return h;
 }
 
+// A header that carries an AuxPoW: plain_header's timing, the version with
+// the AuxPoW flag and chain id 1 (its proof of work is its parent's, checked
+// by check_proof, so no nonce is searched).
+static BlockHeaderType aux_header(const uint256& prev, uint32_t bits, uint32_t salt)
+{
+    BlockHeaderType h{};
+    h.m_version        = 0x00010101;   // chain id 1 << 16 | VERSION_AUXPOW | 1
+    h.m_previous_block = prev;
+    h.m_bits           = bits;
+    h.m_merkle_root    = leaf_of(static_cast<unsigned char>(salt & 0xff));
+    auto it = header_times().find(prev);
+    const uint32_t parent_time = it == header_times().end() ? kRootTime : it->second;
+    h.m_timestamp = bits == kEasyBits ? parent_time + 1201 : parent_time;
+    header_times()[block_hash(h)] = h.m_timestamp;
+    return h;
+}
+
 TEST(NmcP1eStore, EmptyChainSeedsRootAtHeightZero)
 {
     HeaderChain chain_(params_activation(19200));   // pinned so plain<activation ADMITs
@@ -936,7 +953,7 @@ TEST(NmcP1eStore, VerifiedAuxPowConnectsAtActivationHeight)
     ASSERT_TRUE(chain_.add_header(g));              // genesis (height 0, plain)
 
     uint32_t aux_bits = 0x207fffffu;                // easy aux target
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);                   // production seam: aux == header hash
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -968,7 +985,7 @@ TEST(NmcP1eStore, AdmittedAuxPowIsDroppedFromResidentIndex)
     ASSERT_TRUE(chain_.add_header(g));              // genesis (height 0, plain)
 
     uint32_t aux_bits = 0x207fffffu;
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -995,7 +1012,7 @@ TEST(NmcP1eStore, PrematureAuxPowIsRejectedByStoreEvenWhenProofValid)
     ASSERT_TRUE(chain_.add_header(g));
 
     uint32_t aux_bits = 0x207fffffu;
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 9);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 9);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, 0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -1526,7 +1543,7 @@ TEST(NmcP1fAcceptPersist, ValidatedAuxPowHeaderSurvivesReopenViaAcceptPath)
     uint256 z; z.SetNull();
     BlockHeaderType g = plain_header(z, kHardBits, 1);           // genesis, height 0
     uint32_t aux_bits = 0x207fffffu;                            // easy aux target
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);                               // production seam
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -1565,7 +1582,7 @@ TEST(NmcP1fAcceptPersist, InvalidProofAuxPowLeavesNothingOnDiskAfterReopen)
     BlockHeaderType g = plain_header(z, kEasyBits, 1);
     // height-1 header carrying an UNMINED parent: aux target == 1, so the parent
     // PoW cannot clear it => check_proof INVALID => never connected, never written.
-    BlockHeaderType h1 = plain_header(block_hash(g), /*aux_bits=*/0x03000001u, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), /*aux_bits=*/0x03000001u, 7);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, 0x1d00ffffu);
     ASSERT_TRUE(pow_hash(ap.parent_header) > chain::bits_to_target(h1.m_bits));

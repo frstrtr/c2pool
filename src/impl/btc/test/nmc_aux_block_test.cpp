@@ -232,10 +232,11 @@ bool find_block(NmcRig& nmc, BtcRig& btc, Found& out)
 } // namespace
 
 // The template's version is namecoin-core's (SetBaseVersion(4, nChainId)),
-// whatever the tip's.
+// whatever the tip's. (The rig's tip is a plain header, so its version has
+// no AuxPoW flag.)
 TEST(NmcAuxBlock, TemplateVersionIsBaseFourChainOne)
 {
-    for (int32_t tip_version : {0x00010104, 0x20000000, 1}) {
+    for (int32_t tip_version : {0x00010004, 0x20000000, 1}) {
         SCOPED_TRACE(tip_version);
         NmcRig rig(tip_version);
         const auto work = rig.mm.get_current_work();
