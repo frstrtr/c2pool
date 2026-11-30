@@ -62,6 +62,49 @@ TEST(HeaderChainValidate, ScryptCreditsWorkContinuityIsNeutral)
     EXPECT_EQ(hc.size(), 2u);                     // but chain extended
 }
 
+// A template builds only on a tip whose own PoW the chain verified: a
+// continuity header (unchecked) on the tip is no template tip; a verified
+// header on top of it is (its proof commits to the chain below); a trusted
+// checkpoint header is verified; undoing a fork restores the check each
+// header had.
+TEST(HeaderChainValidate, AContinuityTipIsNoTemplateTip)
+{
+    HeaderChain hc;
+    hc.set_policy(kScryptOnly);
+    HeaderSample x{SCRYPT, 1000, 100};
+    x.block_hash = dgb::coin::u256(0x1111);
+    ASSERT_EQ(hc.validate_and_append(x), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_TRUE(hc.tip_verified());
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x1111));
+
+    HeaderSample y{SHA256D, 1075, 999999};   // no work behind it
+    y.block_hash = dgb::coin::u256(0x2222);
+    ASSERT_EQ(hc.validate_and_append(y), IngestResult::ACCEPTED_CONTINUITY);
+    ASSERT_TRUE(hc.tip_hash().has_value());
+    EXPECT_EQ(*hc.tip_hash(), dgb::coin::u256(0x2222));
+    EXPECT_FALSE(hc.tip_verified());
+    EXPECT_FALSE(hc.template_tip_hash().has_value()) << "a continuity header became the template tip";
+
+    const auto tail = hc.tail_after(0);
+    hc.truncate_after(0);
+    EXPECT_TRUE(hc.tip_verified());
+    hc.restore_tail(tail);
+    EXPECT_FALSE(hc.tip_verified()) << "a restored continuity header was taken as verified";
+
+    HeaderSample z{SCRYPT, 1150, 100};
+    z.block_hash = dgb::coin::u256(0x3333);
+    ASSERT_EQ(hc.validate_and_append(z), IngestResult::VALIDATED_SCRYPT);
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x3333));
+
+    HeaderChain seeded;
+    HeaderSample t{SCRYPT, 2000, 100};
+    t.block_hash = dgb::coin::u256(0x4444);
+    ASSERT_TRUE(seeded.seed_trusted({t}, 23'000'000));
+    EXPECT_TRUE(seeded.tip_verified()) << "a trusted checkpoint header is no template tip";
+}
+
 TEST(HeaderChainValidate, RejectsUnknownAlgoAndMalformedScrypt)
 {
     HeaderChain hc;

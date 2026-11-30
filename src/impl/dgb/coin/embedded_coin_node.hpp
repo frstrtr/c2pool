@@ -123,7 +123,7 @@ public:
         in.median_time_past = m_chain.median_time_past();
         in.curtime          = curtime;
         in.transactions     = std::move(sel.transactions);
-        if (auto th = m_chain.tip_hash()) {
+        if (auto th = m_chain.template_tip_hash()) {   // a tip whose own PoW was verified
             in.previousblockhash = u256_be_display_hex(*th);
             // #179: real DigiByte-Core MultiShield V4 next-target from the synced
             // header chain (SAME SSOT as the stratum work source), replacing the

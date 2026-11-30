@@ -269,7 +269,9 @@ bool DGBWorkSource::embedded_chain_serves() const
     // stale (no header for an hour on a 15 s chain), its template is for an
     // old height and prevhash: digibyted's template when bound, else no work
     // (no latch).
-    if (!chain_.tip_hash())
+    // Only a tip whose own PoW the chain verified (template_tip_hash): a
+    // continuity header on the tip is no parent to build on.
+    if (!chain_.template_tip_hash())
         return false;
     const uint32_t recent = tip_recent_sec_.load();
     if (recent == 0)
@@ -304,7 +306,7 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
     // the embedded chain is behind its tip, the job push follows digibyted's
     // tip, not the syncing chain's.
     if (embedded_chain_serves())
-        if (auto th = chain_.tip_hash())
+        if (auto th = chain_.template_tip_hash())
             return u256_be_display_hex(*th);
     // Embedded chain unfed (or behind) -> external-daemon GBT fallback (the mining.notify
     // prevhash path: stratum_server.cpp get_current_gbt_prevhash caller). Drawn
@@ -492,7 +494,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     bool from_gbt = false;
     bool embedded_behind = false;
     std::shared_ptr<const GbtTip> gbt_body;   // digibyted's reply the header came from (shared, not copied)
-    if (auto th = chain_.tip_hash()) {
+    if (auto th = chain_.template_tip_hash()) {
         // #179: derive the block-template bits from the synced header chain via
         // DigiByte-Core MultiShield V4 (chain_.next_scrypt_bits()), replacing the
         // fabricated diff-1 (0x1d00ffff) that made every won block INVALID and

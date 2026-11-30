@@ -12,6 +12,7 @@
 // (each a scrypt hash here) until vardiff caught up.
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/hash_format.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
 #include <impl/dgb/coin/mempool.hpp>
 #include <impl/dgb/config_coin.hpp>
@@ -90,6 +91,44 @@ TEST(DgbStartDifficulty, MainDgbBindsTheNodeRate)
     const auto unbind = s.find("if (work_source) work_source->set_node_rate_fn(nullptr);");
     ASSERT_NE(unbind, std::string::npos);
     EXPECT_LT(unbind, s.find("    stratum_server.reset();", unbind));
+}
+
+// The work source serves the embedded chain's tip only when the chain
+// verified that header's own PoW: a continuity header (unchecked, e.g. one
+// with no work behind it) on the tip never becomes the job's
+// previousblockhash; digibyted's template is taken instead when bound, else
+// no work, until a verified header tops the chain again.
+TEST(DgbTemplateTip, AContinuityTipIsNeverThePrevhash)
+{
+    using c2pool::dgb::HeaderSample;
+    c2pool::dgb::HeaderChain hc;
+    hc.set_policy(c2pool::dgb::HeaderPolicy{false, false});   // the Scrypt-only chain
+    dgb::coin::Mempool mempool;
+    dgb::stratum::DGBWorkSource ws(hc, mempool, false, [](const std::vector<unsigned char>&, uint32_t) { return false; },
+                                   [](uint32_t h) -> uint64_t { return dgb::CoinParams::subsidy(h); });
+    ws.set_tip_recent_sec(0);   // serve the embedded chain whatever its tip's age
+    const int32_t v = 0x20000002;
+    HeaderSample x{v | dgb::coin::DGB_BLOCK_VERSION_SCRYPT, 1000, 100};
+    x.block_hash = dgb::coin::u256(0x1111);
+    ASSERT_EQ(hc.validate_and_append(x), c2pool::dgb::IngestResult::VALIDATED_SCRYPT);
+    const std::string x_hex = dgb::coin::u256_be_display_hex(dgb::coin::u256(0x1111));
+    EXPECT_EQ(ws.get_current_gbt_prevhash(), x_hex);
+
+    HeaderSample y{v | dgb::coin::DGB_BLOCK_VERSION_SHA256D, 1075, 999999};
+    y.block_hash = dgb::coin::u256(0x2222);
+    ASSERT_EQ(hc.validate_and_append(y), c2pool::dgb::IngestResult::ACCEPTED_CONTINUITY);
+    const std::string y_hex = dgb::coin::u256_be_display_hex(dgb::coin::u256(0x2222));
+    EXPECT_NE(ws.get_current_gbt_prevhash(), y_hex) << "an unproved header became the job's parent";
+    EXPECT_TRUE(ws.get_current_gbt_prevhash().empty()) << "no digibyted bound: no work";
+    ws.set_gbt_tip_fn([]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        return dgb::stratum::DGBWorkSource::GbtTip{std::string(64, '7'), "1a00ffff", 20000000};
+    });
+    EXPECT_EQ(ws.get_current_gbt_prevhash(), std::string(64, '7')) << "digibyted's template is not taken";
+
+    HeaderSample z{v | dgb::coin::DGB_BLOCK_VERSION_SCRYPT, 1150, 100};
+    z.block_hash = dgb::coin::u256(0x3333);
+    ASSERT_EQ(hc.validate_and_append(z), c2pool::dgb::IngestResult::VALIDATED_SCRYPT);
+    EXPECT_EQ(ws.get_current_gbt_prevhash(), dgb::coin::u256_be_display_hex(dgb::coin::u256(0x3333)));
 }
 
 // A failed getblocktemplate is cached as long as a
