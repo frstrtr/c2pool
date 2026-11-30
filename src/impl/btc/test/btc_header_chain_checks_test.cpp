@@ -300,11 +300,19 @@ TEST(BtcHeaderChainChecks, MissingOrMisplacedAncestorRefusesTheRetarget)
         HeaderChain chain(p, dir);
         ASSERT_TRUE(chain.init());
         ASSERT_EQ(chain.height(), 7u);
+        const uint32_t tip_bits = b.entries.back().header.m_bits;
         const auto h8 = b.extend(1700000000 + 600 * 7);
-        if (variant == 0)
+        ASSERT_NE(h8.m_bits, tip_bits) << "the window retargets";
+        if (variant == 0) {
             EXPECT_TRUE(chain.add_header(h8)) << "the whole window";
-        else
-            EXPECT_FALSE(chain.add_header(h8)) << (variant == 1 ? "height 5 missing" : "height 5 stored at 9");
+        } else {
+            const char* what = variant == 1 ? "height 5 missing" : "height 5 stored at 9";
+            EXPECT_FALSE(chain.add_header(h8)) << what;
+            // Nor with the tip's nBits, what the rule falls back to without
+            // its window: the missing ancestor itself refuses the header.
+            const auto fallback = make_header(h8.m_previous_block, h8.m_timestamp, tip_bits, true, 3);
+            EXPECT_FALSE(chain.add_header(fallback)) << what << ", the tip's nBits";
+        }
         std::filesystem::remove_all(dir);
     }
 }

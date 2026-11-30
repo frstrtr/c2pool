@@ -11,12 +11,15 @@
 //   [D] a stored ancestor that is missing, or stored at another height,
 //       refuses the retarget that reads it;
 //   [E] a retarget window that starts below a checkpoint root;
-//   [F] the minimum-difficulty walk reads the header's own branch.
+//   [F] the minimum-difficulty walk reads the header's own branch;
+//   [G] a v2 header's proof of work is its BLAKE2b hash (the fork gate and
+//       the committed height first).
 // Synthetic v1 (SHA256d) chains on easy-target params (small retarget
 // interval), mined in the test. Rides bip110_explorer_getblock_kat.
 
 #include <impl/bip110/coin/header_chain.hpp>
 
+#include <core/hash.hpp>
 #include <core/leveldb_store.hpp>
 #include <core/pack.hpp>
 
@@ -257,8 +260,16 @@ void missing_or_misplaced_ancestor_refuses_the_retarget()
         }
         HeaderChain chain(p, dir);
         chain.init();
-        const bool added = chain.add_header(b.extend(1700000000 + 600 * 7));
-        CHECK(chain.height() >= 7 && added == (variant == 0), what[variant]);
+        const uint32_t tip_bits = b.entries.back().header.m_bits;
+        const auto h8 = b.extend(1700000000 + 600 * 7);
+        const bool added = chain.add_header(h8);
+        CHECK(chain.height() >= 7 && h8.m_bits != tip_bits && added == (variant == 0), what[variant]);
+        if (variant > 0) {
+            // Nor with the tip's nBits, what the rule falls back to without
+            // its window: the missing ancestor itself refuses the header.
+            const auto fallback = make_header(h8.m_previous_block, h8.m_timestamp, tip_bits, true, 3);
+            CHECK(!chain.add_header(fallback), "[D] ... nor with the tip's nBits");
+        }
         std::filesystem::remove_all(dir);
     }
 }
@@ -308,6 +319,72 @@ void minimum_difficulty_walk_on_the_side_branch()
           "[F] the side branch's own are admitted");
 }
 
+// A v2 header (bit31; the BLAKE2b identity and proof of work) at `height` on
+// `prev`, its nonce searched until its BLAKE2b hash meets `bits` and, so the
+// check is seen to read BLAKE2b, its SHA256d misses them.
+BlockHeaderType make_v2_header(const uint256& prev, uint32_t time, uint32_t bits, uint32_t height, uint8_t salt)
+{
+    BlockHeaderType h;
+    h.m_version = static_cast<int32_t>(0x80000000u | 0x20000000u);
+    h.m_previous_block = prev;
+    h.m_merkle_root.SetHex("00000000000000000000000000000000000000000000000000000000000000de");
+    h.m_timestamp = time;
+    h.m_bits = bits;
+    h.m_nonce2 = 7;
+    h.m_nonce3 = 9;
+    h.m_extranonce.fill(salt);
+    h.m_time_offset = 3;
+    h.m_txcount = 1;
+    h.m_flags = 0;
+    h.m_clear_bits = 0;
+    h.m_xor_key.fill(0x00);
+    h.m_height = static_cast<int32_t>(height);
+    h.m_mm_rhs.SetNull();
+    uint256 target;
+    target.SetCompact(bits);
+    for (uint32_t n = 0; n < 1000000; ++n) {
+        h.m_nonce = n;
+        auto packed = pack(h);
+        if (block_hash(h) <= target && !(Hash(packed.get_span()) <= target))
+            return h;
+    }
+    std::printf("FAIL: no v2 nonce found\n");
+    ++g_fail;
+    return h;
+}
+
+void v2_header_is_proof_checked_on_blake2b()
+{
+    // The fork at height 3 (no one-off reset here: blake2b_target_shift 0).
+    auto p = easy_params(2016);
+    p.blake2b_height = 3;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    Branch b = start_branch(chain, p, t0, kStartBits);   // 1 (v1)
+    chain.add_header(b.extend(t0 + 600));               // 2 (v1)
+    const uint256 tip = b.entries.back().block_hash;
+    const uint32_t t3 = t0 + 1200;
+    uint256 target;
+    target.SetCompact(kStartBits);
+
+    CHECK(!chain.add_header(make_header(tip, t3, kStartBits)), "[G] a v1 header at the fork height is refused");
+    CHECK(!chain.add_header(make_v2_header(tip, t3, kStartBits, 4, 0x11)),
+          "[G] a v2 header committing another height is refused");
+    const auto v2 = make_v2_header(tip, t3, kStartBits, 3, 0xa5);
+    CHECK(v2.is_v2() && block_hash(v2) <= target, "[G] the v2 header's BLAKE2b hash meets its nBits");
+    BlockHeaderType changed = v2;
+    for (int i = 0; i < 32 && block_hash(changed) <= target; ++i) {
+        changed = v2;
+        changed.m_extranonce[i % changed.m_extranonce.size()] ^= static_cast<uint8_t>(i + 1);
+    }
+    CHECK(!(block_hash(changed) <= target), "[G] one byte changed: its BLAKE2b hash misses");
+    CHECK(!chain.add_header(changed), "[G] ... and the header is refused");
+    CHECK(chain.add_header(v2), "[G] the v2 header (BLAKE2b proof of work) is admitted");
+    CHECK(chain.height() == 3, "[G] at the fork height");
+}
+
 } // namespace
 
 int run_header_chain_checks_kat()
@@ -321,5 +398,6 @@ int run_header_chain_checks_kat()
     missing_or_misplaced_ancestor_refuses_the_retarget();
     retarget_window_below_a_checkpoint_root();
     minimum_difficulty_walk_on_the_side_branch();
+    v2_header_is_proof_checked_on_blake2b();
     return g_fail;
 }
