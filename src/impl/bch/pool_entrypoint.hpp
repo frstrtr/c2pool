@@ -275,6 +275,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // payout decoded to EMPTY -> a zero-hash160 (unspendable) coinbase PPLNS burns.
     // Idempotent (once per process).
     coin::cashaddr::register_cashaddr_decoder(is_testnet, is_regtest);
+    // Dashboard addresses render as CashAddr without the prefix (qq../pp..).
+    coin::cashaddr::register_cashaddr_encoder(is_testnet, is_regtest);
     // Publish BCH's REGISTRY-SOURCED own-coin payout-address acceptance (legacy
     // base58; CashAddr is the registered native decoder above) into the
     // StratumConfig the core StratumServer reads, so the SAME decide_payout_
