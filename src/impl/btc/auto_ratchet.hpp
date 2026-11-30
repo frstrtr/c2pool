@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 // AutoRatchet: autonomous share version transition state machine.
@@ -113,9 +114,23 @@ public:
         // A call with no best share in the chain (start-up warm-up, an empty
         // chain) mints nothing: it leaves the peek at what the state or the
         // last real mint says.
-        if (!best_share_hash.IsNull() && tracker.chain.contains(best_share_hash))
-            last_minted_version_.store(v.first, std::memory_order_relaxed);
+        if (!best_share_hash.IsNull() && tracker.chain.contains(best_share_hash)) {
+            const int64_t before = last_minted_version_.exchange(v.first, std::memory_order_relaxed);
+            if (before != v.first && on_mint_version_changed_)
+                on_mint_version_changed_();
+        }
         return v;
+    }
+
+    /// Called (under the ratchet's lock, on the minting thread) when the
+    /// version stored for mint_version_peek changes: main_btc marks the NMC
+    /// payouts dirty, so a flip reaches the NMC split at the next
+    /// merged-mining poll, not at the next best-share change. Must not call
+    /// back into the ratchet.
+    void set_on_mint_version_changed(std::function<void()> fn)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_mint_version_changed_ = std::move(fn);
     }
 
 private:
@@ -335,6 +350,7 @@ private:
     int64_t target_version_;
     std::atomic<int64_t> last_minted_version_{35};   // mint_version_peek
     mutable std::mutex mu_;                          // the state and its counters (get_share_version)
+    std::function<void()> on_mint_version_changed_;   // guarded by mu_
     RatchetState state_ = RatchetState::VOTING;
     int64_t activated_at_ = 0;
     int32_t activated_height_ = 0;
