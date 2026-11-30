@@ -24,6 +24,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <impl/nmc/coin/aux_id.hpp>          // nmc::coin::NMC_AUXPOW_CHAIN_ID (v37 bucket-2)
 #include "share_check.hpp"
 #include "config_pool.hpp"
+#include "head_retention.hpp"   // head GC: head_dead(), kHeadGcDepth, kHeadGcAge
 
 #include <core/target_utils.hpp>
 #include <core/coin_params.hpp>
@@ -250,6 +251,14 @@ struct TrackerThinkResult
     // Top-5 scored heads from Phase 4 — used by clean_tracker() to protect
     // the best chains from head pruning (p2pool node.py:363).
     std::vector<uint256> top5_heads;
+    // Head GC (c2pool, local only): the Phase-4 heads that are dead
+    // (head_dead), with the figures clean_tracker logs when it removes one.
+    struct DeadHead {
+        double work_below{0};   // work(R's N-th parent) − work(h), in that parent's own share work
+        int64_t age_ts{0};      // min(now, R.ts) − h.ts
+        int64_t age_seen{0};    // now − h.time_seen
+    };
+    std::map<uint256, DeadHead> dead_heads;
 };
 
 struct CumulativeWeights
@@ -1739,6 +1748,62 @@ public:
             punish_val = punish_of(best);
         }
 
+        // Head GC (c2pool, a deliberate divergence from p2pool's head
+        // retention, local only; DESIGN-LTC-HEAD-GC.md rule v3). R is the
+        // top-scored head before the walk-back. A head of decorated_heads is
+        // dead when it has less work than R's N-th parent and is older than T
+        // by consensus time and by receipt (head_dead). Cached TrackerView
+        // works: one per decorated head, and R's N-th parent via the skip list.
+        std::map<uint256, TrackerThinkResult::DeadHead> dead_heads;
+        if (decorated_heads.size() > 1)
+        {
+            try {
+                const uint256 R = decorated_heads.back().hash;
+                const int64_t now = now_seconds();
+                auto ts_of = [&](const uint256& h) -> int64_t {
+                    int64_t ts = 0;
+                    chain.get_share(h).invoke([&](auto* obj) { ts = obj->m_timestamp; });
+                    return ts;
+                };
+                std::optional<uint288> nth_work;
+                double nth_unit = 0;
+                if (verified.get_acc_height(R) >= kHeadGcDepth) {
+                    const uint256 nth = verified.get_nth_parent_via_skip(R, kHeadGcDepth);
+                    if (!nth.IsNull() && verified.contains(nth)) {
+                        nth_work = verified.get_work(nth);
+                        if (auto* nidx = chain.get_index(nth))
+                            nth_unit = nidx->work.getdouble();
+                    }
+                }
+                if (nth_work) {
+                    const int64_t ref_ts = ts_of(R);
+                    for (size_t i = 0; i < decorated_heads.size(); ++i) {
+                        const uint256& h = decorated_heads[i].hash;
+                        auto* hidx = chain.get_index(h);
+                        if (!hidx) continue;
+                        HeadGcDeadInput in;
+                        in.is_reference = (h == R);
+                        in.is_best = (h == best);
+                        in.nth_parent_work = nth_work;
+                        in.head_work = verified.get_work(h);
+                        in.now = now;
+                        in.ref_timestamp = ref_ts;
+                        in.head_timestamp = ts_of(h);
+                        in.head_time_seen = hidx->time_seen;
+                        if (!head_dead(in)) continue;
+                        TrackerThinkResult::DeadHead d;
+                        d.work_below = nth_unit > 0
+                            ? (*nth_work - in.head_work).getdouble() / nth_unit : 0;
+                        d.age_ts = std::min(now, ref_ts) - in.head_timestamp;
+                        d.age_seen = now - in.head_time_seen;
+                        dead_heads.emplace(h, d);
+                    }
+                }
+            } catch (const std::exception&) {
+                dead_heads.clear();   // the chain changed under the scoring: no GC this cycle
+            }
+        }
+
         // Phase 6: Compute cutoffs for desired shares filtering
         uint32_t timestamp_cutoff;
         if (!best.IsNull() && chain.contains(best))
@@ -1782,7 +1847,8 @@ public:
                 top5.push_back(decorated_heads[i].hash);
         }
 
-        return {best, desired_result, bad_peer_addresses, punish_aggressively, std::move(top5)};
+        return {best, desired_result, bad_peer_addresses, punish_aggressively, std::move(top5),
+                std::move(dead_heads)};
     }
 
     // -- Pool hashrate estimation --
