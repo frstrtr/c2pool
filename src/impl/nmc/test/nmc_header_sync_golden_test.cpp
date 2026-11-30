@@ -44,7 +44,12 @@
 
 #include "../coin/header_chain.hpp"
 #include "../coin/headers_wire.hpp"
+#include "../coin/header_sync.hpp"
 #include "nmc_headers_golden_h19150_h19460.hpp"
+
+#include <chrono>
+#include <map>
+#include <string>
 
 namespace {
 
@@ -289,6 +294,172 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     // Fresh tip timestamp -> synced flips true. (Locks the 24h wall-clock gate
     // WITHOUT a static-fixture time bomb.)
     EXPECT_TRUE(chain.is_synced());
+}
+
+
+// ── Header sync over the merged-mining broadcaster (btc.voidbind canary,
+// 2026-11-30: ~5 getheaders a second to 10 peers, ~20 MB/s) ────────────────
+
+// Feeds one parsed 'headers' batch as main_btc's sink does; the new headers.
+static int take_batch(HeaderChain& chain, const std::vector<WireHeader>& batch) {
+    int acc = 0;
+    for (auto& wh : batch) {
+        bool ok = wh.auxpow ? chain.add_auxpow_header(wh.header, *wh.auxpow)
+                            : chain.add_header(wh.header);
+        if (ok) ++acc;
+    }
+    return acc;
+}
+
+// A header already stored is answered before its proof is checked: a batch a
+// second peer re-sends verifies nothing.
+TEST(NmcHeaderSyncGolden, DuplicateBatchDoesNoAuxpowVerify) {
+    HeaderChain chain(golden_params());
+    const auto batch = parse_golden();
+    EXPECT_EQ(take_batch(chain, batch), 311);
+    EXPECT_EQ(chain.auxpow_checks(), 252u) << "one verify per AuxPoW header";
+    EXPECT_EQ(take_batch(chain, batch), 0);
+    EXPECT_EQ(chain.auxpow_checks(), 252u) << "the duplicate batch verified nothing";
+}
+
+// The locator as the full walk of the tip's ancestry builds it (BIP 31-style).
+static std::vector<uint256> walked_locator(const HeaderChain& chain) {
+    std::vector<uint256> ancestry;
+    auto e = chain.tip();
+    while (e) {
+        ancestry.push_back(e->block_hash);
+        if (e->height == 0) break;
+        e = chain.get_header(e->header.m_previous_block);
+    }
+    std::vector<uint256> loc;
+    int64_t step = 1;
+    for (size_t i = 0; i < ancestry.size(); i += static_cast<size_t>(step)) {
+        loc.push_back(ancestry[i]);
+        if (loc.size() > 10) step *= 2;
+    }
+    if (!ancestry.empty() && loc.back() != ancestry.back()) loc.push_back(ancestry.back());
+    return loc;
+}
+
+// A synthetic AuxPoW header on `prev` (easy aux bits), `salt` keeping siblings apart.
+static std::pair<BlockHeaderType, AuxPow> aux_child(const uint256& prev, uint32_t salt) {
+    const uint32_t aux_bits = 0x207fffffu;
+    BlockHeaderType h{};
+    h.m_version        = 0x10100;
+    h.m_previous_block = prev;
+    h.m_timestamp      = 1700000000u + salt;
+    h.m_bits           = aux_bits;
+    h.m_nonce          = salt;
+    AuxPow ap = complete_proof(block_hash(h), 0x1d00ffffu);
+    EXPECT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    return {h, ap};
+}
+
+// get_locator keeps the best chain by height between calls: after more
+// headers, and across a reorg onto a heavier branch, it equals the full walk.
+TEST(NmcHeaderSyncGolden, LocatorMatchesFullWalkAcrossBatchesAndReorg) {
+    HeaderChain chain(golden_params());
+    const auto batch = parse_golden();
+    const std::vector<WireHeader> first(batch.begin(), batch.begin() + 100);
+    ASSERT_EQ(take_batch(chain, first), 100);
+    EXPECT_EQ(chain.get_locator(), walked_locator(chain));
+    ASSERT_EQ(take_batch(chain, batch), 211);
+    const auto loc = chain.get_locator();
+    EXPECT_EQ(loc, walked_locator(chain));
+    EXPECT_EQ(loc.front(), hex256(PIN_H19460));
+    EXPECT_EQ(loc.back(), hex256(PIN_H19150)) << "the chain root anchors it";
+    EXPECT_EQ(chain.get_locator(), loc) << "an unchanged tip answers the same";
+
+    // Branch A (3 headers) then a heavier branch B (5) from the same tip.
+    const uint256 fork = chain.tip()->block_hash;
+    uint256 prev = fork;
+    for (uint32_t i = 1; i <= 3; ++i) {
+        auto [h, ap] = aux_child(prev, 100 + i);
+        ASSERT_TRUE(chain.add_auxpow_header(h, ap));
+        prev = block_hash(h);
+    }
+    const uint256 tip_a = prev;
+    EXPECT_EQ(chain.tip()->block_hash, tip_a);
+    EXPECT_EQ(chain.get_locator(), walked_locator(chain));
+    prev = fork;
+    for (uint32_t i = 1; i <= 5; ++i) {
+        auto [h, ap] = aux_child(prev, 200 + i);
+        ASSERT_TRUE(chain.add_auxpow_header(h, ap));
+        prev = block_hash(h);
+    }
+    ASSERT_EQ(chain.tip()->block_hash, prev) << "the heavier branch is the tip";
+    const auto after = chain.get_locator();
+    EXPECT_EQ(after, walked_locator(chain));
+    EXPECT_EQ(std::count(after.begin(), after.end(), tip_a), 0) << "no hash of the old branch";
+}
+
+// The merged-mining broadcaster, as HeaderSync calls it: 10 ready peers.
+struct FakeBroadcaster {
+    std::vector<std::string> peers{"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"};
+    int all_peer_asks{0};
+    std::vector<std::string> targeted;   // the peer of each targeted ask
+    void request_headers(const std::vector<uint256>&, const uint256&) { ++all_peer_asks; }
+    std::string request_headers_targeted(const std::vector<uint256>&, const uint256&, size_t idx,
+                                         const std::string& key = std::string()) {
+        std::string pick = peers[idx % peers.size()];
+        for (const auto& p : peers)
+            if (!key.empty() && p == key) pick = p;
+        targeted.push_back(pick);
+        return pick;
+    }
+    size_t asks() const { return targeted.size() + static_cast<size_t>(all_peer_asks) * peers.size(); }
+};
+
+// The getheaders a headers batch causes: exactly one after a batch with new
+// headers (to its sender), none after an all-duplicate batch; the tick asks
+// one peer while catching up, none while an ask is unanswered, every peer
+// once synced.
+TEST(NmcHeaderSyncGolden, GetheadersPerBatch) {
+    using Sync = nmc::coin::HeaderSync<FakeBroadcaster>;
+    using namespace std::chrono_literals;
+    HeaderChain chain(golden_params());
+    FakeBroadcaster b;
+    Sync sync(&b);
+    const auto locator = [&chain] { return chain.get_locator(); };
+    auto t = Sync::Clock::time_point{} + 1h;
+
+    // Catching up: one peer per tick, none while its ask is unanswered.
+    EXPECT_EQ(sync.tick(locator, /*synced=*/false, t), "p0");
+    EXPECT_EQ(b.asks(), 1u);
+    EXPECT_EQ(sync.tick(locator, false, t + 5s), "");
+    EXPECT_EQ(b.asks(), 1u) << "no second peer while p0's ask is out";
+
+    // p0 answers with a full batch of new headers: one ask, to p0.
+    const auto batch = parse_golden();
+    const int acc = take_batch(chain, batch);
+    ASSERT_EQ(acc, 311);
+    EXPECT_EQ(sync.taken("p0", acc, locator, t + 6s), "p0");
+    EXPECT_EQ(b.asks(), 2u) << "exactly one getheaders after a batch with new headers";
+    EXPECT_EQ(b.targeted.back(), "p0");
+
+    // The same batch from the other nine peers: all duplicates, no asks.
+    for (int i = 1; i < 10; ++i) {
+        const std::string peer = "p" + std::to_string(i);
+        const int dup = take_batch(chain, batch);
+        EXPECT_EQ(dup, 0);
+        EXPECT_EQ(sync.taken(peer, dup, locator, t + 7s), "");
+    }
+    EXPECT_EQ(b.asks(), 2u) << "no getheaders after an all-duplicate batch";
+    EXPECT_EQ(b.all_peer_asks, 0) << "nothing went to every peer while catching up";
+
+    // p0's next answer brings nothing new: no ask; the tick is free again.
+    EXPECT_EQ(sync.taken("p0", 0, locator, t + 8s), "");
+    EXPECT_EQ(sync.outstanding(t + 8s), 0u);
+    EXPECT_EQ(sync.tick(locator, false, t + 10s), "p1") << "round robin";
+    EXPECT_EQ(b.asks(), 3u);
+
+    // An ask with no answer frees the tick after RESPONSE_TIME.
+    EXPECT_EQ(sync.tick(locator, false, t + 10s + Sync::RESPONSE_TIME - 1s), "");
+    EXPECT_EQ(sync.tick(locator, false, t + 10s + Sync::RESPONSE_TIME), "p2");
+
+    // Synced: the tick asks every peer, once.
+    EXPECT_EQ(sync.tick(locator, /*synced=*/true, t + 5min), "*");
+    EXPECT_EQ(b.all_peer_asks, 1);
 }
 
 }  // namespace
