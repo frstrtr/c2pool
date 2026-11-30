@@ -61,7 +61,9 @@ inline constexpr size_t   STATE_ROOT_LEN   = 32;                        // SHA25
 // CScript::push_int64 emits OP_0 for 0 and the small-int opcodes OP_1..OP_16
 // (0x51..0x60) for 1..16 -- NOT a data push. ContextualCheckBlock compares the
 // coinbase scriptSig prefix byte-for-byte, so a `01 01` push for height 1 is
-// bad-cb-height. p2pool-merged-v36 script.create_push_script does the same
+// bad-cb-height wherever BIP34 is active at that height: testnet4, chipnet
+// and scalenet (BIP34Height 2); mainnet, testnet3 and BCHN regtest activate
+// above 16. p2pool-merged-v36 script.create_push_script does the same
 // (chr(datum + 80) for 1..16). Heights >= 17 are unaffected.
 // ---------------------------------------------------------------------------
 

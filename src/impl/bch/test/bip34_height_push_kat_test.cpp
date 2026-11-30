@@ -7,12 +7,14 @@
 // bad-cb-height. Same rule as p2pool-merged-v36 script.create_push_script.
 //
 // Regression: heights 1..16 used to be written as a 1-byte data push (`01 01`
-// for height 1), and the stratum work source wrote `01 00` for height 0, so a
-// block won at height 0..16 on a fresh regtest chain was bad-cb-height.
-// Mainnet heights (>=17) were already correct and are pinned unchanged here.
+// for height 1), and the stratum work source wrote `01 00` for height 0. That
+// is bad-cb-height wherever BIP34 is active at those heights: testnet4,
+// chipnet and scalenet (BIP34Height 2). Mainnet (227931), testnet3 (21111)
+// and BCHN regtest (100000000) activate above 16. Heights >= 17 were already
+// correct and are pinned unchanged here.
 //
 // Pins:
-//   1) encoder vectors: 0, 1, 16, 17, 0x7f, 0x80, 0xff, 0x8000, 955808, 21M
+//   1) encoder vectors: 0, 1, 16, 17, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 955808, 21M
 //   2) validator round-trip: every canonical prefix parses back to its height
 //   3) validator rejects the old low-height encodings + non-minimal pushes
 //   4) the stratum work source has no private encoder -- it calls the
@@ -79,6 +81,7 @@ int main()
         {0x80,       {0x02, 0x80, 0x00}},              // sign byte
         {0xff,       {0x02, 0xff, 0x00}},
         {0x100,      {0x02, 0x00, 0x01}},
+        {32767,      {0x02, 0xff, 0x7f}},              // largest 2-byte height
         {0x8000,     {0x03, 0x00, 0x80, 0x00}},
         {955808,     {0x03, 0xa0, 0x95, 0x0e}},        // mainnet anchor (matches coinbase_kat_bytevector_test)
         {21000000,   {0x04, 0x40, 0x6f, 0x40, 0x01}},  // 21M
