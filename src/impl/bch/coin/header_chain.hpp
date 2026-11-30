@@ -363,14 +363,40 @@ public:
                 return false;
             }
             LOG_INFO << "[EMB-BCH] HeaderChain LevelDB opened at " << m_db_path;
+            m_load_read_error = false;
+            m_store_verdict.clear();
             load_from_db();
-            const bool orphan_rows = m_tip.IsNull() && !m_height_index.empty();
-            if (orphan_rows
-                || (!m_tip.IsNull() && (!store_matches_root() || !verify_stored_chain()
-                                        || !prune_off_chain_rows()))) {
-                if (!set_aside_store())
-                    return false;
+            std::string why;
+            bool read_error = m_load_read_error;
+            bool keep = true;
+            if (!read_error) {
+                if (m_tip.IsNull() && !m_height_index.empty()) {
+                    why = "index rows without a tip";
+                    keep = false;
+                } else if (!m_tip.IsNull()) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    keep = store_matches_root(why, read_error)
+                        && verify_stored_chain(why, read_error)
+                        && prune_off_chain_rows(why, read_error);
+                    if (keep)
+                        LOG_INFO << "[EMB-BCH] stored chain re-verified: "
+                                 << (m_tip_height - m_params.root_height() + 1) << " rows in "
+                                 << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0).count() << " ms";
+                }
             }
+            m_store_verdict = why;
+            if (read_error) {
+                LOG_WARNING << "[EMB-BCH] header store at " << m_db_path << " cannot be read"
+                            << (why.empty() ? std::string() : " (" + why + ")")
+                            << "; the store is kept and the chain does not start";
+                m_db->close();
+                m_db.reset();
+                clear_chain_state();
+                return false;
+            }
+            if (!keep && !set_aside_store(why))
+                return false;
         }
         // Fast-start checkpoint: if chain is empty and a checkpoint is configured,
         // seed it as the starting point.  All headers before this height are
@@ -400,6 +426,13 @@ public:
                      << cp.height << " hash=" << cp.hash.GetHex().substr(0, 16) << "...";
         }
         return true;
+    }
+
+    /// The rule the stored chain failed at the last init() (height and rule),
+    /// or empty when it was kept or no store was loaded.
+    std::string stored_chain_verdict() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_store_verdict;
     }
 
     /// Current chain tip (best header).
@@ -819,13 +852,11 @@ private:
         if (!prev_opt) return false;
         const auto& tip = *prev_opt;
 
-        // ASERT is only defined from the ASERT anchor block forward, and
-        // asert.hpp asserts tip_height >= anchor.height. nBits of a header whose
-        // parent is below the ASERT anchor is not checked here (the earlier DAA
-        // is not implemented); on mainnet the chain root (955700) is above the
-        // ASERT anchor (661647), so no such header is accepted there. Every
-        // header's target range and PoW are checked (add_header_internal), so
-        // such a header adds only the work its hash carries.
+        // ASERT is defined from the ASERT anchor block forward (asert.hpp
+        // asserts tip_height >= anchor.height). The nBits of a header whose
+        // parent is below the ASERT anchor is not checked here; its target
+        // range and PoW are (add_header_internal). On mainnet the chain root
+        // (955700) is above the ASERT anchor (661647).
         if (static_cast<int64_t>(tip.height) < m_params.asert.anchor.height)
             return true;
 
@@ -882,33 +913,71 @@ private:
     /// holds the configured root (its hash, and for a non-genesis root its
     /// recorded time / bits / chain work, with no row below it), every height
     /// from the root to the tip is indexed, and the tip resolves.
-    bool store_matches_root() const {
+    /// Reads the header row of `hash`: ok, absent, undecodable, or a read
+    /// error of the store (told apart from an absent key).
+    enum class RowRead { ok, absent, undecodable, read_error };
+    RowRead read_row(const uint256& hash, IndexEntry& out) const {
+        if (!m_db || !m_db->is_open()) return RowRead::read_error;
+        std::string key = "h";
+        key.append(reinterpret_cast<const char*>(hash.data()), 32);
+        std::vector<uint8_t> data;
+        bool found = false;
+        if (!m_db->lookup(key, data, found)) return RowRead::read_error;
+        if (!found) return RowRead::absent;
+        try {
+            PackStream ps(data);
+            IndexEntryDiskV1 disk;
+            ps >> disk;
+            out = disk.to_entry();
+            return RowRead::ok;
+        } catch (const std::exception&) {
+            return RowRead::undecodable;
+        }
+    }
+
+    /// The stored index has the chain root at the root height, no row below
+    /// the root or above the tip, a row at every height from the root to the
+    /// tip, and the tip at the top. A non-genesis root row has a null prev and
+    /// the checkpoint's time, nBits and chain work. `why` names the failed rule.
+    bool store_matches_root(std::string& why, bool& read_error) const {
         const auto& cp = m_params.fast_start_checkpoint;
         const uint32_t root_h = m_params.root_height();
         const uint256 root_hash = cp ? cp->hash : m_params.genesis_hash;
         auto it = m_height_index.find(root_h);
-        if (it == m_height_index.end() || it->second != root_hash)
+        if (it == m_height_index.end() || it->second != root_hash) {
+            why = "root height " + std::to_string(root_h) + ": not the root hash";
             return false;
+        }
         for (const auto& [h, hash] : m_height_index) {
             (void)hash;
-            if (h < root_h || h > m_tip_height)
+            if (h < root_h || h > m_tip_height) {
+                why = "index row at height " + std::to_string(h) + " outside root..tip";
                 return false;
+            }
         }
-        if (m_height_index.size() != static_cast<size_t>(m_tip_height - root_h) + 1)
+        if (m_height_index.size() != static_cast<size_t>(m_tip_height - root_h) + 1) {
+            why = "index not contiguous from the root to the tip";
             return false;
+        }
         auto tip_it = m_height_index.find(m_tip_height);
-        if (tip_it == m_height_index.end() || tip_it->second != m_tip)
+        if (tip_it == m_height_index.end() || tip_it->second != m_tip) {
+            why = "tip not at the top of the index";
             return false;
+        }
         if (root_h != 0) {
-            auto root = lookup_header_internal(root_hash);
-            if (!root || !root->header.m_previous_block.IsNull())
+            IndexEntry root;
+            switch (read_row(root_hash, root)) {
+            case RowRead::ok: break;
+            case RowRead::read_error: why = "root row"; read_error = true; return false;
+            default: why = "root row missing or undecodable"; return false;
+            }
+            if (!root.header.m_previous_block.IsNull()
+                || (cp->time != 0 && root.header.m_timestamp != cp->time)
+                || (cp->bits != 0 && root.header.m_bits != cp->bits)
+                || (!cp->chain_work.IsNull() && root.chain_work != cp->chain_work)) {
+                why = "root row: prev, time, nBits or chain work differ from the checkpoint";
                 return false;
-            if (cp->time != 0 && root->header.m_timestamp != cp->time)
-                return false;
-            if (cp->bits != 0 && root->header.m_bits != cp->bits)
-                return false;
-            if (!cp->chain_work.IsNull() && root->chain_work != cp->chain_work)
-                return false;
+            }
         }
         return true;
     }
@@ -919,64 +988,73 @@ private:
     /// met by its hash, and its chain work is the row below's plus its proof.
     /// The root's chain work is the checkpoint's (ONE when none), or the
     /// genesis header's own proof. The tip's chain work is the best work.
-    bool verify_stored_chain() const {
+    /// `why` names the height and the failed rule. Cost: one read and one
+    /// SHA256d per row (a genesis-rooted testnet store takes tens of seconds).
+    bool verify_stored_chain(std::string& why, bool& read_error) const {
         const uint32_t root_h = m_params.root_height();
         const auto& cp = m_params.fast_start_checkpoint;
         uint256 prev_hash;
         uint256 prev_work;
+        auto fail = [&](uint32_t h, const char* rule) {
+            why = "height " + std::to_string(h) + ": " + rule;
+            return false;
+        };
         for (uint32_t h = root_h; h <= m_tip_height; ++h) {
             auto it = m_height_index.find(h);
             if (it == m_height_index.end())
-                return false;
+                return fail(h, "no index row");
             IndexEntry e;
-            if (!try_load_header_from_db_internal(it->second, e))
-                return false;
-            if (e.height != h || e.block_hash != it->second)
-                return false;
+            switch (read_row(it->second, e)) {
+            case RowRead::ok: break;
+            case RowRead::read_error: read_error = true; return fail(h, "row read");
+            case RowRead::absent: return fail(h, "header row missing");
+            case RowRead::undecodable: return fail(h, "header row undecodable");
+            }
+            if (e.height != h)
+                return fail(h, "row height differs from the index height");
+            if (e.block_hash != it->second)
+                return fail(h, "row hash differs from its key");
             if (h == root_h) {
                 uint256 want;
                 if (root_h == 0 && block_hash(e.header) == m_params.genesis_hash) {
                     if (!target_in_range(e.header.m_bits, m_params.pow_limit))
-                        return false;
+                        return fail(h, "root nBits out of range");
                     want = get_block_proof(e.header.m_bits, m_params.pow_limit);
                 } else {
                     if (!e.header.m_previous_block.IsNull())
-                        return false;
+                        return fail(h, "root prev not null");
                     want = (cp && !cp->chain_work.IsNull()) ? cp->chain_work : uint256::ONE;
                 }
                 if (e.chain_work != want)
-                    return false;
+                    return fail(h, "root chain work");
             } else {
                 if (block_hash(e.header) != it->second)
-                    return false;
+                    return fail(h, "header hash differs from its key");
                 if (e.header.m_previous_block != prev_hash)
-                    return false;
+                    return fail(h, "prev is not the row below");
+                if (!target_in_range(e.header.m_bits, m_params.pow_limit))
+                    return fail(h, "nBits out of range");
                 if (!check_pow(it->second, e.header.m_bits, m_params.pow_limit))
-                    return false;
+                    return fail(h, "hash above its target");
                 if (e.chain_work != prev_work + get_block_proof(e.header.m_bits, m_params.pow_limit))
-                    return false;
+                    return fail(h, "chain work is not the row below's plus its proof");
             }
             prev_hash = it->second;
             prev_work = e.chain_work;
         }
-        if (prev_work != m_best_work) {
-            LOG_WARNING << "[EMB-BCH] stored chain: tip chain work differs from the best work";
-            return false;
-        }
+        if (prev_work != m_best_work)
+            return fail(m_tip_height, "tip chain work differs from the best work");
         return true;
     }
 
-    /// Header rows off the indexed chain are removed from the store: only
-    /// re-verified rows stay (an off-chain header is fetched again when a peer
-    /// announces it). False when the store cannot be scanned.
-    bool prune_off_chain_rows() {
+    /// Header rows ("h" + 32-byte hash) off the indexed chain are removed from
+    /// the store: only re-verified rows stay. Other keys are left as they are.
+    bool prune_off_chain_rows(std::string& why, bool& read_error) {
         std::vector<std::string> drop;
         const bool scanned = m_db->for_each_prefix("h",
             [&](const std::string& key, const std::vector<uint8_t>& value) {
-                if (key.size() != 33) {
-                    drop.push_back(key);
+                if (key.size() != 33)
                     return true;
-                }
                 uint256 hash;
                 memcpy(hash.data(), key.data() + 1, 32);
                 try {
@@ -993,7 +1071,8 @@ private:
                 return true;
             });
         if (!scanned) {
-            LOG_WARNING << "[EMB-BCH] stored chain: header rows cannot be scanned";
+            why = "header rows scan";
+            read_error = true;
             return false;
         }
         for (const auto& k : drop)
@@ -1004,13 +1083,8 @@ private:
         return true;
     }
 
-    /// Move a store that does not match the root aside as
-    /// <path>.bad-<unix time> (one such copy is kept: an older one is removed)
-    /// and reopen an empty store at <path>. Clears the in-memory chain.
-    bool set_aside_store() {
-        namespace fs = std::filesystem;
-        m_db->close();
-        m_db.reset();
+    /// Empties the in-memory chain (cache, index, tip).
+    void clear_chain_state() {
         m_headers.clear();
         m_lru_order.clear();
         m_lru_iter.clear();
@@ -1020,29 +1094,39 @@ private:
         m_tip.SetNull();
         m_tip_height = 0;
         m_best_work = uint256();
+    }
+
+    /// Move a store that fails the stored-chain check (`why`) aside as
+    /// <path>.bad-<unix time>, then remove older .bad- copies, and reopen an
+    /// empty store at <path>. Clears the in-memory chain. When the rename
+    /// fails the store stays at <path> and false is returned.
+    bool set_aside_store(const std::string& why) {
+        namespace fs = std::filesystem;
+        m_db->close();
+        m_db.reset();
+        clear_chain_state();
         std::error_code ec;
         const fs::path path(m_db_path);
         const std::string stem = path.filename().string() + ".bad-";
-        if (fs::exists(path.parent_path(), ec)) {
-            for (const auto& de : fs::directory_iterator(path.parent_path(), ec)) {
-                if (de.path().filename().string().rfind(stem, 0) == 0)
-                    fs::remove_all(de.path(), ec);
-            }
-        }
         const fs::path bad = path.parent_path()
             / (stem + std::to_string(static_cast<long long>(std::time(nullptr))));
+        if (fs::exists(bad, ec))
+            fs::remove_all(bad, ec);
         fs::rename(path, bad, ec);
-        LOG_WARNING << "[EMB-BCH] header store at " << m_db_path
-                    << " does not match the chain root; moved to " << bad.string()
-                    << (ec ? " (rename failed: " + ec.message() + ")" : std::string())
-                    << ", starting from the root";
         if (ec) {
-            std::error_code ec2;
-            fs::remove_all(path, ec2);
-            if (ec2) {
-                LOG_WARNING << "[EMB-BCH] header store at " << m_db_path
-                            << " can be neither moved nor removed (" << ec2.message() << ")";
-                return false;
+            LOG_WARNING << "[EMB-BCH] header store at " << m_db_path << " (" << why
+                        << ") cannot be moved to " << bad.string() << " (" << ec.message()
+                        << "); the store is kept and the chain does not start";
+            return false;
+        }
+        LOG_WARNING << "[EMB-BCH] header store at " << m_db_path << " set aside (" << why
+                    << "); moved to " << bad.string() << ", starting from the root";
+        if (fs::exists(path.parent_path(), ec)) {
+            for (const auto& de : fs::directory_iterator(path.parent_path(), ec)) {
+                if (de.path() != bad && de.path().filename().string().rfind(stem, 0) == 0) {
+                    std::error_code ec2;
+                    fs::remove_all(de.path(), ec2);
+                }
             }
         }
         core::LevelDBOptions opts;
@@ -1336,7 +1420,12 @@ private:
                 uint32_t h = parse_height_key(k);
                 if (h == UINT32_MAX) continue;
                 std::vector<uint8_t> data;
-                if (!m_db->get(k, data) || data.size() != 32) continue;
+                bool found = false;
+                if (!m_db->lookup(k, data, found)) {
+                    m_load_read_error = true;
+                    continue;
+                }
+                if (!found || data.size() != 32) continue;
                 uint256 hash;
                 memcpy(hash.data(), data.data(), 32);
                 m_height_index[h] = hash;
@@ -1349,8 +1438,14 @@ private:
         // Load tip
         bool need_migration = false;
         std::vector<uint8_t> tip_data;
-        if (m_db->get("tip", tip_data) && tip_data.size() == 32) {
+        bool tip_found = false;
+        if (!m_db->lookup("tip", tip_data, tip_found))
+            m_load_read_error = true;
+        if (tip_found && tip_data.size() == 32) {
             memcpy(m_tip.data(), tip_data.data(), 32);
+            IndexEntry probe;
+            if (read_row(m_tip, probe) == RowRead::read_error)
+                m_load_read_error = true;
             // Lazy-load tip header into the cache so subsequent queries (e.g.
             // is_synced()) don't need to hit disk.
             auto tip_opt = lookup_header_internal(m_tip);
@@ -1411,6 +1506,8 @@ private:
 
     BCHChainParams m_params;
     std::string    m_db_path;
+    bool           m_load_read_error = false;   // a read error while loading the store
+    std::string    m_store_verdict;             // last stored-chain check: failed rule, or empty
 
     mutable std::mutex m_mutex;
 
