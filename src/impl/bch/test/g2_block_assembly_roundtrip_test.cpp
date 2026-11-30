@@ -545,6 +545,8 @@ int run_ctor_real_block_checks();
 // v35 login refusal KAT (work_source_authorize_refusal_test.cpp, same target).
 // Runs last: it registers the CashAddr decoder for the whole process.
 int run_work_source_authorize_refusal_checks();
+// stratum_ibd_gate_test.cpp: no jobs during header IBD, jobs at sync.
+int run_stratum_ibd_gate_checks();
 
 int main()
 {
@@ -567,6 +569,7 @@ int main()
 
     // v35 shares carry only a legacy address: refuse logins that have none.
     failures += run_work_source_authorize_refusal_checks();
+    failures += run_stratum_ibd_gate_checks();
 
     if (failures) {
         std::cerr << failures << " CHECK(s) failed\n";

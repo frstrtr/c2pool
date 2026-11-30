@@ -33,6 +33,7 @@
 #include <impl/bch/coin/header_chain.hpp>
 #include <impl/bch/coin/mempool.hpp>
 #include <impl/bch/coin/merkle.hpp>            // merkle_hash_pair (CTOR SHA256d)
+#include <impl/bch/coin/header_ibd.hpp>        // headers_caught_up (header IBD job hold)
 #include <impl/bch/coin/template_builder.hpp>  // build_template + rpc::WorkData
 #include <impl/bch/config_pool.hpp>            // PoolConfig::max_target (G2 cold-start floor)
 #include <impl/bch/config_coin.hpp>            // bch::address_acceptance (#961 registry-sourced payout check)
@@ -200,9 +201,29 @@ void BCHWorkSource::update_stratum_worker(const std::string& session_id,
 
 // -- IWorkSource: work generation (slice-c) -----------------------------------
 
+bool BCHWorkSource::work_ready() const
+{
+    const bool ready = !hold_during_header_ibd_
+        || bch::coin::headers_caught_up(chain_, static_cast<int64_t>(std::time(nullptr)));
+    if (held_logged_.exchange(!ready) != !ready) {
+        if (ready)
+            LOG_INFO << "[BCH-STRATUM] header chain caught up (height " << chain_.height()
+                     << ") -- serving jobs";
+        else
+            LOG_INFO << "[BCH-STRATUM] header IBD (height " << chain_.height() << " of "
+                     << chain_.peer_tip_height() << ") -- jobs held until the headers catch up";
+    }
+    return ready;
+}
+
 std::shared_ptr<const bch::coin::rpc::WorkData>
 BCHWorkSource::cached_template() const
 {
+    // Header IBD: no job on a tip the network left long ago (sessions get an
+    // empty template, skip the work push and retry).
+    if (!work_ready())
+        return nullptr;
+
     const uint64_t gen = work_generation_.load(std::memory_order_relaxed);
     uint256 tip_hash{};
     if (auto tip = chain_.tip()) tip_hash = tip->block_hash;
