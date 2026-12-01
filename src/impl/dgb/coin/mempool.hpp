@@ -526,6 +526,16 @@ public:
         return out;
     }
 
+    /// Snapshot of every entry, priced or not (select_mempool_body's input).
+    std::vector<MempoolEntry> snapshot_entries() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<MempoolEntry> out;
+        out.reserve(m_pool.size());
+        for (const auto& [txid, entry] : m_pool)
+            out.push_back(entry);
+        return out;
+    }
+
     /// Snapshot of all transactions as a txid→tx map (for compact block reconstruction).
     std::map<uint256, MutableTransaction> all_txs_map() const {
         std::lock_guard<std::mutex> lock(m_mutex);
