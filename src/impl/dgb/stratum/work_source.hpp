@@ -495,7 +495,11 @@ public:
     /// When set, build_connection_coinbase() splices the cached 44-byte AuxPoW
     /// commitment into the coinbase scriptSig and mining_submit() relays any aux
     /// (DOGE) block a submitted share solves via try_submit_merged_blocks().
-    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
+    /// Binds the merged submit (MergedSubmitFn) to the manager's
+    /// try_submit_merged_blocks, run while it has chains, the coinbase at
+    /// index 0 of the parent merkle tree; null leaves no merged submit. Set
+    /// before the first submission.
+    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm);
 
     /// The merged (DOGE) submit mining_submit runs once per accepted
     /// submission: the parent header (80 bytes) and coinbase as hex, the job's
@@ -505,10 +509,10 @@ public:
                                               const std::string& parent_coinbase_hex,
                                               const std::vector<std::string>& parent_merkle_branch,
                                               const uint256& parent_hash)>;
-    /// Replace the merged submit. Default (empty): try_submit_merged_blocks on
-    /// the manager, run only when a manager with chains is set. A replacement
-    /// runs for every accepted submission, with or without a manager. Set
-    /// before the first submission.
+    /// Replace the merged submit set_merged_mining_manager binds (a later
+    /// set_merged_mining_manager binds it again). A replacement runs for
+    /// every accepted submission, with or without a manager. Set before the
+    /// first submission.
     void set_merged_submit_fn_for_test(MergedSubmitFn fn) { merged_submit_fn_ = std::move(fn); }
 
     /// #961: mark this node as running on the DGB regtest network so the payout
@@ -671,7 +675,8 @@ private:
     // submit below are structural no-ops (standalone DGB coinbase, byte-identical
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
-    // set_merged_submit_fn_for_test; empty: the manager's try_submit_merged_blocks.
+    // The merged submit: bound by set_merged_mining_manager, replaced by
+    // set_merged_submit_fn_for_test. Empty: no merged submit.
     MergedSubmitFn                       merged_submit_fn_;
 
     // External-daemon GBT tip fallback (set_gbt_tip_fn). Empty until bound in

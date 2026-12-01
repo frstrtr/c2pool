@@ -1100,15 +1100,27 @@ int run_node(const core::CoinParams& params, bool testnet,
     // the thread that found the block (the io thread for a stratum submission
     // and the share minted from it, the compute thread for a sharechain share;
     // the share arms under the tracker lock) does not wait on digibyted.
-    // Declared after coin_node and coin_p2p, so it goes before them; joined at
+    // Declared after coin_node and coin_p2p, so it goes before them; closed at
     // teardown.
     auto won_block_rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    // Closed on every way out of this scope, a throw included, before
+    // coin_node and the RPC go: the stratum server's and the tracker's
+    // functions hold the thread, and no job may run after them.
+    dgb::coin::WonBlockRpcCloser won_block_rpc_closer(won_block_rpc);
     // Runs a submitblock job on that thread when digibyted's RPC is wired;
     // false (nothing run) without it, or once the thread is closed.
     auto post_won_block_rpc = [&coin_node, won_block_rpc](std::function<void()> job) -> bool {
         if (!coin_node.has_rpc())
             return false;
         return won_block_rpc->post(std::move(job));
+    };
+    // The found-block record job (telemetry) on the same thread, after the
+    // submit jobs handed before it; skipped when the thread closes first.
+    // false (the caller runs it) without digibyted's RPC, or once closed.
+    auto post_won_block_report = [&coin_node, won_block_rpc](std::function<void()> job) -> bool {
+        if (!coin_node.has_rpc())
+            return false;
+        return won_block_rpc->post_report(std::move(job));
     };
 
     auto dgb_on_block_found = dgb::coin::make_on_block_found(
@@ -1144,7 +1156,7 @@ int run_node(const core::CoinParams& params, bool testnet,
             // under --http). No-op while unbound. Telemetry only.
             if (*found_block_report) (*found_block_report)(sh, bytes, hex);
         },
-        /*post_rpc=*/post_won_block_rpc);          // submitblock on won_block_rpc_pool
+        /*post_rpc=*/post_won_block_rpc);          // submitblock on won_block_rpc's thread
 
     // ARM A dispatch counter — wrap the closure so every won-block dispatch is
     // counted before it runs; a stalled P2P-relay arm shows dispatches==0.
@@ -1647,8 +1659,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // the stratum session runs on the io thread, so the block is in the coin
     // peer's write queue before this returns, ahead of the share mint and the
     // merged (DOGE) check the work source runs next. submitblock runs on
-    // won_block_rpc_pool (only with digibyted's RPC wired), so a slow daemon
-    // holds none of them.
+    // won_block_rpc's thread (only with digibyted's RPC wired), so a slow
+    // daemon holds none of them.
     // --no-p2p-relay drops only the relay. Reuses the coin_node seam the
     // sharechain arm shares; NodeRPC serializes its requests.
     auto stratum_submit_fn =
@@ -2484,6 +2496,9 @@ int run_node(const core::CoinParams& params, bool testnet,
     // dashboard + graph_db stat-log path does not require it (a live adapter is a
     // follow-up slice). Blockchain::DIGIBYTE selects the DGB (Scrypt) graph_db pairing.
     std::unique_ptr<core::WebServer> web_server;
+    // The found-block records on won_block_rpc's thread use web_server's
+    // MiningInterface: on a throw, the thread is closed before web_server goes.
+    dgb::coin::WonBlockRpcCloser won_block_rpc_web_closer(won_block_rpc);
     std::shared_ptr<io::steady_timer> stats_timer;
     if (http_port != 0) {
         web_server = std::make_unique<core::WebServer>(
@@ -2988,23 +3003,43 @@ int run_node(const core::CoinParams& params, bool testnet,
         // header (sha256d) -- distinct from the scrypt PoW digest AND from the
         // share hash, and it is the key digibyted getblockheader answers on.
         // Runs strictly AFTER both broadcast arms; never gates a broadcast.
-        *found_block_report =
-            [mi, &header_chain, block_id = params.block_hash_func](
+        // Two steps (make_found_block_report): what belongs to the moment of
+        // the find -- the block hash, the height, the time, the network
+        // difficulty -- is taken on the thread that found the block, at once;
+        // the record (record_found_block asks digibyted for the header) runs
+        // on won_block_rpc's thread after the block's submit, with those
+        // values, or on the finding thread without digibyted's RPC.
+        struct FoundBlockAt {
+            uint256  block_hash;
+            uint64_t height = 0;
+            uint64_t time = 0;
+            double   network_difficulty = 0.0;
+        };
+        *found_block_report = dgb::coin::make_found_block_report<FoundBlockAt>(
+            [mi, header_tip_pub, block_id = params.block_hash_func](
                 const uint256& /*share_hash*/,
                 const std::vector<unsigned char>& block_bytes,
-                const std::string& /*block_hex*/) {
-                if (block_bytes.size() < 80) return;   // no header -> nothing to key on
-                uint256 block_hash = block_id(
+                const std::string& /*block_hex*/) -> std::optional<FoundBlockAt> {
+                if (block_bytes.size() < 80) return std::nullopt;   // no header -> nothing to key on
+                FoundBlockAt at;
+                at.block_hash = block_id(
                     std::span<const unsigned char>(block_bytes.data(), 80));
-                // Height of the block we just won == the pool tip + 1. header_chain
-                // is not yet fed (M3), so this is base (0) until the embedded
-                // header-ingest lands -- display only; the RPC verdict keys on the
-                // hash, not the height.
-                uint64_t height = header_chain.next_block_height();
+                // Height of the block we just won == the header chain's tip + 1,
+                // as the header ingest last published it (an atomic: the
+                // finding thread may be the compute thread, and the io thread
+                // feeds the chain); 0 before the first header. Display only;
+                // the RPC verdict keys on the hash, not the height.
+                const uint32_t tip = header_tip_pub->load();
+                at.height = tip ? uint64_t(tip) + 1 : 0;
+                at.time = static_cast<uint64_t>(std::time(nullptr));
+                at.network_difficulty = mi->get_network_difficulty();
+                return at;
+            },
+            [mi](const FoundBlockAt& at) {
                 mi->record_found_block(
-                    height, block_hash, static_cast<uint64_t>(std::time(nullptr)),
-                    /*chain=*/"DGB", /*miner=*/"", /*share_hash=*/block_hash.GetHex(),
-                    mi->get_network_difficulty(), /*share_difficulty=*/0.0,
+                    at.height, at.block_hash, at.time,
+                    /*chain=*/"DGB", /*miner=*/"", /*share_hash=*/at.block_hash.GetHex(),
+                    at.network_difficulty, /*share_difficulty=*/0.0,
                     // Pool hashrate 0 -> record_found_block reads the
                     // sharechain pool estimator. This site passed
                     // get_local_hashrate(): this node's OWN stratum rate in a
@@ -3012,27 +3047,27 @@ int run_node(const core::CoinParams& params, bool testnet,
                     // was measured against one node's miners, not the pool.
                     /*pool_hashrate=*/0.0, /*subsidy=*/0);
                 // Arm the post-broadcast confirm/orphan poller. Telemetry only.
-                mi->schedule_block_verification(block_hash.GetHex());
+                mi->schedule_block_verification(at.block_hash.GetHex());
                 std::cout << "[DGB] recorded found block hash="
-                          << block_hash.GetHex().substr(0, 16)
+                          << at.block_hash.GetHex().substr(0, 16)
                           << " -- confirm/orphan poller armed" << std::endl;
-            };
+            },
+            post_won_block_report);
 
         // VERDICT. Resolve a recorded found block against the chain: >0 accepted
         // (best-chain depth / confirmations), <0 orphaned (off the active chain),
-        // 0 pending (not yet buried, or the chain cannot answer). DAEMONLESS-first
-        // (embedded HeaderChain) is DEFERRED to M3: header_chain is not yet fed
-        // (block_hash stays 0, tip_hash()==nullopt), so a header-chain arm could
-        // only ever return pending today and would be inert-until-fed -- it lands
-        // with the header-ingest slice, not as dead code now. The LIVE verdict
-        // source is the external digibyted getblockheader RPC (rpc.cpp).
+        // 0 pending (not yet buried, or the chain cannot answer). The embedded
+        // HeaderChain is fed by the header ingest, but it is a rolling window
+        // with no by-hash index, so it cannot place a recorded block by its
+        // hash. The LIVE verdict source is the external digibyted
+        // getblockheader RPC (rpc.cpp).
         // The block's OWN difficulty and time, by hash: a recorded block's
         // network difficulty is its header's nBits (the record above passes
         // the live reading, which record_found_block replaces as soon as the
         // header can be had). The embedded header chain keeps no by-hash
-        // index and is not fed yet (M3), so, like the verdict below, the
-        // source is digibyted getblockheader; without an RPC the lookups
-        // answer 0 and the live reading stands. Display only.
+        // index, so, like the verdict below, the source is digibyted
+        // getblockheader; without an RPC the lookups answer 0 and the live
+        // reading stands. Display only.
         {
             auto header_field = [rp = rpc.get()](const std::string& hash_hex,
                                                  const char* field) -> nlohmann::json {
@@ -3060,9 +3095,9 @@ int run_node(const core::CoinParams& params, bool testnet,
                     auto t = header_field(hash_hex, "time");
                     return t.is_number_unsigned() ? t.get<uint32_t>() : 0;
                 });
-            // The found-block record above stores header_chain's next height,
-            // which is its base (0) until the header ingest lands: the row
-            // takes its real height from digibyted once the block confirms.
+            // The found-block record above stores the header chain's tip + 1
+            // at the find (0 before the first header): the row takes its
+            // real height from digibyted once the block confirms.
             mi->set_block_height_lookup(
                 [header_field](const std::string& hash_hex) -> uint64_t {
                     auto h = header_field(hash_hex, "height");
@@ -3192,9 +3227,10 @@ int run_node(const core::CoinParams& params, bool testnet,
     // objects it references (header_chain / mempool / coin_node) are still
     // alive — explicit reset keeps destruction order safe (stratum_server was
     // declared first, so it would otherwise outlive them).
-    // Waits for the submitblock jobs (and the found-block reports after them)
-    // still queued or running, before the report hook is unbound: NodeRPC's
-    // request deadline bounds each, except a reconnect, which it does not bound.
+    // Waits for the submitblock jobs still queued and the job running, and
+    // skips the found-block records not yet started, before the report hook
+    // is unbound: NodeRPC's request deadline bounds each, except a reconnect,
+    // which it does not bound.
     won_block_rpc->close();
     if (found_block_report) *found_block_report = nullptr;  // #995: unbind before mi dies
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes

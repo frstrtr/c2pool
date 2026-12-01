@@ -239,3 +239,48 @@ TEST(DgbBlockBroadcast, RpcExecutorUnusedWithoutAnRpcSink) {
     EXPECT_EQ(posted, 0);
     EXPECT_FALSE(r.rpc_dispatched);
 }
+
+// 11) A won block that reached neither sink is counted once, where its alarm
+//     logs: at once when nothing was dispatched, in the submitblock job when
+//     one was; a block that reached either sink is not counted.
+TEST(DgbBlockBroadcast, AWonBlockThatReachedNeitherSinkIsCounted) {
+    auto& lost = dgb::coin::won_block_lost_count();
+    auto relay = [](const std::vector<unsigned char>&) {};
+    std::vector<std::function<void()>> jobs;
+    auto post_rpc = [&jobs](std::function<void()> job) { jobs.push_back(std::move(job)); return true; };
+    auto declines = [](std::function<void()>) { return false; };
+
+    // On the caller's thread.
+    uint64_t before = lost.load();
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, /*seam=*/nullptr, kBytes, kHex);
+    EXPECT_EQ(lost.load() - before, 1u) << "no sink at all";
+    FakeSeam refuses; refuses.rpc_present = true; refuses.submit_ack = false;
+    before = lost.load();
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &refuses, kBytes, kHex);
+    EXPECT_EQ(lost.load() - before, 1u) << "submitblock refused, no relay";
+    before = lost.load();
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &refuses, kBytes, kHex, declines);
+    EXPECT_EQ(lost.load() - before, 1u) << "submitblock refused here after the executor declined";
+    before = lost.load();
+    dgb::coin::broadcast_won_block(relay, &refuses, kBytes, kHex);
+    dgb::coin::broadcast_won_block(relay, /*seam=*/nullptr, kBytes, kHex);
+    FakeSeam accepts; accepts.rpc_present = true; accepts.submit_ack = true;
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &accepts, kBytes, kHex);
+    EXPECT_EQ(lost.load(), before) << "a block that reached a sink was counted";
+
+    // In the submitblock job.
+    before = lost.load();
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &refuses, kBytes, kHex, post_rpc);
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_EQ(lost.load(), before) << "counted before submitblock answered";
+    jobs[0]();
+    EXPECT_EQ(lost.load() - before, 1u) << "submitblock refused in the job, no relay";
+    jobs.clear();
+    before = lost.load();
+    dgb::coin::broadcast_won_block(relay, &refuses, kBytes, kHex, post_rpc);
+    dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &accepts, kBytes, kHex, post_rpc);
+    ASSERT_EQ(jobs.size(), 2u);
+    jobs[0]();
+    jobs[1]();
+    EXPECT_EQ(lost.load(), before) << "a block that reached a sink was counted in the job";
+}

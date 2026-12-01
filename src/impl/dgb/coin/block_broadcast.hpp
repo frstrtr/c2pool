@@ -31,6 +31,7 @@
 // src/impl/dgb/coin/ only.
 // ---------------------------------------------------------------------------
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -53,6 +54,16 @@ using P2pRelaySink = std::function<void(const std::vector<unsigned char>&)>;
 // Runs a job on the submitblock thread; false = the job was not taken (it is
 // then not run). Empty == submitblock runs on the caller's thread.
 using RpcExecutor = std::function<bool(std::function<void()>)>;
+
+// Won blocks that reached neither the P2P relay nor submitblock: one count per
+// block, where its alarm logs (broadcast_won_block, the submitblock job of
+// send_stratum_won_block, DGBWorkSource::mining_submit for a stratum won block
+// that no sink took).
+inline std::atomic<uint64_t>& won_block_lost_count()
+{
+    static std::atomic<uint64_t> lost{0};
+    return lost;
+}
 
 // Outcome of a won-block broadcast: which of the two sinks fired and whether
 // the external node acked. P2P is primary; the submitblock RPC fallback fires
@@ -130,8 +141,10 @@ inline BlockBroadcast broadcast_won_block(const P2pRelaySink& p2p_relay,
                 }
                 LOG_INFO << "[EMB-DGB] won-block submitblock RPC fallback "
                          << (ok ? "ok/duplicate" : "no-ack") << " (submitblock thread).";
-                if (!ok && !p2p_sent)
+                if (!ok && !p2p_sent) {
+                    won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
                     LOG_ERROR << "[EMB-DGB] won-block reached NEITHER broadcast sink -- block NOT relayed!";
+                }
             };
             try {
                 posted = post_rpc(std::move(job));
@@ -164,12 +177,14 @@ inline BlockBroadcast broadcast_won_block(const P2pRelaySink& p2p_relay,
         LOG_WARNING << "[EMB-DGB] won-block: no external digibyted-RPC fallback sink wired.";
     }
 
-    if (!r.any() && !r.rpc_dispatched)
+    if (!r.any() && !r.rpc_dispatched) {
+        won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
         LOG_ERROR << "[EMB-DGB] won-block had NEITHER broadcast sink -- block NOT relayed!";
-    else
+    } else {
         LOG_INFO << "[EMB-DGB] won-block broadcast: p2p=" << (r.p2p_sent ? "sent" : "off")
                  << " rpc=" << (r.rpc_ok ? "ok" : r.rpc_dispatched ? "dispatched" : "off")
                  << " landed_first=" << r.landed_first << ".";
+    }
     return r;
 }
 

@@ -32,6 +32,7 @@
 #include <c2pool/merged/merged_mining.hpp>       // MergedMiningManager (--merged DOGE aux backend)
 #include <impl/dgb/coin/aux_doge_mm_commitment.hpp>  // AUX_MM_COMMITMENT_SIZE (44-byte MM blob)
 #include <impl/dgb/coin/won_block_serialize.hpp>   // serialize_won_block SSOT (won-block framing)
+#include <impl/dgb/coin/block_broadcast.hpp>       // won_block_lost_count
 #include <impl/dgb/coin/header_sample_build.hpp>// compact_to_target (compact bits -> u256)
 
 #include <core/author_fee.hpp>                     // kSplitShareDonation (--redistribute split)
@@ -320,6 +321,21 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
 uint64_t DGBWorkSource::get_work_generation() const
 {
     return work_generation_.load(std::memory_order_relaxed);
+}
+
+void DGBWorkSource::set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm)
+{
+    mm_manager_ = mm;
+    if (!mm) {
+        merged_submit_fn_ = nullptr;
+        return;
+    }
+    merged_submit_fn_ = [mm](const std::string& parent_header_hex, const std::string& parent_coinbase_hex,
+                             const std::vector<std::string>& parent_merkle_branch, const uint256& parent_hash) {
+        if (mm->has_chains())
+            mm->try_submit_merged_blocks(parent_header_hex, parent_coinbase_hex, parent_merkle_branch,
+                                         /*parent_merkle_index=*/0, parent_hash);
+    };
 }
 
 bool DGBWorkSource::has_merged_chain(uint32_t chain_id) const
@@ -1347,10 +1363,10 @@ nlohmann::json DGBWorkSource::mining_submit(
     // job's coinbase (keyed by parent hash), and relays via the
     // CoinBroadcaster. DGB coinb1/coinb2 are witness-free by construction --
     // correct for the AuxPoW parent-coinbase merkle branch. The submit is
-    // merged_submit_fn_ when set, else the manager's; with neither a
-    // replacement nor a manager with chains it is a no-op.
+    // merged_submit_fn_ (set_merged_mining_manager binds the manager's, run
+    // while it has chains); empty, it is a no-op.
     auto submit_merged_blocks = [&]() {
-        if (!merged_submit_fn_ && !(mm_manager_ && mm_manager_->has_chains()))
+        if (!merged_submit_fn_)
             return;
         try {
             std::string parent_header_hex =
@@ -1367,15 +1383,12 @@ nlohmann::json DGBWorkSource::mining_submit(
                     ph_le[i * 8 + j] =
                         static_cast<unsigned char>((pow_hash.limb[i] >> (8 * j)) & 0xff);
             uint256 parent_hash(ph_le);
-            if (merged_submit_fn_)
-                merged_submit_fn_(parent_header_hex, parent_coinbase_hex,
-                                  job->merkle_branches, parent_hash);
-            else
-                mm_manager_->try_submit_merged_blocks(
-                    parent_header_hex, parent_coinbase_hex,
-                    job->merkle_branches, 0, parent_hash);
+            merged_submit_fn_(parent_header_hex, parent_coinbase_hex,
+                              job->merkle_branches, parent_hash);
         } catch (const std::exception& e) {
             LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw: " << e.what();
+        } catch (...) {
+            LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw (non-std)";
         }
     };
 
@@ -1611,11 +1624,13 @@ nlohmann::json DGBWorkSource::mining_submit(
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] submit_block_fn threw: " << e.what();
             }
             if (!reached_network) {
+                dgb::coin::won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] WON BLOCK height=" << height
                           << " reached NEITHER P2P relay NOR submitblock RPC -- "
                           << "lost subsidy!";
             }
         } else {
+            dgb::coin::won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
             LOG_ERROR << "[DGB-STRATUM-BLOCK] no submit_block_fn wired -- WON BLOCK"
                       << " height=" << height << " not broadcast -- lost subsidy!";
         }

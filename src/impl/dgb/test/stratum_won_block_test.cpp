@@ -19,7 +19,13 @@
 //   (5) no P2P sink: submitblock alone; no RPC either: nothing started;
 //   (6) a throw in the relay, submitblock or the result callback stays in
 //       its job (the submitblock thread lives on);
-//   (7) main_dgb wires both arms that way (code lines, not comments).
+//   (7) main_dgb wires both arms that way (code lines, not comments);
+//   (8) the submitblock thread runs its jobs in order until close();
+//   (9) the found-block report takes the height and time on the finding
+//       thread and records them on the submitblock thread after the submit;
+//   (10) close() skips the report jobs not yet started, runs the submits;
+//   (11) WonBlockRpcCloser closes the thread when a throw leaves its scope;
+//   (12) a won block that reached neither sink is counted once.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -293,7 +299,7 @@ TEST(DgbStratumWonBlock, AWonShareOnTheIoThreadDoesNotWaitOnSubmitblock)
     SlowSeam seam;
     std::promise<Clock::time_point> relayed, handler_back;
     std::promise<std::pair<Clock::time_point, std::thread::id>> reported;
-    std::promise<std::thread::id> io_thread;
+    std::promise<std::thread::id> io_thread, captured_on;
     auto driver = std::make_shared<FakeDriver>();
     driver->on_submit = [&](const std::vector<unsigned char>& bytes) {
         EXPECT_EQ(bytes, block);
@@ -310,9 +316,16 @@ TEST(DgbStratumWonBlock, AWonShareOnTheIoThreadDoesNotWaitOnSubmitblock)
         /*p2p_relay=*/[relay = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false)](
                           const std::vector<unsigned char>& bytes) { relay(bytes); },
         /*seam=*/&seam,
-        /*on_found=*/[&](const uint256&, const std::vector<unsigned char>&, const std::string&) {
-            reported.set_value(std::make_pair(Clock::now(), std::this_thread::get_id()));
-        },
+        /*on_found=*/dgb::coin::make_found_block_report<std::thread::id>(
+            [&](const uint256&, const std::vector<unsigned char>&, const std::string&)
+                -> std::optional<std::thread::id> {
+                captured_on.set_value(std::this_thread::get_id());
+                return std::this_thread::get_id();
+            },
+            [&](const std::thread::id&) {
+                reported.set_value(std::make_pair(Clock::now(), std::this_thread::get_id()));
+            },
+            rig.post_rpc()),
         /*post_rpc=*/rig.post_rpc());
 
     const auto t0 = Clock::now();
@@ -326,24 +339,29 @@ TEST(DgbStratumWonBlock, AWonShareOnTheIoThreadDoesNotWaitOnSubmitblock)
     auto relayed_f = relayed.get_future();
     auto reported_f = reported.get_future();
     auto io_f = io_thread.get_future();
+    auto captured_f = captured_on.get_future();
     auto rpc_f = seam.done.get_future();
     ASSERT_EQ(back_f.wait_for(2s), std::future_status::ready) << "the handler waited on submitblock";
     ASSERT_EQ(relayed_f.wait_for(1s), std::future_status::ready) << "the block was never relayed";
     const auto t_back = back_f.get();
     const auto t_relay = relayed_f.get();
+    const auto io_id = io_f.get();
+    ASSERT_EQ(captured_f.wait_for(1s), std::future_status::ready) << "the report took nothing in the handler";
+    const auto captured_id = captured_f.get();
     ASSERT_EQ(rpc_f.wait_for(10s), std::future_status::ready) << "submitblock never ran";
     const auto rpc = rpc_f.get();
-    // The report (its lookup asks digibyted) runs on the submitblock thread,
-    // after the submit.
+    // The record (its lookup asks digibyted) runs on the submitblock thread,
+    // after the submit; what it records was taken on the io thread.
     ASSERT_EQ(reported_f.wait_for(5s), std::future_status::ready) << "the found block was not reported";
     const auto reported_at = reported_f.get();
 
     EXPECT_LT(secs_since(t0, t_back), 1.0) << "the handler held the io thread behind submitblock";
     EXPECT_LE(t_relay, t_back) << "the relay ran after the handler returned";
+    EXPECT_EQ(captured_id, io_id) << "the report's values were not taken on the thread that found the block";
     EXPECT_GE(reported_at.first, rpc.first) << "the report ran before the submit";
     EXPECT_EQ(reported_at.second, rpc.second) << "the report did not run on the submitblock thread";
     EXPECT_GE(secs_since(t0, rpc.first), 4.9) << "submitblock did not run its 5 s";
-    EXPECT_NE(rpc.second, io_f.get()) << "submitblock ran on the io thread";
+    EXPECT_NE(rpc.second, io_id) << "submitblock ran on the io thread";
     EXPECT_EQ(seam.calls.load(), 1);
     EXPECT_TRUE(seam.last_ignore_failure.load()) << "a duplicate after a P2P accept is not a failure";
     EXPECT_EQ(driver->calls.load(), 1);
@@ -485,6 +503,51 @@ TEST(DgbStratumWonBlock, MainDgbWiresBothArmsThatWay)
     EXPECT_LT(has_rpc, post);
     EXPECT_LT(post_rpc.find("return false;"), post);
 
+    // Closed on every way out of run_node, a throw included: the guard is the
+    // statement right after the thread's creation (before coin_node and the
+    // RPC go), and another follows web_server (the records use its
+    // MiningInterface).
+    const std::string create = "auto won_block_rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();";
+    const auto guard = m.find("dgb::coin::WonBlockRpcCloser won_block_rpc_closer(won_block_rpc);");
+    ASSERT_NE(guard, std::string::npos) << "the submitblock thread is not closed on a throw";
+    EXPECT_EQ(m.find_first_not_of(" \t\r\n", pool + create.size()), guard)
+        << "the guard is not the statement right after the thread's creation";
+    const auto web = m.find("std::unique_ptr<core::WebServer> web_server;");
+    const auto web_guard = m.find("dgb::coin::WonBlockRpcCloser won_block_rpc_web_closer(won_block_rpc);");
+    ASSERT_NE(web, std::string::npos);
+    ASSERT_NE(web_guard, std::string::npos) << "web_server goes before the thread is closed on a throw";
+    EXPECT_LT(web, web_guard);
+    EXPECT_LT(web_guard, m.find("web_server = std::make_unique<core::WebServer>("));
+
+    // The found-block record job: on the same thread, as a report (skipped
+    // once the thread closes), only with an RPC.
+    const std::string post_report = between(m, "auto post_won_block_report = [&coin_node, won_block_rpc]", "};");
+    ASSERT_FALSE(post_report.empty());
+    const auto report_has_rpc = post_report.find("if (!coin_node.has_rpc())");
+    const auto report_post = post_report.find("return won_block_rpc->post_report(std::move(job));");
+    ASSERT_NE(report_has_rpc, std::string::npos) << "a record is posted without an RPC";
+    ASSERT_NE(report_post, std::string::npos);
+    EXPECT_LT(report_has_rpc, report_post);
+
+    // The found-block report: the height, the time and the difficulty are
+    // read in the capture (the thread that found the block), not in the
+    // record that runs after the submit; never from the io thread's header
+    // chain.
+    const std::string report = between(m, "*found_block_report = dgb::coin::make_found_block_report<FoundBlockAt>(",
+                                       "post_won_block_report);");
+    ASSERT_FALSE(report.empty()) << "the found-block record is not handed to the submitblock thread";
+    const auto record_at = report.find("[mi](const FoundBlockAt& at)");
+    ASSERT_NE(record_at, std::string::npos);
+    const std::string capture = report.substr(0, record_at);
+    const std::string record = report.substr(record_at);
+    for (const char* taken : {"header_tip_pub->load()", "std::time(nullptr)", "mi->get_network_difficulty()"}) {
+        EXPECT_NE(capture.find(taken), std::string::npos) << taken << " is not read on the finding thread";
+        EXPECT_EQ(record.find(taken), std::string::npos) << taken << " is read when the record runs";
+    }
+    EXPECT_EQ(report.find("header_chain"), std::string::npos) << "the header chain is read off the io thread";
+    EXPECT_NE(record.find("at.height, at.block_hash, at.time,"), std::string::npos);
+    EXPECT_NE(record.find("at.network_difficulty,"), std::string::npos);
+
     // The sharechain arm: relay through make_io_relay, submitblock on the pool.
     const std::string share = between(m, "auto dgb_on_block_found = dgb::coin::make_on_block_found(",
                                       "post_won_block_rpc);");
@@ -534,21 +597,27 @@ TEST(DgbStratumWonBlock, TheSubmitblockThreadRunsInOrderAndClosesForGood)
     EXPECT_FALSE(late);
 }
 
-// (9) A won share's dashboard report (its lookup asks digibyted) runs on the
-// submitblock thread after the submit, not on the thread that found it.
+// (9) A won share's dashboard report: what belongs to the moment of the find
+// (here a height and a time) is taken on the thread that found the block,
+// before the handler returns; the record (its lookup asks digibyted) runs on
+// the submitblock thread after the submit, with the values taken then, not
+// the ones of when it runs.
 TEST(DgbStratumWonBlock, TheFoundBlockReportRunsAfterTheSubmitOnTheSubmitblockThread)
 {
     QuietLog quiet;
     auto rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
     std::mutex m;
     std::vector<std::string> order;
-    std::thread::id report_thread;
+    std::atomic<uint64_t> height{100}, now{1000};
+    bool captured = false;
+    std::thread::id capture_thread, record_thread;
+    std::promise<void> answer, recorded;
     struct Seam : core::coin::ICoinNode {
-        std::mutex* m; std::vector<std::string>* order;
+        std::mutex* m; std::vector<std::string>* order; std::shared_future<void> answer;
         core::coin::WorkView get_work_view() override { return {}; }
         bool submit_block_hex(const std::string&, bool) override
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            answer.wait_for(std::chrono::seconds(5));   // digibyted answers when the test says
             std::lock_guard<std::mutex> l(*m);
             order->push_back("submit");
             return true;
@@ -558,6 +627,8 @@ TEST(DgbStratumWonBlock, TheFoundBlockReportRunsAfterTheSubmitOnTheSubmitblockTh
     } seam;
     seam.m = &m;
     seam.order = &order;
+    seam.answer = answer.get_future().share();
+    struct At { uint64_t height; uint64_t time; };
     auto handler = dgb::coin::make_on_block_found(
         [](const uint256&) {
             return std::optional<std::pair<std::vector<unsigned char>, std::string>>(
@@ -565,17 +636,132 @@ TEST(DgbStratumWonBlock, TheFoundBlockReportRunsAfterTheSubmitOnTheSubmitblockTh
         },
         [](const std::vector<unsigned char>&) {},
         &seam,
-        [&](const uint256&, const std::vector<unsigned char>&, const std::string&) {
-            std::lock_guard<std::mutex> l(m);
-            order.push_back("report");
-            report_thread = std::this_thread::get_id();
-        },
+        dgb::coin::make_found_block_report<At>(
+            [&](const uint256&, const std::vector<unsigned char>&, const std::string&) -> std::optional<At> {
+                std::lock_guard<std::mutex> l(m);
+                order.push_back("capture");
+                captured = true;
+                capture_thread = std::this_thread::get_id();
+                return At{height.load(), now.load()};
+            },
+            [&](const At& at) {
+                {
+                    std::lock_guard<std::mutex> l(m);
+                    order.push_back("record " + std::to_string(at.height) + " " + std::to_string(at.time));
+                    record_thread = std::this_thread::get_id();
+                }
+                recorded.set_value();
+            },
+            [rpc](std::function<void()> job) { return rpc->post_report(std::move(job)); }),
         [rpc](std::function<void()> job) { return rpc->post(std::move(job)); });
-    const auto t0 = std::chrono::steady_clock::now();
+
+    const auto t0 = Clock::now();
     handler(uint256());
-    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(150))
-        << "the finder waited on the submit or the report";
+    const auto t_back = Clock::now();
+    {
+        std::lock_guard<std::mutex> l(m);
+        EXPECT_TRUE(captured) << "the height and time were not taken before the handler returned";
+        EXPECT_EQ(capture_thread, std::this_thread::get_id()) << "they were taken off the finder's thread";
+    }
+    // The chain moves on and time passes while digibyted answers the submit.
+    height = 101;
+    now = 2000;
+    answer.set_value();
+    auto recorded_f = recorded.get_future();
+    ASSERT_EQ(recorded_f.wait_for(5s), std::future_status::ready) << "the found block was not recorded";
     rpc->close();
-    EXPECT_EQ(order, (std::vector<std::string>{"submit", "report"}));
-    EXPECT_NE(report_thread, std::this_thread::get_id()) << "the report ran on the finder's thread";
+    EXPECT_LT(t_back - t0, 150ms) << "the finder waited on the submit or the record";
+    EXPECT_EQ(order, (std::vector<std::string>{"capture", "submit", "record 100 1000"}))
+        << "the record did not follow the submit with the values of the find";
+    EXPECT_NE(record_thread, std::this_thread::get_id()) << "the record ran on the finder's thread";
+}
+
+// (10) close() skips the report jobs not yet started; the submit jobs queued
+// before and after them still run. Before close() a report runs.
+TEST(DgbStratumWonBlock, CloseSkipsTheQueuedReportsAndRunsTheSubmits)
+{
+    QuietLog quiet;
+    auto rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    std::promise<void> first_running, release;
+    std::shared_future<void> release_f = release.get_future().share();
+    std::atomic<int> submits{0};
+    std::atomic<bool> reported{false};
+    ASSERT_TRUE(rpc->post([&first_running, &submits, release_f] {
+        first_running.set_value();
+        release_f.wait_for(std::chrono::seconds(5));   // a slow submitblock
+        ++submits;
+    }));
+    ASSERT_TRUE(rpc->post_report([&reported] { reported = true; }));
+    ASSERT_TRUE(rpc->post([&submits] { ++submits; }));
+    ASSERT_EQ(first_running.get_future().wait_for(5s), std::future_status::ready);
+
+    std::thread closer([rpc] { rpc->close(); });
+    // close() has begun once the thread takes no more jobs.
+    const auto t0 = Clock::now();
+    while (rpc->post_report([] {}) && Clock::now() - t0 < 5s)
+        std::this_thread::sleep_for(1ms);
+    release.set_value();
+    closer.join();
+    EXPECT_EQ(submits.load(), 2) << "a submit job was dropped at close()";
+    EXPECT_FALSE(reported.load()) << "a report queued behind a slow submit ran after close()";
+
+    auto open = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    std::promise<void> ran;
+    ASSERT_TRUE(open->post_report([&ran] { ran.set_value(); }));
+    EXPECT_EQ(ran.get_future().wait_for(5s), std::future_status::ready) << "a report did not run before close()";
+    open->close();
+}
+
+// (11) WonBlockRpcCloser: a throw that leaves its scope closes the thread
+// (the queued submit runs first); the teardown close() after it returns.
+TEST(DgbStratumWonBlock, TheCloserClosesTheThreadWhenAThrowLeavesItsScope)
+{
+    QuietLog quiet;
+    auto rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    std::atomic<bool> ran{false};
+    try {
+        dgb::coin::WonBlockRpcCloser closer(rpc);
+        ASSERT_TRUE(rpc->post([&ran] {
+            std::this_thread::sleep_for(50ms);
+            ran = true;
+        }));
+        throw std::runtime_error("run_node unwinds");
+    } catch (const std::runtime_error&) {
+    }
+    EXPECT_TRUE(ran.load()) << "the scope was left with a submit still queued";
+    EXPECT_FALSE(rpc->post([] {})) << "the thread takes jobs after its scope was left";
+    rpc->close();
+    EXPECT_FALSE(rpc->post_report([] {}));
+}
+
+// (12) A stratum won block that reached neither the P2P relay nor submitblock
+// is counted once, when submitblock has answered; one that reached either is
+// not.
+TEST(DgbStratumWonBlock, AWonBlockThatReachedNeitherSinkIsCounted)
+{
+    QuietLog quiet;
+    auto& lost = dgb::coin::won_block_lost_count();
+    std::vector<std::function<void()>> jobs;
+    struct Case { bool p2p; bool ok; bool throws; uint64_t lost; };
+    for (const Case c : {Case{false, false, false, 1}, Case{false, false, true, 1},
+                         Case{true, false, false, 0}, Case{false, true, false, 0},
+                         Case{true, true, false, 0}}) {
+        SCOPED_TRACE(::testing::Message() << "p2p=" << c.p2p << " ok=" << c.ok << " throws=" << c.throws);
+        dgb::coin::StratumWonBlock d;
+        d.post_p2p = [c](const std::vector<unsigned char>&) { return c.p2p; };
+        d.post_rpc = [&jobs](std::function<void()> job) { jobs.push_back(std::move(job)); return true; };
+        d.rpc_submit = [c](const std::string&) -> bool {
+            if (c.throws)
+                throw std::runtime_error("submitblock");
+            return c.ok;
+        };
+        jobs.clear();
+        const uint64_t before = lost.load();
+        const auto sent = dgb::coin::send_stratum_won_block(d, {0x01});
+        EXPECT_TRUE(sent.rpc);
+        ASSERT_EQ(jobs.size(), 1u);
+        EXPECT_EQ(lost.load(), before) << "counted before submitblock answered";
+        jobs[0]();
+        EXPECT_EQ(lost.load() - before, c.lost);
+    }
 }

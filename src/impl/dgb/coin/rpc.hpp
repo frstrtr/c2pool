@@ -82,17 +82,19 @@ private:
     std::unique_ptr<core::Timer> m_reconnect_timer;
 
     // One request at a time on the one HTTP stream. Several threads call
-    // this connection: main_dgb's won-block submitblock thread
-    // (won_block_rpc_pool, which runs the submitblock of both won-block
-    // arms); the thread that fires a won share's m_on_block_found, under the
-    // tracker lock (the sharechain compute thread, or the IO thread for a
-    // share minted from a stratum submission), for record_found_block's
-    // getblockheader; and the IO thread (the block-verify getblockheader;
-    // on regtest, the forced-won seed's getblocktemplate). The GBT poller
-    // has its own connection. Held across a request's write and read and
-    // across every use of m_stream / m_http_request / m_connected; recursive
-    // because the connect check and a failed request's reconnect send from
-    // inside it.
+    // this connection: main_dgb's won-block thread (won_block_rpc), which
+    // runs the submitblock of both won-block arms and, after a won share's
+    // submit, record_found_block's getblockheader (the height and time it
+    // records were taken on the thread that found the block); the thread
+    // that fires a won share's m_on_block_found, under the tracker lock (the
+    // sharechain compute thread, or the IO thread for a share minted from a
+    // stratum submission), for that submit and that getblockheader only once
+    // won_block_rpc is closed (teardown); and the IO thread (the
+    // block-verify getblockheader; on regtest, the forced-won seed's
+    // getblocktemplate). The GBT poller has its own connection. Held across
+    // a request's write and read and across every use of m_stream /
+    // m_http_request / m_connected; recursive because the connect check and
+    // a failed request's reconnect send from inside it.
     std::recursive_mutex m_io_mutex;
 
     // One deadline on each Send() call, its retry included, so a digibyted

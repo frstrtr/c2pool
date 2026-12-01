@@ -16,6 +16,7 @@
 
 #include <exception>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,8 @@
 #include <btclibs/span.h>
 #include <btclibs/util/strencodings.h>
 #include <core/log.hpp>
+
+#include "block_broadcast.hpp"   // won_block_lost_count
 
 namespace dgb
 {
@@ -62,13 +65,15 @@ make_io_relay(boost::asio::io_context& ioc, const DriverPtr& driver, bool no_p2p
 template <class DriverPtr>
 void make_io_relay(boost::asio::io_context&, const DriverPtr&&, bool) = delete;
 
-/// submitblock's own thread for both won-block arms. post() hands a job to
-/// it until close(); from then on it takes nothing and returns false. Held by
-/// shared_ptr in the arms' functions, so a call after close() (a share found
-/// during teardown) never reaches a pool that is gone.
+/// submitblock's own thread for both won-block arms. post() and
+/// post_report() hand a job to it until close(); from then on they take
+/// nothing and return false. Jobs run one at a time, in the order handed.
+/// Held by shared_ptr in the arms' functions, so a call after close() (a share
+/// found during teardown) never reaches a pool that is gone.
 class WonBlockRpcThread
 {
 public:
+    /// A submitblock job: it runs, also when close() comes before its turn.
     bool post(std::function<void()> job)
     {
         std::lock_guard<std::mutex> l(m_);
@@ -77,7 +82,26 @@ public:
         boost::asio::post(pool_, std::move(job));
         return true;
     }
-    /// No new job from here on; waits for the queued and running ones.
+    /// A found-block report job (telemetry): it runs unless close() was
+    /// called before its turn came.
+    bool post_report(std::function<void()> job)
+    {
+        std::lock_guard<std::mutex> l(m_);
+        if (!open_)
+            return false;
+        boost::asio::post(pool_, [this, job = std::move(job)]() {
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (!open_)
+                    return;
+            }
+            job();
+        });
+        return true;
+    }
+    /// No new job from here on; waits for the submit jobs queued and the job
+    /// running, and skips the report jobs not yet started. A second call
+    /// returns at once.
     void close()
     {
         {
@@ -92,6 +116,23 @@ private:
     std::mutex m_;
     bool open_ = true;
     boost::asio::thread_pool pool_{1};
+};
+
+/// Closes the thread when it goes out of scope, by a return or a throw.
+class WonBlockRpcCloser
+{
+public:
+    explicit WonBlockRpcCloser(std::shared_ptr<WonBlockRpcThread> t) : t_(std::move(t)) {}
+    ~WonBlockRpcCloser()
+    {
+        if (t_)
+            t_->close();
+    }
+    WonBlockRpcCloser(const WonBlockRpcCloser&) = delete;
+    WonBlockRpcCloser& operator=(const WonBlockRpcCloser&) = delete;
+
+private:
+    std::shared_ptr<WonBlockRpcThread> t_;
 };
 
 struct StratumWonBlock
@@ -139,9 +180,11 @@ inline StratumWonBlockSent send_stratum_won_block(const StratumWonBlock& d,
             } catch (...) {
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] submitblock threw (non-std)";
             }
-            if (!ok && !p2p_sent)
+            if (!ok && !p2p_sent) {
+                won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] won block reached NEITHER the P2P relay NOR"
                              " submitblock -- lost subsidy!";
+            }
             if (done) {
                 try {
                     done(ok, p2p_sent);
