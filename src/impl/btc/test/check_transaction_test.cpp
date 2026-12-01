@@ -18,8 +18,32 @@
 #include <core/uint256.hpp>
 
 #include <cstdint>
+#include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
+
+namespace btc::coin {
+// A tx admission never stores: past check_transaction, as a later insert
+// path could.
+struct MempoolTestAccess {
+    static void force(Mempool& m, const MutableTransaction& tx, uint64_t fee)
+    {
+        std::lock_guard<std::mutex> lock(m.m_mutex);
+        MempoolEntry e;
+        e.tx   = tx;
+        e.txid = compute_txid(tx);
+        compute_tx_weight(tx, e.base_size, e.witness_size, e.weight);
+        e.fee        = fee;
+        e.fee_known  = true;
+        e.time_added = std::time(nullptr);
+        m.m_pool[e.txid] = e;
+        m.m_time_index.emplace(e.time_added, e.txid);
+        m.m_total_bytes += e.base_size;
+        m.m_feerate_index.emplace(m.m_pool[e.txid].feerate(), e.txid);
+    }
+};
+}  // namespace btc::coin
 
 namespace {
 
@@ -208,4 +232,27 @@ TEST(BtcCheckTransaction, MempoolDefaultsToBtcLimits)
     btc::coin::Mempool pool;
     EXPECT_FALSE(pool.add_tx(valid_tx(MAX_MONEY + 1)));
     EXPECT_EQ(pool.size(), 0u);
+}
+
+// A tx spending one outpoint twice: refused at admission, and kept out of
+// every template by the selection itself should it reach the pool another
+// way.
+TEST(BtcCheckTransaction, ADuplicateInputNeverReachesATemplate)
+{
+    auto dup = valid_tx(150'000);
+    dup.vin.push_back(input(h(0xa1), 0));
+    EXPECT_EQ(reason_of(dup), "bad-txns-inputs-duplicate");
+
+    btc::coin::Mempool pool;
+    EXPECT_FALSE(pool.add_tx(dup));
+    EXPECT_EQ(pool.size(), 0u);
+
+    const auto ok = valid_tx();
+    ASSERT_TRUE(pool.add_tx(ok));
+    pool.set_tx_fee(btc::coin::compute_txid(ok), 1'000);
+    btc::coin::MempoolTestAccess::force(pool, dup, 1'000'000);   // the best feerate
+    ASSERT_EQ(pool.size(), 2u);
+    const auto sel = pool.get_sorted_txs_with_fees(4'000'000).first;
+    ASSERT_EQ(sel.size(), 1u);
+    EXPECT_EQ(btc::coin::compute_txid(sel[0].tx), btc::coin::compute_txid(ok));
 }

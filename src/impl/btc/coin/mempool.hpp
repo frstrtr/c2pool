@@ -78,7 +78,11 @@ inline void compute_tx_weight(const MutableTransaction& tx,
 
 // ─── Mempool ─────────────────────────────────────────────────────────────────
 
+struct MempoolTestAccess;   // tests: state admission never produces
+
 class Mempool {
+    friend struct MempoolTestAccess;
+
 public:
     /// Maximum total bytes (legacy serialized) in the pool.
     static constexpr size_t DEFAULT_MAX_BYTES = 300ULL * 1024 * 1024;  // 300 MB
@@ -414,6 +418,15 @@ public:
         //     confirmed coin we cannot see (unchanged legacy behaviour; the fee
         //     was computable, so the input resolved at add time).
         auto admissible = [&](const MempoolEntry& entry) -> bool {
+            // A tx spending one outpoint twice (Core bad-txns-inputs-duplicate,
+            // refused at admission by check_transaction) never joins a
+            // template, however it reached the pool.
+            {
+                std::set<std::pair<uint256, uint32_t>> own;
+                for (const auto& vin : entry.tx.vin)
+                    if (!own.emplace(vin.prevout.hash, vin.prevout.index).second)
+                        return false;
+            }
             for (const auto& vin : entry.tx.vin) {
                 std::pair<uint256, uint32_t> op(vin.prevout.hash, vin.prevout.index);
                 if (consumed.count(op)) return false;  // intra-template double-spend
