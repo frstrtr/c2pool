@@ -9,10 +9,12 @@
 // BIP68 relative lock-times), with its in-pool children.
 //
 // A median time past is the median nTime of a block and up to 10 of its
-// ancestors (11 blocks, fewer only down to genesis). A header the window
-// needs that the chain does not hold leaves the median unknown: with the
-// tip's unknown there is no cutoff, and the filter leaves every candidate
-// out.
+// ancestors (11 blocks, fewer only down to genesis), on the branch walked
+// back from the template's tip by previous-block links (BranchTimes). A
+// header the window needs that the branch does not hold, or a null header
+// (nTime 0, or a null previous-block link above height 0: a checkpoint root
+// seeded without its header), leaves the median unknown: with the tip's
+// unknown there is no cutoff, and the filter leaves every candidate out.
 
 #include "mempool.hpp"
 #include "template_filter.hpp"
@@ -31,6 +33,57 @@
 #include <vector>
 
 namespace bip110::coin {
+
+/// The nTimes of the branch that ends at `tip` (height `tip_height`), walked
+/// back by previous-block links (`header_of(hash)`: an entry with `header`
+/// and `height`, or nullopt): the nTime at a height of the branch; nullopt
+/// above the tip, or at and below a header the walk cannot take (not held,
+/// at another height, or a null header: nTime 0, or a null previous-block
+/// link above height 0). Each header is looked up once.
+template <typename Entry>
+class BranchTimes
+{
+public:
+    using HeaderOf = std::function<std::optional<Entry>(const uint256&)>;
+
+    BranchTimes(const uint256& tip, uint32_t tip_height, HeaderOf header_of)
+        : m_next(tip), m_tip_height(tip_height), m_header_of(std::move(header_of)) {}
+
+    std::optional<int64_t> operator()(uint32_t height)
+    {
+        if (height > m_tip_height)
+            return std::nullopt;
+        const size_t depth = m_tip_height - height;
+        while (m_times.size() <= depth && !m_stopped)
+            step();
+        if (depth >= m_times.size())
+            return std::nullopt;
+        return m_times[depth];
+    }
+
+private:
+    void step()
+    {
+        const auto e = m_header_of(m_next);
+        const uint32_t expected = m_tip_height - static_cast<uint32_t>(m_times.size());
+        if (!e || e->height != expected || e->header.m_timestamp == 0
+            || (e->height > 0 && e->header.m_previous_block.IsNull())) {
+            m_stopped = true;
+            return;
+        }
+        m_times.push_back(static_cast<int64_t>(e->header.m_timestamp));
+        if (e->height == 0)
+            m_stopped = true;
+        else
+            m_next = e->header.m_previous_block;
+    }
+
+    uint256              m_next;
+    uint32_t             m_tip_height;
+    HeaderOf             m_header_of;
+    std::vector<int64_t> m_times;   // by depth below the tip
+    bool                 m_stopped{false};
+};
 
 /// The median time past of the block at `height` on the chain `time_at`
 /// reads (the nTime of the block at a height; nullopt: not held): the median

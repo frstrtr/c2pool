@@ -11,6 +11,8 @@
 #include "../coin/block_assembler.hpp"    // M3 ancestor-package tx selection
 #include "../coin/template_filter.hpp"    // final / eligible template candidates
 #include "../coin/template_finality.hpp"  // final in the block the template builds
+
+#include <memory>
 #include "serve_xcheck.hpp"               // GAP5 independent fee re-derivation
 #include "../params.hpp"                  // RDTS_MAX_BLOCK_WEIGHT / SIGOPS_COST
 #include "../pow.hpp"
@@ -224,18 +226,19 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
             // Only transactions final in the block this template builds
             // (height w.height; IsFinalTx at the tip's median time past,
             // BIP113; BIP68 relative lock-times, a coin at its height in the
-            // view) are candidates; a tip whose median time past the header
-            // chain cannot give leaves none.
+            // view) are candidates. The times are the branch's, walked back
+            // from w.prev; a tip whose median time past that branch cannot
+            // give (a header missing, or a null header such as a checkpoint
+            // root) leaves none.
+            std::optional<core::coin::LockTimeCutoff> cutoff;
+            if (const auto tip_e = chain_.get_header(w.prev)) {
+                auto branch = std::make_shared<bip110::coin::BranchTimes<bip110::coin::IndexEntry>>(
+                    w.prev, tip_e->height, [this](const uint256& h) { return chain_.get_header(h); });
+                cutoff = bip110::coin::template_lock_cutoff(
+                    tip_e->height, [branch](uint32_t h) { return (*branch)(h); });
+            }
             const bip110::coin::TemplateFilterResult ff = bip110::coin::filter_final_candidates(
-                priced, pool_txids,
-                bip110::coin::template_lock_cutoff(
-                    w.height - 1,
-                    [this](uint32_t h) -> std::optional<int64_t> {
-                        const auto e = chain_.get_header_by_height(h);
-                        if (!e)
-                            return std::nullopt;
-                        return static_cast<int64_t>(e->header.m_timestamp);
-                    }),
+                priced, pool_txids, cutoff,
                 [uv](const uint256& h, uint32_t i) -> std::optional<uint32_t> {
                     if (!uv) return std::nullopt;
                     core::coin::Coin c;

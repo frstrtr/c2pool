@@ -38,6 +38,8 @@
 #include <impl/bip110/pool/config_pool.hpp>
 #include <impl/bip110/stratum/work_source.hpp>
 
+#include "bip110_kat_headers.hpp"
+
 namespace {
 
 int g_fail = 0;
@@ -91,9 +93,10 @@ int run_template_finality_kat()
     std::printf("(21) transaction finality in the block a template builds\n");
 
     // ── the median time past and the cutoff ────────────────────────────────
-    std::map<uint32_t, int64_t> times;   // nTime by height: 1000 + 10 h, height 7 out of order
+    std::map<uint32_t, int64_t> times;   // nTime by height: 1000 + 10 h; 25 out of order, 9 an outlier
     for (uint32_t h = 0; h <= 30; ++h) times[h] = 1000 + 10 * h;
     times[25] = 5000;
+    times[9] = 1;
     auto time_at = [&times](uint32_t h) -> std::optional<int64_t> {
         auto it = times.find(h);
         if (it == times.end()) return std::nullopt;
@@ -109,9 +112,56 @@ int run_template_finality_kat()
     };
     expect("[21] a header missing from the window: unknown",
            !median_time_past_at(20, gap_at) && median_time_past_at(11, gap_at) && !median_time_past_at(12, gap_at));
+    auto gap9_at = [&times](uint32_t h) -> std::optional<int64_t> {
+        if (h == 9) return std::nullopt;
+        return times.at(h);
+    };
+    expect("[21] the window is 11 blocks: an outlier or a gap at h - 11 does not count",
+           median_time_past_at(20, time_at) == std::optional<int64_t>(1150)
+               && median_time_past_at(20, gap9_at) == std::optional<int64_t>(1150));
+    {
+        // The branch's times, walked back from its tip; a null header (nTime 0,
+        // or a null previous-block link above height 0) and what lies below
+        // it are unknown; another branch at the same heights does not count.
+        struct Entry {
+            BlockHeaderType header;
+            uint32_t height;
+        };
+        std::map<uint256, Entry> index;
+        auto add = [&index](uint32_t n, uint32_t height, uint32_t time, const uint256& prev) {
+            Entry e;
+            e.header.m_timestamp = time;
+            e.header.m_previous_block = prev;
+            e.height = height;
+            index[id_of(100 + n)] = e;
+            return id_of(100 + n);
+        };
+        uint256 prev = add(0, 5, 0, uint256());   // a checkpoint root at height 5
+        for (uint32_t h = 6; h <= 20; ++h) prev = add(h, h, 2000 + h, prev);
+        const uint256 tip_x = prev;
+        const uint256 tip_y = add(50, 20, 9000, index.at(tip_x).header.m_previous_block);   // a sibling of 20
+        auto header_of = [&index](const uint256& h) -> std::optional<Entry> {
+            auto it = index.find(h);
+            if (it == index.end()) return std::nullopt;
+            return it->second;
+        };
+        BranchTimes<Entry> bx(tip_x, 20, header_of), by(tip_y, 20, header_of);
+        expect("[21] branch times: a branch's own nTimes", bx(20) == std::optional<int64_t>(2020)
+               && by(20) == std::optional<int64_t>(9000) && by(19) == std::optional<int64_t>(2019));
+        expect("[21] branch times: the null root and below it unknown, above it known",
+               !bx(5) && !bx(4) && bx(6) == std::optional<int64_t>(2006) && !bx(21));
+        expect("[21] a window that takes in the null root: unknown; one above it: known",
+               !median_time_past_at(15, [&bx](uint32_t h) { return bx(h); })
+                   && median_time_past_at(16, [&bx](uint32_t h) { return bx(h); }) == std::optional<int64_t>(2011));
+        uint256 p2 = add(60, 7, 3000, uint256());   // a null previous-block link above height 0
+        p2 = add(61, 8, 3001, p2);
+        BranchTimes<Entry> bz(p2, 8, header_of);
+        expect("[21] branch times: a null previous-block link above height 0 is a null header",
+               bz(8) == std::optional<int64_t>(3001) && !bz(7));
+    }
     const auto cut = template_lock_cutoff(20, time_at);
     expect("[21] the cutoff: tip + 1 and the tip's median time past",
-           cut && cut->height == 21 && cut->mtp == 1150 && cut->mtp_at && cut->mtp_at(10) == std::optional<int64_t>(1050));
+           cut && cut->height == 21 && cut->mtp == 1150 && cut->mtp_at && cut->mtp_at(10) == std::optional<int64_t>(1040));
     expect("[21] no cutoff when the tip's median time past is unknown", !template_lock_cutoff(20, gap_at));
 
     // ── the filter, at the edges ───────────────────────────────────────────
@@ -144,6 +194,7 @@ int run_template_finality_kat()
     expect("[21] BIP68 5 blocks on a coin at 96: not met at 100", !final_here(tx_of(id_of(2), 0, 5)));
     expect("[21] the disable flag: no lock", final_here(tx_of(id_of(2), 0, 5 | nolock)));
     expect("[21] version 1: no lock", final_here(tx_of(id_of(2), 0, 5, 1)));
+    expect("[21] version -1 (2^32 - 1 unsigned): the lock applies", !final_here(tx_of(id_of(2), 0, 5, -1)));
     // A time lock of 1 x 512 s on the coin at 95: its coin time is the median
     // time past at 94 (1599000094); met while 1599000094 + 511 is below the
     // block's median time past.
@@ -189,20 +240,24 @@ int run_template_finality_kat()
     core::coin::UTXOViewCache utxo(&db);
     BTCChainParams params = BTCChainParams::regtest();
     HeaderChain chain(params);
-    expect("[21] header chain init (genesis tip)", chain.init() && static_cast<bool>(chain.tip()));
+    expect("[21] header chain init (a null root at height 0)", chain.init() && static_cast<bool>(chain.tip()));
     Mempool pool;
     pool.set_utxo(&utxo);
-    utxo.add_coin(core::coin::Outpoint(id_of(10), 0), core::coin::Coin(COIN, OPScript{}, 0, false));
-    utxo.add_coin(core::coin::Outpoint(id_of(11), 0), core::coin::Coin(COIN, OPScript{}, 0, false));
-    utxo.add_coin(core::coin::Outpoint(id_of(12), 0), core::coin::Coin(COIN, OPScript{}, 0, false));
-    utxo.add_coin(core::coin::Outpoint(id_of(13), 0), core::coin::Coin(COIN, OPScript{}, 1, false));
-    // The next block is height 1 (genesis tip).
+    for (uint32_t k = 10; k <= 17; ++k)
+        utxo.add_coin(core::coin::Outpoint(id_of(k), 0), core::coin::Coin(COIN, OPScript{}, 12, false));
+    // The tip will be height 12, nTime T0 + 600 h: the block is 13, the tip's
+    // median time past T0 + 4200 (heights 2..12), the one at 11 T0 + 3600.
+    constexpr uint32_t T0 = 1'600'000'000;
     const auto ok = tx_of(id_of(10), 0, SEQ_FINAL);
-    const auto locked = tx_of(id_of(11), 1, nolock);                       // nLockTime 1 at height 1
+    const auto locked = tx_of(id_of(11), 13, nolock);                       // nLockTime 13 at height 13
     const auto child = tx_of(compute_txid(locked), 0, SEQ_FINAL, 2, COIN - 2000);
-    const auto bip68_ok = tx_of(id_of(12), 0, 1);                          // coin at 0: 0 + 1 - 1 < 1
-    const auto bip68_no = tx_of(id_of(13), 0, 1);                          // coin at 1: 1 + 1 - 1 >= 1
-    for (const auto* t : {&ok, &locked, &child, &bip68_ok, &bip68_no})
+    const auto time_ok = tx_of(id_of(12), T0 + 4199, nolock);
+    const auto time_no = tx_of(id_of(13), T0 + 4200, nolock);
+    const auto h68_ok = tx_of(id_of(14), 0, 1);                             // coin at 12: 12 + 1 - 1 < 13
+    const auto h68_no = tx_of(id_of(15), 0, 2);                             // 12 + 2 - 1 >= 13
+    const auto t68_ok = tx_of(id_of(16), 0, core::coin::SEQUENCE_LOCKTIME_TYPE_FLAG | 1);   // T0+3600+511 < T0+4200
+    const auto t68_no = tx_of(id_of(17), 0, core::coin::SEQUENCE_LOCKTIME_TYPE_FLAG | 2);   // T0+3600+1023 >= T0+4200
+    for (const auto* t : {&ok, &locked, &child, &time_ok, &time_no, &h68_ok, &h68_no, &t68_ok, &t68_no})
         pool.add_tx(*t, &utxo);
     auto ws = std::make_shared<bip110::stratum::Bip110WorkSource>(
         chain, /*is_testnet=*/false, [](const std::vector<unsigned char>&, uint32_t) { return false; });
@@ -213,15 +268,25 @@ int run_template_finality_kat()
     ws->set_tx_eligibility([](const uint256&) { return true; });
     std::vector<unsigned char> payout = {0x00, 0x14};
     payout.insert(payout.end(), 20, 0x44);
-    const auto ids = ws->frozen_txids(ws->build_connection_coinbase(uint256::ZERO, "00000000", payout, {}).coinb1);
-    const std::set<uint256> sel(ids.begin(), ids.end());
+    auto template_of = [&]() {
+        const auto ids = ws->frozen_txids(ws->build_connection_coinbase(uint256::ZERO, "00000000", payout, {}).coinb1);
+        return std::set<uint256>(ids.begin(), ids.end());
+    };
+    expect("[21] work source on the null root (the window takes it in): no transaction",
+           pool.size() == 9 && template_of().empty());
+    expect("[21] 10 headers mined: the window still takes in the root, no transaction",
+           kat_extend_chain(chain, 10, T0, 600) && template_of().empty());
+    expect("[21] 2 more (tip 12, nTime T0 + 600 h)", kat_extend_chain(chain, 2, T0, 600) && chain.tip()->height == 12);
+    const auto sel = template_of();
     std::printf("      template: %zu transaction(s) of %zu pooled\n", sel.size(), pool.size());
-    expect("[21] work source: final in the next block, selected",
-           pool.size() == 5 && sel.count(compute_txid(ok)) == 1 && sel.count(compute_txid(bip68_ok)) == 1);
-    expect("[21] work source: not final, and its child, not selected",
+    expect("[21] work source: final at 13 and the tip's median time past, selected",
+           sel.count(compute_txid(ok)) && sel.count(compute_txid(time_ok)) && sel.count(compute_txid(h68_ok))
+               && sel.count(compute_txid(t68_ok)));
+    expect("[21] work source: nLockTime at the height, and its child, not selected",
            !sel.count(compute_txid(locked)) && !sel.count(compute_txid(child)));
-    expect("[21] work source: a BIP68 lock the next block does not meet, not selected",
-           !sel.count(compute_txid(bip68_no)) && sel.size() == 2);
+    expect("[21] work source: nLockTime at the median time past, not selected", !sel.count(compute_txid(time_no)));
+    expect("[21] work source: BIP68 height and time locks 13 does not meet, not selected",
+           !sel.count(compute_txid(h68_no)) && !sel.count(compute_txid(t68_no)) && sel.size() == 4);
 
     db.close();
     std::string rm = "rm -rf " + path;

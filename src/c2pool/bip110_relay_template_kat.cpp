@@ -53,6 +53,8 @@
 #include <impl/bip110/pool/config_pool.hpp>
 #include <impl/bip110/stratum/work_source.hpp>
 
+#include "bip110_kat_headers.hpp"
+
 namespace {
 
 int g_fail = 0;
@@ -115,7 +117,10 @@ int run_relay_template_kat()
 
     BTCChainParams params = BTCChainParams::regtest();
     HeaderChain chain(params);
-    expect("[20] header chain init (genesis tip)", chain.init() && static_cast<bool>(chain.tip()));
+    // A tip whose median-time-past window holds 11 real headers (the regtest
+    // root is a null header), so the template's finality cutoff is known.
+    expect("[20] header chain init, 11 headers mined",
+           chain.init() && kat_extend_chain(chain, 11, 1'600'000'000, 600) && chain.tip()->height == 11);
 
     // The node's pieces as main_bip110 wires them.
     Mempool pool;
