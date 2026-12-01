@@ -26,6 +26,15 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: bch-gate-g3a-regtest-block-production-${{ github.ref }}-${{ github.workflow == 'BCH gate G3a — populated-regtest block production' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
