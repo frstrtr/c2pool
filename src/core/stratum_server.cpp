@@ -3460,8 +3460,13 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     }
 
     // ── ATOMIC SNAPSHOT: merkle branches ──
-    // Override merkle branches with snapshot captured atomically with coinbase.
-    // This ensures the merkle tree matches the witness commitment in coinb1.
+    // The job's merkle branches are the snapshot's whenever the work source
+    // gave the job its header (has_header) or its transactions (tx_data, set
+    // even when the template has none but the coinbase): the snapshot's list
+    // as it is, an empty one included (a coinbase-only template). The job's
+    // coinbase and tx_data are that snapshot's too, so its merkle root is over
+    // its own transactions. A snapshot that gives neither: its branches when
+    // it has some, else the ones read above.
     // NOTE: For work sources without has_header, the header fields (prevhash,
     // version, bits, ntime) are NOT overridden — they come from the current
     // daemon state and are independent of the coinbase/tx_data consistency.
@@ -3469,7 +3474,9 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     // on p2pool nodes (absheight, bits mismatch); the has_header override
     // above is safe because its fields come from the SAME snapshot as the
     // coinbase itself.
-    if (!cbr.snapshot.merkle_branches.empty()) {
+    const bool snapshot_gives_branches =
+        cbr.snapshot.has_header || cbr.snapshot.tx_data != nullptr;
+    if (snapshot_gives_branches || !cbr.snapshot.merkle_branches.empty()) {
         merkle_branches_vec = std::move(cbr.snapshot.merkle_branches);
         merkle_branches = nlohmann::json::array();
         for (const auto& h : merkle_branches_vec)

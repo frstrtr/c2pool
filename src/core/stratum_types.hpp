@@ -381,7 +381,10 @@ struct WorkSnapshot {
     // Block body data — captured atomically with witness_commitment to
     // prevent merkle root mismatch when refresh_work() updates the template.
     std::shared_ptr<const std::vector<std::string>> tx_data;          // raw tx hex from template (a1: shared/lazy)
-    std::vector<std::string> merkle_branches;  // stratum merkle branches
+    // Stratum merkle branches over the same template's transactions. When
+    // has_header is set or tx_data is non-null they are the job's branches
+    // as they are, an empty list included (a coinbase-only template).
+    std::vector<std::string> merkle_branches;
     // ── Atomic header binding (stale-payee fix) ──────────────────────────
     // Header fields frozen from the SAME template snapshot the coinbase was
     // built over. When has_header is true the stratum session OVERRIDES the
