@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# One concurrency group per pull request: a new push (or a title/body edit)
+# cancels the stale run, and the newest run on the head reports the context.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -27,7 +33,10 @@ env:
 jobs:
   attribution-gate:
     name: attribution-gate
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-latest' }}
+    # GitHub-hosted for every event: git + bash over the PR range, no build,
+    # no LAN data. Required context; it must not queue behind the
+    # self-hosted build pool.
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout PR commit range (bounded fetch)
         uses: actions/checkout@v4
@@ -38,12 +47,29 @@ jobs:
           # run and reds clean PRs when a runner link drops packets. Bound the
           # fetch to the PR own commits. GitHub Actions expressions have NO
           # arithmetic operators (commits + 1 is a compile-time startup
-          # failure), so we deepen by one commit below to reach the merge base;
-          # the scan step keeps its git log -50 HEAD fallback if unreachable.
+          # failure), so the next step fetches the merge commit's parents and
+          # the base; the scan step keeps its git log -50 HEAD fallback if the
+          # base is unreachable.
           fetch-depth: ${{ github.event.pull_request.commits || 50 }}
 
-      - name: Deepen one commit to reach the PR merge base
-        run: git fetch --deepen=1 || true
+      - name: Fetch the parents of the PR merge commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The checkout holds only the PR merge commit for a one-commit PR
+          # (fetch-depth 1). A fetch without a refspec deepens origin's
+          # branches, not this detached commit, and `--deepen=1 origin <sha>`
+          # returns 0 without moving its shallow boundary. `--depth=2` on the
+          # merge commit brings both parents: the base it merges into and the
+          # PR head. Only when the first parent is missing, because --depth can
+          # also shorten a deeper history.
+          merge=$(git rev-parse HEAD)
+          if ! git cat-file -e "${merge}^1" 2>/dev/null; then
+            git fetch --no-tags --depth=2 origin "${merge}" || true
+          fi
+          # The PR base, for the commit-message range below.
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
+            || git fetch --no-tags --depth=1 origin "${BASE_SHA}" || true
 
       - name: Scan commits, PR metadata and added lines for AI attribution
         env:
@@ -65,7 +91,7 @@ jobs:
           # parent, the base it merges into.
           merge=$(git rev-parse HEAD)
           if ! git cat-file -e "${merge}^1" 2>/dev/null; then
-            git fetch --deepen=1 || true
+            git fetch --no-tags --depth=2 origin "${merge}" || true
           fi
           diff=""
           if git cat-file -e "${merge}^1" 2>/dev/null; then

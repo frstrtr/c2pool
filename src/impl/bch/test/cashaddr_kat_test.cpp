@@ -115,6 +115,51 @@ int main() {
         check(!pfx.empty(), std::string("decode valid_string ") + s);
     }
 
+    // --- (6) Display encoder (dashboard addresses) -------------------------
+    // script -> CashAddr without the prefix; core renders it once registered;
+    // a legacy login and the CashAddr row name the same script.
+    {
+        std::vector<unsigned char> p2pkh = {0x76, 0xa9, 0x14};
+        p2pkh.insert(p2pkh.end(), h1.begin(), h1.end());
+        p2pkh.push_back(0x88); p2pkh.push_back(0xac);
+        std::vector<unsigned char> p2sh = {0xa9, 0x14};
+        p2sh.insert(p2sh.end(), h1.begin(), h1.end());
+        p2sh.push_back(0x87);
+        std::vector<unsigned char> p2sh32 = {0xaa, 0x20};
+        for (int i = 0; i < 32; ++i) p2sh32.push_back(static_cast<unsigned char>(i));
+        p2sh32.push_back(0x87);
+        const std::vector<unsigned char> op_return = {0x6a, 0x02, 0x01, 0x02};
+
+        check(script_to_display_cashaddr(p2pkh, MAINNET_PREFIX)
+              == "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", "display p2pkh");
+        check(script_to_display_cashaddr(p2sh, MAINNET_PREFIX)
+              == "ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq", "display p2sh");
+        check(script_to_display_cashaddr(op_return, MAINNET_PREFIX).empty(), "display other: none");
+        const std::string d32 = script_to_display_cashaddr(p2sh32, MAINNET_PREFIX);
+        check(!d32.empty() && d32[0] == 'p', "display p2sh32");
+        check(cashaddr_to_script(d32, MAINNET_PREFIX) == p2sh32, "display p2sh32 decodes back");
+
+        // Before registration core renders base58 (as on BTC).
+        check(core::script_to_address(p2pkh, false, false) == "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu",
+              "legacy before registration");
+        register_cashaddr_encoder(/*testnet=*/false, /*regtest=*/false);
+        register_cashaddr_decoder(/*testnet=*/false, /*regtest=*/false);
+        check(core::script_to_address(p2pkh, false, false)
+              == "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", "core p2pkh -> cashaddr");
+        check(core::script_to_address(p2sh, false, false)
+              == "ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq", "core p2sh -> cashaddr");
+        const auto cls = core::classify_script(p2pkh, false, false);
+        check(cls.type == "pubkeyhash" && cls.addresses.size() == 1
+              && cls.addresses[0] == "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", "classify p2pkh");
+        check(core::classify_script(op_return, false, false).type == "nulldata", "classify op_return");
+        // One payee, three spellings, one script.
+        check(core::address_to_script("qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a") == p2pkh, "lookup cashaddr");
+        check(core::address_to_script("bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a") == p2pkh,
+              "lookup prefixed cashaddr");
+        check(core::address_to_script("1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu") == p2pkh, "lookup legacy");
+        check(core::address_to_script("3CWFddi6m4ndiGyKqzYvsFYagqDLPVMTzC") == p2sh, "lookup legacy p2sh");
+    }
+
     std::cout << "cashaddr KAT: ALL " << checks << " checks PASS\n";
     return 0;
 }
