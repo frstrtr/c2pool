@@ -81,6 +81,7 @@ int run_pool_dialer_redial_checks();
 // Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
 // its own TU, run from this already-allowlisted executable.
 int run_stratum_worker_rtt_checks();
+int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -196,6 +197,7 @@ int main() {
     failures += run_pool_dialer_redial_checks();
     // Stratum latency refresh: a submit-time RTT replaces the authorize one.
     failures += run_stratum_worker_rtt_checks();
+    failures += run_dashboard_feeds_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";
