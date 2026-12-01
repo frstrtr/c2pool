@@ -739,10 +739,9 @@ int main(int argc, char* argv[])
                  << " height=" << header_chain.height();
     }
 
-    // BTC reuses LTC_LIMITS — both chains share max_money≤2.1e15<8.4e15 (so
-    // LTC's bound never falsely rejects a BTC value) and 100-block coinbase
-    // maturity. pegout_maturity=6 is moot for BTC (no MWEB → no pegouts).
-    // KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
+    // The BTC mempool's money bounds and coinbase maturity are
+    // btc::coin::BTC_LIMITS (Core MAX_MONEY 21M BTC, COINBASE_MATURITY 100,
+    // no pegout). KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
     core::coin::UTXOViewDB utxo_db(utxo_db_path);
     if (!utxo_db.open())
     {
@@ -1873,7 +1872,7 @@ int main(int argc, char* argv[])
     // Wiring bitcoind P2P inv_tx → mempool.add_tx is a follow-up phase
     // (current LTC integration uses RPC getrawmempool which we deliberately
     // don't have in embedded mode).
-    btc::coin::Mempool mempool;
+    btc::coin::Mempool mempool{btc::coin::BTC_LIMITS};
     mempool.set_utxo(&utxo_cache);
 
     // ── Mempool wiring (Phase 10c) ────────────────────────────────────────

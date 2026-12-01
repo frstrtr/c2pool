@@ -12,6 +12,7 @@
 
 #include "block.hpp"
 #include "transaction.hpp"
+#include "check_transaction.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
@@ -25,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
@@ -84,7 +86,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BTC_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)
@@ -121,6 +123,18 @@ public:
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
     bool add_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
         uint256 txid = compute_txid(tx);
+
+        // Structural validity first (Core CheckTransaction + the mempool
+        // coinbase rejection; check_transaction.hpp): reads only the tx, so it
+        // runs before the mutex. A tx that fails is never priced or stored.
+        {
+            std::string reason;
+            if (!check_transaction(tx, m_limits, reason)) {
+                LOG_INFO << "[EMB-BTC] Mempool REJECT structural " << reason
+                         << " txid=" << txid.GetHex().substr(0, 16);
+                return false;
+            }
+        }
 
         std::lock_guard<std::mutex> lock(m_mutex);
 
