@@ -20,11 +20,20 @@ std::mutex& address_decoder_mutex() { static std::mutex m; return m; }
 std::vector<AddressDecoderFn>& address_decoders() {
     static std::vector<AddressDecoderFn> d; return d;
 }
+std::mutex& address_encoder_mutex() { static std::mutex m; return m; }
+std::vector<AddressEncoderFn>& address_encoders() {
+    static std::vector<AddressEncoderFn> e; return e;
+}
 } // namespace
 
 void register_address_decoder(AddressDecoderFn fn) {
     std::lock_guard<std::mutex> lk(address_decoder_mutex());
     address_decoders().push_back(std::move(fn));
+}
+
+void register_address_encoder(AddressEncoderFn fn) {
+    std::lock_guard<std::mutex> lk(address_encoder_mutex());
+    address_encoders().push_back(std::move(fn));
 }
 
 // Decode a 25-byte Base58Check address (1 version + 20 hash160 + 4 checksum)
@@ -300,6 +309,16 @@ std::vector<unsigned char> address_to_script_for_coin(
 std::string script_to_address(const std::vector<unsigned char>& script,
     const std::string& bech32_hrp, uint8_t p2pkh_ver, uint8_t p2sh_ver)
 {
+    {
+        // A coin-registered display encoder first ("" = use the built-in form).
+        std::lock_guard<std::mutex> lk(address_encoder_mutex());
+        for (const auto& fn : address_encoders()) {
+            auto a = fn(script);
+            if (!a.empty())
+                return a;
+        }
+    }
+
     const size_t n = script.size();
 
     // P2PKH: OP_DUP OP_HASH160 <20> <hash160> OP_EQUALVERIFY OP_CHECKSIG

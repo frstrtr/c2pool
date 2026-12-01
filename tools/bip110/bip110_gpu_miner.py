@@ -17,7 +17,7 @@
 # Usage:
 #   python3 bip110_gpu_miner.py --selftest-only
 #   python3 bip110_gpu_miner.py --host bip110.voidbind.com --port 9336 \
-#       --address bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --worker legion64gpu \
+#       --address <BIP110-ADDR> --worker legion64gpu \
 #       --diff 1 --minutes 600 --log /tmp/legion64_gpu_miner.log
 
 import argparse

@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# One concurrency group per pull request: a new push (or a title/body edit)
+# cancels the stale run, and the newest run on the head reports the context.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -27,7 +33,10 @@ env:
 jobs:
   attribution-gate:
     name: attribution-gate
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-latest' }}
+    # GitHub-hosted for every event: git + bash over the PR range, no build,
+    # no LAN data. Required context; it must not queue behind the
+    # self-hosted build pool.
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout PR commit range (bounded fetch)
         uses: actions/checkout@v4
