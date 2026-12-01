@@ -601,6 +601,10 @@ public:
         PendingTipChange last_ptc;
         // X11 is fast (~0.1ms per header) so large batches are fine
         static constexpr size_t BATCH_SIZE = 500;
+        // The lock is released between slices. The slice merge below assumes
+        // one writer (the io-thread header feed, live_feed.hpp): an add_header
+        // from another thread between two slices would fire its own callback
+        // from a tip this batch then reports past.
         for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -984,6 +988,7 @@ private:
     /// tip, m_height_index holds the best chain (rebuild_height_index on every
     /// non-linear tip change). Anything that moves the tip without rebuilding
     /// the index (e.g. set_dynamic_checkpoint, not used by Dash) breaks it.
+    /// tip_change_is_reorg_locked relies on the same invariant.
     bool descends_from_anchor_locked(const IndexEntry& e) const
     {
         if (!m_params.fast_start_checkpoint.has_value()) return true;

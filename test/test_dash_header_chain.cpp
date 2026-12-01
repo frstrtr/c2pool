@@ -1862,6 +1862,32 @@ TEST(DashHeaderChainCoalescedTip, FlipAndExtendAcrossSlicesMergeIntoOneReorg) {
     EXPECT_EQ(r.undo_calls, 1);
 }
 
+// A flip as the LAST header of slice 0 and the way back as the first header
+// of slice 1 (slice 0 padded with headers the chain already holds): the merged
+// change must be recomputed against the first old tip, which the final tip
+// extends, so no reorg. Reporting slice 1 alone (B500 -> A501), or OR-ing the
+// slices, would say reorg.
+TEST(DashHeaderChainCoalescedTip, FlipAtSliceEndAndBackInNextSliceIsNotAReorg) {
+    ForkRig r(500);
+    std::vector<BlockHeaderType> batch;
+    for (uint32_t h = 1; h <= 499; ++h) {               // held: accepted == 0
+        auto e = r.hc->get_header_by_height(h);
+        ASSERT_TRUE(e.has_value());
+        batch.push_back(e->header);
+    }
+    auto b500 = r.mine_on(r.a[499]);                    // index 499: flip
+    auto a501 = r.mine_on(r.a[500]);                    // index 500: back
+    batch.push_back(b500);
+    batch.push_back(a501);
+    ASSERT_EQ(batch.size(), 501u);
+    EXPECT_EQ(r.hc->add_headers(batch), 2);
+    ASSERT_EQ(r.events.size(), 1u);
+    EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[500].GetHex());
+    EXPECT_EQ(r.events[0].new_tip.GetHex(), x11_hash(a501).GetHex());
+    EXPECT_FALSE(r.events[0].was_reorg);
+    EXPECT_EQ(r.undo_calls, 0);
+}
+
 // Two separate calls are two callbacks, each from the tip the consumers hold
 // at that moment: no merging across calls.
 TEST(DashHeaderChainCoalescedTip, SeparateCallsReportSeparateTransitions) {
