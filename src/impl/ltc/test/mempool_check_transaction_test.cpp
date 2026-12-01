@@ -8,7 +8,11 @@
 //   - placed in the pool past admission it is never selected, and the pool's
 //     other tx still is;
 //   - each chain's MAX_MONEY at its boundary (Litecoin 84,000,000 COIN,
-//     Dogecoin 10,000,000,000 COIN).
+//     Dogecoin 10,000,000,000 COIN);
+//   - a zero-value output (an OP_RETURN 0) is admitted;
+//   - the size bound is the size without witness: 1,000,000 bytes is
+//     admitted, 1,000,001 refused (oversize), and a Litecoin segwit tx of
+//     1,000,000 bytes without its witness and more with it is admitted.
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
 
@@ -58,7 +62,7 @@ TEST(MempoolCheckTransaction, ADuplicateInputTxIsRefusedAndNeverSelected)
         view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
         view.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
 
-        const auto dup = spend2(a, a, DOGE_SUBSIDY + DOGE_SUBSIDY / 2, 0x31);   // one coin counted twice
+        const auto dup = spend2(a, a, DOGE_SUBSIDY + DOGE_SUBSIDY / 2, 0x31);   // spends outpoint a twice
         const auto r = pool.admit(dup, &view);
         ASSERT_TRUE(r.has_value()) << "a tx spending one outpoint twice was admitted";
         EXPECT_STREQ(Mempool::reject_code_name(r->code), "inputs_duplicate");
@@ -126,4 +130,56 @@ TEST(MempoolCheckTransaction, EachChainsMaxMoneyAtAdmission)
     EXPECT_EQ(code(core::coin::DOGE_LIMITS, {doge}, 5), "admitted");
     EXPECT_EQ(code(core::coin::DOGE_LIMITS, {doge + 1}, 6), "vout_toolarge");
     EXPECT_EQ(code(core::coin::DOGE_LIMITS, {doge, 1}, 7), "txouttotal_toolarge");
+}
+
+// A zero-value output: an OP_RETURN 0 beside a payment, and as the only
+// output; both chains.
+TEST(MempoolCheckTransaction, AZeroValueOutputIsAdmitted)
+{
+    for (const auto limits : {core::coin::LTC_LIMITS, core::coin::DOGE_LIMITS}) {
+        Mempool pool(limits);
+        auto tx = spend(tag_hash(0x37, 1), 0, 100000000, 0x37);
+        TxOut ret;
+        ret.value = 0;
+        ret.scriptPubKey.m_data = {0x6a, 0x04, 0x01, 0x02, 0x03, 0x04};   // OP_RETURN <4 bytes>
+        tx.vout.push_back(ret);
+        EXPECT_FALSE(pool.admit(tx, nullptr).has_value()) << "an OP_RETURN 0 beside a payment";
+        auto only = spend(tag_hash(0x37, 2), 0, 0, 0x38);
+        only.vout[0] = ret;
+        EXPECT_FALSE(pool.admit(only, nullptr).has_value()) << "an OP_RETURN 0 as the only output";
+        EXPECT_TRUE(pool.contains(txid_of(tx)) && pool.contains(txid_of(only)));
+    }
+}
+
+// The size bound is MAX_TX_BASE_SIZE (1,000,000 bytes) of the tx without its
+// witness: at it a tx is admitted, one byte above it is refused, and a
+// Litecoin segwit tx at it is admitted whatever its witness adds.
+TEST(MempoolCheckTransaction, TheSizeBoundIsWithoutTheWitness)
+{
+    auto sized = [](size_t base, uint8_t tag) {
+        auto tx = spend(tag_hash(0x38, tag), 0, 100000000, tag);
+        tx.vout[0].scriptPubKey.m_data.assign(100000, 0x61);
+        const size_t over = pack(TX_NO_WITNESS(tx)).size() - 100000;   // everything but the script
+        tx.vout[0].scriptPubKey.m_data.assign(base - over, 0x61);
+        return tx;
+    };
+    auto code = [](const MutableTransaction& tx) {
+        Mempool pool(core::coin::LTC_LIMITS);
+        const auto r = pool.admit(tx, nullptr);
+        return r ? std::string(Mempool::reject_code_name(r->code)) : std::string("admitted");
+    };
+    const auto at = sized(1'000'000, 1);
+    ASSERT_EQ(pack(TX_NO_WITNESS(at)).size(), 1'000'000u);
+    EXPECT_EQ(code(at), "admitted");
+    const auto above = sized(1'000'001, 2);
+    ASSERT_EQ(pack(TX_NO_WITNESS(above)).size(), 1'000'001u);
+    EXPECT_EQ(code(above), "oversize");
+
+    auto segwit = sized(1'000'000, 3);
+    segwit.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    segwit.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(33, 0x02));
+    ASSERT_TRUE(segwit.HasWitness());
+    ASSERT_EQ(pack(TX_NO_WITNESS(segwit)).size(), 1'000'000u);
+    ASSERT_GT(pack(TX_WTXID(segwit)).size(), 1'000'000u);
+    EXPECT_EQ(code(segwit), "admitted") << "sized with its witness";
 }

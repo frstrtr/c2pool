@@ -86,6 +86,7 @@ struct MempoolEntry {
     bool     fee_known{false};  // true when fee was computed from UTXO lookups
     time_t   time_added{0};
     int64_t  sigop_cost{-1};    // GetTransactionSigOpCost under the pool's rules (-1: not known yet)
+    bool     dup_inputs{false}; // an outpoint spent twice within it (set at insertion)
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -540,10 +541,15 @@ public:
     /// Kernel ids remembered for mweb_txs_seen_distinct.
     static constexpr size_t   MWEB_SEEN_DISTINCT_KEPT = 4096;
 
-    /// Admit `tx` (nullopt) or say why not, checking in this order: empty vin
-    /// or vout unless MWEB-only (CheckTransaction), a HogEx, an MWEB part, a
-    /// pegin output without one (litecoind PreChecks refuses each of these);
-    /// not final in the next block (CheckFinalTx, once set_lock_time_cutoff
+    /// Admit `tx` (nullopt) or say why not, checking in this order: Core
+    /// CheckTransaction (core::coin::check_transaction: empty vin or vout
+    /// unless MWEB-only, size without witness above MAX_TX_BASE_SIZE, an
+    /// output negative or above MAX_MONEY, outputs summing above it, an
+    /// outpoint spent twice, a coinbase scriptSig outside 2..100 bytes, a
+    /// null prevout) and the mempool rule that no coinbase is admitted; a
+    /// HogEx; witness data on a chain without segwit; an MWEB part, a pegin
+    /// output without one (litecoind PreChecks refuses each of these); not
+    /// final in the next block (CheckFinalTx, once set_lock_time_cutoff
     /// named it); then the pool's own duplicate check; then, with a view, the
     /// inputs: a HogAddr input (hogaddr_spend: a HogEx output 0, which the
     /// next block's HogEx spends as its vin[0]), then inputs_invalid;
@@ -852,6 +858,7 @@ public:
     /// Returns false if the txid is already in the pool.
     bool add_tx_unchecked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo = nullptr) {
         uint256 txid = compute_txid(tx);
+        const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
         std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -865,6 +872,7 @@ public:
         entry.wtxid = compute_wtxid(tx);
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
+        entry.dup_inputs  = dup_inputs;
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
@@ -1113,23 +1121,23 @@ public:
         return it->second;
     }
 
-    /// Return up to max_weight BIP141 weight units worth of transactions,
-    /// in FIFO order (oldest first — fair ordering without feerate data).
-    /// Legacy method for backward compatibility.
+    /// Up to max_weight BIP141 weight units of transactions in arrival order
+    /// (oldest first), without feerates (the test/ suites). The selection's
+    /// belt holds here too: no tx no block can carry (an MWEB part, witness
+    /// data on a chain without segwit, an outpoint spent twice within it).
     std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-
         std::vector<MutableTransaction> result;
         uint32_t total_weight = 0;
-
-        // Iterate by arrival time (oldest first)
-        for (auto& [ts, txid] : m_time_index) {
+        for (const auto& [ts, txid] : m_time_index) {
             auto it = m_pool.find(txid);
-            if (it == m_pool.end()) continue;
-
+            if (it == m_pool.end())
+                continue;
             const auto& entry = it->second;
-            if (total_weight + entry.weight > max_weight) continue;
-
+            if (entry.dup_inputs || !block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
+                continue;
+            if (total_weight + entry.weight > max_weight)
+                continue;
             total_weight += entry.weight;
             result.push_back(entry.tx);
         }
@@ -1267,13 +1275,13 @@ public:
                                     : (m_tip_height > 0 ? m_tip_height + 1 : 0);
 
         // Belt under admit(): a tx no block can carry (an MWEB part, witness
-        // data on a chain without segwit, an outpoint spent twice within it)
-        // never joins a template, however it reached the pool. Counted per
-        // template; expected 0.
+        // data on a chain without segwit, an outpoint spent twice within it,
+        // MempoolEntry::dup_inputs) never joins a template, however it
+        // reached the pool. Counted per template; expected 0.
         std::set<uint256> barred;
         for (const auto& [txid, entry] : m_pool)
             if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness())
-                || core::coin::has_duplicate_inputs(entry.tx))
+                || entry.dup_inputs)
                 barred.insert(txid);
         if (!barred.empty()) {
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);
