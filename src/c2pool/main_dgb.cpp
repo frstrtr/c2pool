@@ -55,6 +55,7 @@
 #include <core/coin/utxo_view_db.hpp>              // core::coin::UTXOViewDB (embedded UTXO persistence)
 #include <core/coin/utxo_view_cache.hpp>           // core::coin::UTXOViewCache (spent-aware fee view)
 #include <impl/dgb/coin/won_block_dispatch.hpp>
+#include <impl/dgb/coin/stratum_won_block.hpp>     // send_stratum_won_block — P2P relay and submitblock at once
 #include <impl/dgb/coin/reconstruct_closure.hpp>  // make_reconstruct_closure_from_template (#280)
 #include <impl/dgb/coin/template_capture.hpp>      // TemplateCapture per-job retain (#300/#271)
 #include <impl/dgb/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#299)
@@ -1623,36 +1624,52 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << "s no-progress failover)" << std::endl;
     }
 
-    // submitblock-RPC arm of the #82 dual-path broadcaster, driven from the
-    // miner-facing Stratum path. Reuses the SAME coin_node seam declared above
-    // p2p_node (the sharechain arm shares it). rpc.cpp:387 submit_block_hex is
-    // REAL, not a stub.
+    // submitblock's own thread for the stratum won-block arm; joined at teardown
+    // before coin_node goes.
+    boost::asio::thread_pool won_block_rpc_pool(1);
+
+    // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
+    // coin P2P peer and to digibyted's submitblock at once, neither waiting on
+    // the other. The relay is posted to the io thread, as the sharechain arm's;
+    // submitblock runs on its own thread (won_block_rpc_pool), so a slow daemon
+    // holds neither the relay nor the merged (DOGE) check the work source runs
+    // next. --no-p2p-relay drops only the relay. Reuses the coin_node seam the
+    // sharechain arm shares; NodeRPC serializes its requests.
     auto stratum_submit_fn =
-        [&coin_node, bcast_telem](const std::vector<unsigned char>& block_bytes,
-                     uint32_t height) -> bool {
-            const std::string block_hex = HexStr(block_bytes);
+        [&ioc, &coin_p2p, &coin_node, &won_block_rpc_pool, no_p2p_relay, bcast_telem](
+            const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
             std::cout << "[DGB-STRATUM-BLOCK] won block height=" << height
                       << " bytes=" << block_bytes.size()
-                      << " — dispatching via submitblock-RPC arm" << std::endl;
-            // The sharechain P2P-relay arm (m_on_block_found ->
-            // reconstruct_won_block -> broadcast_won_block) is bound above with
-            // the FAITHFUL template-based reconstruct closure (#280, wired here):
-            // share fields (#279) + regenerated gentx (#173) + the captured-GBT
-            // template's non-coinbase set (#271, empty until the embedded feed
-            // lands). That arm reconstructs + broadcasts a won pool block
-            // INDEPENDENTLY of this Stratum submitblock fallback.
-            const bool ok =
-                coin_node.submit_block_hex(block_hex, /*ignore_failure=*/false);
-            // ARM B telemetry — dashboard-visible submitblock-RPC arm state.
-            bcast_telem->rpc_submits.fetch_add(1, std::memory_order_relaxed);
-            bcast_telem->rpc_ever.store(true, std::memory_order_relaxed);
-            bcast_telem->rpc_last_ok.store(ok, std::memory_order_relaxed);
-            if (!ok)
-                std::cout << "[DGB-STRATUM-BLOCK] submitblock arm reached NO sink "
-                             "(no embedded backend / no digibyted RPC wired yet) "
-                             "— sharechain P2P-relay arm reconstructs+broadcasts independently"
-                          << std::endl;
-            return ok;
+                      << " — dispatching: P2P relay and submitblock-RPC at once" << std::endl;
+            dgb::coin::StratumWonBlock d;
+            d.post_p2p = [&ioc, &coin_p2p, no_p2p_relay](const std::vector<unsigned char>& bytes) {
+                if (no_p2p_relay || !coin_p2p)
+                    return false;
+                io::post(ioc, [&coin_p2p, bytes]() {
+                    if (coin_p2p) coin_p2p->submit_block_p2p_raw(bytes);
+                });
+                return true;
+            };
+            d.post_rpc = [&won_block_rpc_pool](std::function<void()> job) {
+                boost::asio::post(won_block_rpc_pool, std::move(job));
+                return true;
+            };
+            d.rpc_submit = [&coin_node](const std::string& hex) {
+                return coin_node.submit_block_hex(hex, /*ignore_failure=*/false);
+            };
+            d.on_rpc_done = [bcast_telem, height](bool ok) {
+                // ARM B telemetry — dashboard-visible submitblock-RPC arm state.
+                bcast_telem->rpc_submits.fetch_add(1, std::memory_order_relaxed);
+                bcast_telem->rpc_ever.store(true, std::memory_order_relaxed);
+                bcast_telem->rpc_last_ok.store(ok, std::memory_order_relaxed);
+                std::cout << "[DGB-STRATUM-BLOCK] submitblock-RPC height=" << height
+                          << (ok ? " ok" : " reached NO sink or was refused") << std::endl;
+            };
+            const auto sent = dgb::coin::send_stratum_won_block(d, block_bytes);
+            std::cout << "[DGB-STRATUM-BLOCK] height=" << height
+                      << " p2p=" << (sent.p2p ? "posted" : "off")
+                      << " rpc=" << (sent.rpc ? "started" : "off") << std::endl;
+            return sent.any();
         };
 
     // DGBWorkSource holds non-owning refs to chain + mempool; both outlive it
@@ -3172,6 +3189,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    won_block_rpc_pool.join();   // a submitblock in flight finishes (NodeRPC deadline)
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);
