@@ -17,6 +17,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         coin_peer_manager_test.cpp
         coin_peer_pool_p2p_test.cpp
         coin_peer_pool_test.cpp
+        coin_peer_pool_port_test.cpp
         dashboard_found_block_test.cpp
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
