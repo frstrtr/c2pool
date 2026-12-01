@@ -16,6 +16,18 @@ static int g_fail = 0;
 
 int main()
 {
+    // The local daemon (protected peer) only from an explicit configuration:
+    // nothing configured (port -1 unset, 0 disabled) -> none, never a default
+    // 127.0.0.1 dial.
+    CHECK(!local_daemon_target("", -1, "127.0.0.1", 9333).has_value());
+    CHECK(!local_daemon_target("", 0, "127.0.0.1", 9333).has_value());
+    CHECK((local_daemon_target("192.168.86.197", -1, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9333})));
+    CHECK((local_daemon_target("192.168.86.197", 9444, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9444})));
+    CHECK((local_daemon_target("", 9444, "10.0.0.1", 9333)
+           == std::make_pair(std::string("10.0.0.1"), uint16_t{9444})));
+
     // Pre-existing rows: byte-identical to the old main_ltc.cpp lambdas.
     CHECK(p2p_magic_hex("LTC",  false, false, false) == "fbc0b6db");
     CHECK(p2p_magic_hex("ltc",  true,  false, false) == "fdd2c8f1");

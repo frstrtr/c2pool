@@ -13,6 +13,9 @@
 //
 // Precedence: regtest > doge_testnet4alpha > testnet > mainnet.
 #include <string>
+#include <cstdint>
+#include <utility>
+#include <optional>
 
 namespace c2pool::ltc_doge {
 
@@ -49,6 +52,22 @@ inline int p2p_port(const std::string& symbol, bool testnet,
         return (testnet && !doge_testnet4alpha) ? 44556 : 22556;
     }
     return 0;
+}
+
+/// The local daemon the coin P2P broadcaster dials as its protected peer, or
+/// nullopt. Only an explicit configuration makes one: a coind P2P address, or
+/// a coind P2P port above 0 (`configured_port` as configured: -1 unset, 0
+/// disabled). With none the broadcaster is seed-only; it never dials a
+/// default 127.0.0.1 port, where another service may listen. The host is the
+/// address, else `rpc_host`; the port the configured one, else `default_port`.
+inline std::optional<std::pair<std::string, uint16_t>> local_daemon_target(
+    const std::string& address, int configured_port, const std::string& rpc_host, uint16_t default_port)
+{
+    if (address.empty() && configured_port <= 0)
+        return std::nullopt;
+    const std::string host = address.empty() ? rpc_host : address;
+    const uint16_t port = configured_port > 0 ? static_cast<uint16_t>(configured_port) : default_port;
+    return std::make_pair(host, port);
 }
 
 } // namespace c2pool::ltc_doge

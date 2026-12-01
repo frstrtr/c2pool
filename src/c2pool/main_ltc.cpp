@@ -3469,13 +3469,18 @@ int main(int argc, char* argv[]) {
                          << ", MWEB=enabled)";
 
                 // Auto-detect P2P port for the embedded broadcaster
+                // The local daemon (the protected peer) only when configured:
+                // decided before the port's chain default fills in below.
+                const auto ltc_daemon_target = c2pool::ltc_doge::local_daemon_target(
+                    coind_p2p_address, coind_p2p_port, rpc_host,
+                    static_cast<uint16_t>(get_coin_p2p_port(blockchain_to_symbol(blockchain), settings->m_testnet)));
                 if (coind_p2p_port == -1)
                     coind_p2p_port = get_coin_p2p_port(blockchain_to_symbol(blockchain), settings->m_testnet);
                 auto parent_symbol   = blockchain_to_symbol(blockchain);
                 auto p2p_prefix      = get_chain_p2p_prefix(parent_symbol, settings->m_testnet);
 
                 // Determine if user specified a local daemon peer
-                bool has_local_daemon = !coind_p2p_address.empty() || coind_p2p_port > 0;
+                bool has_local_daemon = ltc_daemon_target.has_value();
                 std::string pm_data_dir = (core::filesystem::config_path()
                     / (settings->m_testnet ? "litecoin_testnet" : "litecoin")
                     / "embedded_peers").string();
@@ -3484,9 +3489,8 @@ int main(int argc, char* argv[]) {
                 std::optional<PeerEndpoint> ltc_local_daemon;
                 std::string ltc_daemon_str = "(seed-only)";
                 if (has_local_daemon) {
-                    std::string p2p_host = coind_p2p_address.empty() ? rpc_host : coind_p2p_address;
-                    uint16_t p2p_port = static_cast<uint16_t>(
-                        coind_p2p_port > 0 ? coind_p2p_port : 19335);
+                    const std::string& p2p_host = ltc_daemon_target->first;
+                    const uint16_t p2p_port = ltc_daemon_target->second;
                     ltc_local_daemon = PeerEndpoint::from(p2p_host, p2p_port);
                     if (ltc_local_daemon) {
                         ltc_daemon_str = ltc_local_daemon->to_string();
