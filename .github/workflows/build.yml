@@ -1306,7 +1306,7 @@ jobs:
             EXCL="${EXCL}|^v37_convergence_soak\$"
             echo "::notice::v37_convergence_soak (#1905 safety pin) skipped under ASan: this PR does not touch v37 code"
           fi
-          ctest --output-on-failure --no-tests=error -j8 --exclude-regex "${EXCL}"
+          ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" --exclude-regex "${EXCL}"
 
       # cmake/RetryTest.cmake writes its attempt / RETRY lines only into the
       # CTest log of a passing test: report them and keep the log on every run.
@@ -1719,7 +1719,7 @@ jobs:
         # --no-tests=error: per-binary zero-test floor. A `-R "^bch_"` that
         # selects nothing (targets renamed / failed to register) must RED,
         # not green over an empty selection.
-        run: ctest --output-on-failure --no-tests=error -j8 -R "^bch_"
+        run: ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" -R "^bch_"
 
       - name: Upload sanitizer test results on failure
         if: failure()
@@ -2275,7 +2275,7 @@ jobs:
     # building Windows even if the path-filter job fails; on a PR a failed
     # filter leaves wincore empty, which falls back to the old skip.
     needs: changes
-    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true')) }}
+    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue'))) }}
     # Internal PRs / pushes -> self-hosted c2pool-windows-217 (VM217): toolchain
     # probe run 28679257030 green (Python 3.12, Conan 2, CMake, Git, MSVC/VS 2022
     # C++ build tools all provisioned). Fork PRs fall back to GitHub-hosted
