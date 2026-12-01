@@ -49,7 +49,7 @@
 #include <impl/dgb/coin/embedded_tx_select.hpp>   // make_mempool_tx_source (EmbeddedTxSource)
 #include <impl/dgb/coin/good_citizen_defaults.hpp> // resolve_tx_serve_posture (S1 fee-proof lane arm)
 #include <impl/dgb/coin/header_sample_build.hpp>   // make_header_sample (full_block anchoring SSOT)
-#include <impl/dgb/coin/utxo_accrual.hpp>          // classify_full_block_accrual (restart-liveness re-anchor)
+#include <impl/dgb/coin/utxo_accrual.hpp>          // classify_full_block_accrual, connect_and_flush (full_block connect)
 #include <core/author_fee.hpp>                     // SSOT author-fee default + donation_percent_to_u16
 #include <core/coin/utxo.hpp>                      // core::coin::DGB_LIMITS / DGB_MIN_BLOCKS_TO_KEEP
 #include <core/coin/utxo_view_db.hpp>              // core::coin::UTXOViewDB (embedded UTXO persistence)
@@ -65,6 +65,8 @@
 #include <impl/dgb/coin/header_ingest.hpp>
 #include <impl/dgb/coin/mempool_ingest.hpp>
 #include <impl/dgb/stratum/work_source.hpp>
+#include <impl/dgb/stratum/mempool_body_publisher.hpp>   // the job's mempool body, off the io thread
+#include <core/timer.hpp>                                 // core::Timer (the mempool body's period)
 #include <impl/dgb/best_share_cell.hpp>         // stratum best share: locked cell + the one best-change hook
 #include <impl/dgb/stratum_job_push.hpp>        // clean jobs on a new tip / best share (1 s watch)
 #include <impl/dgb/stratum_work_gate.hpp>        // no work without sharechain peers / digibyted contact
@@ -179,6 +181,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--give-author PCT] [-f|--fee PCT]\n"
         << "       [--sharechain-port P] [--sharechain-addnode HOST:PORT ...]\n"
         << "       [--embedded-serve-mempool-txs[=true|false]]\n"
+        << "       [--embedded-serve-mempool-body[=true|false]]   stratum jobs carry the fee-proven mempool body (default off)\n"
         << "       [--stratum-http[=true|false|auto]]\n"
         << "       [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
         << "       [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
@@ -305,6 +308,11 @@ int run_node(const core::CoinParams& params, bool testnet,
              // operator said nothing (resolver applies the posture default).
              bool serve_mempool_txs = false,
              bool serve_mempool_txs_off = false,
+             // The mempool body in stratum jobs (S2). serve_mempool_body_on =
+             // --embedded-serve-mempool-body (or =true); serve_mempool_body_off
+             // = its =false. Both false: off (the posture default).
+             bool serve_mempool_body_on = false,
+             bool serve_mempool_body_off = false,
              // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain
              // (pool P2P) peer(s) to pin. When non-empty, seeds ONLY these into
              // m_bootstrap_addrs (public defaults suppressed); empty falls back to
@@ -495,16 +503,14 @@ int run_node(const core::CoinParams& params, bool testnet,
         return 1;
     }
 
-    // Embedded mempool — the in-process pool the work template selects from.
-    // Declared HERE (ahead of embedded_coin) because the injected
-    // EmbeddedTxSource below captures it by reference and MUST be outlived by
-    // it; reverse-order destruction tears embedded_coin (and its source) down
-    // before mempool. FEED: wire_mempool_ingest (coin/mempool_ingest.hpp, #245)
-    // subscribes this pool to an ::dgb::interfaces::Node new_tx relay — but no
-    // embedded coin-daemon P2P node is constructed in this run-loop yet (the M3
-    // embedded port; header_chain is likewise still unfed), so nothing calls
-    // add_tx and the pool stays empty until that node lands. The selection
-    // below is therefore byte-identical to the subsidy-only #237 baseline today.
+    // Embedded mempool — the in-process pool the job's mempool body is
+    // selected from. Declared HERE (ahead of embedded_coin) because the
+    // injected EmbeddedTxSource below captures it by reference and MUST be
+    // outlived by it; reverse-order destruction tears embedded_coin (and its
+    // source) down before mempool. FEED: wire_mempool_ingest
+    // (coin/mempool_ingest.hpp, #245) adds every tx the embedded coin P2P node
+    // (coin_p2p below) relays on new_tx; that node takes a `tx` only as the
+    // answer to its own getdata on the connection.
     //
     // Constructed with core::coin::DGB_LIMITS (21B*1e8 MoneyRange, 100-block
     // coinbase maturity) rather than the prior LTC_LIMITS default so the
@@ -519,26 +525,25 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (mempool.hpp compute_fee_locked returns false with no view), so
     // make_mempool_tx_source selects nothing and the template is coinbase-only.
     // This lane opens a spent-aware UTXO view and fee-proves each relayed tx
-    // against it (mirror BTC main_btc.cpp / LTC main_ltc.cpp), so the embedded
-    // template becomes FEE-BEARING. Selection admits ONLY fee_known txs (never
-    // overstated). REWARD SAFETY: this lane only makes fees COMPUTABLE for the
-    // advisory GBT template — it does NOT touch the connection coinbase
-    // (subsidy-only) or the won-block merkle (coinbase-only, fail-closed via
-    // won_block_serialize when the job carries no merkle branches). Committing
-    // the selected set into the actually-mined stratum job (merkle branches +
-    // BIP141 witness commitment + fee-fold into the coinbase) is the S2
-    // follow-on; until it lands a won block is coinbase-only + subsidy-only by
-    // construction regardless of this lane. S1 GOOD-CITIZEN DEFAULT: the
-    // fee-proof lane (embedded_utxo) defaults ON so the advisory template is
-    // fee-bearing by default; --embedded-serve-mempool-txs=false opts out. The
-    // S2 job-commit lever stays default OFF (inert until S2 wires the merkle).
+    // against it (mirror BTC main_btc.cpp / LTC main_ltc.cpp). S1 GOOD-CITIZEN
+    // DEFAULT: the fee-proof lane (embedded_utxo) defaults ON;
+    // --embedded-serve-mempool-txs=false opts out. That flag arms S1 only.
+    // The S2 lever (arm_serve_mempool_body) has its own flag,
+    // --embedded-serve-mempool-body (settings key embedded.serve_mempool_body),
+    // and defaults OFF: only an explicit true arms it. Armed, the stratum jobs
+    // carry the mempool body (DGBWorkSource::set_serve_mempool_txs, wired below
+    // with the work source): selected off the io thread, every tx with a fee
+    // proven against this view, only while the view is at the header tip, and
+    // only the txs the announce quorum accepts (no quorum helper yet: none).
+    // Off: jobs are coinbase-only unless digibyted's agreeing template gives
+    // its body.
     const dgb::coin::TxServePosture tx_serve_posture =
         dgb::coin::resolve_tx_serve_posture(
             dgb::coin::TxServeLevers{
-                /*embedded_utxo    =*/{serve_mempool_txs, serve_mempool_txs_off},
-                /*serve_mempool_txs=*/{serve_mempool_txs, serve_mempool_txs_off}},
-            /*embedded_utxo_default_on=*/true,       // S1 good-citizen: serve fee-paying mempool
-            /*serve_mempool_txs_default_on=*/false); // S2 job-commit stays opt-out until wired
+                /*embedded_utxo     =*/{serve_mempool_txs, serve_mempool_txs_off},
+                /*serve_mempool_body=*/{serve_mempool_body_on, serve_mempool_body_off}},
+            /*embedded_utxo_default_on=*/true,        // S1 good-citizen: serve fee-paying mempool
+            /*serve_mempool_body_default_on=*/false); // S2: only an explicit true arms it
 
     std::unique_ptr<core::coin::UTXOViewDB>    dgb_utxo_db;
     std::unique_ptr<core::coin::UTXOViewCache> dgb_utxo_cache;
@@ -832,16 +837,14 @@ int run_node(const core::CoinParams& params, bool testnet,
     }
 #endif // AUX_DOGE
 
-    // Embedded in-process work source: assembles GBT-compatible templates
-    // ENTIRELY from embedded chain state + the coin subsidy schedule (no
-    // external digibyted). coinbasevalue resolves through the #207 ->
-    // subsidy_func SSOT; bits are held back truthfully until the next-target
-    // source is plumbed. transactions[] + the fee total come from an injected
-    // make_mempool_tx_source over the embedded mempool (#244 seam): fee-sorted
-    // txs up to BLOCK_MAX_WEIGHT with their fees folded into coinbasevalue via
-    // the #207 SSOT. The source returns an EMPTY selection while the mempool is
-    // unfed (see above), so the served template stays at the #237 baseline
-    // until live `tx` ingest lands.
+    // Embedded in-process work source (CoinNode::getwork; not the stratum
+    // job path): assembles GBT-compatible templates from embedded chain state
+    // + the coin subsidy schedule. coinbasevalue resolves through the #207 ->
+    // subsidy_func SSOT. transactions[] + the fee total come from an injected
+    // make_mempool_tx_source over the embedded mempool (#244 seam): fee-known
+    // txs up to BLOCK_MAX_WEIGHT with their fees folded into coinbasevalue.
+    // The stratum jobs take their body from DGBWorkSource (the mempool body
+    // wired with it below), never from this source.
     dgb::coin::EmbeddedCoinNode embedded_coin(
         header_chain, params.subsidy_func,
         dgb::coin::make_mempool_tx_source(mempool, dgb::PoolConfig::BLOCK_MAX_WEIGHT));
@@ -1227,10 +1230,15 @@ int run_node(const core::CoinParams& params, bool testnet,
     // is the #145 partial-UTXO ceiling (coverage grows with uptime, never
     // overstated). Full last-288 / genesis bootstrap of the UTXO set is a
     // follow-on; accrual-only is the safe v1.
+    // The job's mempool body publisher and its period timer (set with the
+    // work source below when --embedded-serve-mempool-body is armed): each
+    // block the view connects asks it for a new body.
+    std::shared_ptr<dgb::stratum::MempoolBodyPublisher> mempool_body_pub;
+    std::unique_ptr<core::Timer> mempool_body_timer;
     std::shared_ptr<EventDisposable> full_block_ingest_sub;
     if (dgb_utxo_ptr) {
         full_block_ingest_sub = coin_iface.full_block.subscribe(
-            [&header_chain, &mempool, &dgb_utxo_db, dgb_utxo_ptr]
+            [&header_chain, &mempool, &dgb_utxo_db, dgb_utxo_ptr, &mempool_body_pub]
             (const dgb::coin::BlockType& block)
             {
                 auto tip_h  = header_chain.tip_height();
@@ -1315,12 +1323,25 @@ int run_node(const core::CoinParams& params, bool testnet,
                 };
 
                 try {
-                    auto undo = dgb_utxo_ptr->connect_block(block, height, dgb_txid);
-                    dgb_utxo_db->put_block_undo(height, undo);
-                    // flush anchors best_block/best_height to this block's id.
+                    // The flush anchors best_block/best_height to this block's id.
                     auto packed_hdr = pack(
                         static_cast<const dgb::coin::BlockHeaderType&>(block));
-                    dgb_utxo_ptr->flush(Hash(packed_hdr.get_span()), height);
+                    const uint256 block_id = Hash(packed_hdr.get_span());
+                    // Connect, undo record and flush: all or nothing
+                    // (utxo_accrual.hpp). A refused undo write or a failed
+                    // flush drops the block's changes: the view stays at its
+                    // best block.
+                    if (!dgb::coin::connect_and_flush(
+                            *dgb_utxo_ptr, block, height, dgb_txid, block_id,
+                            [&dgb_utxo_db](uint32_t h, const core::coin::BlockUndo& undo) {
+                                return dgb_utxo_db->put_block_undo(h, undo);
+                            })) {
+                        LOG_WARNING << "[EMB-DGB] full_block UTXO undo write or flush FAILED h="
+                                    << height << ": the connect is dropped, the view stays at best_h="
+                                    << dgb_utxo_ptr->get_best_height()
+                                    << " -- view held, fee-proof lane fail-closed.";
+                        return;
+                    }
                     dgb_utxo_ptr->prune_undo(height, core::coin::DGB_MIN_BLOCKS_TO_KEEP);
 
                     // Post-tip mempool maintenance (mirror BTC/LTC): drop mined
@@ -1330,6 +1351,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                     mempool.remove_for_block(block);
                     mempool.recompute_unknown_fees(dgb_utxo_ptr);
                     mempool.revalidate_inputs(dgb_utxo_ptr);
+                    // The view is at this block now: a body for the next one
+                    // (built on the publisher's thread).
+                    if (mempool_body_pub)
+                        mempool_body_pub->request();
                 } catch (const std::exception& e) {
                     LOG_WARNING << "[EMB-DGB] full_block UTXO connect failed h="
                                 << height << ": " << e.what()
@@ -1666,6 +1691,37 @@ int run_node(const core::CoinParams& params, bool testnet,
     // uses the "dgbrt" bech32 HRP). Pass it through so a legitimate --regtest
     // payout address is accepted rather than rejected as Foreign.
     work_source->set_regtest(regtest);
+    // The job body from the embedded mempool (--embedded-serve-mempool-body,
+    // S2; default OFF). Armed only with the UTXO view open: the selector
+    // prices every tx against it, and a template takes the body only while
+    // the view's best block is the template's prevhash and its height the
+    // template's less one. The body is built on the publisher's own thread
+    // (MempoolBodyPublisher), never on the io thread, for the header tip read
+    // here on the io thread: every 15 s (mempool_body_timer) and on each block
+    // the view connects (the full_block handler above). Witness txs are allowed: segwit is active on
+    // DigiByte mainnet; a job whose coinbase carries no witness commitment
+    // keeps only the txs before the first witness one (fitting_prefix). The
+    // announce quorum (a tx announced by at least 2 peers in distinct
+    // netgroups) is not wired yet: its hook refuses every tx, no tx is
+    // served with serve armed, and each build logs how many it refused.
+    const bool serve_mempool_body = tx_serve_posture.arm_serve_mempool_body && dgb_utxo_ptr != nullptr;
+    if (serve_mempool_body_on && !serve_mempool_body_off && !serve_mempool_body)
+        std::cout << "[DGB] --embedded-serve-mempool-body stays OFF: it needs the fee-proof lane (UTXO view),"
+                     " which is off; jobs carry no mempool body" << std::endl;
+    work_source->set_serve_mempool_txs(serve_mempool_body);
+    if (serve_mempool_body) {
+        work_source->set_view_tip_fn([dgb_utxo_ptr]() { return dgb_utxo_ptr->get_best(); });
+        work_source->set_mempool_coin_lookup(dgb::coin::view_coin_lookup(*dgb_utxo_ptr));
+        work_source->set_mempool_allow_witness(!testnet && !regtest);
+        work_source->set_mempool_tx_eligible(dgb::coin::announce_quorum_unwired());
+        mempool_body_pub = std::make_shared<dgb::stratum::MempoolBodyPublisher>(work_source);
+        mempool_body_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+        mempool_body_timer->start(dgb::stratum::DGBWorkSource::kMempoolBodyRefreshSec,
+                                  [pub = mempool_body_pub]() { pub->request(); });
+        std::cout << "[DGB] job mempool body ARMED (--embedded-serve-mempool-body): built every "
+                  << dgb::stratum::DGBWorkSource::kMempoolBodyRefreshSec
+                  << " s and on each view connect; announce quorum not wired: every tx refused" << std::endl;
+    }
     // The best share stratum jobs build on (wire_best_share below).
     auto stratum_best_share = std::make_shared<dgb::BestShareCell>();
     // #961 cross-lane (B4): publish DGB's REGISTRY-SOURCED own-coin payout-address
@@ -3173,6 +3229,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
+    if (mempool_body_timer) mempool_body_timer->stop();
+    if (mempool_body_pub) mempool_body_pub->stop();   // it builds from the work source, mempool and UTXO view
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);
     stratum_server.reset();
@@ -3257,6 +3315,8 @@ int main(int argc, char** argv)
     bool coin_p2p_discover = false;         // --coin-p2p-discover: DGB-isolated scored/diverse coin-network peer discovery (network-standalone arm; independent of local digibyted)
     bool serve_mempool_txs = false;         // --embedded-serve-mempool-txs: arm the embedded UTXO fee-proof lane (S1)
     bool serve_mempool_txs_off = false;     // --embedded-serve-mempool-txs=false: explicit opt-out
+    bool serve_mempool_body_on = false;     // --embedded-serve-mempool-body: stratum jobs carry the mempool body (S2)
+    bool serve_mempool_body_off = false;    // --embedded-serve-mempool-body=false: keeps it off
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
     // P2P) peer(s) to pin. Seeds m_bootstrap_addrs before the Node ctor reads it
     // (contabo DGB revival FIX). e.g. --sharechain-addnode 92.53.224.27:5024
@@ -3424,6 +3484,15 @@ int main(int argc, char** argv)
             serve_mempool_txs = true;
         else if (std::strcmp(argv[i], "--embedded-serve-mempool-txs=false") == 0)
             serve_mempool_txs_off = true;
+        // --embedded-serve-mempool-body[=true|false]: stratum jobs carry the
+        // fee-proven mempool body (S2). Bare flag or =true arms it; =false
+        // keeps it off. Off when not given. Needs the S1 lane above.
+        else if (std::strcmp(argv[i], "--embedded-serve-mempool-body") == 0)
+            serve_mempool_body_on = true;
+        else if (std::strcmp(argv[i], "--embedded-serve-mempool-body=true") == 0)
+            serve_mempool_body_on = true;
+        else if (std::strcmp(argv[i], "--embedded-serve-mempool-body=false") == 0)
+            serve_mempool_body_off = true;
         // --stratum-http[=true|false|auto]: the web API on the stratum port too
         // (core/stratum_http.hpp).
         else if (std::strcmp(argv[i], "--stratum-http") == 0
@@ -3549,6 +3618,17 @@ int main(int argc, char** argv)
                 case cs::TriBool::Unset: break;
             }
         }
+        // embedded.serve_mempool_body (S2, the mempool body in stratum jobs):
+        // the same as --embedded-serve-mempool-body. CLI (L2) wins over the
+        // file (L1): consult the file only when neither CLI spelling was given.
+        if (!serve_mempool_body_on && !serve_mempool_body_off
+                && rc.file_set("embedded.serve_mempool_body")) {
+            switch (rc.get_tri("embedded.serve_mempool_body")) {
+                case cs::TriBool::True:  serve_mempool_body_on  = true; break;
+                case cs::TriBool::False: serve_mempool_body_off = true; break;
+                case cs::TriBool::Unset: break;
+            }
+        }
     }
 
     const core::CoinParams params = dgb::make_coin_params(/*testnet=*/false);
@@ -3581,6 +3661,7 @@ int main(int argc, char** argv)
                         merged_chain_specs, doge_p2p_address, doge_p2p_port,
                         embedded_doge,
                         serve_mempool_txs, serve_mempool_txs_off,
+                        serve_mempool_body_on, serve_mempool_body_off,
                         sharechain_addnodes,
                         coind_p2p_port,
                         node_owner_merged_address,

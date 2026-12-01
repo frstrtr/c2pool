@@ -17,10 +17,14 @@
 #include "node_interface.hpp"
 #include "compact_blocks.hpp"
 #include "mempool.hpp"
+#include "tx_request_tracker.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <string>
 
 #include <boost/asio.hpp>
 
@@ -106,6 +110,14 @@ private:
     uint256   m_sent_cmpct_hash;
     // External mempool for compact block tx matching
     Mempool* m_mempool{nullptr};
+    // The txs asked of this connection by getdata: a `tx` message is taken
+    // only as the answer to one of them (cleared on every connect and
+    // disconnect).
+    TxRequestTracker m_tx_requests;
+    uint64_t m_unsolicited_tx_dropped{0};   // `tx` messages no request of ours asked for
+    uint64_t m_tx_requests_refused{0};      // tx invs not requested: kMaxTracked pending
+    // The address of the peer whose message is being handled (handle()).
+    NetService m_msg_from;
 
     // Callbacks for broadcaster integration
     using AddrCallback = std::function<void(const std::vector<NetService>&)>;
@@ -151,6 +163,7 @@ public:
     {
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_tx_requests.clear();
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
 
         // Require version/verack progress soon after connect.
@@ -188,6 +201,7 @@ public:
         stop_timeout_timer();
         m_handshake_complete = false;
         m_peer.reset();
+        m_tx_requests.clear();
     }
 
     /// Send a getheaders request to the connected peer.
@@ -237,6 +251,7 @@ public:
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_tx_requests.clear();
     }
 
     void error(const boost::system::error_code& ec, const NetService& service, const std::source_location where = std::source_location::current()) override
@@ -247,6 +262,7 @@ public:
     void handle(std::unique_ptr<RawMessage> rmsg, const NetService& service) override
     {
         on_activity();
+        m_msg_from = service;
 
         p2p::Handler::result_t result;
         try 
@@ -407,6 +423,15 @@ public:
 
     /// Set mempool reference for compact block reconstruction.
     void set_mempool(Mempool* mp) { m_mempool = mp; }
+
+    /// `tx` messages dropped since start: no getdata of ours on the
+    /// connection asked for them.
+    uint64_t unsolicited_tx_dropped() const { return m_unsolicited_tx_dropped; }
+    /// Txs requested of this connection and not yet received.
+    std::size_t tx_requests_pending() const { return m_tx_requests.size(); }
+    /// Tx invs not requested since start: TxRequestTracker::kMaxTracked
+    /// requests were pending.
+    uint64_t tx_requests_refused() const { return m_tx_requests_refused; }
 
     /// Enable BIP 35 mempool request after handshake.
     /// Call after UTXO is initialized so incoming txs can have fees computed.
@@ -628,6 +653,18 @@ private:
     ADD_P2P_HANDLER(inv)
     {
         std::vector<inventory_type> vinv;
+        // Each tx requested is noted against this connection (its `tx`
+        // answer is taken only then); none when no getdata can go out.
+        const auto now = std::chrono::steady_clock::now();
+        const auto request_tx = [&](const uint256& hash) {
+            if (!m_peer)
+                return false;
+            if (!m_tx_requests.note(hash, now)) {
+                ++m_tx_requests_refused;
+                return false;
+            }
+            return true;
+        };
 
         for (auto& inv : msg->m_invs)
         {
@@ -636,7 +673,8 @@ private:
             // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
             // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
             if (inv.m_type == inventory_type::wtx) {
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (request_tx(inv.m_hash))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 continue;
             }
 
@@ -647,7 +685,8 @@ private:
                 // transactions arrive with their witness data intact.
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (request_tx(inv.m_hash))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
@@ -670,7 +709,7 @@ private:
             }
         }
 
-        if (!vinv.empty())
+        if (!vinv.empty() && m_peer)
         {
             auto msg_getdata = message_getdata::make_raw(vinv);
             m_peer->write(msg_getdata);
@@ -679,7 +718,24 @@ private:
 
     ADD_P2P_HANDLER(tx)
     {
-        m_coin->new_tx.happened(Transaction(msg->m_tx));
+        // Taken only as the answer to a getdata of ours on this connection
+        // (by its txid, or its wtxid for MSG_WTX); any other `tx` is dropped
+        // and counted. new_tx carries the sending peer's key (its address).
+        const uint256 txid = compute_txid(msg->m_tx);
+        uint256 wtxid = txid;
+        if (msg->m_tx.HasWitness()) {
+            auto packed = pack(TX_WITH_WITNESS(msg->m_tx));
+            wtxid = Hash(packed.get_span());
+        }
+        if (!m_tx_requests.take(txid, wtxid, std::chrono::steady_clock::now())) {
+            ++m_unsolicited_tx_dropped;
+            if (m_unsolicited_tx_dropped == 1 || m_unsolicited_tx_dropped % 1000 == 0)
+                LOG_WARNING << "[" << m_chain_label << "] tx " << txid.GetHex().substr(0, 16) << "... from "
+                            << m_msg_from.to_string() << " was not requested: dropped ("
+                            << m_unsolicited_tx_dropped << " dropped since start)";
+            return;
+        }
+        m_coin->new_tx.happened(Transaction(msg->m_tx), m_msg_from.to_string());
     }
 
     ADD_P2P_HANDLER(block)

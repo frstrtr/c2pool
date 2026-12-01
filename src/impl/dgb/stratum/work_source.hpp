@@ -28,7 +28,9 @@
 //   - `work_generation_`, `share_bits_`, `share_max_bits_` are atomics
 //   - `workers_` is guarded by `workers_mutex_`
 //   - the template cache is guarded by `template_mutex_`
-//   - `chain_` and `mempool_` have their own internal locking
+//   - `mempool_` has its own internal locking; `chain_` has none and is read
+//     on the io thread only (the mempool body's build gets its block from
+//     mempool_body_tip, read there)
 //
 // What's deliberately MVP-incomplete in this commit (Stage 4a skeleton —
 // mirrors btc::stratum::BTCWorkSource's own 4a landing @541c735f):
@@ -45,6 +47,7 @@
 #include <core/uint256.hpp>
 #include <core/pow.hpp>       // core::SubsidyFunc — embedded coinbasevalue SSOT feed
 #include <impl/dgb/coin/job_tx_set.hpp>
+#include <impl/dgb/coin/mempool_body.hpp>         // MempoolCoinLookup, MempoolTxEligibleFn
 #include <impl/dgb/coin/connection_coinbase.hpp>  // ConnCoinbasePplnsInputs (PPLNS->coinbase SSOT)
 
 #include <atomic>
@@ -464,8 +467,83 @@ public:
         uint32_t height = 0;
         uint32_t bits = 0;
         uint64_t coinbase_value = 0;
+        /// The published mempool body for this block (prevhash and height):
+        /// its candidates the announce quorum refused; 0 when none is.
+        uint64_t quorum_refused = 0;
     };
     std::optional<TemplateSummary> last_template_summary() const;
+
+    // ── The job body from the embedded mempool (serve_mempool_txs) ──────
+    // A body is selected (coin::select_mempool_body) by build_mempool_body
+    // on the publisher's thread (MempoolBodyPublisher), never on the stratum
+    // io thread, for the block mempool_body_tip read on the io thread (the
+    // header chain is read there only), and published immutable, keyed by
+    // that block (the header chain's tip and the height after it) and the
+    // UTXO view's best block it was priced against. A template whose header no fresh, agreeing
+    // digibyted template serves takes it when serve is on, the published body
+    // is for the template's prevhash and height, the view is at that prevhash
+    // (its best block, and its height one below the template's), and every
+    // transaction carries its fee; else no transactions (the subsidy alone).
+
+    /// The UTXO view's best block and its height (UTXOViewCache::get_best).
+    using ViewTipFn = std::function<std::pair<uint256, uint32_t>()>;
+    /// Serve the mempool body in jobs; default off (no body is built).
+    void set_serve_mempool_txs(bool on) { serve_mempool_txs_.store(on); }
+    bool serve_mempool_txs() const { return serve_mempool_txs_.load(); }
+    /// The view-at-tip seam (main_dgb: the UTXO view's get_best); unset: no
+    /// body.
+    void set_view_tip_fn(ViewTipFn fn);
+    /// The coins the body's inputs spend (main_dgb: view_coin_lookup over the
+    /// UTXO view); unset: no body.
+    void set_mempool_coin_lookup(dgb::coin::MempoolCoinLookup fn);
+    /// Check (e2) of the selector, the announce quorum, asked the wtxid of
+    /// the pool's copy of each tx. Unset or empty: every tx is refused
+    /// ("not-quorum").
+    void set_mempool_tx_eligible(dgb::coin::MempoolTxEligibleFn fn);
+    /// Witness transactions may enter the body (segwit active); default
+    /// false. A job whose coinbase carries no witness commitment keeps only
+    /// the transactions before the first witness one (fitting_prefix).
+    void set_mempool_allow_witness(bool on) { mempool_allow_witness_.store(on); }
+    /// main_dgb asks MempoolBodyPublisher for a body this often (seconds),
+    /// and on each block the UTXO view connects.
+    static constexpr int64_t kMempoolBodyRefreshSec = 15;
+
+    /// The block a mempool body is built for: the header chain's tip, the
+    /// height after it, and the tip's median time past (the lock-time cutoff).
+    struct MempoolBodyTip {
+        std::string prev;      // lowercase display hex
+        uint32_t    height = 0;
+        int64_t     mtp = 0;
+    };
+    /// Read on the header chain's thread (the io thread); none without a tip.
+    std::optional<MempoolBodyTip> mempool_body_tip() const;
+
+    /// A published mempool body.
+    struct MempoolBodyView {
+        std::string prev;      // the header chain tip it extends (lowercase display hex)
+        uint32_t    height = 0;   // the block's height (that tip's + 1)
+        uint256     view_best;    // the UTXO view's best block it was priced against
+        std::shared_ptr<const dgb::coin::TemplateBody> body;   // block order; never null
+        nlohmann::json transactions = nlohmann::json::array();  // the body as GBT transactions[]
+        uint64_t    total_fees = 0;      // Σ JobTx.fee over the body
+        uint64_t    quorum_refused = 0;  // candidates refused "not-quorum"
+        std::size_t excluded = 0;        // pool entries left out, any reason
+        std::string reason;    // empty: selected; "view-not-at-tip": no selection
+    };
+    /// Select a body for `tip` on the CALLING thread and publish it
+    /// (publish_mempool_body); it reads no header chain. Nothing when serve
+    /// is off or a seam is unset. True when the work generation moved.
+    bool build_mempool_body(const MempoolBodyTip& tip);
+    /// The published body (none before the first build).
+    std::shared_ptr<const MempoolBodyView> published_mempool_body() const;
+    /// Counts since start.
+    struct MempoolBodyCounters {
+        uint64_t builds = 0;             // build_mempool_body selections run
+        uint64_t published = 0;          // published bodies that moved the work
+        uint64_t view_not_at_tip = 0;    // builds and templates with the view not at the tip
+        uint64_t fees_unknown = 0;       // templates whose body held a tx without a fee
+    };
+    MempoolBodyCounters mempool_body_counters() const;
 
     /// Dispatch one share-difficulty submission to the bound mint callback.
     /// The stage-4d mining_submit classify branch calls this on the
@@ -644,6 +722,32 @@ private:
     TemplateView current_template(bool with_tx_json) const;
     /// Parse `tip.transactions` into `tip.parsed` unless already done.
     static void attach_parsed(GbtTip& tip);
+    /// The published mempool body when the template for (`prev`, `height`)
+    /// may take it (see build_mempool_body); none otherwise. `matched`: the
+    /// published body is for that block (whether or not it is served).
+    std::shared_ptr<const MempoolBodyView> mempool_body_for(
+        const std::string& prev, uint32_t height,
+        std::shared_ptr<const MempoolBodyView>* matched) const;
+    /// Publish `v` as the mempool body (build_mempool_body's last step). A
+    /// null body is published as an empty one. True, and the work generation
+    /// moves, when a template for `v`'s block takes other transactions or
+    /// fees from it than from the body published before (a body for another
+    /// block, or one with no transactions, gives none).
+    bool publish_mempool_body(MempoolBodyView v);
+    /// The tests' way to publish a body of their own (mempool_job_body_test).
+    friend struct MempoolBodyTestAccess;
+    std::atomic<bool>                       serve_mempool_txs_{false};
+    std::atomic<bool>                       mempool_allow_witness_{false};
+    mutable std::mutex                      mempool_body_mutex_;
+    ViewTipFn                               view_tip_fn_;             // under mempool_body_mutex_
+    dgb::coin::MempoolCoinLookup            mempool_coin_lookup_;     // under mempool_body_mutex_
+    dgb::coin::MempoolTxEligibleFn          mempool_tx_eligible_;     // under mempool_body_mutex_; empty: refuse
+    std::shared_ptr<const MempoolBodyView>  published_mempool_body_;  // under mempool_body_mutex_
+    std::mutex                              mempool_build_mutex_;     // one build at a time
+    std::atomic<uint64_t>                   mb_builds_{0};
+    std::atomic<uint64_t>                   mb_published_{0};
+    mutable std::atomic<uint64_t>           mb_view_not_at_tip_{0};
+    mutable std::atomic<uint64_t>           mb_fees_unknown_{0};
     int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_ (kGbtTxRefreshSec)
     core::stratum::CoinbaseResult build_coinbase(
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
