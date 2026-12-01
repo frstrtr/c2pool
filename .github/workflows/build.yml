@@ -6,6 +6,13 @@ on:
     tags: ['v*']
   pull_request:
     branches: [master, btc-embedded, dash-spv-embedded, dgb/**]
+  # Merge queue: GitHub builds master + the queued PRs on a temporary
+  # gh-readonly-queue/master/* ref before it merges them. Only the Linux x86_64
+  # leg and the cheap required checks run there; every other job is skipped on
+  # merge_group (a skipped job reports success, so a required context that is
+  # skipped there never blocks the queue). The pull_request run is unchanged.
+  merge_group:
+    types: [checks_requested]
 
 # Concurrency: a newer run on the same ref cancels the stale in-progress
 # one, cutting concurrent load on the shared self-hosted pool (the OOM/
@@ -42,6 +49,7 @@ jobs:
   # ------------------------------------------------------------------------
   changes:
     name: PR path filter
+    if: github.event_name != 'merge_group'
     # GitHub-hosted for every event: a source scan with no build, no LAN data
     # and no self-hosted tool. It is a required context and the needs: of
     # linux-asan, web-static and qt-webengine, so it must not queue behind
@@ -828,7 +836,7 @@ jobs:
     name: Linux x86_64 (AsAN+UBSan)
     needs: changes   # v37 path filter for the #1905 safety pin, see "Run tests under sanitizers"
     # dash bring-up slices may opt out of sanitizers via dash-skip-sanitizers; KEEP for consensus/payout slices (default = on)
-    if: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers')) }}
+    if: ${{ github.event_name != 'merge_group' && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers'))) }}
     # RUNS ON c2pool-heavy — and CodeQL analyze deliberately does NOT.
     # This job and CodeQL analyze are the ONLY two holders of the per-host
     # reap-guard flock (#1105), so they must sit on DIFFERENT hosts or they
@@ -1115,7 +1123,11 @@ jobs:
         # to typeinfo for leveldb::DB" link errors. All other UBSan checks
         # remain on.
         run: |
-          cmake -S . -B build_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1264,7 +1276,7 @@ jobs:
                     v37_xmr_follow_only_kat v37_xmr_mainnet_refusal_kat \
                     xmr_native_anchor_gate4_kat \
                     xmr_native_snapshot_resume_kat \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
                  # xmr_provenance_gate: previously omitted here because
                  # -fsanitize=undefined rejected its constexpr pointer comparison
                  # (kManifest[i].upstream == &kP2pool). Fixed by replacing the
@@ -1346,6 +1358,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-bch:
     name: COIN_BCH Linux x86_64
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -1506,6 +1519,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-bch-asan:
     name: COIN_BCH Linux x86_64 (AsAN+UBSan)
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
     continue-on-error: true
     steps:
@@ -1596,7 +1610,11 @@ jobs:
 
       - name: Configure (Release + AsAN + UBSan, -DCOIN_BCH=ON)
         run: |
-          cmake -S . -B build_bch_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_bch_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1685,7 +1703,7 @@ jobs:
                     bch_g2_block_assembly_roundtrip_test \
                     bch_dashboard_pplns_current_test \
                     bch_coin_peer_manager_kat_test \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
 
       - name: Run BCH tests under sanitizers
         working-directory: build_bch_asan
@@ -1717,7 +1735,7 @@ jobs:
   web-static:
     name: Web-static verify
     needs: changes
-    if: ${{ needs.changes.outputs.web == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'merge_group' && (needs.changes.outputs.web == 'true' || github.event_name != 'pull_request') }}
     # GitHub-hosted for every event: Node typecheck/build/unit tests and the
     # headless-Chrome pixel diff of two render paths against a local mock
     # server. No C++ build, no Conan, no LAN data. The github-hosted branches
@@ -1984,7 +2002,7 @@ jobs:
   qt-webengine:
     name: Qt WebEngine leak gate
     needs: changes
-    if: ${{ needs.changes.outputs.qt == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'merge_group' && (needs.changes.outputs.qt == 'true' || github.event_name != 'pull_request') }}
     # Pinned to draft-release (persistent 145/198/905 pool: NOPASSWD sudo +
     # Qt6/xvfb). Excludes transient c2pool-heavy hosts (oplex7020) that lack
     # Qt6 and NOPASSWD sudo. #1122 routing fix.
@@ -2093,7 +2111,7 @@ jobs:
     # needs: changes only to report the wincore decision; !cancelled() keeps
     # this job running even if the path filter itself fails.
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' }}
     steps:
       - name: Report platform coverage
         run: |
@@ -2128,7 +2146,7 @@ jobs:
     # architecture sweep — macOS arm64 + x86_64 + universal, and Windows — still
     # runs in release.yml at tag time, so this DEFERS detection rather than
     # losing it. See the ci-platform-coverage job for the visible statement.
-    if: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && !(github.event_name == 'pull_request' && vars.PR_LINUX_ONLY == 'true') }}
+    if: ${{ github.event_name != 'merge_group' && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && !(github.event_name == 'pull_request' && vars.PR_LINUX_ONLY == 'true')) }}
     # Both legs on the Apple Silicon build host. The Intel build runner
     # (c2pool-mac-intel) is retired; nothing targets its labels any more, and
     # the old MAC_INTEL_OFFLINE / MAC_INTEL_PAUSED repo variables are no longer
@@ -2251,7 +2269,7 @@ jobs:
     # building Windows even if the path-filter job fails; on a PR a failed
     # filter leaves wincore empty, which falls back to the old skip.
     needs: changes
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true') }}
+    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true')) }}
     # Internal PRs / pushes -> self-hosted c2pool-windows-217 (VM217): toolchain
     # probe run 28679257030 green (Python 3.12, Conan 2, CMake, Git, MSVC/VS 2022
     # C++ build tools all provisioned). Fork PRs fall back to GitHub-hosted
@@ -2445,6 +2463,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-dgb-auxdoge:
     name: COIN_DGB +AUX_DOGE Linux x86_64
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -2583,6 +2602,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   linux-dash-bls:
     name: DASH + real BLS (Linux x86_64)
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6

@@ -60,6 +60,9 @@ if(BUILD_TESTING)
     # Header rules on the anchored root + the stored-chain check (store kept
     # only when it is this chain's; otherwise moved aside as .bad-<time>).
     target_sources(bch_asert_kat_test PRIVATE header_store_kat_test.cpp)
+    # Header target range, per-header work and stored-chain re-verification
+    # (genesis-rooted mainnet and regtest params).
+    target_sources(bch_asert_kat_test PRIVATE header_work_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.

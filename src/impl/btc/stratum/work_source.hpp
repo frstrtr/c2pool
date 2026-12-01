@@ -310,6 +310,9 @@ public:
     /// (new_headers fires) or when sharechain tip moves. Triggers stratum
     /// sessions to re-push work on their next heartbeat.
     void bump_work_generation() { work_generation_.fetch_add(1, std::memory_order_relaxed); }
+    /// Jobs refused because their block would pass the weight or sigop limit
+    /// even on a template sized for their coinbase (/local_stats).
+    uint64_t jobs_refused_oversize() const { return jobs_refused_oversize_.load(std::memory_order_relaxed); }
 
     /// Set the current share-target bits (compact-target encoding).
     /// `max_bits` is the easiest the share target can be. Both atomically
@@ -509,6 +512,35 @@ private:
     mutable std::shared_ptr<const btc::coin::rpc::WorkData> template_cache_;
     mutable uint64_t template_cache_gen_{~0ull};
     mutable uint64_t template_cache_epoch_{~0ull};
+    // The coinbase's room in the block. The template leaves the selected
+    // transactions MAX_BLOCK_WEIGHT / MAX_BLOCK_SIGOPS_COST less the largest
+    // coinbase built in this work generation or the one before (its weight
+    // and legacy sigops, plus a margin; at least
+    // TemplateBuilder::COINBASE_RESERVE / Core's 400), and each job checks
+    // that its own block fits (build_connection_coinbase): a coinbase larger
+    // than the mark raises it and the job is built again on a template with
+    // the room; one that still does not fit gets no job (counted:
+    // jobs_refused_oversize). The marks move on with the work generation, so
+    // after the payout set shrinks the room shrinks within two generations.
+    // The reserves are part of the cache key.
+    static constexpr uint32_t kCoinbaseWeightMargin = 400;   // WU
+    static constexpr uint32_t kCoinbaseSigopMargin  = 4;     // legacy sigops
+    mutable std::atomic<uint32_t> coinbase_weight_mark_{0};    // this generation
+    mutable std::atomic<uint32_t> coinbase_sigops_mark_{0};
+    mutable std::atomic<uint32_t> coinbase_weight_prev_{0};    // the generation before
+    mutable std::atomic<uint32_t> coinbase_sigops_prev_{0};
+    mutable uint64_t              coinbase_mark_gen_{0};        // under template_mutex_
+    mutable std::atomic<uint64_t> jobs_refused_oversize_{0};
+    mutable uint32_t template_cache_reserve_w_{0};
+    mutable int64_t  template_cache_reserve_s_{0};
+    uint32_t coinbase_weight_reserve() const;
+    int64_t  coinbase_sigop_reserve() const;
+    core::stratum::CoinbaseResult build_connection_coinbase_once(
+        const uint256& prev_share_hash,
+        const std::string& extranonce1_hex,
+        const std::vector<unsigned char>& payout_script,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        bool& fits) const;
     // Build-or-reuse the cached template under template_mutex_.
     std::shared_ptr<const btc::coin::rpc::WorkData> cached_template() const;
 
