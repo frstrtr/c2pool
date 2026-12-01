@@ -279,6 +279,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # difficulty, the rate history fed sample by sample). One KAT covers every
     # coin: the ledger, the history and the endpoints are core. Same
     # fold-into-core_test reasoning as every TU here.
+    # package_limits_test.cpp: core/coin/package_limits.hpp, Core's mempool
+    # package limits over a toy pool in any arrival order (BIP110's admission
+    # KAT set), the walk bound under a pool's resource limits, NO_LIMITS.
+    # Same folding.
     # stratum_refusal_log_test.cpp: the rate limit on the stratum server's
     # "connection refused" WARN lines (core/stratum_refusal_log.hpp, header
     # only): first refusal at once, then one summary per window. Same folding.
@@ -362,6 +366,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         netaddress_resolution_test.cpp
         p2p_message_stats_test.cpp
         pack_test.cpp
+        package_limits_test.cpp
         packet_test.cpp
         payout_manager_rules_test.cpp
         pool_luck_test.cpp

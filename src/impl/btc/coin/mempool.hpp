@@ -19,6 +19,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/package_limits.hpp>
 
 #include <algorithm>
 #include <array>
@@ -83,18 +84,19 @@ struct MempoolEntry {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Bitcoin Core policy/policy.h: a mempool tx's in-pool package limits, the tx
-/// itself included (DEFAULT_ANCESTOR_LIMIT, DEFAULT_ANCESTOR_SIZE_LIMIT_KVB,
-/// DEFAULT_DESCENDANT_LIMIT, DEFAULT_DESCENDANT_SIZE_LIMIT_KVB); sizes in
-/// vbytes (ceil(weight / 4)). They also bound the template selection's
-/// fixed-point passes (get_sorted_txs_with_fees) by the chain depth.
-inline constexpr uint32_t kMaxAncestorCount   = 25;
-inline constexpr uint64_t kMaxAncestorVsize   = 101'000;
-inline constexpr uint32_t kMaxDescendantCount = 25;
-inline constexpr uint64_t kMaxDescendantVsize = 101'000;
+/// itself included (core/coin/package_limits.hpp CORE_LIMITS; sizes in vbytes,
+/// ceil(weight / 4)). They also bound the template selection's fixed-point
+/// passes (get_sorted_txs_with_fees) by the chain depth.
+inline constexpr const core::coin::package_limits::Limits& kPackageLimits =
+    core::coin::package_limits::CORE_LIMITS;
+inline constexpr uint32_t kMaxAncestorCount   = static_cast<uint32_t>(kPackageLimits.ancestor_count);
+inline constexpr uint64_t kMaxAncestorVsize   = kPackageLimits.ancestor_vsize;
+inline constexpr uint32_t kMaxDescendantCount = static_cast<uint32_t>(kPackageLimits.descendant_count);
+inline constexpr uint64_t kMaxDescendantVsize = kPackageLimits.descendant_vsize;
 /// Core's CPFP carve-out (policy.h EXTRA_DESCENDANT_TX_SIZE_LIMIT): a tx of at
 /// most this many vbytes with exactly one in-pool ancestor may take that
 /// ancestor one descendant (and this many vbytes) past the limits.
-inline constexpr uint64_t kExtraDescendantTxVsize = 10'000;
+inline constexpr uint64_t kExtraDescendantTxVsize = kPackageLimits.carve_out_vsize;
 
 /// Compute txid = SHA256d of legacy (non-witness) serialization.
 inline uint256 compute_txid(const MutableTransaction& tx) {
@@ -195,62 +197,41 @@ public:
         entry.time_added  = std::time(nullptr);
         price_sigops_locked(entry, utxo ? utxo : m_utxo.load());
 
-        // Core's package limits (policy.h), exact in any arrival order: X's own
-        // ancestry and descendants (itself included) within kMaxAncestorCount /
-        // kMaxAncestorVsize and kMaxDescendantCount / kMaxDescendantVsize; every
-        // ancestor's descendants with X and X's descendants within the
-        // descendant limits; and every in-pool descendant's ancestry with X and
-        // X's ancestors within the ancestor limits (a tx can arrive after its
-        // children, whose parents were missing then).
-        std::set<uint256> ancestors, descendants;
-        auto vsize_of = [&](const std::set<uint256>& set) {
-            uint64_t v = 0;
-            for (const auto& h : set)
-                v += m_pool.at(h).vsize();
-            return v;
-        };
-        auto refuse = [&](bool chain, const uint256& at, size_t count, uint64_t vsize) {
-            (chain ? m_refused_too_long_chain : m_refused_too_long_descendants)
+        // Core's package limits (policy.h), exact in any arrival order
+        // (core/coin/package_limits.hpp: X's own ancestry and descendants, every
+        // ancestor's descendants and every descendant's ancestry with X, the
+        // CPFP carve-out). A tx can arrive after its children, whose parents
+        // were missing then: they are its in-pool descendants.
+        namespace pl = core::coin::package_limits;
+        pl::Walk<uint256> ancestors, descendants;
+        ancestors.over = !collect_ancestors_locked(tx, ancestors.keys, kPackageLimits.ancestor_count - 1);
+        collect_descendants_locked(txid, descendants.keys, kPackageLimits.descendant_count);
+        descendants.over = descendants.keys.size() > kPackageLimits.descendant_count;
+        const auto verdict = pl::check(
+            txid, entry.vsize(), ancestors, descendants,
+            [&](const uint256& a, size_t limit) {
+                pl::Walk<uint256> w;
+                collect_descendants_locked(a, w.keys, limit);
+                w.over = w.keys.size() > limit;
+                return w;
+            },
+            [&](const uint256& d, size_t limit) {
+                pl::Walk<uint256> w;
+                w.over = !collect_ancestors_locked(m_pool.at(d).tx, w.keys, limit);
+                return w;
+            },
+            [&](const uint256& k) { return m_pool.at(k).vsize(); });
+        if (verdict.reject) {
+            (verdict.chain() ? m_refused_too_long_chain : m_refused_too_long_descendants)
                 .fetch_add(1, std::memory_order_relaxed);
             // Counted; logged at debug (a relayed chain past the limits
             // refuses many links, and a walk stopped past the count has no
             // vsize: logged as 0).
             LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT "
-                            << (chain ? "too-long-mempool-chain" : "too-long-mempool-descendants")
-                            << " txid=" << txid.GetHex().substr(0, 16) << " at=" << at.GetHex().substr(0, 16)
-                            << " count=" << count << " vsize=" << vsize;
+                            << (verdict.chain() ? "too-long-mempool-chain" : "too-long-mempool-descendants")
+                            << " txid=" << txid.GetHex().substr(0, 16) << " at=" << verdict.at.GetHex().substr(0, 16)
+                            << " count=" << verdict.count << " vsize=" << verdict.vsize;
             return false;
-        };
-        const uint64_t vx = entry.vsize();
-        if (!collect_ancestors_locked(tx, ancestors, kMaxAncestorCount - 1))
-            return refuse(true, txid, ancestors.size() + 1, 0);
-        const uint64_t ancestors_vsize = vsize_of(ancestors);
-        if (ancestors.size() + 1 > kMaxAncestorCount || ancestors_vsize + vx > kMaxAncestorVsize)
-            return refuse(true, txid, ancestors.size() + 1, ancestors_vsize + vx);
-        collect_descendants_locked(txid, descendants, kMaxDescendantCount);
-        const uint64_t descendants_vsize = vsize_of(descendants);
-        if (descendants.size() + 1 > kMaxDescendantCount || descendants_vsize + vx > kMaxDescendantVsize)
-            return refuse(false, txid, descendants.size() + 1, descendants_vsize + vx);
-        // The CPFP carve-out: one in-pool ancestor, no in-pool descendants and
-        // a small tx may take that ancestor one descendant past the limits.
-        const bool carve_out = ancestors.size() == 1 && descendants.empty() && vx <= kExtraDescendantTxVsize;
-        const size_t desc_limit = kMaxDescendantCount + (carve_out ? 1 : 0);
-        const uint64_t desc_vsize_limit = kMaxDescendantVsize + (carve_out ? kExtraDescendantTxVsize : 0);
-        for (const auto& a : ancestors) {
-            std::set<uint256> after;
-            collect_descendants_locked(a, after, desc_limit);
-            after.insert(descendants.begin(), descendants.end());
-            const uint64_t v = vsize_of(after) + vx + m_pool.at(a).vsize();
-            if (after.size() + 2 > desc_limit || v > desc_vsize_limit)   // + X + a itself
-                return refuse(false, a, after.size() + 2, v);
-        }
-        for (const auto& d : descendants) {
-            std::set<uint256> after;
-            collect_ancestors_locked(m_pool.at(d).tx, after, kMaxAncestorCount);
-            after.insert(ancestors.begin(), ancestors.end());
-            const uint64_t v = vsize_of(after) + vx + m_pool.at(d).vsize();
-            if (after.size() + 2 > kMaxAncestorCount || v > kMaxAncestorVsize)   // + X + d itself
-                return refuse(true, d, after.size() + 2, v);
         }
 
         // Compute fee from UTXO + mempool parent lookups
@@ -277,9 +258,9 @@ public:
         // Its package and every package it joins (after its inputs are in
         // the spent-output index, through which its ancestors find it).
         recompute_package_locked(txid);
-        for (const auto& a : ancestors)
+        for (const auto& a : ancestors.keys)
             recompute_package_locked(a);
-        for (const auto& d : descendants)
+        for (const auto& d : descendants.keys)
             recompute_package_locked(d);
 
         // Add to feerate index if fee is known
