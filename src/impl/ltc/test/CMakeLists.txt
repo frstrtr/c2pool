@@ -225,6 +225,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # payout address (never raw pubkey-hash hex), the share's own hash (never
     # the winner's parent). Field share of LTC 3211872. Same folding rule.
     #
+    # supersede_hint_equivalence_test.cpp (X1 A2): compute_supersede_hint with
+    # its cheap filters first returns the identical hint as the previous order,
+    # on random forests and full-length chains; descends_from equals
+    # is_child_of. Same folding rule: into the existing allowlisted target.
+    #
     # found_block_wiring_test.cpp: source-structural guard that main_ltc.cpp's
     # two LTC record sites use those builders and label the finder this_node.
     # Same folding rule.
@@ -435,6 +440,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (P2SH, P2WPKH, P2WSH, P2TR; never P2PKH of a script hash, never the zero
     # key) and the outputs add up to the subsidy. Same folding rule.
     #
+    # fill_budget_kat_test.cpp: G2 fill-budget token bucket (underfill ramp, port
+    # of p2pool-merged-v36 fillbudget.py) -- grant() is a pure read, settle() the
+    # one debit, floor = legacy 50 kB in every state. Same folding rule.
+    #
+    # fill_budget_runtime_kat_test.cpp: G2 runtime owner (EmbeddedCoinNode) --
+    # grant per work event, settle on share FOUND, reset on parent change, ramp
+    # back above the floor; settle key == core ShareCreationParams branch.
+    #
     # head_score_block_solution_test.cpp: think() head selection as in
     # p2pool-merged-v36 (data.py:1690-1696, 2933-2967): a head whose share
     # solved an LTC block is punish -1, one share of work ahead of an
@@ -515,6 +528,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_lane_test.cpp
         emergency_decay_overflow_test.cpp
         f11_donation_invariance_test.cpp
+        fill_budget_kat_test.cpp
+        fill_budget_runtime_kat_test.cpp
         found_block_peer_txid_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
@@ -575,6 +590,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         sharereq_busy_wait_test.cpp
         solo_payouts_test.cpp
         stale_report_test.cpp
+        supersede_hint_equivalence_test.cpp
         template_gap_gate_test.cpp
         template_hogex_survives_truncation_test.cpp
         template_mweb_ext_merge_test.cpp

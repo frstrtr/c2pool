@@ -66,8 +66,13 @@ bch::coin::BlockType make_block(const uint256& prev, uint32_t nonce) {
     b.m_merkle_root.SetHex(
         "1111111111111111111111111111111111111111111111111111111111111111");
     b.m_timestamp = 1700000000 + nonce;
-    b.m_bits = 0x1d00ffff;
+    // Minable PoW (regtest powLimit; the params below use it): every header
+    // is PoW-checked.
+    b.m_bits = 0x207fffff;
     b.m_nonce = nonce;
+    while (!bch::coin::check_pow(bch::coin::block_hash(static_cast<const bch::coin::BlockHeaderType&>(b)),
+                                 b.m_bits, bch::coin::bch_pow_limit_regtest()))
+        ++b.m_nonce;
     return b;
 }
 
@@ -79,6 +84,7 @@ bch::coin::HeaderChain make_chain(const uint256& tip_hash, uint32_t H) {
     using namespace bch::coin;
     BCHChainParams params = BCHChainParams::mainnet();
     params.fast_start_checkpoint = BCHChainParams::Checkpoint{H, tip_hash};
+    params.pow_limit = bch_pow_limit_regtest();   // minable test PoW
     return HeaderChain(params);
 }
 
@@ -87,8 +93,8 @@ bch::coin::HeaderChain make_chain(const uint256& tip_hash, uint32_t H) {
 int main() {
     using namespace bch::coin;
 
-    // Heights far below the mainnet ASERT anchor (661647) => difficulty trusted
-    // structurally; peer_tip high => PoW skipped. Deterministic 3-block fork.
+    // Heights far below the mainnet ASERT anchor (661647) => no ASERT rule;
+    // blocks mined on a test powLimit. Deterministic 3-block fork.
     const uint32_t H = 1000;
 
     uint256 root_prev; root_prev.SetHex(
@@ -107,7 +113,6 @@ int main() {
     {
         HeaderChain chain = make_chain(h1, H);
         CHECK(chain.init());
-        chain.set_peer_tip_height(H + 100000);   // skip PoW for these heights
 
         core::coin::UTXOViewCache utxo(nullptr);
         Mempool pool;
@@ -146,7 +151,6 @@ int main() {
     {
         HeaderChain chain = make_chain(h1, H);
         CHECK(chain.init());
-        chain.set_peer_tip_height(H + 100000);
 
         core::coin::UTXOViewCache utxo(nullptr);
         Mempool pool;

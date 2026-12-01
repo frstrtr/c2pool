@@ -23,7 +23,10 @@
 // replaces (HeaderChain::header_credit: 2^256/(target+1) for a Scrypt header
 // that meets its target within pow_limit, 0 for any other), with the chain
 // restored on a rejection; a zero or unretained parent is dropped; an empty
-// chain takes only the header on genesis.
+// chain takes only the header on genesis. A header more than 2 hours ahead
+// of the chain's clock and a fork from below the chain's trusted checkpoint
+// are refused, and a headers message of more than 20000 is ignored
+// (DigiByte Core MAX_HEADERS_RESULTS).
 //
 // CONSENSUS DISCIPLINE: beyond the linkage this connector adds NO policy. Disposition
 // (VALIDATED_SCRYPT / ACCEPTED_CONTINUITY / REJECTED), the Scrypt-only PoW gate
@@ -72,6 +75,12 @@ enum class LinkResult {
 // tip). At most kMaxForkHeaders headers: one less than the retained window,
 // so a switch never evicts its own fork point.
 inline constexpr std::size_t kMaxForkHeaders = HeaderChain::HEADER_WINDOW_CAP - 1;
+
+// The most headers one message may carry (DigiByte Core v9.26.7
+// net_processing.cpp:128 MAX_HEADERS_RESULTS, the size of a getheaders
+// answer; a larger one is a protocol violation there): a larger batch is
+// ignored.
+inline constexpr std::size_t kMaxHeadersPerMessage = 20000;
 struct ForkBuffer {
     u256 parent = 0;
     std::vector<HeaderSample> headers;
@@ -82,7 +91,11 @@ struct ForkBuffer {
 //   - an empty chain with a known `genesis` takes only the header on it,
 //     at height 1;
 //   - the tip's child is appended (validate_and_append);
+//   - a header more than 2 hours ahead of the chain's clock is refused
+//     (REJECTED; Core "time-too-new", not kept);
 //   - a zero parent on a non-empty chain is refused (UNCONNECTED);
+//   - a fork from below the chain's trusted checkpoint is refused
+//     (REJECTED; Core "bad-fork-prior-to-checkpoint");
 //   - a header onto any retained header starts or extends a fork branch,
 //     kept aside until that branch carries strictly more Scrypt work
 //     (HeaderChain::header_credit) than the branch above its fork point;
@@ -93,6 +106,8 @@ struct ForkBuffer {
 inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const HeaderSample& s,
                                 const u256& genesis = 0, std::size_t* cut_depth = nullptr)
 {
+    if (chain.time_too_new(s))
+        return LinkResult::REJECTED;
     const auto tip = chain.tip_hash();
     if (!tip) {
         if (chain.size() == 0 && !genesis.is_zero()) {
@@ -109,18 +124,23 @@ inline LinkResult ingest_linked(HeaderChain& chain, ForkBuffer& fork, const Head
         return chain.validate_and_append(s) == IngestResult::REJECTED ? LinkResult::REJECTED : LinkResult::APPENDED;
     if (chain.find_index(s.block_hash))
         return LinkResult::KNOWN;
-    const u256 credit = chain.header_credit(s);
+    // A fork header's work in the fork's own context: the chain up to the
+    // fork point and the fork's earlier headers (HeaderChain::credit_on).
     if (!fork.headers.empty() && s.prev_hash == fork.headers.back().block_hash) {
         if (fork.headers.size() >= kMaxForkHeaders) {
             fork = ForkBuffer{};
             return LinkResult::UNCONNECTED;
         }
+        const auto fp = chain.find_index(fork.parent);
+        const u256 credit = fp ? chain.credit_on(*fp, fork.headers, s) : chain.header_credit(s);
         fork.headers.push_back(s);
         fork.work = saturating_add(fork.work, credit);
-    } else if (chain.find_index(s.prev_hash)) {
+    } else if (const auto pp = chain.find_index(s.prev_hash)) {
+        if (!chain.fork_allowed_from(*pp))
+            return LinkResult::REJECTED;
         fork.parent = s.prev_hash;
         fork.headers.assign(1, s);
-        fork.work = credit;
+        fork.work = chain.credit_on(*pp, {}, s);
     } else {
         return LinkResult::UNCONNECTED;
     }
@@ -168,7 +188,7 @@ inline uint256 wire_hash(const u256& v)
 // it, then doubling steps), ending with `genesis` when given; [genesis] for
 // an empty chain. While a fork branch is kept aside (`fork`), its last header
 // comes first, as Core's best header: the answer continues that branch, so a
-// branch longer than one answer (2000 headers) is followed.
+// branch longer than one answer (up to 20000 headers) is followed.
 inline std::vector<uint256> getheaders_locator(const HeaderChain& chain, const uint256& genesis,
                                                const ForkBuffer* fork = nullptr)
 {
@@ -188,8 +208,17 @@ inline std::vector<uint256> getheaders_locator(const HeaderChain& chain, const u
 // does), the tip height published after each batch (for other threads), the
 // depth of a tip switch, and the fork buffer (shared with the locator; one
 // is made when none is given).
+// The network's nOdoShapechangeInterval: mainnet and regtest 10 days,
+// testnet 1 day (chainparams.cpp).
+inline uint32_t dgb_odo_interval(DgbNetwork net)
+{
+    return net == DgbNetwork::TESTNET ? ::dgb::coin::kOdoShapechangeTestnet : ::dgb::coin::kOdoShapechangeMainnet;
+}
+
 struct HeaderIngestOptions {
     u256 genesis = 0;
+    // The network's nOdoShapechangeInterval (mainnet 10 days, testnet 1 day).
+    uint32_t odo_interval = ::dgb::coin::kOdoShapechangeMainnet;
     std::shared_ptr<ForkBuffer> fork;
     std::function<void()> request_headers;
     std::function<void(uint32_t)> on_tip;
@@ -203,9 +232,16 @@ inline std::shared_ptr<EventDisposable>
 wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderIngestOptions opts = {})
 {
     auto fork = opts.fork ? opts.fork : std::make_shared<ForkBuffer>();
+    auto fill_logged = std::make_shared<bool>(false);
     return node.new_headers.subscribe(
-        [&chain, fork, opts](const std::vector<::dgb::coin::BlockHeaderType>& headers)
+        [&chain, fork, opts, fill_logged](const std::vector<::dgb::coin::BlockHeaderType>& headers)
         {
+            if (headers.size() > kMaxHeadersPerMessage) {
+                LOG_WARNING << "[DGB-HEADERS] a headers message of " << headers.size() << " (more than "
+                            << kMaxHeadersPerMessage << "): ignored";
+                return;
+            }
+            const uint64_t unchecked_before = chain.bits_unchecked();
             std::size_t reorged = 0, unconnected = 0, buffered = 0, deepest = 0;
             for (const auto& h : headers) {
                 // The cheap linkage first (sha256d, no scrypt): a known or an
@@ -229,16 +265,29 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                         continue;
                     }
                 }
+                // A non-Scrypt header's own PoW digest only where the chain
+                // could place it under the all-algos rules: no header is
+                // placed more than the window above the tip.
+                const HeaderPolicy& pol = chain.policy();
+                const bool algo_digest = pol.all_algos && uint64_t(chain.next_block_height()) +
+                                                              HeaderChain::HEADER_WINDOW_CAP >=
+                                                          pol.all_algos_from_height;
                 std::size_t depth = 0;
-                switch (ingest_linked(chain, *fork, make_header_sample(h), opts.genesis, &depth)) {
+                switch (ingest_linked(chain, *fork, make_header_sample(h, opts.odo_interval, algo_digest), opts.genesis,
+                                      &depth)) {
                 case LinkResult::REORGED: ++reorged; deepest = std::max(deepest, depth); break;
                 case LinkResult::BUFFERED: ++buffered; break;
                 case LinkResult::UNCONNECTED: ++unconnected; break;
                 default: break;
                 }
             }
+            if (chain.bits_unchecked() > unchecked_before && !*fill_logged) {
+                *fill_logged = true;
+                LOG_INFO << "[DGB-HEADERS] the MultiShield V4 window is filling: headers are accepted without the"
+                            " nBits check until 61 are retained";
+            }
             if (reorged) {
-                LOG_WARNING << "[DGB-HEADERS] the tip switched to a branch with more Scrypt work (cut " << deepest
+                LOG_WARNING << "[DGB-HEADERS] the tip switched to a branch with more work (cut " << deepest
                             << " header(s) deep)";
                 if (opts.on_reorg)
                     opts.on_reorg(deepest);

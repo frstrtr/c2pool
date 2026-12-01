@@ -6,6 +6,7 @@
 // closed once a hold has lasted 15 s.
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/dgb_checkpoint.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
 #include <impl/dgb/coin/mempool.hpp>
 #include <impl/dgb/config_coin.hpp>
@@ -289,10 +290,72 @@ TEST(DgbWorkGate, MainDgbRunsTheGate)
                              "dgb::work_gate_tick(*gate, ob, steady_sec(), *ws, *srv);"})
         EXPECT_NE(body.find(line), std::string::npos) << line;
     EXPECT_NE(s.find("const bool require_peers = !testnet && !regtest;"), std::string::npos);
-    EXPECT_NE(s.find("gate->last_contact = steady_sec();"), std::string::npos);
+    EXPECT_EQ(s.find("gate->last_contact = steady_sec();"), std::string::npos)
+        << "60 s of contact assumed at the start";
+    const auto start = s.find("dgb::work_gate_start(*work_source);");
+    ASSERT_NE(start, std::string::npos) << "the gate does not start held";
+    EXPECT_LT(start, at);
     // Stopped before the server it closes sessions on goes.
     const auto stop = s.find("if (stop_work_gate) stop_work_gate();");
     const auto reset = s.rfind("stratum_server.reset();");
     ASSERT_NE(stop, std::string::npos);
     EXPECT_LT(stop, reset);
+}
+
+// No contact yet since the start: held at once, not after 60 s (python
+// serves no work before its first successful work fetch); released at the
+// first servable template.
+TEST(DgbWorkGate, NoContactYetHoldsFromTheStart)
+{
+    FakeSrv srv;
+    FakeWs ws;
+    dgb::work_gate_start(ws);
+    EXPECT_EQ(ws.hold, kLost);
+    dgb::WorkGateState st;
+    EXPECT_FALSE(st.last_contact.has_value());
+    auto ob = healthy();
+    ob.embedded_serves = false;
+    ob.template_servable = false;
+    EXPECT_EQ(dgb::work_gate_tick(st, ob, 1000, ws, srv), kLost);
+    EXPECT_EQ(dgb::work_gate_tick(st, ob, 1059, ws, srv), kLost) << "no grace before the first contact";
+    ob.embedded_serves = true;
+    ob.template_servable = true;
+    EXPECT_EQ(dgb::work_gate_tick(st, ob, 1060, ws, srv), "");
+    EXPECT_EQ(ws.hold, "");
+}
+
+// A work source on the mainnet checkpoint (a restart: the header tip is
+// stale) refuses work, though peers and a best share are there, until the
+// chain's tip is recent (embedded_chain_serves), then serves.
+TEST(DgbWorkGate, AWorkSourceOnTheCheckpointRefusesWorkUntilItsTipIsRecent)
+{
+    c2pool::dgb::HeaderChain hc;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(hc));
+    dgb::coin::Mempool mempool;
+    dgb::stratum::DGBWorkSource ws(hc, mempool, false, [](const std::vector<unsigned char>&, uint32_t) { return false; },
+                                   [](uint32_t h) -> uint64_t { return dgb::CoinParams::subsidy(h); });
+    ws.set_tip_recent_sec(3600);
+    int64_t now = 1'800'000'000;   // the checkpoint's median time is over a year older
+    ws.set_tip_clock([&now] { return now; });
+    FakeSrv srv;
+    dgb::WorkGateState st;
+    dgb::work_gate_start(ws);
+    const std::string login = "DQ8AwqR2XJE9G5dSEfspJYH7Spre85dj6L";
+    EXPECT_EQ(ws.authorize_refusal(login), kLost);
+    EXPECT_TRUE(ws.get_current_work_template().empty());
+    const auto observe = [&ws] {
+        auto ob = healthy();
+        ob.coin_dialled = false;
+        ob.embedded_serves = ws.embedded_chain_serves();
+        ob.template_servable = ws.template_servable();
+        return ob;
+    };
+    EXPECT_EQ(dgb::work_gate_tick(st, observe(), 10, ws, srv), kLost);
+    EXPECT_EQ(dgb::work_gate_tick(st, observe(), 40, ws, srv), kLost) << "served on the stale tip";
+    EXPECT_TRUE(ws.get_current_work_template().empty());
+    // The chain reaches its tip.
+    now = hc.median_time_past() + 60;
+    EXPECT_EQ(dgb::work_gate_tick(st, observe(), 41, ws, srv), "");
+    EXPECT_EQ(ws.authorize_refusal(login), "");
+    EXPECT_FALSE(ws.get_current_work_template().empty());
 }
