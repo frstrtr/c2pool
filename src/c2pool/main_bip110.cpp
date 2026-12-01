@@ -1033,6 +1033,18 @@ int run_embedded(bool coin_p2p_discover,
     // (on_body_in_order), after its body check, and sets utxo_connect_by_pool;
     // the full_block subscriber below then leaves the connect to the pool.
     auto utxo_connect_by_pool = std::make_shared<bool>(false);
+    // The RDTS weight cap of a body, by its parent's median time past (header
+    // chain): for the body check (block_body_matches_header).
+    auto rdts_cap_for = [&header_chain](const bip110::coin::BlockType& b) {
+        const auto mtp = bip110::coin::parent_median_time_past(
+            b.m_previous_block,
+            [&header_chain](const uint256& h) -> std::optional<bip110::coin::BlockHeaderType> {
+                auto e = header_chain.get_header(h);
+                if (!e) return std::nullopt;
+                return e->header;
+            });
+        return bip110::coin::rdts_weight_cap_applies(b, mtp);
+    };
     {
         bip110::coin::UtxoFollowHost fh;
         fh.view = [&utxo_cache]() { return utxo_cache.get_best(); };
@@ -1068,6 +1080,14 @@ int run_embedded(bool coin_p2p_discover,
                      << " txs=" << block.m_txs.size()
                      << " best_height=" << utxo_cache.get_best_height();
             return true;
+        };
+        // An active-chain body the view will not connect (below the view, a
+        // stale anchor, a kept one dropped): its transactions are confirmed and
+        // leave the pool -- only for a body that matches its header and the
+        // BIP-110 block rules (the pool's body check).
+        fh.skipped = [&mempool, rdts_cap_for](const bip110::coin::BlockType& block) {
+            if (bip110::coin::block_body_matches_header(block, rdts_cap_for(block)))
+                mempool.remove_for_block(block);
         };
         // Kept bodies connected (their full_block pass ran when they came): the
         // UTXO-based mempool passes on the connected view.
@@ -1512,18 +1532,8 @@ int run_embedded(bool coin_p2p_discover,
         ph.on_block_announced = [&coin_node](const uint256& h) { coin_node.new_block.happened(h); };
         ph.on_tx = [&coin_node](const bip110::coin::Transaction& tx) { coin_node.new_tx.happened(tx); };
         // A pooled block body goes on only if it was asked for, its header is in
-        // the chain and it matches that header and the BIP-110 block rules; the
-        // RDTS weight cap by the parent's median time past (header chain).
-        auto rdts_cap_for = [&header_chain](const bip110::coin::BlockType& b) {
-            const auto mtp = bip110::coin::parent_median_time_past(
-                b.m_previous_block,
-                [&header_chain](const uint256& h) -> std::optional<bip110::coin::BlockHeaderType> {
-                    auto e = header_chain.get_header(h);
-                    if (!e) return std::nullopt;
-                    return e->header;
-                });
-            return bip110::coin::rdts_weight_cap_applies(b, mtp);
-        };
+        // the chain and it matches that header and the BIP-110 block rules
+        // (rdts_cap_for, above).
         ph.body_valid = [rdts_cap_for](const bip110::coin::BlockType& b) {
             return bip110::coin::block_body_matches_header(b, rdts_cap_for(b));
         };
@@ -1550,9 +1560,10 @@ int run_embedded(bool coin_p2p_discover,
             if (utxo_cache.get_best_block().IsNull()) return std::nullopt;
             return utxo_cache.get_best_height();
         };
-        // The UTXO connect in chain order; coin_node's full_block path (explorer
-        // retention, mempool cleanup) on arrival, after the connect when the body
-        // is not held for its parent.
+        // The UTXO connect in chain order (which also takes a connected block's
+        // transactions out of the mempool); coin_node's full_block path (explorer
+        // retention, the mempool's stale-input and re-pricing passes) on
+        // arrival, after the connect when the body is not held for its parent.
         *utxo_connect_by_pool = true;
         ph.on_body_in_order = utxo_connect_block;
         // After a held body's UTXO connect (its full_block pass ran on arrival,
