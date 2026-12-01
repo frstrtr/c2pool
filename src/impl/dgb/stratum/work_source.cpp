@@ -1362,7 +1362,7 @@ nlohmann::json DGBWorkSource::mining_submit(
         // ── Merged-mining: submit any aux (DOGE) block THIS share solves ──────
         // Analog of the live-proven BTC->NMC parent lane (btc work_source.cpp:
         // 1103-1127) and p2pool check_merged_mining. The aux (DOGE) target sits
-        // far below the parent DGB share target, so this must run per ACCEPTED
+        // well below the parent DGB share target, so this must run per ACCEPTED
         // SHARE, not only on a won parent block -- most found DOGE blocks ride
         // ordinary shares. try_submit_merged_blocks self-gates on the aux target
         // (merged_mining.cpp ~:884), rebuilds the AuxPoW proof from the frozen
