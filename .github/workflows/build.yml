@@ -880,7 +880,9 @@ jobs:
     name: Linux x86_64 (AsAN+UBSan)
     needs: changes   # v37 path filter for the #1905 safety pin, see "Run tests under sanitizers"
     # dash bring-up slices may opt out of sanitizers via dash-skip-sanitizers; KEEP for consensus/payout slices (default = on)
-    if: ${{ github.event_name != 'merge_group' && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers'))) }}
+    # Pull requests: only once the PR carries the serial-queue label (the merge
+    # queue adds it before its re-test). Push runs (master, release tags) always.
+    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue')) && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers'))) }}
     # RUNS ON c2pool-heavy — and CodeQL analyze deliberately does NOT.
     # This job and CodeQL analyze are the ONLY two holders of the per-host
     # reap-guard flock (#1105), so they must sit on DIFFERENT hosts or they
@@ -1560,8 +1562,9 @@ jobs:
   coin-bch-asan:
     name: COIN_BCH Linux x86_64 (AsAN+UBSan)
     needs: changes
-    # Pull requests: only when a BCH-affecting path changed (needs.changes.outputs.bch).
-    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.changes.outputs.bch == 'true') }}
+    # Pull requests: only when a BCH-affecting path changed (needs.changes.outputs.bch)
+    # and the PR carries the serial-queue label. Push runs always.
+    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || (needs.changes.outputs.bch == 'true' && contains(github.event.pull_request.labels.*.name, 'serial-queue'))) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
     continue-on-error: true
     steps:
