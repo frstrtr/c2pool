@@ -16,8 +16,11 @@
 #include <impl/btc/coin/transaction.hpp>
 #include <core/uint256.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -53,6 +56,60 @@ uint256 coin(unsigned n)
     uint256 h;
     h.SetHex(std::to_string(900000 + n));
     return h;
+}
+
+uint32_t vsize_of(const MutableTransaction& tx)
+{
+    uint32_t base = 0, wit = 0, weight = 0;
+    btc::coin::compute_tx_weight(tx, base, wit, weight);
+    return (weight + 3) / 4;
+}
+
+// A tx spending `ins` with `outputs` outputs, its first output script padded
+// so that it is exactly `target` vbytes (no witness, no sigop).
+MutableTransaction sized(const std::vector<std::pair<uint256, uint32_t>>& ins, uint32_t target, size_t outputs = 1)
+{
+    MutableTransaction tx = spend(ins.front().first, ins.front().second, outputs);
+    for (size_t i = 1; i < ins.size(); ++i) {
+        TxIn in;
+        in.prevout.hash  = ins[i].first;
+        in.prevout.index = ins[i].second;
+        in.sequence      = 0xffffffff;
+        tx.vin.push_back(in);
+    }
+    for (int round = 0; round < 4 && vsize_of(tx) != target; ++round) {
+        auto& s = tx.vout[0].scriptPubKey.m_data;
+        const int64_t delta = static_cast<int64_t>(target) - static_cast<int64_t>(vsize_of(tx));
+        s.resize(static_cast<size_t>(static_cast<int64_t>(s.size()) + delta), 0x51);
+    }
+    EXPECT_EQ(vsize_of(tx), target);
+    return tx;
+}
+
+MutableTransaction sized(const uint256& prev, uint32_t index, uint32_t target, size_t outputs = 1)
+{
+    return sized({{prev, index}}, target, outputs);
+}
+
+// The deepest in-pool ancestry, walked over the pool's own txs (not its
+// counters).
+size_t deepest_chain(const Mempool& pool)
+{
+    const auto txs = pool.all_txs_map();
+    size_t deepest = 0;
+    for (const auto& [id, tx] : txs) {
+        std::set<uint256> seen;
+        std::vector<uint256> stack{id};
+        while (!stack.empty()) {
+            const uint256 h = stack.back();
+            stack.pop_back();
+            for (const auto& vin : txs.at(h).vin)
+                if (txs.count(vin.prevout.hash) && seen.insert(vin.prevout.hash).second)
+                    stack.push_back(vin.prevout.hash);
+        }
+        deepest = std::max(deepest, seen.size() + 1);
+    }
+    return deepest;
 }
 
 }  // namespace
@@ -212,6 +269,189 @@ TEST(BtcMempoolChainLimits, SizesAreSigopAdjusted)
     EXPECT_TRUE(pool.add_tx(b));
     EXPECT_EQ((*pool.package_of(compute_txid(b)))[1], 101'000u);
     EXPECT_EQ((*pool.package_of(compute_txid(a)))[3], 101'000u);
+}
+
+// First seen wins: a second spender of a claimed outpoint is refused before
+// the limits are judged. A 50-link chain offered out of order, with another
+// spender of one of its outpoints in between, never has an ancestry deeper
+// than 25 (walked over the pool's own txs), and the selection's passes stay
+// bounded.
+TEST(BtcMempoolChainLimits, ASecondSpenderIsRefused)
+{
+    std::vector<MutableTransaction> t;
+    uint256 prev = coin(40);
+    for (unsigned i = 0; i < 50; ++i) {
+        t.push_back(spend(prev, 0));
+        prev = compute_txid(t.back());
+    }
+    Mempool pool;
+    for (size_t i = 25; i < 50; ++i)
+        ASSERT_TRUE(pool.add_tx(t[i])) << i;
+    const auto second = spend(compute_txid(t[24]), 0, 1, /*script_len=*/23);
+    EXPECT_FALSE(pool.add_tx(second));
+    EXPECT_EQ(pool.refused_conflict(), 1u);
+    for (size_t i = 24; i >= 1; --i)
+        pool.add_tx(t[i]);
+    for (const auto& [id, tx] : pool.all_txs_map())
+        pool.set_tx_fee(id, 1000 + (*pool.package_of(id))[0]);
+    EXPECT_LE(deepest_chain(pool), 25u);
+    auto [sel, fees] = pool.get_sorted_txs_with_fees(4'000'000);
+    EXPECT_LE(pool.last_selection_passes(), 26u);
+}
+
+// The four vsize checks at 101,000 (admitted) and 101,001 (refused).
+TEST(BtcMempoolChainLimits, EachVsizeLimitAtItsEdge)
+{
+    auto run = [](uint32_t extra, auto&& build) {
+        Mempool pool;
+        return build(pool, extra);
+    };
+    // Its own ancestry: a 50,000-vbyte parent and a 51,000(+1) child.
+    auto own_ancestry = [](Mempool& pool, uint32_t extra) {
+        const auto p = sized(coin(50), 0, 50'000);
+        EXPECT_TRUE(pool.add_tx(p));
+        return pool.add_tx(sized(compute_txid(p), 0, 51'000 + extra));
+    };
+    EXPECT_TRUE(run(0, own_ancestry));
+    EXPECT_FALSE(run(1, own_ancestry));
+    // Its own descendants: a late parent of a 51,000-vbyte child.
+    auto own_descendants = [](Mempool& pool, uint32_t extra) {
+        const auto x = sized(coin(51), 0, 50'000 + extra);
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(x), 0, 51'000)));
+        return pool.add_tx(x);
+    };
+    EXPECT_TRUE(run(0, own_descendants));
+    EXPECT_FALSE(run(1, own_descendants));
+    // An ancestor's descendants: A (30,000) has a child of 40,000; x is
+    // 31,000(+1), past the carve-out's size.
+    auto ancestor_descendants = [](Mempool& pool, uint32_t extra) {
+        const auto a = sized(coin(52), 0, 30'000, /*outputs=*/2);
+        EXPECT_TRUE(pool.add_tx(a));
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(a), 0, 40'000)));
+        return pool.add_tx(sized(compute_txid(a), 1, 31'000 + extra));
+    };
+    EXPECT_TRUE(run(0, ancestor_descendants));
+    EXPECT_FALSE(run(1, ancestor_descendants));
+    // A descendant's ancestry: d (40,000) spends q (30,000) and the late x
+    // (31,000(+1)).
+    auto descendant_ancestry = [](Mempool& pool, uint32_t extra) {
+        const auto q = sized(coin(53), 0, 30'000);
+        const auto x = sized(coin(54), 0, 31'000 + extra);
+        EXPECT_TRUE(pool.add_tx(q));
+        EXPECT_TRUE(pool.add_tx(sized({{compute_txid(q), 0}, {compute_txid(x), 0}}, 40'000)));
+        return pool.add_tx(x);
+    };
+    EXPECT_TRUE(run(0, descendant_ancestry));
+    EXPECT_FALSE(run(1, descendant_ancestry));
+}
+
+// The carve-out: its 10,000-vbyte bonus; not for a tx with two in-pool
+// ancestors; not for one with an in-pool descendant.
+TEST(BtcMempoolChainLimits, TheCarveOutsConditions)
+{
+    {   // the vsize bonus: A (50,000) and a child (50,000), then a small one
+        Mempool pool;
+        const auto a = sized(coin(55), 0, 50'000, 2);
+        ASSERT_TRUE(pool.add_tx(a));
+        ASSERT_TRUE(pool.add_tx(sized(compute_txid(a), 0, 50'000)));
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(a), 1, 1'100)));   // 101,100: within the bonus
+    }
+    {   // two in-pool ancestors: A's 24 descendants are B and 23 more; a child of B
+        Mempool pool;
+        const auto a = spend(coin(56), 0, /*outputs=*/24);
+        ASSERT_TRUE(pool.add_tx(a));
+        const auto b = spend(compute_txid(a), 0, /*outputs=*/2);
+        ASSERT_TRUE(pool.add_tx(b));
+        for (uint32_t i = 1; i < 24; ++i)
+            ASSERT_TRUE(pool.add_tx(spend(compute_txid(a), i))) << i;
+        EXPECT_FALSE(pool.add_tx(spend(compute_txid(b), 1)));
+    }
+    {   // an in-pool descendant: A has 23 children; x arrives after its own child
+        Mempool pool;
+        const auto a = spend(coin(57), 0, /*outputs=*/24);
+        ASSERT_TRUE(pool.add_tx(a));
+        for (uint32_t i = 0; i < 23; ++i)
+            ASSERT_TRUE(pool.add_tx(spend(compute_txid(a), i))) << i;
+        const auto x = spend(compute_txid(a), 23);
+        ASSERT_TRUE(pool.add_tx(spend(compute_txid(x), 0)));
+        EXPECT_FALSE(pool.add_tx(x));   // A would hold 26
+    }
+}
+
+// An ancestor that overflows only through x's own descendants: A has 20
+// children; x, A's 21st, arrives after a chain of 5 below it (27).
+TEST(BtcMempoolChainLimits, AnAncestorCountsTheNewcomersDescendants)
+{
+    Mempool pool;
+    const auto a = spend(coin(58), 0, /*outputs=*/21);
+    ASSERT_TRUE(pool.add_tx(a));
+    for (uint32_t i = 0; i < 20; ++i)
+        ASSERT_TRUE(pool.add_tx(spend(compute_txid(a), i))) << i;
+    const auto x = spend(compute_txid(a), 20);
+    uint256 p = compute_txid(x);
+    for (int i = 0; i < 5; ++i) {
+        const auto d = spend(p, 0);
+        ASSERT_TRUE(pool.add_tx(d)) << i;
+        p = compute_txid(d);
+    }
+    EXPECT_FALSE(pool.add_tx(x));
+    EXPECT_EQ(pool.refused_too_long_descendants(), 1u);
+}
+
+// A descendant's ancestry at 25 and 26: c spends the late x (12 ancestors)
+// and the tip of its own chain of 11 (admitted) or 12 (refused).
+TEST(BtcMempoolChainLimits, ADescendantsAncestryAtItsEdge)
+{
+    auto run = [](unsigned q_links) {
+        Mempool pool;
+        uint256 p = coin(60);
+        for (int i = 0; i < 12; ++i) {
+            const auto tx = spend(p, 0);
+            EXPECT_TRUE(pool.add_tx(tx));
+            p = compute_txid(tx);
+        }
+        const auto x = spend(p, 0);
+        uint256 q = coin(61);
+        for (unsigned i = 0; i < q_links; ++i) {
+            const auto tx = spend(q, 0);
+            EXPECT_TRUE(pool.add_tx(tx));
+            q = compute_txid(tx);
+        }
+        MutableTransaction c = spend(compute_txid(x), 0);
+        TxIn in;
+        in.prevout.hash  = q;
+        in.prevout.index = 0;
+        in.sequence      = 0xffffffff;
+        c.vin.push_back(in);
+        EXPECT_TRUE(pool.add_tx(c));
+        return pool.add_tx(x);
+    };
+    EXPECT_TRUE(run(11));    // c's ancestry: 11 + 12 + x + c = 25
+    EXPECT_FALSE(run(12));   // 26
+}
+
+// Sizes are rounded up (Core: (weight + 3) / 4): a witness tx's weight is
+// not a multiple of 4. And the package sums: a chain a <- b <- c.
+TEST(BtcMempoolChainLimits, SizesRoundUpAndPackagesSum)
+{
+    Mempool pool;
+    auto w = spend(coin(62), 0);
+    w.vin[0].scriptWitness.stack.push_back({0x01});
+    uint32_t base = 0, wit = 0, weight = 0;
+    btc::coin::compute_tx_weight(w, base, wit, weight);
+    ASSERT_NE(weight % 4, 0u);
+    ASSERT_TRUE(pool.add_tx(w));
+    EXPECT_EQ((*pool.package_of(compute_txid(w)))[1], (weight + 3) / 4);
+
+    const auto a = sized(coin(63), 0, 1'000);
+    const auto b = sized(compute_txid(a), 0, 2'000);
+    const auto c = sized(compute_txid(b), 0, 4'000);
+    for (const auto* tx : {&a, &b, &c})
+        ASSERT_TRUE(pool.add_tx(*tx));
+    EXPECT_EQ((*pool.package_of(compute_txid(a)))[3], 7'000u);
+    EXPECT_EQ((*pool.package_of(compute_txid(b)))[1], 3'000u);
+    EXPECT_EQ((*pool.package_of(compute_txid(b)))[3], 6'000u);
+    EXPECT_EQ((*pool.package_of(compute_txid(c)))[1], 7'000u);
 }
 
 // The size limits: 101,000 vbytes of ancestry.

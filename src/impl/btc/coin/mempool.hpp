@@ -58,7 +58,9 @@ struct MempoolEntry {
     bool     sigops_known{false};
     // Its in-pool package, itself included (Core CTxMemPoolEntry): the
     // ancestors and descendants in the pool, counted and in sigop-adjusted
-    // vbytes.
+    // vbytes. Kept exact on every add and removal; production reads them
+    // for replace-by-fee's eviction count (Core rule 5), the tests for the
+    // package limits.
     uint32_t ancestor_count{1};
     uint64_t ancestor_vsize{0};
     uint32_t descendant_count{1};
@@ -169,6 +171,23 @@ public:
         if (m_pool.count(txid))
             return false;
 
+        // First seen wins: a tx spending an outpoint a pool tx already claims
+        // is refused, before anything else is judged. Each claimed outpoint
+        // keeps one spender in m_spent_outputs, which every descendant walk
+        // reads (the package limits, the counters, the removals). Full
+        // replace-by-fee replaces this rule later.
+        for (const auto& vin : tx.vin) {
+            auto so = m_spent_outputs.find(std::make_pair(vin.prevout.hash, vin.prevout.index));
+            if (so != m_spent_outputs.end() && m_pool.count(so->second)) {
+                m_refused_conflict.fetch_add(1, std::memory_order_relaxed);
+                LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT txn-mempool-conflict txid="
+                                << txid.GetHex().substr(0, 16) << " spends "
+                                << vin.prevout.hash.GetHex().substr(0, 16) << ":" << vin.prevout.index
+                                << " claimed by " << so->second.GetHex().substr(0, 16);
+                return false;
+            }
+        }
+
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
@@ -193,10 +212,13 @@ public:
         auto refuse = [&](bool chain, const uint256& at, size_t count, uint64_t vsize) {
             (chain ? m_refused_too_long_chain : m_refused_too_long_descendants)
                 .fetch_add(1, std::memory_order_relaxed);
-            LOG_INFO << "[EMB-BTC] Mempool REJECT "
-                     << (chain ? "too-long-mempool-chain" : "too-long-mempool-descendants")
-                     << " txid=" << txid.GetHex().substr(0, 16) << " at=" << at.GetHex().substr(0, 16)
-                     << " count=" << count << " vsize=" << vsize;
+            // Counted; logged at debug (a relayed chain past the limits
+            // refuses many links, and a walk stopped past the count has no
+            // vsize: logged as 0).
+            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT "
+                            << (chain ? "too-long-mempool-chain" : "too-long-mempool-descendants")
+                            << " txid=" << txid.GetHex().substr(0, 16) << " at=" << at.GetHex().substr(0, 16)
+                            << " count=" << count << " vsize=" << vsize;
             return false;
         };
         const uint64_t vx = entry.vsize();
@@ -402,6 +424,8 @@ public:
         return m_pool.size();
     }
 
+    /// Transactions refused because they spend an outpoint a pool tx claims.
+    uint64_t refused_conflict() const { return m_refused_conflict.load(std::memory_order_relaxed); }
     /// Transactions refused for Core's package limits (too-long-mempool-chain:
     /// their ancestry; too-long-mempool-descendants: an ancestor's descendants).
     uint64_t refused_too_long_chain() const { return m_refused_too_long_chain.load(std::memory_order_relaxed); }
@@ -1065,6 +1089,7 @@ private:
     /// Mirrors Litecoin Core's mapNextTx for O(1) double-spend detection.
     std::map<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
 
+    std::atomic<uint64_t> m_refused_conflict{0};              // a claimed outpoint spent again
     std::atomic<uint64_t> m_refused_too_long_chain{0};        // ancestors past Core's limits
     std::atomic<uint64_t> m_refused_too_long_descendants{0};  // an ancestor's descendants past them
     mutable std::atomic<size_t> m_last_selection_passes{0};   // get_sorted_txs_with_fees' passes
