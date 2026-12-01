@@ -141,9 +141,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the shape check is refused at ingress with HOLD semantics. Same
     # fold-into-core_test reasoning as every TU here (ltc_coin already linked).
     # tx_announce_quorum_test.cpp: core::coin::TxAnnounceQuorum, which relayed
-    # transactions (keyed by wtxid) a template may carry by who sent them (the
-    # protected peer alone, or peers in 2 distinct netgroups: IPv4 /16, IPv6
-    # /32, 2001:470::/36 by /36, an IPv4 carried in IPv6 by its /16), bounded
+    # txids a template may carry by who announced them (the protected peer
+    # alone, or peers in 2 distinct netgroups: IPv4 /16, IPv6 /32), bounded
     # and expiring. Same fold-into-core_test reasoning as every TU here.
     # template_txs_check_test.cpp: the structural check of a Litecoin
     # template's transactions (core/coin/template_txs_check.hpp) on REAL
