@@ -12,6 +12,7 @@
 
 #include "block.hpp"
 #include "transaction.hpp"
+#include "sigops.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
@@ -348,6 +349,8 @@ public:
         MutableTransaction tx;
         uint64_t fee{0};
         bool     fee_known{false};
+        uint32_t weight{0};       // BIP141 weight
+        int64_t  sigop_cost{0};   // GetTransactionSigOpCost
     };
 
     /// Return transactions sorted by feerate (highest first), up to max_weight.
@@ -375,7 +378,9 @@ public:
     /// coinbasevalue tracks exactly the txs that ship — excluding an invalid tx
     /// correctly excludes its fee (an invalid tx could never have paid it).
     std::pair<std::vector<SelectedTx>, uint64_t>
-    get_sorted_txs_with_fees(uint32_t max_weight) const {
+    get_sorted_txs_with_fees(uint32_t max_weight,
+                             int64_t max_sigop_cost = sigops::BTC_SIGOP_RULES.max_block_cost
+                                                      - sigops::COINBASE_SIGOP_RESERVE) const {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::vector<SelectedTx> result;
@@ -387,6 +392,39 @@ public:
         std::set<std::pair<uint256, uint32_t>> consumed;
 
         auto* utxo = m_utxo.load();
+
+        // Sigop cost (Core GetTransactionSigOpCost): the selected txs' total
+        // stays within `max_sigop_cost` (the block's MAX_BLOCK_SIGOPS_COST less
+        // what the coinbase needs). A tx whose cost cannot be computed (a
+        // prevout script neither a UTXO coin nor a mempool parent's output) is
+        // left out.
+        int64_t total_sigop_cost = 0;
+        std::map<uint256, std::optional<int64_t>> sigop_cost_of;
+        auto prevout_script = [&](const uint256& hash, uint32_t index)
+            -> std::optional<std::vector<unsigned char>> {
+            auto parent = m_pool.find(hash);
+            if (parent != m_pool.end()) {
+                if (index < parent->second.tx.vout.size())
+                    return parent->second.tx.vout[index].scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            if (utxo) {
+                core::coin::Coin coin;
+                if (utxo->get_coin(core::coin::Outpoint(hash, index), coin))
+                    return coin.scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            // No UTXO view (the node always sets one; this is the legacy
+            // test path, as `admissible` below): a confirmed coin we cannot
+            // see, its P2SH/witness sigops uncounted.
+            return std::vector<unsigned char>{};
+        };
+        auto sigop_cost = [&](const MempoolEntry& entry) -> std::optional<int64_t> {
+            auto it = sigop_cost_of.find(entry.txid);
+            if (it == sigop_cost_of.end())
+                it = sigop_cost_of.emplace(entry.txid, sigops::tx_sigop_cost(entry.tx, prevout_script)).first;
+            return it->second;
+        };
 
         // Can `entry` join the template given the current selection state?
         //   - refuse if any input outpoint is already consumed (double-spend)
@@ -438,10 +476,13 @@ public:
                 if (!entry.fee_known) continue;
                 if (total_weight + entry.weight > max_weight) continue;
                 if (!admissible(entry)) continue;
+                const auto cost = sigop_cost(entry);
+                if (!cost || total_sigop_cost + *cost > max_sigop_cost) continue;
 
+                total_sigop_cost += *cost;
                 total_weight += entry.weight;
                 total_fees += entry.fee;
-                result.push_back({entry.tx, entry.fee, true});
+                result.push_back({entry.tx, entry.fee, true, entry.weight, *cost});
                 selected.insert(entry.txid);
                 for (const auto& vin : entry.tx.vin)
                     consumed.emplace(vin.prevout.hash, vin.prevout.index);
