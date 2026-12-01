@@ -658,10 +658,32 @@ public:
     // donation output (last) pays merged_donation_script(); payout entries
     // with that script or the old combined P2SH are folded into it
     // (merged_donation.hpp).
+    // `witness_commitment`: a segwit aux chain's commitment output script
+    // (aux_witness_commitment), written before the "P2Pool merged mining"
+    // OP_RETURN; empty: none (byte-identical to the pre-segwit builder).
     static std::string build_pplns_coinbase_hex(
         int height,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,
-        const uint256& the_state_root);
+        const uint256& the_state_root,
+        const std::vector<unsigned char>& witness_commitment = {});
+
+    // The witness commitment a segwit aux chain's coinbase carries, ported
+    // from Core's GenerateCoinbaseCommitment (BIP141): the 38-byte script
+    // 6a 24 aa21a9ed || SHA256d(witness_root || 32 zero bytes), the witness
+    // merkle root over the coinbase (wtxid 0) and the template's
+    // transactions (their wtxid, "hash"). The template's
+    // default_witness_commitment, when it gives one, is checked against it.
+    // Empty for a chain without segwit (aux_chain_params max_weight 0: DOGE
+    // and the other Dogecoin-family chains) or a template whose rules do not
+    // activate segwit.
+    static std::vector<unsigned char> aux_witness_commitment(
+        uint32_t chain_id, const nlohmann::json& block_template);
+
+    // The coinbase in witness serialization with the 32-byte zero witness
+    // reserved value, as Core's UpdateUncommittedBlockStructures sets it on a
+    // coinbase that carries a witness commitment. The txid (and so the aux
+    // merkle root and the AuxPoW) is the non-witness serialization's.
+    static std::string coinbase_with_witness_reserved(const std::string& coinbase_hex);
 
     // Compute merkle root from a list of tx hashes (first = coinbase).
     static uint256 compute_tx_merkle_root(const std::vector<uint256>& tx_hashes);
@@ -677,6 +699,10 @@ public:
     // Build a complete aux block in multiaddress mode from getblocktemplate
     // result, PPLNS payout outputs, AuxPoW proof hex, and THE state root
     // for sharechain anchoring (embedded in coinbase scriptSig).
+    // Not for a segwit aux chain (NMC, BELLS, JKC): it writes no witness
+    // commitment (aux_witness_commitment) and no witness reserved value. The
+    // production path, rebuild_cached_blocks + try_submit_merged_blocks,
+    // does; this one has no production caller.
     static std::string build_multiaddress_block(
         const nlohmann::json& block_template,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,

@@ -97,6 +97,20 @@ public:
     const std::string& state_file() const { return state_file_; }
     AutoRatchet* ratchet() { return ratchet_.get(); }
 
+    /// The share version the node mints now, without stepping the ratchet:
+    /// held, V35; with the ratchet, its target once ACTIVATED / CONFIRMED (as
+    /// of the last select), else its base. The V35 parent-key DOGE rule is on
+    /// only while this is below 36.
+    int64_t mint_version_peek()
+    {
+        if (!ratchet_)
+            return DGB_BASE_VERSION;
+        std::lock_guard<std::mutex> l(mu_);
+        const auto st = ratchet_->state();
+        return (st == RatchetState::ACTIVATED || st == RatchetState::CONFIRMED) ? DGB_TARGET_VERSION
+                                                                                 : DGB_BASE_VERSION;
+    }
+
     /// The {mint, vote} pair for the next job.
     std::pair<int64_t, int64_t> select(ShareTracker& tracker, const uint256& best_share_hash)
     {
