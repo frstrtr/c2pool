@@ -298,9 +298,29 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # merged and block checks share one hash, and the blocks submitted are
     # the same with and without it (MiningInterface::header_scrypt_count).
     # Same fold-into-core_test reasoning as every TU here.
+    # stratum_job_branches_test.cpp: a job's merkle branches are its
+    # snapshot's when the work source gave it its header or its transactions,
+    # an empty list included; otherwise the snapshot's non-empty list, else
+    # get_stratum_merkle_branches(), read only then. Same
+    # fold-into-core_test reasoning as every TU here.
+    # stratum_suppressed_job_test.cpp: the "job suppressed" WARN line is
+    # written at most once a minute per session, the suppressions between
+    # counted into the next line or into a summary when a job is sent or the
+    # session ends (at most one a minute); a session whose authorize is
+    # refused is closed at the authorize deadline (disarmed by a successful
+    # authorize only, armed again by a refused re-authorize, the same
+    # deadline at a connection cap), and its suppressed-job retries end with
+    # it. Same fold-into-core_test reasoning as every TU here.
+    # stratum_handshake_deadline_test.cpp: core::stratum::HandshakeDeadline,
+    # the session's authorize deadline: a timer wait armed before a disarm or
+    # a re-arm does nothing; passed() for a pending deadline that is due. Same
+    # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
         stratum_submit_frozen_ref_test.cpp
+        stratum_job_branches_test.cpp
+        stratum_suppressed_job_test.cpp
+        stratum_handshake_deadline_test.cpp
         stratum_empty_login_refusal_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp

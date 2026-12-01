@@ -381,7 +381,10 @@ struct WorkSnapshot {
     // Block body data — captured atomically with witness_commitment to
     // prevent merkle root mismatch when refresh_work() updates the template.
     std::shared_ptr<const std::vector<std::string>> tx_data;          // raw tx hex from template (a1: shared/lazy)
-    std::vector<std::string> merkle_branches;  // stratum merkle branches
+    // Stratum merkle branches over the same template's transactions. When
+    // has_header is set or tx_data is non-null they are the job's branches
+    // as they are, an empty list included (a coinbase-only template).
+    std::vector<std::string> merkle_branches;
     // ── Atomic header binding (stale-payee fix) ──────────────────────────
     // Header fields frozen from the SAME template snapshot the coinbase was
     // built over. When has_header is true the stratum session OVERRIDES the
@@ -390,7 +393,7 @@ struct WorkSnapshot {
     // + merkle branches + tx set) is ONE frozen unit from ONE template — a
     // job can never carry the new tip's header with the old height's
     // masternode payee (dashd bad-cb-payee, a lost block reward). Work
-    // sources that leave has_header false (LTC/BTC/DGB) are byte-unchanged.
+    // sources that leave has_header false (BTC/BCH) are byte-unchanged.
     bool        has_header{false};
     std::string gbt_prevhash;        // BE display hex (template previousblockhash)
     uint32_t    header_version{0};   // block header version
