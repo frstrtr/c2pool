@@ -5,8 +5,9 @@
 // Each activation height is pinned on both sides of its boundary.
 //
 // Not yet pinned (IMPL-NOTES-S1): a getblockchaininfo fixture from a mainnet
-// litecoind (taproot "active" height) and dogecoind (csv status) -- until the
-// DOGE one exists, CSV stays enforced (the strict side).
+// litecoind (taproot "active" height). DOGE CSV needs none: dogecoind's code
+// rules out its activation on mainnet and regtest (impl/doge/coin/
+// script_flags.hpp), and the table sets the flag anyway.
 
 #include <core/coin/script_verify.hpp>
 #include <impl/doge/coin/script_flags.hpp>
@@ -144,11 +145,12 @@ TEST(ScriptFlags, DogeMainnetMatchesDogecoindConnectBlock)
     }
 }
 
-TEST(ScriptFlags, DogeCsvIsEnforcedUntilAFixturePinsIt)
+// DOGE CSV never activates, and the table sets it at every height anyway.
+TEST(ScriptFlags, DogeCsvIsSetThoughItNeverActivates)
 {
     EXPECT_TRUE(doge::coin::kDogeMainnetScriptFlagHeights.csv_assumed_active);
     EXPECT_NE(doge_script_flags(5'900'000) & f::CSV, 0u);
-    // With the deployment pinned FAILED the table drops CSV and nothing else.
+    // Without the flag the table drops CSV and nothing else.
     doge::coin::DogeScriptFlagHeights failed = doge::coin::kDogeMainnetScriptFlagHeights;
     failed.csv_assumed_active = false;
     EXPECT_EQ(doge_script_flags(5'900'000, failed), f::P2SH | f::DERSIG | f::CLTV);

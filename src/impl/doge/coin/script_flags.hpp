@@ -7,7 +7,8 @@
 //   P2SH                always ("Dogecoin: BIP16 has been enabled since inception")
 //   DERSIG              if height >= GetConsensus(0).BIP66Height
 //   CHECKLOCKTIMEVERIFY if height >= GetConsensus(0).BIP65Height
-//   CHECKSEQUENCEVERIFY if VersionBitsState(DEPLOYMENT_CSV) == THRESHOLD_ACTIVE
+//   CHECKSEQUENCEVERIFY if VersionBitsState(DEPLOYMENT_CSV) == THRESHOLD_ACTIVE,
+//                       never on mainnet or regtest (below); set anyway
 //   WITNESS | NULLDUMMY never: IsWitnessEnabled() is `return false;`
 //                       ("Dogecoin: Disable SegWit"), and DEPLOYMENT_SEGWIT has
 //                       nTimeout = 0
@@ -22,22 +23,39 @@
 
 namespace doge::coin {
 
+// CHECKSEQUENCEVERIFY can never activate on mainnet or regtest. Line numbers
+// are Dogecoin Core v1.14.9's:
+//   - BIP9 counts a block as signalling only if
+//     (nVersion & 0xE0000000) == 0x20000000 (versionbits.h:14,16;
+//     versionbits.cpp:155).
+//   - With fStrictChainId (chainparams.cpp:121 mainnet, :418 regtest) every
+//     non-legacy block must carry chain ID 0x0062 (chainparams.cpp:120, :417)
+//     as nVersion >> 16 (dogecoin.cpp:95; primitives/pureheader.h:110-113), so
+//     its top three version bits are 000.
+//   - A legacy block is nVersion 1, or 2 with chain ID 0
+//     (primitives/pureheader.h:150-155), also 000; legacy blocks are refused
+//     from height 371337 on mainnet and 20 on regtest (chainparams.cpp:135-136,
+//     :431-432; validation.cpp:3072-3077).
+//   So no block can signal bit 0, DEPLOYMENT_CSV (chainparams.cpp:104-106,
+//   2016-05-01 .. 2017-05-01 on mainnet) never locks in, and ConnectBlock never
+//   sets SCRIPT_VERIFY_CHECKSEQUENCEVERIFY (validation.cpp:1906-1910). This is
+//   the rule LtcMempoolBip68.DogeDoesNotEnforceBip68 applies to BIP68.
+//   Testnet sets fStrictChainId = false (chainparams.cpp:277); there the code
+//   alone does not decide it.
+//
+// The tables still set CSV. With it, a tx is refused only if it uses
+// OP_CHECKSEQUENCEVERIFY (OP_NOP3) against BIP112, which dogecoind's relay
+// policy refuses too (STANDARD_SCRIPT_VERIFY_FLAGS, policy/policy.h:88,98).
 struct DogeScriptFlagHeights {
     uint32_t bip66; ///< DERSIG
     uint32_t bip65; ///< CHECKLOCKTIMEVERIFY
-    /// CSV is a BIP9 deployment (bit 0). On mainnet its window was
-    /// 2016-05-01 .. 2017-05-01 and AuxPoW block versions (0x0062xxxx) never
-    /// carry the BIP9 top bits, so it is expected to have FAILED -- but that is
-    /// not yet pinned by a dogecoind getblockchaininfo fixture. Until it is,
-    /// the flag is enforced: an extra consensus flag can only reject a tx
-    /// (lost fee), a missing one can lose a block.
+    /// Set CHECKSEQUENCEVERIFY at every height although it never activates
+    /// (see above).
     bool csv_assumed_active;
 };
 
 inline constexpr DogeScriptFlagHeights kDogeMainnetScriptFlagHeights{1034383, 3464751, true};
 inline constexpr DogeScriptFlagHeights kDogeTestnetScriptFlagHeights{708658, 1854705, true};
-/// Regtest: CSV starts at time 0 with a far timeout, so a regtest chain that
-/// signals activates it; enforced from genesis for the same reason as above.
 inline constexpr DogeScriptFlagHeights kDogeRegtestScriptFlagHeights{1251, 1351, true};
 
 /// Consensus flags for the block at `height` (a template's height is tip+1).
