@@ -462,7 +462,8 @@ void empty_chain_work()
 
 
 // ── (19) helpers: sharechain jobs wait for the login; a share carries the
-//      payout its job committed to ─────────────────────────────────────────
+//      payout its job committed to (one session re-authorizing; two sessions
+//      interleaved) ─────────────────────────────────────────────────────────
 namespace pa {
 
 uint16_t free_port()
@@ -665,6 +666,74 @@ void jobs_wait_for_login()
                            mints.size() == 2 && ref_payout.count(mints[1].ref)
                              && mints[1].payout == ref_payout[mints[1].ref] && mints[1].payout == p2wpkh(0x5a));
                 }
+            }
+        }
+    }
+    {
+        // (19d) Two sessions interleaved: S1 logs in as A, S2 as B, both hold
+        // a job; S2 submits first, then S1. Each share pays the payout its
+        // own job's ref committed.
+        struct Sess { Client& c; std::string en1; size_t en2_size = 4; std::optional<nlohmann::json> job; double required = 0; };
+        Client c1(port), c2(port);
+        Sess s1{c1}, s2{c2};
+        for (Sess* s : {&s1, &s2}) {
+            s->c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+            s->c.pump(600);
+            if (auto r = s->c.reply(1); r && (*r)["result"].is_array() && (*r)["result"].size() >= 3) {
+                s->en1 = (*r)["result"][1].get<std::string>();
+                s->en2_size = (*r)["result"][2].get<size_t>();
+            }
+        }
+        s1.c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login_a, "x"}}});
+        s1.c.pump(800);
+        s2.c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login_b, "x"}}});
+        s2.c.pump(800);
+        s1.c.pump(300);
+        for (Sess* s : {&s1, &s2}) {
+            s->job = s->c.last("mining.notify");
+            if (auto d = s->c.last("mining.set_difficulty"); d && (*d)["params"].is_array())
+                s->required = (*d)["params"][0].get<double>();
+        }
+        expect("[19d] both sessions hold a job", s1.job.has_value() && s2.job.has_value());
+        // A share-arm nonce (a pool share that is not a block) for a session's job.
+        auto share_nonce = [&](const Sess& s) -> std::optional<std::string> {
+            const auto p = (*s.job)["params"];
+            const std::string en2(s.en2_size * 2, '0');
+            const uint32_t nbits = static_cast<uint32_t>(std::stoul(p[6].get<std::string>(), nullptr, 16));
+            const double block_diff = chain::target_to_difficulty(chain::bits_to_target(nbits));
+            for (uint32_t n = 0; n < 4096; ++n) {
+                char nonce[9];
+                std::snprintf(nonce, sizeof nonce, "%08x", n);
+                const double d = ws->compute_share_difficulty(
+                    p[2].get<std::string>(), p[3].get<std::string>(), s.en1, en2, p[7].get<std::string>(),
+                    nonce, 0, p[1].get<std::string>(), p[6].get<std::string>(), {});
+                if (d >= s.required * 1.001 && d < block_diff * 0.999) return std::string(nonce);
+            }
+            return std::nullopt;
+        };
+        if (s1.job && s2.job) {
+            const auto n1 = share_nonce(s1), n2 = share_nonce(s2);
+            expect("[19d] a share nonce for each session's job", n1 && n2);
+            size_t before = 0;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                before = mints.size();
+            }
+            if (n1 && n2) {
+                const auto p1 = (*s1.job)["params"], p2 = (*s2.job)["params"];
+                s2.c.send({{"id", 20}, {"method", "mining.submit"},
+                           {"params", {login_b, p2[0], std::string(s2.en2_size * 2, '0'), p2[7], *n2}}});
+                s2.c.pump(600);
+                s1.c.send({{"id", 20}, {"method", "mining.submit"},
+                           {"params", {login_a, p1[0], std::string(s1.en2_size * 2, '0'), p1[7], *n1}}});
+                s1.c.pump(600);
+                std::lock_guard<std::mutex> l(mu);
+                const bool two = mints.size() == before + 2;
+                expect("[19d] interleaved: S2's share pays B, then S1's share pays A, each its job's committed payout",
+                       two && mints[before].payout == p2wpkh(0x6b) && mints[before + 1].payout == p2wpkh(0x5a)
+                         && ref_payout.count(mints[before].ref) && mints[before].payout == ref_payout[mints[before].ref]
+                         && ref_payout.count(mints[before + 1].ref)
+                         && mints[before + 1].payout == ref_payout[mints[before + 1].ref]);
             }
         }
     }
