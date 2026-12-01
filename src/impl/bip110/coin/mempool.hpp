@@ -85,7 +85,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BIP110_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)

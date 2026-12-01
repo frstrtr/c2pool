@@ -640,7 +640,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         if (ok) {
             core::coin::UTXOViewCache* uv = mempool_ ? mempool_->utxo() : nullptr;
             const core::coin::ChainLimits lim =
-                mempool_ ? mempool_->limits() : core::coin::LTC_LIMITS;
+                mempool_ ? mempool_->limits() : bip110::coin::BIP110_LIMITS;
             auto utxo_get = [uv](const core::coin::Outpoint& op, core::coin::Coin& c) -> bool {
                 return uv && uv->get_coin(op, c);
             };
