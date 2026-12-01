@@ -314,7 +314,7 @@ size_t asks_for(Harness& hx, const uint256& h)
 // ── Slots: the target, the refill, failed dials and lost links ─────────────
 TEST(BtcCoinPeerPool, KeepsTheTargetAndRefills)
 {
-    EXPECT_EQ(kCoinPoolTargetPeers, 20u);   // as python p2pool; the harness runs 8
+    EXPECT_EQ(kCoinPoolTargetPeers, 20u);   // the harness runs 8
     EXPECT_EQ(pool_dials_needed(0, 8), 8u);
     EXPECT_EQ(pool_dials_needed(3, 8), 5u);
     EXPECT_EQ(pool_dials_needed(8, 8), 0u);
@@ -1727,13 +1727,26 @@ TEST(BtcCoinPeerPool, UnconnectingHeadersAreReportedOncePerMessage)
     EXPECT_EQ(unconnecting[p->key], 3);
 }
 
+// The pinned peers of a host, from "host:port" keys.
+std::function<std::vector<PeerEndpoint>()> pins_of(const std::set<std::string>& keys)
+{
+    return [&keys]() {
+        std::vector<PeerEndpoint> out;
+        for (const auto& k : keys) {
+            const auto colon = k.rfind(':');
+            if (auto ep = PeerEndpoint::from(k.substr(0, colon),
+                                             static_cast<uint16_t>(std::stoi(k.substr(colon + 1)))))
+                out.push_back(*ep);
+        }
+        return out;
+    };
+}
+
 TEST(BtcCoinPeerPool, APinnedPeerIsNeverTheFailoverVictim)
 {
     std::set<std::string> pins;
     Diversity d;
-    d.customize = [&pins](CoinPeerPoolHost& h) {
-        h.is_pinned = [&pins](const std::string& k) { return pins.count(k) != 0; };
-    };
+    d.customize = [&pins](CoinPeerPoolHost& h) { h.pinned_peers = pins_of(pins); };
     Harness hx(20, 8, d);
     hx.pool->tick();
     handshake(hx, 2);
@@ -1754,34 +1767,32 @@ TEST(BtcCoinPeerPool, APinnedPeerIsNeverTheFailoverVictim)
     EXPECT_EQ(hx.reported_disconnected.count(b_key), 1u) << "the oldest non-pinned goes";
 }
 
-TEST(BtcCoinPeerPool, APinIsExemptFromItsGroupButHoldsIt)
+// Pinned peers, as Core's manual connections: dialed whether or not the
+// candidates offer them, in slots outside the target, exempt from the
+// one-per-group rule but holding their group; a pin that holds no slot is
+// dialed again kCoinPoolPinRedialSec after its last dial.
+TEST(BtcCoinPeerPool, PinsAreDialedOutsideTheTargetAndHoldTheirGroup)
 {
-    // Three candidates in one /16; the second is pinned.
-    auto run = [](bool pin) {
-        Diversity d{/*per_host_groups=*/false};
-        d.customize = [pin](CoinPeerPoolHost& h) {
-            if (pin)
-                h.is_pinned = [](const std::string& k) { return k == "44.1.1.7:8333"; };
-        };
-        Harness hx(0, 8, d);
-        hx.candidates = {{"44.1.1.7", 8333}, {"44.1.0.7", 8333}, {"44.1.2.7", 8333}};
-        hx.pool->tick();
-        return hx.pool->slot_keys();
-    };
-    const auto pinned = run(true);
-    ASSERT_EQ(pinned.size(), 1u) << "the pin holds the /16: no other peer of it";
-    EXPECT_EQ(pinned[0], "44.1.1.7:8333");
-    // A pin after a held /16 is still admitted.
-    Diversity d{false};
-    d.customize = [](CoinPeerPoolHost& h) {
-        h.is_pinned = [](const std::string& k) { return k == "44.1.1.7:8333"; };
-    };
-    Harness hx(0, 8, d);
-    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"44.1.2.7", 8333}};
+    std::set<std::string> pins = {"44.1.1.7:8333", "44.1.3.7:8333"};   // one /16
+    Diversity d{/*per_host_groups=*/false};
+    d.customize = [&pins](CoinPeerPoolHost& h) { h.pinned_peers = pins_of(pins); };
+    Harness hx(0, 2, d);
+    hx.candidates = {{"44.1.0.7", 8333}, {"51.7.0.1", 8333}, {"52.7.0.1", 8333}, {"53.7.0.1", 8333}};
     hx.pool->tick();
     auto keys = hx.pool->slot_keys();
     std::sort(keys.begin(), keys.end());
-    EXPECT_EQ(keys, (std::vector<std::string>{"44.1.0.7:8333", "44.1.1.7:8333"}));
+    EXPECT_EQ(keys, (std::vector<std::string>{"44.1.1.7:8333", "44.1.3.7:8333", "51.7.0.1:8333",
+                                              "52.7.0.1:8333"}))
+        << "both pins (not offered, one /16), then the target's 2; 44.1.0.7's /16 is held";
+    ASSERT_TRUE(hx.pool->drop_peer("44.1.1.7:8333"));
+    hx.pool->tick();
+    keys = hx.pool->slot_keys();
+    EXPECT_EQ(std::count(keys.begin(), keys.end(), "44.1.1.7:8333"), 0)
+        << "not before kCoinPoolPinRedialSec";
+    hx.advance(kCoinPoolPinRedialSec);
+    hx.pool->tick();
+    keys = hx.pool->slot_keys();
+    EXPECT_EQ(std::count(keys.begin(), keys.end(), "44.1.1.7:8333"), 1) << "dialed again";
 }
 
 TEST(BtcCoinPeerPool, NotFoundAsksAnotherPeerAtOnce)
@@ -1801,6 +1812,125 @@ TEST(BtcCoinPeerPool, NotFoundAsksAnotherPeerAtOnce)
     FakePeer* other = live[1]->asked_for(h) ? live[2] : live[1];
     other->hooks.not_found(h);
     EXPECT_EQ(asks_for(hx, h), 1u);
+}
+
+// notfound asks again at once only while the body has asks left: two peers
+// answering notfound to every ask of the tip's block do not loop; past the
+// asks the timed retry asks.
+TEST(BtcCoinPeerPool, NotFoundReAsksAreBounded)
+{
+    Harness hx(20, 8);
+    hx.pool->tick();
+    handshake(hx, 2);
+    auto live = handshaked_peers(hx);
+    ASSERT_EQ(live.size(), 2u);
+    const auto hdr = make_header(hx.root, 311);
+    hx.add(hdr);   // the tip's block
+    const uint256 h = pool_header_hash(hdr);
+    ASSERT_TRUE(live[0]->hooks.fetch(h, true));   // ask 1
+    for (int i = 0; i < 10; ++i)
+        for (FakePeer* p : live)
+            p->hooks.not_found(h);
+    EXPECT_EQ(asks_for(hx, h), static_cast<size_t>(kCoinPoolBodyMaxAsks - 1));
+    hx.advance(kCoinPoolBodyRetrySec);
+    hx.pool->poll();
+    EXPECT_EQ(asks_for(hx, h), static_cast<size_t>(kCoinPoolBodyMaxAsks));
+}
+
+// A host that drops the sender from inside on_bad_body: the slot leaves the
+// pool at once, its connection lives until the next poll, and the body is
+// asked of another peer.
+TEST(BtcCoinPeerPool, ADropFromInsideACallbackIsDeferred)
+{
+    CoinPeerPool* pool = nullptr;
+    std::string sender;
+    Diversity d;
+    d.customize = [&pool, &sender](CoinPeerPoolHost& h) {
+        h.on_bad_body = [&pool, &sender](const BlockType&, size_t) {
+            EXPECT_TRUE(pool->drop_peer(sender));
+        };
+    };
+    Harness hx(20, 8, d);
+    pool = hx.pool.get();
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    const auto hdr = make_header(hx.root, 321);
+    hx.add(hdr);
+    const uint256 h = pool_header_hash(hdr);
+    hx.bad_bodies.insert(h);
+    FakePeer* a = live[0];
+    sender = a->key;
+    ASSERT_TRUE(a->hooks.fetch(h, true));
+    a->hooks.full_block(body_of(hdr));
+    auto keys = hx.pool->slot_keys();
+    EXPECT_EQ(std::count(keys.begin(), keys.end(), sender), 0);
+    EXPECT_EQ(hx.reported_disconnected.count(sender), 1u);
+    EXPECT_NE(hx.peer(sender), nullptr) << "its connection lives until the next poll";
+    EXPECT_EQ(asks_for(hx, h), 1u) << "asked of another peer";
+    hx.pool->poll();
+    EXPECT_EQ(hx.peer(sender), nullptr);
+}
+
+// A body asked under a filter whose eligible peers are all gone uses up its
+// asks and is given up (not the tip's block).
+TEST(BtcCoinPeerPool, AFilteredBodyWithNoEligiblePeerIsGivenUp)
+{
+    Harness hx(20, 8);
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    live[1]->svc = 1;
+    const auto c = make_chain(hx.root, 2, 331);
+    for (const auto& x : c)
+        hx.add(x);
+    const uint256 h = pool_header_hash(c[0]);   // below the tip
+    auto full = [](const PoolPeer& p) { return (p.services() & 1) != 0; };
+    ASSERT_EQ(hx.pool->fetch_bodies({h}, full), 1u);
+    ASSERT_EQ(hx.pool->tracked_bodies(), 1u);
+    live[1]->hs = false;   // the only eligible peer is gone
+    for (int i = 0; i < 10; ++i) {
+        hx.advance(kCoinPoolBodyRetrySec + 1);
+        hx.pool->poll();
+    }
+    EXPECT_EQ(hx.pool->tracked_bodies(), 0u);
+    EXPECT_EQ(asks_for(hx, h), 0u) << "never asked of an ineligible peer";
+}
+
+// The host's body filter: an announced body is asked of a peer it accepts,
+// not of the announcer; a held block's parent too.
+TEST(BtcCoinPeerPool, TheHostsBodyFilterCoversEveryBody)
+{
+    Diversity d;
+    d.customize = [](CoinPeerPoolHost& h) {
+        h.body_eligible = [](const PoolPeer& p) { return (p.services() & 1) != 0; };
+    };
+    Harness hx(20, 8, d);
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    ASSERT_EQ(live.size(), 3u);
+    live[0]->svc = 1;   // the only full peer
+    const auto hdr = make_header(hx.root, 341);
+    hx.add(hdr);
+    const uint256 h = pool_header_hash(hdr);
+    EXPECT_FALSE(live[1]->hooks.fetch(h, true)) << "not asked of the announcer";
+    EXPECT_EQ(live[0]->asked_for(h), 1u);
+    EXPECT_EQ(asks_for(hx, h), 1u);
+    // A held block (its parent's body not connected): the parent is asked of
+    // the full peer too.
+    hx.track_utxo = true;
+    hx.utxo_best = hx.height;
+    const auto c = make_chain(h, 2, 342);
+    for (const auto& x : c)
+        hx.add(x);
+    const uint256 c0 = pool_header_hash(c[0]);
+    const uint256 c1 = pool_header_hash(c[1]);
+    ASSERT_EQ(hx.pool->fetch_bodies({c1}), 1u);
+    EXPECT_EQ(live[0]->asked_for(c1), 1u);
+    live[0]->hooks.full_block(body_of(c[1]));
+    EXPECT_EQ(live[0]->asked_for(c0), 1u);
+    EXPECT_EQ(asks_for(hx, c0), 1u);
 }
 
 TEST(BtcCoinPeerPool, EligibleBodiesAreAskedOnlyOfEligiblePeers)
