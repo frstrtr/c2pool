@@ -50,6 +50,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/check_transaction.hpp>
+#include <core/coin/script_verify.hpp>
 #include <core/coin/sigop_cost.hpp>
 #include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/utxo_view_cache.hpp>
@@ -58,6 +59,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <span>
+#include <thread>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -87,6 +92,9 @@ struct MempoolEntry {
     time_t   time_added{0};
     int64_t  sigop_cost{-1};    // GetTransactionSigOpCost under the pool's rules (-1: not known yet)
     bool     dup_inputs{false}; // an outpoint spent twice within it (set at insertion)
+    bool     scripts_ok{false};  // its scripts passed under verified_flags (set_script_flags)
+    uint32_t verified_flags{0};  // the script flags they passed under
+    uint64_t generation{0};      // the pool's insertion count when it entered (a script result names it)
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -382,6 +390,85 @@ public:
         return m_lock_time_cutoff;
     }
 
+    // ─── Script checks ───────────────────────────────────────────────────
+
+    /// The consensus script flags of the block at a height (ltc_script_flags
+    /// / doge_script_flags with the network's heights).
+    using ScriptFlagsFn = std::function<uint32_t(uint32_t height)>;
+    /// The script check: core::coin::verify_tx_scripts.
+    using ScriptVerifyFn = std::function<core::coin::ScriptVerdict(
+        std::span<const uint8_t>, const std::vector<core::coin::SpentOutput>&, uint32_t)>;
+    /// Drops a peer whose tx fails under the mandatory flags (called on the
+    /// pool's worker thread).
+    using DropPeerFn = std::function<void(const std::string& peer)>;
+
+    /// Templates take no tx from this pool until set_script_flags: one ERROR
+    /// line, and every selection is empty (template_scripts_unset).
+    void require_script_flags() { m_require_script_flags.store(true); }
+
+    /// Script checks on. A tx admitted with every input known is checked on
+    /// the pool's own worker thread, against the coins it spends (the view's,
+    /// or an in-pool parent's outputs) under `flags(h)` for h the block being
+    /// built, with `verify`. Until its scripts pass under the flags of the
+    /// block a selection builds, the selection leaves it out. Set once,
+    /// before txs arrive.
+    void set_script_flags(ScriptFlagsFn flags, ScriptVerifyFn verify) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_script_flags = std::move(flags);
+            m_script_verify = std::move(verify);
+        }
+        start_script_worker();
+    }
+    bool script_checks_on() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return static_cast<bool>(m_script_flags);
+    }
+    void set_on_drop_peer(DropPeerFn fn) {
+        std::lock_guard<std::mutex> lock(m_job_mu);
+        m_on_drop_peer = std::move(fn);
+    }
+
+    /// The tip the next block builds on. A new one forgets every wtxid
+    /// refused so far (Core resets recentRejects on a tip change).
+    void set_tip_hash(const uint256& tip) {
+        std::lock_guard<std::mutex> lock(m_recent_mu);
+        if (tip == m_recent_tip)
+            return;
+        m_recent_tip = tip;
+        m_recent_rejects.clear();
+        m_recent_order.clear();
+    }
+    bool recently_refused(const uint256& wtxid) const {
+        std::lock_guard<std::mutex> lock(m_recent_mu);
+        return m_recent_rejects.count(wtxid) != 0;
+    }
+
+    /// Blocks until no script check waits or runs.
+    void wait_scripts_idle() const {
+        std::unique_lock<std::mutex> lock(m_job_mu);
+        m_idle_cv.wait(lock, [this] { return (m_jobs.empty() && !m_job_running) || m_worker_stop.load(); });
+    }
+
+    /// Stops the worker: no check starts, those waiting are dropped (their
+    /// txs stay unverified), the one running finishes and its result is not
+    /// applied. Idempotent; the destructor calls it first.
+    void stop_script_worker() {
+        {
+            std::lock_guard<std::mutex> lock(m_job_mu);
+            m_worker_stop.store(true);
+            m_jobs.clear();
+        }
+        m_job_cv.notify_all();
+        m_idle_cv.notify_all();
+        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
+            m_worker.join();
+    }
+    std::thread::id script_worker_id() const { return m_worker_id.load(); }
+    bool script_worker_stopping() const { return m_worker_stop.load(); }
+
+    ~Mempool() { stop_script_worker(); }
+
     /// Counts every time an entry became priced (admitted priced, a child or
     /// an orphan priced by its parent, a fee recomputed after a block, a fee
     /// set): a caller compares it before and after admit() to learn whether
@@ -450,6 +537,14 @@ public:
             cb_length,               // bad-cb-length
             prevout_null,            // bad-txns-prevout-null
             coinbase,                // a coinbase, never a mempool tx
+            // Core relay policy bounds (policy/policy.h) and the script
+            // checks (set_script_flags).
+            tx_size,                 // tx-size: weight above MAX_STANDARD_TX_WEIGHT (Dogecoin: at it or above)
+            too_many_sigops,         // bad-txns-too-many-sigops: sigop cost above MAX_STANDARD_TX_SIGOPS_COST
+            recent_reject,           // its wtxid was refused since the tip last changed (Core recentRejects)
+            verify_backlog,          // MAX_SCRIPT_JOBS script checks are waiting
+            mandatory_script_verify_flag_failed,      // its scripts fail under the mandatory flags (P2SH): its sender is dropped
+            non_mandatory_script_verify_flag_failed,  // its scripts pass under P2SH alone, fail under the block's flags
             count
         };
         Code     code{malformed};
@@ -463,6 +558,33 @@ public:
     /// Core MAX_BLOCK_WEIGHT / 4 (4,000,000 / 4), Dogecoin Core 1.14
     /// MAX_BLOCK_BASE_SIZE: 1,000,000 bytes on both.
     static constexpr uint64_t MAX_TX_BASE_SIZE = 1'000'000;
+
+    /// Core relay policy bounds, the same values on both chains. Weight
+    /// MAX_STANDARD_TX_WEIGHT: Litecoin Core 0.21.4 policy/policy.h:24, a tx
+    /// above it is refused (policy.cpp:89); Dogecoin Core 1.14.9
+    /// policy/policy.h:34, a tx at it or above (policy.cpp:72). Sigop cost
+    /// MAX_STANDARD_TX_SIGOPS_COST = MAX_BLOCK_SIGOPS_COST / 5 = 80,000 / 5
+    /// (0.21.4 policy/policy.h:30, consensus/consensus.h:20, validation.cpp:748;
+    /// 1.14.9 policy/policy.h:38, consensus/consensus.h:19,
+    /// validation.cpp:784), counted under STANDARD_SCRIPT_VERIFY_FLAGS: P2SH
+    /// and witness sigops, legacy and P2SH ones at scale 4.
+    static constexpr uint32_t MAX_STANDARD_TX_WEIGHT = 400'000;
+    static constexpr int64_t  MAX_STANDARD_TX_SIGOPS_COST = 80'000 / 5;
+    static constexpr core::coin::sigops::SigopRules STANDARD_SIGOP_RULES{true, true, 4, 80'000};
+
+    /// Whether a tx of `weight` is refused as tx-size on this pool's chain.
+    bool tx_size_refused(uint32_t weight) const {
+        return is_dogecoin(m_limits) ? weight >= MAX_STANDARD_TX_WEIGHT : weight > MAX_STANDARD_TX_WEIGHT;
+    }
+
+    /// Script checks waiting for the worker, at most (verify_backlog past it).
+    static constexpr size_t MAX_SCRIPT_JOBS = 5'000;
+    /// Wtxids refused since the tip last changed, at most (Core keeps 120,000
+    /// in a rolling filter); the oldest is forgotten first.
+    static constexpr size_t MAX_RECENT_REJECTS = 50'000;
+    /// Mandatory script flags (Litecoin Core 0.21.4 script/standard.h:121,
+    /// Dogecoin Core 1.14.9 script/standard.h:43: SCRIPT_VERIFY_P2SH).
+    static constexpr uint32_t MANDATORY_SCRIPT_FLAGS = core::coin::script_flags::P2SH;
 
     /// The Reject code of a core::coin::check_transaction reason.
     static Reject::Code check_transaction_code(const std::string& why) {
@@ -505,6 +627,12 @@ public:
             case Reject::prevout_null:           return "prevout_null";
             case Reject::coinbase:               return "coinbase";
             case Reject::non_bip68_final:        return "non_bip68_final";
+            case Reject::tx_size:                return "tx_size";
+            case Reject::too_many_sigops:        return "too_many_sigops";
+            case Reject::recent_reject:          return "recent_reject";
+            case Reject::verify_backlog:         return "verify_backlog";
+            case Reject::mandatory_script_verify_flag_failed:     return "mandatory_script_verify_flag_failed";
+            case Reject::non_mandatory_script_verify_flag_failed: return "non_mandatory_script_verify_flag_failed";
             case Reject::count:                  break;
         }
         return "unknown";
@@ -532,6 +660,13 @@ public:
         std::atomic<uint64_t> orphans_dropped{0};       // orphans expired, evicted or too large
         std::atomic<uint64_t> admitted_unpriced{0};     // admitted with a view but fee unknown (an input the partial view lacks)
         std::atomic<uint64_t> relay_ineligible_skipped{0}; // selections that left a tx out: its announcers do not qualify yet (enable_relay_quorum)
+        std::atomic<uint64_t> scripts_verified{0};       // txs whose scripts passed (set_script_flags)
+        std::atomic<uint64_t> script_verify_us_total{0}; // time the worker spent checking scripts
+        std::atomic<uint64_t> script_verify_us_max{0};   // the longest check of one tx
+        std::atomic<uint64_t> script_results_stale{0};   // results for a tx no longer in the pool as checked
+        std::atomic<uint64_t> script_peers_dropped{0};   // senders dropped for a mandatory failure
+        std::atomic<uint64_t> template_unverified_left_out{0}; // txs selections left out: scripts not passed under the block's flags
+        std::atomic<uint64_t> template_scripts_unset{0}; // selections that took no tx: script checks required, not set
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -559,8 +694,16 @@ public:
     /// (non_bip68_final, litecoind PreChecks: CheckSequenceLocks before
     /// CheckTxInputs). Fees are computed as add_tx does. An
     /// admitted tx admits the orphans waiting for it.
-    std::optional<Reject> admit(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
-        auto r = admit_one(tx, utxo, /*count=*/true);
+    /// Core relay policy bounds: weight (tx_size) right after
+    /// CheckTransaction, sigop cost (too_many_sigops) once every input is
+    /// known. A wtxid refused since the tip last changed is refused at once
+    /// (recent_reject). With script checks on (set_script_flags), a tx whose
+    /// every input is known is admitted unverified and checked on the pool's
+    /// worker; `from_peer` (its sender) is dropped if its scripts fail under
+    /// the mandatory flags.
+    std::optional<Reject> admit(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo,
+                                const std::string& from_peer = std::string()) {
+        auto r = admit_one(tx, utxo, /*count=*/true, from_peer);
         if (!r && utxo)
             promote_orphans_of(compute_txid(tx), utxo);
         return r;
@@ -568,9 +711,10 @@ public:
 
 private:
     std::optional<Reject> admit_one(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo,
-                                    bool count) {
+                                    bool count, const std::string& from_peer = std::string()) {
         Reject r;
         r.txid = compute_txid(tx);
+        const uint256 wtxid = compute_wtxid(tx);
         // A refused tx keeps no relay record, but for a duplicate (the
         // notes qualify the stored copy) and a parked orphan (they wait
         // with it).
@@ -579,9 +723,14 @@ private:
             if (count)
                 m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
             if (c != Reject::duplicate && c != Reject::missing_inputs)
-                m_relay_quorum.forget(compute_wtxid(tx));
+                m_relay_quorum.forget(wtxid);
             return r;
         };
+
+        // Refused since the tip last changed: not looked at again (Core
+        // AlreadyHaveTx, recentRejects; keyed by wtxid).
+        if (recently_refused(wtxid))
+            return refuse(Reject::recent_reject);
 
         // Core CheckTransaction first (Litecoin Core consensus/tx_check.cpp,
         // Dogecoin Core 1.14 validation.cpp), then the mempool coinbase rule;
@@ -593,6 +742,15 @@ private:
                     [](const MutableTransaction& t) { return pack(TX_NO_WITNESS(t)).size(); }, why,
                     tx.IsMWEBOnly()))
                 return refuse(check_transaction_code(why));
+        }
+        // Core IsStandardTx: tx-size (Dogecoin refuses at the bound too).
+        {
+            uint32_t base_size = 0, witness_size = 0, weight = 0;
+            compute_tx_weight(tx, base_size, witness_size, weight);
+            if (tx_size_refused(weight)) {
+                note_recent_reject(wtxid);
+                return refuse(Reject::tx_size);
+            }
         }
         if (tx.m_hogEx)
             return refuse(Reject::hogex);
@@ -635,6 +793,9 @@ private:
         if (cut.height != 0 && !is_final_tx(tx, cut.height, cut.mtp))
             return refuse(Reject::non_final);
 
+        std::optional<std::vector<core::coin::SpentOutput>> spent;
+        bool queue_job = false;
+        uint32_t job_flags = 0;
         if (utxo) {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_pool.count(r.txid))
@@ -664,16 +825,41 @@ private:
                 // Only a set built from genesis knows the input is not there:
                 // a partial view admits the tx fee-unknown, as before.
                 if (utxo->anchor_height() == 0) {
-                    park_orphan_locked(tx, r.txid, missing);
+                    park_orphan_locked(tx, r.txid, missing, from_peer);
                     return refuse(Reject::missing_inputs);
                 }
                 break;
             }
+            // Every input known: the coins it spends (the view's, or an
+            // in-pool parent's outputs, never anything a peer sends), its
+            // sigop cost under the standard flags, and its script check.
+            if (inputs == Inputs::Ok) {
+                spent = spent_outputs_locked(tx, utxo);
+                if (spent) {
+                    const auto cost = tx_sigop_cost(tx, STANDARD_SIGOP_RULES,
+                        [&](size_t i) -> const std::vector<unsigned char>* { return &(*spent)[i].script_pubkey; });
+                    if (cost && *cost > MAX_STANDARD_TX_SIGOPS_COST) {
+                        erase_orphan_locked(r.txid);
+                        note_recent_reject(wtxid);
+                        return refuse(Reject::too_many_sigops);
+                    }
+                    const uint32_t h = spend_height_locked();
+                    if (m_script_flags && h != 0) {
+                        job_flags = m_script_flags(h);
+                        queue_job = true;
+                    }
+                }
+            }
         }
 
+        if (queue_job && script_jobs_waiting() >= MAX_SCRIPT_JOBS)
+            return refuse(Reject::verify_backlog);
         const uint64_t priced_before = m_priced_seq.load(std::memory_order_relaxed);
-        if (!add_tx_unchecked(tx, utxo))
+        uint64_t generation = 0;
+        if (!add_tx_impl(tx, utxo, &generation))
             return refuse(Reject::duplicate);
+        if (queue_job)
+            enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags, from_peer});
         if (count) {
             m_stats.admitted.fetch_add(1, std::memory_order_relaxed);
             if (utxo && m_priced_seq.load(std::memory_order_relaxed) == priced_before)
@@ -761,15 +947,15 @@ public:
     int retry_orphans(core::coin::UTXOViewCache* utxo) {
         if (!utxo)
             return 0;
-        std::vector<std::pair<uint256, MutableTransaction>> ready;
+        std::vector<ResolvedOrphan> ready;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             expire_orphans_locked(std::time(nullptr));
             ready = take_resolved_orphans_locked(all_orphans_locked(), utxo);
         }
         int admitted = 0;
-        for (const auto& [txid, tx] : ready) {
-            if (!admit_one(tx, utxo, /*count=*/false)) {
+        for (const auto& [txid, tx, from_peer] : ready) {
+            if (!admit_one(tx, utxo, /*count=*/false, from_peer)) {
                 ++admitted;
                 m_stats.orphans_promoted.fetch_add(1, std::memory_order_relaxed);
                 admitted += promote_orphans_of(txid, utxo);
@@ -822,6 +1008,13 @@ public:
             {"orphans_dropped", m_stats.orphans_dropped.load(std::memory_order_relaxed)},
             {"admitted_unpriced", m_stats.admitted_unpriced.load(std::memory_order_relaxed)},
             {"still_unknown", unpriced_count()},
+            {"scripts_verified", m_stats.scripts_verified.load(std::memory_order_relaxed)},
+            {"script_verify_us_total", m_stats.script_verify_us_total.load(std::memory_order_relaxed)},
+            {"script_verify_us_max", m_stats.script_verify_us_max.load(std::memory_order_relaxed)},
+            {"script_results_stale", m_stats.script_results_stale.load(std::memory_order_relaxed)},
+            {"script_peers_dropped", m_stats.script_peers_dropped.load(std::memory_order_relaxed)},
+            {"template_unverified_left_out", m_stats.template_unverified_left_out.load(std::memory_order_relaxed)},
+            {"template_scripts_unset", m_stats.template_scripts_unset.load(std::memory_order_relaxed)},
         };
     }
 
@@ -857,6 +1050,11 @@ public:
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
     /// Returns false if the txid is already in the pool.
     bool add_tx_unchecked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo = nullptr) {
+        return add_tx_impl(tx, utxo, nullptr);
+    }
+
+private:
+    bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation) {
         uint256 txid = compute_txid(tx);
         const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
@@ -873,6 +1071,9 @@ public:
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
         entry.dup_inputs  = dup_inputs;
+        entry.generation  = ++m_generation;
+        if (generation)
+            *generation = entry.generation;
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
@@ -915,6 +1116,7 @@ public:
         return true;
     }
 
+public:
     /// Remove a single transaction by txid.
     void remove_tx(const uint256& txid) {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1124,7 +1326,8 @@ public:
     /// Up to max_weight BIP141 weight units of transactions in arrival order
     /// (oldest first), without feerates (the test/ suites). The selection's
     /// belt holds here too: no tx no block can carry (an MWEB part, witness
-    /// data on a chain without segwit, an outpoint spent twice within it).
+    /// data on a chain without segwit, an outpoint spent twice within it),
+    /// and with script checks on, none whose scripts have not passed.
     std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<MutableTransaction> result;
@@ -1135,6 +1338,8 @@ public:
                 continue;
             const auto& entry = it->second;
             if (entry.dup_inputs || !block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
+                continue;
+            if (m_script_flags && !entry.scripts_ok)
                 continue;
             if (total_weight + entry.weight > max_weight)
                 continue;
@@ -1232,6 +1437,15 @@ public:
         std::vector<SelectedTx> result;
         uint64_t total_fees = 0;
         uint32_t total_weight = 0;
+        // Script checks required (require_script_flags) and not set: no tx.
+        if (m_require_script_flags.load() && !m_script_flags) {
+            m_stats.template_scripts_unset.fetch_add(1, std::memory_order_relaxed);
+            if (!m_scripts_unset_logged.exchange(true))
+                LOG_ERROR << "[EMB-" << (is_dogecoin(m_limits) ? "DOGE" : "LTC")
+                          << "] Mempool: script checks are required and not set"
+                          << " (set_script_flags): its templates carry no transactions";
+            return {std::move(result), total_fees};
+        }
         std::set<uint256> selected;
         // Per-template consumed outpoints: one entry per input of every
         // selected tx, so no outpoint is spent twice.
@@ -1300,6 +1514,20 @@ public:
                 }
             if (ineligible)
                 m_stats.relay_ineligible_skipped.fetch_add(ineligible, std::memory_order_relaxed);
+        }
+        // Script checks (set_script_flags): a tx is taken only once its
+        // scripts passed under the flags of the block being built; its
+        // descendants wait (parents before children below).
+        if (m_script_flags) {
+            const uint32_t need = m_script_flags(spend_height);
+            uint64_t unverified = 0;
+            for (const auto& [txid, entry] : m_pool)
+                if (!barred.count(txid) && (!entry.scripts_ok || (entry.verified_flags & need) != need)) {
+                    barred.insert(txid);
+                    ++unverified;
+                }
+            if (unverified)
+                m_stats.template_unverified_left_out.fetch_add(unverified, std::memory_order_relaxed);
         }
 
         // Can `entry` join the template given the current selection state?
@@ -1761,10 +1989,19 @@ private:
         MutableTransaction   tx;
         time_t               time_added{0};
         std::vector<uint256> parents;  // the missing parents' txids
+        std::string          from_peer; // its sender (Core: COrphanTx::fromPeer)
+    };
+
+    /// An orphan whose inputs are all known now, taken out to be admitted.
+    struct ResolvedOrphan {
+        uint256            txid;
+        MutableTransaction tx;
+        std::string        from_peer;
     };
 
     void park_orphan_locked(const MutableTransaction& tx, const uint256& txid,
-                            const std::vector<uint256>& parents) {
+                            const std::vector<uint256>& parents,
+                            const std::string& from_peer = std::string()) {
         if (m_orphans.count(txid))
             return;
         uint32_t base_size = 0, witness_size = 0, weight = 0;
@@ -1789,6 +2026,7 @@ private:
         o.tx = tx;
         o.time_added = now;
         o.parents = parents;
+        o.from_peer = from_peer;
         for (const auto& p : parents)
             m_orphans_by_parent.emplace(p, txid);
         m_orphans.emplace(txid, std::move(o));
@@ -1868,9 +2106,9 @@ private:
     /// Of `candidates`, take out of the orphan set those whose inputs now
     /// resolve (view or pool) or are invalid: admit_one decides about them.
     /// One still missing an input stays, with its expiry.
-    std::vector<std::pair<uint256, MutableTransaction>>
+    std::vector<ResolvedOrphan>
     take_resolved_orphans_locked(const std::vector<uint256>& candidates, core::coin::UTXOViewCache* utxo) {
-        std::vector<std::pair<uint256, MutableTransaction>> out;
+        std::vector<ResolvedOrphan> out;
         for (const auto& txid : candidates) {
             auto o = m_orphans.find(txid);
             if (o == m_orphans.end())
@@ -1878,7 +2116,7 @@ private:
             std::vector<uint256> missing;
             if (check_inputs_locked(o->second.tx, utxo, missing) == Inputs::Missing)
                 continue;
-            out.emplace_back(txid, o->second.tx);
+            out.push_back(ResolvedOrphan{txid, o->second.tx, o->second.from_peer});
             erase_orphan_locked(txid);
         }
         return out;
@@ -1892,7 +2130,7 @@ private:
         while (!work.empty()) {
             const uint256 p = work.front();
             work.pop_front();
-            std::vector<std::pair<uint256, MutableTransaction>> waiting;
+            std::vector<ResolvedOrphan> waiting;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 std::vector<uint256> candidates;
@@ -1901,8 +2139,8 @@ private:
                     candidates.push_back(it->second);
                 waiting = take_resolved_orphans_locked(candidates, utxo);
             }
-            for (const auto& [txid, tx] : waiting) {
-                if (!admit_one(tx, utxo, /*count=*/false)) {
+            for (const auto& [txid, tx, from_peer] : waiting) {
+                if (!admit_one(tx, utxo, /*count=*/false, from_peer)) {
                     ++admitted;
                     m_stats.orphans_promoted.fetch_add(1, std::memory_order_relaxed);
                     work.push_back(txid);
@@ -2095,6 +2333,209 @@ private:
         }
     }
 
+    // ─── Script checks: the worker ─────────────────────────────────────────
+
+    /// One tx's script check: what it spends (copied when admitted) and the
+    /// pool entry it was admitted as (txid, wtxid, generation).
+    struct ScriptJob {
+        uint256                              txid;
+        uint256                              wtxid;
+        uint64_t                             generation{0};
+        MutableTransaction                   tx;
+        std::vector<core::coin::SpentOutput> spent;
+        uint32_t                             flags{0};
+        std::string                          from_peer;
+    };
+
+    /// The coin each input spends: the view's, else an in-pool parent's
+    /// output. nullopt when one is not found (the view moved meanwhile).
+    std::optional<std::vector<core::coin::SpentOutput>>
+    spent_outputs_locked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) const {
+        std::vector<core::coin::SpentOutput> out;
+        out.reserve(tx.vin.size());
+        for (const auto& vin : tx.vin) {
+            core::coin::Coin coin;
+            if (utxo->get_coin(core::coin::Outpoint(vin.prevout.hash, vin.prevout.index), coin)) {
+                out.push_back(core::coin::SpentOutput{coin.scriptPubKey.m_data, coin.value});
+                continue;
+            }
+            auto parent = m_pool.find(vin.prevout.hash);
+            if (parent == m_pool.end() || vin.prevout.index >= parent->second.tx.vout.size())
+                return std::nullopt;
+            const auto& o = parent->second.tx.vout[vin.prevout.index];
+            out.push_back(core::coin::SpentOutput{o.scriptPubKey.m_data, o.value});
+        }
+        return out;
+    }
+
+    void note_recent_reject(const uint256& wtxid) {
+        std::lock_guard<std::mutex> lock(m_recent_mu);
+        if (!m_recent_rejects.insert(wtxid).second)
+            return;
+        m_recent_order.push_back(wtxid);
+        if (m_recent_order.size() > MAX_RECENT_REJECTS) {
+            m_recent_rejects.erase(m_recent_order.front());
+            m_recent_order.pop_front();
+        }
+    }
+
+    size_t script_jobs_waiting() const {
+        std::lock_guard<std::mutex> lock(m_job_mu);
+        return m_jobs.size();
+    }
+
+    void enqueue_script_job(ScriptJob job) {
+        {
+            std::lock_guard<std::mutex> lock(m_job_mu);
+            if (m_worker_stop.load())
+                return;
+            m_jobs.push_back(std::move(job));
+        }
+        m_job_cv.notify_one();
+    }
+
+    void start_script_worker() {
+        std::lock_guard<std::mutex> lock(m_job_mu);
+        if (m_worker.joinable() || m_worker_stop.load())
+            return;
+        m_worker = std::thread([this] { script_worker_loop(); });
+    }
+
+    void script_worker_loop() {
+        m_worker_id.store(std::this_thread::get_id());
+        for (;;) {
+            ScriptJob job;
+            {
+                std::unique_lock<std::mutex> lock(m_job_mu);
+                m_job_cv.wait(lock, [this] { return m_worker_stop.load() || !m_jobs.empty(); });
+                if (m_worker_stop.load()) {
+                    m_job_running = false;
+                    m_idle_cv.notify_all();
+                    return;
+                }
+                job = std::move(m_jobs.front());
+                m_jobs.pop_front();
+                m_job_running = true;
+            }
+            try {
+                run_script_job(job);
+            } catch (const std::exception& e) {
+                LOG_WARNING << "[EMB] Mempool: script check of " << job.txid.GetHex().substr(0, 16)
+                            << " did not run: " << e.what() << " (the tx stays unverified)";
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_job_mu);
+                m_job_running = false;
+            }
+            m_idle_cv.notify_all();
+        }
+    }
+
+    /// Core CheckInputScripts with the block's flags; a failure is checked
+    /// again under the mandatory flags alone (P2SH): passing them, it is
+    /// non-mandatory (TX_NOT_STANDARD, its sender kept), else mandatory
+    /// (TX_CONSENSUS, its sender dropped: MaybePunishNodeForTx). Litecoin
+    /// Core 0.21.4 validation.cpp:1620-1643, net_processing.cpp:1171-1180;
+    /// Dogecoin Core 1.14.9 validation.cpp:1495-1512. The library refuses
+    /// witness data without the witness flag, so the second check reads the
+    /// tx without it: without the witness flag the interpreter never reads a
+    /// witness. A check that could not run refuses the tx and keeps its sender.
+    void run_script_job(const ScriptJob& job) {
+        ScriptVerifyFn verify;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            verify = m_script_verify;
+        }
+        if (!verify)
+            return;
+        auto bytes_of = [](auto& stream) {
+            const auto sp = stream.get_span();
+            return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sp.data()), sp.size());
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        auto full = pack(TX_WTXID(job.tx));
+        const core::coin::ScriptVerdict v = verify(bytes_of(full), job.spent, job.flags);
+        Reject::Code fail = Reject::count;   // none: the scripts pass
+        if (!v.ok) {
+            fail = Reject::mandatory_script_verify_flag_failed;
+            if (v.request != core::coin::RequestError::none) {
+                fail = Reject::non_mandatory_script_verify_flag_failed;
+            } else if (job.flags & ~MANDATORY_SCRIPT_FLAGS) {
+                auto bare = pack(TX_NO_WITNESS(job.tx));
+                if (verify(bytes_of(bare), job.spent, job.flags & MANDATORY_SCRIPT_FLAGS).ok)
+                    fail = Reject::non_mandatory_script_verify_flag_failed;
+            }
+        }
+        const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        m_stats.script_verify_us_total.fetch_add(us, std::memory_order_relaxed);
+        uint64_t prev_max = m_stats.script_verify_us_max.load(std::memory_order_relaxed);
+        while (us > prev_max && !m_stats.script_verify_us_max.compare_exchange_weak(prev_max, us)) {}
+        if (m_worker_stop.load())
+            return;   // stopped meanwhile: the result is not applied
+        apply_script_result(job, fail);
+    }
+
+    /// The result for the entry the job was admitted as (txid, wtxid and
+    /// generation): a pass marks it, a failure removes it and its in-pool
+    /// descendants. A tx no longer in the pool as checked (a block, a
+    /// conflict, an eviction; or another copy since) is left as it is.
+    void apply_script_result(const ScriptJob& job, Reject::Code fail) {
+        const bool passed = fail == Reject::count;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_pool.find(job.txid);
+            const bool current = it != m_pool.end() && it->second.wtxid == job.wtxid
+                              && it->second.generation == job.generation;
+            if (!current)
+                m_stats.script_results_stale.fetch_add(1, std::memory_order_relaxed);
+            if (passed) {
+                if (current) {
+                    it->second.scripts_ok = true;
+                    it->second.verified_flags = job.flags;
+                    m_stats.scripts_verified.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                m_stats.by_code[fail].fetch_add(1, std::memory_order_relaxed);
+                if (current)
+                    remove_with_descendants_locked(job.txid);
+            }
+        }
+        if (passed)
+            return;
+        note_recent_reject(job.wtxid);
+        if (fail != Reject::mandatory_script_verify_flag_failed || job.from_peer.empty())
+            return;
+        DropPeerFn drop;
+        {
+            std::lock_guard<std::mutex> lock(m_job_mu);
+            drop = m_on_drop_peer;
+        }
+        if (drop && !m_worker_stop.load()) {
+            m_stats.script_peers_dropped.fetch_add(1, std::memory_order_relaxed);
+            drop(job.from_peer);
+        }
+    }
+
+    /// Remove `txid` and every in-pool tx spending its outputs, in turn.
+    void remove_with_descendants_locked(const uint256& txid) {
+        std::deque<uint256> work{txid};
+        while (!work.empty()) {
+            const uint256 t = work.front();
+            work.pop_front();
+            auto it = m_pool.find(t);
+            if (it == m_pool.end())
+                continue;
+            const uint32_t n_out = static_cast<uint32_t>(it->second.tx.vout.size());
+            for (uint32_t n = 0; n < n_out; ++n) {
+                auto so = m_spent_outputs.find(std::make_pair(t, n));
+                if (so != m_spent_outputs.end())
+                    work.push_back(so->second);
+            }
+            remove_tx_locked(t);
+        }
+    }
+
     // ─── State ───────────────────────────────────────────────────────────
 
     mutable std::mutex m_mutex;
@@ -2150,6 +2591,29 @@ private:
     std::mutex m_mweb_seen_mutex;
     std::set<uint256> m_mweb_seen;
     std::deque<uint256> m_mweb_seen_order;
+
+    // Script checks (set_script_flags): the block's flags by height and the
+    // check (m_mutex), the worker's queue (m_job_mu) and thread.
+    ScriptFlagsFn  m_script_flags;
+    ScriptVerifyFn m_script_verify;
+    std::atomic<bool> m_require_script_flags{false};
+    mutable std::atomic<bool> m_scripts_unset_logged{false};
+    uint64_t m_generation{0};                      // insertions so far (m_mutex)
+    mutable std::mutex m_job_mu;
+    std::condition_variable m_job_cv;
+    mutable std::condition_variable m_idle_cv;
+    std::deque<ScriptJob> m_jobs;
+    bool m_job_running{false};
+    std::atomic<bool> m_worker_stop{false};
+    std::atomic<std::thread::id> m_worker_id{};
+    DropPeerFn m_on_drop_peer;                      // (m_job_mu)
+    std::thread m_worker;
+
+    // Wtxids refused since the tip last changed (Core recentRejects).
+    mutable std::mutex m_recent_mu;
+    std::set<uint256> m_recent_rejects;
+    std::deque<uint256> m_recent_order;
+    uint256 m_recent_tip;
 };
 
 } // namespace coin

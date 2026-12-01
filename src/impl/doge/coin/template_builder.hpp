@@ -440,9 +440,11 @@ private:
 
 /// A DOGE pool's admission cutoff (Mempool::set_lock_time_cutoff): the block
 /// after `tip_hash`, at its height + 1 with its median time past (no BIP68
-/// on Dogecoin). Set at start and on every tip change.
+/// on Dogecoin); and the tip its refused wtxids are kept for
+/// (Mempool::set_tip_hash). Set at start and on every tip change.
 inline void set_lock_time_cutoff(Mempool& pool, const HeaderChain& chain, const uint256& tip_hash)
 {
+    pool.set_tip_hash(tip_hash);
     if (const auto e = chain.get_header(tip_hash))
         pool.set_lock_time_cutoff(e->height + 1, TemplateBuilder::median_time_past(chain, *e));
 }
