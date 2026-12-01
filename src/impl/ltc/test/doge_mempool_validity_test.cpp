@@ -24,6 +24,7 @@
 
 #include <cctype>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace {
@@ -395,4 +396,75 @@ TEST(DogeMempool, OnlyABodyOnTheActiveChainCleansThePool)
                             " chain ? chain->height() : 0, !doge_lane || connected_now);")),
               std::string::npos) << "the accrual lane's call";
     EXPECT_EQ(src.find("clean_before_header"), std::string::npos);
+}
+
+// A DOGE template takes only txs final in its block (IsFinalTx at its height
+// and its parent's median time past), whatever the pool holds; admission
+// refuses a tx not final in the block after the tip once the cutoff is set
+// (doge::coin::set_lock_time_cutoff, at start and on every tip change).
+TEST(DogeMempool, ATemplateTakesOnlyTxsFinalInItsBlock)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    const int64_t mtp = doge::coin::TemplateBuilder::median_time_past(tip.chain, *tip.chain.tip());
+    ASSERT_GE(mtp, 500'000'000) << "a time-based lock below";
+    const uint32_t next = TIP + 1;
+    core::coin::UTXOViewCache view(nullptr);
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    auto locked = [&](uint8_t tag, uint32_t locktime) {
+        const Outpoint op(hash_tag(0x9d, tag), 0);
+        view.add_coin(op, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+        auto tx = spend(op.txid, op.index, DOGE_SUBSIDY - 100000000, tag);
+        tx.locktime = locktime;
+        tx.vin[0].sequence = 0xfffffffe;
+        EXPECT_FALSE(pool.admit(tx, &view).has_value()) << "no cutoff yet: admitted";
+        return tx;
+    };
+    const auto h_late = locked(1, next);                         // final from next + 1
+    const auto h_ok = locked(2, next - 1);
+    const auto t_late = locked(3, static_cast<uint32_t>(mtp));   // final once the MTP passes it
+    const auto t_ok = locked(4, static_cast<uint32_t>(mtp - 1));
+
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    std::set<std::string> got;
+    for (const auto& e : t["transactions"])
+        got.insert(e["txid"].get<std::string>());
+    EXPECT_EQ(got, (std::set<std::string>{txid_of(h_ok).GetHex(), txid_of(t_ok).GetHex()}))
+        << "a tx not final in the template's block was taken, or a final one left out";
+    (void)h_late;
+    (void)t_late;
+
+    doge::coin::set_lock_time_cutoff(pool, tip.chain, tip.hash());
+    EXPECT_EQ(pool.lock_time_cutoff().height, next);
+    EXPECT_EQ(pool.lock_time_cutoff().mtp, mtp);
+    auto admit = [&](uint8_t tag, uint32_t locktime) {
+        const Outpoint op(hash_tag(0x9e, tag), 0);
+        view.add_coin(op, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+        auto tx = spend(op.txid, op.index, DOGE_SUBSIDY - 100000000, tag);
+        tx.locktime = locktime;
+        tx.vin[0].sequence = 0xfffffffe;
+        const auto r = pool.admit(tx, &view);
+        return r ? std::string(Mempool::reject_code_name(r->code)) : std::string("admitted");
+    };
+    EXPECT_EQ(admit(5, next), "non_final");
+    EXPECT_EQ(admit(6, next - 1), "admitted");
+    EXPECT_EQ(admit(7, static_cast<uint32_t>(mtp)), "non_final");
+    EXPECT_EQ(admit(8, static_cast<uint32_t>(mtp - 1)), "admitted");
+
+    // main_ltc sets it at start and on every DOGE tip change.
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    size_t uses = 0;
+    for (size_t at = src.find("doge::coin::set_lock_time_cutoff("); at != std::string::npos;
+         at = src.find("doge::coin::set_lock_time_cutoff(", at + 1))
+        ++uses;
+    EXPECT_EQ(uses, 2u);
+    const auto tip_handler = src.find("doge_chain->set_on_tip_changed(");
+    const auto in_handler = src.find("doge::coin::set_lock_time_cutoff(*pool, *chain, new_tip);", tip_handler);
+    EXPECT_NE(in_handler, std::string::npos) << "not on the DOGE tip change";
 }

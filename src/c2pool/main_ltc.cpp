@@ -9976,6 +9976,9 @@ int main(int argc, char* argv[]) {
                                              doge_full_lane, fpool, full, announcer, tip_rr,
                                              old_tip, old_height, new_tip, new_height]() {
                                       try {
+                                        // Admission's finality: the block after the new tip.
+                                        if (pool)
+                                            doge::coin::set_lock_time_cutoff(*pool, *chain, new_tip);
                                         // The full set's lane sees every tip change (on its pool).
                                         if (doge_full_lane && fpool && full->schedule_ready.load()) {
                                             boost::asio::post(*fpool, [doge_full_lane, old_tip, old_height, new_tip,
@@ -10041,6 +10044,9 @@ int main(int argc, char* argv[]) {
                                             }); // end post(ioc)
                                     });
                                 LOG_INFO << "[EMB-DOGE] Chain reorg handler registered";
+                                if (doge_pool)
+                                    if (const auto t = doge_chain->tip())
+                                        doge::coin::set_lock_time_cutoff(*doge_pool, *doge_chain, t->block_hash);
                                 // Once at startup: a reorg whose tip was persisted but
                                 // whose UTXO side never ran (crash in between) fires no
                                 // tip change.

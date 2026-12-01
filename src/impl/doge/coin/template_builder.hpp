@@ -230,10 +230,13 @@ public:
                              : nullptr;
 
         // ── Transactions from mempool: priced txs only (fee-sorted) ──────
+        // Final in the block being built: its height, its parent's median
+        // time past (dogecoind's mempool, STANDARD_LOCKTIME_VERIFY_FLAGS; a
+        // block's own time is no lower). Coinbase maturity at its height.
         ltc::coin::Mempool::SelectionSeed seed;
         seed.sigop_cost = static_cast<int64_t>(coinbase_sigops) * pool.sigop_rules().scale;
         auto [selected_txs, total_fees] = degraded == nullptr
-            ? pool.get_sorted_txs_with_fees(max_weight, &seed)
+            ? pool.get_sorted_txs_with_fees(max_weight, ltc::coin::LockTimeCutoff{next_h, mtp, {}}, &seed)
             : std::pair<std::vector<ltc::coin::Mempool::SelectedTx>, uint64_t>{};
 
         // Dogecoin has no segwit (dogecoind ContextualCheckBlock:
@@ -433,6 +436,15 @@ private:
     std::atomic<uint32_t> m_reserve_bytes{0};
     std::atomic<uint32_t> m_coinbase_sigops{TemplateBuilder::COINBASE_SIGOP_RESERVE};
 };
+
+/// A DOGE pool's admission cutoff (Mempool::set_lock_time_cutoff): the block
+/// after `tip_hash`, at its height + 1 with its median time past (no BIP68
+/// on Dogecoin). Set at start and on every tip change.
+inline void set_lock_time_cutoff(Mempool& pool, const HeaderChain& chain, const uint256& tip_hash)
+{
+    if (const auto e = chain.get_header(tip_hash))
+        pool.set_lock_time_cutoff(e->height + 1, TemplateBuilder::median_time_past(chain, *e));
+}
 
 } // namespace coin
 } // namespace doge
