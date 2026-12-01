@@ -90,6 +90,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>
+#include <core/netgroup.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
@@ -115,6 +116,16 @@
 namespace btc::coin {
 
 inline constexpr size_t  kCoinPoolTargetPeers       = 8;
+// Outbound diversity: one slot per network group (core::netgroup: an IPv4 /16,
+// an IPv6 /32), as Bitcoin Core keeps its outbound peers; a host that allows it
+// (allow_same_group_when_short) takes a second one in a held group only when
+// no candidate from a new group is left and slots are short, never more than
+// this many per group.
+inline constexpr size_t  kCoinPoolMaxPerGroupShort  = 2;
+// How many candidates a host asks its peer manager for (get_peers_to_connect's
+// depth): the pool dials only what it needs, one per network group, so it
+// needs candidates from beyond the best-scored few, which may share a group.
+inline constexpr int     kCoinPoolCandidateDepth    = 64;
 inline constexpr int64_t kCoinPoolTickSec           = 12;
 inline constexpr int64_t kCoinPoolPollSec           = 3;
 inline constexpr int64_t kCoinPoolDialTimeoutSec    = 30;
@@ -363,6 +374,14 @@ struct BasicCoinPeerPoolHost {
     std::function<std::unique_ptr<PoolPeer>(const NetService& addr, PoolPeerHooks hooks)> dial;
     /// Candidate peers not in `exclude` (the peer manager's get_peers_to_connect).
     std::function<std::vector<PeerEndpoint>(const std::set<std::string>& exclude)> candidates;
+    /// Outbound diversity. A candidate's network group (optional; unset =
+    /// core::netgroup); explicitly configured peers (--peer), exempt from the
+    /// one-per-group rule (optional; unset = none); and whether a second peer
+    /// may take a held group when no new group is left and slots are short
+    /// (at most kCoinPoolMaxPerGroupShort per group; off by default).
+    std::function<std::string(const PeerEndpoint&)> netgroup;
+    std::function<bool(const PeerEndpoint&)>        is_explicit;
+    bool                                            allow_same_group_when_short{false};
     /// Peer manager reports (optional).
     std::function<void(const std::string&)> connected;
     std::function<void(const std::string&)> disconnected;
@@ -621,6 +640,7 @@ private:
     struct Slot {
         uint64_t              id{0};
         std::string           key;
+        std::string           group;   // its network group (an explicit peer's too)
         bool                  routable{false};
         std::unique_ptr<PoolPeer> peer;
         Clock::time_point     dialed_at{};
@@ -875,24 +895,55 @@ private:
         if (need == 0 || !m_host.candidates || !m_host.dial)
             return;
         std::set<std::string> exclude;
-        for (const auto& [key, s] : m_slots)
+        std::map<std::string, size_t> held;   // slots per network group
+        for (const auto& [key, s] : m_slots) {
             exclude.insert(key);
+            ++held[s->group];
+        }
+        // One slot per network group. An explicit peer is exempt from the
+        // check but holds its group, as Core counts a manual connection.
+        // Candidates in a held group wait for the second pass.
+        std::vector<std::pair<PeerEndpoint, std::string>> same_group;
         for (const auto& ep : m_host.candidates(exclude)) {
             if (need == 0)
                 break;
             const std::string key = ep.to_string();
             if (m_slots.count(key))
                 continue;
-            dial(ep, key, t);
+            std::string group = m_host.netgroup ? m_host.netgroup(ep) : core::netgroup(ep);
+            const bool is_explicit = m_host.is_explicit && m_host.is_explicit(ep);
+            if (!is_explicit && held[group] > 0) {
+                same_group.emplace_back(ep, std::move(group));
+                continue;
+            }
+            ++held[group];
+            dial(ep, key, std::move(group), t);
+            --need;
+        }
+        // No new group is left and slots are short: a host that allows it
+        // takes a second peer in a held group, at most kCoinPoolMaxPerGroupShort.
+        if (!m_host.allow_same_group_when_short)
+            return;
+        for (auto& [ep, group] : same_group) {
+            if (need == 0)
+                break;
+            if (held[group] >= kCoinPoolMaxPerGroupShort)
+                continue;
+            const std::string key = ep.to_string();
+            if (m_slots.count(key))
+                continue;
+            ++held[group];
+            dial(ep, key, std::move(group), t);
             --need;
         }
     }
 
-    void dial(const PeerEndpoint& ep, const std::string& key, Clock::time_point t)
+    void dial(const PeerEndpoint& ep, const std::string& key, std::string group, Clock::time_point t)
     {
         auto slot = std::make_unique<Slot>();
         slot->id = ++m_next_id;
         slot->key = key;
+        slot->group = std::move(group);
         slot->routable = ep.is_routable();
         slot->dialed_at = t;
         slot->peer = m_host.dial(ep.to_net_service(), hooks(key, slot->id));

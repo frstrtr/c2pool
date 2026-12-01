@@ -326,6 +326,9 @@ Harness::Harness(size_t n_candidates)
         }
         return out;
     };
+    // The candidates (45.2.<i>.9) share one /16: each address is a group of
+    // its own here (the host's netgroup seam), as before the one-per-group rule.
+    h.netgroup = [](const PeerEndpoint& ep) { return ep.host(); };
     h.connected = [this](const std::string& k) { ++connected_reports[k]; };
     h.disconnected = [this](const std::string& k) { reported_disconnected.insert(k); };
     h.dial_failed = [this](const std::string& k) { reported_failed.insert(k); };

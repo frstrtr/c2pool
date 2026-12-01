@@ -1461,6 +1461,17 @@ int run_embedded(bool coin_p2p_discover,
                         peer.enable_mempool_request();   // BIP35 pull (skipped if peer !NODE_BLOOM)
                 });
         };
+        // Outbound diversity: one slot per network group (core::netgroup),
+        // the explicit fork peers exempt. The NODE_BLAKE2B fork network is
+        // small, so a second peer may take a held group when no new group is
+        // left and slots are short (at most 2 per group).
+        ph.is_explicit = [explicit_list](const PeerEndpoint& ep) {
+            for (const auto& ns : *explicit_list)
+                if (auto e = PeerEndpoint::from(ns); e && *e == ep)
+                    return true;
+            return false;
+        };
+        ph.allow_same_group_when_short = true;
         ph.candidates = [explicit_list, mgr, &coin_broadcaster]
                         (const std::set<std::string>& exclude) {
             return bip110::coin::pool_candidates(
@@ -1468,7 +1479,7 @@ int run_embedded(bool coin_p2p_discover,
                 coin_broadcaster ? coin_broadcaster->slot_keys() : std::vector<std::string>{},
                 mgr ? std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)>(
                           [mgr](const std::set<std::string>& taken) {
-                              return mgr->get_peers_to_connect(taken);
+                              return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);
                           })
                     : nullptr);
         };

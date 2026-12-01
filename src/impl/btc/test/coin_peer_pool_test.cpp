@@ -7,6 +7,12 @@
 #include <gtest/gtest.h>
 
 #include <impl/btc/coin/coin_peer_pool.hpp>
+#include <core/netgroup.hpp>
+#include <impl/btc/coin/coin_peer_manager.hpp>
+
+#include <boost/asio/io_context.hpp>
+#include <fstream>
+#include <iterator>
 
 #include <algorithm>
 #include <chrono>
@@ -72,6 +78,17 @@ std::pair<Transaction, uint256> make_tx(uint32_t locktime)
 
 struct FakePeer;
 
+// Outbound diversity in the harness. The default candidates (44.1.<i>.7) share
+// one /16, so the default harness gives each address a group of its own (the
+// host's netgroup seam) and the tests that predate the rule run as before.
+struct Diversity {
+    bool per_host_groups = true;          // false: core::netgroup
+    bool allow_short = false;             // allow_same_group_when_short
+    std::set<std::string> explicit_keys;  // host:port of explicit peers
+    // The candidate source (unset: the harness's `candidates` list).
+    std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> source;
+};
+
 struct Harness {
     Clock::time_point t = Clock::time_point{} + std::chrono::hours(1000);
     std::map<std::string, FakePeer*> peers;   // current connections by key
@@ -95,7 +112,8 @@ struct Harness {
     int forwarded_txs = 0;
     std::unique_ptr<CoinPeerPool> pool;
 
-    explicit Harness(size_t n_candidates = 20, size_t target = kCoinPoolTargetPeers);
+    explicit Harness(size_t n_candidates = 20, size_t target = kCoinPoolTargetPeers,
+                     Diversity div = {});
 
     std::vector<uint256> locator() const { return {root}; }
 
@@ -174,7 +192,7 @@ struct FakePeer : PoolPeer {
     }
 };
 
-Harness::Harness(size_t n_candidates, size_t target)
+Harness::Harness(size_t n_candidates, size_t target, Diversity div)
 {
     root = some_hash(0);
     tip_hash = root;
@@ -197,6 +215,15 @@ Harness::Harness(size_t n_candidates, size_t target)
         }
         return out;
     };
+    if (div.source)
+        h.candidates = div.source;
+    if (div.per_host_groups)
+        h.netgroup = [](const PeerEndpoint& ep) { return ep.host(); };
+    h.allow_same_group_when_short = div.allow_short;
+    if (!div.explicit_keys.empty())
+        h.is_explicit = [keys = div.explicit_keys](const PeerEndpoint& ep) {
+            return keys.count(ep.to_string()) != 0;
+        };
     h.connected = [this](const std::string& k) { ++connected_reports[k]; };
     h.disconnected = [this](const std::string& k) { reported_disconnected.insert(k); };
     h.dial_failed = [this](const std::string& k) { reported_failed.insert(k); };
@@ -1341,4 +1368,162 @@ TEST(BtcCoinPeerPool, DroppedConnectionEventsAreIgnored)
     EXPECT_EQ(hx.forwarded_txs, 0);
     saved.block_announced(some_hash(45));
     EXPECT_EQ(hx.announced, 0);
+}
+
+// ── Outbound diversity: one slot per network group ────────────────────────
+namespace {
+
+std::set<std::string> dialed_groups(Harness& hx)
+{
+    std::set<std::string> out;
+    for (const auto& [key, p] : hx.peers)
+        out.insert(core::netgroup(key.substr(0, key.rfind(':'))));
+    return out;
+}
+
+}  // namespace
+
+// Two candidates in one /16: one dial; in two /16s: both.
+TEST(BtcCoinPeerPool, OneSlotPerNetworkGroup)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{/*per_host_groups=*/false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 1u);
+
+    Harness hy(0, kCoinPoolTargetPeers, Diversity{false});
+    hy.caught_up = true;
+    hy.candidates = {{"44.1.0.7", 8333}, {"44.2.0.7", 8333}};
+    hy.pool->tick();
+    EXPECT_EQ(hy.pool->slot_count(), 2u);
+}
+
+// Eight candidates over three /16s: exactly three dials; the other slots stay
+// empty until a candidate from a new group appears (no doubling up).
+TEST(BtcCoinPeerPool, EightCandidatesInThreeGroupsGiveThreeDials)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"44.1.2.7", 8333},
+                     {"51.7.0.1", 8333}, {"51.7.3.1", 8333}, {"51.7.4.1", 8333},
+                     {"88.9.0.2", 8333}, {"88.9.5.2", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 3u);
+    EXPECT_EQ(dialed_groups(hx), (std::set<std::string>{"4:44.1", "4:51.7", "4:88.9"}));
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 3u);   // still three: no group is new
+
+    hx.candidates.push_back({"95.3.0.4", 8333});   // a new group appears
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 4u);
+}
+
+// An explicit peer is exempt from the rule.
+TEST(BtcCoinPeerPool, ExplicitPeerIsExemptFromTheGroupRule)
+{
+    Diversity d{false};
+    d.explicit_keys = {"44.1.9.7:8333"};
+    Harness hx(0, kCoinPoolTargetPeers, d);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}, {"44.1.8.7", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 2u);
+    EXPECT_EQ(hx.peers.count("44.1.0.7:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("44.1.9.7:8333"), 1u);   // explicit, in a held group
+    EXPECT_EQ(hx.peers.count("44.1.8.7:8333"), 0u);
+}
+
+// IPv6 by /32; LAN and loopback addresses are not grouped together.
+TEST(BtcCoinPeerPool, Ipv6GroupsAndLanPeers)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"2a01:4f8:1:2::1", 8333}, {"2a01:4f8:9:9::1", 8333}, {"2a02:4f8:1:2::1", 8333},
+                     {"192.168.1.10", 8333}, {"192.168.1.11", 8333}, {"127.0.0.1", 18444}};
+    hx.pool->tick();
+    // 2a01:04f8 once, 2a02:04f8, and every LAN/loopback address: 5 dials.
+    EXPECT_EQ(hx.pool->slot_count(), 5u);
+    EXPECT_EQ(hx.peers.count("2a01:4f8:9:9::1:8333"), 0u);
+}
+
+// The small fork network's shape: three candidates in one /16. A host that
+// allows it takes a second peer there (no new group is left, slots are short),
+// never a third; without the flag, one.
+TEST(BtcCoinPeerPool, SameGroupWhenShortIsCappedAtTwo)
+{
+    for (bool allow : {false, true}) {
+        Diversity d{false};
+        d.allow_short = allow;
+        Harness hx(0, kCoinPoolTargetPeers, d);
+        hx.caught_up = true;
+        hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"44.1.2.7", 8333}};
+        hx.pool->tick();
+        EXPECT_EQ(hx.pool->slot_count(), allow ? 2u : 1u) << "allow=" << allow;
+    }
+    // New groups first: with a new group on offer, it takes that before a
+    // second peer in a held group.
+    Diversity d{false};
+    d.allow_short = true;
+    Harness hx(0, /*target=*/2, d);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"51.7.0.1", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 2u);
+    EXPECT_EQ(hx.peers.count("51.7.0.1:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("44.1.1.7:8333"), 0u);
+}
+
+// An explicit peer is exempt from the check but holds its group: a candidate in
+// the explicit peer's /16 gets no dial.
+TEST(BtcCoinPeerPool, ExplicitPeerHoldsItsGroup)
+{
+    Diversity d{false};
+    d.explicit_keys = {"1.2.3.4:8333"};
+    Harness hx(0, kCoinPoolTargetPeers, d);
+    hx.caught_up = true;
+    hx.candidates = {{"1.2.3.4", 8333}, {"1.2.9.9", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 1u);
+    EXPECT_EQ(hx.peers.count("1.2.3.4:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("1.2.9.9:8333"), 0u);
+}
+
+// The candidates come from the peer manager deep enough to reach new groups:
+// its best-scored peers share one /16, and the next ones sit in four others.
+// With target 4 the pool dials one of the first and three of the others.
+TEST(BtcCoinPeerPool, DeepCandidatesReachNewGroups)
+{
+    boost::asio::io_context ioc;
+    btc::coin::BtcPeerManagerConfig cfg;
+    cfg.addrman_key0 = 0x51f2a3b4c5d6e7f0ULL;   // a fixed bucket key: deterministic addrman
+    cfg.addrman_key1 = 0x0f1e2d3c4b5a6978ULL;
+    btc::coin::BtcCoinPeerManager mgr(ioc, "BTC", ".", cfg);
+    for (const char* host : {"8.8.0.1", "8.8.0.2", "8.8.0.3", "9.9.0.1", "23.5.0.1", "31.7.0.1", "45.1.0.1"})
+        mgr.add_discovered_peer(NetService(host, 8333));
+    ASSERT_EQ(mgr.peer_stats().total, 7);
+    // The three in 8.8/16 score best (a broadcast success each).
+    for (const char* key : {"8.8.0.1:8333", "8.8.0.2:8333", "8.8.0.3:8333"})
+        mgr.record_broadcast_success(key);
+
+    Diversity d{false};
+    d.source = [&mgr](const std::set<std::string>& exclude) {
+        return mgr.get_peers_to_connect(exclude, kCoinPoolCandidateDepth);
+    };
+    Harness hx(0, /*target=*/4, d);
+    hx.caught_up = true;
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 4u);
+    EXPECT_EQ(dialed_groups(hx).size(), 4u);
+    EXPECT_EQ(dialed_groups(hx).count("4:8.8"), 1u);
+}
+
+// main_btc asks its peer manager for that depth.
+TEST(BtcCoinPeerPool, MainAsksTheManagerForDeepCandidates)
+{
+    std::ifstream in(BTC_MAIN_SRC);
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(src.empty());
+    EXPECT_NE(src.find("coin_peer_mgr->get_peers_to_connect(exclude, btc::coin::kCoinPoolCandidateDepth)"),
+              std::string::npos);
 }
