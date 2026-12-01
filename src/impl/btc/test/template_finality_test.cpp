@@ -16,6 +16,12 @@
 //   [4] With no UTXO view a locking input's height is unknown: left out.
 //   [5] TemplateBuilder builds for the next block (the tip's height + 1, the
 //       tip's median time past).
+//   [6] A version -1 tx is a version >= 2 one (the version is read as
+//       unsigned): its BIP68 locks hold.
+//   [7] A time lock's coin time through TemplateBuilder: the median time
+//       past of the block before the coin's on the tip's branch, over a full
+//       window of known headers (BranchMedianTimes; one that reaches the
+//       seeded root, or is deeper than its walk, is unknown: not met).
 // Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
@@ -87,6 +93,26 @@ LockTimeCutoff cutoff(std::map<uint32_t, int64_t> mtps = {})
                                   return std::nullopt;
                               return it->second;
                           }};
+}
+
+// `n` regtest headers on `chain`'s tip, the block at height k (from the
+// seeded root at 0) at time t0 + k x 600.
+void mine(btc::coin::HeaderChain& chain, uint32_t n, int64_t t0)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto tip = chain.tip();
+        ASSERT_TRUE(tip.has_value());
+        btc::coin::BlockHeaderType h;
+        h.m_version = 0x20000000;
+        h.m_previous_block = tip->block_hash;
+        h.m_timestamp = static_cast<uint32_t>(t0 + static_cast<int64_t>(tip->height + 1) * 600);
+        h.m_bits = 0x207fffff;   // regtest powLimit
+        h.m_nonce = 0;
+        const uint256 limit = btc::coin::target_from_bits(h.m_bits);
+        while (!(btc::coin::block_hash(h) <= limit))
+            ++h.m_nonce;
+        ASSERT_TRUE(chain.add_header(h));
+    }
 }
 
 struct Rig {
@@ -248,4 +274,58 @@ TEST(BtcTemplateFinality, TheTemplateIsBuiltForTheNextBlock)
     EXPECT_EQ(txids.count(h_out.GetHex()), 0u) << "nLockTime at the next block's height";
     EXPECT_EQ(txids.count(t_in.GetHex()), 1u);
     EXPECT_EQ(txids.count(t_out.GetHex()), 0u) << "nLockTime at the tip's median time past";
+}
+
+// [6]
+TEST(BtcTemplateFinality, AVersionMinusOneTxKeepsItsBip68Locks)
+{
+    Rig r;
+    const auto out = r.add(spend(r.coin_at(18, H - 9), 0, -1, 10));
+    const auto in  = r.add(spend(r.coin_at(19, H - 10), 0, -1, 10));
+    const auto sel = r.selected(cutoff());
+    EXPECT_EQ(sel.count(out), 0u) << "its height lock reaches the block's height";
+    EXPECT_EQ(sel.count(in), 1u);
+}
+
+// [7]
+TEST(BtcTemplateFinality, BranchMedianTimesWalkTheTipsBranch)
+{
+    btc::coin::HeaderChain chain{btc::coin::BTCChainParams::regtest()};
+    ASSERT_TRUE(chain.init());
+    mine(chain, 30, MTP);
+    const auto tip = chain.tip();
+    ASSERT_TRUE(tip.has_value());
+    btc::coin::BranchMedianTimes b(chain, *tip);
+    EXPECT_EQ(b.at(30), MTP + 25 * 600);   // heights 20..30
+    EXPECT_EQ(b.at(20), MTP + 15 * 600);
+    EXPECT_EQ(b.at(11), MTP + 6 * 600);    // heights 1..11
+    EXPECT_FALSE(b.at(10).has_value()) << "its window reaches the seeded root";
+    EXPECT_FALSE(b.at(31).has_value()) << "above the tip";
+    btc::coin::BranchMedianTimes capped(chain, *tip, /*max_depth=*/25);
+    EXPECT_EQ(capped.at(16), MTP + 11 * 600);   // 25 blocks: heights 6..30
+    EXPECT_FALSE(capped.at(15).has_value()) << "deeper than its walk";
+}
+
+TEST(BtcTemplateFinality, ATimeLockThroughTheTemplateBuilder)
+{
+    btc::coin::HeaderChain chain{btc::coin::BTCChainParams::regtest()};
+    ASSERT_TRUE(chain.init());
+    mine(chain, 30, MTP);   // the tip's median time past: MTP + 25 x 600
+    Rig r;
+    // A coin at 21: its time is the median time past of block 20,
+    // MTP + 15 x 600, 6000 s before the tip's; 11 x 512 = 5632 is met,
+    // 12 x 512 = 6144 is not.
+    const auto met   = r.add(spend(r.coin_at(51, 21), 0, 2, SEQUENCE_LOCKTIME_TYPE_FLAG | 11));
+    const auto unmet = r.add(spend(r.coin_at(52, 21), 0, 2, SEQUENCE_LOCKTIME_TYPE_FLAG | 12));
+    // A coin at 5: block 4's window reaches the seeded root, so its time is
+    // unknown and even a lock of 512 s is not met.
+    const auto rooted = r.add(spend(r.coin_at(53, 5), 0, 2, SEQUENCE_LOCKTIME_TYPE_FLAG | 1));
+    auto wd = btc::coin::TemplateBuilder::build_template(chain, r.pool);
+    ASSERT_TRUE(wd.has_value());
+    std::set<std::string> txids;
+    for (const auto& t : wd->m_data.at("transactions"))
+        txids.insert(t.at("txid").get<std::string>());
+    EXPECT_EQ(txids.count(met.GetHex()), 1u);
+    EXPECT_EQ(txids.count(unmet.GetHex()), 0u);
+    EXPECT_EQ(txids.count(rooted.GetHex()), 0u);
 }

@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <ctime>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -246,6 +247,65 @@ inline uint32_t median_time_past(const HeaderChain& chain, const IndexEntry& tip
     return times[times.size() / 2];
 }
 
+/// How far below the tip BranchMedianTimes walks (more than any BIP68 time
+/// lock reaches: 0xffff x 512 s).
+inline constexpr size_t kMtpWalkMaxDepth = 65'536;
+
+/// Median times past on the branch ending at `tip`, for BIP68 coin times:
+/// walked back from `tip` by prev-hash (a concurrent reorg cannot splice in
+/// another branch) and kept while one template is built. at(h): the median
+/// time past of the block at height h over a full MEDIAN_TIME_SPAN window of
+/// known headers; nullopt (fails closed: a time lock on that coin is not
+/// met) above the tip, or when the window reaches the seeded root (its
+/// header is not known), a missing header or more than `max_depth` blocks
+/// below the tip.
+class BranchMedianTimes {
+public:
+    BranchMedianTimes(const HeaderChain& chain, const IndexEntry& tip,
+                      size_t max_depth = kMtpWalkMaxDepth)
+        : m_chain(&chain), m_tip_height(tip.height), m_max_depth(max_depth)
+    {
+        if (tip.header.m_previous_block.IsNull()) {   // the root
+            m_end = true;
+            return;
+        }
+        m_times.push_back(tip.header.m_timestamp);
+        m_next = tip.header.m_previous_block;
+    }
+
+    std::optional<int64_t> at(uint32_t h)
+    {
+        if (h > m_tip_height)
+            return std::nullopt;
+        const size_t i = m_tip_height - h;   // m_times[i] is the block at h
+        if (i + MEDIAN_TIME_SPAN > m_max_depth)
+            return std::nullopt;
+        while (m_times.size() < i + MEDIAN_TIME_SPAN) {
+            if (m_end)
+                return std::nullopt;
+            const auto e = m_chain->get_header(m_next);
+            if (!e || e->header.m_previous_block.IsNull()) {   // missing, or the root
+                m_end = true;
+                return std::nullopt;
+            }
+            m_times.push_back(e->header.m_timestamp);
+            m_next = e->header.m_previous_block;
+        }
+        std::array<uint32_t, MEDIAN_TIME_SPAN> w{};
+        std::copy_n(m_times.begin() + static_cast<std::ptrdiff_t>(i), MEDIAN_TIME_SPAN, w.begin());
+        std::sort(w.begin(), w.end());
+        return static_cast<int64_t>(w[MEDIAN_TIME_SPAN / 2]);
+    }
+
+private:
+    const HeaderChain*    m_chain;
+    uint32_t              m_tip_height;
+    size_t                m_max_depth;
+    std::vector<uint32_t> m_times;   // [k]: the block at m_tip_height - k
+    uint256               m_next;    // the next block down
+    bool                  m_end{false};
+};
+
 /// Core UpdateTime: the earliest valid time is MTP + 1; never go below it.
 inline uint32_t clamp_block_time(uint32_t now, uint32_t mtp)
 {
@@ -369,16 +429,12 @@ public:
         // ── Transactions from mempool (fee-sorted when UTXO available) ────
         // Final in this block (IsFinalTx at next_h and the tip's median time
         // past, BIP113) with their BIP68 relative lock-times met; mtp_at gives
-        // the median time past of an ancestor on this chain (a time lock's
-        // coin time).
+        // the median time past of an ancestor on the tip's branch (a time
+        // lock's coin time; BranchMedianTimes).
+        auto branch = std::make_shared<BranchMedianTimes>(chain, tip);
         const core::coin::LockTimeCutoff cutoff{
             next_h, static_cast<int64_t>(mtp),
-            [&chain](uint32_t h) -> std::optional<int64_t> {
-                const auto e = chain.get_header_by_height(h);
-                if (!e)
-                    return std::nullopt;
-                return static_cast<int64_t>(median_time_past(chain, *e));
-            }};
+            [branch](uint32_t h) -> std::optional<int64_t> { return branch->at(h); }};
         auto [selected_txs, total_fees] =
             pool.get_sorted_txs_with_fees(max_tx_weight, max_tx_sigop_cost, cutoff);
 
