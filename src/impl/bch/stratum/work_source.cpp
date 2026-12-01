@@ -105,6 +105,11 @@ BCHWorkSource::BCHWorkSource(bch::coin::HeaderChain&       chain,
     // reasonable client watchdog -- so idle BCH sessions stay stable backups.
     // Transport/liveness only; ZERO wire-byte and consensus change.
     config_.keepalive_notify_sec = 25;
+    // A job is issued only with the atomic header snapshot the per-connection
+    // coinbase carries (build_connection_coinbase): its header comes from the
+    // template its coinbase was built over, and a session without a payout
+    // (before mining.authorize) is issued no job.
+    config_.require_job_snapshot = true;
     LOG_INFO << "[BCH-STRATUM] BCHWorkSource constructed (testnet="
              << (is_testnet_ ? "1" : "0") << ")";
 }
@@ -486,6 +491,11 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     // Byte-shape (PPLNS split + sv>=36 donation P2SH + OP_RETURN ref_hash) is
     // consensus-bearing -> pinned by the coinbase-KAT vs the p2pool-merged-v36
     // BCH oracle; any divergence is a HARD STOP, not a silent ship.
+    // No payout (a session before mining.authorize): no coinbase, so no job
+    // (require_job_snapshot) -- never a job whose shares cannot be minted.
+    if (payout_script.empty())
+        return {};
+
     auto wd = cached_template();
     if (!wd) return {};
 
@@ -719,6 +729,13 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     result.coinb2 = HexStr(std::span<const uint8_t>(coinb2.data(), coinb2.size()));
 
     auto& snap = result.snapshot;
+    // The job's header, from the template this coinbase was built over.
+    snap.has_header      = true;
+    snap.gbt_prevhash    = wd->m_data.value("previousblockhash", std::string());
+    snap.header_version  = static_cast<uint32_t>(wd->m_data.value("version", 0));
+    snap.block_nbits_hex = wd->m_data.value("bits", std::string());
+    snap.curtime         = curtime;
+    snap.height          = height;
     snap.subsidy       = coinbasevalue;
     snap.segwit_active = false;   // BCH: never SegWit
     snap.frozen_ref.share_version   = rh_result.share_version;
@@ -863,16 +880,23 @@ nlohmann::json BCHWorkSource::mining_submit(
             // base58 only (BCH's native CashAddr yields Invalid and falls through
             // to the coin-registered decoder below), derived from the active
             // network so a --regtest legacy address is accepted.
+            // The payout the job committed to (its coinbase and ref_hash were
+            // built for it), whatever the session's username is now. A job
+            // without one: the username's script, as before.
             std::vector<unsigned char> payout_script;
-            auto amatch = core::classify_address_for_coin(
-                username, bch::address_acceptance(is_testnet_, is_regtest_),
-                payout_script);
-            if (amatch == core::AddressCoinMatch::Foreign)
-                LOG_WARNING << "[BCH-STRATUM] REJECTED foreign-coin payout address "
-                               "(user=" << username << ") — not a BCH address; "
-                               "refusing to misdirect funds";
-            else if (amatch == core::AddressCoinMatch::Invalid)
-                payout_script = core::address_to_script(username);  // CashAddr decoder
+            if (job->has_payout) {
+                payout_script = job->payout_script;
+            } else {
+                auto amatch = core::classify_address_for_coin(
+                    username, bch::address_acceptance(is_testnet_, is_regtest_),
+                    payout_script);
+                if (amatch == core::AddressCoinMatch::Foreign)
+                    LOG_WARNING << "[BCH-STRATUM] REJECTED foreign-coin payout address "
+                                   "(user=" << username << ") — not a BCH address; "
+                                   "refusing to misdirect funds";
+                else if (amatch == core::AddressCoinMatch::Invalid)
+                    payout_script = core::address_to_script(username);  // CashAddr decoder
+            }
             // #961 B4 — ZERO-HASH160 BURN GUARD (money path): a Foreign (wrong-
             // coin) or otherwise-undecodable username leaves payout_script EMPTY.
             // Building the share anyway made create_local_share() default the

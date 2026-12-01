@@ -547,6 +547,7 @@ int run_ctor_real_block_checks();
 int run_work_source_authorize_refusal_checks();
 // stratum_ibd_gate_test.cpp: no jobs during header IBD, jobs at sync.
 int run_stratum_ibd_gate_checks();
+int run_share_payout_checks();   // share_payout_kat_test.cpp
 
 int main()
 {
@@ -570,6 +571,7 @@ int main()
     // v35 shares carry only a legacy address: refuse logins that have none.
     failures += run_work_source_authorize_refusal_checks();
     failures += run_stratum_ibd_gate_checks();
+    failures += run_share_payout_checks();
 
     if (failures) {
         std::cerr << failures << " CHECK(s) failed\n";
