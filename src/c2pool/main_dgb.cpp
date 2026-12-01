@@ -86,6 +86,7 @@
 #include <impl/dgb/coin/gbt_poller.hpp> // GbtPoller: digibyted GBT on its own thread
 #include <impl/dgb/coin/rpc.hpp>        // NodeRPC — external-daemon submitblock arm (#82)
 #include <impl/dgb/coin/rpc_conf.hpp>   // digibyte.conf creds resolution (rpcpassword off argv)
+#include <impl/dgb/network_plan.hpp>          // dgb::plan_network — what --run reaches out to (--offline)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
 #include <impl/dgb/coin/chain_seeds.hpp>  // dgb::coin::dgb_dns_seeds / dgb_fixed_seeds — DGB mainnet/testnet seed bootstrap
 #include <impl/dgb/config_coin.hpp>     // dgb::CoinParams::MAINNET_RPC_PORT default
@@ -186,7 +187,11 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "       [--analytics-id ID]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
-        << "       [--coin-p2p-discover]\n\n"
+        << "       [--coin-p2p-discover] [--offline|--no-discovery]\n\n"
+        << "  --offline        no coin or DOGE peer discovery (DNS, fixed, HTTP seeds),\n"
+        << "                   no default sharechain seed; the sharechain dials only the\n"
+        << "                   --sharechain-addnode peers (LAN / loopback setups). Wins\n"
+        << "                   over --coin-p2p-discover. Alias --no-discovery\n"
         << "  --data-dir PATH  root all per-instance state here (default ~/.c2pool);\n"
         << "                   isolates co-located instances\n"
         << "Status: pool/sharechain pillars live (Phase B); run-loop up\n"
@@ -322,11 +327,24 @@ int run_node(const core::CoinParams& params, bool testnet,
              const std::string& node_owner_merged_address = "",
              // --v36-ratchet / sharechain.v36_ratchet: enable the V36 AutoRatchet
              // (off: DGB is held at V35, dgb::DgbVersionPolicy).
-             bool v36_ratchet = false)
+             bool v36_ratchet = false,
+             // --offline / --no-discovery (impl/dgb/network_plan.hpp).
+             bool offline = false)
 {
     // Held at V35 (no --v36-ratchet): V36 shares are refused too, from peers
     // and from the store (share_init_verify), before any is loaded.
     dgb::v36_shares_accepted_flag().store(v36_ratchet);
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin and DOGE peer discovery and the default sharechain seed;
+    // the sharechain dials only the --sharechain-addnode peers.
+    const dgb::NetworkPlan net_plan = dgb::plan_network(dgb::NetworkPlanInputs{
+        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest});
+    if (offline)
+        std::cout << "[DGB] offline: coin P2P discovery off, no coin inbound listener, no DOGE peer "
+                     "discovery, no default sharechain seed; the sharechain dials only "
+                  << sharechain_addnodes.size() << " named peer(s)"
+                  << (net_plan.discover_ignored ? "; --coin-p2p-discover ignored" : "") << "\n";
+    coin_p2p_discover = net_plan.coin_discover;
     io::io_context ioc;
 
     // Author/dev donation (p2pool committed donation field). Built-in default
@@ -377,7 +395,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // seeded at :5024. REWARD-SAFE: transport addresses only -- PREFIX/
     // IDENTIFIER/port/proto/share/PPLNS/coinbase untouched; the node JOINS the
     // existing chain via the standard handshake, it cannot fork it.
-    dgb::seed_sharechain_bootstrap(*config.pool(), sharechain_addnodes, regtest);
+    dgb::seed_sharechain_bootstrap(*config.pool(), sharechain_addnodes,
+                                   /*isolated=*/regtest || !net_plan.sharechain_default_seeds);
     if (!sharechain_addnodes.empty()) {
         // Explicit pin: reset any stale public addr book so saved public peers
         // (scored by first_seen/last_seen) can't outrank the pinned target.
@@ -391,7 +410,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     {
         const char* mode_name = !sharechain_addnodes.empty()
             ? "explicit --sharechain-addnode"
-            : (regtest ? "regtest-isolated" : "public-default");
+            : (regtest ? "regtest-isolated" : (offline ? "offline" : "public-default"));
         std::cout << "[DGB] sharechain bootstrap: "
                   << config.pool()->m_bootstrap_addrs.size()
                   << " addr(s) (" << mode_name << ")\n";
@@ -706,16 +725,20 @@ int run_node(const core::CoinParams& params, bool testnet,
                     pm_cfg.max_peers = 20;
                     pm_cfg.min_peers = 4;
                     pm_cfg.valid_ports = {22556, 44556, 44557};
+                    // --offline: the named DOGE daemon only, no seeds or table dials.
+                    pm_cfg.disable_discovery = !net_plan.doge_discover;
                     auto local_daemon = PeerEndpoint::from(cfg.p2p_address, cfg.p2p_port);
                     auto broadcaster = std::make_unique<c2pool::merged::CoinBroadcaster>(
                         ioc, cfg.symbol, prefix, std::move(local_daemon),
                         (net_dir / "doge_bcaster").string(), pm_cfg);
 
-                    broadcaster->peer_manager().set_dns_seeds(
-                        doge::coin::doge_dns_seeds(testnet));
-                    broadcaster->peer_manager().set_fixed_seeds(
-                        doge::coin::doge_fixed_seeds(testnet));
-                    broadcaster->peer_manager().set_http_peer_seeds({{"voidbind.com", 8080}});
+                    if (net_plan.doge_discover) {
+                        broadcaster->peer_manager().set_dns_seeds(
+                            doge::coin::doge_dns_seeds(testnet));
+                        broadcaster->peer_manager().set_fixed_seeds(
+                            doge::coin::doge_fixed_seeds(testnet));
+                        broadcaster->peer_manager().set_http_peer_seeds({{"voidbind.com", 8080}});
+                    }
 
                     // Phase 5.8: AuxPoW-aware DOGE header/block parsers. The
                     // 'headers' message carries AuxPoW-extended headers; the parser
@@ -905,6 +928,13 @@ int run_node(const core::CoinParams& params, bool testnet,
     p2p_node_holder->set_lifetime(p2p_node_holder);
     assert(p2p_node_holder->lifetime_armed() && "DGB sharechain node dial/accept lifetime failed to arm");
     p2p_node.set_target_outbound_peers(4);
+    if (net_plan.sharechain_named_only) {
+        // --offline: never an address learned from a peer or kept in addrs.json.
+        std::vector<NetService> named;
+        for (const auto& [host, port] : sharechain_addnodes)
+            named.emplace_back(host, port);
+        p2p_node.set_outbound_named_only(std::move(named));
+    }
     // Default sharechain P2P port is 5024 (oracle byte-parity); --sharechain-port
     // overrides it for an isolated second instance (G3b tuned-net) without
     // touching the default or any shared-base constant.
@@ -3255,6 +3285,7 @@ int main(int argc, char** argv)
     // taproot (a real consensus floor; operator-gated, not relaxed here).
     bool dev_relax_algo_softforks = false;  // --dev-relax-algo-softforks (dev boot aid)
     bool coin_p2p_discover = false;         // --coin-p2p-discover: DGB-isolated scored/diverse coin-network peer discovery (network-standalone arm; independent of local digibyted)
+    bool offline = false;                   // --offline / --no-discovery (impl/dgb/network_plan.hpp)
     bool serve_mempool_txs = false;         // --embedded-serve-mempool-txs: arm the embedded UTXO fee-proof lane (S1)
     bool serve_mempool_txs_off = false;     // --embedded-serve-mempool-txs=false: explicit opt-out
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
@@ -3360,6 +3391,7 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--no-p2p-relay") == 0) no_p2p_relay = true;
         else if (std::strcmp(argv[i], "--dev-relax-algo-softforks") == 0) dev_relax_algo_softforks = true;
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--offline") == 0 || std::strcmp(argv[i], "--no-discovery") == 0) offline = true;
         else if (std::strcmp(argv[i], "--redistribute") == 0 && i + 1 < argc) {
             redistribute_spec = argv[++i];     // pplns|fee|boost|donate or hybrid "boost:70,donate:20"
         }
@@ -3584,7 +3616,8 @@ int main(int argc, char** argv)
                         sharechain_addnodes,
                         coind_p2p_port,
                         node_owner_merged_address,
-                        v36_ratchet);
+                        v36_ratchet,
+                        offline);
 
     // --selftest, or a bare invocation: drive the live score path so the
     // binary exercises real consensus code, then exit cleanly.

@@ -535,6 +535,13 @@ public:
     /// Set desired number of outbound peers maintained by connection loop.
     /// A value of 0 disables outbound dialing.
     void set_target_outbound_peers(size_t count) { m_target_outbound_peers = count; }
+    /// --offline: outbound sharechain dials go only to these (the
+    /// --sharechain-addnode peers), never to addresses learned or stored.
+    void set_outbound_named_only(std::vector<NetService> named)
+    {
+        m_outbound_named_only = true;
+        m_outbound_named = std::move(named);
+    }
 
     /// Set max total P2P peers (inbound + outbound).
     void set_max_peers(size_t count) { m_max_peers = count; }
@@ -696,6 +703,8 @@ protected:
     static constexpr size_t DEFAULT_TARGET_OUTBOUND_PEERS = 8;
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
+    bool m_outbound_named_only = false;
+    std::vector<NetService> m_outbound_named;
     std::unique_ptr<core::Timer> m_connect_timer;
     // Periodic have_tx/losing_tx delta sweep (core/tx_advertiser.hpp). Cadence
     // mirrors the canonical known-tx removal loop, node.py:298 t.start(10).
