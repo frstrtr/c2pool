@@ -813,7 +813,14 @@ endif()
 # ltc_doge_chain_net.hpp is pure policy (standard library only) -> links nothing.
 add_executable(ltc_doge_regtest_net_kat ltc_doge_regtest_net_kat.cpp)
 target_include_directories(ltc_doge_regtest_net_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ltc_doge_regtest_net_kat PRIVATE MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp")
 add_test(NAME ltc_doge_regtest_net_kat COMMAND ltc_doge_regtest_net_kat)
+# Behaviour: c2pool-ltc --regtest --help exits 0 (the real argument loop).
+if(UNIX)
+  add_test(NAME ltc_regtest_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_regtest_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant
