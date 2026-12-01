@@ -54,16 +54,60 @@ pool_peer_setup(std::function<void(p2p::NodeP2P<ConfigT>&)> more = {})
     };
 }
 
+/// A pooled peer that stops its driver when the pool drops it: a dial still
+/// pending keeps the driver alive, and it must not dial again
+/// (p2p::NodeP2P::stop). Every call goes to the pooled connection.
+template <typename ConfigT>
+class StoppingPoolPeer final : public PoolPeer {
+public:
+    using Inner = NodeP2PPoolPeer<ConfigT>;
+    StoppingPoolPeer(std::unique_ptr<Inner> inner, p2p::NodeP2P<ConfigT>* driver)
+        : m_inner(std::move(inner)), m_driver(driver) {}
+    ~StoppingPoolPeer() override
+    {
+        if (m_driver)
+            m_driver->stop();
+    }
+
+    const Inner& inner() const { return *m_inner; }
+
+    bool handshaked() const override { return m_inner->handshaked(); }
+    std::string subver() const override { return m_inner->subver(); }
+    uint32_t start_height() const override { return m_inner->start_height(); }
+    void send_getheaders(const std::vector<uint256>& locator, const uint256& stop) override
+    {
+        m_inner->send_getheaders(locator, stop);
+    }
+    bool relay_block(const std::vector<unsigned char>& block_bytes) override
+    {
+        return m_inner->relay_block(block_bytes);
+    }
+    void request_block(const uint256& hash) override { m_inner->request_block(hash); }
+    void request_tx(const uint256& txid) override { m_inner->request_tx(txid); }
+    void request_txs(const std::vector<uint256>& txids) override { m_inner->request_txs(txids); }
+
+private:
+    std::unique_ptr<Inner> m_inner;
+    p2p::NodeP2P<ConfigT>* m_driver;   // owned through m_inner (destroyed after it is stopped)
+};
+
 /// A pooled fork-peer connection to `addr`, reporting through `hooks`, with
-/// pool_peer_setup(more) applied before it dials.
+/// pool_peer_setup(more) applied before it dials; its driver is stopped when
+/// the pool drops it.
 template <typename ConfigT>
 inline std::unique_ptr<PoolPeer>
 make_pool_peer(boost::asio::io_context* ioc, ConfigT* config, const NetService& addr,
                PoolPeerHooks hooks, std::function<void(p2p::NodeP2P<ConfigT>&)> more = {})
 {
-    return std::make_unique<NodeP2PPoolPeer<ConfigT>>(ioc, config, addr, std::move(hooks),
-                                                      std::string(),
-                                                      pool_peer_setup<ConfigT>(std::move(more)));
+    p2p::NodeP2P<ConfigT>* driver = nullptr;
+    auto inner = std::make_unique<NodeP2PPoolPeer<ConfigT>>(
+        ioc, config, addr, std::move(hooks), std::string(),
+        pool_peer_setup<ConfigT>([&driver, more = std::move(more)](p2p::NodeP2P<ConfigT>& d) {
+            driver = &d;   // configure runs inside the constructor, before the dial
+            if (more)
+                more(d);
+        }));
+    return std::make_unique<StoppingPoolPeer<ConfigT>>(std::move(inner), driver);
 }
 
 } // namespace bip110::coin
