@@ -90,6 +90,19 @@ ParsedTx parse_tx(std::span<const uint8_t> bytes)
     return out;
 }
 
+/// Refusals that apply to every request once the tx parsed: a tx with no
+/// inputs or no outputs (Core CheckTransaction), and witness data when WITNESS
+/// is not in force. VerifyScript ignores a witness it is not told to check, so
+/// such a tx would pass; a block carrying it is "unexpected-witness"
+/// (ContextualCheckBlock), on Dogecoin always (segwit never activated).
+RequestError structural_refusal(const CTransaction& tx, uint32_t flags)
+{
+    if (tx.vin.empty()) return RequestError::tx_vin_empty;
+    if (tx.vout.empty()) return RequestError::tx_vout_empty;
+    if (!(flags & legacy::SCRIPT_VERIFY_WITNESS) && tx.HasWitness()) return RequestError::unexpected_witness;
+    return RequestError::none;
+}
+
 ScriptVerdict refused(RequestError e)
 {
     ScriptVerdict v;
@@ -136,6 +149,9 @@ const char* request_error_string(RequestError e)
     case RequestError::tx_input_index: return "tx-input-index";
     case RequestError::spent_output_count: return "spent-output-count";
     case RequestError::invalid_flags: return "invalid-flags";
+    case RequestError::unexpected_witness: return "unexpected-witness";
+    case RequestError::tx_vin_empty: return "tx-vin-empty";
+    case RequestError::tx_vout_empty: return "tx-vout-empty";
     }
     return "unknown-request-error";
 }
@@ -149,6 +165,7 @@ ScriptVerdict verify_tx_scripts(std::span<const uint8_t> tx_bytes,
     ParsedTx parsed = parse_tx(tx_bytes);
     if (!parsed.tx) return refused(parsed.error);
     const CTransaction& tx = *parsed.tx;
+    if (const RequestError e = structural_refusal(tx, flags); e != RequestError::none) return refused(e);
     if (spent.size() != tx.vin.size()) return refused(RequestError::spent_output_count);
 
     std::vector<CTxOut> spent_outputs;
@@ -195,6 +212,7 @@ ScriptErrorCode verify_input_script(std::span<const uint8_t> tx_bytes,
     ParsedTx parsed = parse_tx(tx_bytes);
     if (!parsed.tx) return refuse(parsed.error);
     const CTransaction& tx = *parsed.tx;
+    if (const RequestError e = structural_refusal(tx, flags); e != RequestError::none) return refuse(e);
     if (input_index >= tx.vin.size()) return refuse(RequestError::tx_input_index);
 
     // As libbitcoinconsensus without spent outputs: BIP143 data is precomputed,

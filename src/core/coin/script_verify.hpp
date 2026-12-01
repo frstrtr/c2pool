@@ -15,6 +15,19 @@
 // Nothing calls this yet: it is the library half of the script-verification
 // work, kept free of behaviour change. The per-coin flag tables are in
 // impl/ltc/coin/script_flags.hpp and impl/doge/coin/script_flags.hpp.
+//
+// Hazards for callers:
+//  - ok means the scripts pass, not that the tx is valid. It is not Core's
+//    CheckTransaction (output values, MAX_MONEY, duplicate inputs, coinbase
+//    shape) nor any contextual check (fees, locktime, BIP68, sigop limits);
+//    the mempool keeps running its own.
+//  - MWEB (LTC): a tx touching MWEB can pass here and still be invalid. A
+//    peg-in output (OP_9 <32 bytes>) is valid only with a matching peg-in
+//    kernel and the block's HogEx; a HogAddr output (OP_8 <32 bytes>, HogEx
+//    output 0) is an unknown witness version, so spending it passes with no
+//    signature. The LTC mempool must refuse MWEB-touching txs before or after
+//    calling this (today: mempool_mweb_admission_test.cpp and
+//    hogaddr_spend_guard_test.cpp pin those refusals).
 
 #include <cstdint>
 #include <span>
@@ -60,6 +73,10 @@ enum class RequestError : uint8_t {
     tx_input_index,     ///< input index >= vin.size()
     spent_output_count, ///< spent.size() != vin.size()
     invalid_flags,      ///< a combination Core asserts on (WITNESS or CLEANSTACK without P2SH, ...)
+    unexpected_witness, ///< witness data while WITNESS is not in the flags (a block carrying it is
+                        ///< "unexpected-witness" in ContextualCheckBlock)
+    tx_vin_empty,       ///< no inputs ("bad-txns-vin-empty")
+    tx_vout_empty,      ///< no outputs ("bad-txns-vout-empty")
 };
 const char* request_error_string(RequestError e);
 
@@ -88,14 +105,21 @@ struct ScriptVerdict {
 /// The signature checker gets every spent output (PrecomputedTransactionData
 /// with BIP143 and BIP341 data) and MissingDataBehavior::FAIL, so a spend
 /// whose data is missing fails instead of asserting.
+/// Refused before any script runs (see RequestError): no inputs, no outputs,
+/// and witness data when `flags` lacks WITNESS -- the interpreter ignores a
+/// witness it is not told to check, but no block may carry one then.
 ScriptVerdict verify_tx_scripts(std::span<const uint8_t> tx_bytes,
                                 const std::vector<SpentOutput>& spent,
                                 uint32_t flags);
 
 /// Verify ONE input given only its own coin. Legacy and witness v0 spends need
-/// nothing else; a Taproot (witness v1) spend signs every input's coin, so here
-/// its sighash cannot be computed and it fails with
-/// SCRIPT_ERR_SCHNORR_SIG_HASHTYPE -- use verify_tx_scripts for those.
+/// nothing else. A Taproot (witness v1) signature signs every input's coin, so
+/// here its sighash cannot be computed: a key-path spend, and a script-path
+/// spend that checks a signature, fail with SCRIPT_ERR_SCHNORR_SIG_HASHTYPE.
+/// A script-path spend that checks no signature (a hash lock, an OP_TRUE or
+/// OP_SUCCESSx leaf, an unknown leaf version) needs no sighash and can return
+/// OK here. Use verify_tx_scripts for Taproot spends.
+/// The request refusals of verify_tx_scripts apply here too.
 /// A refused request returns kScriptErrUnknown and, if `request` is set, why.
 ScriptErrorCode verify_input_script(std::span<const uint8_t> tx_bytes,
                                     uint32_t input_index,

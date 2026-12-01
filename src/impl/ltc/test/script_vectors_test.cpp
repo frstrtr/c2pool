@@ -13,7 +13,8 @@
 // bytes plus spent outputs, which must agree with the direct interpreter call.
 //
 // BIP341's wallet vectors (Bitcoin Core v27.2 bip341_wallet_vectors.json)
-// cover Taproot key-path spends, which the 0.21-era Litecoin set predates.
+// cover Taproot, which the 0.21-era Litecoin set predates: key-path spends,
+// and the scriptPubKey section's trees, output keys and script paths.
 //
 // This TU includes btclibs headers only (no core/ c2pool headers): c2pool's
 // global uint256 / ::Serialize must not meet the vendored legacy:: types.
@@ -44,6 +45,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -452,6 +454,15 @@ std::string do_script_test(const Source& src, const CScript& scriptPubKey, const
         ++tally.notes["wrapper_refused_invalid_flags"];
         return "";
     }
+    if (verdict.request == core::coin::RequestError::unexpected_witness) {
+        // Witness data under flags without WITNESS: the interpreter ignores it
+        // and may pass, a block may not carry it, so the wrapper refuses it.
+        if (witness.stack.empty() || (flags & legacy::SCRIPT_VERIFY_WITNESS)) {
+            return "wrapper refused unexpected-witness without a witness or with WITNESS";
+        }
+        ++tally.notes["wrapper_refused_unexpected_witness"];
+        return "";
+    }
     if (verdict.request != core::coin::RequestError::none) {
         return std::string("wrapper refused the request: ") + core::coin::request_error_string(verdict.request);
     }
@@ -675,6 +686,11 @@ TEST(ScriptVectors, LitecoinScriptTests)
     const Tally t = run_script_tests(kLitecoin);
     expect_clean(t, "litecoin", "script_tests.json");
     EXPECT_GT(t.notes.count("witness") ? t.notes.at("witness") : 0, 0);
+    // The six "... without WITNESS" vectors carry a witness under flags
+    // without WITNESS: the interpreter passes them, the wrapper refuses them.
+    EXPECT_EQ(t.notes.count("wrapper_refused_unexpected_witness") ? t.notes.at("wrapper_refused_unexpected_witness")
+                                                                   : 0,
+              6);
 }
 
 TEST(ScriptVectors, LitecoinTxValid)
@@ -694,7 +710,11 @@ TEST(ScriptVectors, LitecoinSighash)
 
 TEST(ScriptVectors, DogecoinScriptTests)
 {
-    expect_clean(run_script_tests(kDogecoin), "dogecoin", "script_tests.json");
+    const Tally t = run_script_tests(kDogecoin);
+    expect_clean(t, "dogecoin", "script_tests.json");
+    EXPECT_EQ(t.notes.count("wrapper_refused_unexpected_witness") ? t.notes.at("wrapper_refused_unexpected_witness")
+                                                                   : 0,
+              6);
 }
 
 TEST(ScriptVectors, DogecoinTxValid)
@@ -795,4 +815,155 @@ TEST(ScriptVectors, Bip341KeyPathSpending)
         }
     }
     expect_clean(t, "bitcoin", "bip341_wallet_vectors.json");
+}
+
+namespace {
+
+struct TapTreeLeaf {
+    int id;
+    uint8_t version;
+    std::vector<unsigned char> script;
+};
+
+/// The BIP341 merkle root of a vector's scriptTree (a leaf object, or a
+/// two-element array of subtrees), collecting its leaves.
+legacy::uint256 tap_tree_hash(const json& node, std::vector<TapTreeLeaf>& leaves)
+{
+    if (node.is_object()) {
+        TapTreeLeaf leaf{node.at("id").get<int>(), static_cast<uint8_t>(node.at("leafVersion").get<int>()),
+                         ParseHex(node.at("script").get<std::string>())};
+        leaves.push_back(leaf);
+        return legacy::ComputeTapleafHash(leaf.version, Span<const unsigned char>{leaf.script.data(), leaf.script.size()});
+    }
+    if (!node.is_array() || node.size() != 2) throw std::runtime_error("bad scriptTree node");
+    const legacy::uint256 a = tap_tree_hash(node[0], leaves);
+    const legacy::uint256 b = tap_tree_hash(node[1], leaves);
+    return legacy::ComputeTapbranchHash(Span<const unsigned char>{a.data(), 32}, Span<const unsigned char>{b.data(), 32});
+}
+
+/// One input spending a coin locked to `spk` with `stack` as its witness, run
+/// through the wrapper under Litecoin's tip flags.
+core::coin::ScriptVerdict spend_through_api(const CScript& spk, const std::vector<std::vector<unsigned char>>& stack)
+{
+    CMutableTransaction tx;
+    tx.nVersion = 2;
+    CTxIn in;
+    in.prevout = COutPoint{legacy::TxidFromString(std::string(64, '7')), 0};
+    in.scriptWitness.stack = stack;
+    tx.vin.push_back(in);
+    tx.vout.emplace_back(CAmount{90'000}, CScript() << OP_RETURN);
+    namespace f = core::coin::script_flags;
+    const uint32_t ltc_tip = f::P2SH | f::DERSIG | f::CLTV | f::CSV | f::WITNESS | f::NULLDUMMY | f::TAPROOT;
+    return core::coin::verify_tx_scripts(tx_bytes(tx), {{script_bytes(spk), 100'000}}, ltc_tip);
+}
+
+} // namespace
+
+// BIP341's scriptPubKey vectors (bip341_wallet_vectors.json): every leaf hash,
+// the merkle root, the tweak and the output key from the vendored code; then
+// every script path spent through core::coin::verify_tx_scripts with the
+// vectors' own control blocks. No private keys are given, so a
+// <key> OP_CHECKSIG leaf is spent with an empty signature (the control block
+// is accepted, the script runs, CHECKSIG pushes false: EVAL_FALSE); the other
+// leaves (a push in tapscript, an unknown leaf version) pass. A control block
+// with the other parity bit, or a changed merkle path, does not open the
+// output (WITNESS_PROGRAM_MISMATCH).
+TEST(ScriptVectors, Bip341ScriptPubKeyAndScriptPaths)
+{
+    const json root = load_vectors("bitcoin", "bip341_wallet_vectors.json");
+    Tally t;
+    for (const json& vec : root.at("scriptPubKey")) {
+        const std::string where = "scriptPubKey " + std::to_string(t.entries);
+        ++t.entries;
+        ++t.run;
+        const size_t failures_before = t.failures.size();
+        const json& given = vec.at("given");
+        const json& inter = vec.at("intermediary");
+        const json& expected = vec.at("expected");
+
+        const auto internal_bytes = ParseHex(given.at("internalPubkey").get<std::string>());
+        const legacy::XOnlyPubKey internal{Span<const unsigned char>{internal_bytes.data(), internal_bytes.size()}};
+        std::vector<TapTreeLeaf> leaves;
+        std::optional<legacy::uint256> merkle_root;
+        if (!given.at("scriptTree").is_null()) merkle_root = tap_tree_hash(given.at("scriptTree"), leaves);
+        std::sort(leaves.begin(), leaves.end(), [](const TapTreeLeaf& a, const TapTreeLeaf& b) { return a.id < b.id; });
+
+        std::vector<legacy::uint256> leaf_hashes;
+        for (const TapTreeLeaf& leaf : leaves) {
+            leaf_hashes.push_back(
+                legacy::ComputeTapleafHash(leaf.version, Span<const unsigned char>{leaf.script.data(), leaf.script.size()}));
+        }
+        if (merkle_root) {
+            const json& want = inter.at("leafHashes");
+            if (want.size() != leaves.size()) t.fail(where + " leaf count");
+            for (size_t i = 0; i < leaves.size() && i < want.size(); ++i) {
+                if (HexStr(leaf_hashes[i]) != want[i].get<std::string>()) t.fail(where + " leaf hash " + std::to_string(i));
+            }
+            if (HexStr(*merkle_root) != inter.at("merkleRoot").get<std::string>()) t.fail(where + " merkle root");
+        } else if (!inter.at("merkleRoot").is_null()) {
+            t.fail(where + " merkle root expected");
+        }
+
+        const legacy::uint256* root_ptr = merkle_root ? &*merkle_root : nullptr;
+        if (HexStr(internal.ComputeTapTweakHash(root_ptr)) != inter.at("tweak").get<std::string>()) t.fail(where + " tweak");
+        const auto output = internal.CreateTapTweak(root_ptr);
+        if (!output) {
+            t.fail(where + " tweaked key");
+            continue;
+        }
+        const std::vector<unsigned char> output_key(output->first.begin(), output->first.end());
+        if (HexStr(output_key) != inter.at("tweakedPubkey").get<std::string>()) t.fail(where + " tweaked key");
+        const CScript spk = CScript() << OP_1 << output_key;
+        if (HexStr(script_bytes(spk)) != expected.at("scriptPubKey").get<std::string>()) t.fail(where + " scriptPubKey");
+
+        const json control_blocks = expected.contains("scriptPathControlBlocks") ? expected.at("scriptPathControlBlocks")
+                                                                                 : json::array();
+        if (control_blocks.size() != leaves.size()) t.fail(where + " control block count");
+        for (size_t i = 0; i < leaves.size() && i < control_blocks.size(); ++i) {
+            const std::string at = where + " leaf " + std::to_string(leaves[i].id);
+            const auto control = ParseHex(control_blocks[i].get<std::string>());
+            const Span<const unsigned char> control_span{control.data(), control.size()};
+            if (HexStr(legacy::ComputeTaprootMerkleRoot(control_span, leaf_hashes[i])) != HexStr(*merkle_root)) {
+                t.fail(at + " control block does not prove the leaf");
+            }
+            if ((control[0] & legacy::TAPROOT_LEAF_MASK) != leaves[i].version ||
+                (control[0] & 1) != (output->second ? 1 : 0)) {
+                t.fail(at + " control block leaf version / parity");
+            }
+
+            const std::vector<unsigned char>& script = leaves[i].script;
+            const bool checksig_leaf = leaves[i].version == legacy::TAPROOT_LEAF_TAPSCRIPT && script.size() == 34 &&
+                                       script[0] == 0x20 && script[33] == OP_CHECKSIG;
+            std::vector<std::vector<unsigned char>> stack;
+            if (checksig_leaf) stack.emplace_back();  // empty signature
+            stack.push_back(script);
+            stack.push_back(control);
+            const auto verdict = spend_through_api(spk, stack);
+            ++t.wrapper;
+            const int want = checksig_leaf ? legacy::SCRIPT_ERR_EVAL_FALSE : legacy::SCRIPT_ERR_OK;
+            if (verdict.request != core::coin::RequestError::none || verdict.error_code != want ||
+                verdict.ok != (want == legacy::SCRIPT_ERR_OK)) {
+                t.fail(at + " spend gave " + verdict.error);
+            }
+            ++t.notes[checksig_leaf ? "script_path_checksig_empty_sig" : "script_path_no_signature"];
+
+            auto tampered = stack;
+            tampered.back()[0] ^= 0x01;  // the output key's parity bit
+            auto bad = spend_through_api(spk, tampered);
+            if (bad.error_code != legacy::SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH) t.fail(at + " parity flip gave " + bad.error);
+            if (control.size() > legacy::TAPROOT_CONTROL_BASE_SIZE) {
+                tampered = stack;
+                tampered.back().back() ^= 0x01;  // the last merkle path node
+                bad = spend_through_api(spk, tampered);
+                if (bad.error_code != legacy::SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH) {
+                    t.fail(at + " path change gave " + bad.error);
+                }
+                ++t.notes["script_path_tampered_path"];
+            }
+        }
+        if (t.failures.size() == failures_before) ++t.pass;
+    }
+    expect_clean(t, "bitcoin", "bip341_wallet_vectors.json scriptPubKey");
+    EXPECT_EQ(t.run, 7);
+    EXPECT_EQ(t.wrapper, 12);
 }
