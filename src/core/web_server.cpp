@@ -12121,10 +12121,10 @@ nlohmann::json MiningInterface::window_network_difficulty(
         const std::vector<Point> known = out;
         for (int i = 1; i < spec->num_fill; ++i) {
             const double t = min_time + i * step;
-            bool near = false;
+            bool has_near = false;
             for (const auto& r : known)
-                if (std::abs(r.ts - t) < step / 2) { near = true; break; }
-            if (near) continue;
+                if (std::abs(r.ts - t) < step / 2) { has_near = true; break; }
+            if (has_near) continue;
             const Point* prev = nullptr;
             const Point* next = nullptr;
             for (const auto& r : known) {
