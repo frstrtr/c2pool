@@ -2920,6 +2920,20 @@ int main(int argc, char* argv[])
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
+        // /local_stats: jobs refused because their block would pass the
+        // weight or sigop limit (chained after any coin metrics already set).
+        {
+            auto prev_metrics = mi->coin_metrics_fn();
+            std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
+            mi->set_coin_metrics_fn([prev_metrics, weak_ws]() {
+                nlohmann::json out = prev_metrics ? prev_metrics() : nlohmann::json::object();
+                if (!out.is_object())
+                    out = nlohmann::json::object();
+                if (auto ws = weak_ws.lock())
+                    out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
+                return out;
+            });
+        }
         mi->set_p2p_port(effective_p2p_port);
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged

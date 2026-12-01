@@ -64,6 +64,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_reconcile_test.cpp
         witness_commitment_merkle_test.cpp
         won_block_mints_share_test.cpp
+        template_sigops_test.cpp
+        coinbase_budget_test.cpp
         won_share_dualpath_test.cpp
     )
     target_link_libraries(btc_share_test PRIVATE

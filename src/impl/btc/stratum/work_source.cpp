@@ -21,6 +21,8 @@
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
+#include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
+#include <core/coin/sigop_cost.hpp>
 #include <impl/btc/coin/transaction.hpp>
 #include <c2pool/merged/merged_mining.hpp>   // MergedMiningManager::has_chain (PR-2a)
 #include <impl/btc/share_types.hpp>          // btc::MergedCoinbaseEntry, BaseScript (frozen aux blob)
@@ -274,17 +276,39 @@ BTCWorkSource::cached_template() const
     const uint64_t gen = work_generation_.load(std::memory_order_relaxed);
     const uint64_t mep = mempool_.epoch();
     {
+        // A new work generation: this generation's marks become the previous
+        // ones and the new generation starts from none (the decay).
         std::lock_guard<std::mutex> lk(template_mutex_);
-        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep)
+        if (gen != coinbase_mark_gen_) {
+            coinbase_weight_prev_.store(coinbase_weight_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_sigops_prev_.store(coinbase_sigops_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_mark_gen_ = gen;
+        }
+    }
+    const uint32_t reserve_w = coinbase_weight_reserve();
+    const int64_t  reserve_s = coinbase_sigop_reserve();
+    {
+        std::lock_guard<std::mutex> lk(template_mutex_);
+        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep
+            && template_cache_reserve_w_ == reserve_w && template_cache_reserve_s_ == reserve_s)
             return template_cache_;
     }
-    auto built = btc::coin::TemplateBuilder::build_template(chain_, mempool_, is_testnet_);
+    using btc::coin::TemplateBuilder;
+    const uint32_t tx_weight = reserve_w < TemplateBuilder::MAX_BLOCK_WEIGHT
+                             ? TemplateBuilder::MAX_BLOCK_WEIGHT - reserve_w : 0;
+    const int64_t tx_sigops = std::max<int64_t>(
+        0, btc::coin::sigops::BTC_SIGOP_RULES.max_block_cost - reserve_s);
+    auto built = TemplateBuilder::build_template(chain_, mempool_, is_testnet_, nullptr, tx_weight, tx_sigops);
     if (!built) return nullptr;
     auto sp = std::make_shared<const btc::coin::rpc::WorkData>(std::move(*built));
     std::lock_guard<std::mutex> lk(template_mutex_);
     template_cache_       = sp;
     template_cache_gen_   = gen;
     template_cache_epoch_ = mep;
+    template_cache_reserve_w_ = reserve_w;
+    template_cache_reserve_s_ = reserve_s;
     return sp;
 }
 
@@ -412,12 +436,58 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
                        " P2PKH login receives NMC at the same key.";
 }
 
+uint32_t BTCWorkSource::coinbase_weight_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_weight_mark_.load(std::memory_order_relaxed),
+                                   coinbase_weight_prev_.load(std::memory_order_relaxed));
+    return std::max<uint32_t>(btc::coin::TemplateBuilder::COINBASE_RESERVE,
+                              mark ? mark + kCoinbaseWeightMargin : 0);
+}
+
+int64_t BTCWorkSource::coinbase_sigop_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_sigops_mark_.load(std::memory_order_relaxed),
+                                   coinbase_sigops_prev_.load(std::memory_order_relaxed));
+    const int64_t scaled = static_cast<int64_t>(mark ? mark + kCoinbaseSigopMargin : 0)
+                         * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+    return std::max<int64_t>(btc::coin::sigops::COINBASE_SIGOP_RESERVE, scaled);
+}
+
 core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     const uint256& prev_share_hash,
     const std::string& extranonce1_hex,
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
 {
+    // The job's block must fit MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST
+    // (bad-blk-weight / bad-blk-sigops): a coinbase too large for the
+    // template's room raises the mark (build_connection_coinbase_once) and the
+    // job is built again on a template with that room; one that still does
+    // not fit gets no job.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool fits = true;
+        auto r = build_connection_coinbase_once(prev_share_hash, extranonce1_hex, payout_script,
+                                                merged_addrs, fits);
+        if (fits)
+            return r;
+    }
+    jobs_refused_oversize_.fetch_add(1, std::memory_order_relaxed);
+    LOG_ERROR << "[BTC-STRATUM] no job: the block with this connection's coinbase would exceed "
+                 "the block weight or sigop limit even on a template sized for it (refused so far: "
+              << jobs_refused_oversize_.load(std::memory_order_relaxed) << ")";
+    core::stratum::CoinbaseResult held;
+    held.held = true;
+    return held;
+}
+
+core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
+    const uint256& prev_share_hash,
+    const std::string& extranonce1_hex,
+    const std::vector<unsigned char>& payout_script,
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+    bool& fits) const
+{
+    fits = true;
     // c2pool BTC v35 coinbase layout (Phase 8b — full PPLNS + ref_hash).
     //
     // Reference: core/web_server.cpp::MiningInterface::build_coinbase_parts
@@ -873,6 +943,52 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     // ── coinb2: locktime only ──
     std::vector<uint8_t> coinb2;
     push_u32_le(coinb2, 0u);  // locktime = 0
+
+    // ── Does the block fit? (bad-blk-weight / bad-blk-sigops) ──
+    // The coinbase: coinb1 ‖ 8-byte extranonce ‖ coinb2, plus (segwit) the
+    // marker, flag and the 32-byte witness reserved value in the block. Its
+    // sigops are legacy only (x4). The transactions: the template's own
+    // "weight" / "sigops". The header and the tx count complete the block.
+    {
+        namespace sg = core::coin::sigops;
+        const uint64_t cb_base = coinb1.size() + 8 + coinb2.size();
+        const uint64_t cb_weight = cb_base * 4 + (segwit_active ? 2 + 1 + 1 + 32 : 0);
+        uint32_t cb_sigops = sg::script_sigops(sg::Bytes(scriptsig.data(), scriptsig.size()), false);
+        if (segwit_active)
+            cb_sigops += sg::script_sigops(sg::Bytes(witness_commitment_script.data(),
+                                                     witness_commitment_script.size()), false);
+        for (const auto& [script, amount] : outputs)
+            cb_sigops += sg::script_sigops(sg::Bytes(script.data(), script.size()), false);
+        if (!donation_script.empty())
+            cb_sigops += sg::script_sigops(sg::Bytes(donation_script.data(), donation_script.size()), false);
+        uint64_t tx_weight = 0;
+        int64_t  tx_sigops = 0;
+        uint64_t tx_count = 1;
+        if (auto it = wd->m_data.find("transactions"); it != wd->m_data.end() && it->is_array()) {
+            for (const auto& t : *it) {
+                tx_weight += t.value("weight", uint64_t{0});
+                tx_sigops += t.value("sigops", int64_t{0});
+                ++tx_count;
+            }
+        }
+        const uint64_t count_bytes = tx_count < 0xfd ? 1 : tx_count <= 0xffff ? 3 : 5;
+        const uint64_t block_weight = (80 + count_bytes) * 4 + cb_weight + tx_weight;
+        const int64_t  block_sigops = tx_sigops + static_cast<int64_t>(cb_sigops)
+                                    * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+        uint32_t prev_w = coinbase_weight_mark_.load(std::memory_order_relaxed);
+        while (cb_weight > prev_w
+               && !coinbase_weight_mark_.compare_exchange_weak(prev_w, static_cast<uint32_t>(cb_weight))) {
+        }
+        uint32_t prev_s = coinbase_sigops_mark_.load(std::memory_order_relaxed);
+        while (cb_sigops > prev_s && !coinbase_sigops_mark_.compare_exchange_weak(prev_s, cb_sigops)) {
+        }
+        fits = block_weight <= btc::coin::TemplateBuilder::MAX_BLOCK_WEIGHT
+            && block_sigops <= btc::coin::sigops::BTC_SIGOP_RULES.max_block_cost;
+        if (!fits)
+            LOG_WARNING << "[BTC-STRATUM] the job's block would be " << block_weight << " WU / "
+                        << block_sigops << " sigop cost (coinbase " << cb_weight << " WU, "
+                        << cb_sigops << " sigops): building it on a template with room for this coinbase";
+    }
 
     core::stratum::CoinbaseResult result;
     result.coinb1 = HexStr(std::span<const uint8_t>(coinb1.data(), coinb1.size()));
