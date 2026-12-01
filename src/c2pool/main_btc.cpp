@@ -2935,6 +2935,7 @@ int main(int argc, char* argv[])
                     out = nlohmann::json::object();
                 if (auto ws = weak_ws.lock()) {
                     out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
+                    out["jobs_refused_unmeasured"] = ws->jobs_refused_unmeasured();
                     out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
                 }
                 return out;

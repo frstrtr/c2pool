@@ -94,9 +94,8 @@ inline bool job_block_fits(uint64_t weight, int64_t sigop_cost)
 
 /// A submit's extranonces fill the coinbase's nonce slot exactly: hex digits
 /// only, the miner's extranonce2 is kExtranonce2Bytes, and with extranonce1
-/// it makes kNonceSlotBytes. Any other length builds another coinbase than the
-/// job measured (a block whose weight was never checked) and than its share
-/// committed to.
+/// it makes kNonceSlotBytes. Any other length gives another coinbase than the
+/// one the job measured and committed to.
 inline bool extranonces_fill_slot(const std::string& extranonce1_hex, const std::string& extranonce2_hex)
 {
     auto hex = [](const std::string& v) {

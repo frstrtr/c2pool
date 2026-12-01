@@ -260,6 +260,7 @@ TEST(BtcCoinbaseBudget, AnOversizeJobIsRefusedAndCounted)
     const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     ASSERT_FALSE(src.empty());
     EXPECT_NE(src.find("out[\"jobs_refused_oversize\"] = ws->jobs_refused_oversize();"), std::string::npos);
+    EXPECT_NE(src.find("out[\"jobs_refused_unmeasured\"] = ws->jobs_refused_unmeasured();"), std::string::npos);
 }
 
 // The won block's bytes. For each payout set, the job's solved block as
@@ -345,6 +346,8 @@ TEST(BtcCoinbaseBudget, TheWonBlockWeighsWhatTheJobMeasured)
             EXPECT_EQ(weight, btc::stratum::job_block_weight(cb.coinb1.size() / 2, cb.coinb2.size() / 2,
                                                              j.segwit_active, tx_weight, txs.size()))
                 << "payees=" << payees << " job=" << job;
+            EXPECT_EQ(weight, r.ws->last_job_block_weight())
+                << "the work source measured this job's block: payees=" << payees << " job=" << job;
             if (job == 1) {
                 const auto tmpl = r.ws->get_current_work_template();
                 const auto totals = btc::stratum::template_tx_totals(tmpl.at("transactions"));
@@ -357,4 +360,26 @@ TEST(BtcCoinbaseBudget, TheWonBlockWeighsWhatTheJobMeasured)
             EXPECT_GT(weight, 3'900'000u) << "the template is full";
         }
     }
+}
+
+// A work generation that moves on between jobs lowers the coinbase's room
+// (the marks decay); a job whose coinbase outgrows the room its template was
+// built with is built again, not refused. 20 payees, 1 payee in the next
+// generation, then 20 again (19 outputs past the 2,000-WU margin).
+TEST(BtcCoinbaseBudget, AJobOutgrowingADecayedRoomIsBuiltAgain)
+{
+    Rig r(20);
+    uint256 prev;
+    prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
+    auto job = [&]() { return r.ws->build_connection_coinbase(prev, "0a0b0c0d", p2pkh(0xabcdefu), {}); };
+    ASSERT_FALSE(job().held);
+    r.ws->bump_work_generation();
+    *r.payees = 1;
+    ASSERT_FALSE(job().held);
+    r.ws->bump_work_generation();
+    *r.payees = 20;
+    const auto cb = job();
+    EXPECT_FALSE(cb.held) << cb.held_reason;
+    EXPECT_EQ(r.ws->jobs_refused_oversize(), 0u);
+    EXPECT_EQ(r.ws->jobs_refused_unmeasured(), 0u);
 }

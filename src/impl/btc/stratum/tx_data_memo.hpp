@@ -11,11 +11,10 @@
 // a repeat call against the same tx set returns the cached shared_ptr (a
 // refcount bump) instead of re-serializing the whole mempool. The leaf set is
 // the one that built this job merkle, so a hit is atomic-with-merkle by
-// construction (no stale-tx-vs-fresh-merkle mismatch on submit); the wtxids
-// cover the witness the txids leave out, so a tx whose witness changed under
-// the same txid (a different "data", a different block weight) is rebuilt,
-// never served from the slot. Single slot => bounded memory (one tx set
-// retained), self-evicting on tx-set roll.
+// construction; the wtxids cover the witness the txids leave out, so a tx
+// whose witness changed under the same txid (a different "data", a different
+// block weight) is a new key and is rebuilt. Single slot => bounded memory
+// (one tx set retained), self-evicting on tx-set roll.
 //
 // Factored out of build_connection_coinbase so the invariant can be proven
 // deterministically by a standalone harness (pointer-identity + O(1) repeat
