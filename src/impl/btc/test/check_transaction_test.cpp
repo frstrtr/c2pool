@@ -17,10 +17,12 @@
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
+#include <array>
 #include <cstdint>
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace btc::coin {
@@ -184,6 +186,73 @@ TEST(BtcCheckTransaction, CoreOrder)
     EXPECT_EQ(reason_of(tx), "bad-txns-vout-empty");
 }
 
+// More pairs in Core's order.
+TEST(BtcCheckTransaction, CoreOrderPairs)
+{
+    {   // no input before no output
+        auto tx = valid_tx();
+        tx.vin.clear();
+        tx.vout.clear();
+        EXPECT_EQ(reason_of(tx), "bad-txns-vin-empty");
+    }
+    {   // oversize before a negative output
+        auto tx = valid_tx(-1);
+        tx.vout[0].scriptPubKey.m_data.assign(1'000'001, 0x51);
+        EXPECT_EQ(reason_of(tx), "bad-txns-oversize");
+    }
+    {   // the outputs in their order: a too-large one, then a negative one
+        auto tx = valid_tx(MAX_MONEY + 1);
+        tx.vout.push_back(output(-1));
+        EXPECT_EQ(reason_of(tx), "bad-txns-vout-toolarge");
+        std::swap(tx.vout[0], tx.vout[1]);
+        EXPECT_EQ(reason_of(tx), "bad-txns-vout-negative");
+    }
+    {   // a total too large before a duplicate input
+        auto tx = valid_tx(MAX_MONEY / 2 + 1);
+        tx.vout.push_back(output(MAX_MONEY / 2 + 1));
+        tx.vin.push_back(input(h(0xa1), 0));
+        EXPECT_EQ(reason_of(tx), "bad-txns-txouttotal-toolarge");
+    }
+    {   // a duplicate input before a null prevout: the null prevout twice
+        auto tx = valid_tx();
+        tx.vin[0] = input(uint256(), 0xffffffffu);
+        tx.vin.push_back(input(uint256(), 0xffffffffu));
+        EXPECT_EQ(reason_of(tx), "bad-txns-inputs-duplicate");
+    }
+}
+
+// Valid at each rule's edge: a zero-value output; outputs summing to exactly
+// MAX_MONEY; an input spending (0...0, 0), alone or with another input,
+// which is neither a coinbase nor a null prevout (its index is not
+// 0xffffffff).
+TEST(BtcCheckTransaction, TheValidEdgesPass)
+{
+    const auto zero = valid_tx(0);
+    EXPECT_EQ(reason_of(zero), "ok");
+
+    auto sum = valid_tx(MAX_MONEY / 2);
+    sum.vin[0] = input(h(0xa2), 0);
+    sum.vout.push_back(output(MAX_MONEY / 2));
+    EXPECT_EQ(reason_of(sum), "ok");
+
+    auto alone = valid_tx();
+    alone.vin[0] = input(uint256(), 0);
+    EXPECT_FALSE(btc::coin::is_coinbase(alone));
+    EXPECT_EQ(reason_of(alone), "ok");
+
+    auto with_another = valid_tx();
+    with_another.vin[0] = input(h(0xa3), 0);
+    with_another.vin.push_back(input(uint256(), 1));
+    EXPECT_EQ(reason_of(with_another), "ok");
+
+    btc::coin::Mempool pool;
+    const std::array<const MutableTransaction*, 4> all{&zero, &sum, &alone, &with_another};
+    for (const auto* tx : all)
+        EXPECT_TRUE(pool.add_tx(*tx));
+    EXPECT_EQ(pool.size(), 4u);
+    EXPECT_EQ(pool.refused_structural(), 0u);
+}
+
 // Oversize: base size * 4 > 4,000,000, i.e. a base size above 1,000,000 bytes.
 TEST(BtcCheckTransaction, OversizeBoundary)
 {
@@ -215,6 +284,7 @@ TEST(BtcCheckTransaction, MempoolRejectsBeforeStoring)
         EXPECT_FALSE(pool.contains(btc::coin::compute_txid(*tx)));
     }
     EXPECT_EQ(pool.size(), 0u);
+    EXPECT_EQ(pool.refused_structural(), 3u);
     EXPECT_TRUE(pool.get_sorted_txs_with_fees(4'000'000).first.empty());
 
     const auto ok = valid_tx();
@@ -232,6 +302,7 @@ TEST(BtcCheckTransaction, MempoolDefaultsToBtcLimits)
     btc::coin::Mempool pool;
     EXPECT_FALSE(pool.add_tx(valid_tx(MAX_MONEY + 1)));
     EXPECT_EQ(pool.size(), 0u);
+    EXPECT_EQ(pool.refused_structural(), 1u);
 }
 
 // A tx spending one outpoint twice: refused at admission, and kept out of
