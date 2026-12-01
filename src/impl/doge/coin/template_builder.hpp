@@ -57,14 +57,18 @@ inline constexpr const char* kUtxoIncomplete = "utxo-incomplete";
 ///   - a set with a sync state (the full set): only when complete(), i.e.
 ///     built from genesis and its best block is the tip (a sibling at the
 ///     tip's height is not);
-///   - a legacy accrual view (no sync state): yes, as before (the dual-DB
-///     transition prices against it until the full set completes).
+///   - a legacy accrual view (no sync state; the dual-DB transition prices
+///     against it until the full set completes): when its best block is the
+///     tip; a view without a store: yes. A selection takes a tx only when
+///     every input is in the view or an in-pool parent, so on the tip's set
+///     a tx a block on the active chain confirmed is never selected, whether
+///     or not that block's body cleaned the pool (a reorg's branch).
 inline bool utxo_view_prices(const core::coin::UTXOViewCache* view, uint32_t tip_height, const uint256& tip_hash)
 {
     if (!view)
         return false;
     if (!view->sync_state().tracked())
-        return true;
+        return !view->has_store() || view->get_best_block() == tip_hash;
     return view->complete(tip_height, tip_hash);
 }
 

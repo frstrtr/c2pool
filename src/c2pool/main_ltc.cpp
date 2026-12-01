@@ -9236,10 +9236,10 @@ int main(int argc, char* argv[]) {
                                             return std::nullopt;
                                         return e->prev_hash;
                                     };
-                                    // A body about to move the tip (its header taken from it): the
-                                    // txs it confirmed leave the pool first, so no template built on
-                                    // the new tip can carry them.
-                                    host.clean_before_header =
+                                    // A body whose header the chain took onto its active chain: the
+                                    // txs it confirmed leave the pool (a template on the new tip
+                                    // waits for that: Mempool::cleaned_for).
+                                    host.clean_for_header =
                                         [pool = doge_pool.get()](const ltc::coin::BlockType& b, uint32_t h) {
                                             if (!pool)
                                                 return;
@@ -9451,7 +9451,7 @@ int main(int argc, char* argv[]) {
                                             return std::nullopt;
                                         return e->prev_hash;
                                     };
-                                    host.clean_before_header =
+                                    host.clean_for_header =
                                         [pool, full](const ltc::coin::BlockType& b, uint32_t h) {
                                             if (!full->live.load())
                                                 return;
@@ -9824,15 +9824,16 @@ int main(int argc, char* argv[]) {
                                                         full_db->put_raw_block(height, raw);
                                                         full_db->prune_raw_blocks(height, explorer_depth_doge);
                                                     }
-                                                    // A body that cannot be placed runs no pass; nor
-                                                    // does an old one (a late copy) that connected
-                                                    // nothing; only the tip's moves the tip height.
-                                                    if (height == 0)
+                                                    // Only a body on the active chain runs the pool's
+                                                    // pass (doge::coin::pool_pass_for_body); only the
+                                                    // tip's moves the tip height.
+                                                    const auto pass = doge::coin::pool_pass_for_body(
+                                                        block_hash, height, doge::coin::active_hash_at(chain, height),
+                                                        chain ? chain->height() : 0,
+                                                        fed.fed == doge::coin::UtxoLane::Fed::Connected);
+                                                    if (!pass.clean)
                                                         return;
-                                                    if (fed.fed != doge::coin::UtxoLane::Fed::Connected
-                                                        && (!chain || height + 1 < chain->height()))
-                                                        return;
-                                                    if (chain && height == chain->height())
+                                                    if (pass.set_tip)
                                                         pool->set_tip_height(height);
                                                     pool->remove_for_block(block);
                                                     if (utxo) {
@@ -9929,10 +9930,13 @@ int main(int argc, char* argv[]) {
                                         // the full lane asked for near the tip) that connected
                                         // nothing runs no pass: it would only push the tip out of
                                         // the pool's cleaned-for list.
-                                        const bool current = !doge_lane || connected_now
-                                                             || (chain && height + 1 >= chain->height());
-                                        if (pool && height > 0 && current) {
-                                            if (chain && height == chain->height())
+                                        // Only a body on the active chain runs it
+                                        // (doge::coin::pool_pass_for_body).
+                                        const auto pass = doge::coin::pool_pass_for_body(
+                                            block_hash, height, doge::coin::active_hash_at(chain, height),
+                                            chain ? chain->height() : 0, !doge_lane || connected_now);
+                                        if (pool && pass.clean) {
+                                            if (pass.set_tip)
                                                 pool->set_tip_height(height);
                                             pool->remove_for_block(block);
                                             if (utxo) {

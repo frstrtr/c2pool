@@ -345,3 +345,54 @@ TEST(DogeMempool, TheDogeHandlerGatesTheBodyFirst)
     EXPECT_TRUE(body.size() >= 7 && body.compare(body.size() - 7, 7, "return;") == 0)
         << "the gate does not return: " << body;
 }
+
+// What a received body does to the pool outside the ordered pipeline
+// (doge::coin::pool_pass_for_body): only a body on the active chain cleans
+// it, and only the tip's moves its tip height. The handler's two such paths
+// use it.
+TEST(DogeMempool, OnlyABodyOnTheActiveChainCleansThePool)
+{
+    using doge::coin::pool_pass_for_body;
+    const uint256 b = hash_tag(0x9c, 1), other = hash_tag(0x9c, 2);
+    auto pass = [&](const uint256& active, uint32_t height, uint32_t chain_height, bool connected) {
+        const auto p = pool_pass_for_body(b, height, active, chain_height, connected);
+        return std::make_pair(p.clean, p.set_tip);
+    };
+    using P = std::pair<bool, bool>;
+    EXPECT_EQ(pass(b, 100, 100, true), P(true, true)) << "the tip, connected";
+    EXPECT_EQ(pass(b, 100, 100, false), P(true, true)) << "the tip";
+    EXPECT_EQ(pass(b, 99, 100, false), P(true, false)) << "one below the tip";
+    EXPECT_EQ(pass(b, 98, 100, false), P(false, false)) << "two below the tip, connected nothing";
+    EXPECT_EQ(pass(b, 90, 100, true), P(true, false)) << "deep, connected";
+    EXPECT_EQ(pass(other, 100, 100, true), P(false, false)) << "a sibling of the tip";
+    EXPECT_EQ(pass(uint256(), 101, 100, false), P(false, false)) << "a header the chain does not hold";
+    EXPECT_EQ(pass(b, 0, 100, true), P(false, false)) << "no height";
+
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    size_t uses = 0;
+    for (size_t at = src.find("doge::coin::pool_pass_for_body("); at != std::string::npos;
+         at = src.find("doge::coin::pool_pass_for_body(", at + 1))
+        ++uses;
+    EXPECT_EQ(uses, 2u) << "the full lane's and the accrual lane's non-pipeline passes";
+    // Their arguments: the active chain's hash at the body's height (never
+    // the body's own hash), and whether the body connected (never a literal).
+    auto flat = [](std::string t) {
+        std::string out;
+        for (char c : t)
+            if (!std::isspace(static_cast<unsigned char>(c)))
+                out += c;
+        return out;
+    };
+    const std::string all = flat(src);
+    EXPECT_NE(all.find(flat("doge::coin::pool_pass_for_body(block_hash, height, doge::coin::active_hash_at(chain, height),"
+                            " chain ? chain->height() : 0, fed.fed == doge::coin::UtxoLane::Fed::Connected);")),
+              std::string::npos) << "the full lane's call";
+    EXPECT_NE(all.find(flat("doge::coin::pool_pass_for_body(block_hash, height, doge::coin::active_hash_at(chain, height),"
+                            " chain ? chain->height() : 0, !doge_lane || connected_now);")),
+              std::string::npos) << "the accrual lane's call";
+    EXPECT_EQ(src.find("clean_before_header"), std::string::npos);
+}
