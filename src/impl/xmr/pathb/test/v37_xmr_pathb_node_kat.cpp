@@ -20697,7 +20697,8 @@ int main(int argc, char** argv) {
                                 {"metercharge", metercharge, 2},
                                 {"nodeasks", nodeasks, 4},
                                 {"relayasks", relayasks, 4},
-                                {"meterpace", meterpace, 30},
+                                // meterpace: weight derived from its measured run time; alone in shard 0 (--plan=4)
+                                {"meterpace", meterpace, 1553},
                                 {"askcost", askcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
