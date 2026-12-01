@@ -88,9 +88,20 @@ public:
                  << " budget=" << m_tracker.budget_for_tip(height);
     }
 
-    AblaTracker&       tracker()       { return m_tracker; }
-    const AblaTracker& tracker() const { return m_tracker; }
-    bool               is_wired() const { return m_feed.is_attached(); }
+    /// As reanchor(), with the anchor block's hash, and makes it the base
+    /// anchor a reorg deeper than the tracker's rewind ring falls back to.
+    void pin_base_anchor(uint32_t height, const uint256& hash, abla::State state) {
+        m_tracker.reanchor(height, hash, state);
+        m_feed.set_base_anchor(height, hash, state);
+        LOG_INFO << "[EMB-BCH] ABLA runtime reanchored at height=" << height
+                 << " budget=" << m_tracker.budget_for_tip(height);
+    }
+
+    AblaTracker&         tracker()       { return m_tracker; }
+    const AblaTracker&   tracker() const { return m_tracker; }
+    AblaBlockFeed&       feed()          { return m_feed; }
+    const AblaBlockFeed& feed()    const { return m_feed; }
+    bool                 is_wired() const { return m_feed.is_attached(); }
 
 private:
     AblaTracker   m_tracker;   // declared first: outlives m_feed + the EmbeddedCoinNode pointer
