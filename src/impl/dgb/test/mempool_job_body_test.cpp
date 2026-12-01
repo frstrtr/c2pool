@@ -243,8 +243,8 @@ struct JobView {
             w += 3 * pack(dgb::coin::TX_NO_WITNESS(tx)).size() + pack(dgb::coin::TX_WITH_WITNESS(tx)).size();
         return w;
     }
-    // The block's sigop cost: every input here spends a P2PKH coin, so a
-    // tx's cost is its legacy count x 4.
+    // The block's sigop cost: every input here spends a P2PKH coin; a tx's
+    // cost is its legacy count x 4.
     uint64_t block_sigops() const
     {
         uint64_t s = dgb::coin::tx_legacy_sigop_cost(coinbase);

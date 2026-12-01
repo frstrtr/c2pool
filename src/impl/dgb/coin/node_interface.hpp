@@ -47,7 +47,7 @@ struct Node
     Event<uint256> new_block;                               // block_hash
     // A relayed tx (bitcoin_data.tx_type) and the key of the peer that sent
     // it (its address, NetService::to_string()); the announce quorum records
-    // the peers per txid.
+    // the peers per wtxid (of the copy each peer sent).
     Event<coin::Transaction, std::string> new_tx;
     Event<std::vector<coin::BlockHeaderType>> new_headers;  // bitcoin_data.block_header_type
     Event<coin::BlockType> full_block;                      // full block with txs

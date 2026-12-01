@@ -37,7 +37,7 @@
 // PEER KEY: new_tx carries the key of the peer that sent each tx (its address,
 // NetService::to_string()). The pool takes the tx alone; the announce quorum
 // (a tx announced by at least 2 peers in distinct netgroups) subscribes to the
-// same event to record the peers per txid.
+// same event to record the peers per wtxid (of the copy each peer sent).
 //
 // LIFETIME: the handler captures `pool` by reference, so `pool` MUST outlive
 // `node`. The returned EventDisposable lets a caller tear the subscription down

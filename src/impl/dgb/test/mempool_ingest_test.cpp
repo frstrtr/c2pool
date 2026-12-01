@@ -405,8 +405,8 @@ TEST(GoodCitizenDefaults, S1DefaultArmsUtxoButNotServe)
 
 // ===========================================================================
 // The S2 lever has its own flag: --embedded-serve-mempool-body (settings key
-// embedded.serve_mempool_body). --embedded-serve-mempool-txs arms S1 only, so
-// a node that already passes it does not get S2 armed. The resolver runs with
+// embedded.serve_mempool_body). --embedded-serve-mempool-txs arms S1 only;
+// it never arms S2. The resolver runs with
 // main_dgb's defaults (S1 on, S2 off); MainDgbMapsEachFlagToItsOwnLever pins
 // the flags and the settings key main_dgb feeds into each lever.
 // ===========================================================================

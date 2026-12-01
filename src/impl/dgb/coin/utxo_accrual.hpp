@@ -95,16 +95,10 @@ inline FullBlockAccrualAction classify_full_block_accrual(uint32_t best_height,
 /// makes `block_id` the view's best block (UTXOViewCache::flush). True only
 /// when both succeeded: the view is at `block` now.
 ///
-/// Before this helper the handler ignored both results. connect_block's
-/// changes stayed in the view's cache while its best block stayed the
-/// parent, so the next block of the same height (a sibling) connected on top
-/// of them and priced outputs that do not exist on the chain.
-///
-/// Now, when put_undo returns false or the flush fails, the block's changes
-/// are dropped (UTXOViewCache::discard_pending) and false is returned: the
-/// view is the backing DB's again, at its old best block. A throw from
-/// connect_block, put_undo or the flush drops the changes the same way and is
-/// rethrown, so the caller logs its reason.
+/// When put_undo returns false or the flush fails, the block's changes are
+/// dropped (UTXOViewCache::discard_pending) and false is returned: the view
+/// is the backing DB's, at its best block. A throw from connect_block,
+/// put_undo or the flush drops the changes the same way and is rethrown.
 ///
 /// The record is written before the flush: a flush that then fails leaves a
 /// record at `height` for a block the view does not hold. The next connect

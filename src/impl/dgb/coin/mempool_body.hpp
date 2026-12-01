@@ -21,9 +21,8 @@
 //   (e) IsFinalTx at height h with the tip's median time past (BIP113);
 //   (e2) params.tx_eligible accepts the wtxid of the pool's copy (the
 //       announce quorum: a tx announced by at least 2 peers in distinct
-//       netgroups, keyed by wtxid, so a copy of the txid with another
-//       witness is another key); refused or no hook: "not-quorum", counted
-//       in MempoolBody::quorum_refused;
+//       netgroups, keyed by wtxid); refused or no hook: "not-quorum",
+//       counted in MempoolBody::quorum_refused;
 //   (f) every input is a coin of the view below height h, or an output of a
 //       tx selected earlier in this body; an input of an in-pool parent that
 //       is unpriced or not selected excludes the tx; an outpoint spent by an
@@ -250,15 +249,13 @@ inline std::optional<int64_t> tx_sigop_cost(const MutableTransaction& tx,
 // ─── The selector ───────────────────────────────────────────────────────────
 
 /// Whether a tx may enter the body: the announce quorum (the tx was announced
-/// by at least 2 peers in distinct netgroups). Its argument is the wtxid of
-/// the copy the pool holds (the txid when it carries no witness): the quorum
-/// keys by wtxid, so announcements of one witness never count for a copy of
-/// the same txid with another witness. False: the tx is left out as
-/// "not-quorum".
+/// by at least 2 peers in distinct netgroups), keyed by wtxid. Its argument
+/// is the wtxid of the copy the pool holds (the txid when it carries no
+/// witness). False: the tx is left out as "not-quorum".
 using MempoolTxEligibleFn = std::function<bool(const uint256& wtxid)>;
 
 /// The eligibility hook until the announce-quorum helper is wired: it refuses
-/// every tx, so a body built with it holds none.
+/// every tx; a body built with it holds none.
 inline MempoolTxEligibleFn announce_quorum_unwired()
 {
     return [](const uint256&) { return false; };

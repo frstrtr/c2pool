@@ -2,8 +2,8 @@
 #pragma once
 // ---------------------------------------------------------------------------
 // dgb::coin::TxRequestTracker -- the transactions this node asked one peer
-// connection for (getdata), so that a `tx` message is taken only as the
-// answer to a request of ours on that connection (NodeP2P's `tx` handler).
+// connection for (getdata); a `tx` message is taken only as the answer to a
+// request of ours on that connection (NodeP2P's `tx` handler).
 //   - note(hash, now): a getdata for `hash` goes out (the inv's hash: a txid,
 //     or a wtxid for MSG_WTX). Requests older than kExpiry are dropped
 //     first; false when kMaxTracked requests are still pending (the caller

@@ -830,7 +830,7 @@ TEST(DgbMempoolBody, ATxWhoseCoinLeftTheViewIsExcluded)
     ASSERT_TRUE(r.priced(gone));
     ASSERT_TRUE(r.view.spend_coin(op).has_value());
     const MempoolBody b = r.select(params());
-    EXPECT_FALSE(in_body(b, gone)) << "a tx whose input the view no longer holds is in the body";
+    EXPECT_FALSE(in_body(b, gone)) << "a tx whose input the view does not hold is in the body";
     EXPECT_EQ(reason_of(b, gone), "input-missing");
     EXPECT_TRUE(in_body(b, kept));
 }
@@ -1006,10 +1006,9 @@ TEST(DgbMempoolBody, TxEligibleRefusalIsNotQuorum)
     EXPECT_EQ(reason_of(unset, a), "not-quorum");
 }
 
-// The quorum hook is asked the wtxid of the copy the pool holds. A copy of
-// the same txid with another witness is another key: the pool keeps the
-// first copy, and a hook that accepts only the other copy's wtxid refuses
-// the tx.
+// The quorum hook is asked the wtxid of the copy the pool holds; a copy of
+// the same txid with another witness has another wtxid. The pool keeps the
+// first copy; a hook that accepts only the other copy's wtxid refuses it.
 TEST(DgbMempoolBody, TheQuorumKeysByTheStoredCopysWtxid)
 {
     Rig r;

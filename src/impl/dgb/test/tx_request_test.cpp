@@ -3,7 +3,7 @@
 // The DGB coin P2P node takes a `tx` only as the answer to its own getdata on
 // the connection (coin/p2p_node.hpp, coin/tx_request_tracker.hpp; rides
 // dgb_mempool_ingest_test):
-//   - a tx announced (inv), so requested, is delivered on new_tx with the
+//   - a tx announced (inv) and requested is delivered on new_tx with the
 //     sending peer's key (its address), and reaches the pool;
 //   - a tx no request of ours asked for is dropped and counted: unannounced,
 //     a second answer to one request, or the answer to a request made on a

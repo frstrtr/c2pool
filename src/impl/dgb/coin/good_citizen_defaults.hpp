@@ -16,10 +16,10 @@
 /// == THE TWO LEVERS =========================================================
 ///   embedded_utxo      — S1, --embedded-serve-mempool-txs (settings key
 ///                        embedded.serve_mempool_txs): open the UTXO view and
-///                        fee-prove each relayed tx against it, so
-///                        make_mempool_tx_source can select fee_known txs into
-///                        a FEE-BEARING GBT template. Without it no tx ever
-///                        fee-proves (fee_known=false) and the template stays
+///                        fee-prove each relayed tx against it;
+///                        make_mempool_tx_source selects fee_known txs into
+///                        a FEE-BEARING GBT template. Without it no tx
+///                        fee-proves (fee_known=false) and the template is
 ///                        coinbase-only.
 ///   serve_mempool_body — S2, --embedded-serve-mempool-body (settings key
 ///                        embedded.serve_mempool_body): the stratum jobs carry
@@ -43,7 +43,7 @@
 /// == REWARD SAFETY ==========================================================
 /// embedded_utxo alone only makes fees COMPUTABLE for the advisory GBT
 /// template: the connection coinbase stays subsidy-only and the won block
-/// coinbase-only. serve_mempool_body changes the mined block, so it needs the
+/// coinbase-only. serve_mempool_body changes the mined block: it needs the
 /// fee-proof lane behind it (the resolver clamps it off without), and the
 /// body admits only txs whose fee is proven against the view at the tip and
 /// that the announce quorum accepts (not wired yet: it refuses every tx).

@@ -1330,8 +1330,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                     // Connect, undo record and flush: all or nothing
                     // (utxo_accrual.hpp). A refused undo write or a failed
                     // flush drops the block's changes: the view stays at its
-                    // old best block, so the next block never connects on
-                    // top of a block the view did not keep.
+                    // best block.
                     if (!dgb::coin::connect_and_flush(
                             *dgb_utxo_ptr, block, height, dgb_txid, block_id,
                             [&dgb_utxo_db](uint32_t h, const core::coin::BlockUndo& undo) {
@@ -1703,12 +1702,12 @@ int run_node(const core::CoinParams& params, bool testnet,
     // DigiByte mainnet; a job whose coinbase carries no witness commitment
     // keeps only the txs before the first witness one (fitting_prefix). The
     // announce quorum (a tx announced by at least 2 peers in distinct
-    // netgroups) is not wired yet, so its hook refuses every tx: with serve
-    // armed no tx is served yet, and each build logs how many it refused.
+    // netgroups) is not wired yet: its hook refuses every tx, no tx is
+    // served with serve armed, and each build logs how many it refused.
     const bool serve_mempool_body = tx_serve_posture.arm_serve_mempool_body && dgb_utxo_ptr != nullptr;
     if (serve_mempool_body_on && !serve_mempool_body_off && !serve_mempool_body)
-        std::cout << "[DGB] --embedded-serve-mempool-body stays OFF: the fee-proof lane (UTXO view) is off,"
-                     " so jobs carry no mempool body" << std::endl;
+        std::cout << "[DGB] --embedded-serve-mempool-body stays OFF: it needs the fee-proof lane (UTXO view),"
+                     " which is off; jobs carry no mempool body" << std::endl;
     work_source->set_serve_mempool_txs(serve_mempool_body);
     if (serve_mempool_body) {
         work_source->set_view_tip_fn([dgb_utxo_ptr]() { return dgb_utxo_ptr->get_best(); });

@@ -295,8 +295,8 @@ JobView decode(const core::stratum::CoinbaseResult& r)
 
 // The job core::StratumServer freezes from a coinbase result (send_notify_work
 // and the snapshot it hands mining_submit). Block and share bits 0x2100ffff
-// (target ~2^256): every Scrypt digest meets them, so the submission is a won
-// block (work_source_test.cpp MiningSubmitWonBlockDispatchesBroadcaster).
+// (target ~2^256): every Scrypt digest meets them and the submission is a
+// won block (work_source_test.cpp MiningSubmitWonBlockDispatchesBroadcaster).
 core::stratum::JobSnapshot won_job_of(const core::stratum::CoinbaseResult& cbr)
 {
     core::stratum::JobSnapshot j;
