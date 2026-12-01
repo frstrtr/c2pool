@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <string>
 #include <array>
+#include <vector>
 
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
@@ -261,6 +262,77 @@ TEST(NmcP1AuxPowWire, MainnetBlock829949RoundTrip)
 }
 
 // ---------------------------------------------------------------------------
+// The parent (BTC) coinbase in witness serialization. The daemon reads and
+// writes the CAuxPow parent coinbase witness-allowed (auxpow.h READWRITE(tx)
+// with the stream's default params), and a BTC coinbase carries the BIP141
+// witness-reserved value since 2017 (block 757000's has the aa21a9ed
+// commitment): a peer that stored the proof witness-kept serves it with
+// marker 00, flag 01 and that item. The real 757000 proof with its coinbase in
+// that form must parse to the same fields, keep the witness, re-emit
+// byte-identical, and keep the witness-stripped txid that the parent block's
+// merkle root commits to.
+// ---------------------------------------------------------------------------
+TEST(NmcP1AuxPowWire, WitnessParentCoinbaseParses)
+{
+    PackStream ps;
+    ps.from_hex(NMC_BLOCK_757000_HEX);
+    const std::vector<unsigned char> blk(reinterpret_cast<const unsigned char*>(ps.data()),
+                                         reinterpret_cast<const unsigned char*>(ps.data()) + ps.size());
+    BlockHeaderType hdr;
+    ps >> hdr;
+    AuxPow stripped;
+    ps >> stripped;
+    ASSERT_TRUE(stripped.parent_coinbase.vin.at(0).scriptWitness.IsNull());
+
+    PackStream re;
+    re << stripped;
+    const size_t auxlen = re.size();
+    PackStream cb;
+    cb << nmc::coin::TX_NO_WITNESS(stripped.parent_coinbase);
+    const size_t L = cb.size();
+    ASSERT_LT(80 + auxlen, blk.size());
+    const std::vector<unsigned char> aux(blk.begin() + 80, blk.begin() + 80 + auxlen);
+
+    // version | 00 01 | vin .. vout | 01 20 <32 x 00> | locktime | the rest
+    std::vector<unsigned char> w(aux.begin(), aux.begin() + 4);
+    w.push_back(0x00);
+    w.push_back(0x01);
+    w.insert(w.end(), aux.begin() + 4, aux.begin() + L - 4);
+    w.push_back(0x01);
+    w.push_back(0x20);
+    w.insert(w.end(), 32, 0x00);
+    w.insert(w.end(), aux.begin() + L - 4, aux.end());
+    ASSERT_EQ(w.size(), auxlen + 36);
+
+    PackStream wps(w);
+    AuxPow wit;
+    ASSERT_NO_THROW(wps >> wit);
+    EXPECT_EQ(wps.cursor_size(), 0u);
+
+    ASSERT_EQ(wit.parent_coinbase.vin.size(), 1u);
+    EXPECT_EQ(wit.parent_coinbase.vout.size(), stripped.parent_coinbase.vout.size());
+    ASSERT_EQ(wit.parent_coinbase.vin[0].scriptWitness.stack.size(), 1u);
+    EXPECT_EQ(wit.parent_coinbase.vin[0].scriptWitness.stack[0], std::vector<unsigned char>(32, 0x00));
+    EXPECT_EQ(wit.parent_block_hash, stripped.parent_block_hash);
+    EXPECT_EQ(wit.parent_coinbase_branch, stripped.parent_coinbase_branch);
+    EXPECT_EQ(wit.parent_coinbase_index, stripped.parent_coinbase_index);
+    EXPECT_EQ(wit.chain_merkle_branch, stripped.chain_merkle_branch);
+    EXPECT_EQ(wit.chain_merkle_index, stripped.chain_merkle_index);
+    EXPECT_EQ(Hash(pack(wit.parent_header).get_span()), Hash(pack(stripped.parent_header).get_span()));
+
+    const uint256 txid = nmc::coin::parent_coinbase_txid(wit.parent_coinbase);
+    EXPECT_EQ(txid, nmc::coin::parent_coinbase_txid(stripped.parent_coinbase));
+    EXPECT_EQ(nmc::coin::aux_merkle_root(txid, wit.parent_coinbase_branch,
+                                         static_cast<uint32_t>(wit.parent_coinbase_index)),
+              wit.parent_header.m_merkle_root);
+
+    PackStream out;
+    out << wit;
+    ASSERT_EQ(out.size(), w.size());
+    EXPECT_EQ(0, std::memcmp(out.data(), w.data(), w.size()));
+}
+
+// ---------------------------------------------------------------------------
 // Genesis pin KAT (P1 PE 2b-0). NMCChainParams::testnet_genesis_header() is the
 // 80-byte parent the embedded HeaderChain seeds at height 0. Its SHA256d MUST
 // reproduce NMCChainParams::testnet().genesis_hash, which was pinned against a
@@ -384,3 +456,44 @@ TEST(NmcPFConsensusPin, PowLimitAndGenesisMatchNamecoinCore)
 }
 
 }  // namespace
+// Raw `getblock <hash> 0` of block 1 of a regtest namecoind (namecoin-core
+// snap 0.21.0.1, -regtest, mined with generatetoaddress), 2026-11-29. Its
+// AuxPoW is the daemon's own regtest one: a parent coinbase with the chain
+// root in the legacy no-magic form (first 20 bytes) and a parent header whose
+// nBits is 0. Namecoin never reads the parent's nBits, so check_proof must
+// judge the proof (VALID), not treat the parent as absent.
+static const std::string NMC_REGTEST_BLOCK1_HEX =
+    "0401010006226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910fbb20"
+    "b7f531bad21b03acdc34fa0a12614efcaceb27795e367d742bebed2e785b51660c6bffff7f20"
+    "0000000001000000010000000000000000000000000000000000000000000000000000000000"
+    "000000ffffffff2928cd9691a00c6e1e8afac39d9d6ed14d979b6e32b366b7c06a8892d62d4b"
+    "0e86d50100000000000000ffffffff0000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000100000000000000000000000000"
+    "00000000000000000000000000000000000000000000333f34487e14143f2322f9a02f9a87a8"
+    "072ecda114179575cf53e7469d6722e800000000000000000200000001010000000001010000"
+    "000000000000000000000000000000000000000000000000000000000000ffffffff03510101"
+    "ffffffff0200f2052a01000000160014588dc483be0d06f0d60d6a7b2298a64a5cf213540000"
+    "000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48b"
+    "ebd836974e8cf901200000000000000000000000000000000000000000000000000000000000"
+    "00000000000000";
+
+TEST(NmcP1AuxPowWire, RegtestDaemonOwnAuxpowIsValid)
+{
+    PackStream ps;
+    ps.from_hex(NMC_REGTEST_BLOCK1_HEX);
+    BlockHeaderType hdr;
+    ps >> hdr;
+    const uint32_t version = static_cast<uint32_t>(hdr.m_version);
+    EXPECT_EQ(version, 0x00010104u);
+    AuxPow ap;
+    ps >> ap;
+    EXPECT_EQ(ap.parent_header.m_bits, 0u) << "the daemon's regtest parent has nBits 0";
+    EXPECT_TRUE(ap.has_parent_header());
+    EXPECT_EQ(nmc::coin::block_hash(hdr).GetHex(), "cd9691a00c6e1e8afac39d9d6ed14d979b6e32b366b7c06a8892d62d4b0e86d5");
+    EXPECT_EQ(ap.check_proof(nmc::coin::block_hash(hdr), 1, hdr.m_bits), AuxPow::CheckResult::VALID);
+    // And the regtest header chain admits it on top of the regtest genesis.
+    nmc::coin::HeaderChain chain(nmc::coin::NMCChainParams::regtest());
+    ASSERT_TRUE(chain.add_header(nmc::coin::NMCChainParams::regtest_genesis_header()));
+    EXPECT_TRUE(chain.add_auxpow_header(hdr, ap));
+    EXPECT_EQ(chain.height(), 1u);
+}

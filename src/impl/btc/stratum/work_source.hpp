@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,6 +119,13 @@ public:
     /// Returning an empty map means the share tracker isn't ready yet
     /// (cold start, no chain) — we then fall back to a single-output
     /// coinbase (full subsidy → miner) and skip the OP_RETURN.
+    /// The job's merged scripts (chain id -> the aux script the stratum session
+    /// resolved for its login), passed to both the ref and the mint so the
+    /// share's V36 merged_addresses match the OP_RETURN ref
+    /// (btc::merged_addr_entries keeps only named addresses). Empty on a
+    /// node-fee job (the owner's identity) and when merged mining is off.
+    using MergedScripts = std::vector<std::pair<uint32_t, std::vector<unsigned char>>>;
+
     using PplnsFn = std::function<std::map<std::vector<unsigned char>, double>(
         const uint256& best_share_hash,
         const uint256& block_target,
@@ -164,7 +172,8 @@ public:
         bool segwit_active,
         const std::vector<uint256>& txid_merkle_branches,
         const uint256& witness_root,
-        const std::vector<unsigned char>& frozen_merged_coinbase_info)>;
+        const std::vector<unsigned char>& frozen_merged_coinbase_info,
+        const MergedScripts& merged_scripts)>;
 
     /// Sharechain WRITE path. Called from mining_submit when a share's
     /// SHA256d PoW meets sharechain (not block) target. main_btc.cpp wires
@@ -189,7 +198,8 @@ public:
         const std::vector<unsigned char>& full_coinbase,
         const std::vector<uint8_t>&        header_80b,
         const core::stratum::JobSnapshot&  job,
-        const std::vector<unsigned char>& payout_script)>;
+        const std::vector<unsigned char>& payout_script,
+        const MergedScripts&              merged_scripts)>;
 
     BTCWorkSource(btc::coin::HeaderChain&       chain,
                   btc::coin::Mempool&           mempool,
@@ -215,6 +225,52 @@ public:
     void update_stratum_worker(const std::string& session_id,
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
+    /// Refresh the session's TCP round-trip latency (ms). The stratum session
+    /// samples it from the kernel on every accepted submit; without this
+    /// override the base no-op kept the value sampled at authorize, so the
+    /// dashboard's Latency column froze at the connect-time reading.
+    void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
+
+    /// Best Share card feed. The stratum session calls record_best_pseudoshare
+    /// for every accepted pseudoshare with its achieved difficulty and the
+    /// submit fields; the sink set here (the dashboard's MiningInterface,
+    /// wired by main_btc.cpp) receives them. No sink: a no-op, as before. Display
+    /// only: never affects acceptance, target or payout.
+    using BestPseudoshareFn = std::function<void(
+        double share_difficulty, const std::string& miner,
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches)>;
+    void set_best_pseudoshare_fn(BestPseudoshareFn fn)
+    {
+        std::lock_guard<std::mutex> lk(best_pseudoshare_mutex_);
+        best_pseudoshare_fn_ = std::move(fn);
+    }
+    void record_best_pseudoshare(
+        double share_difficulty, const std::string& miner,
+        const std::string& coinb1, const std::string& coinb2,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        uint32_t version, const std::string& prevhash_hex,
+        const std::string& nbits_hex,
+        const std::vector<std::string>& merkle_branches) override
+    {
+        BestPseudoshareFn fn;
+        {
+            std::lock_guard<std::mutex> lk(best_pseudoshare_mutex_);
+            fn = best_pseudoshare_fn_;
+        }
+        if (!fn) return;
+        try {
+            fn(share_difficulty, miner, coinb1, coinb2, extranonce1, extranonce2,
+               ntime, nonce, version, prevhash_hex, nbits_hex, merkle_branches);
+        } catch (...) {
+            // a display feed must not reach the submit path
+        }
+    }
 
     // ── IWorkSource: work generation ─────────────────────────────────────
     nlohmann::json                       get_current_work_template() const override;
@@ -309,6 +365,25 @@ public:
     /// merged chains, has_merged_chain() returns false.
     void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
 
+    /// What the stratum submit knows about an aux (NMC) solve that the
+    /// merged-mining manager does not: the found-block record's miner, share
+    /// and parent. main_btc wraps the submit in the MiningInterface's
+    /// MergedSubmitScope with it, so record_merged_found_block fills them.
+    struct MergedSubmitInfo {
+        std::string parent_hash;                  // the BTC block id (SHA256d of the header)
+        std::string parent_prev_hash;             // the job's previousblockhash
+        std::string miner;                        // the login
+        std::vector<unsigned char> miner_script;  // the minted share's payout
+        std::string share_hash;                   // empty: no share was minted
+    };
+    using MergedSubmitScopeFn =
+        std::function<void(const MergedSubmitInfo&, const std::function<void()>& submit)>;
+    void set_merged_submit_scope_fn(MergedSubmitScopeFn fn)
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        merged_submit_scope_fn_ = std::move(fn);
+    }
+
     /// Set the donation script (bytes of the c2pool donation
     /// scriptPubKey — typically a P2PKH or P2WPKH for the c2pool donation
     /// address). Used by build_connection_coinbase as the residual
@@ -352,6 +427,13 @@ public:
     }
 
 private:
+    /// The operator's P2SH rule, told once per payout script (work_source.cpp).
+    void warn_p2sh_aux_login(const std::vector<unsigned char>& payout_script,
+                             const MergedScripts& merged_addrs,
+                             int64_t share_version) const;
+    mutable std::mutex                              p2sh_warned_mutex_;
+    mutable std::set<std::vector<unsigned char>>    p2sh_warned_;
+
     /// Resolve the effective payout script for a job/share: the node owner's
     /// script with probability node_owner_fee_pct_%, else the miner's own
     /// script. Deterministic in its inputs so job build and submit agree.
@@ -389,11 +471,16 @@ private:
     mutable std::mutex          best_share_mutex_;
     std::function<uint256()>    best_share_hash_fn_;
 
+    // Best Share card sink (set_best_pseudoshare_fn)
+    mutable std::mutex          best_pseudoshare_mutex_;
+    BestPseudoshareFn           best_pseudoshare_fn_;
+
     // PPLNS + ref_hash + share-create callbacks (from ShareTracker via main_btc.cpp)
     mutable std::mutex          callback_mutex_;
     PplnsFn                     pplns_fn_;
     RefHashFn                   ref_hash_fn_;
     CreateShareFn               create_share_fn_;
+    MergedSubmitScopeFn         merged_submit_scope_fn_;   // found NMC block record (main_btc)
     std::vector<unsigned char>  donation_script_;
     // Node-owner fee (p2pool -f/--fee). Guarded by callback_mutex_. Default off
     // (pct 0, empty script) => effective_payout_script always returns the miner.

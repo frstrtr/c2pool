@@ -40,6 +40,9 @@ env:
 jobs:
   g3a-regtest-block-production:
     name: DASH gate G3a — populated-regtest block-production
+    # Skipped on the merge queue's merge_group run (called from ci-required.yml);
+    # the skip reports success under the required "caller / job" context.
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -66,6 +69,11 @@ jobs:
           else
             echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
           fi
+
+      # ccache for the gate script's cmake configure (self-hosted only; a
+      # runner without ccache builds as before).
+      - name: ccache launcher (when installed)
+        uses: ./.github/actions/ccache-launcher
 
       - name: Check gate entrypoint presence
         id: presence
@@ -127,6 +135,12 @@ jobs:
           DASH_RPC_PASS: ${{ secrets.DASH_RPC_PASS }}
           DASH_RPC_AUTH: ${{ secrets.DASH_RPC_AUTH }}
         run: bash tests/gates/g3a_regtest_block_production.sh
+
+      - name: ccache hits and misses for this job
+        if: always()
+        uses: ./.github/actions/ccache-launcher
+        with:
+          report: 'true'
 
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.

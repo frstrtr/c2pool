@@ -1542,6 +1542,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::optional<pb::PathbNode::PruneFloors> floors_now;  // the floors of the last prune step that computed them
     std::uint64_t last_rows_recorded = rows.recorded();
     const auto mono_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
+    const auto wall_ms = []() { return pb::RelayClock::system().wall_ms(); };
     const std::uint64_t t0 = mono_s();
 
     struct NodeView {
@@ -1586,7 +1587,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const pb::LaneView lv = n.store().view_at(b.id);
             v.leaf_count = lv.ok() ? lv.leaf_count() : 0;
-            v.coinbase_internal = n.alarms().count_of(pb::RowId::R12, pb::Missing::NodeInternal);
+            v.coinbase_internal = pb::coinbase_internal_count(n.alarms());
             v.sw = n.switch_counts();
             v.own_carriers = n.own_carriers();
             v.own_orphaned = n.own_orphaned();
@@ -1799,6 +1800,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 mine::MinerHit h;
                 while (cpu_miner->pop_hit(h)) on_hit(h);
             }
+            cpu_miner->install_ready();
+            for (const std::string& l : cpu_miner->take_events()) std::printf("  [cpu-miner] %s\n", l.c_str());
         }
 #endif
 
@@ -1825,6 +1828,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 while (found_web.size() > 64) found_web.pop_back();
             }
         }
+        std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
             std::string w;
@@ -1834,6 +1838,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (cfg.status_every_s != 0 && now >= last_status_s + cfg.status_every_s) {
             last_status_s = now;
             const auto tipm = nn->index().tip();
+            const std::uint64_t status_t_ms = wall_ms();
             std::printf("status: up=%llus monero=%llu best pos=%llu id=%s cum_work=%s epoch=%u H_hold=%llu "
                         "window_root=%s mmr_root=%s leaves=%llu pending=%zu deferred=%zu re-pended(last switch)=%llu "
                         "lost(last switch)=%llu switches=%llu template=%s%s%s templates=%llu\n",
@@ -1847,6 +1852,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.sw.last_repended), static_cast<unsigned long long>(nv.sw.last_lost),
                         static_cast<unsigned long long>(nv.sw.switches), template_status_name(tstatus),
                         tstatus_why.empty() ? "" : " ", tstatus_why.c_str(), static_cast<unsigned long long>(templates));
+            std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
+            std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
@@ -2053,6 +2060,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (cur) {
                 w.pathb.window_root_hex = hex_of(cur->window.window_root);
                 w.pathb.mmr_root_hex = hex_of(cur->window.mmr_root);
+                w.pathb.roots_tip_hex = hex_of(cur->tip);
             }
             w.pathb.leaf_count = nv.leaf_count;
             w.pathb.pending = nv.pending;

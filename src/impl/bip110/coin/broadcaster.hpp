@@ -200,6 +200,9 @@ public:
             const bool live = it->second && m_is_live && m_is_live(*it->second);
             if (!live) {
                 m_backoff[it->first] = now + std::chrono::minutes(5);
+                // A slot still dialing is kept alive by its pending connect:
+                // stop it, so it never dials again.
+                if (it->second) it->second->stop();
                 it = m_slots.erase(it);
                 ++pruned;
             } else {
@@ -265,6 +268,15 @@ public:
 
     size_t slot_count() const { return m_slots.size(); }
     bool has_slot(const std::string& key) const { return m_slots.count(key) != 0; }
+    /// The key of every slot, dialing or live (main: the coin peer pool dials
+    /// a different fork peer than any fan-out slot).
+    std::vector<std::string> slot_keys() const
+    {
+        std::vector<std::string> keys;
+        keys.reserve(m_slots.size());
+        for (const auto& [key, slot] : m_slots) keys.push_back(key);
+        return keys;
+    }
     bool is_backed_off(const std::string& key) const
     {
         auto bo = m_backoff.find(key);

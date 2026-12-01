@@ -2,6 +2,7 @@
 #include "node.hpp"
 #include "known_txs_retention.hpp"  // dgb::all_txs_backable / partition_backable / broadcast_and_mark (F2/F3)
 
+#include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
 #include <core/hash.hpp>
 #include <core/random.hpp>
@@ -379,10 +380,17 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             }
         }
 
-        // Advertise ourselves to the peer (matching Python p2pool sendAdvertisement)
+        // Advertise ourselves to the peer. Canonical frstrtr/p2pool-dgb-scrypt
+        // (22761e7) p2p.py:112-115 sendAdvertisement: `if
+        // self.node.serverfactory.listen_port is not None`. A node whose
+        // listen() bind failed (main_dgb.cpp logs and carries on, then starts
+        // dialing out) has a closed acceptor, and the bare
+        // core::Server::listen_port() throws bad_descriptor out of this
+        // handler, dropping every peer (#925). No listener means nothing to
+        // advertise: skip the addrme.
+        if (auto our_listen_port = core::Server::listen_port_or_none())
         {
-            auto port = core::Server::listen_port();
-            auto addrme_msg = dgb::message_addrme::make_raw(port);
+            auto addrme_msg = dgb::message_addrme::make_raw(*our_listen_port);
             peer->write(std::move(addrme_msg));
         }
 
@@ -1369,7 +1377,7 @@ void NodeImpl::load_persisted_shares()
 
     const size_t to_load = total_in_db - skip;
     LOG_INFO << "[Pool] Loading shares from LevelDB: " << to_load << " shares to process...";
-    int loaded = 0, skipped_contains = 0, skipped_load = 0, skipped_small = 0;
+    int loaded = 0, skipped_contains = 0, skipped_load = 0, skipped_small = 0, skipped_v36 = 0;
     std::vector<uint256> verified_hashes; // shares to pre-populate into verified
     for (size_t i = skip; i < total_in_db; ++i)
     {
@@ -1390,6 +1398,13 @@ void NodeImpl::load_persisted_shares()
             // First 8 bytes = version (uint64_t LE), rest = packed share
             uint64_t ver;
             std::memcpy(&ver, data.data(), 8);
+            // While DGB shares are held at V35, a stored V36 share (from a
+            // --v36-ratchet run) is not loaded: the python V35 network cannot
+            // load it, and share_init_verify refuses it from peers too.
+            if (ver >= 36 && !dgb::v36_shares_accepted()) {
+                ++skipped_v36;
+                continue;
+            }
 
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
@@ -1432,9 +1447,15 @@ void NodeImpl::load_persisted_shares()
                     }
                 }
 
-                // p2pool known_verified: pre-populate verified tracker without re-verification
-                if (meta.is_verified)
+                // p2pool known_verified: pre-populate verified tracker without re-verification.
+                // Not verified again, so its block flag comes from its PoW hash and header
+                // bits here, with no found-block event (the block was recorded when the
+                // share was first verified; the found-block store survives the restart).
+                if (meta.is_verified && m_trust_stored_verified) {
+                    if (auto* idx = m_tracker.chain.get_index(share.hash()))
+                        share.ACTION({ core::restore_block_flag(*idx, *obj, idx->pow_hash); });
                     verified_hashes.push_back(share.hash());
+                }
 
                 if (loaded % 1000 == 0) {
                     size_t progress = i - skip + 1;
@@ -1470,7 +1491,7 @@ void NodeImpl::load_persisted_shares()
     LOG_INFO << "[Pool] Loaded " << loaded << " shares from LevelDB storage"
              << " (DB total: " << total_in_db << ", limit: " << keep_per_head
              << ", skipped: load=" << skipped_load << " small=" << skipped_small
-             << " dup=" << skipped_contains << ")";
+             << " dup=" << skipped_contains << " v36-held=" << skipped_v36 << ")";
 
     // Prune old shares from LevelDB that we skipped
     if (skip > 0)

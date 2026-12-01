@@ -171,7 +171,11 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
     std::vector<bip110::coin::AssembledTx> sel_txs;
     uint64_t fee_total = 0;
     {
-        const bool ready = serve_txs_ && mempool_
+        // The sharechain job (pplns_fn_ set) is coinbase-only: a share's
+        // generation transaction carries no fees (generate_share_transaction),
+        // so a tx-bearing coinbase could not verify. Serve it without txs
+        // rather than refuse the job below.
+        const bool ready = serve_txs_ && mempool_ && !pplns_fn_
                          && (!utxo_ready_fn_ || utxo_ready_fn_());
         if (ready) {
             // Coinbase reserve: leaves room for the coinbase tx itself (script +
@@ -998,8 +1002,18 @@ void Bip110WorkSource::update_stratum_worker(const std::string& id, double hr, d
     std::lock_guard<std::mutex> lk(workers_mutex_);
     auto it = workers_.find(id);
     if (it == workers_.end()) return;
+    if (acc > it->second.accepted)
+        it->second.last_accepted_at = std::chrono::steady_clock::now();
     it->second.hashrate = hr; it->second.dead_hashrate = dead; it->second.difficulty = diff;
     it->second.accepted = acc; it->second.rejected = rej; it->second.stale = stale;
+}
+
+void Bip110WorkSource::update_stratum_worker_rtt(const std::string& id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(id);
+    if (it == workers_.end()) return;  // update for an unregistered session: drop.
+    it->second.rtt_ms = rtt_ms;
 }
 
 void Bip110WorkSource::gc_freezes() const

@@ -71,6 +71,9 @@
 //   joinedfresh a fresh store whose only servers are joined nodes: its
 //              catch-up from position 0 gets no header, the tip is offered to
 //              the joiner, the attempt is adopted: caught up, templates;
+//   joinedlag  the same with the servers 6 past their own join: attempts
+//              NotServed; once the servers pass one Monero height (12 more,
+//              the same links) an attempt completes; K_NCU ends;
 //   joinrx     a RandomX failure in a join attempt: NodeInternal, an alarm,
 //              no token, the pair kept; the next attempt joins;
 //   joinnohash the same through the binary's verify (no hash computed);
@@ -1679,6 +1682,78 @@ void x8claim() {
 
 
 // ---------------------------------------------------------------------------
+// r60seed (ruling 60 at the comparison's seed; "alone" across pages): a joined node, the seed (B's fork, f) at x <= x1.
+//   (a) the comparison's first header with its h below the seed's claimed record: ClaimLeaf (alarm + DEFER), 0 tokens;
+//   (b) a comparison at max 2: page 1, B's next two headers (they raise the record); page 2's first header with its h
+//       below the seed's record: STRIKE (the record it fails is not the seed's alone).
+void r60seed() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    const std::uint64_t L = 4704, f = 2400, J = 4000;
+    ChainShape sb;
+    sb.nonce0 = 7270000;
+    KatNode a(net, kJ);
+    grow(a, f);
+    KatNode b(a);
+    grow(a, L - f);
+    grow(b, L + 120 - f, sb);
+    Harness h(net);
+    Joined jd = join_at(h, net, a, J);
+    check(jd.ok, "r60seed: joined at L with P-01 4,000");
+    if (!jd.ok) return;
+    const std::size_t j = jd.jn.j;
+    const std::size_t sb_ = h.nodes.size();
+    h.nodes.push_back(server_from(h, b, kJ, sb_));
+    const std::uint64_t x1 = h[j].joined()->x1;
+    const pb::CarrierBodyV3* early = a.bodies.get(at_pos(a, 10));
+    (void)h.hello(j, sb_);
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    // the request at the head of the queue served by B: its first frame decoded
+    const auto serve = [&](pb::HeadersReply& rep) {
+        for (auto it = h.q.begin(); it != h.q.end(); ++it)
+            if (!it->frame.empty() && it->frame[0] == pb::kOpFcGetHeaders) {
+                const std::vector<std::vector<std::uint8_t>> r = h[sb_].serve_getheaders(j, it->frame, h.now).frames;
+                h.q.erase(it);
+                return !r.empty() && pb::decode_fc_headers(r[0], 0, 1u << 22, pb::kRuledLaneParams, rep).ok() &&
+                       !rep.headers.empty();
+            }
+        return false;
+    };
+    // (a)
+    h.q.clear();
+    pb::HeadersReply ra;
+    const bool asked_a = h[j].request_headers(sb_, at_pos(a, f), b.store.best_tip(), 1, h.now) && serve(ra);
+    if (asked_a) ra.headers[0].own.blob.prev_id = early->own.blob.prev_id;
+    const std::size_t al0 = h[j].alarms().count();
+    const pb::PathbNode::HeadersOutcome oa =
+            asked_a ? h[j].on_headers(sb_, *pb::encode_fc_headers(ra, 1u << 22), h.now) : pb::PathbNode::HeadersOutcome{};
+    const std::size_t al_a = h[j].alarms().count() - al0;
+    // (b)
+    h.q.clear();
+    pb::HeadersReply r1, r2;
+    const bool asked_b = h[j].request_headers(sb_, at_pos(a, f), b.store.best_tip(), 2, h.now) && serve(r1);
+    const pb::PathbNode::HeadersOutcome o1 =
+            asked_b ? h[j].on_headers(sb_, *pb::encode_fc_headers(r1, 1u << 22), h.now) : pb::PathbNode::HeadersOutcome{};
+    const bool cont = o1.kind == K::Continue && serve(r2);
+    if (cont) {
+        r2.headers.resize(1);
+        r2.headers[0].own.blob.prev_id = early->own.blob.prev_id;
+    }
+    const std::size_t al1 = h[j].alarms().count();
+    const pb::PathbNode::HeadersOutcome o2 =
+            cont ? h[j].on_headers(sb_, *pb::encode_fc_headers(r2, 1u << 22), h.now) : pb::PathbNode::HeadersOutcome{};
+    const std::size_t al_b = h[j].alarms().count() - al1;
+    std::printf("  r60seed: x1 %llu, the seed %llu; (a) kind %d, alarms +%zu; (b) page 1 kind %d, page 2 kind %d, alarms +%zu; "
+                "%.1f s\n",
+                (unsigned long long)x1, (unsigned long long)f, static_cast<int>(oa.kind), al_a, static_cast<int>(o1.kind),
+                static_cast<int>(o2.kind), al_b, secs_since(t0));
+    check(f <= x1 && asked_a && oa.kind == K::Defer && oa.indexed == 0 && al_a == 1,
+          "r60seed (a): the comparison's first header below the seed's claimed record: ClaimLeaf, no STRIKE");
+    check(asked_b && cont && o2.kind == K::Strike && al_b == 0,
+          "r60seed (b): page 1 raised the record; page 2's header below the seed's record: STRIKE, no alarm");
+}
+
+// ---------------------------------------------------------------------------
 // bwyoung: a young chain joined in full, pruned (--pathb-body-keep 10) and restarted: A's bound work counts from
 // position 1 (K_BWORK below the root, written from 1), the profile of its session.
 void bwyoung() {
@@ -2324,6 +2399,8 @@ struct MultiServerLinks final : pb::RelayLinks {
     EventFn event;
     std::set<std::uint64_t> up;
     std::deque<std::pair<std::uint64_t, std::vector<std::uint8_t>>> inbox;
+    // A request's reply frames edited before they reach the inbox (unset: none).
+    std::function<void(std::uint64_t, const std::vector<std::uint8_t>&, std::vector<std::vector<std::uint8_t>>&)> on_reply;
     void bind(FrameFn f, FrameFn c, EventFn e) override {
         frame = std::move(f);
         control = std::move(c);
@@ -2343,6 +2420,7 @@ struct MultiServerLinks final : pb::RelayLinks {
         if (f[0] == pb::kOpFcGetHeaders) out = sv.serve_getheaders(self, f, h->now).frames;
         if (f[0] == pb::kOpFcGetCarrier) out = sv.serve_getcarrier(self, f, h->now).frames;
         if (f[0] == pb::kOpFcGetBuckets) out = sv.serve_getbuckets(self, f, h->now).frames;
+        if (on_reply) on_reply(p, f, out);
         for (std::vector<std::uint8_t>& x : out) inbox.emplace_back(p, std::move(x));
         return true;
     }
@@ -2462,6 +2540,112 @@ void joinedfresh() {
           "(offers " + std::to_string(offers) + ")");
     relay.stop();
     std::printf("  joinedfresh: %.1f s\n", secs_since(t0));
+}
+
+// joinedlag: joinedfresh with the two joined servers only 6 positions past their own join (L + 6): the fresh store's
+// attempts end NotServed (fetch A). The servers then follow 12 more carriers (past L + 12, one Monero height), relayed
+// to the store as floods on the same links: an attempt completes at the servers' tip and K_NCU ends.
+struct LagPhase {
+    std::uint64_t offers = 0, attempts = 0, pos = 0;
+    int secs = 0;
+    bool caught = false, ncu = false, at_tip = false;
+    std::string last;
+};
+void joinedlag() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    const std::uint64_t L = 4704, k = 6, more = 12;
+    KatNode a(net, kJ);
+    grow(a, L);
+    Harness h(net);
+    Joined j1 = join_at(h, net, a, kJ);
+    Joining j2 = joining_node(h, net, kJ);
+    h.hello(j2.j, j1.s);
+    const pb::JoinStep st2 = h[j2.j].run_join();
+    const bool joined = j1.ok && st2.switched && h[j2.j].joined() != nullptr;
+    check(joined, "joinedlag: two nodes joined at L");
+    if (!joined) return;
+    const auto follow_k = [&](std::uint64_t n) {
+        const std::vector<pb::Hash32> next = grow(a, n);
+        h.mon_tip = h_pos(a.store.tip_pos()) + 1;
+        for (const std::size_t j : {j1.jn.j, j2.j})
+            for (const pb::Hash32& id : next)
+                (void)h[j].on_carrier(j1.s, *pb::encode_fc_carrier(0, *a.bodies.get(id), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+        return next;
+    };
+    (void)follow_k(k);
+    MultiServerLinks links;
+    links.h = &h;
+    links.servers = {j1.jn.j, j2.j};
+    pb::PathbRelayOptions o;
+    o.threads = false;
+    o.keepalive_ms = 0;
+    pb::RelayClock clock;
+    clock.mono_ms = [&h] { return h.now * 1000; };
+    clock.wall_s = [&h] { return h.now; };
+    pb::PathbRelayNode relay(o, links, clock);
+    links.relay = &relay;
+    const std::size_t r = h.nodes.size();
+    links.self = r;
+    h.kvs.push_back(std::make_unique<MemoryKv>());
+    MemoryKv& kv = *h.kvs.back();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), relay.bind_io(h.io(r)), &kv));
+    relay.attach(*h.nodes[r]);
+    relay.set_drive([&links] { return links.step(); });
+    std::string why;
+    const bool started = relay.start(why);
+    const std::string ncu = pb::store_keys::ncu(0);
+    const std::uint64_t p53 = h[r].config().abandon_timeout_s;
+    const auto phase = [&](int secs) {
+        LagPhase ph;
+        for (; ph.secs < secs && h[r].tree().best().id != a.store.best_tip(); ++ph.secs) {
+            if (const std::optional<pb::JoinStep> st = relay.join_step(); st && st->report) ph.last = rep_desc(*st->report);
+            links.run();
+            h.now += 1;
+            relay.tick();
+            links.run();
+        }
+        ph.offers = relay.stats().empty_store_offers.load();
+        ph.attempts = relay.stats().join_attempts.load();
+        ph.pos = h[r].tree().best().pos;
+        ph.caught = h[r].caught_up();
+        ph.ncu = kv.data.count(ncu) != 0;
+        ph.at_tip = h[r].tree().best().id == a.store.best_tip();
+        return ph;
+    };
+    const auto show = [&](const char* name, const LagPhase& ph) {
+        std::printf("  joinedlag %s: servers at %llu; after %d s the store at %llu (at the tip %d); empty-store offers %llu; "
+                    "join attempts %llu; caught up %d; K_NCU %d; last attempt: %s\n",
+                    name, (unsigned long long)h[j1.jn.j].tree().best().pos, ph.secs, (unsigned long long)ph.pos,
+                    ph.at_tip ? 1 : 0,
+                    (unsigned long long)ph.offers, (unsigned long long)ph.attempts, ph.caught ? 1 : 0, ph.ncu ? 1 : 0,
+                    ph.last.c_str());
+    };
+    links.connect_all();
+    links.run();
+    const LagPhase p1 = phase(static_cast<int>(2 * p53));
+    show("(L + 6)", p1);
+    // the servers pass one Monero height: 12 more carriers, relayed to the store as floods on the same links
+    const std::vector<pb::Hash32> next = follow_k(more);
+    for (const pb::Hash32& id : next)
+        for (std::uint64_t p : {std::uint64_t{1}, std::uint64_t{2}})
+            links.inbox.emplace_back(p, *pb::encode_fc_carrier(0, *a.bodies.get(id), pb::kRuledLaneParams.r_max));
+    links.run();
+    const LagPhase p2 = phase(static_cast<int>(6 * p53));
+    show("(L + 18, the same links)", p2);
+    check(started && !p1.at_tip && p1.ncu, "joinedlag: setup (servers at L + 6: the store not at their tip, K_NCU)" +
+                                                   (why.empty() ? "" : "; " + why));
+    check(p1.attempts >= 2 && p1.last.rfind("NotServed", 0) == 0 && p1.last.find("fetch A not served") != std::string::npos,
+          "joinedlag: at L + 6 the attempts end NotServed at fetch A (" + std::to_string(p1.attempts) + " attempts)");
+    check(p2.attempts == p1.attempts + 1 && p2.last.rfind("Completed", 0) == 0 && p2.offers == p1.offers,
+          "joinedlag: past one Monero height one attempt completes; no new pair (offers " + std::to_string(p1.offers) +
+                  " -> " + std::to_string(p2.offers) + ", attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+    check(p2.at_tip && p2.caught && !p2.ncu && h[r].joined() != nullptr && relay.stats().bans.load() == 0,
+          "joinedlag: once the servers pass one Monero height the join completes on the same links and K_NCU ends (" +
+                  std::to_string(p2.secs) + " s, attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+    relay.stop();
+    std::printf("  joinedlag: %.1f s\n", secs_since(t0));
 }
 
 // ---------------------------------------------------------------------------
@@ -2838,6 +3022,243 @@ void sideoffer() {
           "sideoffer: then the waiting pair once, then no further attempt");
 }
 
+// ---------------------------------------------------------------------------
+// E-194 (vii) in a relay section. A read of the fresh store's template gate: open, or held; held by (vii) alone when no
+// other clause of the gate holds at that read (nothing in hand, the first round ended, no header-path delivery, no kept
+// attempt or adoption due).
+struct NjViiReads {
+    int open = 0, held = 0, alone = 0;
+    void read(Harness& h, std::size_t n) {
+        pb::PathbNode& x = h[n];
+        const pb::TemplateStatus s = x.make_template(h.now).status;
+        if (s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer) {
+            ++open;
+            return;
+        }
+        ++held;
+        if (x.drain_done() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due()) ++alone;
+    }
+    bool held_alone(int at_least) const { return open == 0 && alone == held && held >= at_least; }
+    bool all_open(int at_least) const { return held == 0 && open >= at_least; }
+    std::string str() const {
+        return "open " + std::to_string(open) + ", held " + std::to_string(held) + " (alone " + std::to_string(alone) + ")";
+    }
+};
+bool nj_vii_end(const std::optional<pb::JoinStep>& st, pb::AttemptEnd e, const std::string& what) {
+    return st && st->report && st->report->end == e && st->report->what == what;
+}
+
+// joinedfresh's setup: two nodes joined at L = 4,704 and at L + 120 (both at L + 120); a fresh store (K_NCU) behind a
+// relay node in manual mode whose servers are the first `n_servers` of them (peer 1: the node joined at L); `min_peers`:
+// P-40's join_min_peers (0: the default). The catch-up from position 0 gets no header: the HELLO tips offered to the
+// joiner.
+struct ViiFresh {
+    JoinNet net{900};
+    KatNode a{net, kJ};
+    Harness h{net};
+    MultiServerLinks links;
+    std::unique_ptr<pb::PathbRelayNode> relay;
+    std::size_t r = 0;
+    pb::Hash32 tip{};
+    ~ViiFresh() {
+        if (relay) relay->stop();
+    }
+};
+bool vii_fresh(ViiFresh& f, std::size_t n_servers, std::size_t min_peers) {
+    const std::uint64_t L = 4704, k = 120;
+    grow(f.a, L);
+    Joined j1 = join_at(f.h, f.net, f.a, kJ);
+    Joining j2 = joining_node(f.h, f.net, kJ);
+    f.h.hello(j2.j, j1.s);
+    const pb::JoinStep st2 = f.h[j2.j].run_join();
+    if (!j1.ok || !st2.switched || f.h[j2.j].joined() == nullptr) return false;
+    const std::vector<pb::Hash32> next = grow(f.a, k);
+    f.h.mon_tip = h_pos(L + k) + 1;
+    for (const std::size_t j : {j1.jn.j, j2.j})
+        for (const pb::Hash32& id : next)
+            (void)f.h[j].on_carrier(j1.s, *pb::encode_fc_carrier(0, *f.a.bodies.get(id), pb::kRuledLaneParams.r_max));
+    f.h.q.clear();
+    f.tip = f.a.store.best_tip();
+    f.links.h = &f.h;
+    f.links.servers = {j1.jn.j, j2.j};
+    f.links.servers.resize(n_servers);
+    pb::PathbRelayOptions o;
+    o.threads = false;
+    o.keepalive_ms = 0;
+    if (min_peers != 0) o.join_min_peers = min_peers;
+    pb::RelayClock clock;
+    Harness* hp = &f.h;
+    clock.mono_ms = [hp] { return hp->now * 1000; };
+    clock.wall_s = [hp] { return hp->now; };
+    f.relay = std::make_unique<pb::PathbRelayNode>(o, f.links, clock);
+    f.links.relay = f.relay.get();
+    f.r = f.h.nodes.size();
+    f.links.self = f.r;
+    f.h.kvs.push_back(std::make_unique<MemoryKv>());
+    MemoryKv& kv = *f.h.kvs.back();
+    f.h.nodes.push_back(
+            std::make_unique<pb::PathbNode>(f.h.config(kat_table(f.net), false, kJ), f.relay->bind_io(f.h.io(f.r)), &kv));
+    f.relay->attach(*f.h.nodes[f.r]);
+    MultiServerLinks* lp = &f.links;
+    f.relay->set_drive([lp] { return lp->step(); });
+    std::string why;
+    if (!f.relay->start(why)) return false;
+    f.links.connect_all();
+    f.links.run();
+    return f.h[f.r].tree().best().pos == 0 && !f.h[f.r].caught_up() && f.h[f.r].joiner().queue().size() >= 1;
+}
+
+// viiwait g1 (RC 11.6 item 4): joinedfresh's setup; the attempt (not young: x0 > 1) reaches fetch A (FC_GETBUCKETS at
+// c_x0). Once the bucket stream's frames are delivered, the clock is driven 1 s at a time with the relay's tick and a
+// read until the collect's own deadline (P-53 after the last bucket frame) ends it; then, at the first drive call after
+// the next request is sent, the tick and a read before its reply.
+void viiwaitg1() {
+    ViiFresh f;
+    if (!vii_fresh(f, 2, 0)) {
+        check(false, "viiwait g1: setup (two joined servers; a fresh store with a join pair)");
+        return;
+    }
+    pb::PathbNode& n = f.h[f.r];
+    const std::uint64_t p53 = n.config().abandon_timeout_s;
+    const bool round_over = !n.first_round_open();
+    bool in_att = false, bucket_open = false, bucket_done = false, post_pending = false;
+    std::uint64_t bucket_t = 0, next_t = 0;
+    std::size_t bucket_frames = 0;
+    std::uint8_t next_op = 0;
+    int late = 0;
+    NjViiReads in, post;
+    f.links.on_reply = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (!in_att || req.empty() || bucket_done) return;
+        if (!bucket_open && req[0] == pb::kOpFcGetBuckets) {
+            bucket_open = true;
+            bucket_t = f.h.now;
+            bucket_frames = out.size();
+            return;
+        }
+        if (bucket_open) {  // the attempt's next request after fetch A's stream ended
+            bucket_open = false;
+            bucket_done = true;
+            post_pending = true;
+            next_t = f.h.now;
+            next_op = req[0];
+        }
+    };
+    f.relay->set_drive([&] {
+        if (post_pending) {
+            post_pending = false;
+            f.relay->tick();
+            post.read(f.h, f.r);
+        }
+        if (f.links.step()) return true;
+        if (!in_att || f.relay->open_tickets() == 0) return false;
+        f.h.now += 1;  // the request's own P-53 runs; the collect's deadline ends it
+        f.relay->tick();
+        if (bucket_open) {
+            in.read(f.h, f.r);
+            if (f.h.now >= bucket_t + p53) ++late;
+        }
+        return true;
+    });
+    in_att = true;
+    const std::optional<pb::JoinStep> st = f.relay->join_step();
+    in_att = false;
+    MultiServerLinks* lp = &f.links;
+    f.relay->set_drive([lp] { return lp->step(); });
+    f.links.run();
+    std::printf("  viiwait g1: first round ended %d; fetch A sent at %llu with %zu frames; the next request (op 0x%02x) "
+                "%llu s after it; in fetch A's end-of-stream: %s (at or past P-53 %d); before the next reply: %s; the "
+                "attempt %s\n",
+                round_over ? 1 : 0, (unsigned long long)bucket_t, bucket_frames, next_op,
+                (unsigned long long)(next_t - bucket_t), in.str().c_str(), late, post.str().c_str(),
+                st && st->report ? pb::attempt_end_name(st->report->end) : "none");
+    check(round_over && bucket_t != 0 && bucket_frames >= 1 && next_t == bucket_t + p53 && post.held + post.open == 1,
+          "viiwait g1: setup (fetch A sent; its collect ended P-53 after its last frame; the next request in the same "
+          "attempt)");
+    check(in.held_alone(static_cast<int>(p53)) && post.held_alone(1) && late >= 1,
+          "viiwait g1: held by (vii) alone across the bucket end-of-stream (" + in.str() + "; then " + post.str() + ")");
+}
+
+// viialarm (RC 11.6 item 5): joinedfresh's setup; the attempt's server answers fetch A with its S_parent changed (one
+// bit, re-encoded): AttemptEnd::Alarm, the server excluded with all its pairs (P-52). Read inside the attempt after its
+// first frame. Two servers: the other server's pair stays; between attempts the gate is open by its hand-over claim,
+// K_NCU set. One server (join_min_peers 1): no pair is left; K_NCU's end is evaluated at the exclusion; the gate opens.
+struct ViiAlarm {
+    bool setup = false, edited = false, alarm = false, excluded = false, ncu = false, open_after = false;
+    std::size_t pairs = 0, pairs_after = 0;
+    std::string end;
+    NjViiReads in, between;
+};
+ViiAlarm vii_alarm(bool two) {
+    ViiAlarm o;
+    ViiFresh f;
+    if (!vii_fresh(f, two ? 2 : 1, two ? 0 : 1)) return o;
+    pb::PathbNode& n = f.h[f.r];
+    const std::uint64_t p53 = n.config().abandon_timeout_s;
+    o.pairs = n.joiner().queue().size();
+    bool in_att = false;
+    std::uint64_t server = 0;
+    f.links.on_reply = [&](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (!in_att || req.empty() || o.edited || req[0] != pb::kOpFcGetBuckets) return;
+        o.edited = true;
+        server = p;
+        for (std::vector<std::uint8_t>& fr : out) {
+            pb::BucketsReply br;
+            if (pb::decode_buckets(fr, 0, br) != pb::BucketsWireError::None) continue;
+            br.s_parent[2] ^= 1;
+            if (std::optional<std::vector<std::uint8_t>> e = pb::encode_buckets(br)) fr = std::move(*e);
+        }
+    };
+    f.relay->set_drive([&] {
+        if (!f.links.step()) return false;
+        if (in_att && f.relay->open_tickets() > 0) o.in.read(f.h, f.r);
+        return true;
+    });
+    in_att = true;
+    const std::optional<pb::JoinStep> st = f.relay->join_step();
+    in_att = false;
+    MultiServerLinks* lp = &f.links;
+    f.relay->set_drive([lp] { return lp->step(); });
+    f.links.run();
+    o.end = st && st->report ? std::string(pb::attempt_end_name(st->report->end)) + " (" + st->report->what + ")" : "none";
+    o.alarm = nj_vii_end(st, pb::AttemptEnd::Alarm, "a bucket reply against a claimed at header");
+    o.excluded = server != 0 && n.joiner().queue().excluded(server);
+    o.pairs_after = n.joiner().queue().size();
+    if (two)
+        for (std::uint64_t k = 0; k < p53; ++k) {  // between attempts (an Alarm end does not pace; no join step here)
+            f.h.now += 1;
+            f.relay->tick();
+            o.between.read(f.h, f.r);
+            f.links.run();
+        }
+    o.ncu = !n.caught_up();
+    const pb::TemplateStatus s = n.make_template(f.h.now).status;
+    o.open_after = s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
+    o.setup = o.edited && o.alarm;
+    return o;
+}
+void viialarm() {
+    const ViiAlarm t = vii_alarm(true);
+    std::printf("  viialarm (two servers): pairs %zu; edited %d; the attempt %s; excluded %d; pairs after %zu; in the "
+                "attempt: %s; between attempts: %s; K_NCU %d\n",
+                t.pairs, t.edited ? 1 : 0, t.end.c_str(), t.excluded ? 1 : 0, t.pairs_after, t.in.str().c_str(),
+                t.between.str().c_str(), t.ncu ? 1 : 0);
+    check(t.setup && t.pairs == 2, "viialarm: setup (two servers; fetch A's S_parent changed: Alarm, a bucket reply "
+                                   "against a claimed at header)");
+    check(t.in.held_alone(1), "viialarm: held by (vii) alone (" + t.in.str() + ")");
+    check(t.excluded && t.pairs_after == 1 && t.between.all_open(10) && t.ncu,
+          "viialarm: the excluded server's delivered frame holds nothing after the end (" + t.between.str() +
+                  "); the other pair queued; K_NCU set");
+    const ViiAlarm one = vii_alarm(false);
+    std::printf("  viialarm (one server): pairs %zu; edited %d; the attempt %s; excluded %d; pairs after %zu; in the "
+                "attempt: %s; K_NCU %d; the gate open %d\n",
+                one.pairs, one.edited ? 1 : 0, one.end.c_str(), one.excluded ? 1 : 0, one.pairs_after, one.in.str().c_str(),
+                one.ncu ? 1 : 0, one.open_after ? 1 : 0);
+    check(one.setup && one.pairs == 1, "viialarm: setup (one server; Alarm)");
+    check(one.in.held_alone(1), "viialarm: held by (vii) alone, one server (" + one.in.str() + ")");
+    check(one.excluded && one.pairs_after == 0 && !one.ncu && one.open_after,
+          "viialarm: one server: excluded, no pair left; K_NCU's end evaluated at the exclusion; the gate open");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2875,11 +3296,13 @@ int main(int argc, char** argv) {
                                 {"x1r", x1r, 41},
                                 {"x1l", x1l, 29},
                                 {"x8claim", x8claim, 31},
+                                {"r60seed", r60seed, 20},
                                 {"prunedj", prunedj, 43},
                                 {"reaskrelay", reaskrelay, 28},
                                 {"joinedpeer", joinedpeer, 45},
                                 {"joinedstall", joinedstall, 60},
                                 {"joinedfresh", joinedfresh, 60},
+                                {"joinedlag", joinedlag, 90},
                                 {"joinrx", joinrx, 27},
                                 {"joinnohash", joinnohash, 45},
                                 {"keycache", keycache, 17},
@@ -2887,6 +3310,8 @@ int main(int argc, char** argv) {
                                 {"sidedeep", sidedeep, 40},
                                 {"sideempty", sideempty, 1},
                                 {"sideoffer", sideoffer, 1},
+                                {"viiwaitg1", viiwaitg1, 30},
+                                {"viialarm", viialarm, 45},
                         },
                         argc, argv);
 }

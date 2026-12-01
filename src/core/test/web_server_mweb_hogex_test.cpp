@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -23,6 +25,8 @@
 #include <core/coin/work_view.hpp>
 #include <core/coin/mweb_shape.hpp>
 #include <impl/ltc/coin/block.hpp>
+#include <impl/ltc/test/ltc_mweb_ext_fixtures.hpp>
+#include <impl/ltc/test/ltc_mweb_tx_fixtures.hpp>
 #include <btclibs/util/strencodings.h>
 #include <crypto/scrypt.h>
 
@@ -48,6 +52,11 @@
 // template (cold/warm start before the first MWEB state) it is served
 // DEGRADED: work is valid for shares and merged mining, and block assembly
 // refuses every LTC block from it.
+//
+// N4 (#2137 S3): a job frozen from a template that carried litecoind's MWEB
+// extension -- a peg-in, a HogEx with the peg-in's output as its second
+// input, the mw::Block -- assembles its block from that frozen data after
+// the template moved on to another (REAL mainnet 3200601 bytes).
 //
 // The template-tx check (core::coin::check_template_txs) rides the same HOLD
 // at ingress and refuses at assembly: a tx without inputs (the old MWEB
@@ -279,10 +288,13 @@ nlohmann::json mweb_template(const std::vector<std::pair<std::string, std::strin
 void stub_ref_hash(MiningInterface& mi)
 {
     mi.set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
-                          const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t,
+                          const std::vector<unsigned char>&, const core::stratum::PayoutKey&,
+                          uint64_t, uint32_t, uint32_t,
                           bool, const std::string&, const uint256&,
                           const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&,
-                          const std::vector<uint256>&) {
+                          const std::vector<uint256>&,
+                          const std::optional<uint16_t>&,
+                          const std::optional<double>&) {
         MiningInterface::RefHashResult r;
         r.ref_hash.SetHex(rep("5", 64));
         r.bits = 0x207fffff;
@@ -906,4 +918,194 @@ TEST(LtcMwebHogex, CoinMetricsMergedIntoLocalStats)
     f.mi.set_coin_metrics_fn([]() -> nlohmann::json { throw std::runtime_error("boom"); });
     stats = f.mi.rest_local_stats();
     EXPECT_TRUE(stats.contains("mweb_hold_seconds")) << "a failing provider never breaks the payload";
+}
+
+// N4 (#2137 S3, ltc_mweb_ext litecoind): the job frozen from a template with
+// litecoind's extension (REAL 3200601: the peg-in 92dd3109.., the HogEx
+// spending the previous HogEx and the pegin output, the 2-kernel mw::Block)
+// assembles header | coinbase | peg-in | HogEx | 01 mw::Block from its own
+// frozen data after the template moved on to the empty body, and the
+// sessions of one generation share one tx-data vector (S1 fold).
+TEST(LtcMwebHogex, N4_FrozenJobWithLitecoindsExtensionAssemblesItsOwnBlock)
+{
+    namespace xf = ltc_mweb_ext_fixture;
+    namespace tf = ltc_mweb_tx_fixture;
+    Fixture f;
+    stub_ref_hash(f.mi);
+    const std::string pegin = xf::kPeginTx3200601Hex;
+    const std::string hogex = tf::kBlock3200601HogexHex;
+    const std::string mweb = tf::kBlock3200601MwebRawHex;
+    auto with_ext = mweb_template({{pegin, xf::kPeginTx3200601Txid}, {hogex, tf::kBlock3200601HogexTxid}}, mweb);
+    with_ext["transactions"][0]["hash"] = xf::kPeginTx3200601Wtxid;
+    f.node.work_data = with_ext;
+    f.mi.refresh_work();
+    ASSERT_FALSE(f.mi.is_work_degraded());
+    ASSERT_EQ(f.mi.get_cached_mweb(), mweb) << "the 2-input HogEx passes the ingress checks (rule 7)";
+    FrozenJob a = freeze_cached_job(f.mi, kPrev);
+    FrozenJob a2 = freeze_cached_job(f.mi, kPrev);
+    ASSERT_TRUE(a.snap.tx_data && a2.snap.tx_data);
+    EXPECT_EQ(a.snap.tx_data.get(), a2.snap.tx_data.get()) << "one tx-data vector per generation";
+    ASSERT_EQ(a.snap.tx_data->size(), 2u);
+    EXPECT_EQ(a.snap.mweb, mweb);
+
+    // The template moves on: the empty body, c2pool's own HogEx.
+    const std::string t1 = txid_hex(kTx1), th = txid_hex(kHogexStripped);
+    f.node.work_data = mweb_template({{kTx1, t1}, {kHogex, th}}, kMweb);
+    f.mi.refresh_work();
+    ASSERT_EQ(f.mi.get_cached_mweb(), kMweb);
+    FrozenJob b = freeze_cached_job(f.mi, kPrev);
+    EXPECT_NE(a.snap.tx_data.get(), b.snap.tx_data.get());
+
+    f.mi.mining_submit("mweb-kat-miner", "j1", kEn1, kEn2, kNtime, a.nonce, "1", {}, &a.snap);
+    ASSERT_EQ(f.node.submit_calls, 1);
+    const std::string& hex = f.node.last_submitted_hex;
+    EXPECT_TRUE(ends_with(hex, "01" + mweb)) << "the job's own mw::Block, not the current template's";
+    auto blk = parse_block(hex);
+    ASSERT_EQ(blk.m_txs.size(), 3u) << "coinbase | peg-in | HogEx";
+    EXPECT_EQ(HexStr(pack(ltc::coin::TX_WITH_WITNESS(blk.m_txs[1])).get_span()), pegin);
+    const auto& hog = blk.m_txs.back();
+    ASSERT_TRUE(hog.m_hogEx);
+    ASSERT_EQ(hog.vin.size(), 2u);
+    EXPECT_EQ(hog.vin[1].prevout.hash.GetHex(), xf::kPeginTx3200601Txid);
+    EXPECT_EQ(hog.vin[1].prevout.index, 0u);
+    EXPECT_EQ(hog.vout.size(), 2u) << "the HogAddr and the peg-out";
+    EXPECT_EQ(HexStr(std::span<const unsigned char>(blk.m_mweb_raw.data(), blk.m_mweb_raw.size())), mweb);
+    EXPECT_EQ(f.relay_hex, hex);
+    EXPECT_EQ(f.mi.get_mweb_refusals(), 0u);
+
+    // And the current job still gets its own block.
+    f.mi.mining_submit("mweb-kat-miner", "j2", kEn1, kEn2, kNtime, b.nonce, "1", {}, &b.snap);
+    ASSERT_EQ(f.node.submit_calls, 2);
+    EXPECT_TRUE(ends_with(f.node.last_submitted_hex, "01" + kMweb));
+    EXPECT_EQ(parse_block(f.node.last_submitted_hex).m_txs.size(), 3u);
+}
+
+// ---------------------------------------------------------------------------
+// The found-block submit scope, driven through a real stratum block hit.
+//
+// The block-submitted callback records the finder's /recent_blocks row from
+// MiningInterface::found_block_submit_context(), which mining_submit installs
+// around submitblock(): the share it just minted (on a p2pool chain the share
+// hash IS the block header hash), that share's payout script rendered as an
+// address, the BIP34 height of its coinbase and the coinbase value it
+// committed to -- what every peer reads off the gossiped share. Before it the
+// finder recorded the sharechain BEST share (the winner's parent) and its own
+// --address. These pin the scope from the outside: delete it, or feed it
+// other values, and they fail.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A coinbase whose scriptSig starts with a BIP34 push of 3211872 (03 600231),
+// followed by en1 + en2: 4 + 4 + 4 = 0x0c bytes.
+const std::string kCoinb1Bip34 = "01000000" "01" + rep("00", 32) + "ffffffff" "0c" "03600231";
+// P2PKH over the 2026-11-12 finder's hash160.
+const std::vector<unsigned char> kScopePayout{
+    0x76, 0xa9, 0x14, 0x75, 0xfd, 0x41, 0x16, 0xec, 0x87, 0xe3, 0x96, 0x23, 0xe8,
+    0x37, 0xe1, 0xd9, 0x52, 0xd7, 0x70, 0xf0, 0xdf, 0x5c, 0x08, 0x88, 0xac};
+constexpr uint64_t kScopeSubsidy = 625549157;
+
+// A pre-MWEB job whose payout is frozen with it (decide_job_payout), with the
+// share target frozen too, and the nonce that meets the block target.
+Job scoped_job()
+{
+    Job j;
+    j.snap.coinb1 = kCoinb1Bip34;
+    j.snap.coinb2 = kCoinb2;
+    j.snap.gbt_prevhash = kPrev;
+    j.snap.nbits = kBits;
+    j.snap.block_nbits = kBits;
+    j.snap.version = kVersion;
+    j.snap.merkle_branches = MiningInterface::compute_merkle_branches(std::vector<std::string>{});
+    j.snap.tx_data = std::make_shared<std::vector<std::string>>();
+    j.snap.segwit_active = true;
+    j.snap.share_bits = 0x207fffff;
+    j.snap.frozen_ref.bits = 0x207fffff;
+    j.snap.subsidy = kScopeSubsidy;
+    j.snap.has_payout = true;
+    j.snap.payout_script = kScopePayout;
+    const uint256 root = MiningInterface::reconstruct_merkle_root(
+        kCoinb1Bip34 + kEn1 + kEn2 + kCoinb2, j.snap.merkle_branches);
+    j.nonce = find_block_nonce(kVersion, kPrev, root, kBits, &j.header);
+    return j;
+}
+
+uint256 header_hash(const Job& j)
+{
+    return Hash(std::span<const unsigned char>(j.header.data(), j.header.size()));
+}
+
+// What the block-submitted callback sees of the scope.
+struct ScopeSeen {
+    int fired = 0;
+    bool had_ctx = false;
+    core::FoundBlockSubmitContext ctx;
+};
+
+void watch_scope(Fixture& f, ScopeSeen& seen)
+{
+    f.mi.set_on_block_submitted([&seen](const std::string&, int) {
+        ++seen.fired;
+        const auto* c = MiningInterface::found_block_submit_context();
+        seen.had_ctx = (c != nullptr);
+        if (c) seen.ctx = *c;
+    });
+}
+
+} // namespace
+
+TEST(FoundBlockSubmitScope, BlockHitNamesTheMintedShareInsideTheCallback)
+{
+    Fixture f;
+    const Job j = scoped_job();
+    const uint256 block = header_hash(j);
+    // p2pool: the share minted for this submit has the header's hash.
+    f.mi.set_create_share_fn([block](const MiningInterface::ShareCreationParams&) { return block; });
+    ScopeSeen seen;
+    watch_scope(f, seen);
+
+    EXPECT_EQ(MiningInterface::found_block_submit_context(), nullptr);
+    submit(f, j);
+
+    ASSERT_EQ(f.node.submit_calls, 1) << "a block-target share must reach the daemon";
+    ASSERT_EQ(seen.fired, 1);
+    ASSERT_TRUE(seen.had_ctx) << "the block-submitted callback must run inside the submit scope";
+    EXPECT_EQ(seen.ctx.miner, core::script_to_address(kScopePayout, /*is_litecoin=*/true,
+                                                      /*testnet=*/true))
+        << "the share's payout script rendered for LTC, not the login '" << "mweb-kat-miner" << "'";
+    EXPECT_EQ(seen.ctx.share_hash, block.GetHex()) << "the minted share is the block";
+    EXPECT_EQ(seen.ctx.height, 3211872u) << "BIP34 of the share's coinbase";
+    EXPECT_EQ(seen.ctx.subsidy, kScopeSubsidy) << "the coinbase value the job froze";
+    EXPECT_GT(seen.ctx.share_difficulty, 0.0) << "the frozen share target";
+    EXPECT_EQ(MiningInterface::found_block_submit_context(), nullptr)
+        << "the scope ends with the submit";
+}
+
+TEST(FoundBlockSubmitScope, AShareThatIsNotTheBlockIsNotNamed)
+{
+    Fixture f;
+    const Job j = scoped_job();
+    const uint256 other = uint256S(rep("7", 64));
+    f.mi.set_create_share_fn([other](const MiningInterface::ShareCreationParams&) { return other; });
+    ScopeSeen seen;
+    watch_scope(f, seen);
+    submit(f, j);
+    ASSERT_EQ(seen.fired, 1);
+    ASSERT_TRUE(seen.had_ctx);
+    EXPECT_TRUE(seen.ctx.share_hash.empty());
+    EXPECT_EQ(seen.ctx.height, 3211872u) << "same header: the coinbase is the block's";
+    EXPECT_EQ(seen.ctx.miner, core::script_to_address(kScopePayout, true, true));
+}
+
+TEST(FoundBlockSubmitScope, NoShareMintedNamesTheLoginAndNoShare)
+{
+    Fixture f;   // no create_share_fn: no share, no payout script kept
+    const Job j = scoped_job();
+    ScopeSeen seen;
+    watch_scope(f, seen);
+    submit(f, j);
+    ASSERT_EQ(seen.fired, 1);
+    ASSERT_TRUE(seen.had_ctx);
+    EXPECT_EQ(seen.ctx.miner, "mweb-kat-miner");
+    EXPECT_TRUE(seen.ctx.share_hash.empty());
 }
