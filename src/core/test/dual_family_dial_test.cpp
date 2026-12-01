@@ -16,6 +16,9 @@
 //     the resolver (::1 ahead of 127.0.0.1 under RFC 6724), so the v6 listener
 //     takes the connection the test requires to land on v4.
 //   * Success writes the family memo through Factory<Client>: no memo pre-fix.
+//   * Connect deadline on every attempt (single-family lists, and the last
+//     attempt of a mixed list): the pre-deadline dial stays stuck on a
+//     blackholed endpoint; the same legacy-still-pending control is run.
 // The remaining cases PIN behaviour that must not change (A-only / AAAA-only
 // hosts, refused-v6 fallback, which plain asio already did) -- they are
 // preservation guards, not red-without-fix tests, and are labelled as such.
@@ -75,14 +78,19 @@ std::unique_ptr<tcp::acceptor> try_listen(boost::asio::io_context& ioc, const ch
 
 unsigned short port_of(const tcp::acceptor& a) { return a.local_endpoint().port(); }
 
-// A port on ::1 with nothing listening (bind, read the port, close).
-std::optional<unsigned short> closed_v6_port(boost::asio::io_context& ioc)
+// A port on `ip` with nothing listening (bind, read the port, close).
+std::optional<unsigned short> closed_port(boost::asio::io_context& ioc, const char* ip)
 {
-    auto acc = try_listen(ioc, "::1");
+    auto acc = try_listen(ioc, ip);
     if (!acc) return std::nullopt;
     auto p = port_of(*acc);
     acc->close();
     return p;
+}
+
+std::optional<unsigned short> closed_v6_port(boost::asio::io_context& ioc)
+{
+    return closed_port(ioc, "::1");
 }
 
 struct DialResult
@@ -102,6 +110,51 @@ std::chrono::milliseconds run_until(boost::asio::io_context& ioc, const DialResu
         ioc.run_for(std::chrono::milliseconds(20));
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0);
+}
+
+// A listener on `ip` whose accept queue is full: further SYNs are dropped
+// (Linux, tcp_abort_on_overflow=0), so a connect to it hangs in retransmits.
+struct Blackhole
+{
+    std::unique_ptr<tcp::acceptor> acc;
+    std::vector<std::unique_ptr<tcp::socket>> fillers;
+    tcp::endpoint ep;
+};
+
+std::optional<Blackhole> make_blackhole(boost::asio::io_context& ioc, const char* ip)
+{
+    Blackhole b;
+    b.acc = try_listen(ioc, ip, 0, /*backlog=*/0);
+    if (!b.acc) return std::nullopt;
+    b.ep = tcp::endpoint(make_address(ip), port_of(*b.acc));
+    for (int i = 0; i < 4; ++i)
+    {
+        b.fillers.push_back(std::make_unique<tcp::socket>(ioc));
+        b.fillers.back()->async_connect(b.ep, [](const boost::system::error_code&) {});
+    }
+    ioc.run_for(std::chrono::milliseconds(300));
+    return b;
+}
+
+// CONTROL -- the pre-deadline path: range async_connect (no timer) over `eps`.
+// True when it is still pending after 2 s, i.e. the blackhole is real here.
+bool legacy_dial_still_pending(boost::asio::io_context& ioc, std::vector<tcp::endpoint> eps,
+                               std::string& why)
+{
+    tcp::socket legacy(ioc);
+    DialResult lr;
+    boost::asio::async_connect(legacy, std::move(eps),
+        [&](const boost::system::error_code& ec, tcp::endpoint e) { lr = {true, ec, e}; });
+    run_until(ioc, lr, std::chrono::seconds(2));
+    const bool pending = !lr.done;  // read before close(): the abort completes it
+    if (!pending)
+        why = "accept-queue blackhole not reproducible here (legacy dial completed: "
+              + lr.ec.message() + ")";
+    boost::system::error_code ig;
+    legacy.close(ig);
+    ioc.restart();
+    ioc.poll();
+    return pending;
 }
 
 // ── ordering (pure) ──────────────────────────────────────────────────────────
@@ -197,7 +250,7 @@ TEST(DualFamilyDial, ResolverReturnsAaaaAndOrderingKeepsIt)
 
 // ── real dials ───────────────────────────────────────────────────────────────
 
-// Preservation: A-only host -> the legacy range-connect path, connects.
+// Preservation: A-only host connects.
 TEST(DualFamilyDial, AOnlyHostConnects)
 {
     boost::asio::io_context ioc;
@@ -206,7 +259,7 @@ TEST(DualFamilyDial, AOnlyHostConnects)
     tcp::socket s(ioc);
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("127.0.0.1"), port_of(*v4))},
-                         std::chrono::milliseconds(300), "kat",
+                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -223,7 +276,7 @@ TEST(DualFamilyDial, AaaaOnlyHostConnects)
     tcp::socket s(ioc);
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), port_of(*v6))},
-                         std::chrono::milliseconds(300), "kat",
+                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -246,7 +299,7 @@ TEST(DualFamilyDial, FallsBackToV4WhenV6Refused)
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), *dead6),
                              tcp::endpoint(make_address("127.0.0.1"), port_of(*v4))},
-                         std::chrono::milliseconds(300), "kat",
+                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -298,13 +351,118 @@ TEST(DualFamilyDial, FallsBackToV4WhenV6Blackholed)
 
     tcp::socket s(ioc);
     DialResult r;
-    core::dial_endpoints(s, {hole_ep, live_ep}, std::chrono::milliseconds(300), "kat",
+    core::dial_endpoints(s, {hole_ep, live_ep}, std::chrono::milliseconds(300),
+                         core::DIAL_CONNECT_TIMEOUT, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     const auto took = run_until(ioc, r, std::chrono::seconds(5));
     ASSERT_TRUE(r.done) << "staged dial did not fall back to v4 within 5 s";
     EXPECT_FALSE(r.ec) << r.ec.message();
     EXPECT_EQ(r.ep, live_ep);
+    EXPECT_LT(took.count(), 2000);
+}
+
+// Preservation: a single-family list is dialled in the given order, refused
+// endpoints fall through, and the first live one wins.
+TEST(DualFamilyDial, AOnlyHostKeepsOrderAndSkipsRefused)
+{
+    boost::asio::io_context ioc;
+    auto a = try_listen(ioc, "127.0.0.1");
+    auto b = try_listen(ioc, "127.0.0.1");
+    ASSERT_TRUE(a && b);
+    auto dead = closed_port(ioc, "127.0.0.1");  // after a/b: cannot reuse their ports
+    ASSERT_TRUE(dead);
+    const tcp::endpoint live_a(make_address("127.0.0.1"), port_of(*a));
+    const tcp::endpoint live_b(make_address("127.0.0.1"), port_of(*b));
+
+    tcp::socket s(ioc);
+    DialResult r;
+    core::dial_endpoints(s, {tcp::endpoint(make_address("127.0.0.1"), *dead), live_a, live_b},
+                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
+                         [&](const boost::system::error_code& ec, tcp::endpoint e)
+                         { r = {true, ec, e}; });
+    run_until(ioc, r, std::chrono::seconds(5));
+    ASSERT_TRUE(r.done);
+    EXPECT_FALSE(r.ec) << r.ec.message();
+    EXPECT_EQ(r.ep, live_a);
+}
+
+// RED without the connect deadline: a single-family (v4-only) list whose only
+// endpoint is blackholed completes with timed_out at the deadline instead of
+// sitting in SYN retransmits.
+TEST(DualFamilyDial, SingleFamilyBlackholedTimesOut)
+{
+    boost::asio::io_context ioc;
+    auto hole = make_blackhole(ioc, "127.0.0.1");
+    ASSERT_TRUE(hole);
+    std::string why;
+    if (!legacy_dial_still_pending(ioc, {hole->ep}, why))
+        GTEST_SKIP() << why;
+
+    tcp::socket s(ioc);
+    DialResult r;
+    core::dial_endpoints(s, {hole->ep}, core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT,
+                         std::chrono::milliseconds(300), "kat",
+                         [&](const boost::system::error_code& ec, tcp::endpoint e)
+                         { r = {true, ec, e}; });
+    const auto took = run_until(ioc, r, std::chrono::seconds(5));
+    ASSERT_TRUE(r.done) << "single-family dial still pending after 5 s";
+    EXPECT_EQ(r.ec, boost::asio::error::timed_out) << r.ec.message();
+    EXPECT_EQ(r.ep, tcp::endpoint{});
+    EXPECT_LT(took.count(), 2000);
+}
+
+// RED without the connect deadline: [blackholed v4, live v4] -- the first
+// endpoint is abandoned at the deadline and the second one connects.
+TEST(DualFamilyDial, SingleFamilyBlackholedFallsThroughToNext)
+{
+    boost::asio::io_context ioc;
+    auto hole = make_blackhole(ioc, "127.0.0.1");
+    ASSERT_TRUE(hole);
+    auto v4 = try_listen(ioc, "127.0.0.1");
+    ASSERT_TRUE(v4);
+    const tcp::endpoint live_ep(make_address("127.0.0.1"), port_of(*v4));
+    std::string why;
+    if (!legacy_dial_still_pending(ioc, {hole->ep, live_ep}, why))
+        GTEST_SKIP() << why;
+
+    tcp::socket s(ioc);
+    DialResult r;
+    core::dial_endpoints(s, {hole->ep, live_ep}, core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT,
+                         std::chrono::milliseconds(300), "kat",
+                         [&](const boost::system::error_code& ec, tcp::endpoint e)
+                         { r = {true, ec, e}; });
+    const auto took = run_until(ioc, r, std::chrono::seconds(5));
+    ASSERT_TRUE(r.done) << "single-family dial did not reach the live endpoint within 5 s";
+    EXPECT_FALSE(r.ec) << r.ec.message();
+    EXPECT_EQ(r.ep, live_ep);
+    EXPECT_GE(took.count(), 250) << "blackholed first endpoint was not tried first";
+    EXPECT_LT(took.count(), 2000);
+}
+
+// RED without a deadline on the last attempt: a mixed list whose LAST attempt
+// is blackholed completes with timed_out instead of hanging.
+TEST(DualFamilyDial, MixedLastAttemptBlackholedTimesOut)
+{
+    boost::asio::io_context ioc;
+    auto dead6 = closed_v6_port(ioc);
+    if (!dead6) GTEST_SKIP() << "no IPv6 loopback on this host";
+    auto hole = make_blackhole(ioc, "127.0.0.1");
+    ASSERT_TRUE(hole);
+    std::string why;
+    if (!legacy_dial_still_pending(ioc, {hole->ep}, why))
+        GTEST_SKIP() << why;
+
+    tcp::socket s(ioc);
+    DialResult r;
+    core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), *dead6), hole->ep},
+                         std::chrono::milliseconds(300), std::chrono::milliseconds(300), "kat",
+                         [&](const boost::system::error_code& ec, tcp::endpoint e)
+                         { r = {true, ec, e}; });
+    const auto took = run_until(ioc, r, std::chrono::seconds(5));
+    ASSERT_TRUE(r.done) << "mixed dial still pending on its last attempt after 5 s";
+    EXPECT_EQ(r.ec, boost::asio::error::timed_out) << r.ec.message();
+    EXPECT_EQ(r.ep, tcp::endpoint{});
     EXPECT_LT(took.count(), 2000);
 }
 

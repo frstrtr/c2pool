@@ -14,23 +14,25 @@
 // default tcp_syn_retries=6) before the A record is ever tried. On every
 // reconnect, again, because nothing remembers which family worked.
 //
-// This header adds the two missing pieces, and nothing else:
+// This header adds:
 //
 //   order_dial_endpoints()  RFC 8305 s.4 family interleave, led by the family
 //                           that last connected to this host (prior success,
 //                           core::preferred_dial_family). Within a family the
 //                           resolver's own (RFC 6724) order is kept.
-//   dial_endpoints()        sequential dial; when -- and ONLY when -- the list
-//                           holds both families, every attempt except the last
-//                           gets a deadline, so a hung family falls through to
-//                           the other one instead of stalling the dial.
+//   dial_endpoints()        sequential dial in list order. EVERY attempt has a
+//                           connect deadline (DIAL_CONNECT_TIMEOUT in Client);
+//                           in a list holding both families every attempt but
+//                           the last is capped at the shorter family-fallback
+//                           deadline, so a hung family falls through to the
+//                           other one instead of stalling the dial.
 //
 // v4-only hosts: AI_ADDRCONFIG suppresses AAAA there, so the list is A-only.
 // A single-family list is returned by order_dial_endpoints() UNCHANGED and
-// dial_endpoints() hands it to the same boost::asio range async_connect the
-// Client called before this change -- same endpoints, same order, no timer, no
-// new state written. Nothing on the wire changes on any host: this is transport
-// only, and the #910 wire memo (A records only) is untouched.
+// dial_endpoints() tries it in that order, as the range async_connect did,
+// each attempt bounded by the connect deadline; no family memo is written.
+// Nothing on the wire changes on any host: this is transport only, and the
+// #910 wire memo (A records only) is untouched.
 //
 // Deliberately NOT parallel happy-eyeballs racing: one socket, one attempt in
 // flight, so the node's connection accounting sees exactly one outbound dial
@@ -41,6 +43,7 @@
 
 #include <boost/asio.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -55,6 +58,9 @@ namespace core
 /// Covers the SYN plus two retransmits (1 s, 3 s) -- a live path answers well
 /// inside it; a blackholed one is abandoned for the other family.
 inline constexpr std::chrono::milliseconds FAMILY_FALLBACK_ATTEMPT_TIMEOUT{5000};
+
+/// Connect deadline applied to every outbound dial attempt, single-family or mixed.
+inline constexpr std::chrono::milliseconds DIAL_CONNECT_TIMEOUT{10000};
 
 /// v4-mapped (::ffff:a.b.c.d) is an IPv4 destination, not a v6 one.
 inline DialFamily dial_family_of(const boost::asio::ip::address& a)
@@ -115,7 +121,9 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
     boost::asio::ip::tcp::socket& socket;
     boost::asio::steady_timer timer;
     std::vector<boost::asio::ip::tcp::endpoint> eps;
-    std::chrono::steady_clock::duration attempt_timeout;
+    std::chrono::steady_clock::duration fallback_timeout;
+    std::chrono::steady_clock::duration connect_timeout;
+    bool mixed;
     std::string label;
     Handler handler;
     size_t idx = 0;
@@ -124,9 +132,11 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
 
     StagedDial(boost::asio::ip::tcp::socket& s,
                std::vector<boost::asio::ip::tcp::endpoint> e,
-               std::chrono::steady_clock::duration t, std::string l, Handler h)
+               std::chrono::steady_clock::duration fallback,
+               std::chrono::steady_clock::duration connect, std::string l, Handler h)
         : socket(s), timer(s.get_executor()), eps(std::move(e)),
-          attempt_timeout(t), label(std::move(l)), handler(std::move(h)) {}
+          fallback_timeout(fallback), connect_timeout(connect),
+          mixed(is_mixed_family(eps)), label(std::move(l)), handler(std::move(h)) {}
 
     void attempt()
     {
@@ -142,18 +152,17 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
         timed_out = false;
 
         auto self = this->shared_from_this();
-        if (idx + 1 < eps.size())
+        timer.expires_after(mixed && idx + 1 < eps.size()
+                                ? std::min(fallback_timeout, connect_timeout)
+                                : connect_timeout);
+        timer.async_wait([self](const boost::system::error_code& ec)
         {
-            timer.expires_after(attempt_timeout);
-            timer.async_wait([self](const boost::system::error_code& ec)
-            {
-                if (ec)
-                    return;  // cancelled: the attempt finished first
-                self->timed_out = true;
-                boost::system::error_code ig;
-                self->socket.close(ig);  // aborts the pending connect
-            });
-        }
+            if (ec)
+                return;  // cancelled: the attempt finished first
+            self->timed_out = true;
+            boost::system::error_code ig;
+            self->socket.close(ig);  // aborts the pending connect
+        });
 
         socket.async_connect(eps[idx], [self](const boost::system::error_code& ec)
         {
@@ -203,27 +212,30 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
 } // namespace detail
 
 /// Dial `eps` in order on `socket`; `handler(error_code, endpoint)` is called
-/// once, with the endpoint that connected (or a default one on failure).
+/// once, with the endpoint that connected (or a default one on failure; when
+/// the last attempt timed out the error is `timed_out`).
 ///
-/// Single-family list -> boost::asio range async_connect, exactly the pre-#965
-/// path (no deadline). Mixed list -> staged dial with `attempt_timeout` on every
-/// attempt but the last. The caller keeps `socket` alive (Client captures its
-/// shared Socket in `handler`). Single-threaded executor assumed, as for the
-/// rest of Client.
+/// Every attempt is bounded by `connect_timeout`. In a mixed-family list every
+/// attempt but the last is bounded by min(`family_fallback_timeout`,
+/// `connect_timeout`). An empty list completes with `not_found`. The caller
+/// keeps `socket` alive (Client captures its shared Socket in `handler`).
+/// Single-threaded executor assumed, as for the rest of Client.
 template <typename Handler>
 void dial_endpoints(boost::asio::ip::tcp::socket& socket,
                     std::vector<boost::asio::ip::tcp::endpoint> eps,
-                    std::chrono::steady_clock::duration attempt_timeout,
+                    std::chrono::steady_clock::duration family_fallback_timeout,
+                    std::chrono::steady_clock::duration connect_timeout,
                     const std::string& label,
                     Handler&& handler)
 {
-    if (eps.empty() || !is_mixed_family(eps))
+    if (eps.empty())
     {
         boost::asio::async_connect(socket, std::move(eps), std::forward<Handler>(handler));
         return;
     }
     auto dial = std::make_shared<detail::StagedDial<std::decay_t<Handler>>>(
-        socket, std::move(eps), attempt_timeout, label, std::forward<Handler>(handler));
+        socket, std::move(eps), family_fallback_timeout, connect_timeout, label,
+        std::forward<Handler>(handler));
     dial->attempt();
 }
 
