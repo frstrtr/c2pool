@@ -793,8 +793,9 @@ private:
                     entry.fee = 0; entry.fee_known = false;
                     return false;
                 }
-                // Coinbase/pegout maturity check
-                if (m_tip_height > 0 && !coin.is_mature(m_tip_height, m_limits)) {
+                // Coinbase/pegout maturity at the spend height, the next
+                // block's (Core: nSpendHeight = tip + 1).
+                if (m_tip_height > 0 && !coin.is_mature(m_tip_height + 1, m_limits)) {
                     entry.fee = 0; entry.fee_known = false;
                     return false;  // premature spend
                 }

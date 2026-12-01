@@ -202,7 +202,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 core::coin::Coin c;
                 if (!uv->get_coin(op, c)) return false;
                 if (!core::coin::money_range(c.value, lim)) return false;
-                return tiph == 0 || c.is_mature(tiph, lim);
+                return tiph == 0 || c.is_mature(tiph + 1, lim);   // spend height: the next block
             };
             view.script_of = [uv](const uint256& h, uint32_t i)
                 -> std::optional<std::vector<unsigned char>> {

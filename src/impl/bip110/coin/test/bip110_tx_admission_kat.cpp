@@ -6,6 +6,7 @@
 //       maturity 100 (BIP110_LIMITS), in check_transaction, the mempool (its
 //       default) and the template's fee re-sum (serve_xcheck); an ordinary
 //       transaction is still admitted and priced.
+//   (M5) coinbase maturity is counted at the spend height (tip + 1).
 // Runs inside the allowlisted bip110_explorer_getblock_kat executable.
 // ---------------------------------------------------------------------------
 #include <cstdio>
@@ -134,6 +135,27 @@ int run_tx_admission_kat()
         auto over = mk_tx(big, 0, {MAX_MONEY + 1});
         expect("[M4] a template value above 21M BTC fails the re-sum",
                !bip110::stratum::xcheck_resum_fees({ser(over)}, utxo_get, BIP110_LIMITS).has_value());
+    }
+    {
+        // (M5) Coinbase maturity counts at the spend height, the next block's
+        // (Core nSpendHeight = tip + 1): a coinbase at 900 is spendable in
+        // block 1000, so with the tip at 999, not with the tip at 998.
+        const uint256 cb = h_of(40);
+        utxo.add_coin(core::coin::Outpoint(cb, 0), core::coin::Coin(COIN, OPScript{}, 900, true));
+        auto spend = mk_tx(cb, 0, {COIN - 1000});
+        Mempool early;
+        early.set_utxo(&utxo);
+        early.set_tip_height(998);
+        early.add_tx(spend, &utxo);
+        const auto e = early.get_entry(compute_txid(spend));
+        expect("[M5] tip 998: a coinbase from 900 is not spendable in block 999", !(e && e->fee_known));
+        Mempool ready;
+        ready.set_utxo(&utxo);
+        ready.set_tip_height(999);
+        const bool in = ready.add_tx(spend, &utxo);
+        const auto r = ready.get_entry(compute_txid(spend));
+        expect("[M5] tip 999: it is spendable in block 1000, admitted and priced",
+               in && r && r->fee_known && r->fee == 1000);
     }
     db.close();
     std::string rm = "rm -rf " + path;
