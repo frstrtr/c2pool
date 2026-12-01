@@ -295,6 +295,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/utxo_view_stats.hpp>
 #include <impl/ltc/coin/found_block_verify.hpp>
 #include <impl/doge/coin/body_gate.hpp>
+#include <impl/ltc/coin/relay_note.hpp>
 #include <impl/ltc/coin/header_sync.hpp>
 #include <impl/ltc/coin/cold_start_tick.hpp>
 // Phase 5: Embedded DOGE node for daemonless merged mining
@@ -3540,10 +3541,9 @@ int main(int argc, char* argv[]) {
                      &web_server](const std::string& peer_key,
                                   const ltc::coin::Transaction& tx) {
                         ltc::coin::MutableTransaction mtx(tx);
-                        // Who relayed it (relay eligibility); the protected
-                        // peer counts while its slot is handshaked.
-                        pool->set_relay_protected(bc->live_local_daemon_key());
-                        pool->note_relay(ltc::coin::compute_txid(mtx), peer_key);
+                        // Who sent this copy (relay eligibility, by wtxid);
+                        // the protected peer counts while its slot is handshaked.
+                        ltc::coin::note_relayed_tx(*pool, *bc, peer_key, mtx);
                         const uint64_t priced_before = pool->priced_changes();
                         // Against the view the pool prices against (the full set
                         // once it completed: an unknown input is an orphan there).
@@ -8406,8 +8406,10 @@ int main(int argc, char* argv[]) {
                     };
 
                     // P2P port: explicit (7th field) or auto-detected from symbol
+                    int spec_p2p_port = -1;   // the spec's own field (local daemon)
                     if (parts.size() >= 7 && !parts[6].empty()) {
                         cfg.p2p_port = static_cast<uint16_t>(std::stoul(parts[6]));
+                        spec_p2p_port = cfg.p2p_port;
                     } else {
                         int auto_port = get_coin_p2p_port(cfg.symbol, settings->m_testnet);
                         if (auto_port > 0) {
@@ -8415,18 +8417,20 @@ int main(int argc, char* argv[]) {
                             LOG_INFO << "Auto-detected P2P port for " << cfg.symbol << ": " << auto_port;
                         }
                     }
-                    // P2P address: prefer chain-specific flags, then --merged-coind-p2p-address
-                    if (cfg.symbol == "DOGE" && !doge_p2p_address.empty()) {
-                        cfg.p2p_address = doge_p2p_address;
-                    } else if (!merged_coind_p2p_address.empty()) {
-                        cfg.p2p_address = merged_coind_p2p_address;
-                    } else {
-                        cfg.p2p_address = cfg.rpc_host;
-                    }
                     // --doge-p2p-port overrides auto-detected port
                     if (cfg.symbol == "DOGE" && doge_p2p_port > 0) {
                         cfg.p2p_port = static_cast<uint16_t>(doge_p2p_port);
                         LOG_INFO << "DOGE P2P port overridden via --doge-p2p-port: " << doge_p2p_port;
+                    }
+                    // The local daemon (the broadcaster's protected peer) only
+                    // when configured: --doge-p2p-*, --merged-coind-p2p-*, the
+                    // spec's P2P port. Otherwise none (seed-only), never the
+                    // RPC host at the default port.
+                    {
+                        const auto target = c2pool::ltc_doge::merged_daemon_target(
+                            cfg.symbol, doge_p2p_address, doge_p2p_port, merged_coind_p2p_address,
+                            spec_p2p_port, cfg.rpc_host, cfg.p2p_port);
+                        cfg.p2p_address = target ? target->first : std::string();
                     }
                     // --no-embedded-doge: no DOGE networking of its own at all
                     // (no header chain, no P2P peers, no DNS seeds), even with a
@@ -8923,9 +8927,8 @@ int main(int argc, char* argv[]) {
                                         [pool = doge_pool.get(), bc = broadcaster.get()](const std::string& peer_key,
                                                                  const ltc::coin::Transaction& tx) {
                                             ltc::coin::MutableTransaction mtx(tx);
-                                            // Who relayed it (relay eligibility, as LTC).
-                                            pool->set_relay_protected(bc->live_local_daemon_key());
-                                            pool->note_relay(ltc::coin::compute_txid(mtx), peer_key);
+                                            // Who sent this copy (relay eligibility, as LTC).
+                                            ltc::coin::note_relayed_tx(*pool, *bc, peer_key, mtx);
                                             // Priced against the set the pool prices against
                                             // (the full set once it is live).
                                             bool added = pool->add_tx(mtx, pool->utxo());

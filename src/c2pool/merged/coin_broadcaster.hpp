@@ -765,6 +765,10 @@ private:
             if (m_request_mempool) {
                 peer->node_p2p.enable_mempool_request();
             }
+            // The local daemon's txs are taken without a matching request
+            // (its BIP35 answer can outrun the request set).
+            if (m_local_daemon && *m_local_daemon == endpoint)
+                peer->node_p2p.set_takes_unrequested_txs(true);
 
             peer->node_p2p.connect(addr);
 

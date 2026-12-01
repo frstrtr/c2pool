@@ -70,4 +70,25 @@ inline std::optional<std::pair<std::string, uint16_t>> local_daemon_target(
     return std::make_pair(host, port);
 }
 
+/// A merged chain's local daemon, by local_daemon_target from its explicit
+/// settings only: --merged-coind-p2p-address and the --merged spec's P2P
+/// port field (`spec_port`, -1 when the spec has none; --merged-coind-p2p-port
+/// fills it), for DOGE --doge-p2p-address and --doge-p2p-port first. None
+/// of them set: no local daemon (never the RPC host at the chain's default
+/// port).
+inline std::optional<std::pair<std::string, uint16_t>> merged_daemon_target(
+    const std::string& symbol, const std::string& doge_address, int doge_port,
+    const std::string& merged_address, int spec_port, const std::string& rpc_host, uint16_t default_port)
+{
+    std::string address = merged_address;
+    int port = spec_port;
+    if (is_doge(symbol)) {
+        if (!doge_address.empty())
+            address = doge_address;
+        if (doge_port > 0)
+            port = doge_port;
+    }
+    return local_daemon_target(address, port, rpc_host, default_port);
+}
+
 } // namespace c2pool::ltc_doge

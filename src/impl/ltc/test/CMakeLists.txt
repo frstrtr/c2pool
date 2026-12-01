@@ -322,8 +322,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (Mempool::enable_relay_quorum over core::coin::TxAnnounceQuorum): a tx
     # one peer relayed never reaches the LTC selection or the DOGE template;
     # the protected peer alone, or 2 network groups, qualify it; a child waits
-    # with its parent; the quorum's records follow every removal path. Same
-    # folding rule.
+    # with its parent; the quorum's records follow every removal path; the
+    # stored copy (by wtxid) is what must qualify. Same folding rule.
+    #
+    # relay_peer_wiring_test.cpp: the peer side of relay eligibility: the tx
+    # handler takes only what it asked for (the local daemon's slot takes
+    # unrequested txs); over loopback sockets, a broadcaster's daemon counts
+    # as protected only once handshaked (version, then verack). Same folding
+    # rule.
     #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
@@ -556,6 +562,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp
+        relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp

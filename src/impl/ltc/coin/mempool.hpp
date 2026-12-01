@@ -76,6 +76,7 @@ namespace coin {
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
+    uint256  wtxid;             // the stored copy's, witness included (relay eligibility)
     uint32_t base_size{0};      // legacy serialized bytes (no witness)
     uint32_t witness_size{0};   // extra bytes for witness data
     uint32_t weight{0};         // base_size*4 + witness_size  (BIP 141)
@@ -388,15 +389,29 @@ public:
     Mempool(const Mempool&) = delete;
 
     /// Relay eligibility (core::coin::TxAnnounceQuorum). When on, a relayed
-    /// tx joins a template only once its announcers qualify: the protected
+    /// tx joins a template only once its senders qualify: the protected
     /// peer (the node's own daemon of this chain, set while its slot is
-    /// handshaked) noted it, or peers in 2 distinct network groups did. Its
-    /// in-pool descendants wait with it. Admission is unchanged. Off by
-    /// default (a pool fed directly, as in tests, has no announcers).
+    /// handshaked) sent it, or peers in 2 distinct network groups did. Keyed
+    /// by wtxid: what qualifies is the stored copy, witness included; a copy
+    /// with other witness data under the same txid does not. Its in-pool
+    /// descendants wait with it. Admission is unchanged. Off by default (a
+    /// pool fed directly, as in tests, has no senders). A backlog of
+    /// ineligible txs is not selected, so an UNDERFILL warning can fire
+    /// while the pool holds them.
     void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on); }
     bool relay_quorum_enabled() const { return m_relay_quorum_on.load(); }
-    /// A peer ("host:port") announced or sent txid.
-    void note_relay(const uint256& txid, const std::string& peer_key) { m_relay_quorum.note(txid, peer_key); }
+    /// A peer (PeerEndpoint::to_string()) sent the tx whose wtxid this is.
+    /// The record is marked pooled when the pool holds that copy.
+    void note_relay(const uint256& wtxid, const std::string& peer_key) {
+        m_relay_quorum.note(wtxid, peer_key);
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pooled = m_pool_wtxids.count(wtxid) > 0;
+        }
+        if (pooled)
+            m_relay_quorum.set_pooled(wtxid, true);
+    }
     void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
     const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
     Mempool& operator=(const Mempool&) = delete;
@@ -510,10 +525,15 @@ private:
                                     bool count) {
         Reject r;
         r.txid = compute_txid(tx);
+        // A refused tx keeps no relay record, but for a duplicate (the
+        // notes qualify the stored copy) and a parked orphan (they wait
+        // with it).
         auto refuse = [&](Reject::Code c) -> std::optional<Reject> {
             r.code = c;
             if (count)
                 m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
+            if (c != Reject::duplicate && c != Reject::missing_inputs)
+                m_relay_quorum.forget(compute_wtxid(tx));
             return r;
         };
 
@@ -775,6 +795,7 @@ public:
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
+        entry.wtxid = compute_wtxid(tx);
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
 
@@ -793,6 +814,8 @@ public:
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
         m_total_bytes += stored.base_size;
+        m_pool_wtxids.insert(stored.wtxid);
+        m_relay_quorum.set_pooled(stored.wtxid, true);
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
@@ -932,6 +955,8 @@ public:
         m_total_bytes = 0;
         m_orphans.clear();
         m_orphans_by_parent.clear();
+        m_relay_quorum.clear();
+        m_pool_wtxids.clear();
     }
 
     // ─── Queries ─────────────────────────────────────────────────────────
@@ -1185,13 +1210,13 @@ public:
             LOG_WARNING << "[EMB] Mempool: " << barred.size()
                         << " tx(s) no block can carry kept out of the template";
         }
-        // Relay eligibility (enable_relay_quorum): a tx whose announcers do
-        // not qualify is kept out; its descendants wait (parents before
-        // children below).
+        // Relay eligibility (enable_relay_quorum): a tx whose senders do not
+        // qualify is kept out, judged by the stored copy's wtxid; its
+        // descendants wait (parents before children below).
         if (m_relay_quorum_on.load()) {
             uint64_t ineligible = 0;
             for (const auto& [txid, entry] : m_pool)
-                if (!barred.count(txid) && !m_relay_quorum.eligible(txid)) {
+                if (!barred.count(txid) && !m_relay_quorum.eligible(entry.wtxid)) {
                     barred.insert(txid);
                     ++ineligible;
                 }
@@ -1668,6 +1693,7 @@ private:
         compute_tx_weight(tx, base_size, witness_size, weight);
         if (weight >= MAX_ORPHAN_WEIGHT) {
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
+            m_relay_quorum.forget(compute_wtxid(tx));
             return;  // Core AddOrphanTx: ignoring large orphan
         }
         const time_t now = std::time(nullptr);
@@ -1678,7 +1704,7 @@ private:
             for (auto it = m_orphans.begin(); it != m_orphans.end(); ++it)
                 if (it->second.time_added < oldest->second.time_added)
                     oldest = it;
-            erase_orphan_locked(oldest->first);
+            drop_orphan_locked(oldest->first);
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
         }
         Orphan o;
@@ -1688,6 +1714,17 @@ private:
         for (const auto& p : parents)
             m_orphans_by_parent.emplace(p, txid);
         m_orphans.emplace(txid, std::move(o));
+    }
+
+    /// An orphan that leaves for good (expired, evicted, confirmed or
+    /// precluded by a block): its relay record goes with it. A promoted
+    /// orphan keeps its record (erase_orphan_locked).
+    void drop_orphan_locked(const uint256 txid) {
+        auto it = m_orphans.find(txid);
+        if (it == m_orphans.end())
+            return;
+        m_relay_quorum.forget(compute_wtxid(it->second.tx));
+        erase_orphan_locked(txid);
     }
 
     void erase_orphan_locked(const uint256& txid) {
@@ -1712,7 +1749,7 @@ private:
             if (o.time_added + ORPHAN_EXPIRE_SECS <= now)
                 old.push_back(txid);
         for (const auto& txid : old) {
-            erase_orphan_locked(txid);
+            drop_orphan_locked(txid);
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -1738,7 +1775,7 @@ private:
                 gone.push_back(txid);
         }
         for (const auto& txid : gone)
-            erase_orphan_locked(txid);
+            drop_orphan_locked(txid);
     }
 
     /// Every orphan's txid (caller holds the mutex).
@@ -1912,7 +1949,8 @@ private:
     void remove_tx_locked(const uint256& txid) {
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
-        m_relay_quorum.forget(txid);   // every removal path (confirm, conflict, evict, expire) ends here
+        m_relay_quorum.forget(it->second.wtxid);   // every removal path (confirm, conflict, evict, expire) ends here
+        m_pool_wtxids.erase(it->second.wtxid);
 
         m_total_bytes -= it->second.base_size;
 
@@ -2011,6 +2049,7 @@ private:
     bool m_bip68;                                  // BIP68 checked at admission and selection (bip68_for)
     bool m_witness;                                // the chain accepts witness data (witness_for)
     core::coin::TxAnnounceQuorum m_relay_quorum;   // relay eligibility (enable_relay_quorum)
+    std::set<uint256> m_pool_wtxids;               // the stored copies' wtxids (the quorum's pooled marks)
     std::atomic<bool> m_relay_quorum_on{false};
     std::atomic<uint32_t> m_tip_height{0};  // current chain tip (maturity); set from the io_context and the DOGE full set's thread
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
