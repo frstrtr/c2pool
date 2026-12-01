@@ -4,8 +4,8 @@
 // at most 25 txs / 101,000 vbytes in a tx's in-pool ancestry and in any of its
 // ancestors' descendants, the tx itself included. Refusals are counted
 // (too-long-mempool-chain / too-long-mempool-descendants); the package counters
-// stay exact as txs leave; and the template selection's fixed-point passes
-// stay bounded by the chain depth.
+// stay exact as txs leave and as a tx is priced again; and the template
+// selection's fixed-point passes stay bounded by the chain depth.
 // Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
@@ -14,9 +14,11 @@
 #include <impl/btc/coin/block.hpp>
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/coin/transaction.hpp>
+#include <core/coin/utxo_view_cache.hpp>
 #include <core/uint256.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -110,6 +112,69 @@ size_t deepest_chain(const Mempool& pool)
         deepest = std::max(deepest, seen.size() + 1);
     }
     return deepest;
+}
+
+// The package counters recounted over the pool's own txs and entry sizes.
+std::array<uint64_t, 4> recount(const Mempool& pool, const uint256& id)
+{
+    const auto txs = pool.all_txs_map();
+    auto walk = [&](bool up) {
+        std::set<uint256> seen;
+        std::vector<uint256> stack{id};
+        while (!stack.empty()) {
+            const uint256 h = stack.back();
+            stack.pop_back();
+            if (up) {
+                for (const auto& vin : txs.at(h).vin)
+                    if (txs.count(vin.prevout.hash) && seen.insert(vin.prevout.hash).second)
+                        stack.push_back(vin.prevout.hash);
+                continue;
+            }
+            for (const auto& [cid, ctx] : txs)
+                for (const auto& vin : ctx.vin)
+                    if (vin.prevout.hash == h && seen.insert(cid).second)
+                        stack.push_back(cid);
+        }
+        return seen;
+    };
+    auto vsize = [&](const uint256& h) { return static_cast<uint64_t>(pool.get_entry(h)->vsize()); };
+    std::array<uint64_t, 4> r{1, vsize(id), 1, vsize(id)};
+    for (const auto& a : walk(true)) {
+        ++r[0];
+        r[1] += vsize(a);
+    }
+    for (const auto& d : walk(false)) {
+        ++r[2];
+        r[3] += vsize(d);
+    }
+    return r;
+}
+
+// OP_HASH160 <20 bytes> OP_EQUAL.
+std::vector<unsigned char> p2sh_script()
+{
+    std::vector<unsigned char> s{0xa9, 0x14};
+    s.insert(s.end(), 20, 0x33);
+    s.push_back(0x87);
+    return s;
+}
+
+// A push-only scriptSig whose one push is a redeem script of n OP_CHECKSIG:
+// against a P2SH prevout, n sigops at cost 4n (20 x 4n / 4 = 20n vbytes).
+std::vector<unsigned char> checksig_redeem_push(size_t n)
+{
+    std::vector<unsigned char> s{0x4c, static_cast<unsigned char>(n)};   // OP_PUSHDATA1
+    s.insert(s.end(), n, 0xac);
+    return s;
+}
+
+core::coin::Coin view_coin(int64_t value, std::vector<unsigned char> script)
+{
+    core::coin::Coin c;
+    c.value               = value;
+    c.scriptPubKey.m_data = std::move(script);
+    c.height              = 1;
+    return c;
 }
 
 }  // namespace
@@ -398,6 +463,40 @@ TEST(BtcMempoolChainLimits, AnAncestorCountsTheNewcomersDescendants)
     EXPECT_EQ(pool.refused_too_long_descendants(), 1u);
 }
 
+// The carve-out's size at its edge: A with 24 children takes a 25th of
+// 10,000 vbytes (26 in A's package), not one of 10,001.
+TEST(BtcMempoolChainLimits, TheCarveOutsSizeAtItsEdge)
+{
+    auto run = [](uint32_t vx) {
+        Mempool pool;
+        const auto a = spend(coin(74), 0, /*outputs=*/25);
+        EXPECT_TRUE(pool.add_tx(a));
+        for (uint32_t i = 0; i < 24; ++i)
+            EXPECT_TRUE(pool.add_tx(spend(compute_txid(a), i))) << i;
+        return pool.add_tx(sized(compute_txid(a), 24, vx));
+    };
+    EXPECT_TRUE(run(10'000));
+    EXPECT_FALSE(run(10'001));
+}
+
+// The carve-out's vbytes at their edge: A (30,000) has children of 40,000
+// and 31,000 (101,000) and takes x1 (5,000) on the bonus; x2 of 5,000 makes
+// 111,000 and is admitted, one of 5,001 is not.
+TEST(BtcMempoolChainLimits, TheCarveOutsBonusAtItsEdge)
+{
+    auto run = [](uint32_t x2) {
+        Mempool pool;
+        const auto a = sized(coin(75), 0, 30'000, /*outputs=*/4);
+        EXPECT_TRUE(pool.add_tx(a));
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(a), 0, 40'000)));
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(a), 1, 31'000)));
+        EXPECT_TRUE(pool.add_tx(sized(compute_txid(a), 2, 5'000)));
+        return pool.add_tx(sized(compute_txid(a), 3, x2));
+    };
+    EXPECT_TRUE(run(5'000));
+    EXPECT_FALSE(run(5'001));
+}
+
 // A descendant's ancestry at 25 and 26: c spends the late x (12 ancestors)
 // and the tip of its own chain of 11 (admitted) or 12 (refused).
 TEST(BtcMempoolChainLimits, ADescendantsAncestryAtItsEdge)
@@ -536,4 +635,94 @@ TEST(BtcMempoolChainLimits, ManyChainsIntoOneChildAreHeldToTheLimit)
     EXPECT_FALSE(pool.add_tx(chains[1].back()));   // would give d 2 x 23 ancestors
     EXPECT_EQ(pool.refused_too_long_chain(), 1u);
     EXPECT_LE((*pool.package_of(compute_txid(d)))[0], 25u);
+}
+
+// A tx whose prevout is missing at admission is sized on its legacy sigops,
+// a lower bound. Once recompute_unknown_fees prices it, its size, the
+// packages it is in and its place in the selection follow. C spends P's
+// P2SH output with a redeem script of 200 OP_CHECKSIG (cost 800, 4,000
+// vbytes) and arrives before P.
+TEST(BtcMempoolChainLimits, ARepricedTxIsCountedAgain)
+{
+    core::coin::UTXOViewCache view(nullptr);
+    view.add_coin(core::coin::Outpoint(coin(70), 0), view_coin(100'000, {0x51}));
+    auto p = spend(coin(70), 0);
+    p.vout[0].value               = 10'000;
+    p.vout[0].scriptPubKey.m_data = p2sh_script();
+    auto c = spend(compute_txid(p), 0);
+    c.vin[0].scriptSig.m_data = checksig_redeem_push(200);
+    c.vout[0].value           = 6'000;   // a fee of 4,000: 1 sat/vbyte at 4,000 vbytes
+    const uint256 pid = compute_txid(p), cid = compute_txid(c);
+    ASSERT_LT(vsize_of(c), 400u);
+
+    Mempool pool;
+    ASSERT_TRUE(pool.add_tx(c));   // P is missing
+    EXPECT_FALSE(pool.get_entry(cid)->sigops_known);
+    EXPECT_EQ(pool.get_entry(cid)->vsize(), vsize_of(c));
+    ASSERT_TRUE(pool.add_tx(p, &view));
+    EXPECT_FALSE(pool.get_entry(cid)->fee_known);
+    const uint64_t pv = pool.get_entry(pid)->vsize();
+    EXPECT_EQ((*pool.package_of(pid))[3], pv + vsize_of(c));
+
+    // D, on its own at 5 sat/vbyte: below C's feerate at its legacy size
+    // (about 14), above its priced one (1).
+    const auto d = spend(coin(71), 0);
+    ASSERT_TRUE(pool.add_tx(d));
+    pool.set_tx_fee(compute_txid(d), 5 * vsize_of(d));
+
+    EXPECT_EQ(pool.recompute_unknown_fees(&view), 1);
+    const auto ce = *pool.get_entry(cid);
+    EXPECT_TRUE(ce.sigops_known);
+    EXPECT_EQ(ce.sigop_cost, 800);
+    EXPECT_EQ(ce.vsize(), 4'000u);
+    EXPECT_EQ(ce.fee, 4'000u);
+    EXPECT_DOUBLE_EQ(ce.feerate(), 1.0);
+    EXPECT_EQ((*pool.package_of(pid))[3], pv + 4'000);
+    EXPECT_EQ((*pool.package_of(cid))[1], pv + 4'000);
+    EXPECT_EQ(*pool.package_of(pid), recount(pool, pid));
+    EXPECT_EQ(*pool.package_of(cid), recount(pool, cid));
+
+    auto [sel, fees] = pool.get_sorted_txs_with_fees(4'000'000);
+    std::vector<uint256> order;
+    for (const auto& s : sel)
+        order.push_back(compute_txid(s.tx));
+    EXPECT_EQ(order, (std::vector<uint256>{pid, compute_txid(d), cid}));
+}
+
+// Two txs priced in one recompute_unknown_fees, one an ancestor of the
+// other's parent: every entry's counters equal a recount. X (a P2SH prevout
+// missing at admission; 4,000 vbytes once priced) <- M <- G, and Y spends M
+// and a coin missing at admission. Y comes first in the pool's (txid) order.
+TEST(BtcMempoolChainLimits, CountersAfterARepricingEqualARecount)
+{
+    const uint256 k = coin(72), q = coin(73);
+    auto x = spend(k, 0);
+    x.vin[0].scriptSig.m_data = checksig_redeem_push(200);
+    x.vout[0].value           = 50'000;
+    const auto m = spend(compute_txid(x), 0, /*outputs=*/2);
+    const auto g = spend(compute_txid(m), 0);
+    MutableTransaction y;
+    for (size_t len = 22; len < 86; ++len) {
+        y = spend(compute_txid(m), 1, 1, len);
+        TxIn in;
+        in.prevout.hash  = q;
+        in.prevout.index = 0;
+        in.sequence      = 0xffffffff;
+        y.vin.push_back(in);
+        if (compute_txid(y) < compute_txid(x))
+            break;
+    }
+    ASSERT_TRUE(compute_txid(y) < compute_txid(x));
+
+    const std::array<const MutableTransaction*, 4> all{&x, &m, &g, &y};
+    Mempool pool;
+    for (const auto* tx : all)
+        ASSERT_TRUE(pool.add_tx(*tx));
+    core::coin::UTXOViewCache view(nullptr);
+    view.add_coin(core::coin::Outpoint(k, 0), view_coin(100'000, p2sh_script()));
+    view.add_coin(core::coin::Outpoint(q, 0), view_coin(100'000, {0x51}));
+    EXPECT_EQ(pool.recompute_unknown_fees(&view), 4);
+    EXPECT_EQ(pool.get_entry(compute_txid(x))->vsize(), 4'000u);
+    for (const auto* tx : all)
+        EXPECT_EQ(*pool.package_of(compute_txid(*tx)), recount(pool, compute_txid(*tx))) << compute_txid(*tx);
 }

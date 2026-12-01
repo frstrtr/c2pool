@@ -58,9 +58,9 @@ struct MempoolEntry {
     bool     sigops_known{false};
     // Its in-pool package, itself included (Core CTxMemPoolEntry): the
     // ancestors and descendants in the pool, counted and in sigop-adjusted
-    // vbytes. Kept exact on every add and removal; production reads them
-    // for replace-by-fee's eviction count (Core rule 5), the tests for the
-    // package limits.
+    // vbytes. Kept exact on every add, removal and re-pricing. Admission
+    // judges the limits from its own walks; these are read by the tests
+    // (replace-by-fee will read them for Core's eviction count, rule 5).
     uint32_t ancestor_count{1};
     uint64_t ancestor_vsize{0};
     uint32_t descendant_count{1};
@@ -674,10 +674,14 @@ public:
         // Their sizes changed: so did their packages' and every package
         // they are in.
         if (!resized.empty()) {
+            // Each one walked on its own (a walk does not expand an entry a
+            // shared set already holds), then merged.
             std::set<uint256> affected(resized.begin(), resized.end());
             for (const auto& h : resized) {
-                collect_ancestors_locked(m_pool.at(h).tx, affected, SIZE_MAX);
-                collect_descendants_locked(h, affected);
+                std::set<uint256> mine;
+                collect_ancestors_locked(m_pool.at(h).tx, mine, SIZE_MAX);
+                collect_descendants_locked(h, mine);
+                affected.insert(mine.begin(), mine.end());
             }
             for (const auto& h : affected)
                 recompute_package_locked(h);
@@ -1022,7 +1026,9 @@ private:
     /// with a prevout in neither is counted at its legacy cost, a lower bound
     /// (its P2SH and witness sigops need the prevout): such a tx has no fee
     /// either, so it never reaches a template, and when recompute_unknown_fees
-    /// prices it its cost and its packages are counted again, exactly.
+    /// prices it its cost and its packages are counted again, exactly. The
+    /// package limits were judged at its admission on that lower bound and
+    /// are not judged again after the re-pricing; only the counters follow.
     void price_sigops_locked(MempoolEntry& e, core::coin::UTXOViewCache* view) const {
         auto prevout = [&](const uint256& hash, uint32_t index) -> std::optional<std::vector<unsigned char>> {
             auto parent = m_pool.find(hash);
