@@ -1904,6 +1904,24 @@ TEST(DashHeaderChainCoalescedTip, SeparateCallsReportSeparateTransitions) {
     EXPECT_EQ(r.undo_calls, 1);
 }
 
+// An IBD-sized linear batch spanning three 500-header slices: one callback,
+// from the first old tip, no reorg.
+TEST(DashHeaderChainCoalescedTip, IbdSizedLinearBatchAcrossSlicesIsNotAReorg) {
+    ForkRig r(4);
+    std::vector<BlockHeaderType> batch;
+    uint256 prev = r.a[4];
+    while (batch.size() < 1001) {
+        batch.push_back(r.mine_on(prev));
+        prev = x11_hash(batch.back());
+    }
+    EXPECT_EQ(r.hc->add_headers(batch), 1001);
+    ASSERT_EQ(r.events.size(), 1u);
+    EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[4].GetHex());
+    EXPECT_EQ(r.events[0].new_height, 1005u);
+    EXPECT_FALSE(r.events[0].was_reorg);
+    EXPECT_EQ(r.undo_calls, 0);
+}
+
 // A plain linear batch is unchanged: one callback, no reorg.
 TEST(DashHeaderChainCoalescedTip, LinearBatchIsNotAReorg) {
     ForkRig r(4);
@@ -1913,4 +1931,36 @@ TEST(DashHeaderChainCoalescedTip, LinearBatchIsNotAReorg) {
     ASSERT_EQ(r.events.size(), 1u);
     EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[4].GetHex());
     EXPECT_FALSE(r.events[0].was_reorg);
+}
+
+// The production shape: a store that starts at the fast-start anchor, so the
+// first old tip of the first batch is the anchor itself. Linear catch-up is no
+// reorg; a later [flip, extend] above the anchor is one, from the tip held.
+TEST(DashHeaderChainCoalescedTip, AnchoredStoreCatchUpAndFlipAboveTheAnchor) {
+    constexpr uint32_t A = 40, K = 50;
+    AnchoredNet n = make_anchored_net(K, A);
+    HeaderChain hc(n.params, "");
+    ASSERT_TRUE(hc.init());
+    ASSERT_EQ(hc.height(), A);
+    std::vector<TipEvent> events;
+    hc.set_on_tip_changed([&](const uint256& ot, uint32_t oh, const uint256& nt,
+                              uint32_t nh, bool reorg) {
+        events.push_back({ot, oh, nt, nh, reorg});
+    });
+
+    std::vector<BlockHeaderType> catch_up(n.hdr.begin() + A + 1, n.hdr.begin() + K + 1);
+    EXPECT_EQ(hc.add_headers(catch_up), static_cast<int>(K - A));
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].old_tip.GetHex(), n.hash[A].GetHex()) << "first old tip = the anchor";
+    EXPECT_EQ(events[0].old_height, A);
+    EXPECT_EQ(events[0].new_height, K);
+    EXPECT_FALSE(events[0].was_reorg);
+
+    auto b50 = header_on(n, n.hash[K - 1]);          // equal-work sibling of the tip
+    auto b51 = header_on(n, x11_hash(b50));
+    EXPECT_EQ(hc.add_headers({b50, b51}), 2);
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[1].old_tip.GetHex(), n.hash[K].GetHex());
+    EXPECT_EQ(events[1].new_height, K + 1);
+    EXPECT_TRUE(events[1].was_reorg) << "[flip, extend] above the anchor";
 }

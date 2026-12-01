@@ -690,9 +690,10 @@ public:
             }
         }
         if (last_ptc.fired && last_ptc.step_reorg_seen && !last_ptc.was_reorg)
-            LOG_INFO << "[EMB-DASH] header batch switched branches and came back:"
-                        " tip " << last_ptc.new_tip.GetHex().substr(0, 16)
-                     << "@" << last_ptc.new_height << " extends the previous tip "
+            LOG_INFO << "[EMB-DASH] header batch passed through tips that left the"
+                        " final chain; final tip "
+                     << last_ptc.new_tip.GetHex().substr(0, 16) << "@"
+                     << last_ptc.new_height << " still extends the previous tip "
                      << last_ptc.old_tip.GetHex().substr(0, 16) << "@"
                      << last_ptc.old_height << ", reported as no reorg";
         if (last_ptc.fired && m_on_tip_changed)
@@ -986,7 +987,8 @@ private:
     ///
     /// INVARIANT the shortcut relies on: at heights between the anchor and the
     /// tip, m_height_index holds the best chain (rebuild_height_index on every
-    /// non-linear tip change). Anything that moves the tip without rebuilding
+    /// non-linear tip change), and it holds no entry above the tip (a rebuild
+    /// clears the map; a linear extension adds only the new tip's height). Anything that moves the tip without rebuilding
     /// the index (e.g. set_dynamic_checkpoint, not used by Dash) breaks it.
     /// tip_change_is_reorg_locked relies on the same invariant.
     bool descends_from_anchor_locked(const IndexEntry& e) const
