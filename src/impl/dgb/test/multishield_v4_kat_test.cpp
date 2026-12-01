@@ -36,6 +36,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -44,6 +45,8 @@
 #include <impl/dgb/coin/dgb_multishield.hpp>  // multishield_v4_next_bits, pow_limit
 #include <impl/dgb/coin/dgb_arith256.hpp>     // compact_to_target / target_to_compact
 #include <impl/dgb/coin/dgb_block_algo.hpp>   // dgb_block_algo
+#include <impl/dgb/coin/dgb_checkpoint.hpp>   // the mainnet checkpoint (the same 150 headers)
+#include "testnet_headers.hpp"                 // 240 real testnet26 headers + digibyted's chainwork
 
 using dgb::coin::compact_to_target;
 using dgb::coin::target_to_compact;
@@ -278,6 +281,9 @@ TEST(MultiShieldV4Kat, AllAlgosGolden) {
 //    target instead of 0x1d00ffff (#179).
 TEST(MultiShieldV4Kat, ScryptServedGoldenNotFabricated) {
     c2pool::dgb::HeaderChain chain;   // default-ctor: retarget gate unconfigured
+    // The fixture is the chain from a checkpoint at its first height (every
+    // algo validated; the V4 nBits check runs once its window is full).
+    chain.set_base_height(kFixture[0].height);
     int scrypt_checked = 0;
     int rejected = 0;
 
@@ -332,4 +338,239 @@ TEST(MultiShieldV4Kat, ShortWindowReturnsNulloptNotFabrication) {
         s.n_bits    = f.bits;
         chain.validate_and_append(s);
     }
+}
+
+// 5. The work of a header (DigiByte Core GetBlockProof, height >=
+//    workComputationChangeTarget): the geometric mean of the five active
+//    algos' V4 next targets after its parent, ApproxNthRoot(5) each, as
+//    ((~t / (t + 1)) + 1) << 7. Expected values from the earlier python V4
+//    port (dgb179-vectors verify_v4.py) with a python ApproxNthRoot, over the
+//    89 fixture blocks with a full window below their parent.
+namespace {
+dgb::coin::u256 hex256(const char* h)
+{
+    dgb::coin::u256 v;
+    for (int li = 3; li >= 0; --li) {
+        uint64_t w = 0;
+        for (int k = 0; k < 16; ++k) {
+            const char c = h[(3 - li) * 16 + k];
+            w = (w << 4) | static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        v.limb[li] = w;
+    }
+    return v;
+}
+} // namespace
+
+TEST(MultiShieldV4Kat, ApproxNthRootIsDigiBytes)
+{
+    using c2pool::dgb::approx_nth_root;
+    struct R { const char* x; const char* root5; };
+    const R rows[] = {
+        {"0000000000000000000000000000000000000000000000000000000000000000",
+         "0000000000000000000000000000000000000000000000000000000000000000"},
+        {"0000000000000000000000000000000000000000000000000000000000000001",
+         "0000000000000000000000000000000000000000000000000000000000000001"},
+        {"000000000000000000000000000000000000000000000000000000000000001f",
+         "0000000000000000000000000000000000000000000000000000000000000001"},
+        {"0000000000000000000000000000000000000000000000000000000000000020",
+         "0000000000000000000000000000000000000000000000000000000000000002"},
+        {"000000000000000000000000000000000000000000000000ffffffffffffffff",
+         "0000000000000000000000000000000000000000000000000000000000001bda"},
+        {"0000000000000100000000000000000000000000000000000000000000003039",
+         "0000000000000000000000000000000000000000000000000000010000000000"},
+        {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "0000000000000000000000000000000000000000000000000009300000000000"},
+    };
+    for (const auto& r : rows)
+        EXPECT_TRUE(approx_nth_root(hex256(r.x), 5) == hex256(r.root5)) << r.x;
+}
+
+TEST(MultiShieldV4Kat, BlockProofIsTheGeometricMeanOfTheFiveAlgos)
+{
+    using c2pool::dgb::multialgo_block_proof;
+    std::map<uint32_t, dgb::coin::u256> pinned = {
+        {24155941, hex256("000000000000000000000000000000000000000000000000112f074a5ffbf380")},
+        {24155942, hex256("0000000000000000000000000000000000000000000000001176fbbb1ebb0380")},
+        {24155943, hex256("000000000000000000000000000000000000000000000000119acaf559909380")},
+        {24156028, hex256("0000000000000000000000000000000000000000000000000c6aae8a115def80")},
+        {24156029, hex256("0000000000000000000000000000000000000000000000000c7c31a495d9ee00")},
+    };
+    dgb::coin::u256 sum;
+    int derived = 0, matched = 0;
+    for (std::size_t i = 1; i < kN; ++i) {
+        // Nearest-first from the parent (block i - 1).
+        const std::size_t depth = i;
+        const auto at = [depth](std::size_t k) -> MsHeader {
+            const FixtureHeader& f = kFixture[depth - 1 - k];
+            return MsHeader{static_cast<int32_t>(f.version), f.bits, f.time};
+        };
+        const auto p = multialgo_block_proof(at, depth, MultiShieldV4Params{});
+        if (!p) {
+            EXPECT_LT(i, kMinWindow) << "no proof with a full window at " << kFixture[i].height;
+            continue;
+        }
+        ++derived;
+        sum += *p;
+        // A header of any algo: the same proof for its parent.
+        if (auto it = pinned.find(kFixture[i].height); it != pinned.end()) {
+            EXPECT_TRUE(*p == it->second) << "proof at " << kFixture[i].height;
+            ++matched;
+        }
+    }
+    EXPECT_EQ(derived, 89);
+    EXPECT_EQ(matched, 5);
+    EXPECT_TRUE(sum == hex256("0000000000000000000000000000000000000000000000057ceb8c87b05a5780"))
+        << "the 89 proofs' sum";
+}
+
+// 6. Against digibyted: the proof of each header equals digibyted's
+//    chainwork(h) - chainwork(h - 1) (GetBlockProof), over 240 consecutive
+//    real testnet26 headers (testnet_headers.hpp; the chainwork read from
+//    the LAN testnet26 node). testnet26's V4 params, explicit here (the live
+//    --testnet is another chain and runs own-target credit): the max
+//    timespan 750 * (100 + nMaxAdjustUpV4) / 100 = 810 (v9.26.7
+//    chainparams.cpp testnet), no ODO initialTarget (powLimit), no
+//    min-difficulty blocks; the five active algos from 501. Every header
+//    with a full window below it: its nBits are the V4 next bits too.
+namespace {
+uint32_t tn_le32(const std::string& hex, std::size_t at)
+{
+    uint32_t v = 0;
+    for (int b = 3; b >= 0; --b)
+        v = (v << 8) | static_cast<uint32_t>(std::stoul(hex.substr((at + b) * 2, 2), nullptr, 16));
+    return v;
+}
+} // namespace
+
+TEST(MultiShieldV4Kat, BlockProofMatchesDigibytedChainwork)
+{
+    using c2pool::dgb::multialgo_block_proof;
+    const auto& chain = dgb_test::kTestnetChain;
+    const auto& cw = dgb_test::kTestnetChainwork;
+    ASSERT_EQ(chain.size(), 240u);
+    ASSERT_EQ(cw.size(), 241u);
+    ASSERT_EQ(dgb_test::kTestnetChainworkBase + 1, dgb_test::kTestnetChainBase);
+    std::vector<MsHeader> hdr;
+    for (const auto& h : chain)
+        hdr.push_back(MsHeader{static_cast<int32_t>(tn_le32(h, 0)), tn_le32(h, 72), int64_t(tn_le32(h, 68))});
+    MultiShieldV4Params tn26;
+    tn26.max_actual_timespan = 810;
+    tn26.odo_initial_bits = 0x1e0fffffu;
+    int proofs = 0, bits = 0;
+    for (std::size_t i = kMinWindow; i < chain.size(); ++i) {
+        const std::size_t depth = i;   // the parent is chain[i - 1]
+        const auto at = [&hdr, depth](std::size_t k) -> MsHeader { return hdr[depth - 1 - k]; };
+        const auto p = multialgo_block_proof(at, depth, tn26);
+        ASSERT_TRUE(p.has_value()) << i;
+        const auto delta = c2pool::dgb::work_detail::sub(hex256(cw[i + 1].c_str()), hex256(cw[i].c_str()));
+        EXPECT_TRUE(*p == delta) << "GetBlockProof at " << dgb_test::kTestnetChainBase + i;
+        ++proofs;
+        const auto next = multishield_v4_next_bits(at, depth, tn26, dgb_block_algo(hdr[i].n_version));
+        EXPECT_EQ(next, std::optional<uint32_t>(hdr[i].n_bits)) << "V4 at " << dgb_test::kTestnetChainBase + i;
+        ++bits;
+    }
+    EXPECT_EQ(proofs, 179);
+    EXPECT_EQ(bits, 179);
+}
+
+// ── The mainnet checkpoint (dgb_checkpoint.hpp): this fixture's 150 headers ──
+// The table is the fixture's window: heights, nVersion, nTime, nBits; the ids
+// chain through the parent links, to the literal last id.
+TEST(DgbCheckpoint, TheTableIsTheMainnetWindow)
+{
+    using c2pool::dgb::kMainnetCheckpoint;
+    using c2pool::dgb::kMainnetCheckpointSize;
+    ASSERT_EQ(kMainnetCheckpointSize, kN);
+    ASSERT_EQ(kMainnetCheckpointSize, 150u);
+    EXPECT_EQ(kMainnetCheckpoint[0].height, 24'155'880u);
+    EXPECT_EQ(kMainnetCheckpoint[kN - 1].height, 24'156'029u);
+    for (std::size_t i = 0; i < kN; ++i) {
+        EXPECT_EQ(kMainnetCheckpoint[i].height, kFixture[i].height) << i;
+        EXPECT_EQ(kMainnetCheckpoint[i].version, kFixture[i].version) << i;
+        EXPECT_EQ(int64_t(kMainnetCheckpoint[i].time), kFixture[i].time) << i;
+        EXPECT_EQ(kMainnetCheckpoint[i].bits, kFixture[i].bits) << i;
+    }
+    const auto samples = c2pool::dgb::mainnet_checkpoint_samples();
+    ASSERT_EQ(samples.size(), kN);
+    EXPECT_TRUE(samples[0].prev_hash ==
+                c2pool::dgb::checkpoint_hash("4278950e90d1a8b6c91718680c3180457c1b759273633e60818e2a083e71f2d6"));
+    for (std::size_t i = 0; i < kN; ++i) {
+        EXPECT_FALSE(samples[i].block_hash.is_zero()) << i;
+        if (i > 0)
+            EXPECT_TRUE(samples[i].prev_hash == samples[i - 1].block_hash) << i;
+    }
+    EXPECT_TRUE(samples.back().block_hash ==
+                c2pool::dgb::checkpoint_hash("14c9d52bab160d1ff2c51bb9841634fb0182f6ce8084325ea356285e70605965"));
+    // The id's byte order: the display hex's last byte is the id's first.
+    EXPECT_EQ(samples.back().block_hash.limb[0] & 0xffu, 0x65u);
+    EXPECT_EQ(samples.back().block_hash.limb[3] >> 56, 0x14u);
+    EXPECT_TRUE(c2pool::dgb::checkpoint_hash("zz").is_zero());
+}
+
+// The V4 golden through the seeded chain: for every fixture block with a
+// full window below it, a chain seeded with the headers before it gives the
+// block's own nBits for its algo (89/89).
+TEST(DgbCheckpoint, TheV4GoldenThroughTheSeededChain)
+{
+    const auto samples = c2pool::dgb::mainnet_checkpoint_samples();
+    int checked = 0;
+    for (std::size_t i = kMinWindow; i < kN; ++i) {
+        c2pool::dgb::HeaderChain hc;
+        ASSERT_TRUE(hc.seed_trusted(std::vector<c2pool::dgb::HeaderSample>(samples.begin(), samples.begin() + i),
+                                    24'155'880u));
+        EXPECT_EQ(hc.next_bits(dgb_block_algo(samples[i].n_version)), std::optional<uint32_t>(samples[i].n_bits))
+            << kFixture[i].height;
+        ++checked;
+    }
+    EXPECT_EQ(checked, 89);
+}
+
+// The chain on the checkpoint: its tip the checkpoint, every rule on the
+// first synced header (a full V4 window and median): its nBits must be the
+// V4 next bits (others refused), its time above the median, a GROESTL or
+// unknown header refused (bad-algo); credited the multi-algo proof.
+TEST(DgbCheckpoint, TheFirstSyncedHeaderIsFullyChecked)
+{
+    using c2pool::dgb::HeaderChain;
+    using c2pool::dgb::HeaderSample;
+    using c2pool::dgb::IngestResult;
+    HeaderChain hc;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(hc));
+    EXPECT_EQ(hc.tip_height(), std::optional<uint32_t>(24'156'029u));
+    EXPECT_EQ(hc.trusted_height(), std::optional<uint32_t>(24'156'029u));
+    EXPECT_EQ(hc.next_block_height(), 24'156'030u);
+    ASSERT_TRUE(hc.tip_hash().has_value());
+    EXPECT_TRUE(*hc.tip_hash() ==
+                c2pool::dgb::checkpoint_hash("14c9d52bab160d1ff2c51bb9841634fb0182f6ce8084325ea356285e70605965"));
+    EXPECT_FALSE(hc.seed_trusted(c2pool::dgb::mainnet_checkpoint_samples(), 1u)) << "only an empty chain";
+    for (const dgb::coin::DgbAlgo a : c2pool::dgb::kActiveAlgos)
+        EXPECT_TRUE(hc.next_bits(a).has_value()) << static_cast<int>(a);
+
+    const auto bits = hc.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const auto next = [&](int32_t version, uint32_t nbits, int64_t t) {
+        HeaderSample s;
+        s.n_version = version;
+        s.n_time = t;
+        s.n_bits = nbits;
+        s.target = compact_to_target(nbits);
+        s.prev_hash = *hc.tip_hash();
+        s.block_hash = compact_to_target(0x1d00ffffu);   // any id
+        return s;
+    };
+    const int64_t mtp = hc.median_time_past();
+    const int32_t scrypt = 0x20000002;   // BIP9 top bits | ALGO_SCRYPT
+    EXPECT_EQ(hc.validate_and_append(next(scrypt, *bits + 1, mtp + 30)), IngestResult::REJECTED) << "bad-diffbits";
+    EXPECT_EQ(hc.validate_and_append(next(scrypt, *bits, mtp)), IngestResult::REJECTED) << "time-too-old";
+    EXPECT_EQ(hc.validate_and_append(next(0x20000402, 0x1b0404cbu, mtp + 30)), IngestResult::REJECTED)
+        << "GROESTL after 23,808,000: bad-algo";
+    EXPECT_EQ(hc.validate_and_append(next(0x20000a02, *bits, mtp + 30)), IngestResult::REJECTED) << "unknown algo";
+    EXPECT_EQ(hc.size(), kN);
+    const HeaderSample ok = next(scrypt, *bits, mtp + 30);
+    const auto proof = hc.credit_on(kN - 1, {}, ok);
+    EXPECT_EQ(hc.validate_and_append(ok), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_EQ(hc.bits_unchecked(), 0u);
+    EXPECT_TRUE(hc.work_after(kN - 1) == proof);
+    EXPECT_FALSE(proof == c2pool::dgb::header_work(ok.target)) << "the multi-algo proof, not its own target's work";
 }

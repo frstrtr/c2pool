@@ -21,6 +21,7 @@
 #include <impl/dash/config_pool.hpp>   // dash::SharechainConfig SHARE_PERIOD / TARGET_LOOKBEHIND
 #include <impl/ltc/config_pool.hpp>    // ltc::PoolConfig  SHARE_PERIOD / TARGET_LOOKBEHIND
 #include <c2pool/ltc/doge_topology_sync_state.hpp>
+#include <c2pool/ltc/mweb_topology_state.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -67,6 +68,39 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
         << "poolshares must come from the live sharechain stats hook";
     EXPECT_GT(r["difficulty"].get<double>(), 0.0)
         << "difficulty must come from the live sharechain stats hook";
+}
+
+// #891 coin-side: the DASH path never fills m_cached_template, so getinfo
+// reported blocks=0 on a node synced to the mainnet tip (contabo :8082 /
+// :8087, 2026-10-30) while networkhashps was already live. blocks must fall
+// back to the coin-work summary height.
+TEST(WebHonestyRegression, GetInfoBlocksFallsBackToCoinWorkHeight) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = true;
+        cw.height = 2563570;
+        cw.network_difficulty = 97544222.37;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 2563570u)
+        << "blocks must come from the coin-work summary when no template is cached";
+}
+
+// An invalid (not yet sourced) coin-work summary must not leak its height.
+TEST(WebHonestyRegression, GetInfoBlocksIgnoresInvalidCoinWork) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = false;
+        cw.height = 12345;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 0u);
 }
 
 // Belt-and-braces: a nodeless interface with NO hooks still returns a
@@ -2220,4 +2254,72 @@ TEST(DogeTopologySyncState, MainLtcDogeHookFeedsHeaderTip) {
     EXPECT_NE(body.find("doge_topology_sync_state("), std::string::npos);
     EXPECT_NE(body.find("doge_chain ? doge_chain->height() : 0u"), std::string::npos)
         << "/api/node_topology DOGE row no longer reports the header tip";
+}
+
+// D-LTC MWEB flag, backend: the LTC row carries the template's MWEB state, and
+// a node with no template yet says nothing instead of claiming MWEB is off.
+TEST(LtcMwebTopologyState, ColdStartWritesNoFlag) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    json coins = json::array({json{{"coin", "LTC"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, mi.get_work_snapshot());
+    EXPECT_FALSE(coins[0].contains("mweb_active"));
+    EXPECT_FALSE(coins[0].contains("mweb_degraded"));
+}
+
+TEST(LtcMwebTopologyState, ReportsStateOnLtcRowOnly) {
+    MiningInterface::WorkSnapshot work;
+    work.subsidy = 625000000;
+    work.mweb_active = true;
+    work.degraded = true;
+    json coins = json::array({json{{"coin", "LTC"}}, json{{"coin", "DOGE"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_TRUE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_TRUE(coins[0].at("mweb_degraded").get<bool>());
+    EXPECT_FALSE(coins[1].contains("mweb_active"));
+    EXPECT_FALSE(coins[1].contains("mweb_degraded"));
+
+    work.mweb_active = false;
+    work.degraded = false;
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_FALSE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_FALSE(coins[0].at("mweb_degraded").get<bool>());
+}
+
+// The LTC topology hook is a lambda inside main(), so pin that it calls the
+// helper with the live snapshot.
+TEST(LtcMwebTopologyState, MainLtcTopologyHookFeedsTheFlag) {
+    std::ifstream f(std::string(WEB_STATIC_DIR) + "/../src/c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto hook = src.find("set_node_topology_fn(");
+    ASSERT_NE(hook, std::string::npos);
+    const auto end = src.find("set_sharechain_window_fn(", hook);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(hook, end - hook);
+    EXPECT_NE(body.find("add_mweb_topology_state(coins, work_mi->get_work_snapshot())"),
+              std::string::npos)
+        << "/api/node_topology no longer reports LTC MWEB state";
+}
+
+// D-LTC MWEB flag, frontend: the node card shows the state, gated on the field
+// being present so other coins and a cold start stay silent.
+TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+    const auto start = html.find("function renderNodeTopology(t)");
+    ASSERT_NE(start, std::string::npos);
+    const auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+    EXPECT_NE(fn.find("typeof c.mweb_active === 'boolean'"), std::string::npos)
+        << "the MWEB chip must be gated on the backend reporting it";
+    for (const char* label : {"MWEB active", "MWEB inactive", "MWEB degraded"})
+        EXPECT_NE(fn.find(label), std::string::npos) << "missing label: " << label;
+    EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
+        << "the MWEB chip is computed but never rendered";
 }
