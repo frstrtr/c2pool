@@ -92,6 +92,13 @@ public:
         std::lock_guard<std::mutex> lk(m_mu);
         if (!m_fold) return false;
         const uint256 hash = block_identity(block);
+        // Every body is kept in the roll-forward cache first: a body the gate
+        // declines now (its branch is not served yet) or the fold refuses as a
+        // gap (it arrived before its parent) is folded later by drain_locked,
+        // after a reorg back or once the missing parent lands. block_connected
+        // fires once per body, so without this cache such a body is lost and
+        // the fold stops advancing until a restart.
+        stash_locked(height, hash, block);
         // Fold only blocks of the served chain. block_connected also fires for
         // a side-branch body whose header is known; folding one (for example
         // a competing sibling of the next block) would put the fold on a
@@ -113,6 +120,8 @@ public:
             m_bodies[height] = block;
             prune_bodies_locked();
         }
+        if (ok)
+            drain_locked(m_canonical_hash_at);
         return ok;
     }
 
@@ -139,8 +148,10 @@ public:
         while (m_fold->best_height() > 0) {
             const uint32_t h = m_fold->best_height();
             const auto want = canonical_hash_at(h);
-            if (want && *want == m_fold->best_hash())
+            if (want && *want == m_fold->best_hash()) {
+                drain_locked(canonical_hash_at);  // roll forward on the new chain
                 return true;  // fold tip already on the switched chain
+            }
             auto it = m_bodies.find(h);
             if (it == m_bodies.end() ||
                 !m_fold->disconnect_tip(it->second, block_identity(it->second))) {
@@ -149,6 +160,7 @@ public:
             }
             m_bodies.erase(it);
         }
+        drain_locked(canonical_hash_at);
         return true;
     }
 
@@ -186,6 +198,13 @@ public:
         return m_gate_drops;
     }
 
+    /// Bodies held in the roll-forward cache (bounded by the undo window).
+    std::size_t pending_bodies() const
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        return m_pending_count;
+    }
+
     bool reorg_stranded() const
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -213,6 +232,56 @@ private:
         return ::dash::crypto::hash_x11(packed.get_span());
     }
 
+    // Roll-forward cache: bodies by height, then identity. Bounded by the
+    // undo window; the lowest heights are evicted first.
+    void stash_locked(uint32_t height, const uint256& hash, const BlockType& block)
+    {
+        auto& level = m_pending[height];
+        if (level.emplace(hash, block).second)
+            ++m_pending_count;
+        while (m_pending_count > m_body_ring_cap && !m_pending.empty()) {
+            auto lowest = m_pending.begin();
+            m_pending_count -= lowest->second.size();
+            m_pending.erase(lowest);
+        }
+    }
+
+    // Fold cached bodies forward from the fold tip while the next one is
+    // there: with a served-chain hash function, the body whose identity is
+    // the served chain's hash at that height; without one, the single cached
+    // body that links onto the fold tip. The fold's own checks (linkage,
+    // contiguity) still apply; the first refusal stops the drain.
+    void drain_locked(const HashAtFn& canonical_hash_at)
+    {
+        while (m_fold && m_fold->have_cursor()) {
+            const uint32_t h = m_fold->best_height() + 1;
+            auto level = m_pending.find(h);
+            if (level == m_pending.end()) return;
+            const BlockType* body = nullptr;
+            uint256 id;
+            if (canonical_hash_at) {
+                const auto want = canonical_hash_at(h);
+                if (!want) return;
+                auto it = level->second.find(*want);
+                if (it == level->second.end()) return;
+                body = &it->second;
+                id = it->first;
+            } else {
+                for (const auto& [cid, cand] : level->second) {
+                    if (!(cand.m_previous_block == m_fold->best_hash())) continue;
+                    if (body) return;  // ambiguous without a served chain
+                    body = &cand;
+                    id = cid;
+                }
+                if (!body) return;
+            }
+            const BlockType b = *body;
+            if (!m_fold->on_replay_block(h, id, b)) return;
+            m_bodies[h] = b;
+            prune_bodies_locked();
+        }
+    }
+
     void prune_bodies_locked()
     {
         // std::map is height-ordered; drop the lowest heights past the cap.
@@ -227,6 +296,8 @@ private:
     bool                           m_reorg_stranded = false;
     HashAtFn                       m_canonical_hash_at;  // unset: no chain gate
     uint64_t                       m_gate_drops = 0;
+    std::map<uint32_t, std::map<uint256, BlockType>> m_pending;  // roll-forward cache
+    std::size_t                    m_pending_count = 0;
 };
 
 } // namespace coin
