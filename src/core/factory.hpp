@@ -434,7 +434,7 @@ private:
 		// hung family falls through to the other (core/dial.hpp).
 		const bool mixed = core::is_mixed_family(endpoints);
 		core::dial_endpoints(*socket->raw(), std::move(endpoints),
-			core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, core::DIAL_CONNECT_TIMEOUT, m_label,
+			core::DialTimeouts{}, m_label,
 			[this, strong, weak_node, was_managed, mixed, addr, socket = socket]
 			(const auto& ec, boost::asio::ip::tcp::endpoint ep)
 			{

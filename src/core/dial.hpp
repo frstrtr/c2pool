@@ -63,6 +63,14 @@ inline constexpr std::chrono::milliseconds FAMILY_FALLBACK_ATTEMPT_TIMEOUT{5000}
 /// Connect deadline applied to every outbound dial attempt, single-family or mixed.
 inline constexpr std::chrono::milliseconds DIAL_CONNECT_TIMEOUT{10000};
 
+/// Deadlines for one dial_endpoints() call; the defaults are what Client uses.
+/// Named fields, so the two durations cannot be swapped by position.
+struct DialTimeouts
+{
+    std::chrono::steady_clock::duration family_fallback = FAMILY_FALLBACK_ATTEMPT_TIMEOUT;
+    std::chrono::steady_clock::duration connect = DIAL_CONNECT_TIMEOUT;
+};
+
 /// v4-mapped (::ffff:a.b.c.d) is an IPv4 destination, not a v6 one.
 inline DialFamily dial_family_of(const boost::asio::ip::address& a)
 {
@@ -122,8 +130,7 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
     boost::asio::ip::tcp::socket& socket;
     boost::asio::steady_timer timer;
     std::vector<boost::asio::ip::tcp::endpoint> eps;
-    std::chrono::steady_clock::duration fallback_timeout;
-    std::chrono::steady_clock::duration connect_timeout;
+    DialTimeouts timeouts;
     bool mixed;
     std::string label;
     Handler handler;
@@ -136,11 +143,19 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
 
     StagedDial(boost::asio::ip::tcp::socket& s,
                std::vector<boost::asio::ip::tcp::endpoint> e,
-               std::chrono::steady_clock::duration fallback,
-               std::chrono::steady_clock::duration connect, std::string l, Handler h)
-        : socket(s), timer(s.get_executor()), eps(std::move(e)),
-          fallback_timeout(fallback), connect_timeout(connect),
+               DialTimeouts t, std::string l, Handler h)
+        : socket(s), timer(s.get_executor()), eps(std::move(e)), timeouts(t),
           mixed(is_mixed_family(eps)), label(std::move(l)), handler(std::move(h)) {}
+
+    // The one report. The handler is moved out first: this object outlives the
+    // report (the cancelled deadline's completion still holds it) and must not
+    // keep the caller's captures alive until then.
+    void report(const boost::system::error_code& ec,
+                const boost::asio::ip::tcp::endpoint& ep)
+    {
+        auto h = std::move(handler);
+        h(ec, ep);
+    }
 
     // Deadline of the attempt armed at generation `armed`. An expired wait can
     // already be queued when the connect completes, so cancel() cannot withdraw
@@ -159,8 +174,8 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
     {
         if (idx >= eps.size())
         {
-            handler(last_ec ? last_ec : boost::asio::error::not_found,
-                    boost::asio::ip::tcp::endpoint{});
+            report(last_ec ? last_ec : boost::asio::error::not_found,
+                   boost::asio::ip::tcp::endpoint{});
             return;
         }
 
@@ -170,8 +185,8 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
 
         auto self = this->shared_from_this();
         timer.expires_after(mixed && idx + 1 < eps.size()
-                                ? std::min(fallback_timeout, connect_timeout)
-                                : connect_timeout);
+                                ? std::min(timeouts.family_fallback, timeouts.connect)
+                                : timeouts.connect);
         timer.async_wait([self, armed = gen](const boost::system::error_code& ec)
         {
             self->on_deadline(armed, ec);
@@ -189,14 +204,14 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
             {
                 if (!ec)
                 {
-                    self->handler(ec, self->eps[self->idx]);
+                    self->report(ec, self->eps[self->idx]);
                     return;
                 }
                 // Genuine cancellation (teardown / ioc.stop()): stop dialling and
                 // report it exactly as the range async_connect would have.
                 if (ec == boost::asio::error::operation_aborted)
                 {
-                    self->handler(ec, boost::asio::ip::tcp::endpoint{});
+                    self->report(ec, boost::asio::ip::tcp::endpoint{});
                     return;
                 }
             }
@@ -229,16 +244,15 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
 /// once, with the endpoint that connected (or a default one on failure; when
 /// the last attempt timed out the error is `timed_out`).
 ///
-/// Every attempt is bounded by `connect_timeout`. In a mixed-family list every
-/// attempt but the last is bounded by min(`family_fallback_timeout`,
-/// `connect_timeout`). An empty list completes with `not_found`. The caller
+/// Every attempt is bounded by `timeouts.connect`. In a mixed-family list every
+/// attempt but the last is bounded by min(`timeouts.family_fallback`,
+/// `timeouts.connect`). An empty list completes with `not_found`. The caller
 /// keeps `socket` alive (Client captures its shared Socket in `handler`).
 /// Single-threaded executor assumed, as for the rest of Client.
 template <typename Handler>
 void dial_endpoints(boost::asio::ip::tcp::socket& socket,
                     std::vector<boost::asio::ip::tcp::endpoint> eps,
-                    std::chrono::steady_clock::duration family_fallback_timeout,
-                    std::chrono::steady_clock::duration connect_timeout,
+                    DialTimeouts timeouts,
                     const std::string& label,
                     Handler&& handler)
 {
@@ -248,8 +262,7 @@ void dial_endpoints(boost::asio::ip::tcp::socket& socket,
         return;
     }
     auto dial = std::make_shared<detail::StagedDial<std::decay_t<Handler>>>(
-        socket, std::move(eps), family_fallback_timeout, connect_timeout, label,
-        std::forward<Handler>(handler));
+        socket, std::move(eps), timeouts, label, std::forward<Handler>(handler));
     dial->attempt();
 }
 

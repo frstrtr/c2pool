@@ -262,7 +262,7 @@ TEST(DualFamilyDial, AOnlyHostConnects)
     tcp::socket s(ioc);
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("127.0.0.1"), port_of(*v4))},
-                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
+                         {.family_fallback = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -279,7 +279,7 @@ TEST(DualFamilyDial, AaaaOnlyHostConnects)
     tcp::socket s(ioc);
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), port_of(*v6))},
-                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
+                         {.family_fallback = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -302,7 +302,7 @@ TEST(DualFamilyDial, FallsBackToV4WhenV6Refused)
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), *dead6),
                              tcp::endpoint(make_address("127.0.0.1"), port_of(*v4))},
-                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
+                         {.family_fallback = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -354,8 +354,8 @@ TEST(DualFamilyDial, FallsBackToV4WhenV6Blackholed)
 
     tcp::socket s(ioc);
     DialResult r;
-    core::dial_endpoints(s, {hole_ep, live_ep}, std::chrono::milliseconds(300),
-                         core::DIAL_CONNECT_TIMEOUT, "kat",
+    core::dial_endpoints(s, {hole_ep, live_ep},
+                         {.family_fallback = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     const auto took = run_until(ioc, r, std::chrono::seconds(5));
@@ -381,7 +381,7 @@ TEST(DualFamilyDial, AOnlyHostKeepsOrderAndSkipsRefused)
     tcp::socket s(ioc);
     DialResult r;
     core::dial_endpoints(s, {tcp::endpoint(make_address("127.0.0.1"), *dead), live_a, live_b},
-                         std::chrono::milliseconds(300), core::DIAL_CONNECT_TIMEOUT, "kat",
+                         {.family_fallback = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     run_until(ioc, r, std::chrono::seconds(5));
@@ -404,8 +404,7 @@ TEST(DualFamilyDial, SingleFamilyBlackholedTimesOut)
 
     tcp::socket s(ioc);
     DialResult r;
-    core::dial_endpoints(s, {hole->ep}, core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT,
-                         std::chrono::milliseconds(300), "kat",
+    core::dial_endpoints(s, {hole->ep}, {.connect = std::chrono::milliseconds(300)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     const auto took = run_until(ioc, r, std::chrono::seconds(5));
@@ -431,15 +430,18 @@ TEST(DualFamilyDial, SingleFamilyBlackholedFallsThroughToNext)
 
     tcp::socket s(ioc);
     DialResult r;
-    core::dial_endpoints(s, {hole->ep, live_ep}, core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT,
-                         std::chrono::milliseconds(300), "kat",
+    // fallback < connect: a single-family attempt must wait the full connect
+    // deadline, never the (mixed-only) family-fallback one.
+    core::dial_endpoints(s, {hole->ep, live_ep},
+                         {.family_fallback = std::chrono::milliseconds(100),
+                          .connect = std::chrono::milliseconds(600)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     const auto took = run_until(ioc, r, std::chrono::seconds(5));
     ASSERT_TRUE(r.done) << "single-family dial did not reach the live endpoint within 5 s";
     EXPECT_FALSE(r.ec) << r.ec.message();
     EXPECT_EQ(r.ep, live_ep);
-    EXPECT_GE(took.count(), 250) << "blackholed first endpoint was not tried first";
+    EXPECT_GE(took.count(), 550) << "first attempt not given the full connect deadline";
     EXPECT_LT(took.count(), 2000);
 }
 
@@ -458,14 +460,18 @@ TEST(DualFamilyDial, MixedLastAttemptBlackholedTimesOut)
 
     tcp::socket s(ioc);
     DialResult r;
+    // fallback < connect: the last attempt gets the connect deadline, not the
+    // family-fallback one.
     core::dial_endpoints(s, {tcp::endpoint(make_address("::1"), *dead6), hole->ep},
-                         std::chrono::milliseconds(300), std::chrono::milliseconds(300), "kat",
+                         {.family_fallback = std::chrono::milliseconds(100),
+                          .connect = std::chrono::milliseconds(600)}, "kat",
                          [&](const boost::system::error_code& ec, tcp::endpoint e)
                          { r = {true, ec, e}; });
     const auto took = run_until(ioc, r, std::chrono::seconds(5));
     ASSERT_TRUE(r.done) << "mixed dial still pending on its last attempt after 5 s";
     EXPECT_EQ(r.ec, boost::asio::error::timed_out) << r.ec.message();
     EXPECT_EQ(r.ep, tcp::endpoint{});
+    EXPECT_GE(took.count(), 550) << "last attempt not given the full connect deadline";
     EXPECT_LT(took.count(), 2000);
 }
 
@@ -489,7 +495,7 @@ TEST(DualFamilyDial, StaleDeadlineAfterSuccessLeavesSocketOpen)
     DialResult r;
     int calls = 0;
     auto dial = std::make_shared<Staged>(s, std::vector<tcp::endpoint>{live_ep},
-        core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, core::DIAL_CONNECT_TIMEOUT, "kat",
+        core::DialTimeouts{}, "kat",
         DialHandler([&](const boost::system::error_code& ec, tcp::endpoint e)
                     { ++calls; r = {true, ec, e}; }));
     const auto armed = dial->gen;
@@ -524,7 +530,7 @@ TEST(DualFamilyDial, StaleDeadlineDoesNotAbortNextAttempt)
     DialResult r;
     int calls = 0;
     auto dial = std::make_shared<Staged>(s, std::vector<tcp::endpoint>{dead_ep, live_ep},
-        core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, core::DIAL_CONNECT_TIMEOUT, "kat",
+        core::DialTimeouts{}, "kat",
         DialHandler([&](const boost::system::error_code& ec, tcp::endpoint e)
                     { ++calls; r = {true, ec, e}; }));
     const auto armed = dial->gen;
@@ -566,8 +572,8 @@ TEST(DualFamilyDial, ZeroDeadlineReportedSocketStaysOpen)
         tcp::socket s(ioc);
         DialResult r;
         int calls = 0;
-        core::dial_endpoints(s, {live_ep}, core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT,
-                             std::chrono::steady_clock::duration::zero(), "kat",
+        core::dial_endpoints(s, {live_ep},
+                             {.connect = std::chrono::steady_clock::duration::zero()}, "kat",
                              [&](const boost::system::error_code& ec, tcp::endpoint e)
                              { ++calls; r = {true, ec, e}; });
         run_until(ioc, r, std::chrono::seconds(5));
@@ -591,6 +597,37 @@ TEST(DualFamilyDial, ZeroDeadlineReportedSocketStaysOpen)
         << " reported-connected sockets were closed by a stale deadline";
     if (connected == 0)
         GTEST_SKIP() << "no zero-deadline dial connected here (" << timed_out << " timed out)";
+}
+
+// The handler, and everything it captures, is released when the dial reports --
+// not later, when the cancelled deadline's completion lets go of the dial.
+TEST(DualFamilyDial, HandlerReleasedWhenDialReports)
+{
+    boost::asio::io_context ioc;
+    auto v4 = try_listen(ioc, "127.0.0.1");
+    ASSERT_TRUE(v4);
+    tcp::socket s(ioc);
+    DialResult r;
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> watch = token;
+    core::dial_endpoints(s, {tcp::endpoint(make_address("127.0.0.1"), port_of(*v4))},
+                         core::DialTimeouts{}, "kat",
+                         [&r, held = std::move(token)](const boost::system::error_code& ec,
+                                                       tcp::endpoint e)
+                         { (void)held; r = {true, ec, e}; });
+
+    // One handler at a time: stop right after the report, while the cancelled
+    // deadline's completion is still queued.
+    const auto t0 = std::chrono::steady_clock::now();
+    ioc.restart();
+    while (!r.done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        ioc.run_one_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(r.done);
+    ASSERT_FALSE(r.ec) << r.ec.message();
+    EXPECT_TRUE(watch.expired()) << "the dial still holds its handler after reporting";
+
+    ioc.poll();
+    EXPECT_TRUE(watch.expired());
 }
 
 // ── wiring through the real core::Factory<core::Client> ──────────────────────
