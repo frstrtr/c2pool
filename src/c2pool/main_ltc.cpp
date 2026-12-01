@@ -294,6 +294,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/utxo_order.hpp>
 #include <impl/ltc/coin/utxo_view_stats.hpp>
 #include <impl/ltc/coin/found_block_verify.hpp>
+#include <impl/doge/coin/body_gate.hpp>
 #include <impl/ltc/coin/header_sync.hpp>
 #include <impl/ltc/coin/cold_start_tick.hpp>
 // Phase 5: Embedded DOGE node for daemonless merged mining
@@ -9749,6 +9750,16 @@ int main(int argc, char* argv[]) {
                                         const ltc::coin::BlockType& block) {
                                         auto packed_hdr = pack(static_cast<const ltc::coin::BlockHeaderType&>(block));
                                         auto block_hash = Hash(packed_hdr.get_span());
+                                        // A body that is not the one its header commits to
+                                        // (or carries witness data) is discarded before the
+                                        // lanes or the pool's cleanup see it.
+                                        if (!doge::coin::body_matches_header(block)) {
+                                            LOG_WARNING << "[EMB-DOGE] Full block " << block_hash.GetHex().substr(0, 16)
+                                                        << "... from " << peer
+                                                        << ": its transactions are not the ones its header commits to"
+                                                           " (or carry witness data); discarded";
+                                            return;
+                                        }
                                         uint32_t height = 0;
                                         if (chain) {
                                             auto entry = chain->get_header(block_hash);

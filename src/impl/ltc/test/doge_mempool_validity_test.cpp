@@ -19,6 +19,13 @@
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
 
+#include <impl/doge/coin/body_gate.hpp>
+#include <impl/ltc/coin/compact_blocks.hpp>
+
+#include <cctype>
+#include <fstream>
+#include <sstream>
+
 namespace {
 
 constexpr uint32_t TIP = 5'000'001;
@@ -257,4 +264,84 @@ TEST(DogeMempool, TheTemplateBuilderPacksNoSelectionHoldingWitnessData)
     const auto t = tip.build(pool);
     EXPECT_EQ(t["transactions"].size(), 0u) << "a selection holding witness data was packed";
     EXPECT_EQ(t["coinbasevalue"].get<int64_t>(), tip.subsidy());
+}
+
+// A received DOGE body passes doge::coin::body_matches_header before the
+// lanes or the pool's cleanup use it: the coinbase first and only, the
+// Merkle root over its txids the header's and not mutated, no witness data.
+TEST(DogeMempool, TheBodyGateTakesOnlyWhatTheHeaderCommitsTo)
+{
+    const Outpoint a(hash_tag(0x95, 1), 0), b(hash_tag(0x95, 2), 0);
+    const auto x = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x96);
+    const auto y = spend(b.txid, b.index, DOGE_SUBSIDY - 100000000, 0x97);
+    auto with_root = [](std::vector<MutableTransaction> txs) {
+        BlockType blk;
+        blk.m_txs = std::move(txs);
+        blk.m_merkle_root = ltc::coin::ComputeTxMerkleRoot(blk.m_txs);
+        return blk;
+    };
+
+    const BlockType real = with_root({coinbase(TIP + 1, 0x98), x, y});
+    EXPECT_TRUE(doge::coin::body_matches_header(real));
+
+    BlockType other = real;                      // the same header, another tx list
+    other.m_txs = {coinbase(TIP + 1, 0x98), y, x};
+    EXPECT_FALSE(doge::coin::body_matches_header(other));
+
+    BlockType witnessed = real;                  // the same txids, witness data added
+    witnessed.m_txs[1].vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_EQ(ltc::coin::ComputeTxMerkleRoot(witnessed.m_txs), real.m_merkle_root);
+    EXPECT_FALSE(doge::coin::body_matches_header(witnessed));
+
+    BlockType duplicated = real;                 // [cb, x, y] as [cb, x, y, y]: the same root
+    duplicated.m_txs.push_back(y);
+    ASSERT_EQ(ltc::coin::ComputeTxMerkleRoot(duplicated.m_txs), real.m_merkle_root);
+    EXPECT_FALSE(doge::coin::body_matches_header(duplicated));
+
+    EXPECT_FALSE(doge::coin::body_matches_header(with_root({x, y}))) << "no coinbase";
+    EXPECT_FALSE(doge::coin::body_matches_header(with_root({coinbase(TIP + 1, 0x98), coinbase(TIP + 1, 0x99)})))
+        << "a second coinbase";
+    EXPECT_FALSE(doge::coin::body_matches_header(BlockType{})) << "no txs";
+}
+
+// The DOGE full-block handler's first statement after the block hash is the
+// gate, at the lambda's top level, returning when the body fails it.
+TEST(DogeMempool, TheDogeHandlerGatesTheBodyFirst)
+{
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto h = src.find("broadcaster->set_on_full_block(");
+    ASSERT_NE(h, std::string::npos);
+    const std::string hash_line = "auto block_hash = Hash(packed_hdr.get_span());";
+    const auto bh = src.find(hash_line, h);
+    ASSERT_NE(bh, std::string::npos);
+    // The code after it, comment lines and blank space skipped.
+    size_t at = bh + hash_line.size();
+    for (;;) {
+        while (at < src.size() && std::isspace(static_cast<unsigned char>(src[at])))
+            ++at;
+        if (src.compare(at, 2, "//") != 0)
+            break;
+        at = src.find('\n', at);
+        ASSERT_NE(at, std::string::npos);
+    }
+    const std::string gate = "if (!doge::coin::body_matches_header(block)) {";
+    ASSERT_EQ(src.compare(at, gate.size(), gate), 0)
+        << "the statement after the block hash is not the gate: " << src.substr(at, 80);
+    // Its block ends with return.
+    size_t i = at + gate.size(), depth = 1;
+    const size_t open = i;
+    for (; i < src.size() && depth > 0; ++i) {
+        if (src[i] == '{') ++depth;
+        if (src[i] == '}') --depth;
+    }
+    ASSERT_EQ(depth, 0u);
+    std::string body = src.substr(open, i - 1 - open);
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back())))
+        body.pop_back();
+    EXPECT_TRUE(body.size() >= 7 && body.compare(body.size() - 7, 7, "return;") == 0)
+        << "the gate does not return: " << body;
 }
