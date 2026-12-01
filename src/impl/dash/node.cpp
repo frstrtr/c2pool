@@ -6,6 +6,7 @@
 #include "coin/transaction.hpp"  // coin::TX_WITH_WITNESS (remembered_tx_size, #950)
 #include "think_gate.hpp"     // dash::think:: think-slot protocol + clean-cycle tip decision (#854)
 #include "clean_drop_tails.hpp"  // dash::drop_tails (clean Step 3, per-pass cap)
+#include "tx_wire_identity.hpp"  // dash::peer_keys_txs_by_instance_hash (v24 stable-txid unlocks)
 
 #include <cassert>
 
@@ -1719,6 +1720,40 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
         if (sendable.empty())
             return {};
         shares.swap(sendable);
+    }
+
+    // ── Peer-identity gate (Dash Core v24 version 2 asset unlocks) ──────────
+    // A share whose new-transaction list names a version 2 asset unlock by its
+    // stable txid is not pushed to a peer whose subversion does not start with
+    // "c2pool"; that peer fetches it by sharereq. c2pool peers get every
+    // share. See tx_wire_identity.hpp.
+    if (dash::peer_keys_txs_by_instance_hash(peer->m_other_subversion)) {
+        std::vector<ShareType> resolvable;
+        resolvable.reserve(shares.size());
+        size_t withheld = 0;
+        for (auto& share : shares) {
+            bool ok = true;
+            share.invoke([&](auto* obj) {
+                ok = dash::instance_keyed_peer_resolves_all(obj->m_new_transaction_hashes,
+                                                            m_known_txs);
+            });
+            if (ok)
+                resolvable.push_back(std::move(share));
+            else
+                ++withheld;
+        }
+        if (withheld > 0) {
+            static int withhold_log = 0;
+            if (withhold_log++ % 20 == 0)
+                LOG_INFO << "[send_shares] withheld " << withheld
+                         << " share(s) listing a version 2 asset unlock by its "
+                            "stable txid from " << peer->addr().to_string()
+                         << " (that peer keys txs by instance hash; it pulls "
+                            "the share by sharereq)";
+        }
+        if (resolvable.empty())
+            return {};
+        shares.swap(resolvable);
     }
 
     // Forward the txs the peer needs BEFORE the shares (p2pool remember_tx
