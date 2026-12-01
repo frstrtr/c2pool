@@ -602,6 +602,66 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRestoresIdenticalSet)
     EXPECT_FALSE(fold.have_coin({cb1_id, 0}));
 }
 
+// #2069: undo of a block whose txs spend each other. Block h=3 carries
+// {cb3, A: x -> a0, B: a0 -> b0}, where x is a coin from h=1 and a0 is created
+// AND spent inside h=3. dashd's DisconnectBlock walks the txs in reverse and,
+// per tx, removes its outputs before restoring its inputs, so an output the
+// block itself created never survives the undo. After disconnect_tip the set
+// must be exactly the h=2 set: x present, a0 / b0 / cb3:0 absent, and the
+// set hash byte-identical to the never-connected one. The same block must
+// then fold again (the reorg-back case).
+TEST(ReplayUtxoFoldTest, DisconnectTipDropsIntraBlockSpentOutput)
+{
+    TmpDir tmp;
+    ReplayUtxoFoldOptions opts;
+    opts.flush_interval = 1;
+    ReplayUtxoFold fold(opts);
+    ASSERT_TRUE(fold.open(tmp.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{5000, p2pkh(0x11)}});
+    const uint256 x_id = dash_txid(cb1);
+    ASSERT_TRUE(fold.on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto cb2 = make_coinbase(2, {{5000, p2pkh(0x22)}});
+    ASSERT_TRUE(fold.on_replay_block(2, fake_block_hash(2), make_block({cb2})));
+
+    auto before = fold.hash_serialized_2();
+    ASSERT_TRUE(before.has_value());
+
+    auto cb3 = make_coinbase(3, {{5000, p2pkh(0x33)}});
+    const uint256 cb3_id = dash_txid(cb3);
+    auto tx_a = make_spend({{x_id, 0}}, {{4500, p2pkh(0xA0)}});
+    const uint256 a_id = dash_txid(tx_a);
+    auto tx_b = make_spend({{a_id, 0}}, {{4000, p2pkh(0xB0)}});
+    const uint256 b_id = dash_txid(tx_b);
+    auto blk3 = make_block({cb3, tx_a, tx_b});
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3))
+        << fold.refusal();
+    EXPECT_FALSE(fold.have_coin({x_id, 0}));
+    EXPECT_FALSE(fold.have_coin({a_id, 0})) << "a0 is spent inside h=3";
+    EXPECT_TRUE(fold.have_coin({b_id, 0}));
+
+    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    EXPECT_EQ(fold.best_height(), 2u);
+    EXPECT_TRUE(fold.have_coin({x_id, 0}))
+        << "the coin h=3 spent from an earlier block is restored";
+    EXPECT_FALSE(fold.have_coin({a_id, 0}))
+        << "a0 was created by h=3 itself; undoing h=3 must not bring it back";
+    EXPECT_FALSE(fold.have_coin({b_id, 0}));
+    EXPECT_FALSE(fold.have_coin({cb3_id, 0}));
+
+    auto after = fold.hash_serialized_2();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->hash.GetHex(), before->hash.GetHex())
+        << "connect+disconnect must be byte-identical to never-connected";
+
+    // Reorg back onto the same block: it must fold again (an a0 left over
+    // from the undo would be refused as an existing unspent output).
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3))
+        << fold.refusal();
+    EXPECT_FALSE(fold.have_coin({a_id, 0}));
+    EXPECT_TRUE(fold.have_coin({b_id, 0}));
+}
+
 TEST(ReplayUtxoFoldTest, EmptyVinSpecialTxShapeFoldsOutputsOnly)
 {
     // Asset-unlock (type 9) shape: NO inputs, plain vouts — must fold its
@@ -809,6 +869,44 @@ TEST(FoldLiveController, ReorgUndoRestoresCoinSpentOnlyOnOrphanedBranch)
         EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
             << "coin spent only on the orphaned branch is restored";
     }
+    EXPECT_FALSE(ctl.reorg_stranded());
+}
+
+// #2069 through the live path: a reorg that orphans a block with an
+// intra-block spend chain (x -> a0 -> b0) leaves a0 unspendable. The fee
+// lookup reads this same fold, so an a0 left behind would price a tx whose
+// parent is not on the chain.
+TEST(FoldLiveController, ReorgUndoLeavesNoIntraBlockOutput)
+{
+    TmpDir dir;
+    auto fold = std::make_shared<ReplayUtxoFold>();
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    const uint256 X = dash_txid(cb1);
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+
+    FoldLiveController ctl(fold);
+    auto cb2  = make_coinbase(2, {{1, p2pkh(0xBB)}});
+    auto tx_a = make_spend({{X, 0}}, {{90000, p2pkh(0xA0)}});
+    const uint256 A = dash_txid(tx_a);
+    auto tx_b = make_spend({{A, 0}}, {{80000, p2pkh(0xB0)}});
+    const uint256 B = dash_txid(tx_b);
+    ASSERT_TRUE(ctl.on_block_connected(make_block({cb2, tx_a, tx_b}), 2));
+
+    auto canonical = [&](uint32_t h) -> std::optional<uint256> {
+        if (h == 1) return fake_block_hash(1);
+        if (h == 2) return fake_block_hash(0xBEEF);   // != orphan h2 identity
+        return std::nullopt;
+    };
+    EXPECT_TRUE(ctl.handle_reorg(canonical));
+    EXPECT_EQ(fold->best_height(), 1u);
+    ::core::coin::Coin c;
+    EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(X, 0), c))
+        << "x was spent only on the orphaned branch";
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
+        << "a0 existed only inside the orphaned block";
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(B, 0), c));
     EXPECT_FALSE(ctl.reorg_stranded());
 }
 
