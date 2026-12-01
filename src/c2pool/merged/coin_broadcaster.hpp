@@ -399,6 +399,21 @@ public:
         }
     }
 
+    /// The local daemon's slot key ("host:port") while that slot has
+    /// completed a handshake (a daemon of this chain answered); nullopt with
+    /// no local daemon configured, or before (or after) its handshake.
+    std::optional<std::string> live_local_daemon_key() const
+    {
+        if (!m_local_daemon)
+            return std::nullopt;
+        const std::string key = m_local_daemon->to_string();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        if (it != m_peers.end() && it->second && it->second->node_p2p.is_handshake_complete())
+            return key;
+        return std::nullopt;
+    }
+
     int connected_count() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);

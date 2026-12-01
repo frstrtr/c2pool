@@ -50,6 +50,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/sigop_cost.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/utxo_view_cache.hpp>
 
 #include <nlohmann/json.hpp>
@@ -370,6 +371,19 @@ public:
 
     // Disable copy
     Mempool(const Mempool&) = delete;
+
+    /// Relay eligibility (core::coin::TxAnnounceQuorum). When on, a relayed
+    /// tx joins a template only once its announcers qualify: the protected
+    /// peer (the node's own daemon of this chain, set while its slot is
+    /// handshaked) noted it, or peers in 2 distinct network groups did. Its
+    /// in-pool descendants wait with it. Admission is unchanged. Off by
+    /// default (a pool fed directly, as in tests, has no announcers).
+    void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on); }
+    bool relay_quorum_enabled() const { return m_relay_quorum_on.load(); }
+    /// A peer ("host:port") announced or sent txid.
+    void note_relay(const uint256& txid, const std::string& peer_key) { m_relay_quorum.note(txid, peer_key); }
+    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
     Mempool& operator=(const Mempool&) = delete;
 
     // ─── Admission ───────────────────────────────────────────────────────
@@ -444,6 +458,7 @@ public:
         std::atomic<uint64_t> orphans_promoted{0};      // orphans admitted once their parent was
         std::atomic<uint64_t> orphans_dropped{0};       // orphans expired, evicted or too large
         std::atomic<uint64_t> admitted_unpriced{0};     // admitted with a view but fee unknown (an input the partial view lacks)
+        std::atomic<uint64_t> relay_ineligible_skipped{0}; // selections that left a tx out: its announcers do not qualify yet (enable_relay_quorum)
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -676,6 +691,8 @@ public:
                 m_stats.by_code[c].load(std::memory_order_relaxed);
         return {
             {"admitted", m_stats.admitted.load(std::memory_order_relaxed)},
+            {"relay_ineligible_skipped", m_stats.relay_ineligible_skipped.load(std::memory_order_relaxed)},
+            {"relay_quorum_size", m_relay_quorum.size()},
             {"rejected", std::move(rejected)},
             {"mweb_txs_seen", m_stats.mweb_txs_seen.load(std::memory_order_relaxed)},
             {"mweb_fee_skipped_sat", m_stats.mweb_fee_skipped_sat.load(std::memory_order_relaxed)},
@@ -1148,6 +1165,19 @@ public:
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);
             LOG_WARNING << "[EMB] Mempool: " << barred.size()
                         << " tx(s) no block can carry kept out of the template";
+        }
+        // Relay eligibility (enable_relay_quorum): a tx whose announcers do
+        // not qualify is kept out; its descendants wait (parents before
+        // children below).
+        if (m_relay_quorum_on.load()) {
+            uint64_t ineligible = 0;
+            for (const auto& [txid, entry] : m_pool)
+                if (!barred.count(txid) && !m_relay_quorum.eligible(txid)) {
+                    barred.insert(txid);
+                    ++ineligible;
+                }
+            if (ineligible)
+                m_stats.relay_ineligible_skipped.fetch_add(ineligible, std::memory_order_relaxed);
         }
 
         // Can `entry` join the template given the current selection state?
@@ -1863,6 +1893,7 @@ private:
     void remove_tx_locked(const uint256& txid) {
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
+        m_relay_quorum.forget(txid);   // every removal path (confirm, conflict, evict, expire) ends here
 
         m_total_bytes -= it->second.base_size;
 
@@ -1959,6 +1990,8 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     core::coin::sigops::SigopRules m_sigop_rules;  // the block sigop limit and what counts towards it
     bool m_bip68;                                  // BIP68 checked at admission and selection (bip68_for)
+    core::coin::TxAnnounceQuorum m_relay_quorum;   // relay eligibility (enable_relay_quorum)
+    std::atomic<bool> m_relay_quorum_on{false};
     std::atomic<uint32_t> m_tip_height{0};  // current chain tip (maturity); set from the io_context and the DOGE full set's thread
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
     LockTimeCutoff m_lock_time_cutoff;          // the next block, for admission's finality check (m_mutex)

@@ -3223,6 +3223,9 @@ int main(int argc, char* argv[]) {
 
                 LOG_INFO << "[EMB-LTC] Creating Mempool + UTXO + MWEBTracker + EmbeddedCoinNode";
                 embedded_pool   = std::make_unique<ltc::coin::Mempool>(core::coin::LTC_LIMITS);
+                // Relay eligibility: a relayed tx joins a template once the
+                // live local daemon or peers in 2 network groups announced it.
+                embedded_pool->enable_relay_quorum(true);
 
                 // UTXO set for transaction fee computation
                 {
@@ -3531,10 +3534,15 @@ int main(int argc, char* argv[]) {
                 // share-driven refreshes left templates tens of seconds old.
                 embedded_broadcaster->set_on_new_tx(
                     [pool = embedded_pool.get(),
+                     bc = embedded_broadcaster.get(),
                      utxo = ltc_utxo_cache.get(),
                      &web_server](const std::string& peer_key,
                                   const ltc::coin::Transaction& tx) {
                         ltc::coin::MutableTransaction mtx(tx);
+                        // Who relayed it (relay eligibility); the protected
+                        // peer counts while its slot is handshaked.
+                        pool->set_relay_protected(bc->live_local_daemon_key());
+                        pool->note_relay(ltc::coin::compute_txid(mtx), peer_key);
                         const uint64_t priced_before = pool->priced_changes();
                         // Against the view the pool prices against (the full set
                         // once it completed: an unknown input is an orphan there).
@@ -8474,8 +8482,10 @@ int main(int argc, char* argv[]) {
                         doge::coin::start_doge_chain(*doge_chain, doge_header_checkpoint_str,
                                                      doge::coin::doge_genesis_header(settings->m_testnet, doge_testnet4alpha));
 
-                        if (!doge_pool)
+                        if (!doge_pool) {
                             doge_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
+                            doge_pool->enable_relay_quorum(true);   // as the LTC pool
+                        }
 
                         // The full DOGE UTXO set, built from genesis and strictly
                         // connected. Once it has reached the header tip (synced),
@@ -8909,9 +8919,12 @@ int main(int argc, char* argv[]) {
                                 // Wire DOGE mempool: feed P2P transactions into the template builder's pool
                                 if (doge_pool) {
                                     broadcaster->set_on_new_tx(
-                                        [pool = doge_pool.get()](const std::string& peer_key,
+                                        [pool = doge_pool.get(), bc = broadcaster.get()](const std::string& peer_key,
                                                                  const ltc::coin::Transaction& tx) {
                                             ltc::coin::MutableTransaction mtx(tx);
+                                            // Who relayed it (relay eligibility, as LTC).
+                                            pool->set_relay_protected(bc->live_local_daemon_key());
+                                            pool->note_relay(ltc::coin::compute_txid(mtx), peer_key);
                                             // Priced against the set the pool prices against
                                             // (the full set once it is live).
                                             bool added = pool->add_tx(mtx, pool->utxo());
