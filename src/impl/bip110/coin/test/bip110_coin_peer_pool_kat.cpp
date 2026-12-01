@@ -33,6 +33,9 @@
 //       the next one each call, all of them in one request (one getdata);
 //       slot_keys lists dialing and connected slots.
 //   [J] a transaction is fetched once by txid and passed on once.
+//   [J2] only a transaction asked of the connection is passed on: an
+//        unsolicited one, or one asked of another peer, is dropped; a
+//        caller's fetch (request_txs) is recorded as asked.
 //   [K] the UTXO view's follower (UtxoFollower) over the real pool: a reorg
 //       onto a branch whose block was received while it competed (the kept
 //       body connects after the rollback, then the branch's next block).
@@ -831,6 +834,44 @@ int run_coin_peer_pool_kat()
         live[0]->hooks.tx(tx);
         live[1]->hooks.tx(tx);
         CHECK(hx.forwarded_txs == 1, "[J] the transaction is passed on once");
+    }
+
+    // ── [J2] only a transaction asked of the connection is passed on ──────────
+    {
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 2);
+        auto live = handshaked_peers(hx);
+        // Never announced, never asked for: dropped.
+        const auto [t1, id1] = make_tx(81);
+        live[0]->hooks.tx(t1);
+        CHECK(hx.forwarded_txs == 0, "[J2] an unsolicited transaction is not passed on");
+        // Asked of peer 0; peer 1 sends it first: dropped; peer 0's copy passes.
+        const auto [t2, id2] = make_tx(82);
+        CHECK(live[0]->hooks.fetch(id2, false), "[J2] the announcer fetches it");
+        live[1]->hooks.tx(t2);
+        CHECK(hx.forwarded_txs == 0, "[J2] a copy from a peer it was not asked of is not passed on");
+        live[0]->hooks.tx(t2);
+        CHECK(hx.forwarded_txs == 1, "[J2] the copy from the peer it was asked of is passed on");
+        // A caller's fetch (request_txs): the asked peer's answer passes, the
+        // other peer's copy does not.
+        const auto [t3, id3] = make_tx(83);
+        CHECK(hx.pool->request_txs({id3}) == 1, "[J2] the caller's fetch asks one peer");
+        FakePeer* asked = nullptr;
+        FakePeer* other = nullptr;
+        for (auto* p : live) {
+            bool has = false;
+            for (const auto& b : p->tx_batches)
+                for (const auto& h : b) has = has || h == id3;
+            (has ? asked : other) = p;
+        }
+        CHECK(asked && other, "[J2] one peer was asked, one was not");
+        if (asked && other) {
+            other->hooks.tx(t3);
+            CHECK(hx.forwarded_txs == 1, "[J2] the unasked peer's copy of a fetched transaction is not passed on");
+            asked->hooks.tx(t3);
+            CHECK(hx.forwarded_txs == 2, "[J2] the asked peer's answer to a caller's fetch is passed on");
+        }
     }
 
     // ── [K] a reorg onto a branch received while it competed ──────────────────

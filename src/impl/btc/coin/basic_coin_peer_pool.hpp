@@ -551,9 +551,9 @@ public:
 
     /// getdata for `txids` from one pooled peer with a completed handshake,
     /// the next one each call (a caller's own fetches, such as the parents a
-    /// mempool needs to price a transaction; not tracked, and not retried).
-    /// A transaction that arrives goes to on_tx like any other. Returns the
-    /// number of peers asked (0 or 1).
+    /// mempool needs to price a transaction; not retried). Each is recorded as
+    /// asked of that peer, so its answer goes to on_tx like any other. Returns
+    /// the number of peers asked (0 or 1).
     size_t request_txs(const std::vector<uint256>& txids)
     {
         if (txids.empty())
@@ -562,6 +562,9 @@ public:
         if (live.empty())
             return 0;
         Slot* s = live[m_req_rr++ % live.size()];
+        const auto t = now();
+        for (const auto& h : txids)
+            note_tx_asked(h, *s, t);
         s->peer->request_txs(txids);
         return 1;
     }
@@ -1108,14 +1111,39 @@ private:
         auto it = m_txs.find(Coin::txid(tx));
         if (it == m_txs.end() && tx.HasWitness())
             it = m_txs.find(Coin::wtxid(tx));
-        if (it != m_txs.end()) {
-            if (it->second.received)
-                return;   // already passed on
-            it->second.received = true;
-            it->second.announcers.clear();
-        }
+        // Only a transaction asked of this connection is passed on: one never
+        // asked for, or asked of another peer, is dropped.
+        if (it == m_txs.end() || it->second.asked != id)
+            return;
+        if (it->second.received)
+            return;   // already passed on
+        it->second.received = true;
+        it->second.announcers.clear();
         if (m_host.on_tx)
             m_host.on_tx(tx);
+    }
+
+    /// Record `hash` as asked of `s` now (a caller's fetch): its answer from
+    /// `s` is passed on. One already passed on stays so.
+    void note_tx_asked(const uint256& hash, Slot& s, Clock::time_point t)
+    {
+        auto it = m_txs.find(hash);
+        if (it != m_txs.end()) {
+            if (!it->second.received) {
+                it->second.asked = s.id;
+                it->second.asked_at = t;
+            }
+            return;
+        }
+        while (m_txs.size() >= kCoinPoolSeenTxMax && !m_tx_order.empty()) {
+            m_txs.erase(m_tx_order.front().second);   // the oldest first
+            m_tx_order.pop_front();
+        }
+        TxState tx;
+        tx.asked_at = t;
+        tx.asked = s.id;
+        m_txs.emplace(hash, std::move(tx));
+        m_tx_order.emplace_back(t, hash);
     }
 
     /// A transaction not received kCoinPoolTxRetrySec after it was asked for
