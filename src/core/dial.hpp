@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -129,6 +130,9 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
     size_t idx = 0;
     bool timed_out = false;
     boost::system::error_code last_ec;
+    // Bumped by the connect completion before it reports or starts the next
+    // attempt. A deadline armed under an earlier value is stale and ignored.
+    std::uint64_t gen = 0;
 
     StagedDial(boost::asio::ip::tcp::socket& s,
                std::vector<boost::asio::ip::tcp::endpoint> e,
@@ -137,6 +141,19 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
         : socket(s), timer(s.get_executor()), eps(std::move(e)),
           fallback_timeout(fallback), connect_timeout(connect),
           mixed(is_mixed_family(eps)), label(std::move(l)), handler(std::move(h)) {}
+
+    // Deadline of the attempt armed at generation `armed`. An expired wait can
+    // already be queued when the connect completes, so cancel() cannot withdraw
+    // it; once that attempt has settled (gen moved on) it must not touch the
+    // socket, which is then the caller's or the next attempt's.
+    void on_deadline(std::uint64_t armed, const boost::system::error_code& ec)
+    {
+        if (ec || armed != gen)
+            return;  // cancelled, or its attempt already settled
+        timed_out = true;
+        boost::system::error_code ig;
+        socket.close(ig);  // aborts the pending connect
+    }
 
     void attempt()
     {
@@ -155,18 +172,15 @@ struct StagedDial : std::enable_shared_from_this<StagedDial<Handler>>
         timer.expires_after(mixed && idx + 1 < eps.size()
                                 ? std::min(fallback_timeout, connect_timeout)
                                 : connect_timeout);
-        timer.async_wait([self](const boost::system::error_code& ec)
+        timer.async_wait([self, armed = gen](const boost::system::error_code& ec)
         {
-            if (ec)
-                return;  // cancelled: the attempt finished first
-            self->timed_out = true;
-            boost::system::error_code ig;
-            self->socket.close(ig);  // aborts the pending connect
+            self->on_deadline(armed, ec);
         });
 
         socket.async_connect(eps[idx], [self](const boost::system::error_code& ec)
         {
             self->timer.cancel();
+            ++self->gen;  // this attempt has settled: its deadline is now stale
 
             // timed_out is checked FIRST: if the deadline fired after the
             // connect had already completed but before this handler ran, the
