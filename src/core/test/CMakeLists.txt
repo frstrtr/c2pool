@@ -1,7 +1,7 @@
 if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # netgroup_test.cpp: core::netgroup (core/netgroup.hpp), the outbound
     # peer-diversity group (Bitcoin Core GetGroup: IPv4 /16, IPv6 /32, a
-    # non-routable address its own group) every coin peer pool reads. Header-only
+    # non-routable address its own group) the BTC and BIP110 pools read. Header-only
     # over core, FOLDED into the EXISTING core_test target.
     #
     # known_txs_eviction_test.cpp: recency-preserving bounded eviction of the

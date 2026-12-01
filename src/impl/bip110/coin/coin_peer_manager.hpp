@@ -56,42 +56,19 @@
 #include <core/log.hpp>
 #include <core/filesystem.hpp>
 #include <core/netaddress.hpp>
+#include <core/netgroup.hpp>
 #include <core/dns_seeder.hpp>
 #include <core/coin_addrman.hpp>
 
 namespace bip110 {
 namespace coin {
 
-// ─── Network group for Sybil resistance ─────────────────────────────────────
-// IPv4: /16 prefix (first two octets, e.g. "192.168")
-// IPv6: /32 prefix (first 4 bytes hex)
-// Unresolvable: the full IP string as its own group
+// ─── Network group ───────────────────────────────────────────────────────────
+// core::netgroup (Bitcoin Core GetGroup: an IPv4 /16, an IPv6 /32, the /16 of
+// an IPv4 an IPv6 address embeds, a non-routable address its own group).
 inline std::string peer_network_group(const std::string& ip)
 {
-    // Try IPv4: "a.b.c.d" → "a.b"
-    boost::system::error_code ec;
-    auto addr = boost::asio::ip::make_address(ip, ec);
-    if (!ec) {
-        if (addr.is_v4()) {
-            auto bytes = addr.to_v4().to_bytes();
-            return std::to_string(bytes[0]) + "." + std::to_string(bytes[1]);
-        }
-        if (addr.is_v6()) {
-            auto v6 = addr.to_v6();
-            if (v6.is_v4_mapped()) {
-                auto v4 = boost::asio::ip::make_address_v4(
-                    boost::asio::ip::v4_mapped, v6).to_bytes();
-                return std::to_string(v4[0]) + "." + std::to_string(v4[1]);
-            }
-            // /32 prefix: first 4 bytes
-            auto bytes = v6.to_bytes();
-            char buf[12];
-            std::snprintf(buf, sizeof(buf), "%02x%02x:%02x%02x",
-                          bytes[0], bytes[1], bytes[2], bytes[3]);
-            return std::string(buf);
-        }
-    }
-    return ip; // fallback: treat entire IP as unique group
+    return core::netgroup(ip);
 }
 
 // ─── Peer info tracked per endpoint ──────────────────────────────────────────
@@ -105,7 +82,7 @@ struct BtcPeerInfo
     Source              source{Source::coind};
     bool                is_protected{false};    // local bitcoind node — never drop
     bool                in_tried{false};        // successfully connected at least once
-    std::string         network_group;          // /16 IPv4 or /32 IPv6 group
+    std::string         network_group;          // core::netgroup of its address
 
     // Timing
     std::chrono::steady_clock::time_point first_seen;
@@ -1186,10 +1163,8 @@ private:
                         pj.value("source", 0));
                     peer.is_protected = pj.value("protected", false);
                     peer.in_tried = pj.value("in_tried", false);
-                    peer.network_group = pj.value("network_group", "");
-                    if (peer.network_group.empty()) {
-                        peer.network_group = peer_network_group(ep->host());
-                    }
+                    // Recomputed: a stored key may predate core::netgroup.
+                    peer.network_group = peer_network_group(ep->host());
                     peer.attempt_count = pj.value("attempt_count", 0);
                     peer.backoff_sec = pj.value("backoff_sec", 30);
                     peer.broadcast_successes = pj.value("broadcast_successes", 0);

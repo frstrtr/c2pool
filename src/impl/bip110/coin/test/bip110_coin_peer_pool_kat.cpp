@@ -310,7 +310,7 @@ Harness::Harness(size_t n_candidates)
     tip_hash = root;
     chain.emplace(root, height);
     for (size_t i = 0; i < n_candidates; ++i)
-        candidates.emplace_back("45.2." + std::to_string(i) + ".9", 8333);
+        candidates.emplace_back("45." + std::to_string(10 + i) + ".2.9", 8333);
     CoinPeerPoolHost h;
     h.dial = [this](const NetService& a, PoolPeerHooks hk) -> std::unique_ptr<PoolPeer> {
         return std::make_unique<FakePeer>(&peers, a.to_string(), std::move(hk));
@@ -326,9 +326,8 @@ Harness::Harness(size_t n_candidates)
         }
         return out;
     };
-    // The candidates (45.2.<i>.9) share one /16: each address is a group of
-    // its own here (the host's netgroup seam), as before the one-per-group rule.
-    h.netgroup = [](const PeerEndpoint& ep) { return ep.host(); };
+    // The candidates (45.<10 + i>.2.9) are each in a /16 of their own; the
+    // pool groups them with core::netgroup.
     h.connected = [this](const std::string& k) { ++connected_reports[k]; };
     h.disconnected = [this](const std::string& k) { reported_disconnected.insert(k); };
     h.dial_failed = [this](const std::string& k) { reported_failed.insert(k); };
@@ -609,6 +608,17 @@ int run_coin_peer_pool_kat()
                   && (order == std::vector<std::string>{"203.0.113.7:8333", "192.0.2.20:8333",
                                                         "192.0.2.21:8333", "198.51.100.2:9333"}),
               "[C] its addresses keep its place among the explicit peers, each once");
+        // One exempt peer per --peer entry (Core addnode): an IP literal, and a
+        // host name's first resolved address only.
+        std::vector<NetService> entries = {NetService("203.0.113.7", 8333), NetService("seed.example.org", 8333)};
+        auto exempt = exempt_peers(entries);
+        add_resolved_peers(entries, NetService("seed.example.org", 8333),
+                           {NetService("192.0.2.30", 8333), NetService("192.0.2.31", 8333)}, &exempt);
+        auto at = [](const char* host) { return *PeerEndpoint::from(host, 8333); };
+        CHECK(exempt.size() == 2 && is_exempt_peer(exempt, at("203.0.113.7"))
+                  && is_exempt_peer(exempt, at("192.0.2.30")) && !is_exempt_peer(exempt, at("192.0.2.31"))
+                  && entries.size() == 4,
+              "[C] one exempt peer per --peer entry: an IP literal, a host name's first address");
         CHECK(peer_resolve_backoff_sec(0) == 30 && peer_resolve_backoff_sec(1) == 60
                   && peer_resolve_backoff_sec(5) == 960 && peer_resolve_backoff_sec(6) == 1800
                   && peer_resolve_backoff_sec(40) == 1800,
