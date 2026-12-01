@@ -80,6 +80,7 @@ int run_v35_gentx_kat_checks();
 int run_pool_dialer_redial_checks();
 // #925 part (b): skip addrme when the listener is not bound (listen_port_guard_test.cpp).
 int run_listen_port_guard_checks();
+int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -193,6 +194,7 @@ int main() {
 
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
+    failures += run_dashboard_feeds_checks();
 
     // #925 part (b): a failed listen() must not drop every handshake.
     failures += run_listen_port_guard_checks();

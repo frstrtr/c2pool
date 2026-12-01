@@ -168,8 +168,17 @@ inline uint256 mint_local_share_at_frozen_version(
 
     const bool v35_segwit = !core::version_gate::is_v36_active(static_cast<int64_t>(in.share_version))
                             && static_cast<int64_t>(in.share_version) >= dgb::SEGWIT_ACTIVATION_VERSION;
+    // The job's transactions (none: coinbase-only): its wtxid merkle root,
+    // under the P2Pool witness commitment, and the share's merkle_link over
+    // their data hashes, as the producer committed them.
+    uint256 witness_root;
+    std::vector<uint256> share_merkle_branch;
+    if constexpr (requires { in.witness_root; in.share_merkle_branch; }) {
+        witness_root = in.witness_root;
+        share_merkle_branch = in.share_merkle_branch;
+    }
     const std::vector<unsigned char> v35_commitment =
-        v35_segwit ? p2pool_witness_commitment_script(uint256()) : std::vector<unsigned char>{};
+        v35_segwit ? p2pool_witness_commitment_script(witness_root) : std::vector<unsigned char>{};
     return create_local_share(
         tracker, params, min_header, coinbase,
         in.subsidy, in.prev_share, in.merkle_branches,
@@ -177,21 +186,22 @@ inline uint256 mint_local_share_at_frozen_version(
         donation,
         merged_addrs,                        // the job's merged addresses (V36 shares carry them)
         StaleInfo::none,
-        // V35 shares carry segwit_data (the producer's coinbase-only {[], 0,
-        // root 0}, with the P2Pool witness commitment in the coinbase).
+        // V35 shares carry segwit_data (the producer's: txid_merkle_link over
+        // the job's txids, the wtxid root under the P2Pool commitment).
         v35_segwit,                          // segwit_active
         v35_segwit ? HexStr(Span<const unsigned char>(v35_commitment.data(), v35_commitment.size()))
                    : std::string{},          // witness_commitment_hex (the gate)
         std::vector<unsigned char>{},        // message_data
         actual_coinbase,                     // actual_coinbase_bytes (the mined coinbase)
-        uint256(),                           // witness_root
+        witness_root,                        // witness_root
         f_max_bits, f_bits,                  // override_max_bits / override_bits
         f_absheight, f_abswork, f_far, f_timestamp, f_merged_payout_hash,
         has_frozen,
         std::vector<uint256>{}, uint256(),
         std::vector<unsigned char>{},
         static_cast<int64_t>(in.share_version),     // frozen at template time
-        static_cast<uint64_t>(in.desired_version)); // frozen at template time
+        static_cast<uint64_t>(in.desired_version),  // frozen at template time
+        share_merkle_branch);
 }
 
 } // namespace dgb
