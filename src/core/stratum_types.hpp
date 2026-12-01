@@ -393,7 +393,7 @@ struct WorkSnapshot {
     // + merkle branches + tx set) is ONE frozen unit from ONE template — a
     // job can never carry the new tip's header with the old height's
     // masternode payee (dashd bad-cb-payee, a lost block reward). Work
-    // sources that leave has_header false (LTC/BTC/DGB) are byte-unchanged.
+    // sources that leave has_header false (BTC/BCH) are byte-unchanged.
     bool        has_header{false};
     std::string gbt_prevhash;        // BE display hex (template previousblockhash)
     uint32_t    header_version{0};   // block header version

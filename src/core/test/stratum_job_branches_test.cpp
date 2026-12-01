@@ -13,6 +13,8 @@
 // Through a real core::StratumServer on 127.0.0.1: subscribe, authorize, the
 // job (mining.notify's branches), mining.submit (the job's stored branches
 // and tx_data, as mining_submit gets them).
+// The work source's branches (get_stratum_merkle_branches) are read only for
+// a job whose snapshot gives neither: once per such job, never otherwise.
 // The real MiningInterface gives a non-null tx_data with empty branches for a
 // template with no transactions but the coinbase.
 // ---------------------------------------------------------------------------
@@ -37,6 +39,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <map>
@@ -69,6 +72,7 @@ struct BranchSource : core::stratum::IWorkSource {
     std::vector<std::string> snap_branches;
     TxData snap_txs;
     bool snap_header{false};
+    mutable std::atomic<int> reads{0};   // get_stratum_merkle_branches() calls
     mutable std::mutex mu;
     std::vector<core::stratum::JobSnapshot> submits;
 
@@ -88,7 +92,11 @@ struct BranchSource : core::stratum::IWorkSource {
         return {{"bits", "207fffff"}, {"previousblockhash", std::string(64, '1')}, {"version", 0x20000000},
                 {"curtime", kCurtime}, {"height", 100}};
     }
-    std::vector<std::string> get_stratum_merkle_branches() const override { return read; }
+    std::vector<std::string> get_stratum_merkle_branches() const override
+    {
+        ++reads;
+        return read;
+    }
     std::pair<std::string, std::string> get_coinbase_parts() const override { return {"01000000", "00000000"}; }
     core::stratum::CoinbaseResult build_connection_coinbase(
         const uint256&, const std::string&, const std::vector<unsigned char>&,
@@ -147,6 +155,7 @@ struct Client {
     std::string buf;
     std::string last_job;
     nlohmann::json last_branches;
+    int notifies = 0;
     explicit Client(uint16_t port)
     {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -185,6 +194,7 @@ struct Client {
                 if (j.contains("method") && j["method"] == "mining.notify" && j["params"].is_array()) {
                     last_job = j["params"][0].get<std::string>();
                     last_branches = j["params"][4];
+                    ++notifies;
                 }
                 if (id >= 0 && j.contains("id") && j["id"].is_number() && j["id"].get<int>() == id)
                     return j;
@@ -201,9 +211,12 @@ struct Client {
 };
 
 // What a job carried: mining.notify's branches, and the branches and
-// tx_data of the job mining_submit got.
+// tx_data of the job mining_submit got; how many jobs were sent and how many
+// times the work source's branches were read for them.
 struct Job {
     bool sent{false};
+    int notifies{0};
+    int reads{0};
     nlohmann::json wire;
     bool submitted{false};
     std::vector<std::string> stored;
@@ -234,6 +247,8 @@ Job run_job(const std::shared_ptr<BranchSource>& ws)
             if (!c.last_job.empty()) {
                 out.sent = true;
                 out.wire = c.last_branches;
+                out.notifies = c.notifies;
+                out.reads = ws->reads.load();
                 c.send({{"id", 3}, {"method", "mining.submit"},
                         {"params", {"w", c.last_job, "00000000", "6ae23690", "00000000"}}});
                 c.wait(3);
@@ -290,6 +305,7 @@ TEST(StratumJobBranches, EmptySnapshotListWithItsTxSetIsTheJobs)
     EXPECT_TRUE(j.stored.empty()) << "the job's branches";
     ASSERT_NE(j.stored_txs, nullptr);
     EXPECT_TRUE(j.stored_txs->empty());
+    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 TEST(StratumJobBranches, EmptySnapshotListWithItsHeaderIsTheJobs)
@@ -305,6 +321,7 @@ TEST(StratumJobBranches, EmptySnapshotListWithItsHeaderIsTheJobs)
     EXPECT_EQ(j.wire, wire({})) << "mining.notify branches";
     EXPECT_TRUE(j.stored.empty()) << "the job's branches";
     EXPECT_EQ(j.stored_txs, nullptr);
+    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 TEST(StratumJobBranches, SnapshotListOverAnEmptyRead)
@@ -317,7 +334,7 @@ TEST(StratumJobBranches, SnapshotListOverAnEmptyRead)
     ASSERT_TRUE(j.sent) << "no job";
     ASSERT_TRUE(j.submitted) << "the submission never reached mining_submit";
     EXPECT_EQ(j.wire, wire({kB}));
-    EXPECT_EQ(j.stored, std::vector<std::string>({kB}));
+    EXPECT_EQ(j.stored, std::vector<std::string>({kB}));    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 TEST(StratumJobBranches, SnapshotListOverAnotherRead)
@@ -331,6 +348,7 @@ TEST(StratumJobBranches, SnapshotListOverAnotherRead)
     ASSERT_TRUE(j.submitted) << "the submission never reached mining_submit";
     EXPECT_EQ(j.wire, wire({kB})) << "one list, the snapshot's, not appended to the read one";
     EXPECT_EQ(j.stored, std::vector<std::string>({kB}));
+    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 TEST(StratumJobBranches, SameListBothWays)
@@ -344,6 +362,7 @@ TEST(StratumJobBranches, SameListBothWays)
     ASSERT_TRUE(j.submitted) << "the submission never reached mining_submit";
     EXPECT_EQ(j.wire, wire({kA}));
     EXPECT_EQ(j.stored, std::vector<std::string>({kA}));
+    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 TEST(StratumJobBranches, SnapshotWithoutTxSetOrHeaderKeepsTheReadList)
@@ -357,6 +376,8 @@ TEST(StratumJobBranches, SnapshotWithoutTxSetOrHeaderKeepsTheReadList)
     ASSERT_TRUE(j.submitted) << "the submission never reached mining_submit";
     EXPECT_EQ(j.wire, wire({kA}));
     EXPECT_EQ(j.stored, std::vector<std::string>({kA}));
+    EXPECT_GE(j.notifies, 1);
+    EXPECT_EQ(j.reads, j.notifies) << "read once per job";
 }
 
 TEST(StratumJobBranches, SnapshotWithoutTxSetOrHeaderGivesItsNonEmptyList)
@@ -370,6 +391,7 @@ TEST(StratumJobBranches, SnapshotWithoutTxSetOrHeaderGivesItsNonEmptyList)
     ASSERT_TRUE(j.submitted) << "the submission never reached mining_submit";
     EXPECT_EQ(j.wire, wire({kB}));
     EXPECT_EQ(j.stored, std::vector<std::string>({kB}));
+    EXPECT_EQ(j.reads, 0) << "the work source's branches are not read";
 }
 
 // ── The real MiningInterface: a coinbase-only template ──────────────────────

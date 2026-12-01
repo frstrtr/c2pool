@@ -7,13 +7,16 @@
 // 1 s.
 //  - The WARN line saying so is written at most once per
 //    SUPPRESSED_LOG_INTERVAL (60 s) per session; the next line tells how many
-//    skips there were since the last one.
+//    skips there were since the last one. When a job is sent or the session
+//    ends with skips counted, a summary line tells them, at most one per
+//    SUPPRESSED_LOG_INTERVAL.
 //  - The authorize deadline (StratumConfig::handshake_timeout_sec) is
 //    disarmed by a successful authorize only. A session whose authorize is
 //    refused is closed at the deadline counted from the accept, however many
 //    refused authorizes it sends; a session that re-authorizes with a refused
-//    login is under a deadline again, counted from that refusal. Closed, its
-//    suppressed-job retries end.
+//    login is under a deadline again, counted from that refusal; at a
+//    connection cap it is not reclaimed before that deadline either. Closed,
+//    its suppressed-job retries end.
 // Through a real core::StratumServer on 127.0.0.1.
 // ---------------------------------------------------------------------------
 
@@ -56,11 +59,12 @@ namespace {
 const std::string kAcceptedLogin = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
 const std::string kRefusedLogin = "refusedlogin";
 
-// A snapshot without a header for a work source that requires one; the
-// login kRefusedLogin is refused.
+// A snapshot without a header for a work source that requires one (with
+// one while give_header is set); the login kRefusedLogin is refused.
 struct HeaderlessSource : core::stratum::IWorkSource {
     core::stratum::StratumConfig cfg;
     mutable std::atomic<int> builds{0};
+    std::atomic<bool> give_header{false};
 
     HeaderlessSource() { cfg.require_job_snapshot = true; }
 
@@ -95,6 +99,14 @@ struct HeaderlessSource : core::stratum::IWorkSource {
         r.coinb1 = "01000000";
         r.coinb2 = "00000000";
         r.snapshot.frozen_ref.bits = 0x207fffff;
+        if (give_header) {
+            r.snapshot.has_header = true;
+            r.snapshot.gbt_prevhash = std::string(64, '2');
+            r.snapshot.header_version = 0x20000000;
+            r.snapshot.block_nbits_hex = "207fffff";
+            r.snapshot.curtime = 1793210000;
+            r.snapshot.height = 101;
+        }
         return r;
     }
     nlohmann::json mining_submit(const std::string&, const std::string&, const std::string&, const std::string&,
@@ -254,6 +266,11 @@ struct Rig {
     }
 };
 
+const std::string kSuppressedLine = "] job suppressed (";
+const std::string kSummary = " more job(s) suppressed since the last line; ";
+const std::string kSummaryJobSent = " more job(s) suppressed since the last line; a job is sent";
+const std::string kSummaryEnded = " more job(s) suppressed since the last line; the session ended";
+
 nlohmann::json authorize(int id, const std::string& login)
 {
     return {{"id", id}, {"method", "mining.authorize"}, {"params", {login, "x"}}};
@@ -288,7 +305,87 @@ TEST(StratumJobSuppressedLog, OneLineForManySuppressionsWithinAMinute)
 
     EXPECT_EQ(notifies, 0) << "a job without the header it requires is not sent";
     EXPECT_GE(rig.ws->builds.load(), 5) << "subscribe and each authorize built a job";
-    EXPECT_EQ(logs.count("job suppressed"), 1u) << "one line a minute per session";
+    EXPECT_EQ(logs.count(kSuppressedLine), 1u) << "one line a minute per session";
+}
+
+TEST(StratumJobSuppressedLog, SummaryWhenAJobIsSent)
+{
+    SuppressedLogCapture logs;
+    Rig rig;
+    ASSERT_TRUE(rig.start());
+
+    LineClient c(rig.port);
+    ASSERT_GE(c.fd, 0);
+    c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+    ASSERT_TRUE(c.wait(1).has_value());
+    for (int id = 2; id <= 4; ++id) {
+        c.send(authorize(id, kAcceptedLogin));
+        ASSERT_TRUE(c.wait(id).has_value());
+    }
+    EXPECT_EQ(c.notifies, 0);
+    EXPECT_EQ(logs.count(kSummary), 0u) << "no summary while jobs are suppressed";
+    rig.ws->give_header = true;
+    c.send(authorize(5, kAcceptedLogin));
+    ASSERT_TRUE(c.wait(5).has_value());
+    c.wait(-1, 200);
+    EXPECT_GE(c.notifies, 1) << "a job with its header is sent";
+    EXPECT_EQ(logs.count(kSuppressedLine), 1u);
+    EXPECT_EQ(logs.count(kSummaryJobSent), 1u) << "the suppressions counted are told when a job is sent";
+}
+
+TEST(StratumJobSuppressedLog, SummaryWhenTheSessionEnds)
+{
+    SuppressedLogCapture logs;
+    Rig rig;
+    ASSERT_TRUE(rig.start());
+
+    {
+        LineClient c(rig.port);
+        ASSERT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        ASSERT_TRUE(c.wait(1).has_value());
+        for (int id = 2; id <= 4; ++id) {
+            c.send(authorize(id, kAcceptedLogin));
+            ASSERT_TRUE(c.wait(id).has_value());
+        }
+        EXPECT_EQ(logs.count(kSummary), 0u);
+    }   // the client closes
+    for (int i = 0; i < 40 && logs.count(kSummaryEnded) == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(logs.count(kSuppressedLine), 1u);
+    EXPECT_EQ(logs.count(kSummaryEnded), 1u) << "the suppressions counted are told when the session ends";
+}
+
+TEST(StratumJobSuppressedLog, AtMostOneSummaryAMinute)
+{
+    SuppressedLogCapture logs;
+    Rig rig;
+    ASSERT_TRUE(rig.start());
+
+    {
+        LineClient c(rig.port);
+        ASSERT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        ASSERT_TRUE(c.wait(1).has_value());
+        int id = 2;
+        // Two episodes: suppressed jobs, then a job sent; twice.
+        for (int episode = 0; episode < 2; ++episode) {
+            rig.ws->give_header = false;
+            for (int k = 0; k < 2; ++k, ++id) {
+                c.send(authorize(id, kAcceptedLogin));
+                ASSERT_TRUE(c.wait(id).has_value());
+            }
+            rig.ws->give_header = true;
+            c.send(authorize(id, kAcceptedLogin));
+            ASSERT_TRUE(c.wait(id).has_value());
+            ++id;
+        }
+        c.wait(-1, 200);
+        EXPECT_GE(c.notifies, 2);
+    }   // the client closes
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(logs.count(kSuppressedLine), 1u);
+    EXPECT_EQ(logs.count(kSummary), 1u) << "one summary a minute per session";
 }
 
 TEST(StratumRefusedAuthorizeDeadline, RefusedAuthorizeIsClosedAtTheDeadline)
@@ -366,6 +463,38 @@ TEST(StratumRefusedAuthorizeDeadline, RefusedReauthorizeIsClosedAtTheDeadline)
     EXPECT_EQ((*refused)["result"], false);
     EXPECT_TRUE(c.wait_closed(4000)) << "a refused re-authorize is under the deadline again";
     EXPECT_GE(seconds_since(t1), 0.9) << "counted from the refusal";
+}
+
+TEST(StratumRefusedAuthorizeDeadline, AtTheCapARefusedReauthorizeKeepsItsDeadline)
+{
+    Rig rig;
+    rig.ws->cfg.handshake_timeout_sec = 2;
+    rig.ws->cfg.max_stratum_connections = 1;
+    ASSERT_TRUE(rig.start());
+
+    LineClient a(rig.port);
+    ASSERT_GE(a.fd, 0);
+    a.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+    ASSERT_TRUE(a.wait(1).has_value());
+    a.send(authorize(2, kAcceptedLogin));
+    const auto ok = a.wait(2);
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_EQ((*ok)["result"], true);
+    // Past the deadline counted from the accept.
+    EXPECT_FALSE(a.wait_closed(2300));
+    a.send(authorize(3, kRefusedLogin));
+    const auto refused = a.wait(3);
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ((*refused)["result"], false);
+
+    // Another connection at the cap: the refused session's deadline (2 s
+    // after its refusal) is not reached, so it is kept and the newcomer is
+    // refused.
+    LineClient b(rig.port);
+    ASSERT_GE(b.fd, 0);
+    EXPECT_FALSE(a.wait_closed(500)) << "not reclaimed before its deadline";
+    EXPECT_TRUE(b.wait_closed(500)) << "the node is at its cap";
+    EXPECT_TRUE(a.wait_closed(3000)) << "closed at its deadline";
 }
 
 TEST(StratumRefusedAuthorizeDeadline, AcceptedAuthorizeAfterARefusalDisarmsTheDeadline)
