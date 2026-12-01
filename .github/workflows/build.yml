@@ -1123,7 +1123,11 @@ jobs:
         # to typeinfo for leveldb::DB" link errors. All other UBSan checks
         # remain on.
         run: |
-          cmake -S . -B build_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1272,7 +1276,7 @@ jobs:
                     v37_xmr_follow_only_kat v37_xmr_mainnet_refusal_kat \
                     xmr_native_anchor_gate4_kat \
                     xmr_native_snapshot_resume_kat \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
                  # xmr_provenance_gate: previously omitted here because
                  # -fsanitize=undefined rejected its constexpr pointer comparison
                  # (kManifest[i].upstream == &kP2pool). Fixed by replacing the
@@ -1606,7 +1610,11 @@ jobs:
 
       - name: Configure (Release + AsAN + UBSan, -DCOIN_BCH=ON)
         run: |
-          cmake -S . -B build_bch_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_bch_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1695,7 +1703,7 @@ jobs:
                     bch_g2_block_assembly_roundtrip_test \
                     bch_dashboard_pplns_current_test \
                     bch_coin_peer_manager_kat_test \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
 
       - name: Run BCH tests under sanitizers
         working-directory: build_bch_asan
