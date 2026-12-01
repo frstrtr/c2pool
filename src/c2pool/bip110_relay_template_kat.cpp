@@ -5,14 +5,16 @@
 // connection under a routable slot key), the announce quorum (as
 // main_bip110 wires it: on_tx_announced, on_tx_from, relay_quorum_key), the
 // mempool and the stratum work source's template (Bip110WorkSource,
-// frozen_txids). No peer negotiated wtxidrelay, so only deliveries reach
-// the quorum, one asked peer each:
-//   - a transaction announced from two /16s and delivered by one: its one
-//     group noted, not selected;
-//   - a copy without witness data of a transaction with witness data: not
-//     selected, and a copy with witness data no peer delivered does not
-//     replace it;
-//   - a delivery from a peer without NODE_WITNESS is passed on, not noted;
+// frozen_txids). Every peer negotiates wtxidrelay (BIP 339):
+//   - a transaction whose wtxid peers in two /16s announced is in the
+//     template;
+//   - one announced from one /16 is not, nor its eligible child;
+//   - a copy without witness data of a transaction with witness data,
+//     announced and delivered by one /16, with MSG_TX announcements of its
+//     txid from two /16s (ignored after wtxidrelay): not selected, and a
+//     copy with witness data no peer delivered does not replace it;
+//   - a peer without NODE_WITNESS does not count: with one other /16's
+//     announcement the transaction is not selected;
 //   - an arrival not asked of its connection does not reach the mempool;
 //   - a work source with no eligibility rule takes no relayed transaction;
 //   - the getwork template (TemplateBuilder) takes none.
@@ -200,7 +202,8 @@ int run_relay_template_kat()
     }
 
     // Each driver is one peer: A, B (two /16s), S (A's /16), and D, whose
-    // version lacks NODE_WITNESS.
+    // version lacks NODE_WITNESS. Each version is 70016, and each peer sends
+    // wtxidrelay before its verack (negotiated).
     const uint64_t kWitness = uint64_t{1} << 3;
     const uint64_t fork = 1 | p2p::COIN_NODE_BLAKE2B;
     struct Peer {
@@ -219,9 +222,11 @@ int run_relay_template_kat()
                                                     addr_t{services, NetService("0.0.0.0", 8333)},
                                                     core::random::random_nonce(), "/kat:1.0/", 100),
                      p->from);
+        p->d->handle(p2p::message_wtxidrelay::make_raw(), p->from);
     }
-    expect("[20] D lacks NODE_WITNESS, the others advertise it",
-           A.d->peer_has_witness() && B.d->peer_has_witness() && S.d->peer_has_witness() && !D.d->peer_has_witness());
+    expect("[20] every driver negotiated wtxidrelay; D lacks NODE_WITNESS",
+           A.d->wtxidrelay_negotiated() && B.d->wtxidrelay_negotiated() && S.d->wtxidrelay_negotiated()
+               && D.d->wtxidrelay_negotiated() && A.d->peer_has_witness() && !D.d->peer_has_witness());
     using p2p::inventory_type;
     auto inv = [](const Peer& p, inventory_type::inv_type t, const uint256& id) {
         p.d->handle(p2p::message_inv::make_raw({inventory_type(t, id)}), p.from);
@@ -229,44 +234,54 @@ int run_relay_template_kat()
     auto deliver = [](const Peer& p, const MutableTransaction& tx) {
         p.d->handle(p2p::message_tx::make_raw(tx), p.from);
     };
-    for (uint8_t k = 0; k < 5; ++k)
+    for (uint8_t k = 0; k < 6; ++k)
         utxo.add_coin(core::coin::Outpoint(fund_of(k), 0), core::coin::Coin(COIN, OPScript{}, 1, false));
 
-    // T2: announced (MSG_TX) from A and B; A was asked and delivers it.
+    // T2: its wtxid announced from A and B (no witness: wtxid == txid); A
+    // was asked and delivers it.
     const auto t2 = spend(fund_of(0), 0, COIN - 1000);
-    inv(A, inventory_type::tx, compute_txid(t2));
-    inv(B, inventory_type::tx, compute_txid(t2));
+    inv(A, inventory_type::wtx, compute_wtxid(t2));
+    inv(B, inventory_type::wtx, compute_wtxid(t2));
     deliver(A, t2);
-    // T1, with witness data: announced from A and B; A delivers the copy
-    // without witness data; the copy with witness data is then offered as
-    // an alternate.
+    // T3: announced from A and S (one /16); T4 spends T3, announced from A and B.
+    const auto t3 = spend(fund_of(1), 0, COIN - 1000);
+    inv(A, inventory_type::wtx, compute_wtxid(t3));
+    inv(S, inventory_type::wtx, compute_wtxid(t3));
+    deliver(A, t3);
+    const auto t4 = spend(compute_txid(t3), 0, COIN - 2000);
+    inv(A, inventory_type::wtx, compute_wtxid(t4));
+    inv(B, inventory_type::wtx, compute_wtxid(t4));
+    deliver(A, t4);
+    // T1, with witness data: its txid announced (MSG_TX) from A and B; A
+    // announces and delivers the copy without witness data (its wtxid is
+    // its txid); B announces the copy with witness data, which is then
+    // offered as an alternate.
     auto t1 = spend(fund_of(2), 0, COIN - 1000);
     t1.vin[0].scriptWitness.stack = {std::vector<unsigned char>(72, 0x30), std::vector<unsigned char>(33, 0x02)};
     auto bare = t1;
     bare.vin[0].scriptWitness.stack.clear();
     inv(A, inventory_type::tx, compute_txid(t1));
     inv(B, inventory_type::tx, compute_txid(t1));
+    inv(A, inventory_type::wtx, compute_wtxid(bare));
+    inv(B, inventory_type::wtx, compute_wtxid(t1));
     deliver(A, bare);
     const bool offered = alternates.offer(pool, t1);
     alternates.resolve(pool, &utxo, eligible);
     // T5: announced from D (asked; no NODE_WITNESS) and from B; D delivers it.
     const auto t5 = spend(fund_of(3), 0, COIN - 1000);
-    inv(D, inventory_type::tx, compute_txid(t5));
-    inv(B, inventory_type::tx, compute_txid(t5));
+    inv(D, inventory_type::wtx, compute_wtxid(t5));
+    inv(B, inventory_type::wtx, compute_wtxid(t5));
     deliver(D, t5);
     // T6: never announced; B sends it.
     const auto t6 = spend(fund_of(4), 0, COIN - 1000);
     deliver(B, t6);
 
-    expect("[20] the mempool holds T2, T5 and the copy of T1 without witness data",
-           pool.contains(compute_txid(t2)) && pool.contains(compute_txid(t5))
-           && pool.wtxid_of(compute_txid(t1)) == compute_wtxid(bare) && offered);
+    expect("[20] the mempool holds T2, T3, T4, T5 and the copy of T1 without witness data",
+           pool.contains(compute_txid(t2)) && pool.contains(compute_txid(t3)) && pool.contains(compute_txid(t4))
+           && pool.contains(compute_txid(t5)) && pool.wtxid_of(compute_txid(t1)) == compute_wtxid(bare)
+           && offered);
     expect("[20] an arrival not asked of its connection does not reach the mempool",
-           !pool.contains(compute_txid(t6)) && pool.size() == 3);
-    expect("[20] the quorum noted each asked delivery from a NODE_WITNESS peer, once: T2 and T1's copy from A",
-           quorum.group_count(compute_wtxid(t2)) == 1 && quorum.group_count(compute_wtxid(bare)) == 1);
-    expect("[20] T5, delivered by a peer without NODE_WITNESS, is not noted",
-           quorum.group_count(compute_wtxid(t5)) == 0);
+           !pool.contains(compute_txid(t6)) && pool.size() == 5);
 
     // The stratum work source's template (the single-miner path, serving on).
     auto make_ws = [&](bool with_rule) {
@@ -287,12 +302,17 @@ int run_relay_template_kat()
     };
     const auto sel = template_of(make_ws(true));
     std::printf("      template: %zu relayed transaction(s)\n", sel.size());
-    expect("[20] deliveries only, one group each: no relayed transaction is selected", sel.empty());
+    expect("[20] T2, announced from two /16s, is in the template", sel.count(compute_txid(t2)) == 1);
+    expect("[20] T3, from one /16, is not; nor its child T4", !sel.count(compute_txid(t3)) && !sel.count(compute_txid(t4)));
+    expect("[20] a copy without witness data of T1, from one /16 (MSG_TX of its txid from two /16s ignored): "
+           "not selected", !sel.count(compute_txid(t1)));
+    expect("[20] T5, announced and delivered by a peer without NODE_WITNESS and announced from one other /16: "
+           "not selected", !sel.count(compute_txid(t5)));
     expect("[20] a work source with no eligibility rule takes no relayed transaction", template_of(make_ws(false)).empty());
 
     // The getwork template takes none.
     const auto wd = TemplateBuilder::build_template(chain, pool);
-    expect("[20] the getwork template carries no mempool transaction", wd && wd->m_txs.empty() && pool.size() == 3);
+    expect("[20] the getwork template carries no mempool transaction", wd && wd->m_txs.empty() && pool.size() == 5);
 
     db.close();
     std::string rm = "rm -rf " + path;
