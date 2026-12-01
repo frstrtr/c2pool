@@ -59,9 +59,10 @@ struct MempoolEntry {
     bool     sigops_known{false};
     // Its in-pool package, itself included (Core CTxMemPoolEntry): the
     // ancestors and descendants in the pool, counted and in sigop-adjusted
-    // vbytes. Kept exact on every add, removal and re-pricing. Admission
-    // judges the limits from its own walks; these are read by the tests
-    // (replace-by-fee will read them for Core's eviction count, rule 5).
+    // vbytes. Kept exact on every add, removal and re-pricing: admission
+    // reads them (core/coin/package_limits.hpp Package) for the packages it
+    // would otherwise walk, and replace-by-fee will read them for Core's
+    // eviction count (rule 5).
     uint32_t ancestor_count{1};
     uint64_t ancestor_vsize{0};
     uint32_t descendant_count{1};
@@ -84,9 +85,10 @@ struct MempoolEntry {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Bitcoin Core policy/policy.h: a mempool tx's in-pool package limits, the tx
-/// itself included (core/coin/package_limits.hpp CORE_LIMITS; sizes in vbytes,
-/// ceil(weight / 4)). They also bound the template selection's fixed-point
-/// passes (get_sorted_txs_with_fees) by the chain depth.
+/// itself included (core/coin/package_limits.hpp CORE_LIMITS; sizes are the
+/// pool's vsizes, here sigop-adjusted). They also bound the template
+/// selection's fixed-point passes (get_sorted_txs_with_fees) by the chain
+/// depth.
 inline constexpr const core::coin::package_limits::Limits& kPackageLimits =
     core::coin::package_limits::CORE_LIMITS;
 inline constexpr uint32_t kMaxAncestorCount   = static_cast<uint32_t>(kPackageLimits.ancestor_count);
@@ -201,12 +203,15 @@ public:
         // (core/coin/package_limits.hpp: X's own ancestry and descendants, every
         // ancestor's descendants and every descendant's ancestry with X, the
         // CPFP carve-out). A tx can arrive after its children, whose parents
-        // were missing then: they are its in-pool descendants.
+        // were missing then: they are its in-pool descendants. The entries'
+        // package counters are exact here, so an ancestor's (or descendant's)
+        // package is read rather than walked when X has no in-pool
+        // descendants (or ancestors).
         namespace pl = core::coin::package_limits;
         pl::Walk<uint256> ancestors, descendants;
-        ancestors.over = !collect_ancestors_locked(tx, ancestors.keys, kPackageLimits.ancestor_count - 1);
-        collect_descendants_locked(txid, descendants.keys, kPackageLimits.descendant_count);
-        descendants.over = descendants.keys.size() > kPackageLimits.descendant_count;
+        ancestors.over = !collect_ancestors_locked(tx, ancestors.keys, pl::ancestor_walk_limit(kPackageLimits));
+        collect_descendants_locked(txid, descendants.keys, pl::descendant_walk_limit(kPackageLimits));
+        descendants.over = descendants.keys.size() > pl::descendant_walk_limit(kPackageLimits);
         const auto verdict = pl::check(
             txid, entry.vsize(), ancestors, descendants,
             [&](const uint256& a, size_t limit) {
@@ -220,16 +225,21 @@ public:
                 w.over = !collect_ancestors_locked(m_pool.at(d).tx, w.keys, limit);
                 return w;
             },
-            [&](const uint256& k) { return m_pool.at(k).vsize(); });
+            [&](const uint256& k) { return m_pool.at(k).vsize(); },
+            [&](const uint256& k) -> std::optional<pl::Package> {
+                const auto& e = m_pool.at(k);
+                return pl::Package{e.ancestor_count, e.ancestor_vsize, e.descendant_count, e.descendant_vsize};
+            },
+            kPackageLimits);
         if (verdict.reject) {
             (verdict.chain() ? m_refused_too_long_chain : m_refused_too_long_descendants)
                 .fetch_add(1, std::memory_order_relaxed);
-            // Counted; logged at debug (a relayed chain past the limits
-            // refuses many links, and a walk stopped past the count has no
-            // vsize: logged as 0).
-            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT "
-                            << (verdict.chain() ? "too-long-mempool-chain" : "too-long-mempool-descendants")
-                            << " txid=" << txid.GetHex().substr(0, 16) << " at=" << verdict.at.GetHex().substr(0, 16)
+            // Counted apart (an ancestry over the limits, or a descendant
+            // package; Core's reason is too-long-mempool-chain for both);
+            // logged at debug (a relayed chain past the limits refuses many
+            // links, and a walk stopped past the count has no vsize: 0).
+            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT too-long-mempool-chain ("
+                            << (verdict.chain() ? "ancestry" : "descendants") << ") txid=" << txid.GetHex().substr(0, 16) << " at=" << verdict.at.GetHex().substr(0, 16)
                             << " count=" << verdict.count << " vsize=" << verdict.vsize;
             return false;
         }
