@@ -184,7 +184,7 @@
             gap: 4px;
             margin-top: 6px;
         }
-        .tx-list a {
+        .tx-list a, .tx-list span {
             color: var(--primary);
             text-decoration: none;
             font-family: 'Monaco','Consolas',monospace;
@@ -192,6 +192,9 @@
             background: var(--darker);
             padding: 2px 6px;
             border-radius: 3px;
+        }
+        .tx-list span {
+            color: var(--text-muted);
         }
         .tx-list a:hover {
             background: var(--primary);
@@ -659,8 +662,9 @@
                 html += '<h3>Other Transactions (' + others.length + ')</h3>';
                 html += '<div class="tx-list">';
                 others.forEach(function(txh, i) {
-                    var link = tx_prefix ? tx_prefix + txh : '#';
-                    html += '<a href="' + link + '" target="_blank">' + (i+1) + '</a>';
+                    html += tx_prefix
+                        ? '<a href="' + tx_prefix + txh + '" target="_blank">' + (i+1) + '</a>'
+                        : '<span title="' + esc(txh) + '">' + (i+1) + '</span>';
                 });
                 html += '</div>';
             } else if (block.other_transaction_hashes_note) {
@@ -960,7 +964,7 @@
                             tooltip.innerHTML = '<div style="color:var(--primary);font-weight:700;margin-bottom:4px">' + esc(r.addr) + '</div>' +
                                 '<div style="font-weight:600">' + (r.pct*100).toFixed(2) + '% \u2014 ' + r.amt.toFixed(8) + ' ' + symbol.toUpperCase() + '</div>' +
                                 dogeLine + hrLine + verLine +
-                                '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view on Blockchair</div>';
+                                (addrPrefix ? '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view in the explorer</div>' : '');
                             tooltip.style.display = 'block';
                         });
                         cell.addEventListener('mousemove', function(ev) {
