@@ -1875,6 +1875,10 @@ int main(int argc, char* argv[])
     // don't have in embedded mode).
     btc::coin::Mempool mempool;
     mempool.set_utxo(&utxo_cache);
+    // The view is set before the work source is built, and required: a
+    // template selection that ever finds none is coinbase-only (logged once),
+    // never txs whose inputs and sigops it cannot check.
+    mempool.set_require_utxo(true);
 
     // ── Mempool wiring (Phase 10c) ────────────────────────────────────────
     //
@@ -2929,8 +2933,10 @@ int main(int argc, char* argv[])
                 nlohmann::json out = prev_metrics ? prev_metrics() : nlohmann::json::object();
                 if (!out.is_object())
                     out = nlohmann::json::object();
-                if (auto ws = weak_ws.lock())
+                if (auto ws = weak_ws.lock()) {
                     out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
+                    out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
+                }
                 return out;
             });
         }

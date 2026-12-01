@@ -279,6 +279,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # difficulty, the rate history fed sample by sample). One KAT covers every
     # coin: the ledger, the history and the endpoints are core. Same
     # fold-into-core_test reasoning as every TU here.
+    # sigop_cost_test.cpp: core/coin/sigop_cost.hpp on the scriptSig shapes
+    # Core's GetSigOpCount(scriptSig) / CountWitnessSigOps read (the last
+    # push of a push-only scriptSig; 0 when it does not parse). Same folding.
     # stratum_refusal_log_test.cpp: the rate limit on the stratum server's
     # "connection refused" WARN lines (core/stratum_refusal_log.hpp, header
     # only): first refusal at once, then one summary per window. Same folding.
@@ -370,6 +373,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         reloaded_block_flag_test.cpp
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
+        sigop_cost_test.cpp
         socket_write_queue_test.cpp
         socket_read_empty_prefix_test.cpp
         stratum_port_http_test.cpp

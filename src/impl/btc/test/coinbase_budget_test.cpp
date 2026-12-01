@@ -10,6 +10,9 @@
 // outgrows it is built again on a template with that room
 // (build_connection_coinbase). LTC has the same rule
 // (MiningInterface::coinbase_weight_reserve, web_server_block_budget_test).
+// The won block, as mining_submit hands it to the network, weighs exactly
+// what the job measured (job_block_fit.hpp), its weight and sigops counted
+// from its bytes. Every job of these payout sets is served: a held one fails.
 // Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
@@ -21,8 +24,10 @@
 #include <impl/btc/coin/template_builder.hpp>
 #include <impl/btc/coin/template_other_txs.hpp>
 #include <impl/btc/coin/transaction.hpp>
+#include <impl/btc/stratum/job_block_fit.hpp>
 #include <impl/btc/stratum/work_source.hpp>
 #include <core/coin/sigop_cost.hpp>
+#include <core/stratum_types.hpp>
 #include <core/uint256.hpp>
 
 #include <btclibs/util/strencodings.h>
@@ -32,6 +37,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -80,6 +86,8 @@ struct Rig {
     Mempool                   pool;
     std::unique_ptr<btc::stratum::BTCWorkSource> ws;
     std::shared_ptr<size_t> payees = std::make_shared<size_t>(0);
+    std::shared_ptr<int> pplns_calls = std::make_shared<int>(0);   // one per coinbase built
+    std::shared_ptr<std::vector<unsigned char>> won = std::make_shared<std::vector<unsigned char>>();
 
     explicit Rig(size_t n_payees)
     {
@@ -106,10 +114,14 @@ struct Rig {
             pool.set_tx_fee(compute_txid(tx), 1'000'000);
         }
         ws = std::make_unique<btc::stratum::BTCWorkSource>(
-            chain, pool, /*is_testnet=*/false, [](const std::vector<unsigned char>&, uint32_t) { return true; });
+            chain, pool, /*is_testnet=*/false, [w = won](const std::vector<unsigned char>& block, uint32_t) {
+                *w = block;
+                return true;
+            });
         ws->set_donation_script(p2pkh(0xd0d0d0d0u));
-        ws->set_pplns_fn([n = payees](const uint256&, const uint256&, uint64_t subsidy,
-                                      const std::vector<unsigned char>&) {
+        ws->set_pplns_fn([n = payees, calls = pplns_calls](const uint256&, const uint256&, uint64_t subsidy,
+                                                           const std::vector<unsigned char>&) {
+            ++*calls;
             std::map<std::vector<unsigned char>, double> out;
             for (size_t i = 0; i < *n; ++i)
                 out[p2pkh(static_cast<uint32_t>(i + 1))] = static_cast<double>(subsidy) / *n;
@@ -176,10 +188,7 @@ TEST(BtcCoinbaseBudget, EveryJobsBlockFitsTheLimits)
         // built on a template that has it.
         for (int job = 0; job < 2; ++job) {
             const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", p2pkh(0xabcdefu), {});
-            if (cb.held) {
-                SUCCEED() << "payees=" << payees << ": no job";
-                continue;
-            }
+            ASSERT_FALSE(cb.held) << "payees=" << payees << ": " << cb.held_reason;
             ASSERT_FALSE(cb.coinb1.empty()) << "payees=" << payees;
             const auto b = block_of(cb, r.ws->get_current_work_template());
             EXPECT_LE(b.weight, 4'000'000u) << "payees=" << payees << " job=" << job;
@@ -237,10 +246,115 @@ TEST(BtcCoinbaseBudget, AnOversizeJobIsRefusedAndCounted)
     const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", p2pkh(0xabcdefu), {});
     EXPECT_TRUE(cb.held);
     EXPECT_TRUE(cb.coinb1.empty());
+    EXPECT_EQ(cb.held_reason, "the block with this coinbase would exceed the block weight or sigop limit");
     EXPECT_EQ(r.ws->jobs_refused_oversize(), 1u);
+    // The first job raised the room and was built twice. The next one has
+    // that room already: building it again on the same template cannot fit,
+    // so it is built once.
+    EXPECT_EQ(*r.pplns_calls, 2);
+    EXPECT_TRUE(r.ws->build_connection_coinbase(prev, "0a0b0c0d", p2pkh(0xabcdefu), {}).held);
+    EXPECT_EQ(*r.pplns_calls, 3);
+    EXPECT_EQ(r.ws->jobs_refused_oversize(), 2u);
 
     std::ifstream in(BTC_MAIN_SRC);
     const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     ASSERT_FALSE(src.empty());
     EXPECT_NE(src.find("out[\"jobs_refused_oversize\"] = ws->jobs_refused_oversize();"), std::string::npos);
+}
+
+// The won block's bytes. For each payout set, the job's solved block as
+// mining_submit hands it to the network: its weight counted from its bytes
+// (each tx parsed, BIP141: 3 x the stripped size + the total size, the header
+// and the count at 4 WU a byte) equals job_block_weight over the coinbase it
+// carries and those txs, to the unit; it is within MAX_BLOCK_WEIGHT and, its
+// sigops counted from its bytes, within MAX_BLOCK_SIGOPS_COST. On the second
+// job (built on the room the first one left, so the current template is the
+// job's), the template's per-tx weights are the txs' own. Every job is
+// served: a held one fails.
+TEST(BtcCoinbaseBudget, TheWonBlockWeighsWhatTheJobMeasured)
+{
+    namespace sg = core::coin::sigops;
+    auto no_prevouts = [](const uint256&, uint32_t) -> std::optional<std::vector<unsigned char>> {
+        return std::vector<unsigned char>{};
+    };
+    for (size_t payees : {size_t{1}, size_t{14}, size_t{200}, size_t{4000}}) {
+        Rig r(payees);
+        uint256 prev;
+        prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
+        for (int job = 0; job < 2; ++job) {
+            const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", p2pkh(0xabcdefu), {});
+            ASSERT_FALSE(cb.held) << "payees=" << payees << " job=" << job << ": " << cb.held_reason;
+
+            core::stratum::JobSnapshot j;
+            j.coinb1          = cb.coinb1;
+            j.coinb2          = cb.coinb2;
+            j.gbt_prevhash    = std::string(64, '0');
+            j.nbits           = "2100ffff";
+            j.block_nbits     = "2100ffff";   // every digest is a block
+            j.share_bits      = 0x2100ffffu;
+            j.version         = 0x20000000u;
+            j.merkle_branches = cb.snapshot.merkle_branches;
+            j.tx_data         = cb.snapshot.tx_data;
+            j.segwit_active   = cb.snapshot.segwit_active;
+            r.won->clear();
+            const auto res = r.ws->mining_submit("1BitcoinEaterAddressDontSendf59kuE", "job", "0a0b0c0d",
+                                                 "00000001", "60000000", "00000000", "rid", {}, &j);
+            ASSERT_TRUE(res.is_boolean() && res.get<bool>()) << res.dump();
+            ASSERT_FALSE(r.won->empty()) << "payees=" << payees;
+            const std::vector<unsigned char>& block = *r.won;
+
+            // Parse the block: header, count, coinbase, the template's txs.
+            ASSERT_NE(j.tx_data, nullptr);
+            const auto& txs = *j.tx_data;
+            const uint64_t n = 1 + txs.size();
+            const uint64_t count_len = btc::stratum::compact_size_len(n);
+            size_t txs_bytes = 0;
+            for (const auto& h : txs)
+                txs_bytes += h.size() / 2;
+            ASSERT_GT(block.size(), 80 + count_len + txs_bytes);
+            const size_t cb_len = block.size() - 80 - count_len - txs_bytes;
+            const std::span<const unsigned char> cb_bytes(block.data() + 80 + count_len, cb_len);
+            const auto coinbase = btc::coin::deserialize_template_tx(HexStr(cb_bytes));
+            EXPECT_EQ(HexStr(std::span<const unsigned char>(block.data() + 80 + count_len + cb_len, txs_bytes)),
+                      [&] {
+                          std::string all;
+                          for (const auto& h : txs)
+                              all += h;
+                          return all;
+                      }())
+                << "the template's txs follow the coinbase, in order";
+
+            auto weight_of = [](const MutableTransaction& tx) {
+                return pack(btc::coin::TX_NO_WITNESS(tx)).size() * 3 + pack(btc::coin::TX_WITH_WITNESS(tx)).size();
+            };
+            ASSERT_EQ(pack(btc::coin::TX_WITH_WITNESS(coinbase)).size(), cb_len);
+            uint64_t weight = (80 + count_len) * 4 + weight_of(coinbase);
+            uint64_t tx_weight = 0;
+            int64_t sigops = 0;
+            for (const auto& in : coinbase.vin)
+                sigops += 4 * sg::script_sigops(sg::Bytes(in.scriptSig.m_data.data(), in.scriptSig.m_data.size()), false);
+            for (const auto& out : coinbase.vout)
+                sigops += 4 * sg::script_sigops(sg::Bytes(out.scriptPubKey.m_data.data(), out.scriptPubKey.m_data.size()), false);
+            for (const auto& h : txs) {
+                const auto tx = btc::coin::deserialize_template_tx(h);
+                tx_weight += weight_of(tx);
+                sigops += btc::coin::sigops::tx_sigop_cost(tx, no_prevouts).value();
+            }
+            weight += tx_weight;
+
+            EXPECT_EQ(weight, btc::stratum::job_block_weight(cb.coinb1.size() / 2, cb.coinb2.size() / 2,
+                                                             j.segwit_active, tx_weight, txs.size()))
+                << "payees=" << payees << " job=" << job;
+            if (job == 1) {
+                const auto tmpl = r.ws->get_current_work_template();
+                const auto totals = btc::stratum::template_tx_totals(tmpl.at("transactions"));
+                ASSERT_TRUE(totals.measured);
+                EXPECT_EQ(totals.count, txs.size()) << "payees=" << payees;
+                EXPECT_EQ(totals.weight, tx_weight) << "the template's per-tx weights are the txs' own";
+            }
+            EXPECT_LE(weight, 4'000'000u) << "payees=" << payees << " job=" << job;
+            EXPECT_LE(sigops, 80'000) << "payees=" << payees << " job=" << job;
+            EXPECT_GT(weight, 3'900'000u) << "the template is full";
+        }
+    }
 }

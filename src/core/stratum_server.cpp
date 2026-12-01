@@ -3353,8 +3353,9 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
             ++hold_retries_;
             hold_retry_clean_ = hold_retry_clean_ || force_clean;
             if (now - hold_since_ >= limit) {
-                LOG_WARNING << "[Stratum] job held for " << limit.count() << " s (the sharechain stayed"
-                            << " busy): no more retries, the miner keeps its last job until the next notify";
+                LOG_WARNING << "[Stratum] job held for " << limit.count() << " s ("
+                            << core::stratum::held_log_reason(cbr)
+                            << "): no more retries, the miner keeps its last job until the next notify";
                 hold_retries_ = 0;
                 // hold_retry_clean_ is kept: a clean notify held meanwhile is
                 // still owed to the next job sent (folded where a hold ends).

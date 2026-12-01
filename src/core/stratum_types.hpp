@@ -411,7 +411,16 @@ struct CoinbaseResult {
     // miner keeps its last one) and retries; it never falls back to the
     // global coinbase.
     bool held{false};
+    // Why it is held, for the session's log (empty: the sharechain was busy).
+    std::string held_reason;
 };
+
+/// What the session logs for a held job: the work source's reason, or the
+/// sharechain being busy when it gave none.
+inline std::string held_log_reason(const CoinbaseResult& r)
+{
+    return r.held_reason.empty() ? std::string("the sharechain stayed busy") : r.held_reason;
+}
 
 /// Rolling record of one stratum connection's submit outcomes, for the
 /// per-miner DOA display. WorkerInfo::stale is cumulative since connect, so a
