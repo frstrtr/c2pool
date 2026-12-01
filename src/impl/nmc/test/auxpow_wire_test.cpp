@@ -456,3 +456,44 @@ TEST(NmcPFConsensusPin, PowLimitAndGenesisMatchNamecoinCore)
 }
 
 }  // namespace
+// Raw `getblock <hash> 0` of block 1 of a regtest namecoind (namecoin-core
+// snap 0.21.0.1, -regtest, mined with generatetoaddress), 2026-11-29. Its
+// AuxPoW is the daemon's own regtest one: a parent coinbase with the chain
+// root in the legacy no-magic form (first 20 bytes) and a parent header whose
+// nBits is 0. Namecoin never reads the parent's nBits, so check_proof must
+// judge the proof (VALID), not treat the parent as absent.
+static const std::string NMC_REGTEST_BLOCK1_HEX =
+    "0401010006226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910fbb20"
+    "b7f531bad21b03acdc34fa0a12614efcaceb27795e367d742bebed2e785b51660c6bffff7f20"
+    "0000000001000000010000000000000000000000000000000000000000000000000000000000"
+    "000000ffffffff2928cd9691a00c6e1e8afac39d9d6ed14d979b6e32b366b7c06a8892d62d4b"
+    "0e86d50100000000000000ffffffff0000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000100000000000000000000000000"
+    "00000000000000000000000000000000000000000000333f34487e14143f2322f9a02f9a87a8"
+    "072ecda114179575cf53e7469d6722e800000000000000000200000001010000000001010000"
+    "000000000000000000000000000000000000000000000000000000000000ffffffff03510101"
+    "ffffffff0200f2052a01000000160014588dc483be0d06f0d60d6a7b2298a64a5cf213540000"
+    "000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48b"
+    "ebd836974e8cf901200000000000000000000000000000000000000000000000000000000000"
+    "00000000000000";
+
+TEST(NmcP1AuxPowWire, RegtestDaemonOwnAuxpowIsValid)
+{
+    PackStream ps;
+    ps.from_hex(NMC_REGTEST_BLOCK1_HEX);
+    BlockHeaderType hdr;
+    ps >> hdr;
+    const uint32_t version = static_cast<uint32_t>(hdr.m_version);
+    EXPECT_EQ(version, 0x00010104u);
+    AuxPow ap;
+    ps >> ap;
+    EXPECT_EQ(ap.parent_header.m_bits, 0u) << "the daemon's regtest parent has nBits 0";
+    EXPECT_TRUE(ap.has_parent_header());
+    EXPECT_EQ(nmc::coin::block_hash(hdr).GetHex(), "cd9691a00c6e1e8afac39d9d6ed14d979b6e32b366b7c06a8892d62d4b0e86d5");
+    EXPECT_EQ(ap.check_proof(nmc::coin::block_hash(hdr), 1, hdr.m_bits), AuxPow::CheckResult::VALID);
+    // And the regtest header chain admits it on top of the regtest genesis.
+    nmc::coin::HeaderChain chain(nmc::coin::NMCChainParams::regtest());
+    ASSERT_TRUE(chain.add_header(nmc::coin::NMCChainParams::regtest_genesis_header()));
+    EXPECT_TRUE(chain.add_auxpow_header(hdr, ap));
+    EXPECT_EQ(chain.height(), 1u);
+}

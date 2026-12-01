@@ -28,6 +28,7 @@
 // on a populated tracker (dgb_work_source_test).
 // ---------------------------------------------------------------------------
 
+#include <c2pool/merged/aux_p2sh_split.hpp>
 #include <impl/dgb/config_pool.hpp>          // dgb::PoolConfig::get_donation_script
 #include <impl/dgb/address_encoding.hpp>     // dgb::address_acceptance (owner's DGB address)
 #include <impl/dgb/share_check.hpp>          // resolve_merged_payout_script, is_merged_key
@@ -102,58 +103,16 @@ inline std::string doge_fallback_payout_address(bool testnet, bool regtest = fal
 /// amount >= 1 is to be split (its donation part is >= 1), and applies as
 /// before otherwise. The sum is unchanged. An explicit DOGE address always wins; P2PKH, P2WPKH and every
 /// other key are paid as before.
-struct DogeP2shSplit {
-    std::vector<unsigned char> owner_script;   // empty: the whole amount to the donation
-    /// The P2SH-owner rule (--redistribute split): the node owner's own DGB
-    /// P2SH script, which the split jobs pay. Its DOGE amount (the owner's
-    /// half of unattributable work) goes WHOLLY to an explicit owner DOGE
-    /// address (owner_script), else wholly to the donation: never halved
-    /// again as a miner's P2SH login is.
-    std::vector<unsigned char> owner_parent_script;
-};
-
-namespace detail {
-// A P2SH weight key's internal placeholder while the split is computed (never
-// a script: the leading 0xff opcode is invalid, and the key follows).
-inline const std::vector<unsigned char>& p2sh_split_tag()
-{
-    static const std::vector<unsigned char> t{0xff, 'p', '2', 's', 'h', '-', 's', 'p', 'l', 'i', 't'};
-    return t;
-}
-inline bool is_p2sh_script(const std::vector<unsigned char>& s)
-{
-    return s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87;
-}
-} // namespace detail
+// The P2SH rule (c2pool/merged/aux_p2sh_split.hpp, shared with BTC/NMC).
+using DogeP2shSplit = c2pool::merged::AuxP2shSplit;
 
 /// Applies the split to the payouts of get_merged_expected_payouts called with
-/// the split resolver (keys tagged by detail::p2sh_split_tag).
+/// the split resolver (c2pool::merged::p2sh_split_resolver).
 inline void apply_doge_p2sh_split(std::map<std::vector<unsigned char>, uint64_t>& payouts,
                                   const DogeP2shSplit& rule,
                                   const std::vector<unsigned char>& donation_script)
 {
-    const auto& tag = detail::p2sh_split_tag();
-    uint64_t to_donation = 0;
-    std::map<std::vector<unsigned char>, uint64_t> to_owner;
-    for (auto it = payouts.begin(); it != payouts.end();) {
-        if (it->first.size() > tag.size() && std::equal(tag.begin(), tag.end(), it->first.begin())) {
-            const uint64_t a = it->second;
-            const bool own_key = !rule.owner_parent_script.empty()
-                && std::equal(it->first.begin() + tag.size(), it->first.end(),
-                              rule.owner_parent_script.begin(), rule.owner_parent_script.end());
-            const uint64_t owner = rule.owner_script.empty() ? 0 : own_key ? a : a / 2;
-            if (owner > 0)
-                to_owner[rule.owner_script] += owner;
-            to_donation += a - owner;
-            it = payouts.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (const auto& [script, amount] : to_owner)
-        payouts[script] += amount;
-    if (to_donation > 0)
-        payouts[donation_script] += to_donation;
+    c2pool::merged::apply_p2sh_split(payouts, rule, donation_script);
 }
 
 /// The DOGE coinbase split at `best` for `chain_id`: the share chain's PPLNS
@@ -188,15 +147,17 @@ DogePayouts doge_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t
     // The split rule's resolver: a P2SH parent key (not a Tier-1 merged
     // address) gets a placeholder of its own, so its amount is never merged
     // with an explicit DOGE address's before the split.
+    // A vote-35 P2SH key (the V35 parent-key rule) arrives tagged already: it
+    // is the placeholder itself.
     std::function<std::vector<unsigned char>(const std::vector<unsigned char>&)> resolve;
     if (p2sh_split)
-        resolve = [](const std::vector<unsigned char>& key) -> std::vector<unsigned char> {
-            if (!is_merged_key(key) && detail::is_p2sh_script(key)) {
-                std::vector<unsigned char> t = detail::p2sh_split_tag();
-                t.insert(t.end(), key.begin(), key.end());
-                return t;
-            }
-            return resolve_merged_payout_script(key);
+        resolve = [split = c2pool::merged::p2sh_split_resolver(
+                       [](const std::vector<unsigned char>& key) { return is_merged_key(key); },
+                       [](const std::vector<unsigned char>& key) { return resolve_merged_payout_script(key); })](
+                      const std::vector<unsigned char>& key) -> std::vector<unsigned char> {
+            if (c2pool::merged::p2sh_split_detail::is_tagged(key))
+                return key;
+            return split(key);
         };
     // The split routes a - floor(a/2) >= 1 of every placeholder amount a >= 1 to
     // the donation, so the core's >= 1 sat donation rule (which would take
@@ -205,10 +166,7 @@ DogePayouts doge_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t
     // donation, and the donation still >= 1.
     std::function<bool(const std::vector<unsigned char>&)> donation_sink;
     if (p2sh_split)
-        donation_sink = [](const std::vector<unsigned char>& s) {
-            const auto& tag = detail::p2sh_split_tag();
-            return s.size() > tag.size() && std::equal(tag.begin(), tag.end(), s.begin());
-        };
+        donation_sink = c2pool::merged::p2sh_split_donation_sink();
     try {
         payouts_map = tracker.get_merged_expected_payouts(best, block_target, coinbase_value, chain_id,
                                                           donation_script, {}, {}, resolve, donation_sink);
@@ -243,46 +201,8 @@ inline std::vector<unsigned char> doge_owner_script(const std::string& owner_dgb
                                                     const std::string& owner_doge_address,
                                                     bool testnet, bool regtest, std::string& source)
 {
-    if (!owner_doge_address.empty()) {
-        if (const auto* p = c2pool::merged::find_aux_chain_params("DOGE")) {
-            const auto v = c2pool::merged::aux_accepted_versions(
-                *p, testnet || regtest ? c2pool::merged::AuxNetwork::testnet : c2pool::merged::AuxNetwork::mainnet);
-            std::vector<unsigned char> script;
-            if (core::classify_address_for_coin(owner_doge_address, v.p2pkh, v.p2sh, v.hrps, script)
-                    == core::AddressCoinMatch::Own
-                && !script.empty()) {
-                source = "--node-owner-merged-address";
-                return script;
-            }
-        }
-        source = "donation (--node-owner-merged-address " + owner_doge_address
-                 + " is not a DOGE address of this network)";
-        return {};
-    }
-    std::vector<unsigned char> dgb_script;
-    if (!owner_dgb_address.empty()
-        && core::classify_address_for_coin(owner_dgb_address, dgb::address_acceptance(testnet, regtest), dgb_script)
-               == core::AddressCoinMatch::Own) {
-        const bool p2pkh = dgb_script.size() == 25 && dgb_script[0] == 0x76 && dgb_script[1] == 0xa9;
-        const bool p2wpkh = dgb_script.size() == 22 && dgb_script[0] == 0x00 && dgb_script[1] == 0x14;
-        if (p2pkh) {
-            source = "--node-owner-address key (P2PKH)";
-            return dgb_script;
-        }
-        if (p2wpkh) {
-            std::vector<unsigned char> s{0x76, 0xa9, 0x14};
-            s.insert(s.end(), dgb_script.begin() + 2, dgb_script.end());
-            s.push_back(0x88);
-            s.push_back(0xac);
-            source = "--node-owner-address key (P2WPKH as P2PKH)";
-            return s;
-        }
-        source = "donation (the --node-owner-address is not P2PKH/P2WPKH; set --node-owner-merged-address)";
-        return {};
-    }
-    source = owner_dgb_address.empty() ? "donation (no --node-owner-address)"
-                                       : "donation (--node-owner-address is not a DGB address)";
-    return {};
+    return c2pool::merged::aux_owner_script("DOGE", owner_dgb_address, owner_doge_address,
+                                            dgb::address_acceptance(testnet, regtest), testnet, regtest, source);
 }
 
 /// The provider main_dgb registers with the merged-mining manager. NodeT is

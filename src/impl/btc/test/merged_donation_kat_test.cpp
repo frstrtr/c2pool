@@ -202,9 +202,9 @@ TEST(BtcAuxDonation, ProviderPassesTheAccessor)
     ASSERT_NE(begin, std::string::npos);
     ASSERT_NE(end, std::string::npos);
     const std::string region = src.substr(begin, end - begin);
-    EXPECT_NE(region.find("const auto& donation_script = c2pool::merged::merged_donation_script();"),
-              std::string::npos);
-    EXPECT_NE(region.find("get_merged_expected_payouts("), std::string::npos);
+    // The provider is btc::nmc_merged_payouts (impl/btc/coin/nmc_payouts.hpp),
+    // which splits with merged_donation_script(); AuxPre36ParentKey drives it.
+    EXPECT_NE(region.find("btc::nmc_merged_payouts("), std::string::npos);
     EXPECT_EQ(region.find("get_donation_script("), std::string::npos)
         << "the BTC share donation never reaches the aux split";
     EXPECT_EQ(region.find("COMBINED_DONATION_SCRIPT"), std::string::npos);

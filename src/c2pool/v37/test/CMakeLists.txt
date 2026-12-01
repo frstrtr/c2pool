@@ -640,6 +640,14 @@ if (BUILD_TESTING)
             add_test(NAME ${_pathb_relay_kat} COMMAND ${_pathb_relay_kat})
         endif()
     endforeach()
+    # v37_xmr_relay_discovery_kat never runs while a v37_xmr_pathb_node_kat shard runs: it holds every shard's
+    # RESOURCE_LOCK, listed in the GLOBAL property V37_PATHB_NODE_KAT_LOCKS (set in src/impl/xmr/pathb/test).
+    get_property(_node_kat_locks GLOBAL PROPERTY V37_PATHB_NODE_KAT_LOCKS)
+    if (NOT _node_kat_locks)
+        message(FATAL_ERROR
+            "V37_PATHB_NODE_KAT_LOCKS is empty: src/impl/xmr/pathb/test must be configured before src/c2pool/v37/test")
+    endif()
+    set_tests_properties(v37_xmr_relay_discovery_kat PROPERTIES RESOURCE_LOCK "${_node_kat_locks}")
     #   v37_xmr_ctx_pow_kat        receipt CONTEXT WORK: a Monero block a peer
     #                               serves as a receipt's context (FB_CTX) is
     #                               used only if our own verified chain index

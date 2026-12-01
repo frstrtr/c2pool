@@ -181,9 +181,15 @@ public:
         // activation/floor limit, which ABLA only ever raises -- always a safe
         // LOCAL build cap (see abla.hpp head). Either way this is a build-time
         // byte budget only: zero p2pool-merged-v36 surface.
-        const uint64_t max_block_bytes = tip_state
-            ? tip_state->GetBlockSizeLimit()
-            : abla::floor_block_size_limit(is_testnet);
+        // The block built on the tip is limited by the tip State's NEXT-block
+        // limit (BCHN GetNextBlockSizeLimit), never below the floor.
+        const uint64_t floor_bytes = abla::floor_block_size_limit(is_testnet);
+        uint64_t max_block_bytes = floor_bytes;
+        if (tip_state) {
+            const abla::Config cfg = is_testnet ? abla::testnet_config()
+                                                : abla::mainnet_config();
+            max_block_bytes = std::max(tip_state->GetNextBlockSizeLimit(cfg), floor_bytes);
+        }
 
         auto tip_opt = chain.tip();
         if (!tip_opt)
@@ -224,7 +230,8 @@ public:
 
         // ── Mempool selection (fee-sorted) ─────────────────────────────────
         auto [selected_txs, total_fees] =
-            pool.get_sorted_txs_with_fees(max_block_bytes - COINBASE_RESERVE);
+            pool.get_sorted_txs_with_fees(max_block_bytes > COINBASE_RESERVE
+                                              ? max_block_bytes - COINBASE_RESERVE : 0);
 
         // ── CTOR re-sort (CHIP-2018-11) ────────────────────────────────────
         // After fee selection, the block body must be in canonical order:
@@ -352,7 +359,7 @@ public:
         if (m_abla) {
             auto tip = m_chain.tip();
             if (tip)
-                tip_state = m_abla->state_for_tip(tip->height);
+                tip_state = m_abla->state_for_tip(tip->height, tip->block_hash);
         }
         auto result = TemplateBuilder::build_template(m_chain, m_pool, m_testnet, tip_state);
         if (!result) {

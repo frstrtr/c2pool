@@ -37,11 +37,27 @@ inline uint256 merkle_hash_pair(const uint256& left, const uint256& right) {
     return Hash(sl, sr);
 }
 
+inline uint256 compute_merkle_root(std::vector<uint256> hashes, bool* mutated);
+
 /// Merkle root over txids (SHA256d pairwise, last element duplicated for odd
 /// counts). Identical algorithm to BTC -- BCH did not change the merkle rule.
 inline uint256 compute_merkle_root(std::vector<uint256> hashes) {
-    if (hashes.empty()) return uint256::ZERO;
+    return compute_merkle_root(std::move(hashes), nullptr);
+}
+
+/// As above; *mutated (when given) is set when any level holds two equal
+/// adjacent hashes in a pair (BCHN ComputeMerkleRoot's mutation flag): such a
+/// tx list has the same root as a shorter one, so a body with it is not the
+/// block its header commits to.
+inline uint256 compute_merkle_root(std::vector<uint256> hashes, bool* mutated) {
+    bool mutation = false;
+    if (hashes.empty()) {
+        if (mutated) *mutated = false;
+        return uint256::ZERO;
+    }
     while (hashes.size() > 1) {
+        for (size_t pos = 0; pos + 1 < hashes.size(); pos += 2)
+            if (hashes[pos] == hashes[pos + 1]) mutation = true;
         if (hashes.size() & 1u)
             hashes.push_back(hashes.back());
         std::vector<uint256> next;
@@ -50,6 +66,7 @@ inline uint256 compute_merkle_root(std::vector<uint256> hashes) {
             next.push_back(merkle_hash_pair(hashes[i], hashes[i + 1]));
         hashes = std::move(next);
     }
+    if (mutated) *mutated = mutation;
     return hashes[0];
 }
 

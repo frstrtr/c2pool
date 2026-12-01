@@ -133,7 +133,7 @@ static uint64_t make_random_nonce()
 
 // A share WE minted: it never arrived from a peer. Same test as the local-fork
 // log in processing_shares and auto_ratchet.hpp. Shares reloaded from LevelDB
-// carry peer_addr "database" and so do not count.
+// carry peer_addr ltc::restored_share_origin() and so do not count.
 static bool share_locally_minted(ShareType& share)
 {
     bool local = false;
@@ -2486,7 +2486,7 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = ltc::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            auto share = ltc::load_share(static_cast<int64_t>(ver), ps, ltc::restored_share_origin());
             // A stored share whose type number does not fit its timestamp
             // (the flag day): never into the tracker.
             if (const auto why = received_share_flag_day_problem(share); !why.empty()) {

@@ -13,6 +13,12 @@
 // PER-COIN ISOLATION: src/impl/bip110 lane + the lane-local BLAKE2b primitive.
 // No SHA256d/scrypt/X11 lane is touched.
 
+// Build-time version header (the c2pool_version_header CMake target: git
+// describe at build time). Guarded like the other mains: a manual compile
+// without the generated include dir still builds with the "dev" fallback below.
+#if __has_include(<c2pool_build_version.h>)
+#include <c2pool_build_version.h>
+#endif
 #include <cassert>   // sharechain dial/accept lifetime arm assertion
 #include <impl/bip110/params.hpp>
 #include <impl/bip110/pow.hpp>
