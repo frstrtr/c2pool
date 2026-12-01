@@ -87,6 +87,8 @@ int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
+int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
+int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -204,6 +206,8 @@ int main() {
     failures += run_stratum_worker_rtt_checks();
     failures += run_dashboard_feeds_checks();
     failures += run_coin_dial_in_flight_checks();
+    failures += run_coin_peer_pool_checks();
+    failures += run_coin_pool_driver_checks();
 
     // Per-peer remembered-tx cap: both handlers and the send side.
     failures += run_remembered_txs_cap_checks();
