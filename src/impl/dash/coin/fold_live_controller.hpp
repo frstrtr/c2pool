@@ -92,14 +92,34 @@ public:
         std::lock_guard<std::mutex> lk(m_mu);
         if (!m_fold) return false;
         const uint256 hash = block_identity(block);
+        // Fold only blocks of the served chain. block_connected also fires for
+        // a side-branch body whose header is known; folding one (for example
+        // a competing sibling of the next block) would put the fold on a
+        // branch the header chain never switched to (#2069 follow-up).
+        if (m_canonical_hash_at) {
+            const auto want = m_canonical_hash_at(height);
+            if (!want || !(*want == hash))
+                return false;
+        }
         const bool ok = m_fold->on_replay_block(height, hash, block);
-        // Retain the body only for the height the fold now actually sits at, so
-        // the undo half has the exact block it must disconnect.
-        if (ok && m_fold->have_cursor() && m_fold->best_height() == height) {
+        // Retain the body only when it is the block the fold now sits on, so
+        // the undo half has exactly the block it must disconnect. A
+        // redelivery of a different block at the tip height is acked by the
+        // fold but must not replace the retained body.
+        if (ok && m_fold->have_cursor() && m_fold->best_height() == height &&
+            m_fold->best_hash() == hash) {
             m_bodies[height] = block;
             prune_bodies_locked();
         }
         return ok;
+    }
+
+    /// The served chain's hash at a height (from the header chain). When set,
+    /// on_block_connected folds and retains only blocks of that chain.
+    void set_canonical_hash_fn(HashAtFn fn)
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        m_canonical_hash_at = std::move(fn);
     }
 
     // ── UNDO (dashd DisconnectBlock) ───────────────────────────────────────
@@ -120,7 +140,8 @@ public:
             if (want && *want == m_fold->best_hash())
                 return true;  // fold tip already on the switched chain
             auto it = m_bodies.find(h);
-            if (it == m_bodies.end() || !m_fold->disconnect_tip(it->second)) {
+            if (it == m_bodies.end() ||
+                !m_fold->disconnect_tip(it->second, block_identity(it->second))) {
                 m_reorg_stranded = true;  // fail-closed
                 return false;
             }
@@ -193,6 +214,7 @@ private:
     std::map<uint32_t, BlockType>  m_bodies;             // retained undo bodies
     std::size_t                    m_body_ring_cap = 100;
     bool                           m_reorg_stranded = false;
+    HashAtFn                       m_canonical_hash_at;  // unset: no chain gate
 };
 
 } // namespace coin

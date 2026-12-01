@@ -3450,7 +3450,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         node_coin_state.mnstates().set_netinfo_rules(tg.netinfo_rules);
     }
     if (!fold_live_db.empty()) {
-        fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>();
+        // Prev-hash linkage on, as for the fee fold: a block whose parent is
+        // not the fold tip is refused, never folded on top of another branch.
+        dash::coin::replay::ReplayUtxoFoldOptions live_opts;
+        live_opts.check_prev_linkage = true;
+        fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(live_opts);
         if (!fold_live->open(fold_live_db)) {
             std::cout << "[run] --embedded-fold-live: FAILED to open fold store "
                       << fold_live_db << " -- fold view NOT wired (fees + pin "
@@ -8398,6 +8402,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (auto e = hc->get_header_by_height(h)) return e->hash;
                 return std::nullopt;
             };
+            // Fold and retain only served-chain blocks: block_connected also
+            // fires for side-branch bodies whose header is known.
+            ctl->set_canonical_hash_fn(hash_at);
             coin_feed_subs.push_back(
                 coin_state.block_connected.subscribe(
                     [ctl](const dash::interfaces::BlockConnected& bc) {

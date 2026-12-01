@@ -455,7 +455,7 @@ public:
     /// within the undo window). `block` must be the tip body — its vin
     /// outpoints key the spent-coin restore, exactly like dashd's
     /// DisconnectBlock walks the block against CBlockUndo.
-    bool disconnect_tip(const BlockType& block)
+    bool disconnect_tip(const BlockType& block, const uint256& block_hash)
     {
         if (!m_store) return refuse("replay-utxo-not-open");
         if (!m_have_cursor || m_best_height == 0)
@@ -463,6 +463,13 @@ public:
         if (!flush()) return false;  // simplify: operate on a consistent store
 
         const uint32_t h = m_best_height;
+        // The body must be the tip block itself: `block_hash` is its identity
+        // (the hash its feeder passed to on_replay_block), checked before the
+        // undo record is read or anything is written.
+        if (!(block_hash == m_best_hash))
+            return refuse("replay-utxo-disconnect-not-tip: h=" + std::to_string(h) +
+                          " got=" + block_hash.GetHex().substr(0, 16) +
+                          " tip=" + m_best_hash.GetHex().substr(0, 16));
         BlockUndo undo;
         {
             std::vector<uint8_t> u;
@@ -512,14 +519,17 @@ public:
                     if (k >= undo.added_outpoints.size() ||
                         undo.added_outpoints[k] != Outpoint(txid, n))
                         return refuse("replay-utxo-disconnect-added-mismatch: h=" +
-                                      std::to_string(h) + " (body is not the tip block)");
+                                      std::to_string(h) + " tx=" + std::to_string(i) +
+                                      " vout=" + std::to_string(n) +
+                                      " (undo record does not match the body)");
                     ++k;
                 }
             }
             added_begin[ntx] = k;
             if (k != undo.added_outpoints.size())
-                return refuse("replay-utxo-disconnect-added-mismatch: h=" +
-                              std::to_string(h) + " (body is not the tip block)");
+                return refuse("replay-utxo-disconnect-added-count-mismatch: h=" +
+                              std::to_string(h) + " body=" + std::to_string(k) +
+                              " undo=" + std::to_string(undo.added_outpoints.size()));
         }
 
         // dashd DisconnectBlock order: txs in reverse; for each tx remove the
