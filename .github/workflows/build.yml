@@ -20,7 +20,8 @@ on:
 # distinct PRs/branches never cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Cancel superseded PR runs and superseded pushes to non-master branches.
+  # Cancel superseded PR runs and superseded pushes to non-master branches
+  # (a newer run on the same ref replaces the older one).
   # NEVER cancel a master or tag push run - back-to-back merges to master share
   # this ref-group, so cancel-on-push would kill a merged SHA in-flight rollup
   # before it verifies green (#626 bit the #617 web-static lane exactly this way).
