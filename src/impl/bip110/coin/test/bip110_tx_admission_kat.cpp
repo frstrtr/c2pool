@@ -7,10 +7,16 @@
 //       default) and the template's fee re-sum (serve_xcheck); an ordinary
 //       transaction is still admitted and priced.
 //   (M5) coinbase maturity is counted at the spend height (tip + 1).
+//   (B) a block removes its transactions from the pool only when it
+//       connects (the UTXO follower's connect; main_bip110's wiring).
 // Runs inside the allowlisted bip110_explorer_getblock_kat executable.
 // ---------------------------------------------------------------------------
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -24,6 +30,7 @@
 #include "../check_transaction.hpp"
 #include "../mempool.hpp"
 #include "../transaction.hpp"
+#include "../utxo_follow.hpp"
 #include <impl/bip110/stratum/serve_xcheck.hpp>
 
 namespace {
@@ -157,6 +164,91 @@ int run_tx_admission_kat()
         expect("[M5] tip 999: it is spendable in block 1000, admitted and priced",
                in && r && r->fee_known && r->fee == 1000);
     }
+    // (B) A block takes its transactions out of the pool only when it
+    // connects: the UTXO view's follower calls connect only for a body on the
+    // active chain contiguous with the view (main_bip110: connected_block in
+    // the follower's connect).
+    std::printf("=== bip110 tx admission (block removal) ===\n");
+    {
+        Mempool pool;
+        pool.set_utxo(&utxo);
+        pool.set_tip_height(1000);
+        const uint256 bf = h_of(130);
+        utxo.add_coin(core::coin::Outpoint(bf, 0), core::coin::Coin(COIN, OPScript{}, 1, false));
+        const auto t0 = mk_tx(bf, 0, {COIN - 1000});
+        const std::vector<bip110::coin::MutableTransaction> c = {t0, mk_tx(compute_txid(t0), 0, {COIN - 2000})};
+        for (const auto& t : c) pool.add_tx(t, &utxo);
+        uint256 root;
+        root.SetHex("00000000000000000000000000000000000000000000000000000000000000aa");
+        uint256 best = root;
+        uint32_t best_h = 1000;
+        std::map<uint256, uint32_t> heights;
+        std::map<uint32_t, uint256> active;
+        active[1000] = root;
+        heights[root] = 1000;
+        auto block_on = [&](const uint256& prev, uint32_t nonce) {
+            bip110::coin::BlockType b;
+            b.m_version = 0x20000000u;
+            b.m_previous_block = prev;
+            b.m_timestamp = 1790000000;
+            b.m_bits = 0x207fffff;
+            b.m_nonce = nonce;
+            b.m_txs = {c[0], c[1]};
+            return b;
+        };
+        bip110::coin::UtxoFollowHost fh;
+        fh.view = [&]() { return std::make_pair(best, best_h); };
+        fh.tip_height = [&]() { return active.rbegin()->first; };
+        fh.active_at = [&](uint32_t h) -> std::optional<uint256> {
+            auto it = active.find(h);
+            if (it == active.end()) return std::nullopt;
+            return it->second;
+        };
+        fh.height_of = [&](const uint256& id) -> std::optional<uint32_t> {
+            auto it = heights.find(id);
+            if (it == heights.end()) return std::nullopt;
+            return it->second;
+        };
+        fh.connect = [&](const bip110::coin::BlockType& b, uint32_t h) {
+            pool.connected_block(b, h);
+            best = bip110::coin::block_hash(b);
+            best_h = h;
+            return true;
+        };
+        fh.now = []() { return std::chrono::steady_clock::now(); };
+        bip110::coin::UtxoFollower follower(std::move(fh));
+
+        const auto honest = block_on(root, 1);
+        const uint256 hid = bip110::coin::block_hash(honest);
+        active[1001] = hid;
+        heights[hid] = 1001;
+        const auto forged = block_on(root, 2);                  // no header for it
+        const auto side = block_on(root, 3);                    // a header, not on the active chain
+        heights[bip110::coin::block_hash(side)] = 1001;
+        const bool cf = follower.on_body(forged);
+        const bool cs = follower.on_body(side);
+        expect("[B] a block without a header, or off the active chain, removes nothing",
+               !cf && !cs && pool.size() == 2);
+        const bool ch = follower.on_body(honest);
+        expect("[B] the connected block removes its transactions", ch && pool.size() == 0
+               && pool.tip_height() == 1001);
+    }
+    {
+        // (B) main_bip110 wires it so: connected_block in the follower's
+        // connect, and the full_block subscriber removes nothing.
+        std::ifstream in(BIP110_MAIN_SRC);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        const auto conn = src.find("fh.connect = ");
+        const auto conn_end = src.find("fh.after_kept", conn);
+        const bool in_connect = conn != std::string::npos && conn_end != std::string::npos
+            && src.find("mempool.connected_block(block, height);", conn) < conn_end;
+        expect("[B] main_bip110: the follower's connect calls mempool.connected_block", in_connect);
+        expect("[B] main_bip110: nothing else removes a block's transactions from the pool",
+               !src.empty() && src.find("remove_for_block") == std::string::npos);
+    }
+
     db.close();
     std::string rm = "rm -rf " + path;
     (void)!std::system(rm.c_str());

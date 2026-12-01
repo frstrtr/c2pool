@@ -1060,7 +1060,10 @@ int run_embedded(bool coin_p2p_discover,
             // (Explorer raw-block retention hoisted OUT of this connect gate to
             // the top of the full_block subscriber — DASH/LTC parity — so it
             // persists every received body regardless of connect contiguity.)
-            mempool.set_tip_height(height);
+            // The mempool: the new tip height, and the block's transactions and
+            // their conflicts out. Only here, for a connected block: a block
+            // message that does not connect removes nothing from the pool.
+            mempool.connected_block(block, height);
             LOG_INFO << "[EMB-BIP110] UTXO connect: h=" << height
                      << " txs=" << block.m_txs.size()
                      << " best_height=" << utxo_cache.get_best_height();
@@ -1205,11 +1208,11 @@ int run_embedded(bool coin_p2p_discover,
             (void)mempool.add_tx(mtx, &utxo_cache);  // T1/T2: admit + price
         });
 
-    // Post-tip mempool maintenance (after the UTXO connect above): drop confirmed
-    // + conflicting txs, evict stale-input txs, re-price previously-unknown fees.
+    // Post-tip mempool maintenance (after the UTXO connect above, which took
+    // a connected block's transactions out of the pool): evict stale-input
+    // txs, re-price previously-unknown fees.
     coin_node.full_block.subscribe(
-        [&mempool, &utxo_cache](const bip110::coin::BlockType& block) {
-            mempool.remove_for_block(block);
+        [&mempool, &utxo_cache](const bip110::coin::BlockType& /*block*/) {
             int evicted  = mempool.revalidate_inputs(&utxo_cache);
             int resolved = mempool.recompute_unknown_fees(&utxo_cache);
             mempool.evict_expired();

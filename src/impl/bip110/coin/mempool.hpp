@@ -238,8 +238,19 @@ public:
         m_feerate_index.emplace(it->second.feerate(), txid);
     }
 
-    /// Remove confirmed txs + double-spend conflicts from mempool.
-    /// Called from the full_block callback when a new block arrives via P2P.
+    /// A block connected to the chain at `height` (the UTXO view's connect:
+    /// a body on the active chain, contiguous with the view): the new tip
+    /// height, then its transactions and their conflicts leave the pool. Only
+    /// for a connected block: a block message that did not connect (an
+    /// unsolicited or forged one) removes nothing.
+    void connected_block(const BlockType& block, uint32_t height)
+    {
+        set_tip_height(height);
+        remove_for_block(block);
+    }
+
+    /// Remove confirmed txs + double-spend conflicts from mempool (see
+    /// connected_block).
     ///
     /// Phase 1: remove txs whose txid appears in the block.
     /// Phase 2: remove mempool txs that spend the same outputs as block txs
