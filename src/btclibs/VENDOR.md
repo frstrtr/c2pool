@@ -73,7 +73,9 @@ Changes to pre-existing btclibs files that the set needs:
 - Compiled with assertions on (`-UNDEBUG` / `/UNDEBUG`), as Bitcoin Core
   requires of its own build: under NDEBUG the `assert(false)` on unreachable
   paths (`EvalChecksig`, `HandleMissingData`) would fall off the end of a
-  `bool` function instead of stopping.
+  `bool` function instead of stopping. `btclibs_script_assert_guard.cpp`
+  (c2pool's, not vendored) is compiled into the same target and is an
+  `#error` if NDEBUG is still defined there.
 - libsecp256k1 >= 0.2.0 (`secp256k1_context_static`, `secp256k1_selftest`)
   with the `schnorrsig` and `extrakeys` modules; checked at configure time in
   the top-level CMakeLists.txt.
@@ -96,7 +98,12 @@ Changes to pre-existing btclibs files that the set needs:
 - The proof is the vectors, run in share_test: both daemons' own
   `script_tests.json`, `tx_valid.json`, `tx_invalid.json` and `sighash.json`
   (`src/impl/ltc/test/vectors/`, `script_vectors_test.cpp`), plus BIP341's
-  wallet vectors for Taproot key-path spends.
+  wallet vectors for Taproot (key-path spends; the scriptPubKey section's
+  leaf hashes, merkle roots and output keys, and each script path spent
+  through `core::coin::verify_tx_scripts`). Tapscript rules the vectors do
+  not reach (OP_CHECKSIGADD, OP_SUCCESSx, MINIMALIF, the signature budget, a
+  signature committing to every spent coin) are spent in
+  `script_verify_api_test.cpp` with keys signed by libsecp256k1.
 
 ### Hazards for callers
 
@@ -108,3 +115,19 @@ Changes to pre-existing btclibs files that the set needs:
   core/pack.hpp: both define `READWRITE` / `SERIALIZE_METHODS` style macros,
   and whichever comes last wins for the classes that follow.
   `core/coin/script_verify.hpp` exposes no Bitcoin Core type for this reason.
+- A verdict of ok means the scripts pass, not that the tx is valid: it is not
+  `CheckTransaction` (the wrapper refuses only empty vin / vout) nor any
+  contextual check.
+- MWEB (LTC): a tx touching MWEB can pass and still be invalid. A peg-in
+  output (`OP_9 <32 bytes>`) is valid only with a matching peg-in kernel and
+  the block's HogEx; a HogAddr output (`OP_8 <32 bytes>`, HogEx output 0) is
+  an unknown witness version, so spending it passes with no signature. The
+  LTC mempool must filter MWEB-touching txs before or after calling the
+  wrapper (`mempool_mweb_admission_test.cpp` and
+  `hogaddr_spend_guard_test.cpp` pin its refusals today).
+- Never link `core_script_verify` (or `btclibs_script` / `btclibs`) into a
+  c2wallet-qt target: the wallet's signer
+  (`ui/c2wallet-qt/src/family/bitcoin/signer/CMakeLists.txt`) compiles the
+  DASH interpreter statically, whose `CScript`, `CPubKey`, `uint256` and
+  friends are global, and btclibs' `CScript` is global too. The DASH
+  interpreter is hidden only inside the `dash_scriptcheck` shared object.
