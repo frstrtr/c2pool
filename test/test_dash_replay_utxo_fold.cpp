@@ -1173,6 +1173,7 @@ TEST(FoldLiveController, SideBranchSiblingIsNotFolded)
 
     EXPECT_FALSE(ctl.on_block_connected(side2, 2)) << "side-branch body is not folded";
     EXPECT_EQ(fold->best_height(), 1u);
+    EXPECT_EQ(ctl.gate_drops(), 1u);
     ASSERT_TRUE(ctl.on_block_connected(main2, 2)) << fold->refusal();
     ASSERT_TRUE(ctl.on_block_connected(main3, 3)) << fold->refusal();
     EXPECT_EQ(fold->best_height(), 3u);
@@ -1182,6 +1183,45 @@ TEST(FoldLiveController, SideBranchSiblingIsNotFolded)
     EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(main2_spend, 0), c));
     EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(dash_txid(side2.m_txs[0]), 0), c))
         << "nothing from the side branch";
+}
+
+// The gate also declines a body at a height the header chain does not index
+// (hash lookup returns nullopt), and with the gate off the live fold's
+// prev-hash linkage still refuses a block that does not extend the fold tip.
+TEST(FoldLiveController, GateDeclinesUnindexedHeightAndLinkageRefusesOffTipBlock)
+{
+    TmpDir dir;
+    ReplayUtxoFoldOptions opts;
+    opts.check_prev_linkage = true;
+    auto fold = std::make_shared<ReplayUtxoFold>(opts);
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto main2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB1)}})},
+                                   fake_block_hash(1), 1);
+    auto side2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB2)}})},
+                                   fake_block_hash(1), 2);
+    auto main3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})},
+                                   header_identity(main2), 3);
+
+    {   // Gate on, nothing indexed at h=2 yet.
+        FoldLiveController ctl(fold);
+        ctl.set_canonical_hash_fn([](uint32_t h) -> std::optional<uint256> {
+            if (h == 1) return fake_block_hash(1);
+            return std::nullopt;
+        });
+        EXPECT_FALSE(ctl.on_block_connected(main2, 2));
+        EXPECT_EQ(ctl.gate_drops(), 1u);
+        EXPECT_EQ(fold->best_height(), 1u);
+    }
+    {   // Gate off: the sibling folds, and linkage then refuses main3.
+        FoldLiveController ctl(fold);
+        ASSERT_TRUE(ctl.on_block_connected(side2, 2)) << fold->refusal();
+        EXPECT_FALSE(ctl.on_block_connected(main3, 3));
+        EXPECT_NE(fold->refusal().find("replay-utxo-prev-mismatch"), std::string::npos)
+            << fold->refusal();
+        EXPECT_EQ(fold->best_height(), 2u) << "never folded onto the other branch";
+    }
 }
 
 // #2069 follow-up (e): main_dash builds the live fold with prev-hash linkage
@@ -1203,9 +1243,19 @@ TEST(FoldLiveController, MainWiresLinkageAndServedChainGate)
     const auto opts_set = code.rfind("live_opts.check_prev_linkage = true;", ctor);
     ASSERT_NE(opts_set, std::string::npos) << "live fold built without prev linkage";
     EXPECT_LT(ctor - opts_set, 400u);
-    EXPECT_NE(code.find("(live_opts)", ctor), std::string::npos);
-    EXPECT_NE(code.find("ctl->set_canonical_hash_fn(hash_at);"), std::string::npos)
-        << "live controller not given the served-chain hash function";
+    const std::string want_ctor =
+        "fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(live_opts)";
+    EXPECT_EQ(code.compare(ctor, want_ctor.size(), want_ctor), 0)
+        << code.substr(ctor, want_ctor.size() + 8);
+    // The gate is set inside the live-feed wiring block, before the
+    // block_connected subscription that feeds the controller.
+    const auto wire = code.find("if (fold_live_ctl) {\n            auto ctl = fold_live_ctl;");
+    ASSERT_NE(wire, std::string::npos);
+    const auto gate = code.find("ctl->set_canonical_hash_fn(hash_at);", wire);
+    const auto sub = code.find("coin_state.block_connected.subscribe(", wire);
+    ASSERT_NE(gate, std::string::npos) << "live controller not given the served-chain hash function";
+    ASSERT_NE(sub, std::string::npos);
+    EXPECT_LT(gate, sub) << "gate must be set before the feed subscription";
 }
 
 // UNDO fail-closed: a reorg deeper than the retained body window cannot roll

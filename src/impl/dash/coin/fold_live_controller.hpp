@@ -98,8 +98,10 @@ public:
         // branch the header chain never switched to (#2069 follow-up).
         if (m_canonical_hash_at) {
             const auto want = m_canonical_hash_at(height);
-            if (!want || !(*want == hash))
+            if (!want || !(*want == hash)) {
+                ++m_gate_drops;
                 return false;
+            }
         }
         const bool ok = m_fold->on_replay_block(height, hash, block);
         // Retain the body only when it is the block the fold now sits on, so
@@ -175,6 +177,15 @@ public:
     }
 
     std::shared_ptr<ReplayFold> fold() const { return m_fold; }
+    /// Bodies the served-chain gate declined (side branch, or a height the
+    /// header chain does not index yet). A fold that stops advancing while
+    /// this grows is waiting for a body that is not on the served chain.
+    uint64_t gate_drops() const
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        return m_gate_drops;
+    }
+
     bool reorg_stranded() const
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -215,6 +226,7 @@ private:
     std::size_t                    m_body_ring_cap = 100;
     bool                           m_reorg_stranded = false;
     HashAtFn                       m_canonical_hash_at;  // unset: no chain gate
+    uint64_t                       m_gate_drops = 0;
 };
 
 } // namespace coin
