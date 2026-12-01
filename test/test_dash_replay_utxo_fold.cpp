@@ -1371,6 +1371,133 @@ TEST(FoldLiveController, DrainAfterARefusedBodyFoldsANowServedParent)
     EXPECT_EQ(r.fold->best_height(), 3u) << "a2 then a3 drained from the cache";
 }
 
+// The same, triggered by a body the gate declines rather than one the fold
+// refuses: the drain after the decline folds the now-served cached a2.
+TEST(FoldLiveController, DrainAfterADeclinedBodyFoldsANowServedParent)
+{
+    RollForwardRig r;
+    r.chain.erase(2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a2, 2));
+    r.chain[2] = header_identity(r.a2);
+    auto s2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x52)}})}, fake_block_hash(1), 52);
+    EXPECT_FALSE(ctl.on_block_connected(s2, 2)) << "a side body: declined";
+    EXPECT_EQ(r.fold->best_height(), 2u) << "the drain after the decline folded a2";
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(r.a2).GetHex());
+}
+
+// Two blocks deep: a2 a3 -> b2 b3 -> back to a2 a3 a4. Both a-bodies go back
+// to the cache on the first reorg and both drain on the second.
+TEST(FoldLiveController, DeepFlipAndBackRollsForwardWithoutRestart)
+{
+    RollForwardRig r;
+    auto b3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})}, header_identity(r.b2), 3);
+    auto a4 = make_linked_block({make_coinbase(4, {{1, p2pkh(0xA4)}})}, header_identity(r.a3), 4);
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+
+    r.chain[2] = header_identity(r.b2);
+    r.chain[3] = header_identity(b3);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    ASSERT_TRUE(ctl.on_block_connected(r.b2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(b3, 3));
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(b3).GetHex());
+
+    r.chain[2] = header_identity(r.a2);
+    r.chain[3] = header_identity(r.a3);
+    r.chain[4] = header_identity(a4);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a2 and a3 drained from the cache";
+    ASSERT_TRUE(ctl.on_block_connected(a4, 4)) << r.fold->refusal();
+    EXPECT_EQ(r.fold->best_height(), 4u);
+
+    TmpDir ref_dir;
+    ReplayUtxoFold ref(r.opts);
+    ASSERT_TRUE(ref.open(ref_dir.sub("db")));
+    ASSERT_TRUE(ref.on_replay_block(1, fake_block_hash(1), r.blk1));
+    ASSERT_TRUE(ref.on_replay_block(2, header_identity(r.a2), r.a2));
+    ASSERT_TRUE(ref.on_replay_block(3, header_identity(r.a3), r.a3));
+    ASSERT_TRUE(ref.on_replay_block(4, header_identity(a4), a4));
+    auto got = r.fold->hash_serialized_2();
+    auto want = ref.hash_serialized_2();
+    ASSERT_TRUE(got.has_value());
+    ASSERT_TRUE(want.has_value());
+    EXPECT_EQ(got->hash.GetHex(), want->hash.GetHex());
+}
+
+// A body already folded and delivered again (full_block fires on every body
+// that binds) is not cached a second time.
+TEST(FoldLiveController, RedeliveredFoldedBodyIsNotCachedAgain)
+{
+    RollForwardRig r;
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+    EXPECT_EQ(ctl.pending_bodies(), 0u);
+    EXPECT_TRUE(ctl.on_block_connected(r.a2, 2)) << "idempotent ack";
+    EXPECT_EQ(ctl.pending_bodies(), 0u) << "already in the undo ring";
+}
+
+// With the fold tip past the window, a cached body at a height no reorg can
+// reach any more is dropped before the far-above-tip ones.
+TEST(FoldLiveController, RollForwardCacheDropsUnreachableHeightsFirst)
+{
+    RollForwardRig r(/*undo_window=*/4);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    auto s2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x52)}})}, fake_block_hash(1), 52);
+    EXPECT_FALSE(ctl.on_block_connected(s2, 2));
+    r.chain[3] = header_identity(r.a3);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+    uint256 prev = header_identity(r.a3);
+    for (uint32_t h = 4; h <= 7; ++h) {
+        auto b = make_linked_block({make_coinbase(h, {{1, p2pkh(0xD0 + h)}})}, prev, 100 + h);
+        prev = header_identity(b);
+        r.chain[h] = prev;
+        ASSERT_TRUE(ctl.on_block_connected(b, h)) << r.fold->refusal();
+    }
+    EXPECT_EQ(r.fold->best_height(), 7u);
+    EXPECT_TRUE(ctl.pending_at(2)) << "no eviction forced yet";
+    for (uint32_t h = 9; h <= 12; ++h) {
+        auto side = make_linked_block({make_coinbase(h, {{1, p2pkh(0x50)}})},
+                                      fake_block_hash(900 + h), h);
+        EXPECT_FALSE(ctl.on_block_connected(side, h));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 4u);
+    EXPECT_FALSE(ctl.pending_at(2)) << "h2 <= tip - window: unreachable, dropped first";
+    EXPECT_TRUE(ctl.pending_at(12)) << "kept: the unreachable body went instead";
+}
+
+// The tip body is evicted from a full cache on arrival, is folded anyway, and
+// is still kept as the undo body, so a later reorg undoes it.
+TEST(FoldLiveController, TipBodyEvictedOnArrivalIsStillRetainedForUndo)
+{
+    RollForwardRig r(/*undo_window=*/2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    for (uint32_t nonce : {71u, 72u}) {                      // two unserved h1 bodies
+        auto side1 = make_linked_block({make_coinbase(1, {{1, p2pkh(0x71)}})},
+                                       fake_block_hash(0), nonce);
+        EXPECT_FALSE(ctl.on_block_connected(side1, 1));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 2u);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+    EXPECT_FALSE(ctl.pending_at(2)) << "a2 was the one evicted on arrival";
+    r.chain[2] = fake_block_hash(0xBEEF);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_FALSE(ctl.reorg_stranded()) << "a2 was still retained for undo";
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    ::core::coin::Coin c;
+    EXPECT_TRUE(r.fold->get_coin(::core::coin::Outpoint(r.A, 0), c));
+}
+
 // Without a served-chain function the drain picks the single cached body that
 // links onto the fold tip, and stops when two cached bodies both do.
 TEST(FoldLiveController, DrainWithoutServedChainUsesLinkageAndStopsOnAmbiguity)

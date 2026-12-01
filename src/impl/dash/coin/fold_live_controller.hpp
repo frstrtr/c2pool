@@ -99,7 +99,14 @@ public:
         // after a reorg back or once the missing parent lands. block_connected
         // fires once per body, so without this cache such a body is lost and
         // the fold stops advancing until a restart.
-        stash_locked(height, hash, block);
+        // A body already folded (held in the undo ring under the same
+        // identity) is a redelivery: full_block fires on every body that binds
+        // to its header, with no dedupe. Caching it again would break the
+        // "each body in one place" rule and could crowd out a body the drain
+        // still needs.
+        auto folded = m_bodies.find(height);
+        if (folded == m_bodies.end() || !(block_identity(folded->second) == hash))
+            stash_locked(height, hash, block);
         // Fold only blocks of the served chain. block_connected also fires for
         // a side-branch body whose header is known; folding one (for example
         // a competing sibling of the next block) would put the fold on a
