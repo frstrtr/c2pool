@@ -10,6 +10,7 @@
 #include "../coin/mempool.hpp"            // M3 tx-serving
 #include "../coin/block_assembler.hpp"    // M3 ancestor-package tx selection
 #include "../coin/template_filter.hpp"    // final / eligible template candidates
+#include "../coin/template_finality.hpp"  // final in the block the template builds
 #include "serve_xcheck.hpp"               // GAP5 independent fee re-derivation
 #include "../params.hpp"                  // RDTS_MAX_BLOCK_WEIGHT / SIGOPS_COST
 #include "../pow.hpp"
@@ -220,11 +221,33 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
             // before the assembler builds any ancestor closure.
             const bip110::coin::TemplateFilterResult fr =
                 bip110::coin::filter_template_candidates(priced, pool_txids, tx_eligible_);
+            // Only transactions final in the block this template builds
+            // (height w.height; IsFinalTx at the tip's median time past,
+            // BIP113; BIP68 relative lock-times, a coin at its height in the
+            // view) are candidates; a tip whose median time past the header
+            // chain cannot give leaves none.
+            const bip110::coin::TemplateFilterResult ff = bip110::coin::filter_final_candidates(
+                priced, pool_txids,
+                bip110::coin::template_lock_cutoff(
+                    w.height - 1,
+                    [this](uint32_t h) -> std::optional<int64_t> {
+                        const auto e = chain_.get_header_by_height(h);
+                        if (!e)
+                            return std::nullopt;
+                        return static_cast<int64_t>(e->header.m_timestamp);
+                    }),
+                [uv](const uint256& h, uint32_t i) -> std::optional<uint32_t> {
+                    if (!uv) return std::nullopt;
+                    core::coin::Coin c;
+                    if (!uv->get_coin(core::coin::Outpoint(h, i), c)) return std::nullopt;
+                    return c.height;
+                });
 
             auto asm_res = bip110::coin::assemble_block_txs(priced, pool_txids, cap, view);
             sel_txs   = std::move(asm_res.txs);
             fee_total = asm_res.total_fee;
             // The filtered-out candidates are named with the assembler's own.
+            asm_res.excluded.insert(asm_res.excluded.begin(), ff.excluded.begin(), ff.excluded.end());
             asm_res.excluded.insert(asm_res.excluded.begin(), fr.excluded.begin(), fr.excluded.end());
 
             // GAP6 — good-citizen naming: fee-unknown (unpriceable) entries are
