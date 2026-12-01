@@ -37,6 +37,11 @@ namespace coin {
 
 // ─── MempoolEntry ────────────────────────────────────────────────────────────
 
+/// Core policy/policy.h DEFAULT_BYTES_PER_SIGOP: a tx's size for the package
+/// limits and its feerate is GetVirtualTransactionSize(weight, sigop cost,
+/// 20) = ceil(max(weight, sigop cost x 20) / 4).
+inline constexpr int64_t kBytesPerSigop = 20;
+
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
@@ -46,18 +51,30 @@ struct MempoolEntry {
     uint64_t fee{0};            // satoshi (computed from UTXO when available)
     bool     fee_known{false};  // true when fee was computed from UTXO lookups
     time_t   time_added{0};
+    // Its sigop cost (Core GetTransactionSigOpCost); sigops_known false: a
+    // prevout resolved in neither the pool nor the UTXO view, so this is its
+    // legacy cost only, a lower bound (Mempool::price_sigops_locked).
+    int64_t  sigop_cost{0};
+    bool     sigops_known{false};
     // Its in-pool package, itself included (Core CTxMemPoolEntry): the
-    // ancestors and descendants in the pool, counted and in vbytes.
+    // ancestors and descendants in the pool, counted and in sigop-adjusted
+    // vbytes.
     uint32_t ancestor_count{1};
     uint64_t ancestor_vsize{0};
     uint32_t descendant_count{1};
     uint64_t descendant_vsize{0};
 
-    uint32_t vsize() const { return (weight + 3) / 4; }
+    /// Core's sigop-adjusted virtual size (CTxMemPoolEntry::GetTxSize): what
+    /// the package limits count and the selection's feerate divides by. The
+    /// block's budget stays its weight.
+    uint32_t vsize() const {
+        const int64_t adjusted = std::max<int64_t>(weight, sigop_cost * kBytesPerSigop);
+        return static_cast<uint32_t>((adjusted + 3) / 4);
+    }
 
     double feerate() const {
-        uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
-        return (fee_known && vsize > 0) ? static_cast<double>(fee) / vsize : 0.0;
+        const uint32_t v = vsize();
+        return (fee_known && v > 0) ? static_cast<double>(fee) / v : 0.0;
     }
 };
 
@@ -157,6 +174,7 @@ public:
         entry.txid  = txid;
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
+        price_sigops_locked(entry, utxo ? utxo : m_utxo.load());
 
         // Core's package limits (policy.h), exact in any arrival order: X's own
         // ancestry and descendants (itself included) within kMaxAncestorCount /
@@ -614,15 +632,31 @@ public:
         int resolved = 0;
         int still_unknown = 0;
         uint64_t resolved_total_fee = 0;
+        std::vector<uint256> resized;   // its sigop cost resolved with its fee
         for (auto& [txid, entry] : m_pool) {
             if (entry.fee_known) continue;
             if (compute_fee_locked(entry, utxo)) {
+                if (!entry.sigops_known) {
+                    price_sigops_locked(entry, utxo);
+                    resized.push_back(txid);
+                }
                 m_feerate_index.emplace(entry.feerate(), txid);
                 resolved_total_fee += entry.fee;
                 ++resolved;
             } else {
                 ++still_unknown;
             }
+        }
+        // Their sizes changed: so did their packages' and every package
+        // they are in.
+        if (!resized.empty()) {
+            std::set<uint256> affected(resized.begin(), resized.end());
+            for (const auto& h : resized) {
+                collect_ancestors_locked(m_pool.at(h).tx, affected, SIZE_MAX);
+                collect_descendants_locked(h, affected);
+            }
+            for (const auto& h : affected)
+                recompute_package_locked(h);
         }
         if (resolved > 0 || still_unknown > 0) {
             LOG_INFO << "[EMB] Mempool fee revalidation: resolved=" << resolved
@@ -957,6 +991,37 @@ private:
                 if (so->second != txid && m_pool.count(so->second) && out.insert(so->second).second)
                     stack.push_back(so->second);
         }
+    }
+
+    /// Its sigop cost (Core GetTransactionSigOpCost) for its sigop-adjusted
+    /// size: each prevout script from a pool parent or the UTXO view. A tx
+    /// with a prevout in neither is counted at its legacy cost, a lower bound
+    /// (its P2SH and witness sigops need the prevout): such a tx has no fee
+    /// either, so it never reaches a template, and when recompute_unknown_fees
+    /// prices it its cost and its packages are counted again, exactly.
+    void price_sigops_locked(MempoolEntry& e, core::coin::UTXOViewCache* view) const {
+        auto prevout = [&](const uint256& hash, uint32_t index) -> std::optional<std::vector<unsigned char>> {
+            auto parent = m_pool.find(hash);
+            if (parent != m_pool.end()) {
+                if (index < parent->second.tx.vout.size())
+                    return parent->second.tx.vout[index].scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            core::coin::Coin coin;
+            if (view && view->get_coin(core::coin::Outpoint(hash, index), coin))
+                return coin.scriptPubKey.m_data;
+            return std::nullopt;
+        };
+        if (const auto cost = sigops::tx_sigop_cost(e.tx, prevout)) {
+            e.sigop_cost   = *cost;
+            e.sigops_known = true;
+            return;
+        }
+        auto legacy_only = [](const uint256&, uint32_t) -> std::optional<std::vector<unsigned char>> {
+            return std::vector<unsigned char>{};
+        };
+        e.sigop_cost   = sigops::tx_sigop_cost(e.tx, legacy_only).value_or(0);
+        e.sigops_known = false;
     }
 
     /// Recompute an entry's package counters from the pool as it is.

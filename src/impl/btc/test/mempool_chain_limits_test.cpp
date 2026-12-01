@@ -189,6 +189,31 @@ TEST(BtcMempoolChainLimits, ALateParentCountsItsChildren)
     EXPECT_EQ(big.refused_too_long_descendants(), 1u);
 }
 
+// Sizes are Core's sigop-adjusted vsize (GetVirtualTransactionSize with
+// DEFAULT_BYTES_PER_SIGOP 20): an output of n OP_CHECKSIG costs 4n, so
+// 20n vbytes. Two links of 2,525 make exactly 101,000 and are admitted; a
+// second link of 2,526 makes 101,020 and is refused, though its plain
+// size is a few hundred vbytes.
+TEST(BtcMempoolChainLimits, SizesAreSigopAdjusted)
+{
+    auto checksigs = [](const uint256& prev, size_t n) {
+        auto tx = spend(prev, 0);
+        tx.vout[0].scriptPubKey.m_data.assign(n, 0xac);   // OP_CHECKSIG
+        return tx;
+    };
+    Mempool pool;
+    const auto a = checksigs(coin(30), 2525);
+    ASSERT_TRUE(pool.add_tx(a));
+    EXPECT_EQ((*pool.package_of(compute_txid(a)))[1], 50'500u);
+    const auto over = checksigs(compute_txid(a), 2526);
+    EXPECT_FALSE(pool.add_tx(over));
+    EXPECT_EQ(pool.refused_too_long_chain(), 1u);
+    const auto b = checksigs(compute_txid(a), 2525);
+    EXPECT_TRUE(pool.add_tx(b));
+    EXPECT_EQ((*pool.package_of(compute_txid(b)))[1], 101'000u);
+    EXPECT_EQ((*pool.package_of(compute_txid(a)))[3], 101'000u);
+}
+
 // The size limits: 101,000 vbytes of ancestry.
 TEST(BtcMempoolChainLimits, AncestorSizeLimit)
 {
