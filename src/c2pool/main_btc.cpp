@@ -1434,8 +1434,9 @@ int main(int argc, char* argv[])
                 return std::make_unique<btc::coin::NodeP2PPoolPeer<btc::Config>>(
                     &ioc, &config, addr, std::move(hooks));
             };
+            // Deep enough for the pool's one-slot-per-network-group choice.
             ph.candidates = [&coin_peer_mgr](const std::set<std::string>& exclude) {
-                return coin_peer_mgr->get_peers_to_connect(exclude);
+                return coin_peer_mgr->get_peers_to_connect(exclude, btc::coin::kCoinPoolCandidateDepth);
             };
             // Peer-manager reporting: a completed handshake as connected; a
             // dropped slot as disconnected if it ever handshaked, else as a

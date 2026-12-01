@@ -388,18 +388,23 @@ public:
     /// Returns up to max_connections_per_cycle validated PeerEndpoints sorted
     /// by score, excluding already-connected, backed-off, and invalid peers.
     /// Enforces network group diversity: max 2 connections per /16 group.
+    /// `depth` > 0: up to `depth` of them instead, whatever the per-cycle and
+    /// connection limits, for a caller that picks among them (the coin peer
+    /// pool: one slot per network group) and dials only what it needs.
     std::vector<PeerEndpoint> get_peers_to_connect(
-        const std::set<std::string>& connected_keys) const
+        const std::set<std::string>& connected_keys, int depth = 0) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int pending = static_cast<int>(connected_keys.size());
-        if (pending >= m_config.max_peers) return {};
-
-        // Count how many more we can connect
-        int budget = std::min(
-            m_config.max_connections_per_cycle,
-            std::min(m_config.max_concurrent_connections,
-                     m_config.max_peers - pending));
+        int budget = depth;
+        if (depth <= 0) {
+            if (pending >= m_config.max_peers) return {};
+            // Count how many more we can connect
+            budget = std::min(
+                m_config.max_connections_per_cycle,
+                std::min(m_config.max_concurrent_connections,
+                         m_config.max_peers - pending));
+        }
         if (budget <= 0) return {};
 
         // Build group count of already-connected peers
