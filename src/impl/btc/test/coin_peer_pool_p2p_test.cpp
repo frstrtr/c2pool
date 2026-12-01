@@ -113,11 +113,139 @@ TEST(BtcCoinPeerPoolP2P, FetchFilterIsAskedForAnnouncedBlocksAndTransactions)
                                              inventory_type(inventory_type::tx, th),
                                              inventory_type(inventory_type::wtx, wh)}),
                  NetService("127.0.0.1", 8333));
-    ASSERT_EQ(asked.size(), 3u);
+    // An MSG_WTX inv from a peer that did not negotiate wtxidrelay is ignored.
+    ASSERT_EQ(asked.size(), 2u);
     EXPECT_EQ(asked[0], std::make_pair(bh, true));
     EXPECT_EQ(asked[1], std::make_pair(th, false));
-    EXPECT_EQ(asked[2], std::make_pair(wh, false));
     EXPECT_EQ(announced, std::vector<uint256>{bh});
+}
+
+// BIP 339: wtxidrelay goes to a peer at 70016 or above, before verack; it is
+// negotiated once the peer sent it too. Then an MSG_WTX inv is asked for (by
+// wtxid) and an MSG_TX inv ignored; without it the reverse.
+TEST(BtcCoinPeerPoolP2P, WtxidRelayIsNegotiatedAtSeventyThousandSixteen)
+{
+    EXPECT_FALSE(bip339::send_wtxidrelay(70015));
+    EXPECT_TRUE(bip339::send_wtxidrelay(70016));
+    EXPECT_EQ(bip339::ask_for(false, false), bip339::TxAsk::witness_tx_by_txid);
+    EXPECT_EQ(bip339::ask_for(false, true), bip339::TxAsk::none);
+    EXPECT_EQ(bip339::ask_for(true, false), bip339::TxAsk::none);
+    EXPECT_EQ(bip339::ask_for(true, true), bip339::TxAsk::wtx_by_wtxid);
+
+    auto run = [](uint32_t peer_version, bool peer_sends) {
+        boost::asio::io_context ioc;
+        KatP2PConfig cfg;
+        btc::interfaces::Node sink;
+        auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+        std::vector<uint256> asked;
+        node->set_fetch_filter([&](const uint256& h, bool) {
+            asked.push_back(h);
+            return false;
+        });
+        const NetService from("127.0.0.1", 8333);
+        node->handle(p2p::message_version::make_raw(peer_version, 9, 0, addr_t{9, from}, addr_t{9, from}, 1,
+                                                    "/kat:1.0/", 0),
+                     from);
+        if (peer_sends)
+            node->handle(p2p::message_wtxidrelay::make_raw(), from);
+        using p2p::inventory_type;
+        node->handle(p2p::message_inv::make_raw({inventory_type(inventory_type::wtx, kat_hash(9)),
+                                                 inventory_type(inventory_type::tx, kat_hash(10))}),
+                     from);
+        return std::make_pair(node->wtxidrelay_negotiated(), asked);
+    };
+    const std::vector<uint256> by_wtxid{kat_hash(9)}, by_txid{kat_hash(10)};
+    EXPECT_EQ(run(70016, true), std::make_pair(true, by_wtxid));
+    EXPECT_EQ(run(70016, false), std::make_pair(false, by_txid));
+    EXPECT_EQ(run(70015, true), std::make_pair(false, by_txid)) << "below 70016 it is never sent";
+}
+
+// The handshake's order: wtxidrelay before verack (70016 and above only); a
+// wtxidrelay the peer sends after its verack is ignored; a disconnect forgets
+// the negotiation (a redial negotiates again).
+TEST(BtcCoinPeerPoolP2P, WtxidRelayGoesBeforeVerackAndIsPerConnection)
+{
+    const NetService from("127.0.0.1", 8333);
+    auto version = [&](uint32_t v) {
+        return p2p::message_version::make_raw(v, 9, 0, addr_t{9, from}, addr_t{9, from}, 1, "/kat:1.0/", 0);
+    };
+    for (uint32_t v : {70016u, 70015u}) {
+        boost::asio::io_context ioc;
+        KatP2PConfig cfg;
+        btc::interfaces::Node sink;
+        auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+        std::vector<std::string> sent;
+        node->set_write_observer([&](const std::string& c, const std::vector<p2p::inventory_type>&) {
+            sent.push_back(c);
+        });
+        node->handle(version(v), from);
+        if (v == 70016)
+            EXPECT_EQ(sent, (std::vector<std::string>{"wtxidrelay", "verack"}));
+        else
+            EXPECT_EQ(sent, (std::vector<std::string>{"verack"}));
+    }
+    {
+        boost::asio::io_context ioc;
+        KatP2PConfig cfg;
+        btc::interfaces::Node sink;
+        auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+        node->handle(version(70016), from);
+        node->handle(p2p::message_verack::make_raw(), from);
+        node->handle(p2p::message_wtxidrelay::make_raw(), from);
+        EXPECT_FALSE(node->wtxidrelay_negotiated()) << "after the peer's verack it is ignored";
+    }
+    {
+        boost::asio::io_context ioc;
+        KatP2PConfig cfg;
+        btc::interfaces::Node sink;
+        auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+        node->handle(version(70016), from);
+        node->handle(p2p::message_wtxidrelay::make_raw(), from);
+        ASSERT_TRUE(node->wtxidrelay_negotiated());
+        node->disconnect();
+        EXPECT_FALSE(node->wtxidrelay_negotiated());
+        EXPECT_FALSE(node->peer_wtxidrelay());
+    }
+}
+
+// The pooled connection is a wtxidrelay one only over a driver that
+// negotiates BIP 339 itself (wtxidrelay_negotiated); then its wtxids are
+// asked with getdata MSG_WTX. A driver that only records the peer's
+// wtxidrelay never counts.
+TEST(BtcCoinPeerPoolP2P, ThePooledPeerIsWtxidrelayOnlyOnceNegotiated)
+{
+    struct PeerFlagOnly {
+        bool peer_wtxidrelay() const { return true; }
+    };
+    struct Negotiates {
+        bool wtxidrelay_negotiated() const { return true; }
+    };
+    EXPECT_FALSE(pool_driver_negotiates_wtxidrelay<PeerFlagOnly>);
+    EXPECT_TRUE(pool_driver_negotiates_wtxidrelay<Negotiates>);
+    EXPECT_TRUE(pool_driver_negotiates_wtxidrelay<KatNode>);
+
+    boost::asio::io_context ioc;
+    KatP2PConfig cfg;
+    {
+        NodeP2PPoolPeer<KatP2PConfig> peer(&ioc, &cfg, NetService("127.0.0.1", 1), PoolPeerHooks{});
+        auto& driver = const_cast<KatNode&>(peer.driver());
+        std::vector<p2p::inventory_type> asked;
+        driver.set_write_observer([&](const std::string& c, const std::vector<p2p::inventory_type>& invs) {
+            if (c == "getdata")
+                asked.insert(asked.end(), invs.begin(), invs.end());
+        });
+        EXPECT_FALSE(peer.wtxidrelay());
+        const NetService from("127.0.0.1", 1);
+        driver.handle(p2p::message_version::make_raw(70016, 9, 0, addr_t{9, from}, addr_t{9, from}, 1, "/kat/", 0),
+                      from);
+        driver.handle(p2p::message_wtxidrelay::make_raw(), from);
+        EXPECT_TRUE(peer.wtxidrelay());
+        peer.request_wtxs({kat_hash(21)});
+        ASSERT_EQ(asked.size(), 1u);
+        EXPECT_EQ(static_cast<uint32_t>(asked[0].m_type), static_cast<uint32_t>(p2p::inventory_type::wtx));
+        EXPECT_EQ(asked[0].m_hash, kat_hash(21));
+    }
+    ioc.run_for(std::chrono::milliseconds(500));
 }
 
 // A pooled driver is owned by a real shared_ptr: its enable_shared_from_this
@@ -215,6 +343,22 @@ TEST(BtcCoinPeerPoolP2P, MainBtcWiresThePool)
     EXPECT_NE(src.find("coin_node.new_headers.happened(h);"), std::string::npos);
     EXPECT_NE(src.find("coin_node.full_block.happened(b);"), std::string::npos);
     EXPECT_NE(src.find("coin_node.new_tx.happened(tx);"), std::string::npos);
+    // Relay eligibility: the quorum on, the configured daemon protected, the
+    // pool's announcements and deliveries noted by quorum key, and a tx from
+    // the --bitcoind connection noted under the daemon's key; the mempool
+    // exists before the pool is built.
+    // (What each note records: relay_notes.hpp, driven in relay_quorum_test.)
+    const auto mp = src.find("btc::coin::Mempool mempool;");
+    ASSERT_NE(mp, std::string::npos);
+    EXPECT_LT(mp, src.find("ph.on_tx_announced = [&mempool, relay_daemon_key]"));
+    EXPECT_NE(src.find("mempool.enable_relay_quorum(true);"), std::string::npos);
+    EXPECT_NE(src.find("mempool.set_relay_protected(relay_daemon_key);"), std::string::npos);
+    EXPECT_NE(src.find("btc::coin::note_relay_announcement(mempool, id, key, relay_daemon_key);"),
+              std::string::npos);
+    EXPECT_NE(src.find("btc::coin::note_relay_delivery(mempool, key, btc::coin::MutableTransaction(tx), "
+                       "relay_daemon_key);"),
+              std::string::npos);
+    EXPECT_NE(src.find("btc::coin::note_daemon_tx(mempool, mtx, relay_daemon_key);"), std::string::npos);
     // The driver: poll() every kCoinPoolPollSec; tip-reconcile asks every pooled peer.
     EXPECT_NE(src.find("pool_ptr->poll();"), std::string::npos);
     EXPECT_NE(src.find("static_cast<int>(btc::coin::kCoinPoolPollSec)"), std::string::npos);

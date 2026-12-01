@@ -7,6 +7,11 @@
 #include <gtest/gtest.h>
 
 #include <impl/btc/coin/coin_peer_pool.hpp>
+#include <impl/btc/coin/header_chain.hpp>
+#include <impl/btc/coin/mempool.hpp>
+#include <impl/btc/coin/relay_notes.hpp>
+#include <impl/btc/coin/template_builder.hpp>
+#include <core/coin/utxo_view_cache.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -1443,4 +1448,84 @@ TEST(BtcCoinPeerPool, AnnouncementsAndDeliveriesCarryTheSlotsKey)
     ASSERT_EQ(hx.tx_from.size(), 1u);
     EXPECT_EQ(hx.tx_from[0], std::make_pair(a->key, btc::coin::BtcPoolCoin::wtxid(tx)));
     EXPECT_EQ(hx.forwarded_txs, 1);
+}
+
+// A txid (MSG_TX) announcement is never noted; a delivery is noted under the
+// delivered copy's wtxid, from the connection it was asked of. A tx's txid
+// announced from three /16s by peers without wtxidrelay and a copy without
+// witness data delivered by the one it was asked of (the copy with witness
+// data offered by peers it was not asked of): the stored copy is never
+// eligible and on no template path, the notes being what main_btc makes of
+// the pool's sink (relay_notes.hpp).
+TEST(BtcCoinPeerPool, ACopyWithoutWitnessDataIsNeverEligible)
+{
+    Harness hx(0);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"51.7.0.1", 8333}, {"60.2.0.1", 8333}};
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    ASSERT_EQ(live.size(), 3u);
+
+    // A P2WPKH spend (a 72-byte signature and a 33-byte key as its witness).
+    const uint256 coin_txid = some_hash(901);
+    MutableTransaction full;
+    full.version = 2;
+    full.locktime = 0;
+    TxIn in;
+    in.prevout.hash = coin_txid;
+    in.prevout.index = 0;
+    in.sequence = 0xffffffff;
+    in.scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    in.scriptWitness.stack.push_back(std::vector<unsigned char>(33, 0x02));
+    full.vin.push_back(in);
+    TxOut out;
+    out.value = 90000;
+    out.scriptPubKey.m_data.assign(22, 0x51);
+    full.vout.push_back(out);
+    MutableTransaction no_witness = full;
+    no_witness.vin[0].scriptWitness.stack.clear();
+    const uint256 txid = btc::coin::compute_txid(full);
+    ASSERT_EQ(btc::coin::compute_txid(no_witness), txid);
+    ASSERT_EQ(btc::coin::relay_wtxid_of(no_witness), txid);
+    ASSERT_NE(btc::coin::relay_wtxid_of(full), txid);
+
+    FakePeer* asked = nullptr;
+    for (FakePeer* p : live)
+        if (p->hooks.fetch(txid, false))
+            asked = p;
+    ASSERT_NE(asked, nullptr);
+    EXPECT_TRUE(hx.tx_announced.empty()) << "txid announcements are never noted";
+    for (FakePeer* p : live)
+        if (p != asked)
+            p->hooks.tx(Transaction(full));   // not asked of it: dropped
+    asked->hooks.tx(Transaction(no_witness));
+    ASSERT_EQ(hx.tx_from.size(), 1u);
+
+    // What main_btc notes, and the pool the copy enters.
+    core::coin::UTXOViewCache view(nullptr);
+    core::coin::Coin coin;
+    coin.value = 100000;
+    coin.height = 1;
+    coin.scriptPubKey.m_data = {0x00, 0x14};
+    coin.scriptPubKey.m_data.insert(coin.scriptPubKey.m_data.end(), 20, 0x11);   // P2WPKH
+    view.add_coin(core::coin::Outpoint(coin_txid, 0), coin);
+    btc::coin::Mempool mempool;
+    mempool.set_utxo(&view);
+    mempool.enable_relay_quorum(true);
+    for (const auto& [id, key] : hx.tx_announced)
+        btc::coin::note_relay_announcement(mempool, id, key, std::nullopt);
+    ASSERT_EQ(hx.tx_from[0].first, asked->key);
+    ASSERT_EQ(hx.tx_from[0].second, btc::coin::relay_wtxid_of(no_witness));
+    btc::coin::note_relay_delivery(mempool, asked->key, no_witness, std::nullopt);
+    ASSERT_TRUE(mempool.add_tx(no_witness, &view));   // stored first
+    EXPECT_FALSE(mempool.add_tx(full, &view));      // the alternate: the same txid
+    EXPECT_FALSE(mempool.relay_quorum().eligible(txid));
+    EXPECT_TRUE(mempool.get_sorted_txs_with_fees(4'000'000).first.empty());
+    EXPECT_TRUE(mempool.get_sorted_txs(4'000'000).empty());
+    btc::coin::HeaderChain chain(btc::coin::BTCChainParams::regtest());
+    ASSERT_TRUE(chain.init());
+    const auto wd = btc::coin::TemplateBuilder::build_template(chain, mempool);
+    ASSERT_TRUE(wd.has_value());
+    EXPECT_TRUE(wd->m_data.at("transactions").empty());
 }
