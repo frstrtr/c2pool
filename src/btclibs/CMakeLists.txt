@@ -161,10 +161,12 @@ add_library(btclibs_script STATIC
         primitives/transaction.cpp
         script/interpreter.h
         script/interpreter.cpp
+        btclibs_script_assert_guard.cpp
         )
 target_compile_definitions(btclibs_script PRIVATE C2POOL_BTCLIBS_NO_ELLSWIFT C2POOL_BTCLIBS_NO_RECOVERY)
 # Assertions stay on, as Bitcoin Core builds this code (it refuses NDEBUG):
 # under NDEBUG its assert(false) on unreachable paths (EvalChecksig,
 # HandleMissingData) becomes falling off the end of a bool function.
+# btclibs_script_assert_guard.cpp is an #error if NDEBUG survives this flag.
 target_compile_options(btclibs_script PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 target_link_libraries(btclibs_script PUBLIC btclibs ${SECP256K1_LIBRARIES})
