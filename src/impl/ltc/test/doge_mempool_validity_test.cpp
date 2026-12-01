@@ -191,3 +191,70 @@ TEST(DogeMempool, PartialViewAdmitsUnpricedAsBefore)
     EXPECT_FALSE(pool.get_entry(txid_of(tx))->fee_known);
     EXPECT_EQ(pool.orphan_count(), 0u);
 }
+
+// Dogecoin has no segwit (dogecoind ContextualCheckBlock: unexpected-witness).
+// The DOGE pool refuses a tx with witness data from any peer
+// (unexpected_witness), and a selection never carries one: the other txs
+// still go in. Litecoin's pool takes witness data.
+TEST(DogeMempool, AWitnessTxNeverReachesADogeTemplate)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x91, 1), 0), b(hash_tag(0x91, 2), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    view.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+
+    auto plain = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x92);
+    auto witnessed = spend(b.txid, b.index, DOGE_SUBSIDY - 200000000, 0x93);
+    witnessed.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_TRUE(witnessed.HasWitness());
+
+    EXPECT_FALSE(pool.admit(plain, &view).has_value());
+    const auto r = pool.admit(witnessed, &view);
+    ASSERT_TRUE(r.has_value()) << "a DOGE tx with witness data was admitted";
+    EXPECT_STREQ(Mempool::reject_code_name(r->code), "unexpected_witness");
+
+    // Past admission anyway: the selection bars it, the plain tx still goes in.
+    pool.add_tx_unchecked(witnessed, &view);
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    ASSERT_EQ(t["transactions"].size(), 1u);
+    EXPECT_EQ(t["transactions"][0]["txid"].get<std::string>(), txid_of(plain).GetHex());
+
+    // Litecoin's pool: witness data is fine.
+    core::coin::UTXOViewCache lview(nullptr);
+    lview.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool ltc_pool(core::coin::LTC_LIMITS);
+    ltc_pool.set_utxo(&lview);
+    ltc_pool.set_tip_height(TIP);
+    EXPECT_FALSE(ltc_pool.admit(witnessed, &lview).has_value());
+}
+
+// The DOGE TemplateBuilder never packs a selection holding a tx with witness
+// data (here from a pool on Litecoin's rules, which takes it): the template
+// is coinbase only, its value the subsidy.
+TEST(DogeMempool, TheTemplateBuilderPacksNoSelectionHoldingWitnessData)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x99, 1), 0), b(hash_tag(0x99, 2), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    view.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::LTC_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    const auto plain = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x9a);
+    auto witnessed = spend(b.txid, b.index, DOGE_SUBSIDY - 200000000, 0x9b);
+    witnessed.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_FALSE(pool.admit(plain, &view).has_value());
+    ASSERT_FALSE(pool.admit(witnessed, &view).has_value());
+    ASSERT_EQ(pool.get_sorted_txs_with_fees(WEIGHT).first.size(), 2u) << "the selection holds both";
+
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    EXPECT_EQ(t["transactions"].size(), 0u) << "a selection holding witness data was packed";
+    EXPECT_EQ(t["coinbasevalue"].get<int64_t>(), tip.subsidy());
+}

@@ -232,6 +232,17 @@ public:
             ? pool.get_sorted_txs_with_fees(max_weight, &seed)
             : std::pair<std::vector<ltc::coin::Mempool::SelectedTx>, uint64_t>{};
 
+        // Dogecoin has no segwit (dogecoind ContextualCheckBlock:
+        // unexpected-witness). The pool refuses and bars a tx with witness
+        // data; a selection holding one is not packed at all (coinbase only):
+        // neither a parent nor its fee is left half in the block.
+        if (std::any_of(selected_txs.begin(), selected_txs.end(),
+                        [](const ltc::coin::Mempool::SelectedTx& t) { return t.tx.HasWitness(); })) {
+            LOG_ERROR << "[EMB-DOGE] template selection held a tx with witness data: coinbase only";
+            selected_txs.clear();
+            total_fees = 0;
+        }
+
         // coinbasevalue = block reward + included transaction fees
         uint64_t coinbasevalue = subsidy + total_fees;
 

@@ -307,16 +307,30 @@ public:
         return core::coin::sigops::LTC_SIGOP_RULES;
     }
 
+    /// Whether these limits are Dogecoin's (DOGE_LIMITS); any other are
+    /// Litecoin's.
+    static bool is_dogecoin(const core::coin::ChainLimits& l) {
+        const auto& d = core::coin::DOGE_LIMITS;
+        return l.max_money == d.max_money && l.coinbase_maturity == d.coinbase_maturity
+            && l.pegout_maturity == d.pegout_maturity;
+    }
+
     /// Whether the chain these limits are enforces BIP68. Litecoin: yes
     /// (CSV active since 1,201,536 on mainnet, 6,048 on testnet; litecoind's
     /// mempool applies it at every height, STANDARD_LOCKTIME_VERIFY_FLAGS).
-    /// Dogecoin: no (its CSV deployment never activated: the BIP9 condition
-    /// needs block versions with top bits 001, and Dogecoin Core mines
-    /// version 4 with the AuxPoW chain id).
+    /// Dogecoin: no (its CSV deployment failed: BIP9 bit 0, May 2016 to May
+    /// 2017, status "failed" since 1,703,520; the condition needs block
+    /// versions with top bits 001, and Dogecoin Core mines version 4 with
+    /// the AuxPoW chain id).
     static bool bip68_for(const core::coin::ChainLimits& l) {
-        const auto& d = core::coin::DOGE_LIMITS;
-        return !(l.max_money == d.max_money && l.coinbase_maturity == d.coinbase_maturity
-                 && l.pegout_maturity == d.pegout_maturity);
+        return !is_dogecoin(l);
+    }
+
+    /// Whether the chain these limits are accepts witness data in a block.
+    /// Litecoin: yes. Dogecoin: no (no segwit; ContextualCheckBlock:
+    /// unexpected-witness).
+    static bool witness_for(const core::coin::ChainLimits& l) {
+        return !is_dogecoin(l);
     }
 
     explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
@@ -326,6 +340,7 @@ public:
         : m_limits(limits)
         , m_sigop_rules(sigop_rules.value_or(sigop_rules_for(limits)))
         , m_bip68(bip68_for(limits))
+        , m_witness(witness_for(limits))
         , m_max_bytes(max_bytes)
         , m_expiry_sec(expiry_sec)
     {}
@@ -406,6 +421,7 @@ public:
             non_final,               // not final in the next block (CheckFinalTx)
             hogaddr_spend,           // spends a HogAddr (a HogEx output 0), which only the next HogEx spends
             non_bip68_final,         // its relative lock-times are not satisfied in the next block (CheckSequenceLocks)
+            unexpected_witness,      // witness data on a chain without segwit (Dogecoin; ContextualCheckBlock: unexpected-witness)
             count
         };
         Code     code{malformed};
@@ -431,6 +447,7 @@ public:
             case Reject::missing_inputs:         return "missing_inputs";
             case Reject::non_final:              return "non_final";
             case Reject::hogaddr_spend:          return "hogaddr_spend";
+            case Reject::unexpected_witness:     return "unexpected_witness";
             case Reject::non_bip68_final:        return "non_bip68_final";
             case Reject::count:                  break;
         }
@@ -508,6 +525,8 @@ private:
         }
         if (tx.m_hogEx)
             return refuse(Reject::hogex);
+        if (!m_witness && tx.HasWitness())
+            return refuse(Reject::unexpected_witness);
 
         bool pegin_output = false;
         for (const auto& out : tx.vout)
@@ -1159,7 +1178,7 @@ public:
         // however it reached the pool. Counted per template; expected 0.
         std::set<uint256> barred;
         for (const auto& [txid, entry] : m_pool)
-            if (!block_can_carry(entry.tx))
+            if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
                 barred.insert(txid);
         if (!barred.empty()) {
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);
@@ -1990,6 +2009,7 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     core::coin::sigops::SigopRules m_sigop_rules;  // the block sigop limit and what counts towards it
     bool m_bip68;                                  // BIP68 checked at admission and selection (bip68_for)
+    bool m_witness;                                // the chain accepts witness data (witness_for)
     core::coin::TxAnnounceQuorum m_relay_quorum;   // relay eligibility (enable_relay_quorum)
     std::atomic<bool> m_relay_quorum_on{false};
     std::atomic<uint32_t> m_tip_height{0};  // current chain tip (maturity); set from the io_context and the DOGE full set's thread
