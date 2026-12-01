@@ -49,6 +49,7 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
+#include <core/coin/check_transaction.hpp>
 #include <core/coin/sigop_cost.hpp>
 #include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/utxo_view_cache.hpp>
@@ -438,6 +439,16 @@ public:
             hogaddr_spend,           // spends a HogAddr (a HogEx output 0), which only the next HogEx spends
             non_bip68_final,         // its relative lock-times are not satisfied in the next block (CheckSequenceLocks)
             unexpected_witness,      // witness data on a chain without segwit (Dogecoin; ContextualCheckBlock: unexpected-witness)
+            // Core CheckTransaction (check_transaction) and the mempool
+            // coinbase rule; vin_empty and vout_empty above are its first two.
+            oversize,                // bad-txns-oversize: its size without witness above MAX_TX_BASE_SIZE
+            vout_negative,           // bad-txns-vout-negative
+            vout_toolarge,           // bad-txns-vout-toolarge: an output above MAX_MONEY
+            txouttotal_toolarge,     // bad-txns-txouttotal-toolarge: the outputs' sum above MAX_MONEY
+            inputs_duplicate,        // bad-txns-inputs-duplicate: an outpoint spent twice within the tx
+            cb_length,               // bad-cb-length
+            prevout_null,            // bad-txns-prevout-null
+            coinbase,                // a coinbase, never a mempool tx
             count
         };
         Code     code{malformed};
@@ -446,6 +457,26 @@ public:
         int64_t  mweb_fee{0};        // kernel fees of the MWEB part
         size_t   n_pegins{0};
     };
+
+    /// The bound on a tx's size without witness (or MWEB) data: Litecoin
+    /// Core MAX_BLOCK_WEIGHT / 4 (4,000,000 / 4), Dogecoin Core 1.14
+    /// MAX_BLOCK_BASE_SIZE: 1,000,000 bytes on both.
+    static constexpr uint64_t MAX_TX_BASE_SIZE = 1'000'000;
+
+    /// The Reject code of a core::coin::check_transaction reason.
+    static Reject::Code check_transaction_code(const std::string& why) {
+        if (why == "bad-txns-vin-empty")           return Reject::vin_empty;
+        if (why == "bad-txns-vout-empty")          return Reject::vout_empty;
+        if (why == "bad-txns-oversize")            return Reject::oversize;
+        if (why == "bad-txns-vout-negative")       return Reject::vout_negative;
+        if (why == "bad-txns-vout-toolarge")       return Reject::vout_toolarge;
+        if (why == "bad-txns-txouttotal-toolarge") return Reject::txouttotal_toolarge;
+        if (why == "bad-txns-inputs-duplicate")    return Reject::inputs_duplicate;
+        if (why == "bad-cb-length")                return Reject::cb_length;
+        if (why == "bad-txns-prevout-null")        return Reject::prevout_null;
+        if (why == "coinbase")                     return Reject::coinbase;
+        return Reject::malformed;
+    }
 
     static const char* reject_code_name(Reject::Code c) {
         switch (c) {
@@ -464,6 +495,14 @@ public:
             case Reject::non_final:              return "non_final";
             case Reject::hogaddr_spend:          return "hogaddr_spend";
             case Reject::unexpected_witness:     return "unexpected_witness";
+            case Reject::oversize:               return "oversize";
+            case Reject::vout_negative:          return "vout_negative";
+            case Reject::vout_toolarge:          return "vout_toolarge";
+            case Reject::txouttotal_toolarge:    return "txouttotal_toolarge";
+            case Reject::inputs_duplicate:       return "inputs_duplicate";
+            case Reject::cb_length:              return "cb_length";
+            case Reject::prevout_null:           return "prevout_null";
+            case Reject::coinbase:               return "coinbase";
             case Reject::non_bip68_final:        return "non_bip68_final";
             case Reject::count:                  break;
         }
@@ -538,11 +577,16 @@ private:
             return r;
         };
 
-        if (!tx.IsMWEBOnly()) {
-            if (tx.vin.empty())
-                return refuse(Reject::vin_empty);
-            if (tx.vout.empty())
-                return refuse(Reject::vout_empty);
+        // Core CheckTransaction first (Litecoin Core consensus/tx_check.cpp,
+        // Dogecoin Core 1.14 validation.cpp), then the mempool coinbase rule;
+        // an MWEB-only tx has no canonical inputs or outputs.
+        {
+            std::string why;
+            if (!core::coin::check_transaction(
+                    tx, m_limits, MAX_TX_BASE_SIZE,
+                    [](const MutableTransaction& t) { return pack(TX_NO_WITNESS(t)).size(); }, why,
+                    tx.IsMWEBOnly()))
+                return refuse(check_transaction_code(why));
         }
         if (tx.m_hogEx)
             return refuse(Reject::hogex);
@@ -1222,11 +1266,14 @@ public:
         const uint32_t spend_height = (final_at && final_at->height != 0) ? final_at->height
                                     : (m_tip_height > 0 ? m_tip_height + 1 : 0);
 
-        // Belt under admit(): a tx no block can carry never joins a template,
-        // however it reached the pool. Counted per template; expected 0.
+        // Belt under admit(): a tx no block can carry (an MWEB part, witness
+        // data on a chain without segwit, an outpoint spent twice within it)
+        // never joins a template, however it reached the pool. Counted per
+        // template; expected 0.
         std::set<uint256> barred;
         for (const auto& [txid, entry] : m_pool)
-            if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
+            if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness())
+                || core::coin::has_duplicate_inputs(entry.tx))
                 barred.insert(txid);
         if (!barred.empty()) {
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);

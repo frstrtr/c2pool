@@ -331,6 +331,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # as protected only once handshaked (version, then verack). Same folding
     # rule.
     #
+    # mempool_check_transaction_test.cpp: Core CheckTransaction at LTC and
+    # DOGE admission (core::coin::check_transaction): a tx spending one
+    # outpoint twice is refused and, placed in the pool anyway, never
+    # selected; each chain's MAX_MONEY at its boundary. Same folding rule.
+    #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
     # admission refuses non_final at the tip's height + 1 / MTP, the
@@ -559,6 +564,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_utxo_full_rerun_test.cpp
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp
+        mempool_check_transaction_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp

@@ -140,6 +140,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the daemon but still reaches the merged-mining check; a template failing
     # the shape check is refused at ingress with HOLD semantics. Same
     # fold-into-core_test reasoning as every TU here (ltc_coin already linked).
+    # check_transaction_test.cpp: core::coin::check_transaction, Core's
+    # CheckTransaction rules in Core's order and names, and each chain's
+    # MAX_MONEY at its boundary. Same fold-into-core_test reasoning.
     # tx_announce_quorum_test.cpp: core::coin::TxAnnounceQuorum, which relayed
     # txids a template may carry by who announced them (the protected peer
     # alone, or peers in 2 distinct netgroups: IPv4 /16, IPv6 /32), bounded
@@ -385,6 +388,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         template_txs_check_test.cpp
         tx_advertiser_test.cpp
         tx_announce_quorum_test.cpp
+        check_transaction_test.cpp
         utxo_set_hash_test.cpp
         utxo_stats_test.cpp
         utxo_snapshot_test.cpp
