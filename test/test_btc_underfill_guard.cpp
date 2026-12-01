@@ -463,7 +463,8 @@ TEST(BtcTemplateTime, ShareTimestampIsWallClockWhileHeaderTimeIsClamped) {
     ws.set_ref_hash_fn([&seen](const uint256&, const std::vector<unsigned char>&,
                                const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t timestamp,
                                bool, const std::vector<uint256>&, const uint256&,
-                               const std::vector<unsigned char>&) {
+                               const std::vector<unsigned char>&,
+                               const btc::stratum::BTCWorkSource::MergedScripts&) {
         seen = timestamp;
         core::stratum::RefHashResult r;
         r.ref_hash.SetHex("0101010101010101010101010101010101010101010101010101010101010101");
