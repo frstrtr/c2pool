@@ -315,8 +315,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # merged and block checks share one hash, and the blocks submitted are
     # the same with and without it (MiningInterface::header_scrypt_count).
     # Same fold-into-core_test reasoning as every TU here.
+    # address_encoder_test.cpp: a registered display encoder that returns ""
+    # leaves every built-in address form byte-identical (BTC / LTC). Same
+    # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
+        address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
         stratum_empty_login_refusal_test.cpp
         stratum_duplicate_submit_test.cpp

@@ -74,7 +74,36 @@ struct MultiShieldV4Params {
     int64_t  max_actual_timespan     = 870;  // nMaxActualTimespanV4 = 750*116/100
     int      local_target_adjustment = 4;    // nLocalTargetAdjustment
     u256     pow_limit               = multishield_pow_limit();
+    // InitialDifficulty(params, algo) (pow.cpp): consensus.initialTarget[algo]
+    // when set -- mainnet ODO: ~uint256(0) >> 40, compact 0x1c00ffff
+    // (kernel/chainparams.cpp) -- else PowLimit (0x1e0fffff).
+    uint32_t odo_initial_bits        = 0x1c00ffffu;
+    // Whether "no block of the algo in the window" means the chain has none,
+    // so Core's InitialDifficulty: absent_known for the algos of every era
+    // (the window holds the chain from genesis), odo_absent_known for ODO
+    // (the window reaches back to the Odo activation). Otherwise the algo's
+    // last block sits below the window and Core's V4 eases from it, 4% a
+    // block, up to PowLimit: PowLimit once the window is at least
+    // kMultiShieldEasedDepth deep, else none (unknown here).
+    bool     absent_known            = true;
+    bool     odo_absent_known        = true;
 };
+
+// A window depth from which an algo absent from it has Core's V4 next target
+// at PowLimit: the target is eased x104/100 once per block of the absence
+// (pow.cpp nAdjustments < 0, capped at PowLimit). That grows a target b only
+// while floor(1.04 b) > b, b >= 25; from any prev-algo target of at least
+// 28 (after the global x690..870/750 factor) PowLimit (2^236) is reached
+// within 4,103 blocks (mainnet's hardest, about 2^194: 742). Core-equal
+// for such targets, i.e. every real one.
+inline constexpr std::size_t kMultiShieldEasedDepth = 8192;
+
+// DigiByte Core InitialDifficulty(params, algo) (pow.cpp): the next bits
+// GetNextWorkRequiredV4 returns when the chain holds no block of `algo`.
+inline uint32_t multishield_initial_bits(const MultiShieldV4Params& params, DgbAlgo algo)
+{
+    return algo == DgbAlgo::ODO ? params.odo_initial_bits : target_to_compact(params.pow_limit);
+}
 
 // Nearest-first view of one header the V4 walk reads. k==0 is the tip (the block
 // the next template builds ON); k grows toward older ancestors.
@@ -134,8 +163,22 @@ multishield_v4_next_bits(const MsAccessor& at, std::size_t depth,
     for (std::size_t k = 0; k < depth; ++k) {
         if (dgb_block_algo(at(k).n_version) == algo) { prev_k = k; break; }
     }
-    if (!prev_k)
-        return std::nullopt;   // no same-algo ancestor in the window.
+    // No block of `algo` in the full window: InitialDifficulty, as Core's
+    // GetNextWorkRequiredV4 returns when GetLastBlockIndexForAlgoFast finds
+    // none (pow.cpp: `if (pindexPrevAlgo == nullptr ...) return
+    // InitialDifficulty(params, algo)`); e.g. the first ODO block after the
+    // Odo activation. Core searches the whole chain, this the retained
+    // window: when the window does not hold the algo's whole history, its
+    // last block may sit below it, and Core's V4 eases from that block --
+    // PowLimit once the window is kMultiShieldEasedDepth deep, else unknown.
+    if (!prev_k) {
+        const bool known = algo == DgbAlgo::ODO ? params.odo_absent_known : params.absent_known;
+        if (known)
+            return multishield_initial_bits(params, algo);
+        if (depth >= kMultiShieldEasedDepth)
+            return target_to_compact(params.pow_limit);
+        return std::nullopt;
+    }
 
     // nActualTimespan = MTP(tip) - MTP(pindexFirst); damped: TS + (n - TS)/4.
     // C++ integer division truncates toward zero -- the exact behaviour Core

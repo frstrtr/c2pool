@@ -181,7 +181,11 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
     std::vector<bip110::coin::AssembledTx> sel_txs;
     uint64_t fee_total = 0;
     {
-        const bool ready = serve_txs_ && mempool_
+        // The sharechain job (pplns_fn_ set) is coinbase-only: a share's
+        // generation transaction carries no fees (generate_share_transaction),
+        // so a tx-bearing coinbase could not verify. Serve it without txs
+        // rather than refuse the job below.
+        const bool ready = serve_txs_ && mempool_ && !pplns_fn_
                          && (!utxo_ready_fn_ || utxo_ready_fn_());
         if (ready) {
             // Coinbase reserve: leaves room for the coinbase tx itself (script +

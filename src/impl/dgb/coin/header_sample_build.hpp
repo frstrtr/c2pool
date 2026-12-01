@@ -24,14 +24,13 @@
 //                   big-endian explorer/GBT hash. This is what lights up
 //                   HeaderChain::tip_hash() -> previousblockhash in the work
 //                   template (previously always nullopt: "0 == not populated").
-//   * pow_hash   <- scrypt(80-byte header) for Scrypt-algo headers, else 0.
-//                   This is the field validate_and_append's PoW-satisfaction
-//                   gate (pow_hash <= target) consumes, and that gate runs only
-//                   on the VALIDATE_SCRYPT disposition -- so non-Scrypt
-//                   continuity headers leave it 0 (their gate never reads it).
+//   * pow_hash   <- the header's PoW digest for its algo: scrypt(80-byte
+//                   header) for Scrypt, dgb_pow's GetPoWAlgoHash for the
+//                   others; the maximum (meets no target) when none is
+//                   computed. This is the field validate_and_append's
+//                   PoW-satisfaction gate (pow_hash <= target) consumes.
 //                   Stored little-endian via from_le_bytes, the SAME u256
-//                   convention as target, so the two compare directly. (Lands
-//                   the scrypt(header) fill deferred from the #227 skeleton.)
+//                   convention as target, so the two compare directly.
 //
 // btclibs-bearing: includes core/pow.hpp's Hash (sha256d) and core/pack.hpp, so
 // this header is for the FULL build + a btclibs-linking test TU, NOT the
@@ -48,6 +47,7 @@
 
 #include <impl/dgb/coin/block.hpp>          // dgb::coin::BlockHeaderType
 #include <impl/dgb/coin/dgb_block_algo.hpp> // dgb::coin::is_scrypt_header
+#include <impl/dgb/crypto/dgb_pow.hpp>      // the other algos' PoW digests
 #include <impl/dgb/coin/header_chain.hpp>   // c2pool::dgb::HeaderSample, u256
 
 namespace c2pool::dgb {
@@ -76,9 +76,14 @@ inline u256 compact_to_target(uint32_t bits)
 
 // Build the ingestable HeaderSample from a parsed block header. Pure function
 // of the header bytes -- no chain state, no daemon. See file header for the
-// per-field rationale; pow_hash is intentionally left 0 (scrypt digest lands
-// at the daemon-port boundary).
-inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h)
+// per-field rationale.
+// `odo_interval`: the network's nOdoShapechangeInterval (the Odo PoW key).
+// `algo_digest`: whether a non-Scrypt header's PoW digest is computed (the
+// ingest skips it where the chain cannot validate it, below the all-algos
+// rules); without it, the maximum, which meets no target.
+inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h,
+                                       uint32_t odo_interval = ::dgb::coin::kOdoShapechangeMainnet,
+                                       bool algo_digest = true)
 {
     HeaderSample s;
     s.n_version = static_cast<int32_t>(h.m_version);
@@ -106,20 +111,27 @@ inline HeaderSample make_header_sample(const ::dgb::coin::BlockHeaderType& h)
     s.block_hash = u256::from_le_bytes(
         reinterpret_cast<const unsigned char*>(id.begin()));
 
-    // pow_hash = scrypt(header) for Scrypt-algo headers ONLY. The satisfaction
-    // gate (pow_hash <= target) runs solely on the VALIDATE_SCRYPT disposition;
-    // non-Scrypt continuity (and reject-disposition) headers leave pow_hash == 0
-    // -- their gate never reads it, and scrypt over a non-Scrypt header would be
-    // a meaningless cycle. from_le_bytes gives the SAME u256 shape as target so
-    // the gate compares them directly.
+    // pow_hash: the header's PoW digest for its algo, read by the chain's
+    // CheckProofOfWork (pow_hash <= target). Scrypt: scrypt(header); from_le_bytes
+    // gives the SAME u256 shape as target so the gate compares them directly.
+    // The other algos (SHA256D, Groestl, Skein, Qubit, Odo): DigiByte Core's
+    // GetPoWAlgoHash (dgb_pow), checked when the chain validates all algos
+    // (HeaderPolicy::all_algos). Fail-closed: the maximum, which meets no
+    // target, for an unknown algo, a skipped digest or a serialisation not 80
+    // bytes long.
+    for (auto& l : s.pow_hash.limb)
+        l = ~uint64_t(0);
+    if (header_span.size() != 80)
+        return s;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(header_span.data());
     if (::dgb::coin::is_scrypt_header(s.n_version)) {
-        uint256 ph = core::pow::scrypt(std::span<const unsigned char>(
-            reinterpret_cast<const unsigned char*>(header_span.data()),
-            header_span.size()));
+        uint256 ph = core::pow::scrypt(std::span<const unsigned char>(bytes, 80));
         s.pow_hash = u256::from_le_bytes(
             reinterpret_cast<const unsigned char*>(ph.begin()));
-    } else {
-        s.pow_hash = 0;
+    } else if (algo_digest) {
+        const auto d = ::dgb::coin::algo_pow_hash(bytes, ::dgb::coin::dgb_block_algo(s.n_version), odo_interval);
+        if (d)
+            s.pow_hash = u256::from_le_bytes(d->data());
     }
     return s;
 }

@@ -528,6 +528,10 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
 # into this EXISTING allowlisted target rather than a new add_executable -- a new
 # one would silently report "Not Run" (see merged PR #868).
+# Also (17) the work a miner gets on an EMPTY share chain with mempool serving
+# on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
+# PPLNS producer; with a priced tx the sharechain job is mineable and
+# coinbase-only.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
 # job's coinbase ref committed.
@@ -555,6 +559,7 @@ target_link_libraries(bip110_m3_serving_kat
     Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
+
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
@@ -812,6 +817,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(coin_peer_dns_offthread_${mode} PROPERTIES TIMEOUT 600)
     endforeach()
 endif()
+
+# ── KAT: LTC/DOGE coin-daemon net identity incl. --regtest (G3a node-in-the-loop) ──
+# ltc_doge_chain_net.hpp is pure policy (standard library only) -> links nothing.
+add_executable(ltc_doge_regtest_net_kat ltc_doge_regtest_net_kat.cpp)
+target_include_directories(ltc_doge_regtest_net_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME ltc_doge_regtest_net_kat COMMAND ltc_doge_regtest_net_kat)
 
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant

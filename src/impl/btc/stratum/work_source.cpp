@@ -300,7 +300,8 @@ nlohmann::json BTCWorkSource::get_current_work_template() const
     auto wd = cached_template();
     if (!wd) return nlohmann::json::object();
     nlohmann::json data = wd->m_data;
-    data["curtime"] = static_cast<int64_t>(std::time(nullptr));
+    data["curtime"] = static_cast<int64_t>(btc::coin::restamp_curtime(
+        data, static_cast<uint32_t>(std::time(nullptr))));
     return data;
 }
 
@@ -455,7 +456,14 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     uint32_t block_bits = 0;
     if (auto it = wd->m_data.find("bits"); it != wd->m_data.end() && it->is_string())
         block_bits = parse_be_hex_u32(it->get<std::string>());
-    const uint32_t curtime = static_cast<uint32_t>(std::time(nullptr));
+    // The share's timestamp is wall clock (p2pool work.py: the share's
+    // desired_timestamp is time.time()), which the ref lambda clips to the
+    // previous share's + 1. Only the block header's time -- the job's ntime,
+    // get_current_work_template's curtime -- is clamped to MTP + 1. Stamping
+    // the share with that clamped time gives it m_timestamp > now + 600
+    // whenever the chain's MTP runs that far ahead, and every peer (and our
+    // own share_check) rejects such a share.
+    const uint32_t share_timestamp = static_cast<uint32_t>(std::time(nullptr));
 
     // Detect segwit activation. GBT exposes this in two redundant ways:
     // a "rules" array containing "!segwit" or "segwit", or the presence of
@@ -751,7 +759,7 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
             // named aux addresses.
             const MergedScripts job_merged = eff_script == payout_script ? merged_addrs : MergedScripts{};
             rh_result = ref_hash_fn(prev_share_hash, scriptsig, eff_script,
-                                    coinbasevalue, block_bits, curtime,
+                                    coinbasevalue, block_bits, share_timestamp,
                                     segwit_active, frozen_branches_u256,
                                     witness_root_uint, mci_blob, job_merged);
             if (rh_result.bits != 0) {
@@ -893,7 +901,7 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     snap.frozen_ref.max_bits        = rh_result.max_bits ? rh_result.max_bits
                                                           : share_max_bits_.load();
     snap.frozen_ref.timestamp       = rh_result.timestamp ? rh_result.timestamp
-                                                           : curtime;
+                                                           : share_timestamp;
     snap.frozen_ref.absheight       = rh_result.absheight;
     snap.frozen_ref.abswork         = rh_result.abswork;
     snap.frozen_ref.far_share_hash  = rh_result.far_share_hash;
