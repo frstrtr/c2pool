@@ -2391,7 +2391,7 @@ void NodeImpl::clean_tracker()
     // segment's tail (keyed by its segment id) is not trimmed.
     {
         const auto dropped = bch::drop_tails(m_tracker, m_supersede_hint, CL);
-        if (dropped.total_dropped > 0)
+        if (dropped.total_dropped > 0 || dropped.exempted > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << dropped.total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
                      << " heads=" << m_tracker.chain.get_heads().size()
