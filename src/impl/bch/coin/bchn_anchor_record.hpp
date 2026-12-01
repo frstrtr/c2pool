@@ -34,7 +34,10 @@ struct BchnAnchorRecord {
         "b1d174425bd0478fed3b07d16f0c262fdc32ca95f36ec565874ceaf10115edf6";
     static constexpr uint32_t         time            = 1781698703u;
     static constexpr uint32_t         mediantime      = 1781697829u;
-    static constexpr uint32_t         bits            = 18025987u;   // nBits (0x???)
+    // nBits of block 955700. The capture's "bits" field is the hex string
+    // "18025987"; it was once written here as the decimal 18025987u
+    // (0x01130e03), which is not the block's target.
+    static constexpr uint32_t         bits            = 0x18025987u;
     static constexpr uint32_t         version         = 0x200ce000u;
 
     // Recorded ABLA control state @ 955700. blocksize is the captured block's
