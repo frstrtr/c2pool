@@ -685,8 +685,8 @@ protected:
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
 
     // Download requests abandoned because the tracker was busy when their
-    // stops were built (download_shares); the next think() asks again.
-    uint64_t m_stops_lock_busy = 0;
+    // stops were built (download_shares).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
 
     // The head advertised_best_share() last read under the tracker lock; what
     // it advertises while the tracker is busy.

@@ -1281,7 +1281,12 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // (#1562): get_heads() is the live heads container, which clean_tracker()
     // erases from on the compute thread. Never a blocking lock on the IO
     // thread: when think() holds the tracker the request is abandoned, not sent
-    // with no stops (an unbounded reply), and the next think() asks again.
+    // with no stops (an unbounded reply). think()'s own IO phase runs with the
+    // compute thread idle, so the abandon happens on the calls from
+    // handle_version (the peer's best share) and from the reply walk (a
+    // batch's oldest parent). A parent abandoned on the reply walk is asked for
+    // again when think() next puts it in the desired set; a handshake best
+    // share is learned again only from the peer's next relay.
     std::vector<uint256> stops;
     {
         auto guard = read_tracker();
@@ -1359,8 +1364,9 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             uint256 oldest_parent;
             reply.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
 
-            // Read under the tracker guard; busy: left to the next think()'s
-            // desired set, which asks for it again.
+            // Read under the tracker guard; busy: the walk stops here and
+            // the parent is asked for when think() next puts it in the
+            // desired set.
             bool parent_unknown = false;
             if (!oldest_parent.IsNull())
                 if (auto guard = read_tracker())

@@ -10,10 +10,14 @@
 //   (1) processing_shares_phase2 adds a batch under the lock it took: the
 //       other thread, whenever it holds the lock, sees none of the batch or
 //       all of it, never part of it;
-//   (2) download_shares builds no stops while the tracker is held: the
-//       request is abandoned (and counted), none is sent;
+//   (2) download_shares builds its stops and sends the request while the
+//       tracker is free; while it is held it builds none: the request is
+//       abandoned (and counted), none is sent;
 //   (3) advertised_best_share reads no head off a held tracker: it advertises
-//       the head it last read under the lock.
+//       the head it last read under the lock;
+//   (4) the reply walk (a downloaded batch's oldest parent) reads the chain
+//       only under the guard: free, it asks for the unknown parent; held, it
+//       stops there, with no download attempted.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -26,6 +30,7 @@
 #include <boost/asio.hpp>
 #include <boost/log/core.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -71,8 +76,19 @@ struct TestNode : public dgb::NodeImpl
     {
         m_chain = &m_tracker.chain;
         m_think_running.store(true);
+        // Phase 2 of a downloaded batch is posted here and never runs.
+        m_context = &idle_context();
         m_share_getter.m_context = &idle_context();
+        m_share_getter.m_req = [this](uint256, peer_ptr, std::vector<uint256> hashes, uint64_t,
+                                      std::vector<uint256> stops) {
+            sent_hashes.push_back(hashes);
+            sent_stops.push_back(stops);
+        };
     }
+
+    // What each request the share getter was given asked for, in order.
+    std::vector<std::vector<uint256>> sent_hashes;
+    std::vector<std::vector<uint256>> sent_stops;
 
     void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
 
@@ -85,6 +101,7 @@ struct TestNode : public dgb::NodeImpl
     using dgb::NodeImpl::m_downloading_shares;
     using dgb::NodeImpl::m_pending_share_reqs;
     using dgb::NodeImpl::m_stops_lock_busy;
+    using dgb::NodeImpl::m_share_getter;
 };
 
 dgb::PaddingBugfixShare* mk(const uint256& hash, const uint256& prev, uint32_t height)
@@ -235,9 +252,10 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
                            << N << " shares added (" << partial << " of " << seen.size() << " holds)";
 }
 
-// (2) While another thread holds the tracker, download_shares builds no stops
-// off it: the request is abandoned and counted, and none is sent.
-TEST(DgbIngestLockDiscipline, ADownloadIsAbandonedWhileTheTrackerIsHeld)
+// (2) With the tracker free, download_shares builds its stops and sends the
+// request; while another thread holds the tracker it builds no stops off it:
+// the request is abandoned and counted, and none is sent.
+TEST(DgbIngestLockDiscipline, ADownloadIsSentWhenFreeAndAbandonedWhileTheTrackerIsHeld)
 {
     QuietLog quiet;
     SocketPeer sp;   // outlives the node: its socket lives on sp's io_context
@@ -245,15 +263,29 @@ TEST(DgbIngestLockDiscipline, ADownloadIsAbandonedWhileTheTrackerIsHeld)
     node.m_tracker.add(var(mk(H(1), uint256(), 1)));
     node.m_tracker.add(var(mk(H(2), H(1), 2)));
     node.m_peers[1] = sp.peer;
-    const uint256 want = H(0xabc);
+
+    // Free: the stops are built (the head H(2) among them) and the request is sent.
+    const uint256 free_want = H(0xabc);
+    node.download_shares(sp.peer, free_want);
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "no request with the tracker free";
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{free_want});
+    EXPECT_NE(std::find(node.sent_stops[0].begin(), node.sent_stops[0].end(), H(2)), node.sent_stops[0].end())
+        << "the stops do not hold the chain's head";
+    EXPECT_EQ(node.m_pending_share_reqs.size(), 1u);
+    EXPECT_EQ(node.m_downloading_shares.count(free_want), 1u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+
+    // Held: abandoned and counted, nothing sent.
+    const uint256 want = H(0xabd);
     {
         Holder hold(node);
         node.download_shares(sp.peer, want);
         hold.release();
     }
-    EXPECT_TRUE(node.m_pending_share_reqs.empty()) << "a request was sent with stops read off a held tracker";
+    EXPECT_EQ(node.sent_hashes.size(), 1u) << "a request was sent with stops read off a held tracker";
+    EXPECT_EQ(node.m_pending_share_reqs.size(), 1u);
     EXPECT_EQ(node.m_downloading_shares.count(want), 0u) << "the abandoned request still marks the share as being fetched";
-    EXPECT_EQ(node.m_stops_lock_busy, 1u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 1u);
     node.m_peers.clear();
 }
 
@@ -274,4 +306,54 @@ TEST(DgbIngestLockDiscipline, TheAdvertisedHeadIsNotReadOffAHeldTracker)
         hold.release();
     }
     EXPECT_EQ(node.advertised_best_share(), H(4));
+}
+
+// (4) The reply walk: a downloaded batch whose oldest share's parent is not in
+// the chain. With the tracker free the walk asks for that parent; while
+// another thread holds the tracker the walk stops, with no download attempted
+// (nothing sent, nothing abandoned).
+TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node: its socket lives on sp's io_context
+    TestNode node;
+    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
+    node.m_tracker.add(var(mk(H(2), H(1), 2)));
+    node.m_peers[1] = sp.peer;
+
+    auto reply_for = [](const uint256& hash, const uint256& prev) {
+        dgb::ShareReplyData r;
+        r.m_items.push_back(var(mk(hash, prev, 10)));
+        return r;
+    };
+    auto only_req = [&]() {
+        EXPECT_EQ(node.m_pending_share_reqs.size(), 1u);
+        return node.m_pending_share_reqs.begin()->first;
+    };
+
+    // Free.
+    node.download_shares(sp.peer, H(0x10));
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    node.m_share_getter.got_response(only_req(), reply_for(H(0x10), H(0x0f)));
+    ASSERT_EQ(node.sent_hashes.size(), 2u) << "the walk did not ask for the unknown parent";
+    EXPECT_EQ(node.sent_hashes[1], std::vector<uint256>{H(0x0f)});
+    // Answer it with an empty reply (a timeout's), clearing the request.
+    node.m_share_getter.got_response(only_req(), dgb::ShareReplyData{});
+    EXPECT_TRUE(node.m_pending_share_reqs.empty());
+
+    // Held.
+    node.download_shares(sp.peer, H(0x20));
+    ASSERT_EQ(node.sent_hashes.size(), 3u);
+    const uint256 req = only_req();
+    const uint64_t busy_before = node.m_stops_lock_busy.load();
+    {
+        Holder hold(node);
+        node.m_share_getter.got_response(req, reply_for(H(0x20), H(0x1f)));
+        hold.release();
+    }
+    EXPECT_EQ(node.sent_hashes.size(), 3u) << "the walk asked for a parent read off a held tracker";
+    EXPECT_EQ(node.m_downloading_shares.count(H(0x1f)), 0u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), busy_before)
+        << "the walk read the chain off a held tracker and tried to download";
+    node.m_peers.clear();
 }
