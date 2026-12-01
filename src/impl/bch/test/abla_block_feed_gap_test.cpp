@@ -16,17 +16,24 @@
 // turns into a non-contiguous height. This test drives that path through the
 // REAL AblaBlockFeed::on_full_block: it resolves a height from the header index
 // that is non-contiguous with the tracker cursor and asserts the never-undercut
-// invariant holds, latches, and is recoverable only via reanchor().
+// invariant holds.
+//
+// Contract (cold-start catch-up): bodies arrive out of height order (several in
+// flight, tip bodies during the backfill), so the feed HOLDS a best-chain body
+// above cursor+1 until the heights below it are folded, instead of handing the
+// tracker a gap that would make it stale for good. The tracker's own gap rule
+// is unchanged (abla_floor_invariant_test, abla_catchup_kat_test).
 //
 // Setup: a block indexed at height H, but the tracker anchored at H-5, so the
-// feed resolves H and hands the tracker a GAP (H != cursor+1). Asserts:
-//   1. GAP -> tracker goes stale; cursor is NOT advanced on a non-contiguous
-//      block; budget_for_tip falls back to EXACTLY the 32 MB floor (never sub-,
-//      never raised on data we cannot fold) for every queried height.
-//   2. STALE LATCHES: re-feeding the same block while stale does not silently
-//      "recover" -- still stale, still floor, cursor still pinned.
-//   3. RECOVERY is reanchor()-only: a fresh known-good {height,State} clears the
-//      stale flag and restores a current, >= floor budget.
+// feed resolves H, which is not cursor+1. Asserts:
+//   1. HELD, NOT FOLDED: the tracker is not stale, the cursor is NOT advanced,
+//      the tracker is not current at H, and budget_for_tip is EXACTLY the 32 MB
+//      floor (never sub-, never raised on data we cannot fold) for every
+//      queried height.
+//   2. RE-FEEDING the same block holds it once: still pinned, still floor.
+//   3. A REANCHOR at H (a fresh known-good {height,State}) makes the tracker
+//      current at H with a >= floor budget; the held body is then folded
+//      already and dropped.
 //
 // Build-INERT / source-only (matches abla_block_feed_test): impl_bch stays
 // unregistered in CMake (bch = skip-green; don't race ci-steward). Verified
@@ -72,6 +79,8 @@ bch::coin::BlockType make_block(uint32_t nonce) {
 
 } // namespace
 
+int run_abla_catchup_kat_checks();   // abla_catchup_kat_test.cpp
+
 int main() {
     using bch::coin::AblaTracker;
     using bch::coin::AblaBlockFeed;
@@ -114,18 +123,18 @@ int main() {
     //    for every tip we could ask about (never sub-floor, never raised on data
     //    we cannot fold). This is the never-undercut invariant through the feed.
     feed.on_full_block(on_chain);
-    CHECK(tracker.is_stale());                       // gap detected
-    CHECK(!tracker.is_current(H));                   // did NOT fold at the gap height
-    CHECK(tracker.cursor_height() == H - GAP);       // cursor pinned, not advanced on a gap
+    CHECK(!tracker.is_stale());                      // held, not a gap
+    CHECK(feed.has_pending(H));
+    CHECK(!tracker.is_current(H));                   // did NOT fold at the held height
+    CHECK(tracker.cursor_height() == H - GAP);       // cursor pinned, not advanced
     CHECK(tracker.budget_for_tip(H)        == floor);
     CHECK(tracker.budget_for_tip(H - GAP)  == floor);
     CHECK(tracker.budget_for_tip(H + 1)    == floor);
 
-    // 2) STALE LATCHES: re-feeding the same block must not silently recover --
-    //    record_block_size() short-circuits while invalid, so the feed cannot
-    //    climb back off the floor on its own; only reanchor() may.
+    // 2) Re-feeding the same block holds it once; nothing folds.
     feed.on_full_block(on_chain);
-    CHECK(tracker.is_stale());
+    CHECK(!tracker.is_stale());
+    CHECK(feed.pending_count() == 1);
     CHECK(tracker.cursor_height() == H - GAP);
     CHECK(tracker.budget_for_tip(H) == floor);
 
@@ -137,6 +146,11 @@ int main() {
     CHECK(tracker.is_current(H));
     CHECK(tracker.cursor_height() == H);
     CHECK(tracker.budget_for_tip(H) >= floor);
+    feed.on_full_block(on_chain);                    // at the cursor now: dropped
+    CHECK(feed.pending_count() == 0);
+    CHECK(tracker.cursor_height() == H);
+
+    failures += run_abla_catchup_kat_checks();
 
     if (failures == 0) {
         std::cout << "abla_block_feed_gap_test: ALL PASS\n";
