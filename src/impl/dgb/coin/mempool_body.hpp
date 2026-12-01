@@ -2,10 +2,12 @@
 #pragma once
 // ---------------------------------------------------------------------------
 // A DGB job body from the embedded mempool: select_mempool_body takes a
-// snapshot of every pool entry (Mempool::snapshot_entries) and the UTXO view
-// at the tip, and returns a TemplateBody whose every transaction carries its
-// known fee and its exact sigop cost, the sum of those fees, and a named
-// reason for every entry left out.
+// snapshot of every pool entry (Mempool::snapshot_entries at
+// params.min_feerate_sat_per_kvb) and the UTXO view at the tip, and returns a
+// TemplateBody whose every transaction carries its known fee and its exact
+// sigop cost, the sum of those fees, and a named reason for every entry left
+// out. A stub of the snapshot is left out as "fee-unknown" (fee not known) or
+// "below-min-feerate" (priced).
 //
 // Per candidate, in this order (DigiByte Core BlockAssembler and ConnectBlock;
 // each rule a block must meet):
@@ -30,8 +32,11 @@
 //       (GetTransactionSigOpCost under DGB_SIGOP_RULES);
 //   (j) the running weight and sigop cost stay within `room` (block_room
 //       beside the real coinbase).
-// Order: feerate descending, parents first by fixed-point passes (a child
-// waits for its in-pool parent), as Mempool::get_sorted_txs_with_fees. No
+// Order: parents first. A candidate is ready once every candidate it spends
+// from is decided; of the ready candidates the highest feerate goes first,
+// txid ascending on a tie. Each candidate is checked against the body once
+// (MempoolBody::evaluations counts the checks); a candidate whose candidate
+// parent is left out is left out unchecked ("parent-not-selected"). No
 // ancestor-package (CPFP) scoring.
 // A final pass re-checks the chosen order: every input resolves (the view or
 // an earlier body tx), no outpoint twice, parents before children; the first
@@ -42,7 +47,7 @@
 // ---------------------------------------------------------------------------
 
 #include "job_tx_set.hpp"   // JobTx, TemplateBody, BlockRoom, make_job_tx, tx_weight
-#include "mempool.hpp"      // MempoolEntry
+#include "mempool.hpp"      // MempoolEntry, MempoolEntryStub, MempoolSnapshot
 #include "transaction.hpp"
 
 #include <core/coin/sigop_cost.hpp>
@@ -61,6 +66,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
 #include <utility>
@@ -257,7 +263,8 @@ struct MempoolBodyExclusion {
 struct MempoolBody {
     TemplateBody body;                            // block order; hex filled
     uint64_t total_fees = 0;                      // Σ JobTx.fee over body.txs
-    std::vector<MempoolBodyExclusion> excluded;   // every snapshot entry not in the body
+    std::vector<MempoolBodyExclusion> excluded;   // every snapshot entry and stub not in the body
+    uint64_t evaluations = 0;                     // candidates checked against the body, each at most once
 };
 
 /// The coin an outpoint holds in the view at the tip (value, scriptPubKey,
@@ -282,7 +289,7 @@ inline bool body_fees_all_known(const TemplateBody& body)
                        [](const JobTx& t) { return t.fee.has_value(); });
 }
 
-inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot,
+inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
                                        const MempoolCoinLookup& coin_of,
                                        const MempoolBodyParams& params)
 {
@@ -291,7 +298,8 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
     using OutKey = std::pair<uint256, uint32_t>;
 
     MempoolBody out;
-    const size_t n = snapshot.size();
+    const std::vector<MempoolEntry>& entries = snapshot.entries;
+    const size_t n = entries.size();
     const core::coin::ChainLimits& lim = core::coin::DGB_LIMITS;
     const LockTimeCutoff block{params.height, params.tip_mtp, {}};
 
@@ -301,13 +309,24 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
         return coin_of(op);
     };
     auto exclude = [&](size_t i, std::string reason) {
-        out.excluded.push_back({snapshot[i].txid, std::move(reason)});
+        out.excluded.push_back({entries[i].txid, std::move(reason)});
     };
 
-    // Every pool txid (priced or not) to its first snapshot index.
-    std::map<uint256, size_t> pool_index;
+    // Every pool txid (an entry or a stub) to its fee status, its output
+    // count and its first entry index (kStub: a stub).
+    constexpr size_t kStub = static_cast<size_t>(-1);
+    struct PoolTx {
+        bool   fee_known;
+        size_t n_vout;
+        size_t entry;
+    };
+    std::map<uint256, PoolTx> pool_index;
     for (size_t i = 0; i < n; ++i)
-        pool_index.emplace(snapshot[i].txid, i);
+        pool_index.emplace(entries[i].txid, PoolTx{entries[i].fee_known, entries[i].tx.vout.size(), i});
+    for (const MempoolEntryStub& s : snapshot.stubs) {
+        pool_index.emplace(s.txid, PoolTx{s.fee_known, s.n_vout, kStub});
+        out.excluded.push_back({s.txid, s.fee_known ? "below-min-feerate" : "fee-unknown"});
+    }
 
     enum class State : unsigned char { Excluded, Pending, Selected };
     std::vector<State> state(n, State::Excluded);
@@ -316,7 +335,7 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
 
     // (a)-(e): the checks that need no selection state.
     for (size_t i = 0; i < n; ++i) {
-        const MempoolEntry& e = snapshot[i];
+        const MempoolEntry& e = entries[i];
         if (!e.fee_known) { exclude(i, "fee-unknown"); continue; }
 
         // (b) CheckTransaction (consensus/tx_check.cpp).
@@ -342,7 +361,7 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
             }
         }
         if (!bad.empty()) { exclude(i, bad); continue; }
-        if (pool_index.at(e.txid) != i) { exclude(i, "duplicate-txid"); continue; }
+        if (pool_index.at(e.txid).entry != i) { exclude(i, "duplicate-txid"); continue; }
 
         // (c) BlockAssembler blockMinFeeRate: fee * 1000 / vsize >= min.
         const uint64_t vsize = (static_cast<uint64_t>(e.weight) + 3) / 4;
@@ -363,52 +382,75 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
     }
 
     // Feerate descending (exact: fee_a * vsize_b vs fee_b * vsize_a), txid ascending on a tie.
-    std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
-        const auto& ea = snapshot[a];
-        const auto& eb = snapshot[b];
+    auto better = [&](size_t a, size_t b) {
+        const auto& ea = entries[a];
+        const auto& eb = entries[b];
         const unsigned __int128 lhs = static_cast<unsigned __int128>(ea.fee) * ((static_cast<uint64_t>(eb.weight) + 3) / 4);
         const unsigned __int128 rhs = static_cast<unsigned __int128>(eb.fee) * ((static_cast<uint64_t>(ea.weight) + 3) / 4);
         if (lhs != rhs)
             return lhs > rhs;
         return ea.txid < eb.txid;
-    });
+    };
 
-    std::vector<size_t> chosen;                 // snapshot indices, block order
+    // Parent edges between candidates: `waiting[i]` counts the distinct
+    // candidates i spends an output of; `children[p]` lists the candidates
+    // spending an output of p.
+    std::vector<size_t> waiting(n, 0);
+    std::vector<std::vector<size_t>> children(n);
+    for (size_t i : cands) {
+        std::vector<size_t> ps;
+        for (const auto& in : entries[i].tx.vin) {
+            const auto p = pool_index.find(in.prevout.hash);
+            if (p == pool_index.end() || p->second.entry == kStub)
+                continue;
+            if (in.prevout.index >= p->second.n_vout || state[p->second.entry] != State::Pending)
+                continue;
+            ps.push_back(p->second.entry);
+        }
+        std::sort(ps.begin(), ps.end());
+        ps.erase(std::unique(ps.begin(), ps.end()), ps.end());
+        for (size_t p : ps)
+            children[p].push_back(i);
+        waiting[i] = ps.size();
+    }
+
+    std::vector<size_t> chosen;                 // entry indices, block order
+    std::vector<JobTx> jobs;                    // chosen's JobTx, block order
     std::set<OutKey> consumed;                  // outpoints spent by chosen txs
     uint64_t used_weight = 0, used_sigops = 0;
 
-    enum class Verdict { Select, Defer, Exclude };
+    enum class Verdict { Select, Exclude };
     struct Outcome {
         Verdict verdict = Verdict::Exclude;
         std::string reason;
         JobTx job;
     };
 
-    // (f)-(j): the checks against the txs already chosen for the body.
+    // (f)-(j): the checks against the txs already chosen for the body. Every
+    // candidate parent of i is decided before i is checked.
     auto evaluate = [&](size_t i) -> Outcome {
-        const MempoolEntry& e = snapshot[i];
+        ++out.evaluations;
+        const MempoolEntry& e = entries[i];
         const MutableTransaction& tx = e.tx;
         Outcome r;
         auto fail = [&r](const char* reason) { r.verdict = Verdict::Exclude; r.reason = reason; return r; };
 
         // (f) Inputs: the view below h, or an output of an earlier body tx.
         std::vector<Coin> coins(tx.vin.size());
-        bool waits = false;
         for (size_t k = 0; k < tx.vin.size(); ++k) {
             const auto& prev = tx.vin[k].prevout;
             if (consumed.count({prev.hash, prev.index}))
                 return fail("double-spend");
             const auto p = pool_index.find(prev.hash);
             if (p != pool_index.end()) {
-                const MempoolEntry& parent = snapshot[p->second];
+                const PoolTx& parent = p->second;
                 if (!parent.fee_known)
                     return fail("unpriced-parent");
-                if (prev.index >= parent.tx.vout.size())
+                if (prev.index >= parent.n_vout)
                     return fail("input-missing");
-                if (state[p->second] == State::Pending) { waits = true; continue; }
-                if (state[p->second] != State::Selected)
+                if (parent.entry == kStub || state[parent.entry] != State::Selected)
                     return fail("parent-not-selected");
-                const auto& o = parent.tx.vout[prev.index];
+                const auto& o = entries[parent.entry].tx.vout[prev.index];
                 coins[k] = Coin(o.value, o.scriptPubKey, params.height, false);
                 continue;
             }
@@ -418,11 +460,6 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
             if (c->height >= params.height)
                 return fail("coin-not-below-height");
             coins[k] = std::move(*c);
-        }
-        if (waits) {
-            r.verdict = Verdict::Defer;
-            r.reason = "parent-not-selected";
-            return r;
         }
 
         // (g) Coinbase maturity at h.
@@ -493,33 +530,46 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
         return r;
     };
 
-    // Fixed-point passes over the feerate order: each pass takes every tx
-    // that passes now; a child whose in-pool parent is still pending waits
-    // for a later pass. Each pass decides at least one tx or ends the loop.
-    std::vector<JobTx> jobs;
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        for (size_t i : cands) {
-            if (state[i] != State::Pending)
-                continue;
-            Outcome r = evaluate(i);
-            if (r.verdict == Verdict::Defer)
-                continue;
-            progress = true;
-            if (r.verdict == Verdict::Exclude) {
-                state[i] = State::Excluded;
-                exclude(i, std::move(r.reason));
-                continue;
-            }
-            state[i] = State::Selected;
-            for (const auto& in : snapshot[i].tx.vin)
-                consumed.insert({in.prevout.hash, in.prevout.index});
-            used_weight += tx_weight(r.job);
-            used_sigops += r.job.sigops;
-            chosen.push_back(i);
-            jobs.push_back(std::move(r.job));
+    // The ready set, best first (`better`). A candidate enters it once its
+    // `waiting` count is 0 and leaves it once, chosen or excluded; deciding
+    // it lowers each child's count. A child of an excluded candidate is
+    // excluded unchecked ("parent-not-selected").
+    auto worse = [&](size_t a, size_t b) { return better(b, a); };
+    std::priority_queue<size_t, std::vector<size_t>, decltype(worse)> ready(worse);
+    std::vector<char> parent_out(n, 0);   // a candidate parent was excluded
+    auto decide = [&](size_t i, bool selected) {
+        state[i] = selected ? State::Selected : State::Excluded;
+        for (size_t c : children[i]) {
+            if (!selected)
+                parent_out[c] = 1;
+            if (--waiting[c] == 0)
+                ready.push(c);
         }
+    };
+    for (size_t i : cands)
+        if (waiting[i] == 0)
+            ready.push(i);
+    while (!ready.empty()) {
+        const size_t i = ready.top();
+        ready.pop();
+        if (parent_out[i]) {
+            exclude(i, "parent-not-selected");
+            decide(i, false);
+            continue;
+        }
+        Outcome r = evaluate(i);
+        if (r.verdict == Verdict::Exclude) {
+            exclude(i, std::move(r.reason));
+            decide(i, false);
+            continue;
+        }
+        for (const auto& in : entries[i].tx.vin)
+            consumed.insert({in.prevout.hash, in.prevout.index});
+        used_weight += tx_weight(r.job);
+        used_sigops += r.job.sigops;
+        chosen.push_back(i);
+        jobs.push_back(std::move(r.job));
+        decide(i, true);
     }
     for (size_t i : cands) {
         if (state[i] == State::Pending) {
@@ -535,20 +585,20 @@ inline MempoolBody select_mempool_body(const std::vector<MempoolEntry>& snapshot
         std::map<uint256, size_t> pos;   // txid -> body position
         std::set<OutKey> seen;
         for (size_t k = 0; k < chosen.size() && good == chosen.size(); ++k) {
-            const MutableTransaction& tx = snapshot[chosen[k]].tx;
+            const MutableTransaction& tx = entries[chosen[k]].tx;
             for (const auto& in : tx.vin) {
                 const auto& prev = in.prevout;
                 if (!seen.insert({prev.hash, prev.index}).second) { good = k; break; }
                 const auto p = pos.find(prev.hash);
                 if (p != pos.end()) {
-                    if (prev.index >= snapshot[chosen[p->second]].tx.vout.size()) { good = k; break; }
+                    if (prev.index >= entries[chosen[p->second]].tx.vout.size()) { good = k; break; }
                     continue;
                 }
                 if (pool_index.count(prev.hash)) { good = k; break; }   // in-pool parent not earlier in the body
                 if (!lookup(Outpoint(prev.hash, prev.index))) { good = k; break; }
             }
             if (good == chosen.size())
-                pos.emplace(snapshot[chosen[k]].txid, k);
+                pos.emplace(entries[chosen[k]].txid, k);
         }
     }
     for (size_t k = good; k < chosen.size(); ++k)

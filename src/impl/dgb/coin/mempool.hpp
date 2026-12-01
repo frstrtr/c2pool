@@ -53,6 +53,25 @@ struct MempoolEntry {
     }
 };
 
+/// A pool entry held without its transaction: its txid, its fee status and
+/// its output count.
+struct MempoolEntryStub {
+    uint256  txid;
+    uint64_t fee{0};
+    bool     fee_known{false};
+    uint32_t n_vout{0};
+};
+
+/// Every pool entry, taken under one lock (select_mempool_body's input):
+/// `entries` holds a full copy of each priced entry whose
+/// fee * 1000 >= min_feerate_sat_per_kvb * vsize (vsize = ceil(weight / 4)),
+/// or whose fee * 1000 or min_feerate_sat_per_kvb * vsize exceeds 2^64 - 1;
+/// `stubs` holds every other entry.
+struct MempoolSnapshot {
+    std::vector<MempoolEntry>     entries;
+    std::vector<MempoolEntryStub> stubs;
+};
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Compute txid = SHA256d of legacy (non-witness) serialization.
@@ -526,13 +545,24 @@ public:
         return out;
     }
 
-    /// Snapshot of every entry, priced or not (select_mempool_body's input).
-    std::vector<MempoolEntry> snapshot_entries() const {
+    /// Snapshot of every entry (select_mempool_body's input): a full copy of
+    /// each priced entry at or above `min_feerate_sat_per_kvb`, a stub of
+    /// every other entry (MempoolSnapshot).
+    MempoolSnapshot snapshot_entries(uint64_t min_feerate_sat_per_kvb) const {
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
         std::lock_guard<std::mutex> lock(m_mutex);
-        std::vector<MempoolEntry> out;
-        out.reserve(m_pool.size());
-        for (const auto& [txid, entry] : m_pool)
-            out.push_back(entry);
+        MempoolSnapshot out;
+        for (const auto& [txid, entry] : m_pool) {
+            const uint64_t vsize = (static_cast<uint64_t>(entry.weight) + 3) / 4;
+            const bool fits = entry.fee <= kMax / 1000
+                           && (vsize == 0 || min_feerate_sat_per_kvb <= kMax / vsize);
+            if (entry.fee_known
+                && (!fits || entry.fee * 1000 >= min_feerate_sat_per_kvb * vsize))
+                out.entries.push_back(entry);
+            else
+                out.stubs.push_back({entry.txid, entry.fee, entry.fee_known,
+                                     static_cast<uint32_t>(entry.tx.vout.size())});
+        }
         return out;
     }
 

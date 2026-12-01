@@ -4,15 +4,19 @@
 // dgb_mempool_ingest_test. Every tx enters the real dgb::coin::Mempool through
 // add_tx against an in-memory UTXOViewCache, so a priced tx's fee is
 // Σin − Σout as the pool computes it; the selector runs over
-// Mempool::snapshot_entries() and the same view. Each case pins one rule of
-// the body: the known fee, finality, BIP68, coinbase maturity (DigiByte's
+// Mempool::snapshot_entries(floor) and the same view. Each case pins one rule
+// of the body: the known fee, the fee belt (Σin − Σout equals the pool's fee),
+// a negative output, finality, BIP68 (coins of the view and coins created in
+// the body, the version compared unsigned), coinbase maturity (DigiByte's
 // 145000 split), the in-tx duplicate input, double spends, unpriced and
-// unselected parents, parent order, the feerate floor, the exact sigop cost,
-// the weight and sigop room, and the witness switch.
+// unselected parents, parent order, one check per candidate, the feerate floor
+// and the snapshot's stubs, the exact sigop cost, the weight and sigop room
+// (and an exact fit), the txid tie-break, and the witness switch.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -190,7 +194,8 @@ struct Rig {
 
     MempoolBody select(const MempoolBodyParams& p)
     {
-        return select_mempool_body(pool.snapshot_entries(), dgb::coin::view_coin_lookup(view), p);
+        return select_mempool_body(pool.snapshot_entries(p.min_feerate_sat_per_kvb),
+                                   dgb::coin::view_coin_lookup(view), p);
     }
 };
 
@@ -317,6 +322,47 @@ TEST(DgbMempoolBody, UnknownFeeTxIsExcludedAsFeeUnknown)
     EXPECT_TRUE(dgb::coin::body_fees_all_known(body.body));
 }
 
+// The fee belt: Σin − Σout from the resolved coins equals the pool's fee. A
+// pool fee 1 above or 1 below Σin − Σout is "fee-mismatch", and total_fees
+// leaves that tx out.
+TEST(DgbMempoolBody, PoolFeeOtherThanInputsLessOutputsIsFeeMismatch)
+{
+    Rig r;
+    const uint256 hi = r.add(make_tx({r.seed(1'000'000)}, {900'000}));   // Σin − Σout 100,000
+    const uint256 lo = r.add(make_tx({r.seed(1'000'000)}, {910'000}));   // Σin − Σout  90,000
+    const uint256 ok = r.add(make_tx({r.seed(1'000'000)}, {950'000}));   // Σin − Σout  50,000
+    ASSERT_TRUE(r.priced(hi));
+    ASSERT_TRUE(r.priced(lo));
+    r.pool.set_tx_fee(hi, 100'000 + 1);
+    r.pool.set_tx_fee(lo, 90'000 - 1);
+    ASSERT_EQ(r.pool.get_entry(hi)->fee, 100'001u);
+    ASSERT_EQ(r.pool.get_entry(lo)->fee, 89'999u);
+
+    const MempoolBody b = r.select(params());
+    EXPECT_FALSE(in_body(b, hi)) << "a pool fee 1 above Σin − Σout is in the body";
+    EXPECT_EQ(reason_of(b, hi), "fee-mismatch");
+    EXPECT_FALSE(in_body(b, lo)) << "a pool fee 1 below Σin − Σout is in the body";
+    EXPECT_EQ(reason_of(b, lo), "fee-mismatch");
+    EXPECT_TRUE(in_body(b, ok)) << "the tx whose pool fee is Σin − Σout is missing";
+    EXPECT_EQ(b.total_fees, 50'000u) << "total_fees counts a tx whose pool fee is not Σin − Σout";
+}
+
+// An output value below 0 (CheckTransaction, MoneyRange per output) is
+// "vout-out-of-range", although the pool prices the tx: outputs
+// {900,000, -1} keep the running output sum in range (fee 100,001).
+TEST(DgbMempoolBody, NegativeOutputIsExcluded)
+{
+    Rig r;
+    const uint256 neg = r.add(make_tx({r.seed(1'000'000)}, {900'000, -1}));
+    ASSERT_TRUE(r.priced(neg)) << "the pool should price outputs {900,000, -1}";
+    ASSERT_EQ(r.pool.get_entry(neg)->fee, 100'001u);
+
+    const MempoolBody b = r.select(params());
+    EXPECT_FALSE(in_body(b, neg)) << "a tx with a negative output is in the body";
+    EXPECT_EQ(reason_of(b, neg), "vout-out-of-range");
+    EXPECT_EQ(b.total_fees, 0u);
+}
+
 // IsFinalTx at h with the tip's median time past: nLockTime must be below h
 // (a height) or below tip_mtp (a time) unless every nSequence is final.
 TEST(DgbMempoolBody, NonFinalTxIsExcluded)
@@ -368,6 +414,76 @@ TEST(DgbMempoolBody, Bip68RelativeLocks)
     EXPECT_EQ(reason_of(b, timed), "bip68-time-unknown");
     EXPECT_TRUE(in_body(b, disabled)) << "the disable flag turns the lock off";
     EXPECT_TRUE(in_body(b, v1)) << "BIP68 does not apply below version 2";
+}
+
+// BIP68 on an output of a tx earlier in the body (ConnectBlock): the coin's
+// height is h, so a height lock v gives nMinHeight = h + v - 1, met in block
+// h (nMinHeight < h) for v = 0 only.
+TEST(DgbMempoolBody, Bip68HeightLockOnAnInBodyCoin)
+{
+    Rig r;
+    auto child_of = [&r](uint32_t sequence) {
+        const uint256 p = r.add(make_tx({r.seed(1'000'000)}, {900'000}));                // fee 100,000
+        const uint256 c = r.add(make_tx({Outpoint(p, 0)}, {800'000}, 2, 0, sequence));   // fee 100,000
+        return std::make_pair(p, c);
+    };
+    const auto v0 = child_of(0);
+    const auto v1 = child_of(1);
+    ASSERT_TRUE(r.priced(v0.second));
+    ASSERT_TRUE(r.priced(v1.second));
+
+    const MempoolBody b = r.select(params());
+    ASSERT_TRUE(in_body(b, v0.first)) << "the parent of the lock-0 child is missing";
+    ASSERT_TRUE(in_body(b, v1.first)) << "the parent of the lock-1 child is missing";
+    EXPECT_TRUE(in_body(b, v0.second)) << "height lock 0 on a coin at height h: met in block h";
+    EXPECT_LT(pos_in(b, v0.first), pos_in(b, v0.second));
+    EXPECT_FALSE(in_body(b, v1.second)) << "height lock 1 on a coin at height h: not met in block h";
+    EXPECT_EQ(reason_of(b, v1.second), "bip68-locked");
+}
+
+// The time form: an in-body coin's time is the tip's MTP (GetAncestor(h - 1)),
+// so a time lock v gives nMinTime = tip_mtp + v * 512 - 1, met (nMinTime <
+// tip_mtp) for v = 0 only.
+TEST(DgbMempoolBody, Bip68TimeLockOnAnInBodyCoin)
+{
+    Rig r;
+    using dgb::coin::SEQUENCE_LOCKTIME_TYPE_FLAG;
+    auto child_of = [&r](uint32_t sequence) {
+        const uint256 p = r.add(make_tx({r.seed(1'000'000)}, {900'000}));                // fee 100,000
+        const uint256 c = r.add(make_tx({Outpoint(p, 0)}, {800'000}, 2, 0, sequence));   // fee 100,000
+        return std::make_pair(p, c);
+    };
+    const auto t0 = child_of(SEQUENCE_LOCKTIME_TYPE_FLAG | 0);
+    const auto t1 = child_of(SEQUENCE_LOCKTIME_TYPE_FLAG | 1);   // one 512 s unit
+    ASSERT_TRUE(r.priced(t0.second));
+    ASSERT_TRUE(r.priced(t1.second));
+
+    const MempoolBody b = r.select(params());
+    ASSERT_TRUE(in_body(b, t0.first)) << "the parent of the lock-0 child is missing";
+    ASSERT_TRUE(in_body(b, t1.first)) << "the parent of the lock-512s child is missing";
+    EXPECT_TRUE(in_body(b, t0.second)) << "time lock 0 on an in-body coin: met";
+    EXPECT_LT(pos_in(b, t0.first), pos_in(b, t0.second));
+    EXPECT_FALSE(in_body(b, t1.second)) << "time lock 512 s on an in-body coin: not met";
+    EXPECT_EQ(reason_of(b, t1.second), "bip68-locked");
+}
+
+// BIP68 applies when static_cast<uint32_t>(nVersion) >= 2: nVersion
+// 0xffffffff and 0x80000002 (below 0 as int32) lock as version 2 does.
+TEST(DgbMempoolBody, Bip68ComparesTheVersionUnsigned)
+{
+    Rig r;
+    const int32_t v_ff = static_cast<int32_t>(0xffffffffu);
+    const int32_t v_80 = static_cast<int32_t>(0x80000002u);
+    const uint256 ff_unmet = r.add(make_tx({r.seed(1'000'000, kHeight - 9)}, {900'000}, v_ff, 0, 10));
+    const uint256 x80_unmet = r.add(make_tx({r.seed(1'000'000, kHeight - 9)}, {900'000}, v_80, 0, 10));
+    const uint256 ff_met = r.add(make_tx({r.seed(1'000'000, kHeight - 10)}, {900'000}, v_ff, 0, 10));
+
+    const MempoolBody b = r.select(params());
+    EXPECT_FALSE(in_body(b, ff_unmet)) << "nVersion 0xffffffff, coin at h-9, lock 10 blocks: not met";
+    EXPECT_EQ(reason_of(b, ff_unmet), "bip68-locked");
+    EXPECT_FALSE(in_body(b, x80_unmet)) << "nVersion 0x80000002, coin at h-9, lock 10 blocks: not met";
+    EXPECT_EQ(reason_of(b, x80_unmet), "bip68-locked");
+    EXPECT_TRUE(in_body(b, ff_met)) << "nVersion 0xffffffff, coin at h-10, lock 10 blocks: met";
 }
 
 // DigiByte coinbase maturity (CheckTxInputs): 8 for a coin created below
@@ -478,6 +594,41 @@ TEST(DgbMempoolBody, ParentPrecedesItsHigherFeerateChild)
     EXPECT_EQ(b.total_fees, 120'000u);
 }
 
+// One check per candidate: a 5000-tx chain whose every child pays a higher
+// feerate than its parent is taken whole, in chain order, with at most 5000
+// evaluations.
+TEST(DgbMempoolBody, RisingFeerateChainIsCheckedOncePerTx)
+{
+    Rig r;
+    constexpr size_t kChain = 5000;
+    int64_t value = 1'000'000'000;
+    Outpoint prev = r.seed(value);
+    std::vector<uint256> chain;
+    chain.reserve(kChain);
+    uint64_t fees = 0;
+    for (size_t k = 0; k < kChain; ++k) {
+        const int64_t fee = 100'000 + static_cast<int64_t>(k);   // one size for every tx: the feerate rises with k
+        value -= fee;
+        chain.push_back(r.add(make_tx({prev}, {value})));
+        fees += static_cast<uint64_t>(fee);
+        prev = Outpoint(chain.back(), 0);
+    }
+    ASSERT_TRUE(r.priced(chain.front()));
+    ASSERT_TRUE(r.priced(chain.back())) << "the pool prices each link from its parent's output";
+
+    const MempoolBody b = r.select(params());
+    ASSERT_EQ(b.body.txs.size(), kChain)
+        << "the chain is not taken whole; first exclusion: "
+        << (b.excluded.empty() ? std::string() : b.excluded[0].reason);
+    size_t out_of_order = 0;
+    for (size_t k = 0; k < kChain; ++k)
+        if (b.body.txs[k].txid != chain[k])
+            ++out_of_order;
+    EXPECT_EQ(out_of_order, 0u) << "the body is not in chain order (parents first)";
+    EXPECT_EQ(b.total_fees, fees);
+    EXPECT_LE(b.evaluations, kChain) << "a candidate was checked against the body more than once";
+}
+
 // DEFAULT_BLOCK_MIN_TX_FEE 100000 sat/kvB: 99999 sat/kvB is left out,
 // 100000 is taken.
 TEST(DgbMempoolBody, MinFeerateFloor)
@@ -513,6 +664,76 @@ TEST(DgbMempoolBody, MinFeerateFloor)
     EXPECT_EQ(reason_of(b, l), "below-min-feerate");
     EXPECT_TRUE(in_body(b, h)) << "100000 sat/kvB meets DEFAULT_BLOCK_MIN_TX_FEE";
     EXPECT_EQ(fee_of(b, h), fee_hi);
+}
+
+// Mempool::snapshot_entries(floor) copies a tx in full only for a priced
+// entry at or above the floor; an unpriced or below-floor entry is a stub
+// (txid, fee status, output count), left out as "fee-unknown" or
+// "below-min-feerate". The child of a below-floor parent is
+// "parent-not-selected".
+TEST(DgbMempoolBody, SnapshotStubsUnpricedAndBelowFloorEntries)
+{
+    Rig r;
+    const uint256 a = r.add(make_tx({r.seed(1'000'000)}, {900'000}));     // fee 100,000
+    const uint256 u = r.add(make_tx({r.unseeded()}, {50'000, 40'000}));   // fee unknown
+    const uint256 lo = r.add(make_tx({r.seed(1'000'000)}, {999'999}));    // fee 1
+    const uint256 c = r.add(make_tx({Outpoint(lo, 0)}, {899'999}));       // fee 100,000
+    ASSERT_FALSE(r.priced(u));
+    ASSERT_TRUE(r.priced(lo));
+    ASSERT_TRUE(r.priced(c));
+
+    const dgb::coin::MempoolSnapshot s = r.pool.snapshot_entries(params().min_feerate_sat_per_kvb);
+    std::map<uint256, dgb::coin::MempoolEntryStub> stubs;
+    for (const auto& st : s.stubs)
+        stubs[st.txid] = st;
+    EXPECT_EQ(s.entries.size(), 2u) << "full copies: A and C";
+    ASSERT_EQ(s.stubs.size(), 2u) << "stubs: U and LO";
+    ASSERT_TRUE(stubs.count(u));
+    ASSERT_TRUE(stubs.count(lo));
+    EXPECT_FALSE(stubs[u].fee_known);
+    EXPECT_EQ(stubs[u].n_vout, 2u);
+    EXPECT_TRUE(stubs[lo].fee_known);
+    EXPECT_EQ(stubs[lo].fee, 1u);
+    EXPECT_EQ(stubs[lo].n_vout, 1u);
+
+    const dgb::coin::MempoolSnapshot all = r.pool.snapshot_entries(0);
+    EXPECT_EQ(all.entries.size(), 3u) << "floor 0: every priced entry in full";
+    EXPECT_EQ(all.stubs.size(), 1u) << "floor 0: only the unpriced entry is a stub";
+
+    const MempoolBody b = r.select(params());
+    EXPECT_TRUE(in_body(b, a));
+    EXPECT_EQ(reason_of(b, u), "fee-unknown");
+    EXPECT_EQ(reason_of(b, lo), "below-min-feerate");
+    EXPECT_FALSE(in_body(b, c)) << "the child of a below-floor parent is in the body";
+    EXPECT_EQ(reason_of(b, c), "parent-not-selected");
+    EXPECT_EQ(b.excluded.size(), 3u);
+}
+
+// The selector refuses an unpriced and a below-floor entry itself, not only
+// through the pool's snapshot: a snapshot built by hand that holds them in
+// full gets "fee-unknown" and "below-min-feerate" from the selector.
+TEST(DgbMempoolBody, TheSelectorRefusesUnpricedAndBelowFloorEntriesItself)
+{
+    Rig r;
+    const uint256 a = r.add(make_tx({r.seed(1'000'000)}, {900'000}));     // fee 100,000
+    const uint256 u = r.add(make_tx({r.seed(1'000'000)}, {800'000}));     // fee 200,000, then unpriced
+    const uint256 lo = r.add(make_tx({r.seed(1'000'000)}, {999'999}));    // fee 1
+    ASSERT_TRUE(r.priced(a));
+    ASSERT_TRUE(r.priced(u));
+    ASSERT_TRUE(r.priced(lo));
+
+    dgb::coin::MempoolSnapshot s = r.pool.snapshot_entries(0);   // every priced entry in full
+    ASSERT_EQ(s.entries.size(), 3u);
+    ASSERT_TRUE(s.stubs.empty());
+    for (auto& e : s.entries)
+        if (e.txid == u)
+            e.fee_known = false;
+
+    const MempoolBody b = dgb::coin::select_mempool_body(s, dgb::coin::view_coin_lookup(r.view), params());
+    EXPECT_TRUE(in_body(b, a));
+    EXPECT_EQ(reason_of(b, u), "fee-unknown") << "the selector took an unpriced entry";
+    EXPECT_EQ(reason_of(b, lo), "below-min-feerate") << "the selector took a below-floor entry";
+    EXPECT_EQ(b.total_fees, 100'000u);
 }
 
 // The exact sigop cost: a P2SH 2-of-3 spend counts its redeem script
@@ -581,6 +802,39 @@ TEST(DgbMempoolBody, SigopRoomKeepsTheHigherFeerateTx)
     EXPECT_TRUE(in_body(b, a)) << "the higher-feerate tx is missing";
     EXPECT_FALSE(in_body(b, b2)) << "the body exceeds its sigop room";
     EXPECT_EQ(reason_of(b, b2), "sigop-room");
+}
+
+// Room exactly the two txs' weight and sigop cost: both are in the body.
+TEST(DgbMempoolBody, RoomExactFitKeepsBothTxs)
+{
+    Rig r;
+    const auto ta = make_tx({r.seed(1'000'000)}, {900'000});   // fee 100,000, 4 sigops
+    const auto tb = make_tx({r.seed(1'000'000)}, {950'000});   // fee  50,000, 4 sigops
+    const uint256 a = r.add(ta);
+    const uint256 b2 = r.add(tb);
+
+    auto p = params();
+    p.room.weight = 4 * vsize_of(ta) + 4 * vsize_of(tb);
+    p.room.sigops = 4 + 4;
+    const MempoolBody b = r.select(p);
+    EXPECT_TRUE(in_body(b, a)) << "the higher-feerate tx is missing";
+    EXPECT_TRUE(in_body(b, b2)) << "the tx that fills the room exactly is missing: " << reason_of(b, b2);
+    EXPECT_TRUE(b.excluded.empty());
+}
+
+// Equal feerates (eight txs of one size and one fee): the lower txid first.
+TEST(DgbMempoolBody, EqualFeerateTakesTheLowerTxidFirst)
+{
+    Rig r;
+    std::vector<uint256> ids;
+    for (int k = 0; k < 8; ++k)
+        ids.push_back(r.add(make_tx({r.seed(1'000'000)}, {900'000})));   // fee 100,000
+    std::sort(ids.begin(), ids.end());
+
+    const MempoolBody b = r.select(params());
+    ASSERT_EQ(b.body.txs.size(), ids.size());
+    for (size_t k = 0; k < ids.size(); ++k)
+        EXPECT_EQ(b.body.txs[k].txid, ids[k]) << "body position " << k << " is not the next-lowest txid";
 }
 
 // No witness tx when the coinbase carries no witness commitment.
