@@ -367,8 +367,20 @@ public:
         uint64_t subsidy = get_block_subsidy(next_h, chain.params().subsidy_halving_interval);
 
         // ── Transactions from mempool (fee-sorted when UTXO available) ────
+        // Final in this block (IsFinalTx at next_h and the tip's median time
+        // past, BIP113) with their BIP68 relative lock-times met; mtp_at gives
+        // the median time past of an ancestor on this chain (a time lock's
+        // coin time).
+        const core::coin::LockTimeCutoff cutoff{
+            next_h, static_cast<int64_t>(mtp),
+            [&chain](uint32_t h) -> std::optional<int64_t> {
+                const auto e = chain.get_header_by_height(h);
+                if (!e)
+                    return std::nullopt;
+                return static_cast<int64_t>(median_time_past(chain, *e));
+            }};
         auto [selected_txs, total_fees] =
-            pool.get_sorted_txs_with_fees(max_tx_weight, max_tx_sigop_cost);
+            pool.get_sorted_txs_with_fees(max_tx_weight, max_tx_sigop_cost, cutoff);
 
         // coinbasevalue = block reward + included transaction fees
         // Matches litecoind's getblocktemplate coinbasevalue field.

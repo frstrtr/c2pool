@@ -67,6 +67,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_sigops_test.cpp
         coinbase_budget_test.cpp
         job_guards_test.cpp
+        template_finality_test.cpp
         won_share_dualpath_test.cpp
     )
     target_link_libraries(btc_share_test PRIVATE
