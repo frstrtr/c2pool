@@ -60,6 +60,7 @@ jobs:
       qt: ${{ steps.filter.outputs.qt }}
       v37: ${{ steps.filter.outputs.v37 }}
       wincore: ${{ steps.filter.outputs.wincore }}
+      bch: ${{ steps.bchscope.outputs.bch }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
@@ -89,6 +90,49 @@ jobs:
               - 'cmake/**'
               - 'conanfile*'
               - '.github/workflows/build.yml'
+      # COIN_BCH legs run when a pull request changes any path outside the set
+      # below (other coins' sources and entrypoints, docs, UI). 'every': a file
+      # counts only if it matches '**' and none of the exclusions.
+      - uses: dorny/paths-filter@v3
+        id: bchscope
+        with:
+          predicate-quantifier: 'every'
+          filters: |
+            bch:
+              - '**'
+              - '!src/impl/ltc/**'
+              - '!src/impl/doge/**'
+              - '!src/impl/dash/**'
+              - '!src/impl/dgb/**'
+              - '!src/impl/nmc/**'
+              - '!src/impl/xmr/**'
+              - '!src/impl/bip110/**'
+              - '!src/c2pool/main_ltc*'
+              - '!src/c2pool/main_dash*'
+              - '!src/c2pool/main_dgb*'
+              - '!src/c2pool/main_bip110*'
+              - '!src/c2pool/main_xmr*'
+              - '!src/c2pool/main_nmc*'
+              - '!src/c2pool/main_btc*'
+              - '!src/c2pool/ltc_*'
+              - '!src/c2pool/doge_*'
+              - '!src/c2pool/dash_*'
+              - '!src/c2pool/dgb_*'
+              - '!src/c2pool/nmc_*'
+              - '!src/c2pool/xmr_*'
+              - '!src/c2pool/bip110_*'
+              - '!src/c2pool/btc_*'
+              - '!tests/gates/dash*'
+              - '!tests/gates/dgb*'
+              - '!tests/gates/ltc*'
+              - '!tests/gates/doge*'
+              - '!tests/gates/btc*'
+              - '!tests/gates/bip110*'
+              - '!tests/gates/xmr*'
+              - '!docs/**'
+              - '!web-static/**'
+              - '!ui/**'
+              - '!**/*.md'
   # ════════════════════════════════════════════════════════════════════════════
   # Test-allowlist drift-guard (fast, no build): every per-coin test executable
   # declared in src/impl/<coin>/test/CMakeLists.txt must appear in a build.yml
@@ -1515,7 +1559,9 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-bch-asan:
     name: COIN_BCH Linux x86_64 (AsAN+UBSan)
-    if: github.event_name != 'merge_group'
+    needs: changes
+    # Pull requests: only when a BCH-affecting path changed (needs.changes.outputs.bch).
+    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.changes.outputs.bch == 'true') }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
     continue-on-error: true
     steps:
