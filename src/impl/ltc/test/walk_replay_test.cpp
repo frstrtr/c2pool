@@ -99,10 +99,13 @@ struct TestnetScope {
     ~TestnetScope() { ltc::PoolConfig::is_testnet = was; }
 };
 
-// ── The master drop-tails loop, verbatim (node.cpp clean_tracker Step 3) ────
-// m_tracker -> tracker, m_supersede_hint -> hint; the [drop-tails-QUALIFY]
-// warning and the [drop-tails-PRE] stderr marker removed; `removed` records
-// each share chain.remove() took.
+// ── The pre-#2242 drop-tails loop (node.cpp clean_tracker Step 3) ──────────
+// Kept with its old supersede guard (chain.contains(tail), which never fired;
+// clean_drop_tails.hpp now matches the tail key itself). This replay runs it
+// with the hint inactive only, where the two rules are the same. Otherwise
+// verbatim: m_tracker -> tracker, m_supersede_hint -> hint; the
+// [drop-tails-QUALIFY] warning and the [drop-tails-PRE] stderr marker
+// removed; `removed` records each share chain.remove() took.
 void old_drop_tails(ltc::ShareTracker& tracker, const ltc::SupersedeHint& hint, int32_t CL,
                     std::vector<uint256>* removed)
 {
