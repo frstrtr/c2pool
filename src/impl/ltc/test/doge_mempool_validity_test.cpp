@@ -468,3 +468,26 @@ TEST(DogeMempool, ATemplateTakesOnlyTxsFinalInItsBlock)
     const auto in_handler = src.find("doge::coin::set_lock_time_cutoff(*pool, *chain, new_tip);", tip_handler);
     EXPECT_NE(in_handler, std::string::npos) << "not on the DOGE tip change";
 }
+
+// /local_stats doge_mempool: every template built on the pool is counted,
+// the degraded ones by their code.
+TEST(DogeMempool, TemplatesAndTheirDegradedCodesAreCounted)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x9f, 1), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    ASSERT_FALSE(pool.admit(spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x9f), &view).has_value());
+
+    auto t = tip.build(pool);                          // the tip's body has not cleaned the pool
+    EXPECT_EQ(t.value("degraded", std::string()), "mempool-not-cleaned-for-tip");
+    tip.clean(pool);
+    t = tip.build(pool);
+    EXPECT_FALSE(t.contains("degraded"));
+    const auto st = pool.reject_stats_json();
+    EXPECT_EQ(st["templates_built"].get<uint64_t>(), 2u);
+    EXPECT_EQ(st["template_degraded"], (nlohmann::json{{"mempool-not-cleaned-for-tip", 1}}));
+}

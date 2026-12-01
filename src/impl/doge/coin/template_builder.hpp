@@ -322,6 +322,7 @@ public:
         data["mintime"]           = static_cast<int64_t>(mtp + 1);
         if (degraded)
             data[core::coin::kTemplateDegradedKey] = degraded;
+        pool.note_template(degraded);   // /local_stats doge_mempool: templates, degraded by code
 
         LOG_INFO << "[EMB-DOGE] TemplateBuilder: height=" << next_h
                  << " version=0x" << std::hex << block_version << std::dec

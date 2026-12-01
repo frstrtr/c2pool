@@ -63,6 +63,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
@@ -678,6 +679,17 @@ private:
 public:
     const RejectStats& reject_stats() const { return m_stats; }
 
+    /// A template built on this pool and served: nullptr = it took the
+    /// pool's priced txs; else its degraded code (core::coin::
+    /// kTemplateDegradedKey; it took nothing from the pool). Counted for
+    /// /local_stats ("templates_built", "template_degraded": code -> n).
+    void note_template(const char* degraded) const {
+        std::lock_guard<std::mutex> lock(m_template_mu);
+        ++m_templates_built;
+        if (degraded)
+            ++m_template_degraded[degraded];
+    }
+
     /// Orphans waiting for a parent.
     size_t orphan_count() const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -716,7 +728,8 @@ public:
         return admitted;
     }
 
-    /// {"admitted", "rejected": {code: n}, "mweb_txs_seen", "mweb_fee_skipped_sat",
+    /// {"templates_built", "template_degraded": {code: n},
+    ///  "admitted", "rejected": {code: n}, "mweb_txs_seen", "mweb_fee_skipped_sat",
     ///  "mweb_txs_seen_distinct", "mweb_fee_skipped_distinct_sat",
     ///  "pegins_seen", "pegouts_seen", "template_tx_dropped",
     ///  "template_sigop_skipped", "template_sigop_cost", "template_bip68_skipped",
@@ -728,7 +741,17 @@ public:
         for (int c = 0; c < Reject::count; ++c)
             rejected[reject_code_name(static_cast<Reject::Code>(c))] =
                 m_stats.by_code[c].load(std::memory_order_relaxed);
+        nlohmann::json degraded = nlohmann::json::object();
+        uint64_t templates_built = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_template_mu);
+            templates_built = m_templates_built;
+            for (const auto& [code, n] : m_template_degraded)
+                degraded[code] = n;
+        }
         return {
+            {"templates_built", templates_built},
+            {"template_degraded", std::move(degraded)},
             {"admitted", m_stats.admitted.load(std::memory_order_relaxed)},
             {"relay_ineligible_skipped", m_stats.relay_ineligible_skipped.load(std::memory_order_relaxed)},
             {"relay_quorum_size", m_relay_quorum.size()},
@@ -2062,6 +2085,11 @@ private:
     time_t  m_last_cleaned_time{0};
 
     mutable RejectStats m_stats;   // template_tx_dropped counts in const selection
+
+    // Templates built on this pool and their degraded codes (note_template).
+    mutable std::mutex m_template_mu;
+    mutable uint64_t m_templates_built{0};
+    mutable std::map<std::string, uint64_t> m_template_degraded;
 
     // Kernel ids of the MWEB txs refused lately (note_mweb_kernel_seen).
     std::mutex m_mweb_seen_mutex;

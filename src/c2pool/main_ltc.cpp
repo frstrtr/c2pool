@@ -9651,7 +9651,10 @@ int main(int argc, char* argv[]) {
                                 // "full": anchor, complete, coins, IBD progress, strict
                                 // refusals) with the accrual set's figures under "accrual"
                                 // while it still runs; mode "accrual" without the full set.
-                                // Added next to the coin metrics already wired (LTC's).
+                                // "doge_mempool": the DOGE pool's admission and template
+                                // counters (Mempool::reject_stats_json: templates built,
+                                // degraded by code). Added next to the coin metrics already
+                                // wired (LTC's).
                                 if (doge_lane || doge_full_lane) {
                                     auto* mi = web_server.get_mining_interface();
                                     auto prev_metrics = mi->coin_metrics_fn();
@@ -9659,10 +9662,13 @@ int main(int argc, char* argv[]) {
                                         [prev_metrics, accrual = std::weak_ptr<doge::coin::UtxoLane>(doge_lane),
                                          full_lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane),
                                          acc_utxo = doge_utxo_cache.get(), full_utxo = doge_full_cache.get(),
-                                         dc = doge_chain.get(), full = doge_full, sched, sched_sync, range_sync]() {
+                                         dc = doge_chain.get(), full = doge_full, sched, sched_sync, range_sync,
+                                         dpool = doge_pool.get()]() {
                                             nlohmann::json j = prev_metrics ? prev_metrics() : nlohmann::json::object();
                                             if (!j.is_object())
                                                 j = nlohmann::json::object();
+                                            if (dpool)
+                                                j["doge_mempool"] = dpool->reject_stats_json();
                                             const uint32_t tip = dc->height();
                                             auto describe = [tip](const doge::coin::UtxoLane& l,
                                                                   const core::coin::UTXOViewCache* u) {
