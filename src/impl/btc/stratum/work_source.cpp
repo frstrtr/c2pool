@@ -145,6 +145,11 @@ BTCWorkSource::BTCWorkSource(btc::coin::HeaderChain&       chain,
     // Runtime coin tag for coin-agnostic core log lines (#732).
     if (config_.coin_symbol.empty())
         config_.coin_symbol = "BTC";
+    // A job is served only with the header its coinbase was built for
+    // (build_connection_coinbase's WorkSnapshot::has_header); a job without
+    // one is held, never assembled from another template read or a stub
+    // coinbase.
+    config_.require_job_snapshot = true;
 
     // ── Zombie-session leak fix: OPT BTC IN to the live-session hygiene knobs
     // (default-off in StratumConfig so other coins stay byte-unchanged; the
@@ -1042,6 +1047,16 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     auto& snap = result.snapshot;
     snap.subsidy                    = coinbasevalue;
     snap.segwit_active              = segwit_active;
+    // The job's header from the template this coinbase was built on, so the
+    // header's parent and the coinbase's height (BIP34) are one block's. Its
+    // time is the template's curtime refreshed to now, never below the
+    // template's mintime (as get_current_work_template's).
+    snap.has_header      = true;
+    snap.gbt_prevhash    = wd->m_data.value("previousblockhash", std::string());
+    snap.header_version  = static_cast<uint32_t>(wd->m_data.value("version", 0));
+    snap.block_nbits_hex = wd->m_data.value("bits", std::string());
+    snap.curtime         = btc::coin::restamp_curtime(wd->m_data, static_cast<uint32_t>(std::time(nullptr)));
+    snap.height          = height;
     snap.witness_root               = witness_root_uint;
     if (!witness_commitment_script.empty()) {
         snap.witness_commitment_hex = HexStr(std::span<const uint8_t>(
