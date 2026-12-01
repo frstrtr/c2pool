@@ -17,7 +17,10 @@
 // NOT_BUILT trap).
 // ---------------------------------------------------------------------------
 
+#include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -252,7 +255,7 @@ TEST(GoodCitizenDefaults, SilentDefaultOffArmsNothing)
 {
     auto p = resolve_tx_serve_posture(TxServeLevers{}, /*default_on=*/false);
     EXPECT_FALSE(p.arm_embedded_utxo);
-    EXPECT_FALSE(p.arm_serve_mempool_txs);
+    EXPECT_FALSE(p.arm_serve_mempool_body);
 }
 
 // 9b. Explicit opt-in arms the fee-proof lane even when the default is OFF.
@@ -280,16 +283,16 @@ TEST(GoodCitizenDefaults, ExplicitOffWinsOverDefaultOn)
     EXPECT_FALSE(p.arm_embedded_utxo);
 }
 
-// 9e. serve_mempool_txs (S2) is CLAMPED off whenever the fee-proof lane is off:
-//     a fee-bearing commit cannot be armed without fee-proved txs behind it.
+// 9e. serve_mempool_body (S2) is CLAMPED off whenever the fee-proof lane is
+//     off: a fee-bearing job cannot be armed without fee-proved txs behind it.
 TEST(GoodCitizenDefaults, ServeClampedWithoutUtxoLane)
 {
     TxServeLevers lv;
-    lv.serve_mempool_txs.on = true;      // ask to serve...
+    lv.serve_mempool_body.on = true;      // ask to serve...
     lv.embedded_utxo.explicit_off = true; // ...but the fee lane is off.
     auto p = resolve_tx_serve_posture(lv, /*default_on=*/false);
     EXPECT_FALSE(p.arm_embedded_utxo);
-    EXPECT_FALSE(p.arm_serve_mempool_txs);  // clamped
+    EXPECT_FALSE(p.arm_serve_mempool_body);  // clamped
 }
 // ===========================================================================
 // full_block accrual RESTART-LIVENESS re-anchor (utxo_accrual.hpp + reanchor).
@@ -389,13 +392,154 @@ TEST(FullBlockAccrual, ReAnchorClearsView)
 
 // 10f. S1 DEFAULT (blocker 3): with the operator silent, the S1 good-citizen
 //      default arms the fee-proof lane (embedded_utxo) but leaves the S2
-//      job-commit lever (serve_mempool_txs) OFF — it stays opt-out until S2.
+//      lever (serve_mempool_body) OFF: only an explicit flag arms it.
 TEST(GoodCitizenDefaults, S1DefaultArmsUtxoButNotServe)
 {
     auto p = resolve_tx_serve_posture(
         TxServeLevers{},
         /*embedded_utxo_default_on=*/true,
-        /*serve_mempool_txs_default_on=*/false);
-    EXPECT_TRUE(p.arm_embedded_utxo);        // fee-proof lane serves by default
-    EXPECT_FALSE(p.arm_serve_mempool_txs);   // S2 job-commit stays opt-out
+        /*serve_mempool_body_default_on=*/false);
+    EXPECT_TRUE(p.arm_embedded_utxo);         // fee-proof lane serves by default
+    EXPECT_FALSE(p.arm_serve_mempool_body);   // S2 stays off
+}
+
+// ===========================================================================
+// The S2 lever has its own flag: --embedded-serve-mempool-body (settings key
+// embedded.serve_mempool_body). --embedded-serve-mempool-txs arms S1 only, so
+// a node that already passes it does not get S2 armed. The resolver runs with
+// main_dgb's defaults (S1 on, S2 off); MainDgbMapsEachFlagToItsOwnLever pins
+// the flags and the settings key main_dgb feeds into each lever.
+// ===========================================================================
+
+#ifndef DGB_MAIN_SRC
+#error "DGB_MAIN_SRC must name src/c2pool/main_dgb.cpp"
+#endif
+
+namespace {
+
+dgb::coin::TxServePosture dgb_posture(const TxServeLevers& lv)
+{
+    return resolve_tx_serve_posture(lv, /*embedded_utxo_default_on=*/true,
+                                    /*serve_mempool_body_default_on=*/false);
+}
+
+// main_dgb.cpp without its // comments: a commented-out line is no wiring.
+std::string main_dgb_code()
+{
+    std::ifstream in(DGB_MAIN_SRC);
+    EXPECT_TRUE(in.good()) << "cannot open " << DGB_MAIN_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string out;
+    std::istringstream lines(ss.str());
+    std::string line;
+    while (std::getline(lines, line)) {
+        const auto c = line.find("//");
+        out += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    return out;
+}
+
+std::size_t count_in(const std::string& s, const std::string& needle)
+{
+    std::size_t n = 0;
+    for (std::size_t at = 0; (at = s.find(needle, at)) != std::string::npos; ++at)
+        ++n;
+    return n;
+}
+
+// `b` follows the first `a` within `room` chars.
+bool follows(const std::string& s, const std::string& a, const std::string& b, std::size_t room)
+{
+    const auto pa = s.find(a);
+    if (pa == std::string::npos)
+        return false;
+    const auto pb = s.find(b, pa + a.size());
+    return pb != std::string::npos && pb - pa <= room;
+}
+
+} // namespace
+
+// 11a. No flag and no settings key: S1 armed, S2 off.
+TEST(GoodCitizenDefaults, S2BodyDefaultsOff)
+{
+    const auto p = dgb_posture(TxServeLevers{});
+    EXPECT_TRUE(p.arm_embedded_utxo);
+    EXPECT_FALSE(p.arm_serve_mempool_body) << "S2 is armed with no flag";
+}
+
+// 11b. --embedded-serve-mempool-txs (bare or =true) alone: S1 armed, S2 off.
+TEST(GoodCitizenDefaults, S1FlagAloneDoesNotArmS2)
+{
+    TxServeLevers lv;
+    lv.embedded_utxo.on = true;
+    const auto p = dgb_posture(lv);
+    EXPECT_TRUE(p.arm_embedded_utxo);
+    EXPECT_FALSE(p.arm_serve_mempool_body) << "--embedded-serve-mempool-txs armed S2";
+}
+
+// 11c. --embedded-serve-mempool-body (or the settings key set to true) arms
+//      S2, with S1 at its default or given.
+TEST(GoodCitizenDefaults, S2BodyFlagArmsS2)
+{
+    TxServeLevers lv;
+    lv.serve_mempool_body.on = true;
+    auto p = dgb_posture(lv);
+    EXPECT_TRUE(p.arm_embedded_utxo);
+    EXPECT_TRUE(p.arm_serve_mempool_body) << "--embedded-serve-mempool-body did not arm S2";
+    lv.embedded_utxo.on = true;
+    p = dgb_posture(lv);
+    EXPECT_TRUE(p.arm_serve_mempool_body);
+}
+
+// 11d. --embedded-serve-mempool-body=false (or the key set to false) keeps
+//      S2 off, also beside the bare flag: an explicit off wins.
+TEST(GoodCitizenDefaults, S2BodyEqFalseKeepsItOff)
+{
+    TxServeLevers lv;
+    lv.serve_mempool_body.explicit_off = true;
+    EXPECT_FALSE(dgb_posture(lv).arm_serve_mempool_body);
+    EXPECT_TRUE(dgb_posture(lv).arm_embedded_utxo) << "the S2 opt-out turned S1 off";
+    lv.serve_mempool_body.on = true;
+    EXPECT_FALSE(dgb_posture(lv).arm_serve_mempool_body) << "=false beside the bare flag armed S2";
+}
+
+// 11e. main_dgb feeds each lever from its own flag and settings key: S1 from
+//      --embedded-serve-mempool-txs / embedded.serve_mempool_txs only, S2
+//      from --embedded-serve-mempool-body / embedded.serve_mempool_body
+//      (read only when no CLI spelling was given), and S2 is served from
+//      arm_serve_mempool_body with the view open.
+TEST(GoodCitizenDefaults, MainDgbMapsEachFlagToItsOwnLever)
+{
+    const std::string s = main_dgb_code();
+    ASSERT_FALSE(s.empty());
+    const auto npos = std::string::npos;
+
+    EXPECT_EQ(count_in(s, "{serve_mempool_txs, serve_mempool_txs_off}"), 1u)
+        << "the S1 flag feeds more than the S1 lever";
+    EXPECT_TRUE(follows(s, "{serve_mempool_txs, serve_mempool_txs_off},",
+                        "{serve_mempool_body_on, serve_mempool_body_off}}", 160))
+        << "the S2 lever is not fed from --embedded-serve-mempool-body";
+    EXPECT_NE(s.find("/*serve_mempool_body_default_on=*/false);"), npos) << "S2 is not off by default";
+
+    EXPECT_TRUE(follows(s, "\"--embedded-serve-mempool-body\") == 0)", "serve_mempool_body_on = true;", 60));
+    EXPECT_TRUE(follows(s, "\"--embedded-serve-mempool-body=true\") == 0)", "serve_mempool_body_on = true;", 60));
+    EXPECT_TRUE(follows(s, "\"--embedded-serve-mempool-body=false\") == 0)", "serve_mempool_body_off = true;", 60));
+    EXPECT_TRUE(follows(s, "\"--embedded-serve-mempool-txs\") == 0)", "serve_mempool_txs = true;", 60));
+    EXPECT_EQ(count_in(s, "serve_mempool_body_on = true;"), 2u) << "another path arms S2";
+
+    EXPECT_TRUE(follows(s, "if (!serve_mempool_body_on && !serve_mempool_body_off",
+                        "rc.file_set(\"embedded.serve_mempool_body\")", 160))
+        << "the settings key is not read, or it overrides the CLI";
+    EXPECT_TRUE(follows(s, "rc.get_tri(\"embedded.serve_mempool_body\")",
+                        "case cs::TriBool::True:  serve_mempool_body_on  = true; break;", 160));
+    EXPECT_TRUE(follows(s, "case cs::TriBool::True:  serve_mempool_body_on  = true; break;",
+                        "case cs::TriBool::False: serve_mempool_body_off = true; break;", 160));
+    EXPECT_TRUE(follows(s, "serve_mempool_txs, serve_mempool_txs_off,",
+                        "serve_mempool_body_on, serve_mempool_body_off,", 160))
+        << "run_node does not get the S2 flags";
+
+    EXPECT_NE(s.find("const bool serve_mempool_body = tx_serve_posture.arm_serve_mempool_body && dgb_utxo_ptr != nullptr;"),
+              npos);
+    EXPECT_EQ(s.find("arm_serve_mempool_txs"), npos) << "the old S2 field is still read";
 }

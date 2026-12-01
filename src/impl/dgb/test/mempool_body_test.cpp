@@ -160,6 +160,8 @@ MempoolBodyParams params(uint32_t height = kHeight)
     p.tip_mtp = kTipMtp;
     p.room = BlockRoom{dgb::coin::kDgbMaxBlockWeight, dgb::coin::kDgbMaxBlockSigopsCost};
     p.allow_witness = true;
+    // Every tx eligible: the announce quorum has its own tests.
+    p.tx_eligible = [](const uint256&) { return true; };
     return p;
 }
 
@@ -793,9 +795,9 @@ TEST(DgbMempoolBody, AScriptHashBareCheckMultisigSpendCosts80)
     EXPECT_EQ(b.body.txs[at].sigops, 80u) << "P2SH bare CHECKMULTISIG: 20 x 4";
 }
 
-// 1001 such spends against the block's 80,000 sigop cost: 1000 fit; the
-// lowest-feerate one is left out as "sigop-room". Their legacy count is 0,
-// so a legacy-only count would have taken all 1001.
+// 1001 such spends against the block's 80,000 sigop cost: each has legacy
+// count 0 and cost 80; 1000 fit (80,000), and the lowest-feerate one is
+// left out as "sigop-room".
 TEST(DgbMempoolBody, AFullSigopCountTrimsWhatALegacyCountWouldTake)
 {
     Rig r;
@@ -831,6 +833,23 @@ TEST(DgbMempoolBody, ATxWhoseCoinLeftTheViewIsExcluded)
     EXPECT_FALSE(in_body(b, gone)) << "a tx whose input the view no longer holds is in the body";
     EXPECT_EQ(reason_of(b, gone), "input-missing");
     EXPECT_TRUE(in_body(b, kept));
+}
+
+// A coin of the view at the block's height h or above (a block being
+// connected) is not spent: "coin-not-below-height"; at h - 1 it is.
+TEST(DgbMempoolBody, ACoinNotBelowTheBlocksHeightIsNotSpent)
+{
+    Rig r;
+    const uint256 at_h = r.add(make_tx({r.seed(1'000'000, kHeight)}, {900'000}));
+    const uint256 above = r.add(make_tx({r.seed(1'000'000, kHeight + 1)}, {900'000}));
+    const uint256 below = r.add(make_tx({r.seed(1'000'000, kHeight - 1)}, {900'000}));
+    ASSERT_TRUE(r.priced(at_h));
+    ASSERT_TRUE(r.priced(above));
+    const MempoolBody b = r.select(params());
+    EXPECT_FALSE(in_body(b, at_h)) << "a coin at the block's height was spent";
+    EXPECT_EQ(reason_of(b, at_h), "coin-not-below-height");
+    EXPECT_EQ(reason_of(b, above), "coin-not-below-height");
+    EXPECT_TRUE(in_body(b, below));
 }
 
 // Weight room for one of two txs: only the higher-feerate one.
@@ -970,7 +989,7 @@ TEST(DgbMempoolBody, TxEligibleRefusalIsNotQuorum)
     EXPECT_EQ(body.total_fees, 50'000u);
 
     const MempoolBody all = r.select(params());
-    EXPECT_EQ(all.body.txs.size(), 3u) << "no hook: a priced tx was left out";
+    EXPECT_EQ(all.body.txs.size(), 3u) << "every tx eligible: a priced tx was left out";
     EXPECT_EQ(all.quorum_refused, 0u);
 
     p.tx_eligible = dgb::coin::announce_quorum_unwired();
@@ -978,4 +997,53 @@ TEST(DgbMempoolBody, TxEligibleRefusalIsNotQuorum)
     EXPECT_TRUE(none.body.txs.empty()) << "announce_quorum_unwired accepted a tx";
     EXPECT_EQ(none.quorum_refused, 3u);
     EXPECT_EQ(none.total_fees, 0u);
+
+    // No hook refuses, as announce_quorum_unwired does.
+    p.tx_eligible = dgb::coin::MempoolTxEligibleFn{};
+    const MempoolBody unset = r.select(p);
+    EXPECT_TRUE(unset.body.txs.empty()) << "no hook: a tx was taken";
+    EXPECT_EQ(unset.quorum_refused, 3u);
+    EXPECT_EQ(reason_of(unset, a), "not-quorum");
+}
+
+// The quorum hook is asked the wtxid of the copy the pool holds. A copy of
+// the same txid with another witness is another key: the pool keeps the
+// first copy, and a hook that accepts only the other copy's wtxid refuses
+// the tx.
+TEST(DgbMempoolBody, TheQuorumKeysByTheStoredCopysWtxid)
+{
+    Rig r;
+    const Bytes redeem = multisig_2_of_3();
+    auto held = make_tx({r.seed(1'000'000, 1, false, p2wsh(0x33))}, {900'000});
+    held.vin[0].scriptWitness.stack = {Bytes{}, sig(), sig(), redeem};
+    auto other = held;
+    other.vin[0].scriptWitness.stack = {Bytes{}, Bytes(71, 0x31), sig(), redeem};
+    const uint256 txid = r.add(held);
+    ASSERT_EQ(compute_txid(other), txid);
+    EXPECT_FALSE(r.pool.add_tx(other, &r.view)) << "the pool took a second copy of the txid";
+    const auto wtxid_of = [](const MutableTransaction& tx) {
+        auto packed = pack(dgb::coin::TX_WITH_WITNESS(tx));
+        return Hash(packed.get_span());
+    };
+    const uint256 held_key = wtxid_of(held);
+    const uint256 other_key = wtxid_of(other);
+    ASSERT_NE(held_key, txid);
+    ASSERT_NE(held_key, other_key);
+
+    MempoolBodyParams p = params();
+    std::vector<uint256> asked;
+    p.tx_eligible = [&](const uint256& key) {
+        asked.push_back(key);
+        return true;
+    };
+    const MempoolBody b = r.select(p);
+    ASSERT_EQ(asked.size(), 1u);
+    EXPECT_EQ(asked[0], held_key) << "the hook was not asked the stored copy's wtxid";
+    ASSERT_TRUE(in_body(b, txid));
+    EXPECT_EQ(b.body.txs[pos_in(b, txid)].wtxid, held_key);
+
+    p.tx_eligible = [&](const uint256& key) { return key == other_key; };
+    const MempoolBody refused = r.select(p);
+    EXPECT_FALSE(in_body(refused, txid)) << "the other copy's announcements admitted the stored copy";
+    EXPECT_EQ(reason_of(refused, txid), "not-quorum");
 }

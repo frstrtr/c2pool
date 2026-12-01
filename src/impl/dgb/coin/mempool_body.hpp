@@ -19,10 +19,11 @@
 //   (c) feerate fee * 1000 / vsize >= min_feerate_sat_per_kvb;
 //   (d) no witness when the coinbase carries no witness commitment;
 //   (e) IsFinalTx at height h with the tip's median time past (BIP113);
-//   (e2) params.tx_eligible accepts the txid (the announce quorum: a tx
-//       announced by at least 2 peers in distinct netgroups); refused:
-//       "not-quorum", counted in MempoolBody::quorum_refused; no hook: every
-//       tx passes;
+//   (e2) params.tx_eligible accepts the wtxid of the pool's copy (the
+//       announce quorum: a tx announced by at least 2 peers in distinct
+//       netgroups, keyed by wtxid, so a copy of the txid with another
+//       witness is another key); refused or no hook: "not-quorum", counted
+//       in MempoolBody::quorum_refused;
 //   (f) every input is a coin of the view below height h, or an output of a
 //       tx selected earlier in this body; an input of an in-pool parent that
 //       is unpriced or not selected excludes the tx; an outpoint spent by an
@@ -249,9 +250,12 @@ inline std::optional<int64_t> tx_sigop_cost(const MutableTransaction& tx,
 // ─── The selector ───────────────────────────────────────────────────────────
 
 /// Whether a tx may enter the body: the announce quorum (the tx was announced
-/// by at least 2 peers in distinct netgroups). False: the tx is left out as
+/// by at least 2 peers in distinct netgroups). Its argument is the wtxid of
+/// the copy the pool holds (the txid when it carries no witness): the quorum
+/// keys by wtxid, so announcements of one witness never count for a copy of
+/// the same txid with another witness. False: the tx is left out as
 /// "not-quorum".
-using MempoolTxEligibleFn = std::function<bool(const uint256& txid)>;
+using MempoolTxEligibleFn = std::function<bool(const uint256& wtxid)>;
 
 /// The eligibility hook until the announce-quorum helper is wired: it refuses
 /// every tx, so a body built with it holds none.
@@ -269,8 +273,8 @@ struct MempoolBodyParams {
     /// src/policy/policy.h: `static const unsigned int DEFAULT_BLOCK_MIN_TX_FEE
     /// = 100000;` (sat/kvB), BlockAssembler's blockMinFeeRate.
     uint64_t  min_feerate_sat_per_kvb = 100000;
-    /// Check (e2), asked once per candidate that passed (a)-(e); empty: every
-    /// tx passes it.
+    /// Check (e2), asked once per candidate that passed (a)-(e), with the
+    /// pool copy's wtxid; empty: every tx is refused ("not-quorum").
     MempoolTxEligibleFn tx_eligible;
 };
 
@@ -397,8 +401,14 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
         // (e) IsFinalTx at h with the tip's median time past.
         if (!is_final_tx(tx, block.height, block.mtp)) { exclude(i, "non-final"); continue; }
 
-        // (e2) The announce quorum.
-        if (params.tx_eligible && !params.tx_eligible(e.txid)) {
+        // (e2) The announce quorum, keyed by the pool copy's wtxid; no hook
+        // refuses.
+        uint256 wtxid = e.txid;
+        if (tx.HasWitness()) {
+            auto packed = pack(TX_WITH_WITNESS(tx));
+            wtxid = Hash(packed.get_span());
+        }
+        if (!params.tx_eligible || !params.tx_eligible(wtxid)) {
             ++out.quorum_refused;
             exclude(i, "not-quorum");
             continue;

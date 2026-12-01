@@ -1652,7 +1652,8 @@ destination.
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `--merged SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]` (repeatable) | — | Embedded DOGE aux backend (`-DAUX_DOGE` build; DOGE chain_id 98, P2P 22556). |
 | `--doge-p2p-address HOST`, `--doge-p2p-port PORT`, `--embedded-doge` | — | DOGE peer overrides; `--embedded-doge` forces the embedded path. |
-| `--embedded-serve-mempool-txs[=true\|=false]` | posture default | Arm / opt out of the embedded UTXO fee-proof lane. CLI wins over the settings file. |
+| `--embedded-serve-mempool-txs[=true\|=false]` | on | Arm / opt out of the embedded UTXO fee-proof lane (S1): a fee-bearing advisory template. It does not put mempool txs in the stratum jobs. CLI wins over the settings file. |
+| `--embedded-serve-mempool-body[=true\|=false]` | off | S2: the stratum jobs carry the fee-proven mempool body (settings key `embedded.serve_mempool_body`). Needs the fee-proof lane; only an explicit `true` arms it. No tx is served until the announce quorum is wired (every tx is refused). CLI wins over the settings file. |
 
 ### c2pool-bch — Bitcoin Cash (SHA256d)
 

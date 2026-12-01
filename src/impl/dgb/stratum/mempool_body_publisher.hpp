@@ -12,6 +12,8 @@
 //     reads no header chain; the stratum io thread only reads the published
 //     body (current_template);
 //   - stop(): no build after it returns; it waits for a build in progress.
+// The tip is read by a TipFn (default: DGBWorkSource::mempool_body_tip), in
+// request() only.
 // The work source is held weakly: once it is gone a request does nothing.
 // ---------------------------------------------------------------------------
 
@@ -25,6 +27,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,7 +40,14 @@ namespace dgb::stratum
 class MempoolBodyPublisher
 {
 public:
-    explicit MempoolBodyPublisher(std::weak_ptr<DGBWorkSource> ws) : ws_(std::move(ws)) {}
+    /// The block to build for, read in request() (the header chain's
+    /// thread); empty: the work source's mempool_body_tip.
+    using TipFn = std::function<std::optional<DGBWorkSource::MempoolBodyTip>()>;
+
+    explicit MempoolBodyPublisher(std::weak_ptr<DGBWorkSource> ws, TipFn tip = {})
+        : ws_(std::move(ws)), tip_fn_(std::move(tip))
+    {
+    }
     ~MempoolBodyPublisher() { stop(); }
 
     MempoolBodyPublisher(const MempoolBodyPublisher&) = delete;
@@ -52,7 +62,7 @@ public:
         const auto ws = ws_.lock();
         if (!ws)
             return;
-        auto tip = ws->mempool_body_tip();
+        auto tip = tip_fn_ ? tip_fn_() : ws->mempool_body_tip();
         if (!tip)
             return;
         bool post = false;
@@ -113,6 +123,7 @@ private:
     }
 
     std::weak_ptr<DGBWorkSource>                  ws_;
+    TipFn                                         tip_fn_;
     std::atomic<bool>                             stopped_{false};
     std::atomic<uint64_t>                         builds_{0};
     std::mutex                                    pending_mutex_;

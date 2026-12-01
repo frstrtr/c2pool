@@ -496,8 +496,9 @@ public:
     /// The coins the body's inputs spend (main_dgb: view_coin_lookup over the
     /// UTXO view); unset: no body.
     void set_mempool_coin_lookup(dgb::coin::MempoolCoinLookup fn);
-    /// Check (e2) of the selector, the announce quorum. Unset or empty:
-    /// every tx is refused ("not-quorum").
+    /// Check (e2) of the selector, the announce quorum, asked the wtxid of
+    /// the pool's copy of each tx. Unset or empty: every tx is refused
+    /// ("not-quorum").
     void set_mempool_tx_eligible(dgb::coin::MempoolTxEligibleFn fn);
     /// Witness transactions may enter the body (segwit active); default
     /// false. A job whose coinbase carries no witness commitment keeps only
@@ -533,12 +534,6 @@ public:
     /// (publish_mempool_body); it reads no header chain. Nothing when serve
     /// is off or a seam is unset. True when the work generation moved.
     bool build_mempool_body(const MempoolBodyTip& tip);
-    /// Publish `v` as the mempool body (build_mempool_body's last step; also
-    /// a test seam). A null body is published as an empty one. True, and the
-    /// work generation moves, when a template for `v`'s block takes other
-    /// transactions or fees from it than from the body published before (a
-    /// body for another block, or one with no transactions, gives none).
-    bool publish_mempool_body(MempoolBodyView v);
     /// The published body (none before the first build).
     std::shared_ptr<const MempoolBodyView> published_mempool_body() const;
     /// Counts since start.
@@ -733,6 +728,14 @@ private:
     std::shared_ptr<const MempoolBodyView> mempool_body_for(
         const std::string& prev, uint32_t height,
         std::shared_ptr<const MempoolBodyView>* matched) const;
+    /// Publish `v` as the mempool body (build_mempool_body's last step). A
+    /// null body is published as an empty one. True, and the work generation
+    /// moves, when a template for `v`'s block takes other transactions or
+    /// fees from it than from the body published before (a body for another
+    /// block, or one with no transactions, gives none).
+    bool publish_mempool_body(MempoolBodyView v);
+    /// The tests' way to publish a body of their own (mempool_job_body_test).
+    friend struct MempoolBodyTestAccess;
     std::atomic<bool>                       serve_mempool_txs_{false};
     std::atomic<bool>                       mempool_allow_witness_{false};
     mutable std::mutex                      mempool_body_mutex_;

@@ -139,7 +139,7 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 #   utxo_snapshot_pin -- S2: digest-gated pin file for a snapshot newer than the built-in pin (CLI: --embedded-utxo-snapshot-pin)
 #   superblock -- daemonless superblock payee sourcing (CLI: --embedded-superblock)
 #   govsync -- observe-only governance store (CLI: --embedded-govsync)
-#   serve_mempool_txs -- fee-carrying templates (daemonless default ON; DGB: advisory GBT only -- the mined stratum job stays coinbase-only until the S2 job-commit lands) (CLI: --embedded-serve-mempool-txs)
+#   serve_mempool_txs -- fee-carrying templates (daemonless default ON; DGB: the S1 fee-proof lane only, the stratum job body is --embedded-serve-mempool-body) (CLI: --embedded-serve-mempool-txs)
 #   tx_serve_own_set [money] -- serve-time self-validation referee (default ON) (CLI: --embedded-tx-serve-own-set)
 #   mempool_ingest -- coin-P2P MSG_TX pull (default ON) (CLI: --embedded-mempool-ingest)
 #   ingest_isdlock -- MSG_ISDLOCK feed (default ON) (CLI: --embedded-ingest-isdlock)

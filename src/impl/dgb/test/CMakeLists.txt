@@ -156,13 +156,20 @@ if (BUILD_TESTING AND GTest_FOUND)
     # in-memory UTXO view. Folded into this target (no new executable).
     # tx_request_test.cpp: the coin P2P node takes a `tx` only as the answer
     # to its own getdata (coin/tx_request_tracker.hpp), new_tx with its peer.
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp)
+    # utxo_connect_flush_test.cpp: the full_block connect of the fee-proof
+    # view is all or nothing (coin/utxo_accrual.hpp connect_and_flush) over a
+    # real UTXOViewDB in a temp dir. It and mempool_ingest_test.cpp read
+    # main_dgb.cpp (DGB_MAIN_SRC, source guard of the live wiring).
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp
+                   utxo_connect_flush_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain
         nlohmann_json::nlohmann_json)
+    target_compile_definitions(dgb_mempool_ingest_test PRIVATE
+        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp")
     gtest_add_tests(dgb_mempool_ingest_test "" AUTO)
 
     # --- #82: won-block reconstructor BODY (as_block composition) ----------
@@ -361,6 +368,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # miner is never served the stub coinbase (real core::StratumServer rig).
     # mempool_job_body_test.cpp: the job body from the embedded mempool
     # (build_mempool_body, MempoolBodyPublisher, current_template's order).
+    # mempool_body_segwit_test.cpp: a P2WPKH spend from the mempool body
+    # reaches the won block (mining_submit) with its witness under the
+    # coinbase's witness commitment; without the commitment the job stops
+    # before the first witness tx.
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -370,7 +381,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp mempool_job_body_test.cpp)
+                   gbt_poller_test.cpp mempool_job_body_test.cpp mempool_body_segwit_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

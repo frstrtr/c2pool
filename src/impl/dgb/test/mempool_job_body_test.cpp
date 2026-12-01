@@ -16,7 +16,8 @@
 //     fitting_prefix cut (the fees of the kept prefix only);
 //   - serve off, the view not at the tip, the unwired quorum, a body tx
 //     without a fee, a body for another block: coinbase-only; a body
-//     selected while the view moved is not published;
+//     selected while the view moved is not published; a coin at the
+//     template's height (connected, not flushed) is not spent;
 //   - digibyted's fresh agreeing body comes first; stale or for another
 //     block, the mempool body;
 //   - with 1, 200 and 4000 PPLNS payees a full body fits the block: weight
@@ -69,6 +70,16 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace dgb::stratum {
+// DGBWorkSource's friend: publishes a body the test made.
+struct MempoolBodyTestAccess {
+    static bool publish(DGBWorkSource& ws, DGBWorkSource::MempoolBodyView v)
+    {
+        return ws.publish_mempool_body(std::move(v));
+    }
+};
+} // namespace dgb::stratum
 
 #ifndef DGB_MAIN_SRC
 #error "DGB_MAIN_SRC must be defined by CMake to the path of src/c2pool/main_dgb.cpp"
@@ -650,6 +661,35 @@ TEST(DgbMempoolJobBody, ABodySelectedWhileTheViewMovedIsNotPublished)
     EXPECT_EQ(r.job().txs.size(), 1u);
 }
 
+// The connect->flush window: the view already holds the coins of a block at
+// the template's height (connected, not flushed) while its best block is
+// still the tip. A priced tx spending such a coin is not in the body (the
+// selector's "coin-not-below-height"); a tx spending a coin below is.
+TEST(DgbMempoolJobBody, ACoinAtTheTemplatesHeightIsNotSpent)
+{
+    Rig r;
+    r.accept_all();
+    r.ws->set_serve_mempool_txs(true);
+    const uint256 below = r.add_priced(100'000'000, 40'000);
+    const Outpoint op(uint256(static_cast<uint64_t>(0xc0ffee)), 0);
+    r.view.add_coin(op, core::coin::Coin(100'000'000, script(p2pkh(0x11)), kHeight, false));
+    const MutableTransaction tx = Rig::spend(op, 100'000'000 - 50'000, p2pkh(0x22));
+    ASSERT_TRUE(r.mempool.add_tx(tx, &r.view));
+    const uint256 at = compute_txid(tx);
+    ASSERT_TRUE(r.mempool.get_entry(at)->fee_known) << "the tx spending the new block's coin is unpriced";
+    r.fee_of[at] = 50'000;
+
+    EXPECT_TRUE(r.build());
+    const auto pub = r.ws->published_mempool_body();
+    ASSERT_TRUE(pub);
+    ASSERT_EQ(pub->body->txs.size(), 1u) << "a coin at the template's height was spent in its body";
+    EXPECT_EQ(pub->body->txs[0].txid, below);
+    const JobView j = r.job();
+    ASSERT_EQ(j.txids.size(), 1u);
+    EXPECT_EQ(j.txids[0], below);
+    expect_value_invariant(r, j);
+}
+
 // The use-time belt: a published body holding a tx without a fee is dropped
 // (coinbase-only, counted); a body for another block (prevhash or height)
 // is not served.
@@ -669,21 +709,21 @@ TEST(DgbMempoolJobBody, ABodyTxWithoutAFeeOrForAnotherBlockIsNotServed)
     auto body = std::make_shared<dgb::coin::TemplateBody>(*good->body);
     body->txs[0].fee.reset();
     no_fee.body = body;
-    r.ws->publish_mempool_body(no_fee);
+    dgb::stratum::MempoolBodyTestAccess::publish(*r.ws, no_fee);
     const uint64_t dropped = r.ws->mempool_body_counters().fees_unknown;
     expect_coinbase_only(r, r.job(), "a body tx without a fee was served");
     EXPECT_GT(r.ws->mempool_body_counters().fees_unknown, dropped) << "the fee-unknown drop was not counted";
 
     WS::MempoolBodyView other_prev = *good;
     other_prev.prev = std::string(63, '0') + "1";
-    r.ws->publish_mempool_body(other_prev);
+    dgb::stratum::MempoolBodyTestAccess::publish(*r.ws, other_prev);
     expect_coinbase_only(r, r.job(), "a body for another prevhash was served");
     WS::MempoolBodyView other_height = *good;
     other_height.height = kHeight + 1;
-    r.ws->publish_mempool_body(other_height);
+    dgb::stratum::MempoolBodyTestAccess::publish(*r.ws, other_height);
     expect_coinbase_only(r, r.job(), "a body for another height was served");
 
-    r.ws->publish_mempool_body(*good);
+    dgb::stratum::MempoolBodyTestAccess::publish(*r.ws, *good);
     EXPECT_EQ(r.job().txs.size(), 1u);
 }
 
@@ -777,9 +817,9 @@ TEST(DgbMempoolJobBody, AFullBodyFitsBesideOneTo4000Payees)
 }
 
 // The selection runs on the publisher's thread, once per request() (made on
-// the header chain's thread, here this one); building templates and jobs
-// never selects (the hook is not asked), and a stopped publisher builds
-// nothing.
+// the header chain's thread, here this one), and the tip is read in
+// request() on that thread; building templates and jobs never selects (the
+// hook is not asked), and a stopped publisher builds nothing.
 TEST(DgbMempoolJobBody, TheBodyIsBuiltOnThePublisherThreadOnly)
 {
     Rig r;
@@ -787,7 +827,14 @@ TEST(DgbMempoolJobBody, TheBodyIsBuiltOnThePublisherThreadOnly)
     r.ws->set_serve_mempool_txs(true);
     r.add_priced(100'000'000, 40'000);
     r.add_priced(100'000'000, 41'000);
-    dgb::stratum::MempoolBodyPublisher publisher(r.ws);
+    std::vector<std::thread::id> tip_threads;   // under r.mu
+    dgb::stratum::MempoolBodyPublisher publisher(r.ws, [&]() {
+        {
+            std::lock_guard<std::mutex> l(r.mu);
+            tip_threads.push_back(std::this_thread::get_id());
+        }
+        return r.ws->mempool_body_tip();
+    });
     const auto wait_builds = [&](uint64_t n) {
         for (int i = 0; i < 1000 && publisher.builds() < n; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -808,6 +855,9 @@ TEST(DgbMempoolJobBody, TheBodyIsBuiltOnThePublisherThreadOnly)
         ASSERT_FALSE(r.hook_threads.empty());
         for (const auto& id : r.hook_threads)
             EXPECT_EQ(id, *worker) << "the body was selected off the publisher's thread";
+        ASSERT_EQ(tip_threads.size(), 2u) << "the tip was not read once per request()";
+        for (const auto& id : tip_threads)
+            EXPECT_EQ(id, std::this_thread::get_id()) << "the header chain was read off the request() caller's thread";
     }
     publisher.stop();
     ASSERT_EQ(r.ws->published_mempool_body()->body->txs.size(), 3u);
@@ -834,7 +884,7 @@ TEST(DgbMempoolJobBody, MainDgbWiresTheBodyFailClosed)
 {
     const std::string s = main_src_code();
     ASSERT_FALSE(s.empty());
-    EXPECT_NE(s.find("const bool serve_mempool_body = tx_serve_posture.arm_serve_mempool_txs && dgb_utxo_ptr != nullptr;"),
+    EXPECT_NE(s.find("const bool serve_mempool_body = tx_serve_posture.arm_serve_mempool_body && dgb_utxo_ptr != nullptr;"),
               std::string::npos);
     EXPECT_NE(s.find("work_source->set_serve_mempool_txs(serve_mempool_body);"), std::string::npos);
     EXPECT_EQ(count_of(s, "set_serve_mempool_txs("), 1u);
