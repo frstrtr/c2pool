@@ -54,6 +54,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -103,25 +104,30 @@ public:
         // a side-branch body whose header is known; folding one (for example
         // a competing sibling of the next block) would put the fold on a
         // branch the header chain never switched to (#2069 follow-up).
+        bool ok = false;
+        bool served = true;
         if (m_canonical_hash_at) {
             const auto want = m_canonical_hash_at(height);
             if (!want || !(*want == hash)) {
                 ++m_gate_drops;
-                return false;
+                served = false;
             }
         }
-        const bool ok = m_fold->on_replay_block(height, hash, block);
-        // Retain the body only when it is the block the fold now sits on, so
-        // the undo half has exactly the block it must disconnect. A
-        // redelivery of a different block at the tip height is acked by the
-        // fold but must not replace the retained body.
-        if (ok && m_fold->have_cursor() && m_fold->best_height() == height &&
-            m_fold->best_hash() == hash) {
-            m_bodies[height] = block;
-            prune_bodies_locked();
+        if (served) {
+            ok = m_fold->on_replay_block(height, hash, block);
+            // Retain the body only when it is the block the fold now sits on,
+            // so the undo half has exactly the block it must disconnect. A
+            // redelivery of a different block at the tip height is acked by
+            // the fold but must not replace the retained body.
+            if (ok && m_fold->have_cursor() && m_fold->best_height() == height &&
+                m_fold->best_hash() == hash)
+                retain_folded_locked(height, hash, &block);
         }
-        if (ok)
-            drain_locked(m_canonical_hash_at);
+        // Drain whatever happened to this body: a declined or refused body can
+        // still unblock a cached parent that the served chain now names (for
+        // example after a reorg that reached the controller without a
+        // handle_reorg). One map lookup when nothing is cached at tip+1.
+        drain_locked(m_canonical_hash_at);
         return ok;
     }
 
@@ -158,6 +164,11 @@ public:
                 m_reorg_stranded = true;  // fail-closed
                 return false;
             }
+            // The disconnected body goes back to the roll-forward cache: a
+            // reorg back onto it (the flip-and-back pattern) needs it again,
+            // and block_connected will not deliver it a second time.
+            const uint256 undone = block_identity(it->second);
+            stash_locked(h, undone, std::move(it->second));
             m_bodies.erase(it);
         }
         drain_locked(canonical_hash_at);
@@ -204,6 +215,12 @@ public:
         std::lock_guard<std::mutex> lk(m_mu);
         return m_pending_count;
     }
+    /// Whether the roll-forward cache holds any body at `height`.
+    bool pending_at(uint32_t height) const
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        return m_pending.count(height) != 0;
+    }
 
     bool reorg_stranded() const
     {
@@ -232,18 +249,51 @@ private:
         return ::dash::crypto::hash_x11(packed.get_span());
     }
 
-    // Roll-forward cache: bodies by height, then identity. Bounded by the
-    // undo window; the lowest heights are evicted first.
-    void stash_locked(uint32_t height, const uint256& hash, const BlockType& block)
+    // Roll-forward cache: bodies not folded, by height, then identity. A body
+    // lives either here or (once folded) in m_bodies, never in both. Bounded
+    // by the undo window: first drop heights a reorg can no longer reach
+    // (at or below fold tip - window), then the heights farthest above the
+    // tip, so the bodies right after the fold tip are the last to go.
+    void stash_locked(uint32_t height, const uint256& hash, BlockType block)
     {
         auto& level = m_pending[height];
-        if (level.emplace(hash, block).second)
+        if (level.emplace(hash, std::move(block)).second)
             ++m_pending_count;
+        if (m_pending_count <= m_body_ring_cap) return;
+        const uint32_t tip = (m_fold && m_fold->have_cursor()) ? m_fold->best_height() : 0;
         while (m_pending_count > m_body_ring_cap && !m_pending.empty()) {
             auto lowest = m_pending.begin();
-            m_pending_count -= lowest->second.size();
-            m_pending.erase(lowest);
+            if (static_cast<uint64_t>(lowest->first) + m_body_ring_cap <= tip) {
+                m_pending_count -= lowest->second.size();
+                m_pending.erase(lowest);
+                continue;
+            }
+            auto highest = std::prev(m_pending.end());
+            m_pending_count -= highest->second.size();
+            m_pending.erase(highest);
         }
+    }
+
+    // Move a body just folded at `height` from the cache into the undo ring.
+    // If the cache no longer holds it (evicted on arrival), copy `fallback`,
+    // so the undo half always has the tip body.
+    void retain_folded_locked(uint32_t height, const uint256& hash,
+                              const BlockType* fallback = nullptr)
+    {
+        auto level = m_pending.find(height);
+        if (level != m_pending.end()) {
+            auto it = level->second.find(hash);
+            if (it != level->second.end()) {
+                m_bodies[height] = std::move(it->second);
+                level->second.erase(it);
+                --m_pending_count;
+                if (level->second.empty()) m_pending.erase(level);
+                prune_bodies_locked();
+                return;
+            }
+        }
+        if (fallback) m_bodies[height] = *fallback;
+        prune_bodies_locked();
     }
 
     // Fold cached bodies forward from the fold tip while the next one is
@@ -275,10 +325,10 @@ private:
                 }
                 if (!body) return;
             }
-            const BlockType b = *body;
-            if (!m_fold->on_replay_block(h, id, b)) return;
-            m_bodies[h] = b;
-            prune_bodies_locked();
+            // `body` stays valid: neither the fold nor the hash function
+            // touches m_pending.
+            if (!m_fold->on_replay_block(h, id, *body)) return;
+            retain_folded_locked(h, id);
         }
     }
 

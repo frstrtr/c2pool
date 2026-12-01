@@ -1133,10 +1133,13 @@ TEST(FoldLiveController, RedeliveredDifferentTipBodyKeepsRetainedBody)
     };
     EXPECT_TRUE(ctl.handle_reorg(canonical));
     EXPECT_FALSE(ctl.reorg_stranded());
-    EXPECT_EQ(fold->best_height(), 1u);
+    // x is undone with x's own body; y, cached when it was redelivered, is
+    // now the served block at h2 and rolls forward.
+    EXPECT_EQ(fold->best_height(), 2u);
+    EXPECT_EQ(fold->best_hash().GetHex(), header_identity(y).GetHex());
     ::core::coin::Coin c;
     EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
-        << "x's spend of A is undone with x's own body";
+        << "x's spend of A is undone; y does not spend A";
 }
 
 // #2069 follow-up (e): a side-branch sibling of the next block arrives before
@@ -1331,7 +1334,8 @@ TEST(FoldLiveController, DrainNeverFoldsAnUnservedCachedBody)
     EXPECT_FALSE(r.fold->get_coin(::core::coin::Outpoint(dash_txid(s3.m_txs[0]), 0), c));
 }
 
-// The cache is bounded by the undo window; the lowest heights go first.
+// The cache is bounded by the undo window. Above the fold tip the heights
+// farthest away go first, so the bodies right after the tip stay.
 TEST(FoldLiveController, RollForwardCacheIsBounded)
 {
     RollForwardRig r(/*undo_window=*/4);
@@ -1342,8 +1346,52 @@ TEST(FoldLiveController, RollForwardCacheIsBounded)
                                       fake_block_hash(900 + h), h);
         EXPECT_FALSE(ctl.on_block_connected(side, h));
     }
-    EXPECT_LE(ctl.pending_bodies(), 4u);
-    EXPECT_GT(ctl.pending_bodies(), 0u);
+    EXPECT_EQ(ctl.pending_bodies(), 4u);
+    for (uint32_t h = 3; h <= 6; ++h)
+        EXPECT_TRUE(ctl.pending_at(h)) << "near the fold tip, kept: h=" << h;
+    for (uint32_t h = 7; h <= 12; ++h)
+        EXPECT_FALSE(ctl.pending_at(h)) << "far above the tip, evicted: h=" << h;
+}
+
+// a2 arrives while h2 is not yet served (declined, cached). The served chain
+// then names a2 and a3, but no handle_reorg reaches the controller (a reorg
+// can arrive inside one header batch). a3 is refused as a gap; the drain that
+// runs after the refusal folds the cached a2, then a3.
+TEST(FoldLiveController, DrainAfterARefusedBodyFoldsANowServedParent)
+{
+    RollForwardRig r;
+    r.chain.erase(2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a2, 2)) << "h2 not served yet";
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    r.chain[2] = header_identity(r.a2);
+    r.chain[3] = header_identity(r.a3);
+    EXPECT_FALSE(ctl.on_block_connected(r.a3, 3)) << "gap at the moment it arrives";
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a2 then a3 drained from the cache";
+}
+
+// Without a served-chain function the drain picks the single cached body that
+// links onto the fold tip, and stops when two cached bodies both do.
+TEST(FoldLiveController, DrainWithoutServedChainUsesLinkageAndStopsOnAmbiguity)
+{
+    {
+        RollForwardRig r;
+        FoldLiveController ctl(r.fold);                    // no served-chain fn
+        EXPECT_FALSE(ctl.on_block_connected(r.a3, 3));
+        ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+        EXPECT_EQ(r.fold->best_height(), 3u) << "the single linking body drains";
+    }
+    {
+        RollForwardRig r;
+        FoldLiveController ctl(r.fold);
+        auto c3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xC3)}})},
+                                    header_identity(r.a2), 31);
+        EXPECT_FALSE(ctl.on_block_connected(r.a3, 3));
+        EXPECT_FALSE(ctl.on_block_connected(c3, 3));
+        ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+        EXPECT_EQ(r.fold->best_height(), 2u) << "two bodies link onto a2: ambiguous";
+    }
 }
 
 // #2069 follow-up (e): main_dash builds the live fold with prev-hash linkage
