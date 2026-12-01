@@ -458,6 +458,9 @@ void empty_chain_work()
 
 } // namespace ec
 
+// (20) relayed transactions in the template (bip110_relay_template_kat.cpp).
+int run_relay_template_kat();
+
 int main() {
     using namespace bip110::coin;
     std::printf("bip110_m3_serving_kat — daemonless tx-serving reward-safety\n");
@@ -1099,6 +1102,9 @@ int main() {
 
     // ── (17) empty share chain: a mineable, coinbase-only job ────────────────
     ec::empty_chain_work();
+
+    // ── (20) relayed transactions in the template (bip110_relay_template_kat.cpp)
+    g_fail += run_relay_template_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

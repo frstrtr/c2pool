@@ -28,6 +28,8 @@
 //       connected in chain order by the BLAKE2b identity; the won-block relay,
 //       the mempool's parent fetches, the fan-out (relay and crawl only, never
 //       a pooled peer), the driver and the dashboard.
+//   [T] peer_has_witness follows the NODE_WITNESS bit of the peer's
+//       version (none before it).
 
 #include <impl/bip110/coin/coin_peer_pool_p2p.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
@@ -579,6 +581,34 @@ int run_coin_peer_pool_p2p_kat()
             ++rows;
         CHECK(rows == 2 && has(src, "coin_pool ? coin_pool->live_count() : 0"),
               "[F] the dashboard lists and counts the pooled peers");
+    }
+
+    // ── [T] NODE_WITNESS, from the peer's version ─────────────────────────────
+    {
+        constexpr uint64_t kWitness = uint64_t{1} << 3;
+        for (const uint64_t services : {1 | kWitness | p2p::COIN_NODE_BLAKE2B, 1 | p2p::COIN_NODE_BLAKE2B}) {
+            boost::asio::io_context ioc;
+            KatConfig cfg;
+            bip110::interfaces::Node sink;
+            auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+            boost::asio::ip::tcp::acceptor acc(ioc, {boost::asio::ip::make_address("127.0.0.1"), 0});
+            auto mine = std::make_unique<boost::asio::ip::tcp::socket>(ioc);
+            mine->connect(acc.local_endpoint());
+            boost::asio::ip::tcp::socket theirs(ioc);
+            acc.accept(theirs);
+            node->connected(core::make_socket(std::move(mine), core::connection_type::outgoing, node.get()));
+            CHECK(!node->peer_has_witness(), "[T] before the peer's version: no NODE_WITNESS");
+            node->handle(p2p::message_version::make_raw(
+                             70016, services, core::timestamp(),
+                             addr_t{services, NetService("127.0.0.1", 8333)},
+                             addr_t{services, NetService("0.0.0.0", 8333)},
+                             core::random::random_nonce(), "/kat:1.0/", 100),
+                         NetService("127.0.0.1", 8333));
+            if (services & kWitness)
+                CHECK(node->peer_has_witness(), "[T] a version with NODE_WITNESS: peer_has_witness");
+            else
+                CHECK(!node->peer_has_witness(), "[T] a version without NODE_WITNESS: not peer_has_witness");
+        }
     }
 
     std::printf("%s\n", g_fail == 0 ? "bip110_coin_peer_pool_p2p_kat PASS" : "bip110_coin_peer_pool_p2p_kat FAIL");

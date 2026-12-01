@@ -534,6 +534,7 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # coinbase-only.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
+    bip110_relay_template_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
