@@ -1106,13 +1106,13 @@ nlohmann::json BTCWorkSource::mining_submit(
 
         uint256 share_hash;
         std::vector<unsigned char> share_payout_script;   // the found-block record's miner
+        bool no_payout = false;   // the job's coinbase committed no payout: no share
         if (create_fn) {
-            // Reconstruct the miner's payout_script from the username.
-            // address_to_script handles bech32 (P2WPKH/P2WSH) + base58
-            // (P2PKH/P2SH). Empty script (unsupported address format)
-            // means the share can still be ADDED locally but won't carry
-            // a payout — peers will reject it on consensus check, which
-            // we tolerate during dev.
+            // The share's payout. A stratum job carries the payout its coinbase
+            // (its ref_hash) committed, fixed when the session built the job
+            // (JobSnapshot::has_payout / payout_script): the share carries
+            // exactly that one, whatever the session's login is at submit time.
+            // A job without one (no per-connection coinbase): the username's.
             // Node-owner fee (p2pool -f/--fee): apply the SAME deterministic
             // substitution build_connection_coinbase used at job-build time, so
             // the share this mint commits carries the identity the frozen job
@@ -1130,7 +1130,9 @@ nlohmann::json BTCWorkSource::mining_submit(
             // the TRUE network (mainnet/testnet/regtest) so a --regtest payout
             // address is accepted rather than rejected as Foreign.
             std::vector<unsigned char> miner_script;
-            {
+            if (job->has_payout) {
+                miner_script = job->payout_script;
+            } else {
                 auto amatch = core::classify_address_for_coin(
                     username, btc::address_acceptance(is_testnet_, is_regtest_),
                     miner_script);
@@ -1148,11 +1150,20 @@ nlohmann::json BTCWorkSource::mining_submit(
                 : MergedScripts{};
             share_payout_script = payout_script;
 
-            try {
-                share_hash = create_fn(coinbase, header, *job, payout_script, job_merged);
-            } catch (const std::exception& e) {
-                LOG_WARNING << tag << " create_share_fn threw: "
-                            << e.what() << " — share not added";
+            // A job whose coinbase committed no payout (built before the
+            // session's login): no share. The block and any merged block this
+            // solve meets go out regardless.
+            no_payout = job->has_payout && payout_script.empty();
+            if (no_payout) {
+                LOG_INFO << tag << " no share: the job's coinbase committed no payout user=" << username
+                         << " pow_hash=" << pow_hex_short << " job=" << job_id;
+            } else {
+                try {
+                    share_hash = create_fn(coinbase, header, *job, payout_script, job_merged);
+                } catch (const std::exception& e) {
+                    LOG_WARNING << tag << " create_share_fn threw: "
+                                << e.what() << " — share not added";
+                }
             }
         }
 
@@ -1161,7 +1172,7 @@ nlohmann::json BTCWorkSource::mining_submit(
                      << " share_hash=" << share_hash.GetHex().substr(0, 16)
                      << " pow_hash="   << pow_hex_short
                      << " job=" << job_id;
-        } else if (create_fn) {
+        } else if (create_fn && !no_payout) {
             // Callback was wired but couldn't add (tracker busy, prev_share
             // unknown, PoW recheck failed inside create_local_share, etc.).
             // Miner still gets a success reply since their PoW was valid.
