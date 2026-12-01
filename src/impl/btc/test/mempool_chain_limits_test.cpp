@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// ---------------------------------------------------------------------------
+// Bitcoin Core's mempool package limits in the BTC mempool (policy/policy.h):
+// at most 25 txs / 101,000 vbytes in a tx's in-pool ancestry and in any of its
+// ancestors' descendants, the tx itself included. Refusals are counted
+// (too-long-mempool-chain / too-long-mempool-descendants); the package counters
+// stay exact as txs leave; and the template selection's fixed-point passes
+// stay bounded by the chain depth.
+// Rides btc_share_test.
+// ---------------------------------------------------------------------------
+
+#include <gtest/gtest.h>
+
+#include <impl/btc/coin/block.hpp>
+#include <impl/btc/coin/mempool.hpp>
+#include <impl/btc/coin/transaction.hpp>
+#include <core/uint256.hpp>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace {
+
+using btc::coin::Mempool;
+using btc::coin::MutableTransaction;
+using btc::coin::TxIn;
+using btc::coin::TxOut;
+using btc::coin::compute_txid;
+
+// Spends (prev, index); `outputs` outputs; an output script of `script_len`.
+MutableTransaction spend(const uint256& prev, uint32_t index, size_t outputs = 1, size_t script_len = 22)
+{
+    MutableTransaction tx;
+    tx.version  = 2;
+    tx.locktime = 0;
+    TxIn in;
+    in.prevout.hash  = prev;
+    in.prevout.index = index;
+    in.sequence      = 0xffffffff;
+    tx.vin.push_back(in);
+    for (size_t i = 0; i < outputs; ++i) {
+        TxOut out;
+        out.value = 1000;
+        out.scriptPubKey.m_data.assign(script_len, 0x51);
+        tx.vout.push_back(out);
+    }
+    return tx;
+}
+
+uint256 coin(unsigned n)
+{
+    uint256 h;
+    h.SetHex(std::to_string(900000 + n));
+    return h;
+}
+
+}  // namespace
+
+TEST(BtcMempoolChainLimits, CoreValues)
+{
+    EXPECT_EQ(btc::coin::kMaxAncestorCount, 25u);
+    EXPECT_EQ(btc::coin::kMaxAncestorVsize, 101'000u);
+    EXPECT_EQ(btc::coin::kMaxDescendantCount, 25u);
+    EXPECT_EQ(btc::coin::kMaxDescendantVsize, 101'000u);
+}
+
+// A 5,000-link chain with rising feerates: no tx past 25 deep is admitted,
+// and the selection's passes stay within the depth.
+TEST(BtcMempoolChainLimits, LongChainIsCutAndSelectionStaysBounded)
+{
+    Mempool pool;
+    uint256 prev = coin(1);
+    size_t admitted = 0;
+    std::vector<bool> in_pool;
+    for (unsigned i = 0; i < 5000; ++i) {
+        const auto tx = spend(prev, 0);
+        const bool ok = pool.add_tx(tx);
+        in_pool.push_back(ok);
+        if (ok) {
+            ++admitted;
+            pool.set_tx_fee(compute_txid(tx), 1000 + i);   // each child out-pays its parent
+        }
+        prev = compute_txid(tx);
+    }
+    // The first 25 links are admitted, the 26th is refused.
+    for (unsigned i = 0; i < 25; ++i)
+        EXPECT_TRUE(in_pool[i]) << i;
+    EXPECT_FALSE(in_pool[25]);
+    EXPECT_GE(pool.refused_too_long_chain(), 1u);
+    EXPECT_LT(admitted, 5000u);
+    // A refused link leaves its child parentless in the pool: a new chain
+    // starts there, and no entry is ever deeper than 25.
+    prev = coin(1);
+    for (unsigned i = 0; i < 5000; ++i) {
+        const auto tx = spend(prev, 0);
+        prev = compute_txid(tx);
+        if (auto p = pool.package_of(prev))
+            EXPECT_LE((*p)[0], 25u) << "link " << i;
+    }
+    auto [sel, fees] = pool.get_sorted_txs_with_fees(4'000'000);
+    EXPECT_GT(sel.size(), 0u);
+    EXPECT_LE(pool.last_selection_passes(), 26u);   // the depth, plus the pass that adds nothing
+}
+
+// A parent's descendants: 24 children fill its package (25). Core's CPFP
+// carve-out lets one more small child with that single ancestor in (26); a
+// large one, or a 26th child, is refused.
+TEST(BtcMempoolChainLimits, DescendantLimitAndCarveOut)
+{
+    EXPECT_EQ(btc::coin::kExtraDescendantTxVsize, 10'000u);
+    Mempool pool;
+    const auto parent = spend(coin(2), 0, /*outputs=*/30);
+    ASSERT_TRUE(pool.add_tx(parent));
+    const uint256 pid = compute_txid(parent);
+    for (uint32_t i = 0; i < 24; ++i)
+        ASSERT_TRUE(pool.add_tx(spend(pid, i))) << i;
+    EXPECT_EQ((*pool.package_of(pid))[2], 25u);
+    EXPECT_FALSE(pool.add_tx(spend(pid, 24, 1, /*script_len=*/12'000)));   // over 10,000 vbytes
+    EXPECT_EQ(pool.refused_too_long_descendants(), 1u);
+    EXPECT_TRUE(pool.add_tx(spend(pid, 25)));                               // the carve-out
+    EXPECT_EQ((*pool.package_of(pid))[2], 26u);
+    EXPECT_FALSE(pool.add_tx(spend(pid, 26)));
+    EXPECT_EQ(pool.refused_too_long_descendants(), 2u);
+}
+
+// Children before parents: a 5,000-link chain offered child first never
+// links into a chain deeper than 25, and a gap filled between two 24-link
+// pieces is refused.
+TEST(BtcMempoolChainLimits, ChildFirstOrderAndGapFillAreHeldToTheLimit)
+{
+    std::vector<MutableTransaction> chain;
+    uint256 prev = coin(6);
+    for (unsigned i = 0; i < 5000; ++i) {
+        chain.push_back(spend(prev, 0));
+        prev = compute_txid(chain.back());
+    }
+    Mempool pool;
+    for (size_t i = chain.size(); i-- > 0;) {
+        if (pool.add_tx(chain[i]))
+            pool.set_tx_fee(compute_txid(chain[i]), 1000 + i);
+    }
+    for (const auto& tx : chain)
+        if (auto p = pool.package_of(compute_txid(tx))) {
+            EXPECT_LE((*p)[0], 25u);
+            EXPECT_LE((*p)[2], 25u);
+        }
+    // A late parent of 25 already in the pool fails on its own descendants.
+    EXPECT_GE(pool.refused_too_long_chain() + pool.refused_too_long_descendants(), 1u);
+    auto [sel, fees] = pool.get_sorted_txs_with_fees(4'000'000);
+    EXPECT_LE(pool.last_selection_passes(), 26u);
+
+    // Gap fill: links 0..23 and 25..48 in the pool, link 24 offered last.
+    Mempool gap;
+    for (size_t i = 0; i < 49; ++i)
+        if (i != 24)
+            ASSERT_TRUE(gap.add_tx(chain[i])) << i;
+    EXPECT_FALSE(gap.add_tx(chain[24]));   // the first piece's root would get 48 descendants
+    EXPECT_EQ(gap.refused_too_long_chain() + gap.refused_too_long_descendants(), 1u);
+}
+
+// A parent that arrives after its children counts them as its own
+// descendants: with 24 children in the pool it is admitted (25 with itself);
+// with 25 it is refused (too-long-mempool-descendants); and so is one whose
+// children's vbytes take its package past 101,000.
+TEST(BtcMempoolChainLimits, ALateParentCountsItsChildren)
+{
+    const auto parent = spend(coin(7), 0, /*outputs=*/30);
+    const uint256 pid = compute_txid(parent);
+
+    Mempool ok;
+    for (uint32_t i = 0; i < 24; ++i)
+        ASSERT_TRUE(ok.add_tx(spend(pid, i))) << i;
+    ASSERT_TRUE(ok.add_tx(parent));
+    EXPECT_EQ((*ok.package_of(pid))[2], 25u);
+
+    Mempool over;
+    for (uint32_t i = 0; i < 25; ++i)
+        ASSERT_TRUE(over.add_tx(spend(pid, i))) << i;
+    EXPECT_FALSE(over.add_tx(parent));
+    EXPECT_EQ(over.refused_too_long_descendants(), 1u);
+    EXPECT_FALSE(over.package_of(pid).has_value());
+
+    // Two children of ~50,160 vbytes and the ~980-vbyte parent: ~101,300.
+    Mempool big;
+    ASSERT_TRUE(big.add_tx(spend(pid, 0, 1, /*script_len=*/50'100)));
+    ASSERT_TRUE(big.add_tx(spend(pid, 1, 1, /*script_len=*/50'100)));
+    EXPECT_FALSE(big.add_tx(parent));
+    EXPECT_EQ(big.refused_too_long_descendants(), 1u);
+}
+
+// The size limits: 101,000 vbytes of ancestry.
+TEST(BtcMempoolChainLimits, AncestorSizeLimit)
+{
+    Mempool pool;
+    const auto big = spend(coin(3), 0, 1, /*script_len=*/99'950);   // ~100,000 vbytes
+    ASSERT_TRUE(pool.add_tx(big));
+    const auto bp = *pool.package_of(compute_txid(big));
+    ASSERT_GT(bp[1], 99'900u);
+    ASSERT_LE(bp[1], 101'000u);
+    const auto child = spend(compute_txid(big), 0, 1, /*script_len=*/2'000);
+    EXPECT_FALSE(pool.add_tx(child));
+    EXPECT_EQ(pool.refused_too_long_chain(), 1u);
+}
+
+// Counters stay exact when a tx leaves from the middle of a chain, or its
+// root confirms.
+TEST(BtcMempoolChainLimits, CountersFollowRemovals)
+{
+    Mempool pool;
+    const auto a = spend(coin(4), 0);
+    const auto b = spend(compute_txid(a), 0);
+    const auto c = spend(compute_txid(b), 0);
+    ASSERT_TRUE(pool.add_tx(a));
+    ASSERT_TRUE(pool.add_tx(b));
+    ASSERT_TRUE(pool.add_tx(c));
+    EXPECT_EQ((*pool.package_of(compute_txid(a)))[2], 3u);
+    EXPECT_EQ((*pool.package_of(compute_txid(c)))[0], 3u);
+
+    pool.remove_tx(compute_txid(b));   // the middle leaves
+    EXPECT_EQ((*pool.package_of(compute_txid(a)))[2], 1u);
+    EXPECT_EQ((*pool.package_of(compute_txid(c)))[0], 1u);
+
+    Mempool p2;
+    ASSERT_TRUE(p2.add_tx(a));
+    ASSERT_TRUE(p2.add_tx(b));
+    btc::coin::BlockType block;
+    block.m_txs.push_back(a);   // the root confirms
+    p2.remove_for_block(block);
+    const auto pb = *p2.package_of(compute_txid(b));
+    EXPECT_EQ(pb[0], 1u);
+    EXPECT_EQ(pb[2], 1u);
+}
+
+// A child with several inputs arrives first (its parents missing), then
+// chains of 23 end in each of its parents: its ancestry stays within 25 --
+// the parent that would take it past the limit is refused.
+TEST(BtcMempoolChainLimits, ManyChainsIntoOneChildAreHeldToTheLimit)
+{
+    constexpr unsigned kChains = 3, kLinks = 23;
+    std::vector<std::vector<MutableTransaction>> chains(kChains);
+    for (unsigned c = 0; c < kChains; ++c) {
+        uint256 prev = coin(100 + c);
+        for (unsigned i = 0; i < kLinks; ++i) {
+            chains[c].push_back(spend(prev, 0));
+            prev = compute_txid(chains[c].back());
+        }
+    }
+    MutableTransaction d;
+    d.version  = 2;
+    d.locktime = 0;
+    for (unsigned c = 0; c < kChains; ++c) {
+        TxIn in;
+        in.prevout.hash  = compute_txid(chains[c].back());
+        in.prevout.index = 0;
+        in.sequence      = 0xffffffff;
+        d.vin.push_back(in);
+    }
+    TxOut out;
+    out.value = 1000;
+    out.scriptPubKey.m_data.assign(22, 0x51);
+    d.vout.push_back(out);
+
+    Mempool pool;
+    ASSERT_TRUE(pool.add_tx(d));   // its parents are missing
+    for (const auto& tx : chains[0])
+        ASSERT_TRUE(pool.add_tx(tx));
+    EXPECT_EQ((*pool.package_of(compute_txid(d)))[0], kLinks + 1u);
+    for (size_t i = 0; i + 1 < kLinks; ++i)
+        ASSERT_TRUE(pool.add_tx(chains[1][i]));
+    EXPECT_FALSE(pool.add_tx(chains[1].back()));   // would give d 2 x 23 ancestors
+    EXPECT_EQ(pool.refused_too_long_chain(), 1u);
+    EXPECT_LE((*pool.package_of(compute_txid(d)))[0], 25u);
+}
