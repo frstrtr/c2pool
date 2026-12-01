@@ -258,9 +258,13 @@ private:
 
     // Roll-forward cache: bodies not folded, by height, then identity. A body
     // lives either here or (once folded) in m_bodies, never in both. Bounded
-    // by the undo window: first drop heights a reorg can no longer reach
-    // (at or below fold tip - window), then the heights farthest above the
-    // tip, so the bodies right after the fold tip are the last to go.
+    // by the undo window. Forward progress comes first: a cached body at or
+    // below the fold tip is not on the served chain (a served one would be
+    // folded), so those levels go first, lowest height first; only then the
+    // levels above the tip, farthest first, so the bodies right after the
+    // fold tip are the last to go. The cost is that, under pressure, a body a
+    // reorg back would need can be dropped; that fails closed (the fold
+    // withholds until the body comes again or a restart).
     void stash_locked(uint32_t height, const uint256& hash, BlockType block)
     {
         auto& level = m_pending[height];
@@ -270,14 +274,9 @@ private:
         const uint32_t tip = (m_fold && m_fold->have_cursor()) ? m_fold->best_height() : 0;
         while (m_pending_count > m_body_ring_cap && !m_pending.empty()) {
             auto lowest = m_pending.begin();
-            if (static_cast<uint64_t>(lowest->first) + m_body_ring_cap <= tip) {
-                m_pending_count -= lowest->second.size();
-                m_pending.erase(lowest);
-                continue;
-            }
-            auto highest = std::prev(m_pending.end());
-            m_pending_count -= highest->second.size();
-            m_pending.erase(highest);
+            auto victim = (lowest->first <= tip) ? lowest : std::prev(m_pending.end());
+            m_pending_count -= victim->second.size();
+            m_pending.erase(victim);
         }
     }
 
@@ -310,31 +309,26 @@ private:
     // contiguity) still apply; the first refusal stops the drain.
     void drain_locked(const HashAtFn& canonical_hash_at)
     {
+        // No served-chain function, no drain: a parent-hash link alone cannot
+        // tell a body of the served chain from one a reorg just moved back
+        // into the cache (it still links onto the fork point).
+        if (!canonical_hash_at) return;
         while (m_fold && m_fold->have_cursor()) {
             const uint32_t h = m_fold->best_height() + 1;
             auto level = m_pending.find(h);
             if (level == m_pending.end()) return;
-            const BlockType* body = nullptr;
-            uint256 id;
-            if (canonical_hash_at) {
-                const auto want = canonical_hash_at(h);
-                if (!want) return;
-                auto it = level->second.find(*want);
-                if (it == level->second.end()) return;
-                body = &it->second;
-                id = it->first;
-            } else {
-                for (const auto& [cid, cand] : level->second) {
-                    if (!(cand.m_previous_block == m_fold->best_hash())) continue;
-                    if (body) return;  // ambiguous without a served chain
-                    body = &cand;
-                    id = cid;
-                }
-                if (!body) return;
-            }
-            // `body` stays valid: neither the fold nor the hash function
-            // touches m_pending.
-            if (!m_fold->on_replay_block(h, id, *body)) return;
+            // Every step is gated: the body must be the served chain's block
+            // at this height AND link onto the fold tip (checked here, so the
+            // drain's safety does not depend on the fold's linkage option).
+            const auto want = canonical_hash_at(h);
+            if (!want) return;
+            auto it = level->second.find(*want);
+            if (it == level->second.end()) return;
+            if (!(it->second.m_previous_block == m_fold->best_hash())) return;
+            const uint256 id = it->first;
+            // `it` stays valid: neither the fold nor the hash function touches
+            // m_pending.
+            if (!m_fold->on_replay_block(h, id, it->second)) return;
             retain_folded_locked(h, id);
         }
     }
