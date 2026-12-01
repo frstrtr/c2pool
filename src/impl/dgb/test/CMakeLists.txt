@@ -154,7 +154,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mempool_body_test.cpp: select_mempool_body (coin/mempool_body.hpp), the
     # job body from the embedded mempool, over the real Mempool and its
     # in-memory UTXO view. Folded into this target (no new executable).
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp)
+    # tx_request_test.cpp: the coin P2P node takes a `tx` only as the answer
+    # to its own getdata (coin/tx_request_tracker.hpp), new_tx with its peer.
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
@@ -357,6 +359,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # stratum_best_share_test.cpp / stratum_job_rig_test.cpp: the stratum jobs
     # build on the node's best share (locked cell, one best-change hook) and a
     # miner is never served the stub coinbase (real core::StratumServer rig).
+    # mempool_job_body_test.cpp: the job body from the embedded mempool
+    # (build_mempool_body, MempoolBodyPublisher, current_template's order).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -366,7 +370,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp)
+                   gbt_poller_test.cpp mempool_job_body_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

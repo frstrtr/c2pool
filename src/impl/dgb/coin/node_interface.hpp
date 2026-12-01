@@ -13,7 +13,8 @@
 //
 //   work       : Variable<rpc::WorkData>          -- get_work result
 //   new_block  : Event<uint256>                   -- block-hash announce
-//   new_tx     : Event<coin::Transaction>         -- mempool tx relay
+//   new_tx     : Event<coin::Transaction, string> -- mempool tx relay + the
+//                sending peer's key (its address, NetService::to_string())
 //   new_headers: Event<vector<BlockHeaderType>>   -- header-chain feed
 //   full_block : Event<coin::BlockType>           -- full block (txs)
 //   txidcache  : coin::TXIDCache                  -- gbt data -> txid cache
@@ -21,6 +22,7 @@
 // ---------------------------------------------------------------------------
 
 #include <map>
+#include <string>
 #include <vector>
 
 #include "block.hpp"
@@ -43,7 +45,10 @@ struct Node
 {
     Variable<dgb::coin::rpc::WorkData> work;                // get_work result
     Event<uint256> new_block;                               // block_hash
-    Event<coin::Transaction> new_tx;                        // bitcoin_data.tx_type
+    // A relayed tx (bitcoin_data.tx_type) and the key of the peer that sent
+    // it (its address, NetService::to_string()); the announce quorum records
+    // the peers per txid.
+    Event<coin::Transaction, std::string> new_tx;
     Event<std::vector<coin::BlockHeaderType>> new_headers;  // bitcoin_data.block_header_type
     Event<coin::BlockType> full_block;                      // full block with txs
 
