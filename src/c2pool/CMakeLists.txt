@@ -528,6 +528,10 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
 # into this EXISTING allowlisted target rather than a new add_executable -- a new
 # one would silently report "Not Run" (see merged PR #868).
+# Also (17) the work a miner gets on an EMPTY share chain with mempool serving
+# on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
+# PPLNS producer; with a priced tx the sharechain job is mineable and
+# coinbase-only.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
@@ -549,8 +553,10 @@ target_link_libraries(bip110_m3_serving_kat
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
+    Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
+
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
