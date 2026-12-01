@@ -228,9 +228,11 @@ endif()
 # src/btclibs/VENDOR.md) needs libsecp256k1 >= 0.2.0 -- secp256k1_selftest and
 # secp256k1_context_static first shipped there -- built with the schnorrsig and
 # extrakeys modules (BIP340 signatures, BIP341 output-key tweaks). Ubuntu 24.04's
-# libsecp256k1-dev (0.2.0) and Homebrew's secp256k1 have both modules; an
-# upstream source build enables them by default. A library without them is a
-# configure error, never a build that silently cannot check Taproot spends.
+# libsecp256k1-dev (0.2.0) and 26.04's (0.7.0) have both modules; the macOS and
+# Windows builds compile bitcoin-core/secp256k1 from source
+# (scripts/ci/build_macos_deps.sh, the Windows CI and release jobs), whose build
+# enables both by default. A library without them is a configure error, never a
+# build that silently cannot check Taproot spends.
 include(CheckSymbolExists)
 set(CMAKE_REQUIRED_LIBRARIES ${SECP256K1_LIBRARIES})
 set(CMAKE_REQUIRED_INCLUDES ${SECP256K1_INCLUDE_DIRS})
