@@ -351,9 +351,12 @@ private:
     bool periodic_push_started_ = false;
 
     // Handshake deadline (zombie-session fix, StratumConfig::handshake_timeout_
-    // sec): armed at start(), disarmed once authorize completes. A session that
-    // never authorizes (half-open / probe) is dropped when it fires.
+    // sec): armed at start(), disarmed by a successful authorize only. A
+    // session that never authorizes (half-open / probe) or whose authorize is
+    // refused is dropped when it fires; a refused re-authorize arms it again
+    // (handshake_timer_armed_: a deadline is pending).
     boost::asio::steady_timer handshake_timer_;
+    bool handshake_timer_armed_ = false;
 
     // TLS connections only: the TLS handshake runs before the first read and
     // is bounded by the server's TLS handshake timeout (start_tls_handshake).
@@ -403,6 +406,12 @@ private:
     bool template_retry_pending_ = false;
     bool template_waiting_ = false;
     bool template_retry_clean_ = false;
+    // The "job suppressed" WARN line (require_job_snapshot): at most one per
+    // SUPPRESSED_LOG_INTERVAL per session; suppressed_since_log_ counts the
+    // suppressions since the last line, told in the next one.
+    std::optional<std::chrono::steady_clock::time_point> last_suppressed_log_;
+    uint64_t suppressed_since_log_ = 0;
+    static constexpr std::chrono::seconds SUPPRESSED_LOG_INTERVAL{60};
 
 public:
     /// `tls` non-null: a connection from the TLS listener, served over TLS
@@ -537,6 +546,7 @@ private:
     // enable them): apply OS TCP keepalive, arm the authorize deadline.
     void apply_socket_keepalive();
     void arm_handshake_timer();
+    void arm_handshake_timer_if_disarmed();
 
     std::string generate_extranonce1();
     void parse_address_separators(std::string& username, std::string& merged_addr_raw,

@@ -1798,6 +1798,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
             // Merged chains are configured but not attached yet: a login
             // resolved now would miss them (no merged addresses in its shares).
             authorized_ = false;
+            arm_handshake_timer_if_disarmed();
             nlohmann::json response;
             response["id"] = request_id;
             response["result"] = false;
@@ -1805,9 +1806,6 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                 {24, "Unauthorized: the node is starting (merged mining not ready yet); retry shortly", nullptr});
             return response;
         }
-        // Handshake completed -> disarm the authorize deadline (zombie-session fix).
-        handshake_timer_.cancel();
-
         // ─── Steps 1-2: the login's parameters and worker name ───
         // p2pool get_user_details (stratum_username.hpp): the text before the
         // first '+' or '/' is the address (and worker), each "+X" / "/X"
@@ -1955,6 +1953,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                             << " address and not a configured merged chain — refusing "
                                "to authorize (issue #961: would burn the reward)";
                 authorized_ = false;
+                arm_handshake_timer_if_disarmed();
                 nlohmann::json response;
                 response["id"] = request_id;
                 response["result"] = false;
@@ -1982,6 +1981,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                 LOG_WARNING << "[Stratum] REJECTED mining.authorize: "
                             << (username_.empty() ? std::string("(empty login)") : username_) << ": " << why;
                 authorized_ = false;
+                arm_handshake_timer_if_disarmed();
                 nlohmann::json response;
                 response["id"] = request_id;
                 response["result"] = false;
@@ -1991,6 +1991,10 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         }
 
         LOG_INFO << "[Stratum] Mining authorization successful for: " << username_;
+        // The login is accepted: the authorize deadline is disarmed. A refused
+        // authorize (above) leaves it armed.
+        handshake_timer_.cancel();
+        handshake_timer_armed_ = false;
         // The set_merged_addresses sent before the first authorize of this
         // connection are this login's own, for the chains it names no
         // address for itself (its own address wins): committed with the
@@ -3447,13 +3451,26 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         const bool zero_prev = gbt_prevhash.empty()
             || gbt_prevhash.find_first_not_of('0') == std::string::npos;
         if (snapshot_missing || zero_prev) {
-            const std::string& sym =
-                mining_interface_->get_stratum_config().coin_symbol;
-            LOG_WARNING << "[" << (sym.empty() ? "Stratum" : sym)
-                        << "] job suppressed ("
-                        << (snapshot_missing ? "no atomic header+coinbase snapshot"
-                                             : "empty/zero prevhash")
-                        << ") — not serving unmineable/mixed work; retrying in 1s";
+            // One line a minute at most per session; the suppressions in
+            // between are counted into the next line.
+            const auto now_suppressed = std::chrono::steady_clock::now();
+            if (!last_suppressed_log_
+                || now_suppressed - *last_suppressed_log_ >= SUPPRESSED_LOG_INTERVAL) {
+                const std::string& sym =
+                    mining_interface_->get_stratum_config().coin_symbol;
+                const std::string more = suppressed_since_log_
+                    ? " (" + std::to_string(suppressed_since_log_) + " more since the last line)"
+                    : std::string{};
+                LOG_WARNING << "[" << (sym.empty() ? "Stratum" : sym)
+                            << "] job suppressed ("
+                            << (snapshot_missing ? "no atomic header+coinbase snapshot"
+                                                 : "empty/zero prevhash")
+                            << ") — not serving unmineable/mixed work; retrying in 1s" << more;
+                last_suppressed_log_ = now_suppressed;
+                suppressed_since_log_ = 0;
+            } else {
+                ++suppressed_since_log_;
+            }
             retry_notify_when_work_ready(force_clean);
             return;
         }
@@ -3830,19 +3847,31 @@ void StratumSession::arm_handshake_timer()
 {
     // Drop a session that never completes mining.authorize within the deadline
     // (a live rig authorizes in << 1 s; a half-open probe never does). Disarmed
-    // in handle_authorize(). No-op unless configured. Member timer + weak self
-    // keepalive so a fired-after-close callback is a safe no-op.
+    // by a successful authorize only (handle_authorize). No-op unless
+    // configured. Member timer + weak self keepalive so a fired-after-close
+    // callback is a safe no-op.
     const auto& cfg = mining_interface_->get_stratum_config();
     if (cfg.handshake_timeout_sec == 0) return;
     handshake_timer_.expires_after(std::chrono::seconds(cfg.handshake_timeout_sec));
+    handshake_timer_armed_ = true;
     std::weak_ptr<StratumSession> weak = shared_from_this();
     handshake_timer_.async_wait([weak](const boost::system::error_code& ec) {
         if (ec) return;  // cancelled (authorized, or shutdown)
         auto self = weak.lock();
         if (!self) return;
+        self->handshake_timer_armed_ = false;
         if (!self->authorized_ && self->is_connected())
             self->drop_stale("handshake (authorize) deadline");
     });
+}
+
+void StratumSession::arm_handshake_timer_if_disarmed()
+{
+    // A refused authorize leaves the session unauthorized, under the authorize
+    // deadline: the one armed at the accept while it runs, else (a successful
+    // authorize disarmed it) one armed now.
+    if (!handshake_timer_armed_)
+        arm_handshake_timer();
 }
 
 bool StratumSession::idle_reapable(uint32_t timeout, bool keepalive_on) const
@@ -3868,8 +3897,7 @@ const char* StratumSession::reclaim_reason(const core::stratum::StratumConfig& c
 {
     // The authorize deadline, measured from the accept: the same instant the
     // handshake timer (arm_handshake_timer) fires at, so this only matters
-    // for a session whose timer has not run yet or was disarmed by an
-    // authorize that then failed (a refused payout address).
+    // for a session whose timer has not run yet.
     if (!authorized_ && cfg.handshake_timeout_sec > 0
         && seconds_since_connect() >= static_cast<double>(cfg.handshake_timeout_sec))
         return "handshake (authorize) deadline";
