@@ -3993,7 +3993,13 @@ DrainRun drain_run(int kind) {
     ok = ok && h[a.node].on_own_share(*j2, 832, pb::Hash32{}).action == pb::NodeAction::Pending;
     ok = ok && mine_on(h, w, a.node, 1, 850);  // c2 carries both
     const pb::Hash32 c2 = h[a.node].tree().best().id;
-    pb::CarrierBodyV3 body = *h[a.node].bodies().get(c2);
+    const pb::CarrierBodyV3* const c2_body = h[a.node].bodies().get(c2);
+    if (c2_body == nullptr) {
+        check(false, "drain kind " + std::to_string(kind) + ": setup (c2's body at A)");
+        g_relay_lines = nullptr;
+        return out;
+    }
+    pb::CarrierBodyV3 body = *c2_body;
     ok = ok && body.carried.size() == 2 && h[b.node].tree().find(c1) == nullptr && pb::receipt_id(body.own) == c2;
     if (kind == 2 && body.carried.size() == 2) std::swap(body.carried[0], body.carried[1]);
     if (kind == 1) h.bad_pow.insert(c2);
@@ -16158,8 +16164,8 @@ void keyerorder() {
 //   seedfailend      (a) the keying failing: the first counted tip event releases the job (asked again, held), the
 //                    second drops it: none held, no strike, no ban, its source's tokens not reduced, inbound idle;
 //                    (b) the keying healed: L's frame offered again is placed; (c) a later job on the same seed, whose
-//                    keying failed in (a) (the tip events since cleared that record), its builds replaced for 2 events
-//                    (no failure): kept, placed at the third; (d) a job at 1, its retry
+//                    keying failed in (a), its builds replaced for 2 events (no failure): kept, placed at the third;
+//                    (d) a job at 1, its retry
 //                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
 //                    retry queued and not pumped across the next event: not counted, held; pumped: placed
 //   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
@@ -16218,7 +16224,7 @@ void seedfailend() {
         return ok;
     };
     // (c) the seed not resident; every build replaced for 2 events; kept at the third. The seed's keying failed twice in
-    // (a) on this relay: the tip events since cleared that record, so no event here counts
+    // (a) on this relay; no event here counts
     const std::uint64_t e0_c = g.expired();
     g.V.eng.drop(g.seed);
     g.V.eng.forget = -1;
@@ -20070,7 +20076,7 @@ void relayasks() {
               "headers first");
     }
     // Duplicates, kinds, both records, a refused send, no time end, a re-run, the size 256
-    {
+    do {
         FvRig g;
         AskTap tap;
         tap.arm(g);
@@ -20082,6 +20088,10 @@ void relayasks() {
         for (const pb::CarrierNode* x = &g.h[g.l.node].tree().best(); x != nullptr && x->pos > 0 && c.size() < 4;
              x = g.h[g.l.node].tree().find(x->parent))
             c.push_back(x->id);
+        if (c.size() < 4) {
+            check(false, "relayasks: setup (4 of L's carriers collected: " + std::to_string(c.size()) + ")");
+            break;
+        }
         const std::uint64_t f0 = tap.frames[g.l.node];
         const std::uint64_t w0 = g.rv().stats().relay_asks_withheld.load();
         g.rv().test_request_carrier(pl, fv_id(6000));
@@ -20136,9 +20146,9 @@ void relayasks() {
         check(waits, "relayasks: a relay id has no time end (recorded past abandon_timeout_s)");
         check(!ds.empty() && k_rerun == 2, "relayasks: a body-set id is not ended by its frame's re-run");
         check(full && cleared, "relayasks: the relay record clears at 256 (a NEW id at a full record), not before");
-    }
+    } while (false);
     // A withheld receipt ask leaves its `may` unspent; an unanswered id's re-ask after a clear
-    {
+    do {
         FvRig g([](pb::PathbRelayOptions& o) { o.relay_own_asks_max = 4; });
         AskTap tap;
         tap.arm(g);
@@ -20153,7 +20163,13 @@ void relayasks() {
                     .value_or(std::vector<std::uint8_t>{});
         };
         const pb::Hash32 b1 = g.h[g.l.node].tree().best().id;
-        const pb::Hash32 b2 = g.h[g.l.node].tree().find(b1)->parent;
+        const pb::CarrierNode* const n1 = g.h[g.l.node].tree().find(b1);
+        if (n1 == nullptr || g.h[g.l.node].bodies().get(b1) == nullptr ||
+            g.h[g.l.node].bodies().get(n1->parent) == nullptr) {
+            check(false, "relayasks: setup (L's best two bodies)");
+            break;
+        }
+        const pb::Hash32 b2 = n1->parent;
         const pb::Hash32 k1 = block_id(0x71, 1), k2 = block_id(0x71, 2), x = fv_id(8000);
         const std::uint64_t f0 = tap.frames[g.l.node];
         g.rv().test_receipt_asks(pl, k1, fr(b1), pb::Missing::Bodies, x);  // sent
@@ -20190,7 +20206,7 @@ void relayasks() {
         check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
               "relayasks: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
               "relay record clears; the link's down ends the record");
-    }
+    } while (false);
     // The same id asked of another peer through that peer's own path; not again while recorded there
     {
         FvRig g(nullptr, true);
