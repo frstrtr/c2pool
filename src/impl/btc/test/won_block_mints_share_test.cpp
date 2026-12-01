@@ -111,7 +111,8 @@ TEST(BtcWonBlockMintsShare, WonBlockAlsoWritesTheShare)
         [&](const std::vector<unsigned char>& /*full_coinbase*/,
             const std::vector<uint8_t>&       header_80b,
             const core::stratum::JobSnapshot& /*job*/,
-            const std::vector<unsigned char>& /*payout_script*/) -> uint256
+            const std::vector<unsigned char>& /*payout_script*/,
+            const btc::stratum::BTCWorkSource::MergedScripts& /*merged_scripts*/) -> uint256
         {
             share_written = true;
             seen_header   = header_80b;
@@ -143,7 +144,8 @@ TEST(BtcWonBlockMintsShare, WonBlockSurvivesAThrowingShareWrite)
         [](const std::vector<unsigned char>&,
            const std::vector<uint8_t>&,
            const core::stratum::JobSnapshot&,
-           const std::vector<unsigned char>&) -> uint256 {
+           const std::vector<unsigned char>&,
+           const btc::stratum::BTCWorkSource::MergedScripts&) -> uint256 {
             throw std::runtime_error("share write blew up");
         });
 
@@ -168,7 +170,8 @@ TEST(BtcWonBlockMintsShare, PlainShareStillWritesAndDoesNotBroadcast)
         [&](const std::vector<unsigned char>&,
             const std::vector<uint8_t>&,
             const core::stratum::JobSnapshot&,
-            const std::vector<unsigned char>&) -> uint256 {
+            const std::vector<unsigned char>&,
+            const btc::stratum::BTCWorkSource::MergedScripts&) -> uint256 {
             share_written = true;
             return uint256(uint64_t(0x5157));
         });
