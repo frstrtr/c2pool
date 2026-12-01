@@ -81,19 +81,23 @@ private:
     bool m_connected = false;
     std::unique_ptr<core::Timer> m_reconnect_timer;
 
-    // One request at a time on the one HTTP stream. Two threads call this
-    // connection: the IO thread (the stratum submitblock, the GBT tip, the
-    // block-verify getblockheader) and the sharechain compute thread, under
-    // the tracker lock, when a share is a block (won_block_dispatch
-    // submit_block_hex, then record_found_block's getblockheader). Held
-    // across a request's write and read and across every use of m_stream /
-    // m_http_request / m_connected; recursive because the connect check and
-    // a failed request's reconnect send from inside it.
+    // One request at a time on the one HTTP stream. Several threads call
+    // this connection: main_dgb's won-block submitblock thread
+    // (won_block_rpc_pool, which runs the submitblock of both won-block
+    // arms); the thread that fires a won share's m_on_block_found, under the
+    // tracker lock (the sharechain compute thread, or the IO thread for a
+    // share minted from a stratum submission), for record_found_block's
+    // getblockheader; and the IO thread (the block-verify getblockheader;
+    // on regtest, the forced-won seed's getblocktemplate). The GBT poller
+    // has its own connection. Held across a request's write and read and
+    // across every use of m_stream / m_http_request / m_connected; recursive
+    // because the connect check and a failed request's reconnect send from
+    // inside it.
     std::recursive_mutex m_io_mutex;
 
     // One deadline on each Send() call, its retry included, so a digibyted
     // that keeps the socket open but sends nothing cannot hold a caller (and
-    // m_io_mutex, and the other thread behind it) longer. beast's
+    // m_io_mutex, and the other threads behind it) longer. beast's
     // synchronous read/write ignore tcp_stream's expires_after (an
     // async-only timer), and a kernel SO_RCVTIMEO does not bound them
     // either: asio's synchronous recv takes the EAGAIN it gives for

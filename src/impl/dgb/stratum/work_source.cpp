@@ -1330,6 +1330,55 @@ nlohmann::json DGBWorkSource::mining_submit(
         }
     };
 
+    // -- Merged mining (DOGE): submit any aux block THIS submission solves --
+    // Runs once per accepted submission: after the share mint for a share or
+    // a won block whose job carries a frozen ref, and on its own for a won
+    // block whose job carries none (no share is minted from it). A share whose
+    // job carries no frozen ref is refused before it. On the won-block arm it
+    // runs after submit_block_fn_ has returned (main_dgb's hands the block to
+    // the coin P2P relay and to submitblock's own thread, and waits on
+    // neither), so the parent block goes first. Analog of the live-proven
+    // BTC->NMC parent lane (btc work_source.cpp) and p2pool
+    // check_merged_mining. The aux (DOGE) target sits well below the parent
+    // DGB share target, so this runs per accepted share, not only on a won
+    // parent block -- most found DOGE blocks ride ordinary shares.
+    // try_submit_merged_blocks checks the parent hash against each aux target,
+    // rebuilds the AuxPoW proof from the frozen aux header committed in THIS
+    // job's coinbase (keyed by parent hash), and relays via the
+    // CoinBroadcaster. DGB coinb1/coinb2 are witness-free by construction --
+    // correct for the AuxPoW parent-coinbase merkle branch. The submit is
+    // merged_submit_fn_ when set, else the manager's; with neither a
+    // replacement nor a manager with chains it is a no-op.
+    auto submit_merged_blocks = [&]() {
+        if (!merged_submit_fn_ && !(mm_manager_ && mm_manager_->has_chains()))
+            return;
+        try {
+            std::string parent_header_hex =
+                HexStr(Span<const uint8_t>(header.data(), 80));
+            std::string parent_coinbase_hex =
+                HexStr(Span<const uint8_t>(coinbase.data(), coinbase.size()));
+            // dgb::coin::u256 -> core uint256: both hold a 32-byte
+            // little-endian image; serialize pow_hash's limbs LE and read
+            // them back through uint256's LE-vector ctor. The scrypt PoW hash
+            // IS the parent block hash the aux-target gate compares.
+            std::vector<unsigned char> ph_le(32, 0);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 8; ++j)
+                    ph_le[i * 8 + j] =
+                        static_cast<unsigned char>((pow_hash.limb[i] >> (8 * j)) & 0xff);
+            uint256 parent_hash(ph_le);
+            if (merged_submit_fn_)
+                merged_submit_fn_(parent_header_hex, parent_coinbase_hex,
+                                  job->merkle_branches, parent_hash);
+            else
+                mm_manager_->try_submit_merged_blocks(
+                    parent_header_hex, parent_coinbase_hex,
+                    job->merkle_branches, 0, parent_hash);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw: " << e.what();
+        }
+    };
+
     // -- Sharechain mint (#887) --
     // Hand the found-share fields to the run-loop mint dispatch
     // (try_mint_share -> mint_local_share_with_ratchet, #294). SHARED by both
@@ -1355,47 +1404,6 @@ nlohmann::json DGBWorkSource::mining_submit(
     // CONSENSUS: unchanged. Share construction, target derivation and
     // serialisation live entirely inside the (untouched) mint seam -- this
     // changes only WHETHER it is invoked, not what it builds.
-    // The merged (DOGE) check of this submission: for every accepted share,
-    // after its mint, and for a won block whether or not its job carries a
-    // frozen ref (the parent block was dispatched before it either way).
-    auto submit_merged_blocks = [&]() {
-        // ── Merged-mining: submit any aux (DOGE) block THIS share solves ──────
-        // Analog of the live-proven BTC->NMC parent lane (btc work_source.cpp:
-        // 1103-1127) and p2pool check_merged_mining. The aux (DOGE) target sits
-        // well below the parent DGB share target, so this must run per ACCEPTED
-        // SHARE, not only on a won parent block -- most found DOGE blocks ride
-        // ordinary shares. try_submit_merged_blocks self-gates on the aux target
-        // (merged_mining.cpp ~:884), rebuilds the AuxPoW proof from the frozen
-        // aux header committed in THIS job's coinbase (keyed by parent hash), and
-        // relays via the CoinBroadcaster. DGB coinb1/coinb2 are witness-free by
-        // construction -- correct for the AuxPoW parent-coinbase merkle branch.
-        // On the won-block arm this runs AFTER the parent block was already
-        // dispatched (reward invariant preserved). Null manager => no-op.
-        if (mm_manager_ && mm_manager_->has_chains()) {
-            try {
-                std::string parent_header_hex =
-                    HexStr(Span<const uint8_t>(header.data(), 80));
-                std::string parent_coinbase_hex =
-                    HexStr(Span<const uint8_t>(coinbase.data(), coinbase.size()));
-                // dgb::coin::u256 -> core uint256: both hold a 32-byte
-                // little-endian image; serialize pow_hash's limbs LE and read
-                // them back through uint256's LE-vector ctor. The scrypt PoW hash
-                // IS the parent block hash the aux-target gate compares.
-                std::vector<unsigned char> ph_le(32, 0);
-                for (int i = 0; i < 4; ++i)
-                    for (int j = 0; j < 8; ++j)
-                        ph_le[i * 8 + j] =
-                            static_cast<unsigned char>((pow_hash.limb[i] >> (8 * j)) & 0xff);
-                uint256 parent_hash(ph_le);
-                mm_manager_->try_submit_merged_blocks(
-                    parent_header_hex, parent_coinbase_hex,
-                    job->merkle_branches, 0, parent_hash);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw: " << e.what();
-            }
-        }
-    };
-
     auto mint_solved_share = [&](bool won_block) {
         const char* tag = won_block ? "[DGB-STRATUM-BLOCK-SHARE]"
                                     : "[DGB-STRATUM-SHARE]";

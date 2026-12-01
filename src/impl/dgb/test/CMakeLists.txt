@@ -372,8 +372,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         nlohmann_json::nlohmann_json)
     # main_dgb_wiring_test reads main_dgb.cpp (source guard of the live wiring).
     target_compile_definitions(dgb_work_source_test PRIVATE
-        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp"
-        DGB_WORK_SOURCE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../stratum/work_source.cpp")
+        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp")
     gtest_add_tests(dgb_work_source_test "" AUTO)
 
     # dgb_template_builder_test: guards the build_work_template SSOT

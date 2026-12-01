@@ -497,6 +497,20 @@ public:
     /// (DOGE) block a submitted share solves via try_submit_merged_blocks().
     void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
 
+    /// The merged (DOGE) submit mining_submit runs once per accepted
+    /// submission: the parent header (80 bytes) and coinbase as hex, the job's
+    /// merkle branches (hex, internal byte order; the coinbase is leaf 0) and
+    /// the parent's scrypt PoW hash.
+    using MergedSubmitFn = std::function<void(const std::string& parent_header_hex,
+                                              const std::string& parent_coinbase_hex,
+                                              const std::vector<std::string>& parent_merkle_branch,
+                                              const uint256& parent_hash)>;
+    /// Replace the merged submit. Default (empty): try_submit_merged_blocks on
+    /// the manager, run only when a manager with chains is set. A replacement
+    /// runs for every accepted submission, with or without a manager. Set
+    /// before the first submission.
+    void set_merged_submit_fn_for_test(MergedSubmitFn fn) { merged_submit_fn_ = std::move(fn); }
+
     /// #961: mark this node as running on the DGB regtest network so the payout
     /// money-path validates a miner's address against the REGTEST address set
     /// (testnet base58 bytes + "dgbrt" HRP) instead of mainnet — otherwise a
@@ -657,6 +671,8 @@ private:
     // submit below are structural no-ops (standalone DGB coinbase, byte-identical
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
+    // set_merged_submit_fn_for_test; empty: the manager's try_submit_merged_blocks.
+    MergedSubmitFn                       merged_submit_fn_;
 
     // External-daemon GBT tip fallback (set_gbt_tip_fn). Empty until bound in
     // main_dgb; while empty the embedded-empty-chain path is byte-identical to

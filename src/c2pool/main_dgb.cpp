@@ -1095,14 +1095,33 @@ int run_node(const core::CoinParams& params, bool testnet,
         std::function<void(const uint256&, const std::vector<unsigned char>&,
                            const std::string&)>>();
 
+    // submitblock's own thread, for both won-block arms (the sharechain arm's
+    // broadcast_won_block below, the stratum arm's send_stratum_won_block):
+    // the thread that found the block (the io thread for a stratum submission
+    // and the share minted from it, the compute thread for a sharechain share;
+    // the share arms under the tracker lock) does not wait on digibyted.
+    // Declared after coin_node and coin_p2p, so it goes before them; joined at
+    // teardown.
+    auto won_block_rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    // Runs a submitblock job on that thread when digibyted's RPC is wired;
+    // false (nothing run) without it, or once the thread is closed.
+    auto post_won_block_rpc = [&coin_node, won_block_rpc](std::function<void()> job) -> bool {
+        if (!coin_node.has_rpc())
+            return false;
+        return won_block_rpc->post(std::move(job));
+    };
+
     auto dgb_on_block_found = dgb::coin::make_on_block_found(
         /*reconstruct=*/std::move(faithful_reconstruct),
-        /*p2p_relay=*/[&ioc, &coin_p2p, no_p2p_relay](const std::vector<unsigned char>& block_bytes) {
+        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay),
+                       no_p2p_relay](const std::vector<unsigned char>& block_bytes) {
             // #82 PRIMARY arm: relay the won block over the embedded coin-daemon
-            // P2P producer. The sink fires from the compute thread, so post the
-            // peer write onto the io thread (NodeP2P is single-thread-confined).
-            // No-op when --coin-daemon is absent (coin_p2p null) — the RPC
-            // fallback below still fires (dual-path rule).
+            // P2P producer, on the io thread (NodeP2P is single-thread-confined):
+            // make_io_relay dispatches it, inline when the share was found on
+            // the io thread (a share minted from a stratum submission), else
+            // queued to it (the compute thread). No-op when --coin-daemon is
+            // absent (coin_p2p null) — the RPC fallback below still fires
+            // (dual-path rule).
             //
             // --no-p2p-relay (#82 ARM B isolation): suppress ONLY this embedded
             // P2P-relay arm and leave the external-digibyted submitblock seam
@@ -1115,10 +1134,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                           << std::endl;
                 return;
             }
-            if (!coin_p2p) return;
-            io::post(ioc, [&coin_p2p, bytes = block_bytes]() {
-                if (coin_p2p) coin_p2p->submit_block_p2p_raw(bytes);
-            });
+            relay(block_bytes);
         },
         /*seam=*/&coin_node,                       // external-digibyted submitblock fallback
         /*on_found=*/[found_block_report](const uint256& sh,
@@ -1127,7 +1143,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             // Forward to the dashboard/verdict producer once it is bound (below,
             // under --http). No-op while unbound. Telemetry only.
             if (*found_block_report) (*found_block_report)(sh, bytes, hex);
-        });
+        },
+        /*post_rpc=*/post_won_block_rpc);          // submitblock on won_block_rpc_pool
 
     // ARM A dispatch counter — wrap the closure so every won-block dispatch is
     // counted before it runs; a stalled P2P-relay arm shows dispatches==0.
@@ -1624,51 +1641,41 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << "s no-progress failover)" << std::endl;
     }
 
-    // submitblock's own thread for the stratum won-block arm; joined at teardown
-    // before coin_node goes.
-    boost::asio::thread_pool won_block_rpc_pool(1);
-
     // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
     // coin P2P peer and to digibyted's submitblock at once, neither waiting on
-    // the other. The relay is posted to the io thread, as the sharechain arm's;
-    // submitblock runs on its own thread (won_block_rpc_pool), so a slow daemon
-    // holds neither the relay nor the merged (DOGE) check the work source runs
-    // next. --no-p2p-relay drops only the relay. Reuses the coin_node seam the
+    // the other. The relay goes through make_io_relay, as the sharechain arm's:
+    // the stratum session runs on the io thread, so the block is in the coin
+    // peer's write queue before this returns, ahead of the share mint and the
+    // merged (DOGE) check the work source runs next. submitblock runs on
+    // won_block_rpc_pool (only with digibyted's RPC wired), so a slow daemon
+    // holds none of them.
+    // --no-p2p-relay drops only the relay. Reuses the coin_node seam the
     // sharechain arm shares; NodeRPC serializes its requests.
     auto stratum_submit_fn =
-        [&ioc, &coin_p2p, &coin_node, &won_block_rpc_pool, no_p2p_relay, bcast_telem](
-            const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
+        [relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay), post_won_block_rpc,
+         &coin_node, bcast_telem](const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
             std::cout << "[DGB-STRATUM-BLOCK] won block height=" << height
                       << " bytes=" << block_bytes.size()
                       << " — dispatching: P2P relay and submitblock-RPC at once" << std::endl;
             dgb::coin::StratumWonBlock d;
-            d.post_p2p = [&ioc, &coin_p2p, no_p2p_relay](const std::vector<unsigned char>& bytes) {
-                if (no_p2p_relay || !coin_p2p)
-                    return false;
-                io::post(ioc, [&coin_p2p, bytes]() {
-                    if (coin_p2p) coin_p2p->submit_block_p2p_raw(bytes);
-                });
-                return true;
-            };
-            d.post_rpc = [&won_block_rpc_pool](std::function<void()> job) {
-                boost::asio::post(won_block_rpc_pool, std::move(job));
-                return true;
-            };
+            d.post_p2p = relay;
+            d.post_rpc = post_won_block_rpc;
             d.rpc_submit = [&coin_node](const std::string& hex) {
                 return coin_node.submit_block_hex(hex, /*ignore_failure=*/false);
             };
-            d.on_rpc_done = [bcast_telem, height](bool ok) {
+            d.on_rpc_done = [bcast_telem, height](bool ok, bool p2p_sent) {
                 // ARM B telemetry — dashboard-visible submitblock-RPC arm state.
                 bcast_telem->rpc_submits.fetch_add(1, std::memory_order_relaxed);
                 bcast_telem->rpc_ever.store(true, std::memory_order_relaxed);
                 bcast_telem->rpc_last_ok.store(ok, std::memory_order_relaxed);
                 std::cout << "[DGB-STRATUM-BLOCK] submitblock-RPC height=" << height
-                          << (ok ? " ok" : " reached NO sink or was refused") << std::endl;
+                          << (ok ? " ok" : " refused or not answered")
+                          << " (P2P relay " << (p2p_sent ? "sent" : "off") << ")" << std::endl;
             };
             const auto sent = dgb::coin::send_stratum_won_block(d, block_bytes);
             std::cout << "[DGB-STRATUM-BLOCK] height=" << height
-                      << " p2p=" << (sent.p2p ? "posted" : "off")
-                      << " rpc=" << (sent.rpc ? "started" : "off") << std::endl;
+                      << " p2p=" << (sent.p2p ? "sent" : "off")
+                      << " rpc=" << (sent.rpc ? "started" : "off (no digibyted RPC)") << std::endl;
             return sent.any();
         };
 
@@ -3185,11 +3192,14 @@ int run_node(const core::CoinParams& params, bool testnet,
     // objects it references (header_chain / mempool / coin_node) are still
     // alive — explicit reset keeps destruction order safe (stratum_server was
     // declared first, so it would otherwise outlive them).
+    // Waits for the submitblock jobs (and the found-block reports after them)
+    // still queued or running, before the report hook is unbound: NodeRPC's
+    // request deadline bounds each, except a reconnect, which it does not bound.
+    won_block_rpc->close();
     if (found_block_report) *found_block_report = nullptr;  // #995: unbind before mi dies
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
-    won_block_rpc_pool.join();   // a submitblock in flight finishes (NodeRPC deadline)
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);

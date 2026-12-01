@@ -18,8 +18,10 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../coin/block_broadcast.hpp"
@@ -165,4 +167,75 @@ TEST(DgbBlockBroadcast, RpcThrowDoesNotMaskP2pWin) {
     EXPECT_TRUE(r.any());
     EXPECT_STREQ(r.landed_first, "p2p");
     EXPECT_EQ(seam.submit_calls, 1);   // it was attempted (then threw)
+}
+// 8) RPC executor: submitblock runs in the job handed to it, not on the
+//    caller's thread; rpc_dispatched says so and rpc_ok stays a returned ok.
+//    The job submits with ignore_failure (a duplicate after a P2P accept is
+//    no failure) and keeps a throw inside it.
+TEST(DgbBlockBroadcast, RpcExecutorRunsTheSubmitInItsJob) {
+    bool relayed = false;
+    auto relay = [&](const std::vector<unsigned char>&) { relayed = true; };
+    FakeSeam seam; seam.rpc_present = true; seam.submit_ack = true;
+    std::vector<std::function<void()>> jobs;
+    auto post_rpc = [&](std::function<void()> job) { jobs.push_back(std::move(job)); return true; };
+
+    auto r = dgb::coin::broadcast_won_block(relay, &seam, kBytes, kHex, post_rpc);
+
+    EXPECT_TRUE(relayed);
+    EXPECT_TRUE(r.p2p_sent);
+    EXPECT_TRUE(r.rpc_dispatched);
+    EXPECT_FALSE(r.rpc_ok);              // not returned yet
+    EXPECT_TRUE(r.any());
+    EXPECT_STREQ(r.landed_first, "p2p");
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_EQ(seam.submit_calls, 0) << "submitblock ran on the caller's thread";
+    jobs[0]();
+    EXPECT_EQ(seam.submit_calls, 1);
+    EXPECT_TRUE(seam.last_ignore_failure);
+
+    // RPC only, the submit throws: the job keeps it.
+    FakeSeam throwing; throwing.rpc_present = true; throwing.throw_on_submit = true;
+    jobs.clear();
+    r = dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &throwing, kBytes, kHex, post_rpc);
+    EXPECT_FALSE(r.p2p_sent);
+    EXPECT_TRUE(r.rpc_dispatched);
+    EXPECT_FALSE(r.any());               // nothing has reached a sink yet
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_NO_THROW(jobs[0]());
+    EXPECT_EQ(throwing.submit_calls, 1);
+}
+
+// 9) An executor that does not take the job (false, or a throw): submitblock
+//    runs on the caller's thread, as without one (always-fire rule).
+TEST(DgbBlockBroadcast, RpcExecutorThatDoesNotTakeTheJobLeavesTheSubmitHere) {
+    FakeSeam seam; seam.rpc_present = true; seam.submit_ack = true;
+    auto declines = [](std::function<void()>) { return false; };
+    auto r = dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &seam, kBytes, kHex, declines);
+    EXPECT_FALSE(r.rpc_dispatched);
+    EXPECT_TRUE(r.rpc_ok);
+    EXPECT_STREQ(r.landed_first, "rpc");
+    EXPECT_EQ(seam.submit_calls, 1);
+
+    FakeSeam seam2; seam2.rpc_present = true; seam2.submit_ack = true;
+    auto throws = [](std::function<void()>) -> bool { throw std::runtime_error("executor boom"); };
+    dgb::coin::BlockBroadcast r2;
+    ASSERT_NO_THROW({ r2 = dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &seam2, kBytes, kHex, throws); });
+    EXPECT_FALSE(r2.rpc_dispatched);
+    EXPECT_TRUE(r2.rpc_ok);
+    EXPECT_EQ(seam2.submit_calls, 1);
+}
+
+// 10) No RPC sink: the executor is not used.
+TEST(DgbBlockBroadcast, RpcExecutorUnusedWithoutAnRpcSink) {
+    FakeSeam seam; seam.rpc_present = false;
+    int posted = 0;
+    auto post_rpc = [&](std::function<void()>) { ++posted; return true; };
+    auto r = dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, &seam, kBytes, kHex, post_rpc);
+    EXPECT_EQ(posted, 0);
+    EXPECT_FALSE(r.rpc_dispatched);
+    EXPECT_FALSE(r.any());
+    EXPECT_EQ(seam.submit_calls, 0);
+    r = dgb::coin::broadcast_won_block(/*p2p_relay=*/{}, /*seam=*/nullptr, kBytes, kHex, post_rpc);
+    EXPECT_EQ(posted, 0);
+    EXPECT_FALSE(r.rpc_dispatched);
 }

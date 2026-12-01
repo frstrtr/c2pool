@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -138,4 +140,38 @@ TEST(DgbWonBlockDispatch, MissingReconstructorIsSafeNoOp) {
     auto handler = dgb::coin::make_on_block_found(
         /*reconstruct=*/{}, /*p2p_relay=*/{}, /*seam=*/nullptr);
     EXPECT_NO_THROW(handler(hash_a()));
+}
+// 5) RPC executor: the handler hands it the submitblock job and, after it,
+//    the found-block report (its lookup asks digibyted); the thread that
+//    fired m_on_block_found runs neither. The relay runs before the handler
+//    returns; the first job submits the block hex, the second reports.
+TEST(DgbWonBlockDispatch, RpcExecutorTakesTheSubmit) {
+    auto recon = std::make_shared<StubReconstructor>();
+    recon->known = hash_a();
+    FakeSeam seam; seam.rpc_present = true; seam.submit_ack = true;
+    bool did_relay = false;
+    bool reported = false;
+    std::vector<std::function<void()>> jobs;
+
+    auto handler = dgb::coin::make_on_block_found(
+        [recon](const uint256& h) { return (*recon)(h); },
+        /*p2p_relay=*/[&](const std::vector<unsigned char>&) { did_relay = true; },
+        &seam,
+        /*on_found=*/[&](const uint256&, const std::vector<unsigned char>&, const std::string&) {
+            reported = true;
+        },
+        /*post_rpc=*/[&](std::function<void()> job) { jobs.push_back(std::move(job)); return true; });
+
+    handler(hash_a());
+
+    EXPECT_TRUE(did_relay);
+    EXPECT_FALSE(reported) << "the report ran in the handler";
+    ASSERT_EQ(jobs.size(), 2u) << "the submit and the report were not handed to the executor";
+    EXPECT_EQ(seam.submit_calls, 0) << "submitblock ran in the handler";
+    jobs[0]();
+    EXPECT_EQ(seam.submit_calls, 1);
+    EXPECT_EQ(seam.last_hex, kHex);
+    EXPECT_FALSE(reported) << "the report was queued before the submit";
+    jobs[1]();
+    EXPECT_TRUE(reported);
 }
