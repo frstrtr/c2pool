@@ -18,6 +18,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/mempool_fee_stats.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -300,6 +301,73 @@ public:
     size_t byte_size() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
+    }
+
+    /// One block's worth of fees from a greedy by-feerate fill: items taken in
+    /// descending feerate order while they fit in `max_weight`. No dependency
+    /// topology: an estimate (fee_coverage), not a template.
+    struct FeeItem {
+        double   feerate{0};   // sat per vbyte
+        uint32_t weight{0};
+        uint64_t fee{0};
+    };
+    static uint64_t greedy_block_fee(std::vector<FeeItem> items, uint32_t max_weight)
+    {
+        std::sort(items.begin(), items.end(),
+                  [](const FeeItem& a, const FeeItem& b) { return a.feerate > b.feerate; });
+        uint64_t fee = 0, weight = 0;
+        for (const auto& it : items) {
+            if (weight + it.weight > max_weight)
+                continue;
+            weight += it.weight;
+            fee += it.fee;
+        }
+        return fee;
+    }
+
+    /// The mempool's fee coverage (core::MempoolFeeStats' mempool fields):
+    /// priced and unpriced counts, the unpriced txs' vbytes, and an ESTIMATE of
+    /// the fees they would add to a block of `max_weight`: the greedy fill
+    /// from all txs, each unpriced one at the median priced feerate, minus the
+    /// greedy fill from the priced txs only. Unpriced txs are never in a
+    /// template (get_sorted_txs_with_fees takes fee-known txs only).
+    core::MempoolFeeStats fee_coverage(uint32_t max_weight) const {
+        core::MempoolFeeStats st;
+        std::vector<FeeItem> priced;
+        std::vector<uint32_t> unpriced_weights;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            priced.reserve(m_pool.size());
+            for (const auto& [txid, entry] : m_pool) {
+                ++st.tx_count;
+                const uint32_t vsize = (entry.weight + 3) / 4;
+                if (entry.fee_known) {
+                    ++st.priced;
+                    priced.push_back({entry.feerate(), entry.weight, entry.fee});
+                } else {
+                    ++st.unpriced;
+                    st.unpriced_vbytes += vsize;
+                    unpriced_weights.push_back(entry.weight);
+                }
+            }
+        }
+        if (unpriced_weights.empty() || priced.empty())
+            return st;
+        std::vector<double> rates;
+        rates.reserve(priced.size());
+        for (const auto& it : priced)
+            rates.push_back(it.feerate);
+        std::nth_element(rates.begin(), rates.begin() + rates.size() / 2, rates.end());
+        const double median = rates[rates.size() / 2];
+        const uint64_t from_priced = greedy_block_fee(priced, max_weight);
+        std::vector<FeeItem> all = std::move(priced);
+        for (uint32_t w : unpriced_weights) {
+            const uint32_t vsize = (w + 3) / 4;
+            all.push_back({median, w, static_cast<uint64_t>(median * vsize)});
+        }
+        const uint64_t from_all = greedy_block_fee(std::move(all), max_weight);
+        st.marginal_fee_estimate_sat = from_all > from_priced ? from_all - from_priced : 0;
+        return st;
     }
 
     /// Sum of all known fees across mempool transactions.

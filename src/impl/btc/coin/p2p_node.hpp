@@ -43,6 +43,15 @@ std::string parse_net_error(const boost::system::error_code& ec);
 // void connected(std::shared_ptr<core::Socket> socket) = 0;
 // void disconnect() = 0;
 
+/// BIP 35: whether to send `mempool` to a peer with these version services.
+/// Only to one that advertises NODE_BLOOM (0x04): Bitcoin Core disconnects a
+/// peer that sends `mempool` without it (or a mempool permission).
+inline bool bip35_mempool_allowed(uint64_t peer_services)
+{
+    static constexpr uint64_t NODE_BLOOM = 4;
+    return (peer_services & NODE_BLOOM) != 0;
+}
+
 template <typename ConfigType>
 class NodeP2P : public core::ICommunicator, public core::INetwork, public core::Factory<core::Client>
 {
@@ -385,7 +394,7 @@ public:
     /// Peer's service flags from version message (for NODE_BLOOM check etc.)
     uint64_t peer_services() const { return m_peer_services; }
     /// Check if peer supports NODE_BLOOM (required for BIP 35 mempool).
-    bool peer_has_bloom() const { return (m_peer_services & 4) != 0; }
+    bool peer_has_bloom() const { return bip35_mempool_allowed(m_peer_services); }
 
     /// Peer metadata accessors
     uint32_t peer_version() const { return m_peer_version; }
@@ -662,9 +671,8 @@ private:
         // send the mempool message (litecoind net_processing.cpp:3918-3926).
         // Only send if peer advertises NODE_BLOOM in their version services.
         // Normal inv relay delivers NEW txs without BIP 35.
-        static constexpr uint64_t SVC_NODE_BLOOM = 4;
         if (m_request_mempool_on_connect) {
-            if (m_peer_services & SVC_NODE_BLOOM) {
+            if (bip35_mempool_allowed(m_peer_services)) {
                 send_mempool();
                 LOG_INFO << "[" << m_chain_label << "] Sent BIP 35 mempool request"
                          << " (peer has NODE_BLOOM)";

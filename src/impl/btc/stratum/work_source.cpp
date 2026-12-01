@@ -288,6 +288,23 @@ BTCWorkSource::cached_template() const
     return sp;
 }
 
+core::MempoolFeeStats BTCWorkSource::mempool_fee_stats() const
+{
+    using btc::coin::TemplateBuilder;
+    auto st = mempool_.fee_coverage(TemplateBuilder::MAX_BLOCK_WEIGHT - TemplateBuilder::COINBASE_RESERVE);
+    if (auto wd = cached_template()) {
+        const auto& d = wd->m_data;
+        st.template_height = d.value("height", 0u);
+        if (auto it = d.find("transactions"); it != d.end() && it->is_array()) {
+            st.template_tx_count = it->size();
+            for (const auto& t : *it)
+                if (auto f = t.find("fee"); f != t.end() && f->is_number_integer())
+                    st.template_fees_sat += static_cast<uint64_t>(f->get<int64_t>());
+        }
+    }
+    return st;
+}
+
 nlohmann::json BTCWorkSource::get_current_work_template() const
 {
     // TemplateBuilder::build_template already shapes the result as a

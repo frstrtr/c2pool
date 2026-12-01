@@ -32,6 +32,7 @@
 //   - No vardiff feedback loop yet — `update_stratum_worker` records but
 //     doesn't yet drive set_difficulty back to sessions.
 
+#include <core/mempool_fee_stats.hpp>
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
 
@@ -511,6 +512,12 @@ private:
     mutable uint64_t template_cache_epoch_{~0ull};
     // Build-or-reuse the cached template under template_mutex_.
     std::shared_ptr<const btc::coin::rpc::WorkData> cached_template() const;
+public:
+    /// /local_stats "mempool" (core::MempoolFeeStats): the mempool's fee
+    /// coverage and the current template (built if stale, as a miner's fetch
+    /// would build it), so a node with no miners still shows what it would mine.
+    core::MempoolFeeStats mempool_fee_stats() const;
+private:
 
     // Fold the stratum merkle branches from an ALREADY-snapshotted template.
     // build_connection_coinbase uses this overload with the single `wd` it

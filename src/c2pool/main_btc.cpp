@@ -1408,17 +1408,16 @@ int main(int argc, char* argv[])
         // --bitcoind is ALSO supplied the external arm already owns coin_node,
         // so no pool is built and behaviour is unchanged.
         if (bitcoind_host.empty()) {
-            // NOTE: deliberately do NOT enable_mempool_request() on the
-            // standalone arm. These are random public mainnet peers: a BIP 35
-            // `mempool` request to a peer that has not granted us
-            // bloom/permission is exactly what Bitcoin Core drops peers for.
-            // The mempool pull stays armed ONLY on the external-bitcoind arm
-            // above (operator-controlled peer) -- byte-identical there.
+            // BIP 35 on the standalone arm: every pooled peer is armed, and
+            // the driver sends `mempool` only to a peer that advertises
+            // NODE_BLOOM (bip35_mempool_allowed): Bitcoin Core drops a peer
+            // that sends it without that service (or a mempool permission).
             btc::coin::CoinPeerPoolHost ph;
             ph.dial = [&ioc, &config](const NetService& addr, btc::coin::PoolPeerHooks hooks)
                 -> std::unique_ptr<btc::coin::PoolPeer> {
                 return std::make_unique<btc::coin::NodeP2PPoolPeer<btc::Config>>(
-                    &ioc, &config, addr, std::move(hooks));
+                    &ioc, &config, addr, std::move(hooks), std::string(),
+                    [](auto& peer) { peer.enable_mempool_request(); });
             };
             ph.candidates = [&coin_peer_mgr](const std::set<std::string>& exclude) {
                 return coin_peer_mgr->get_peers_to_connect(exclude);
@@ -1926,6 +1925,13 @@ int main(int argc, char* argv[])
                 LOG_INFO << "[EMB] post-tip mempool maintenance: evicted="
                          << evicted << " resolved_fees=" << resolved;
             }
+            // Fee coverage: what the template cannot price (never in it) and
+            // an estimate of the fees that leaves out.
+            const auto fc = mempool.fee_coverage(btc::coin::TemplateBuilder::MAX_BLOCK_WEIGHT
+                                                 - btc::coin::TemplateBuilder::COINBASE_RESERVE);
+            LOG_INFO << "[EMB-BTC] Mempool fee coverage: tx=" << fc.tx_count << " priced=" << fc.priced
+                     << " unpriced=" << fc.unpriced << " unpriced_vbytes=" << fc.unpriced_vbytes
+                     << " marginal_fee_estimate=" << fc.marginal_fee_estimate_sat << " sat";
         });
 
     // submit_block_fn: bridges BTCWorkSource → coin_node.submit_block_p2p_raw
@@ -2920,6 +2926,21 @@ int main(int argc, char* argv[])
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
+        // /local_stats "mempool" (core::MempoolFeeStats): the mempool's fee
+        // coverage and the current template, chained after any coin metrics
+        // already set.
+        {
+            auto prev_metrics = mi->coin_metrics_fn();
+            std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
+            mi->set_coin_metrics_fn([prev_metrics, weak_ws]() {
+                nlohmann::json out = prev_metrics ? prev_metrics() : nlohmann::json::object();
+                if (!out.is_object())
+                    out = nlohmann::json::object();
+                if (auto ws = weak_ws.lock())
+                    out["mempool"] = ws->mempool_fee_stats().to_json();
+                return out;
+            });
+        }
         mi->set_p2p_port(effective_p2p_port);
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
