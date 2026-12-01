@@ -54,6 +54,13 @@ using PoolPeerHooks    = btc::coin::BasicPoolPeerHooks<BchPoolCoin>;
 using CoinPeerPoolHost = btc::coin::BasicCoinPeerPoolHost<BchPoolCoin>;
 using CoinPeerPool     = btc::coin::BasicCoinPeerPool<BchPoolCoin>;
 
+/// The coin peer pool dials its pins only: --coin-p2p-exclusive, or regtest
+/// without --coin-p2p-discover (a LAN test network has no public peers).
+inline bool coin_pool_pins_only(bool exclusive, bool is_regtest, bool discover)
+{
+    return exclusive || (is_regtest && !discover);
+}
+
 /// The pool's candidates: `pins` first, then `manager(taken)` unless
 /// `exclusive`, each address once, none of `exclude` (the pool's slots).
 inline std::vector<PeerEndpoint> pool_candidates(

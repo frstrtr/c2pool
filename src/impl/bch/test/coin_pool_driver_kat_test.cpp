@@ -15,6 +15,8 @@
 //     once and no transaction hash.
 //   RelayReportsWhetherItWasSent: submit_block_raw is false with no
 //     connection and true once the block is written; the peer receives it.
+//     With compact blocks negotiated, the same block sent twice is parsed
+//     once; another block is parsed again.
 // Headers and blocks are synthetic; no chain data is read.
 //
 // Rides the allowlisted bch_embedded_block_broadcast_test executable (its
@@ -411,6 +413,26 @@ void RelayReportsWhetherItWasSent()
     CHECK(sent);
     const auto frames = peer.drain(600ms);
     CHECK(count_cmd(frames, "block") == 1);
+
+    // Compact blocks negotiated: one parse per block.
+    peer.send(p2p::message_sendcmpct::make_raw(false, uint64_t{1}));
+    peer.drain(300ms);
+    BlockType blk2 = blk;
+    blk2.m_nonce += 1;
+    auto packed2 = pack(blk2);
+    const std::vector<unsigned char> bytes2(reinterpret_cast<const unsigned char*>(packed2.data()),
+                                            reinterpret_cast<const unsigned char*>(packed2.data())
+                                                + packed2.size());
+    const uint64_t parses0 = Driver::relay_block_parses().load();
+    on_io(ioc, [&] {
+        d->submit_block_raw(bytes);
+        d->submit_block_raw(bytes);
+    });
+    CHECK(Driver::relay_block_parses().load() == parses0 + 1);
+    on_io(ioc, [&] { d->submit_block_raw(bytes2); });
+    CHECK(Driver::relay_block_parses().load() == parses0 + 2);
+    const auto cframes = peer.drain(600ms);
+    CHECK(count_cmd(cframes, "cmpctblock") == 3);
     on_io(ioc, [&] { d->stop(); d->disconnect(); });
 }
 

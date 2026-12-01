@@ -54,6 +54,7 @@
 #include "block_download.hpp"
 #include "idle_watchdog.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -683,21 +684,18 @@ public:
         // BCH negotiates compact block version 1 (txid short IDs); v2's
         // witness-txid keying never applies. Accept any peer advertising >= 1.
         if (m_peer_supports_cmpct && m_peer_cmpct_version >= 1) {
-            // Deserialize the block to build a compact representation
+            // The block and its compact form, parsed once per block (a pool
+            // relays the same bytes to every peer).
             try {
-                PackStream ps(block_bytes);
-                BlockType block;
-                ps >> block;
-                auto cb = BuildCompactBlock(
-                    static_cast<BlockHeaderType&>(block), block.m_txs);
+                const auto parsed = parsed_relay_block(block_bytes);
+                const auto& cb = parsed->cb;
                 auto rmsg = message_cmpctblock::make_raw(cb);
                 m_peer->write(rmsg);
 
-                auto packed_hdr = pack(static_cast<BlockHeaderType&>(block));
-                auto blockhash = Hash(packed_hdr.get_span());
+                const uint256 blockhash = parsed->hash;
 
                 // Cache the full block so we can serve getblocktxn requests.
-                m_sent_cmpct_block = std::move(block);
+                m_sent_cmpct_block = parsed->block;
                 m_sent_cmpct_hash  = blockhash;
 
                 LOG_INFO << "[" << m_chain_label << "] Sent compact block "
@@ -720,6 +718,44 @@ public:
         // Fallback: send full block
         submit_block_full(block_bytes);
         return true;
+    }
+
+    /// A won block parsed for relay: its bytes, the block, its hash and its
+    /// compact form (one nonce for every peer).
+    struct ParsedRelayBlock {
+        std::vector<unsigned char> bytes;
+        BlockType                  block;
+        uint256                    hash;
+        CompactBlock               cb;
+    };
+
+    /// The parse of `bytes`, shared by every driver on this thread: kept for
+    /// the last two distinct blocks, matched on the full bytes (two different
+    /// blocks never share a parse, the same block is parsed once).
+    static std::shared_ptr<const ParsedRelayBlock> parsed_relay_block(
+        const std::vector<unsigned char>& bytes)
+    {
+        thread_local std::shared_ptr<const ParsedRelayBlock> recent[2];
+        for (const auto& p : recent)
+            if (p && p->bytes == bytes)
+                return p;
+        auto p = std::make_shared<ParsedRelayBlock>();
+        p->bytes = bytes;
+        PackStream ps(bytes);
+        ps >> p->block;
+        p->hash = Hash(pack(static_cast<const BlockHeaderType&>(p->block)).get_span());
+        p->cb = BuildCompactBlock(static_cast<const BlockHeaderType&>(p->block), p->block.m_txs);
+        ++relay_block_parses();
+        recent[1] = std::move(recent[0]);
+        recent[0] = p;
+        return p;
+    }
+
+    /// Won-block parses done for relay (tests).
+    static std::atomic<uint64_t>& relay_block_parses()
+    {
+        static std::atomic<uint64_t> n{0};
+        return n;
     }
 
     /// Send a full block message (legacy relay).

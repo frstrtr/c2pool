@@ -183,7 +183,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // pin, dialed first; the peer manager fills the rest. On regtest the pool
     // dials the pins only unless --coin-p2p-discover is given (a LAN test
     // network has no public peers).
-    daemon.enable_coin_pool(coin_p2p_exclusive || (is_regtest && !coin_p2p_discover));
+    daemon.enable_coin_pool(coin::coin_pool_pins_only(coin_p2p_exclusive, is_regtest, coin_p2p_discover));
     daemon.run();
 
     // 3: the pool node (sharechain, LevelDB, P2P, Stratum).

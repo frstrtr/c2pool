@@ -1152,6 +1152,25 @@ int main(int argc, char** argv)
         std::cerr << "error: --coin-p2p-exclusive needs an explicit --peer HOST:PORT\n";
         return 1;
     }
+    if (want_pool && coin_p2p_exclusive && coin_p2p_discover) {
+        std::cerr << "error: --coin-p2p-exclusive (the --peer pin only) and --coin-p2p-discover"
+                     " exclude each other\n";
+        return 1;
+    }
+    // A pin must be a dialable address: 0.0.0.0:0 means no pin; an
+    // unspecified address with a port is refused.
+    if (port != 0 && !host.empty()) {
+        boost::system::error_code aec;
+        std::string h = host;
+        if (h.size() > 2 && h.front() == '[' && h.back() == ']')
+            h = h.substr(1, h.size() - 2);
+        const auto a = boost::asio::ip::make_address(h, aec);
+        if (!aec && a.is_unspecified()) {
+            std::cerr << "error: --peer " << host << ":" << port
+                      << " is not a dialable address (0.0.0.0:0 = no pin)\n";
+            return 1;
+        }
+    }
     if ((want_ibd || want_with_peer_verify) && host.empty()) {
         std::cerr << "error: --ibd/--with-peer-verify require an explicit --peer HOST:PORT\n";
         return 1;

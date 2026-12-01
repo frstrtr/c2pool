@@ -1456,5 +1456,16 @@ private:
     c2pool::dns::ParallelSeedResolver m_dns_resolver;
 };
 
+/// Bank the addresses a coin peer gossiped (addr), with that peer as their
+/// source: the address bank bounds what one source group can fill
+/// (CoinAddrMan NEW_BUCKETS_PER_SOURCE_GROUP).
+inline void bank_gossip(BchCoinPeerManager& m, const std::vector<NetService>& addrs,
+                        const NetService& from)
+{
+    const std::string source = from.address();
+    for (const auto& a : addrs)
+        m.add_discovered_peer(a, source);
+}
+
 } // namespace coin
 } // namespace bch

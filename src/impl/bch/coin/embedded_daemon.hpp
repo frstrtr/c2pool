@@ -221,6 +221,8 @@ public:
             m_coin_p2p_discover = true;
     }
     bool coin_pool_enabled() const { return m_pool_mode; }
+    /// The peer manager (discovery) is built at run().
+    bool coin_p2p_discover_armed() const { return m_coin_p2p_discover; }
     CoinPeerPool* coin_pool() { return m_coin_pool.get(); }
     /// Tests: the pool's dial and candidates (before the pool starts).
     void set_coin_pool_dial(std::function<std::unique_ptr<PoolPeer>(const NetService&, PoolPeerHooks)> f) {
@@ -274,7 +276,7 @@ public:
     /// p2pool-merged-v36 surface: NONE -- local mempool population only.
     std::size_t sync_mempool_from_rpc() {
         auto* r = m_node.rpc();
-        if (!r) return 0;             // pure embedded-P2P deploy -> no RPC fill
+        if (!r || !r->configured()) return 0;   // no --rpc-conf -> no RPC fill
         std::size_t added = 0;
         try {
             auto wd = r->getwork();   // GBT-derived; m_txs unpacked, witness-free
@@ -728,9 +730,19 @@ public:
         // m_coin_node guard above makes this run exactly once).
         m_connector.set_block_requester(
             [this](const std::vector<uint256>& hashes) {
-                if (m_coin_pool)
-                    m_coin_pool->fetch_bodies(hashes);
-                else if (auto* p2p = m_node.p2p())
+                if (m_coin_pool) {
+                    // Called from inside a full_block delivery: the pool is
+                    // asked after that delivery returns.
+                    if (!m_context) {
+                        m_coin_pool->fetch_bodies(hashes);
+                        return;
+                    }
+                    std::weak_ptr<char> alive = m_alive;
+                    boost::asio::post(*m_context, [this, alive, hashes]() {
+                        if (alive.lock() && m_coin_pool)
+                            m_coin_pool->fetch_bodies(hashes);
+                    });
+                } else if (auto* p2p = m_node.p2p())
                     p2p->request_block_downloads(hashes);
             });
         m_connector.attach(m_node);
@@ -1110,10 +1122,7 @@ public:
         BlockBroadcast r;
         const bool have_rpc = static_cast<bool>(m_won_block_rpc_submit)
                               || (m_coin_node && m_coin_node->has_rpc());
-        if (have_rpc) {
-            submit_block_async(block_hex);
-            r.rpc_dispatched = true;
-        }
+        // The pool leg first: written now on the io thread, or posted there.
         if (!m_context || m_context->get_executor().running_in_this_thread()) {
             r.p2p_peers = relay_won_block(block_bytes);
         } else {
@@ -1124,6 +1133,10 @@ public:
             });
             r.p2p_peers = m_coin_pool->live_count();
         }
+        // Then the submitblock leg on its own thread; a launch that fails is
+        // logged and counted, the pool leg already went.
+        if (have_rpc)
+            r.rpc_dispatched = submit_block_async(block_hex);
         r.p2p_sent = r.p2p_peers > 0;
         r.landed_first = r.p2p_sent ? "p2p" : (have_rpc ? "rpc" : "none");
         if (!have_rpc && !r.p2p_sent)
@@ -1155,8 +1168,15 @@ public:
         m_won_block_rpc_submit = std::move(fn);
     }
 
+    /// Tests: how the submitblock thread is started (default std::async).
+    using RpcLauncher = std::function<std::future<void>(std::function<void()>)>;
+    void set_rpc_launcher(RpcLauncher f) { m_rpc_launcher = std::move(f); }
+    /// submitblock threads that could not be started.
+    uint64_t rpc_launch_failures() const { return m_rpc_launch_failures.load(); }
+
     /// submitblock on its own worker thread (joined by stop()). Any thread.
-    void submit_block_async(const std::string& block_hex) {
+    /// False: the thread could not be started (logged, counted).
+    bool submit_block_async(const std::string& block_hex) {
         std::lock_guard<std::mutex> lock(m_rpc_submits_mu);
         m_rpc_submits.erase(std::remove_if(m_rpc_submits.begin(), m_rpc_submits.end(),
                                            [](std::future<void>& f) {
@@ -1164,7 +1184,7 @@ public:
                                                       == std::future_status::ready;
                                            }),
                             m_rpc_submits.end());
-        m_rpc_submits.push_back(std::async(std::launch::async, [this, block_hex]() {
+        std::function<void()> job = [this, block_hex]() {
             try {
                 const bool ok = m_won_block_rpc_submit
                                     ? m_won_block_rpc_submit(block_hex)
@@ -1177,7 +1197,17 @@ public:
             } catch (const std::exception& e) {
                 LOG_ERROR << "[EMB-BCH] won-block submitblock threw: " << e.what();
             }
-        }));
+        };
+        try {
+            m_rpc_submits.push_back(m_rpc_launcher ? m_rpc_launcher(std::move(job))
+                                                   : std::async(std::launch::async, std::move(job)));
+            return true;
+        } catch (const std::exception& e) {
+            ++m_rpc_launch_failures;
+            LOG_ERROR << "[EMB-BCH] won-block submitblock thread not started: " << e.what()
+                      << " (the pool leg carries the block)";
+            return false;
+        }
     }
 
     /// Read-only routing decision mirroring broadcast_won_block's sink-selection
@@ -1417,9 +1447,9 @@ private:
         if (m_peer_mgr) {
             w.configure = [this](p2p::NodeP2P<config_t>& d) {
                 d.enable_getaddr_on_handshake();
-                d.set_addr_callback([this](const std::vector<NetService>& addrs) {
-                    for (auto& a : addrs)
-                        m_peer_mgr->add_discovered_peer(a, /*source_host=*/std::string());
+                // The announcing peer is the addresses' source.
+                d.set_addr_callback([this, drv = &d](const std::vector<NetService>& addrs) {
+                    bank_gossip(*m_peer_mgr, addrs, drv->target_address());
                 });
             };
         }
@@ -1718,6 +1748,8 @@ private:
     // Pool-mode submitblock workers (destroyed, i.e. joined, before m_coin_node).
     std::function<bool(const std::string&)> m_won_block_rpc_submit;   // tests
     std::mutex                              m_rpc_submits_mu;   // the think and io threads
+    RpcLauncher                             m_rpc_launcher;     // tests
+    std::atomic<uint64_t>                   m_rpc_launch_failures{0};
     std::vector<std::future<void>>          m_rpc_submits;
     // Option-A embedded peer-discovery ladder (DNS -> fixed -> HTTP tier-3).
     // Populated by configure_seed_tier() in run(); consulted by maybe_start_p2p()

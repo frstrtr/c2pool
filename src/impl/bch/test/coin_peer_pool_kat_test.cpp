@@ -43,6 +43,16 @@
 //     The dashboard feeds count the 20 pooled peers.
 //   PinHostnameIsResolved: a hostname --peer (localhost) is resolved and its
 //     address dialed as the pin.
+//   GossipIsBankedUnderItsSource: 5000 addresses gossiped by one peer fill at
+//     most that source group's new buckets (64 buckets of 64).
+//   SubmitblockLaunchFailureStillRelays: the submitblock thread cannot be
+//     started; every pooled peer has the block, the failure is counted.
+//   PeerHeightIsTheMedianOfSix: 6 peers at 6 heights: the lower median.
+//   PinsOnlyRule: --coin-p2p-exclusive, or regtest without discovery.
+//   ExclusiveLeavesDiscoveryUnarmed: enable_coin_pool(true) builds no peer
+//     manager; enable_coin_pool(false) does.
+//   PoolBackfillRunsFromTheTick: in pool mode backfill_tick asks the pooled
+//     peers for the bodies above the ABLA cursor.
 // Headers are synthetic and mined on test-only params; no chain data is read.
 //
 // Rides the allowlisted bch_embedded_block_broadcast_test executable (its
@@ -56,6 +66,7 @@
 #include <future>
 #include <mutex>
 #include <iostream>
+#include <system_error>
 #include <thread>
 #include <map>
 #include <memory>
@@ -714,6 +725,168 @@ void PinHostnameIsResolved()
     d.stop();
 }
 
+void GossipIsBankedUnderItsSource()
+{
+    boost::asio::io_context io;
+    bch::coin::BchPeerManagerConfig cfg;
+    cfg.valid_ports = {8333};
+    bch::coin::BchCoinPeerManager m(io, "BCH", std::string(), cfg);
+    std::vector<NetService> addrs;
+    for (int a = 11; a < 100 && addrs.size() < 5000; ++a)
+        for (int b = 0; b < 256 && addrs.size() < 5000; ++b)
+            addrs.emplace_back(std::to_string(a) + "." + std::to_string(b) + ".1.1", 8333);
+    bch::coin::bank_gossip(m, addrs, NetService("5.5.5.5", 8333));
+    const size_t banked = m.addrman().size();
+    CHECK(banked > 0);
+    CHECK(banked <= static_cast<size_t>(core::CoinAddrMan::NEW_BUCKETS_PER_SOURCE_GROUP)
+                        * core::CoinAddrMan::BUCKET_SIZE);
+}
+
+template <typename D>
+void fill_daemon_pool(D& d, const std::vector<PeerEndpoint>& cands)
+{
+    d.set_coin_pool_candidates([cands](const std::set<std::string>& ex) {
+        std::vector<PeerEndpoint> out;
+        for (const auto& ep : cands)
+            if (!ex.count(ep.to_string())) out.push_back(ep);
+        return out;
+    });
+    d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
+        return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+    });
+}
+
+void SubmitblockLaunchFailureStillRelays()
+{
+    using namespace std::chrono_literals;
+    boost::asio::io_context ioc;
+    DaemonConfig cfg;
+    bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+    d.enable_coin_pool();
+    const auto cands = endpoints(3, 120);
+    fill_daemon_pool(d, cands);
+    d.set_won_block_rpc_submit([](const std::string&) { return true; });
+    d.set_rpc_launcher([](std::function<void()>) -> std::future<void> {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    });
+    CHECK(d.arm_p2p_no_rpc());
+    if (!d.coin_pool()) {
+        d.stop();
+        return;
+    }
+    for (auto& [k, p] : g_peers)
+        p->hs = true;
+    d.coin_pool()->tick();
+    bch::coin::BlockBroadcast r;
+    {
+        IoRunner run(ioc);
+        std::promise<void> done;
+        boost::asio::post(ioc, [&] {
+            r = d.broadcast_won_block(std::vector<unsigned char>(200, 0x41), std::string(400, 'c'));
+            done.set_value();
+        });
+        auto fut = done.get_future();
+        CHECK(fut.wait_for(2s) == std::future_status::ready);
+        fut.wait();
+    }
+    CHECK(r.p2p_peers == 3 && r.p2p_sent);
+    CHECK(!r.rpc_dispatched);
+    CHECK(d.rpc_launch_failures() == 1);
+    int got = 0;
+    for (const auto& ep : cands)
+        if (auto* p = peer(ep.to_string()); p && p->relayed.load() == 1)
+            ++got;
+    CHECK(got == 3);
+    d.stop();
+}
+
+void PeerHeightIsTheMedianOfSix()
+{
+    boost::asio::io_context ioc;
+    DaemonConfig cfg;
+    bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+    d.enable_coin_pool();
+    const auto cands = endpoints(6, 130);
+    fill_daemon_pool(d, cands);
+    CHECK(d.arm_p2p_no_rpc());
+    if (!d.coin_pool()) {
+        d.stop();
+        return;
+    }
+    const uint32_t h0 = Rec::height;
+    for (size_t i = 0; i < cands.size(); ++i)
+        if (auto* p = peer(cands[i].to_string())) {
+            p->hs = true;
+            p->height = h0 + static_cast<uint32_t>(i);   // h0 .. h0+5
+        }
+    d.coin_pool()->tick();
+    d.publish_coin_pool_peer_tip();
+    CHECK(d.chain().peer_tip_height() == h0 + 2);   // not h0, h0+3 nor h0+5
+    d.stop();
+}
+
+void PinsOnlyRule()
+{
+    using bch::coin::coin_pool_pins_only;
+    CHECK(coin_pool_pins_only(true, false, false));
+    CHECK(coin_pool_pins_only(true, true, false));
+    CHECK(coin_pool_pins_only(false, true, false));    // regtest, no discovery
+    CHECK(!coin_pool_pins_only(false, true, true));    // regtest with discovery
+    CHECK(!coin_pool_pins_only(false, false, false));  // mainnet default
+    CHECK(!coin_pool_pins_only(false, false, true));
+}
+
+void ExclusiveLeavesDiscoveryUnarmed()
+{
+    boost::asio::io_context ioc;
+    DaemonConfig cfg;
+    {
+        bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+        d.enable_coin_pool(/*exclusive=*/true);
+        CHECK(!d.coin_p2p_discover_armed());
+    }
+    {
+        bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+        d.enable_coin_pool(/*exclusive=*/false);
+        CHECK(d.coin_p2p_discover_armed());
+    }
+}
+
+void PoolBackfillRunsFromTheTick()
+{
+    const uint32_t now_s = static_cast<uint32_t>(std::time(nullptr));
+    const uint256 anchor = uint256S(std::string(Rec::hash));
+    using Daemon = bch::coin::EmbeddedDaemon<DaemonConfig>;
+    boost::asio::io_context ioc;
+    DaemonConfig cfg;
+    Daemon d(&ioc, &cfg, 0,
+             Daemon::TestChainParams{bch::test::minable_params(Rec::height, anchor, Rec::time,
+                                                               Rec::mediantime)});
+    d.enable_coin_pool();
+    const auto cands = endpoints(3, 140);
+    fill_daemon_pool(d, cands);
+    d.arm_p2p_no_rpc();
+    if (!d.coin_pool()) {
+        d.stop();
+        CHECK(false);
+        return;
+    }
+    const auto blocks = bch::test::synth_chain<true>(d.chain().params(), Rec::height, anchor,
+                                                     Rec::time, 20, 600, 61, now_s - 20 * 600);
+    CHECK(d.chain().add_headers(bch::test::headers_of(blocks)) == 20);
+    for (auto& [k, p] : g_peers)
+        p->hs = true;
+    d.coin_pool()->tick();
+    d.backfill_tick();
+    bool asked_first = false;
+    for (const auto& ep : cands)
+        if (auto* p = peer(ep.to_string()))
+            for (const auto& h : p->blocks_asked)
+                asked_first = asked_first || h == blocks[0].hash;
+    CHECK(asked_first);   // the body above the ABLA cursor (the root)
+    d.stop();
+}
+
 } // namespace
 
 int run_coin_peer_pool_checks()
@@ -732,6 +905,12 @@ int run_coin_peer_pool_checks()
     DaemonPoolGetsAnUnservedBody();
     WonBlockLegsRunInParallel();
     PinHostnameIsResolved();
+    GossipIsBankedUnderItsSource();
+    SubmitblockLaunchFailureStillRelays();
+    PeerHeightIsTheMedianOfSix();
+    PinsOnlyRule();
+    ExclusiveLeavesDiscoveryUnarmed();
+    PoolBackfillRunsFromTheTick();
     if (failures == 0)
         std::cout << "coin_peer_pool_kat_test: ALL PASS\n";
     else
