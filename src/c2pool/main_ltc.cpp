@@ -393,6 +393,19 @@ static std::optional<uint32_t> found_block_height(const core::MiningInterface& m
     return std::nullopt;
 }
 
+// The parent (LTC) verifiers judge rows of this node's own chain only. A
+// merged (DOGE) row with no verifier of its own (one restored from disk
+// before its chain's verifier is wired) falls back to the default verifier;
+// it is not litecoind's or the LTC header chain's to judge, so it reads
+// pending.
+static bool is_parent_found_block(const core::MiningInterface& mi, const std::string& hash_hex)
+{
+    for (const auto& b : mi.get_found_blocks())
+        if (b.hash == hash_hex)
+            return mi.is_primary_found_block(b);
+    return false;
+}
+
 // A block body's serialized size, estimated from its parts (the cold-start
 // downloads' buffer bound; LTC and DOGE bodies alike).
 static size_t estimate_block_bytes(const ltc::coin::BlockType& b)
@@ -3799,6 +3812,8 @@ int main(int argc, char* argv[]) {
                     auto* mi = web_server.get_mining_interface();
                     mi->set_block_verify_fn(
                         [rpc = node_rpc.get(), mi](const std::string& hash_hex) -> int {
+                            if (!is_parent_found_block(*mi, hash_hex))
+                                return 0;  // not a parent-chain row: pending
                             uint256 h;
                             h.SetHex(hash_hex);
                             ltc::coin::found_block::RpcLookups calls;
@@ -3825,6 +3840,8 @@ int main(int argc, char* argv[]) {
                 auto* mi = web_server.get_mining_interface();
                 mi->set_block_verify_fn(
                     [chain = embedded_chain.get(), mi](const std::string& hash_hex) -> int {
+                        if (!is_parent_found_block(*mi, hash_hex))
+                            return 0;  // not a parent-chain row: pending
                         uint256 h;
                         h.SetHex(hash_hex);
                         ltc::coin::found_block::ChainView view;

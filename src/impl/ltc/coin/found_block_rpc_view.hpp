@@ -6,8 +6,9 @@
 /// verdict (ltc::coin::found_block::parent_verdict, the same rule as the
 /// embedded node's) reads litecoind's best chain instead: getblockcount for
 /// the tip, getblockhash for the block at a height, getblockheader for a
-/// known block's height (on any branch). A call that fails (daemon down, -5
-/// "Block not found", -8 "Block height out of range") reads as "not known".
+/// known block's height (on any branch) and whether it is on the best chain.
+/// A call that fails (daemon down, -5 "Block not found", -8 "Block height out
+/// of range") reads as "not known".
 /// When the daemon cannot tell, the verdict stays pending (0). It is never
 /// confirmed just because the daemon answered.
 ///
@@ -23,8 +24,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -85,10 +88,48 @@ inline ChainView rpc_chain_view(RpcLookups rpc)
 }
 
 /// >0 confirmed (confirmations), <0 orphaned, 0 pending.
+///
+/// litecoind's own answer for the block comes first (getblockheader). When
+/// it knows the hash, its height and its best-chain flag decide, not the
+/// record's height (in RPC mode a record can hold the template's height,
+/// one above the block's):
+///   - on the best chain (confirmations >= 1): confirmed at kDepth
+///     confirmations, pending before; never orphaned;
+///   - off the best chain (confirmations < 0): orphaned once the best chain
+///     is kDepth deep from its height, pending before.
+/// Only when the daemon does not know the hash (the block never reached it,
+/// or the call failed) is the record's height used, by parent_verdict.
 inline int rpc_parent_verdict(RpcLookups rpc, const uint256& hash,
                               std::optional<uint32_t> found_height)
 {
-    return parent_verdict(rpc_chain_view(std::move(rpc)), hash, found_height);
+    std::optional<uint32_t> daemon_height;
+    std::optional<int64_t> confirmations;
+    try {
+        const auto r = rpc.getblockheader(hash);
+        if (r.is_object() && r.contains("height") && r["height"].is_number_integer()
+            && r["height"].get<int64_t>() >= 0) {
+            daemon_height = static_cast<uint32_t>(r["height"].get<int64_t>());
+            if (r.contains("confirmations") && r["confirmations"].is_number_integer())
+                confirmations = r["confirmations"].get<int64_t>();
+        }
+    } catch (...) {}
+    if (daemon_height && confirmations) {
+        if (*confirmations >= 1)
+            return *confirmations >= kDepth
+                ? static_cast<int>(std::min<int64_t>(*confirmations, std::numeric_limits<int>::max()))
+                : 0;
+        if (*confirmations == 0)
+            return 0;
+        const auto view = rpc_chain_view(std::move(rpc));
+        if (!view.has_tip())
+            return 0;
+        const uint32_t tip = view.tip_height();
+        if (tip < *daemon_height)
+            return 0;
+        return tip - *daemon_height + 1 >= kDepth ? -1 : 0;
+    }
+    return parent_verdict(rpc_chain_view(std::move(rpc)), hash,
+                          daemon_height ? daemon_height : found_height);
 }
 
 } // namespace found_block

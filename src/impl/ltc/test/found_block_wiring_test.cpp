@@ -133,3 +133,25 @@ TEST(LtcFoundBlockWiring, RpcModeWiresTheParentVerdict)
     EXPECT_NE(rpc_branch.find("ltc::coin::found_block::rpc_parent_verdict("), std::string::npos)
         << "the RPC-mode verdict is the embedded rule over litecoind (rpc_parent_verdict)";
 }
+
+// Both parent verifiers judge parent-chain rows only: a merged (DOGE) row
+// that falls back to the default verifier reads pending, before any call to
+// litecoind or the LTC header chain.
+TEST(LtcFoundBlockWiring, ParentVerifiersJudgeParentChainRowsOnly)
+{
+    const auto src = main_ltc();
+    const auto rpc_branch = section(src, "if (!embedded_ltc) {\n                coin_iface", "} else if (embedded_broadcaster");
+    const auto emb_branch = section(src, "} else if (embedded_broadcaster && embedded_chain) {", "auto hdr_pool");
+    ASSERT_FALSE(rpc_branch.empty());
+    ASSERT_FALSE(emb_branch.empty());
+    for (const auto* branch : {&rpc_branch, &emb_branch}) {
+        const auto guard = branch->find("if (!is_parent_found_block(*mi, hash_hex))");
+        const auto verdict = branch->find("_verdict(");
+        ASSERT_NE(guard, std::string::npos) << "a parent verifier judges rows of other chains";
+        ASSERT_NE(verdict, std::string::npos);
+        EXPECT_LT(guard, verdict) << "the guard must come before the verdict";
+    }
+    const auto helper = section(src, "static bool is_parent_found_block(", "\n}\n");
+    EXPECT_NE(helper.find("mi.is_primary_found_block(b)"), std::string::npos)
+        << "parent rows are the rows MiningInterface calls the node's own chain";
+}
