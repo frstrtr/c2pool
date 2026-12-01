@@ -381,6 +381,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
         socket_write_queue_test.cpp
+        tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
