@@ -11,6 +11,10 @@
 //       the cap: txs past it are left out, and a tx over the cap alone never
 //       ships.
 //   [3] TemplateBuilder: a tx over the sigop cap never reaches the template.
+//   [4] The selection's prevout scripts: a mempool parent's P2SH and P2WSH
+//       outputs (the child's P2SH x4 and witness x1 sigops counted), an
+//       output the parent does not have (cost unknown: left out), a P2SH
+//       coin in the UTXO view (counted) and a coin in neither (left out).
 // Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
@@ -24,6 +28,7 @@
 #include <core/uint256.hpp>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -72,6 +77,51 @@ std::vector<unsigned char> push(const std::vector<unsigned char>& data)
 auto empty_prevouts = [](const uint256&, uint32_t) -> std::optional<std::vector<unsigned char>> {
     return std::vector<unsigned char>{};
 };
+
+// A 2-of-3 multisig redeem script: accurate count 3.
+std::vector<unsigned char> redeem_2of3()
+{
+    std::vector<unsigned char> redeem{OP_2};
+    for (int i = 0; i < 3; ++i) {
+        const auto pk = push(std::vector<unsigned char>(33, 0x02));
+        redeem.insert(redeem.end(), pk.begin(), pk.end());
+    }
+    redeem.push_back(OP_3);
+    redeem.push_back(OP_CHECKMULTISIG);
+    return redeem;
+}
+
+std::vector<unsigned char> p2sh_script()
+{
+    std::vector<unsigned char> s{OP_HASH160, 0x14};
+    s.insert(s.end(), 20, 0x33);
+    s.push_back(OP_EQUAL);
+    return s;
+}
+
+// OP_0 (the multisig dummy), then the redeem script pushed last.
+std::vector<unsigned char> p2sh_script_sig(const std::vector<unsigned char>& redeem)
+{
+    std::vector<unsigned char> ss{0x00, 0x4c, static_cast<unsigned char>(redeem.size())};
+    ss.insert(ss.end(), redeem.begin(), redeem.end());
+    return ss;
+}
+
+MutableTransaction spending(const uint256& prev, uint32_t index)
+{
+    auto tx = tx_with_checksigs(0, 0);
+    tx.vin[0].prevout.hash  = prev;
+    tx.vin[0].prevout.index = index;
+    return tx;
+}
+
+std::map<uint256, int64_t> selected_costs(const Mempool& pool)
+{
+    std::map<uint256, int64_t> out;
+    for (const auto& s : pool.get_sorted_txs_with_fees(4'000'000).first)
+        out[compute_txid(s.tx)] = s.sigop_cost;
+    return out;
+}
 
 }  // namespace
 
@@ -176,4 +226,67 @@ TEST(BtcTemplateSigops, OverTheCapNeverReachesTheTemplate)
         txids.insert(t.at("txid").get<std::string>());
     EXPECT_EQ(txids.count(compute_txid(over).GetHex()), 0u);
     EXPECT_EQ(txids.count(compute_txid(ok).GetHex()), 1u);
+}
+
+// [4]
+TEST(BtcTemplateSigops, PrevoutsOfPoolParents)
+{
+    // The parent: output 0 P2SH, output 1 P2WSH.
+    auto parent = tx_with_checksigs(20, 0);
+    parent.vout[0].scriptPubKey.m_data = p2sh_script();
+    TxOut wsh;
+    wsh.value = 1000;
+    wsh.scriptPubKey.m_data = {0x00, 0x20};
+    wsh.scriptPubKey.m_data.insert(wsh.scriptPubKey.m_data.end(), 32, 0x55);
+    parent.vout.push_back(wsh);
+    const uint256 pid = compute_txid(parent);
+
+    auto p2sh_child = spending(pid, 0);
+    p2sh_child.vin[0].scriptSig.m_data = p2sh_script_sig(redeem_2of3());
+    auto p2wsh_child = spending(pid, 1);
+    p2wsh_child.vin[0].scriptWitness.stack = {std::vector<unsigned char>(71, 0x30),
+                                              std::vector<unsigned char>(5, OP_CHECKSIG)};
+    auto no_such_output = spending(pid, 7);
+
+    Mempool pool;
+    for (const auto* tx : {&parent, &p2sh_child, &p2wsh_child, &no_such_output}) {
+        ASSERT_TRUE(pool.add_tx(*tx));
+        pool.set_tx_fee(compute_txid(*tx), 10'000);
+    }
+    const auto costs = selected_costs(pool);
+    ASSERT_EQ(costs.count(pid), 1u);
+    EXPECT_EQ(costs.at(pid), 0);
+    ASSERT_EQ(costs.count(compute_txid(p2sh_child)), 1u);
+    EXPECT_EQ(costs.at(compute_txid(p2sh_child)), 12) << "the redeem script's 3, x4";
+    ASSERT_EQ(costs.count(compute_txid(p2wsh_child)), 1u);
+    EXPECT_EQ(costs.at(compute_txid(p2wsh_child)), 5) << "the witness script's 5, unscaled";
+    EXPECT_EQ(costs.count(compute_txid(no_such_output)), 0u) << "its cost cannot be computed";
+}
+
+TEST(BtcTemplateSigops, PrevoutsOfTheUtxoView)
+{
+    core::coin::UTXOViewCache view(nullptr);
+    Mempool pool;
+    pool.set_utxo(&view);
+    uint256 in_view, missing;
+    in_view.SetHex("7001");
+    missing.SetHex("7002");
+    core::coin::Coin coin;
+    coin.value = 50'000;
+    coin.scriptPubKey.m_data = p2sh_script();
+    coin.height = 1;
+    view.add_coin(core::coin::Outpoint(in_view, 0), coin);
+
+    auto a = spending(in_view, 0);
+    a.vin[0].scriptSig.m_data = p2sh_script_sig(redeem_2of3());
+    auto b = spending(missing, 0);
+    b.vin[0].scriptSig.m_data = p2sh_script_sig(redeem_2of3());
+    for (const auto* tx : {&a, &b}) {
+        ASSERT_TRUE(pool.add_tx(*tx));
+        pool.set_tx_fee(compute_txid(*tx), 10'000);
+    }
+    const auto costs = selected_costs(pool);
+    ASSERT_EQ(costs.count(compute_txid(a)), 1u);
+    EXPECT_EQ(costs.at(compute_txid(a)), 12) << "the view's P2SH coin: the redeem script's 3, x4";
+    EXPECT_EQ(costs.count(compute_txid(b)), 0u) << "in neither the view nor the pool";
 }
