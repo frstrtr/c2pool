@@ -20,6 +20,7 @@
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/tx_finality.hpp>
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 
 namespace btc {
 namespace coin {
@@ -49,6 +51,7 @@ inline constexpr int64_t kBytesPerSigop = 20;
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
+    uint256  wtxid;             // the stored copy's (relay eligibility is keyed on it)
     uint32_t base_size{0};      // legacy serialized bytes (no witness)
     uint32_t witness_size{0};   // extra bytes for witness data
     uint32_t weight{0};         // base_size*4 + witness_size  (BIP 141)
@@ -99,6 +102,12 @@ inline constexpr uint64_t kMaxDescendantVsize = 101'000;
 /// most this many vbytes with exactly one in-pool ancestor may take that
 /// ancestor one descendant (and this many vbytes) past the limits.
 inline constexpr uint64_t kExtraDescendantTxVsize = 10'000;
+
+/// The wtxid of a copy: SHA256d of its serialization with witness (BIP 141).
+inline uint256 relay_wtxid_of(const MutableTransaction& tx) {
+    auto packed = pack(TX_WITH_WITNESS(tx));
+    return Hash(packed.get_span());
+}
 
 /// Compute txid = SHA256d of legacy (non-witness) serialization.
 inline uint256 compute_txid(const MutableTransaction& tx) {
@@ -223,6 +232,7 @@ public:
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
+        entry.wtxid = relay_wtxid_of(tx);
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
         price_sigops_locked(entry, utxo ? utxo : m_utxo.load());
@@ -295,6 +305,12 @@ public:
             evict_one_locked(oldest->second);
             ++evicted;
         }
+        // And the tx-count cap (set_max_txs).
+        while (m_pool.size() >= m_max_txs && !m_time_index.empty()) {
+            auto oldest = m_time_index.begin();
+            evict_one_locked(oldest->second);
+            ++evicted;
+        }
 
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
@@ -318,6 +334,8 @@ public:
         if (stored.fee_known) {
             m_feerate_index.emplace(stored.feerate(), txid);
         }
+        m_pool_wtxids.insert(stored.wtxid);
+        m_relay_quorum.set_pooled(stored.wtxid, true);
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
@@ -441,8 +459,56 @@ public:
         m_feerate_index.clear();
         m_spent_outputs.clear();
         m_total_bytes = 0;
+        m_pool_wtxids.clear();
+        m_relay_quorum.clear();
         m_epoch.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // ─── Relay eligibility ───────────────────────────────────────────────
+    //
+    // With the quorum on, a relayed tx joins a template only once its stored
+    // copy's wtxid is eligible (core::coin::TxAnnounceQuorum): the protected
+    // peer (the configured local daemon) sent it, or peers in at least 2
+    // distinct network groups announced it by wtxid or delivered that copy. A tx not eligible
+    // stays in the pool and out of every template (and its children with it:
+    // a child is selected only after its parents). Off by default.
+
+    void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on, std::memory_order_relaxed); }
+    bool relay_quorum_enabled() const { return m_relay_quorum_on.load(std::memory_order_relaxed); }
+    /// A peer announced the tx `id` by wtxid (BIP 339), or delivered the copy
+    /// whose wtxid it is, on the connection it was asked of. A txid (MSG_TX)
+    /// announcement is never noted. The record is marked pooled when the
+    /// pool holds that copy, and a pooled copy that turns eligible bumps the
+    /// epoch (a cached template is built again).
+    void note_relay(const uint256& id, const std::string& peer_key) {
+        const bool was_eligible = m_relay_quorum.eligible(id);
+        m_relay_quorum.note(id, peer_key);
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pooled = m_pool_wtxids.count(id) > 0;
+        }
+        if (pooled) {
+            m_relay_quorum.set_pooled(id, true);
+            if (!was_eligible && m_relay_quorum.eligible(id))
+                m_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    /// At most this many txs in the pool (the oldest go first): no more than
+    /// the relay quorum keeps records, so every pooled tx can keep its own.
+    void set_max_txs(size_t n) { m_max_txs = n; }
+    size_t max_txs() const { return m_max_txs; }
+    /// The protected peer's key (the configured local daemon), or nullopt.
+    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    /// Whether a pooled tx's copy (its wtxid) may join a template.
+    bool relay_eligible(const uint256& wtxid) const
+    {
+        return !relay_quorum_enabled() || m_relay_quorum.eligible(wtxid);
+    }
+    /// Txs a selection left out as not eligible, summed over selections.
+    uint64_t relay_ineligible_skipped() const { return m_relay_ineligible_skipped.load(std::memory_order_relaxed); }
+    /// The quorum itself (tests, stats).
+    const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
 
     // ─── Queries ─────────────────────────────────────────────────────────
 
@@ -695,6 +761,7 @@ public:
         // until one adds nothing, so a high-feerate CPFP child admitted only
         // after its lower-feerate parent still lands — parent first, never
         // dropped. Bounded by the tx count (each pass adds ≥1 or terminates).
+        std::set<uint256> ineligible;   // counted once per selection
         bool progress = true;
         size_t passes = 0;
         while (progress) {
@@ -706,6 +773,11 @@ public:
                 if (pit == m_pool.end()) continue;
                 const auto& entry = pit->second;
                 if (!entry.fee_known) continue;
+                if (!relay_eligible(entry.wtxid)) {   // not eligible (relay_eligible)
+                    if (ineligible.insert(entry.txid).second)
+                        m_relay_ineligible_skipped.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (total_weight + entry.weight > max_weight) continue;
                 if (!admissible(entry)) continue;
                 const auto cost = sigop_cost(entry);
@@ -1064,6 +1136,8 @@ private:
             }
         }
 
+        m_pool_wtxids.erase(it->second.wtxid);
+        m_relay_quorum.forget(it->second.wtxid);   // its record goes with it
         m_pool.erase(it);
         for (const auto& a : affected)
             recompute_package_locked(a);
@@ -1164,6 +1238,12 @@ private:
     // ─── State ───────────────────────────────────────────────────────────
 
     mutable std::mutex m_mutex;
+    // Relay eligibility (thread-safe on its own).
+    core::coin::TxAnnounceQuorum m_relay_quorum;
+    std::set<uint256>            m_pool_wtxids;   // the stored copies' wtxids (under m_mutex)
+    size_t m_max_txs{core::coin::TxAnnounceQuorum::Config{}.max_entries};   // set_max_txs
+    std::atomic<bool>            m_relay_quorum_on{false};
+    mutable std::atomic<uint64_t> m_relay_ineligible_skipped{0};
     // Monotonic tx-set mutation counter; see epoch().
     std::atomic<uint64_t> m_epoch{0};
     std::atomic<uint64_t> m_refused_structural{0};   // txs check_transaction refused
