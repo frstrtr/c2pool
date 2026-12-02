@@ -42,6 +42,8 @@
 #include <impl/bip110/coin/header_chain.hpp>
 #include <core/stratum_types.hpp>
 #include <core/stratum_server.hpp>              // (17) a real StratumServer
+#include <core/filesystem.hpp>                  // (18) the node's data dir
+#include <impl/bip110/stratum/sharechain_wiring.hpp>   // (18) mint_submitted_share, job_ref_hash
 #include <impl/bip110/params.hpp>               // (17) address_acceptance
 #include <impl/bip110/pool/config_pool.hpp>     // (17) get_donation_script
 #include <impl/bip110/pool/share_tracker.hpp>   // (17) the empty tracker behind pplns_fn
@@ -457,6 +459,224 @@ void empty_chain_work()
 }
 
 } // namespace ec
+
+
+// ── (18) helpers: a stratum submit mints the genesis share ──────────────────
+// The work source is wired with the PRODUCTION seams main_bip110 installs with
+// --bip110-sharechain (bip110::stratum::mint_submitted_share / job_ref_hash,
+// node best share, node PPLNS), over a real bip110::pool::Node. The share
+// floor is lowered through the test seam (C2POOL_BIP110_TEST_SEAMS, defined on
+// this target only), so a CPU finds a genesis share in a few nonces.
+namespace mint {
+
+// NodeImpl is a VIRTUAL base of Node: the most-derived class constructs it.
+struct KatNode : public bip110::pool::Node
+{
+    KatNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
+        : bip110::pool::NodeImpl(ctx, cfg), bip110::pool::Node(ctx, cfg) {}
+};
+
+template <typename F>
+auto on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
+{
+    std::promise<decltype(f())> p;
+    auto fut = p.get_future();
+    boost::asio::post(ioc, [&] { p.set_value(f()); });
+    return fut.get();
+}
+
+void genesis_mint()
+{
+    std::printf("(18) a stratum submit on an empty share chain mints the genesis share\n");
+    using bip110::pool::PoolConfig;
+    uint256 easy;
+    easy.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    PoolConfig::override_max_target = easy;   // test seam: share floor 0x207fffff
+
+    bip110::coin::BTCChainParams params = bip110::coin::BTCChainParams::regtest();
+    params.pow_limit.SetHex("00000000ffff0000000000000000000000000000000000000000000000000000");
+    bip110::coin::HeaderChain chain(params);
+    expect("[18] header chain init (genesis tip)", chain.init() && static_cast<bool>(chain.tip()));
+
+    const auto tmp = std::filesystem::temp_directory_path() / ("bip110_m3_mint_" + std::to_string(::getpid()));
+    std::error_code rec;
+    std::filesystem::remove_all(tmp, rec);
+    std::filesystem::create_directories(tmp, rec);
+    core::filesystem::set_data_dir(tmp);
+
+    boost::asio::io_context ioc;
+    auto work = boost::asio::make_work_guard(ioc);
+    bip110::pool::Config cfg;
+    auto node = std::make_shared<KatNode>(&ioc, &cfg);
+    bip110::pool::Node* node_raw = node.get();
+
+    auto ws = std::make_shared<bip110::stratum::Bip110WorkSource>(
+        chain, /*is_testnet=*/false, [](const std::vector<unsigned char>&, uint32_t) { return false; });
+    ws->set_regtest(true);
+    const auto acc = bip110::address_acceptance(false, /*regtest=*/true);
+    ws->set_payout_acceptance(acc.p2pkh_versions, acc.p2sh_versions, acc.bech32_hrps);
+    ws->set_donation_script(PoolConfig::get_donation_script(36));
+    // The wiring main_bip110 installs with --bip110-sharechain (the coinbase
+    // the mint is handed is recorded, to compare with a peer's reconstruction).
+    auto mined_cb = std::make_shared<std::vector<unsigned char>>();
+    auto mined_ref = std::make_shared<core::stratum::RefHashResult>();
+    ws->set_create_share_fn(
+        [node_raw, mined_cb, mined_ref](const std::vector<unsigned char>& full_coinbase,
+                             const std::vector<unsigned char>& header_164b,
+                             const core::stratum::JobSnapshot&  job,
+                             const std::vector<unsigned char>& payout_script) -> uint256
+        {
+            *mined_cb = full_coinbase;
+            *mined_ref = job.frozen_ref;
+            return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
+                                                         job, payout_script);
+        });
+    ws->set_best_share_hash_fn([node_raw]() -> uint256 {
+        if (!node_raw) return uint256::ZERO;
+        return node_raw->best_share_hash();
+    });
+    ws->set_pplns_fn(
+        [node_raw](const uint256& prev, const uint256& block_target,
+                   uint64_t subsidy, const std::vector<unsigned char>& donation_script)
+            -> std::map<std::vector<unsigned char>, double> {
+            if (!node_raw) return {};
+            auto guard = node_raw->read_tracker();
+            if (!guard) return {};
+            try {
+                return guard->get_expected_payouts(prev, block_target, subsidy, donation_script);
+            } catch (const std::exception&) {
+                return {};
+            }
+        });
+    ws->set_ref_hash_fn(
+        [node_raw](const uint256& prev_share_hash,
+                   const std::vector<unsigned char>& scriptSig,
+                   const std::vector<unsigned char>& payout_script,
+                   uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
+        -> core::stratum::RefHashResult
+        {
+            return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
+                                                 subsidy, block_bits, timestamp);
+        });
+
+    const std::vector<uint8_t> payout_h(20, 0x5a);
+    const std::string login = bech32::encode_segwit("bcrt", 0, payout_h);
+    const uint16_t port = ec::free_port();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    expect("[18] stratum server started", srv->start());
+    std::thread io([&] { ioc.run(); });
+
+    uint256 minted;
+    int submits = 0;
+    {
+        ec::Client c(port);
+        std::string en1;
+        int en2_size = 4;
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        if (auto r = c.wait_id(1); r && (*r)["result"].is_array() && (*r)["result"].size() >= 3) {
+            en1 = (*r)["result"][1].get<std::string>();
+            en2_size = (*r)["result"][2].get<int>();
+        }
+        c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login, "x"}}});
+        // The job sent AFTER the login (the first one, at subscribe, carries no
+        // payout): wait for the authorize reply plus its notify, take the last.
+        c.wait_id(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        c.wait_for([](const nlohmann::json&) { return false; }, 100);   // drain what arrived
+        std::optional<nlohmann::json> notify;
+        for (const auto& j : c.seen)
+            if (j.contains("method") && j["method"] == "mining.notify") notify = j;
+        expect("[18] miner received a job after the login", notify.has_value());
+        if (notify) {
+            const auto p = (*notify)["params"];
+            const std::string en2(static_cast<size_t>(en2_size) * 2, '0');
+            // The job's share difficulty: the last mining.set_difficulty sent.
+            double required = 0.0;
+            for (const auto& j : c.seen)
+                if (j.contains("method") && j["method"] == "mining.set_difficulty" && j["params"].is_array())
+                    required = j["params"][0].get<double>();
+            std::printf("      job share difficulty: %g\n", required);
+            // Grind nonces locally (the work source's own BLAKE2b recompute) and
+            // submit only those that meet it.
+            for (uint32_t n = 0; n < 4000000 && minted.IsNull() && submits < 8; ++n) {
+                char nonce[9];
+                std::snprintf(nonce, sizeof nonce, "%08x", n);
+                const double d = ws->compute_share_difficulty(
+                    p[2].get<std::string>(), p[3].get<std::string>(), en1, en2, p[7].get<std::string>(),
+                    nonce, 0, p[1].get<std::string>(), p[6].get<std::string>(), {});
+                if (!(d >= required * 1.001)) continue;
+                c.send({{"id", 100 + submits}, {"method", "mining.submit"},
+                        {"params", {login, p[0], en2, p[7], std::string(nonce)}}});
+                c.wait_id(100 + submits);
+                ++submits;
+                minted = on_io(ioc, [&] {
+                    auto& tk = node_raw->tracker();
+                    for (const auto& [h, t] : tk.chain.get_heads()) { (void)t; return h; }
+                    return uint256();
+                });
+            }
+        }
+    }
+    std::printf("      submits (each meeting the job difficulty) until a share was minted: %d\n", submits);
+    expect("[18] a stratum submit minted a share", !minted.IsNull());
+
+    if (!minted.IsNull()) {
+        on_io(ioc, [&] {
+            auto& tk = node_raw->tracker();
+            expect("[18] the minted share is verified on the node", tk.verified.contains(minted));
+            tk.chain.get(minted).share.invoke([&](auto* s) {
+                expect("[18] it is a genesis share (no prev)", s->m_prev_hash.IsNull());
+                bool pays = s->m_pubkey_type == 1;
+                for (size_t k = 0; k < 20; ++k) pays = pays && s->m_pubkey_hash.data()[k] == 0x5a;
+                expect("[18] it pays the miner's P2WPKH", pays);
+                // A peer's reconstruction of the generation tx equals, byte for
+                // byte, the coinbase the miner's job carried.
+                std::vector<unsigned char> peer_cb;
+                (void)bip110::pool::generate_share_transaction(*s, tk, false, true, &peer_cb);
+                expect("[18] a peer's generation tx equals the mined coinbase", !peer_cb.empty() && peer_cb == *mined_cb);
+                (void)mined_ref;
+                // Peer verification: the share as a peer would check it.
+                bool ok = false;
+                try { ok = bip110::pool::verify_share(*s, tk) == minted; } catch (const std::exception& e) {
+                    std::printf("      verify_share threw: %s\n", e.what());
+                }
+                expect("[18] a peer's verify_share accepts it", ok);
+                bool pow_ok = false;
+                try { pow_ok = bip110::pool::share_init_verify(*s, /*check_pow=*/true) == minted; } catch (const std::exception& e) {
+                    std::printf("      share_init_verify threw: %s\n", e.what());
+                }
+                expect("[18] its PoW meets its target under the test floor", pow_ok);
+                // The real floor (no test seam): the same share is too easy. The
+                // PoW + floor check (share_init_verify with check_pow) is what a
+                // peer runs on a share it receives (verify_share skips it for a
+                // share that already carries its hash).
+                PoolConfig::override_max_target.reset();
+                bool rejected = false;
+                try { (void)bip110::pool::share_init_verify(*s, /*check_pow=*/true); } catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find("MAX_TARGET") != std::string::npos;
+                    std::printf("      without the test floor: %s\n", e.what());
+                }
+                expect("[18] with the production floor, verify rejects it (target > MAX_TARGET)", rejected);
+                PoolConfig::override_max_target = easy;
+            });
+            return 0;
+        });
+    }
+
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    work.reset();
+    ioc.stop();
+    io.join();
+    srv.reset();
+    ws.reset();
+    node.reset();   // closes the node's LevelDB before its dir goes
+    PoolConfig::override_max_target.reset();
+    std::filesystem::remove_all(tmp, rec);
+}
+
+} // namespace mint
 
 int main() {
     using namespace bip110::coin;
@@ -1180,6 +1400,9 @@ int main() {
 
     // ── (17) empty share chain: a mineable, coinbase-only job ────────────────
     ec::empty_chain_work();
+
+    // ── (18) a stratum submit mints the genesis share (production seams) ─────
+    mint::genesis_mint();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;
