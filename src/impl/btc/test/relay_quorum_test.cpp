@@ -7,12 +7,12 @@
 // non-routable peer one group (btc::coin::relay_quorum_key). Keyed by the
 // stored copy's wtxid. Admission is unchanged.
 //   - a tx one peer relayed reaches no template path (the fee-aware
-//     selection, the FIFO selection, TemplateBuilder); a second group does;
+//     selection, TemplateBuilder); a second group does;
 //   - the protected peer alone qualifies a tx (a daemon's whole mempool at
 //     once); another single peer does not;
 //   - 1 peer / 2 in one /16 / 2 non-routable peers / 2 distinct /16s;
 //   - another witness copy qualified never selects the stored one;
-//   - a child of an ineligible parent waits with it on both selections;
+//   - a child of an ineligible parent waits with it on the selection;
 //   - the records follow the pool (remove_tx, a block's confirm and
 //     conflict, clear) and a record noted first is marked pooled;
 //   - with the quorum off every priced tx is selected as before;
@@ -111,14 +111,6 @@ bool selected(const Mempool& pool, const uint256& txid)
     return false;
 }
 
-bool fifo_selected(const Mempool& pool, const uint256& txid)
-{
-    for (const auto& tx : pool.get_sorted_txs(4'000'000))
-        if (compute_txid(tx) == txid)
-            return true;
-    return false;
-}
-
 bool in_template(const Mempool& pool, const uint256& txid)
 {
     btc::coin::HeaderChain chain(btc::coin::BTCChainParams::regtest());
@@ -142,12 +134,10 @@ TEST(BtcRelayQuorum, ATxOnePeerRelayedNeverReachesATemplate)
     const auto id = compute_txid(tx);
     r.pool.note_relay(relay_wtxid_of(tx), "1.2.3.4:8333");
     EXPECT_FALSE(selected(r.pool, id));
-    EXPECT_FALSE(fifo_selected(r.pool, id));
     EXPECT_FALSE(in_template(r.pool, id));
     EXPECT_GE(r.pool.relay_ineligible_skipped(), 1u);
     r.pool.note_relay(relay_wtxid_of(tx), "5.6.7.8:8333");
     EXPECT_TRUE(selected(r.pool, id));
-    EXPECT_TRUE(fifo_selected(r.pool, id));
     EXPECT_TRUE(in_template(r.pool, id));
 }
 
@@ -260,11 +250,9 @@ TEST(BtcRelayQuorum, AChildOfAnIneligibleParentWaitsWithIt)
     r.pool.note_relay(relay_wtxid_of(child), "1.3.3.4:8333");    // child: eligible itself
     EXPECT_FALSE(selected(r.pool, pid));
     EXPECT_FALSE(selected(r.pool, cid)) << "a child without its parent";
-    EXPECT_FALSE(fifo_selected(r.pool, cid)) << "FIFO: a child without its parent";
     r.pool.note_relay(relay_wtxid_of(parent), "1.3.3.4:8333");
     EXPECT_TRUE(selected(r.pool, pid));
     EXPECT_TRUE(selected(r.pool, cid));
-    EXPECT_TRUE(fifo_selected(r.pool, cid));
 }
 
 // The quorum holds no record of a tx the pool no longer has.
@@ -329,7 +317,6 @@ TEST(BtcRelayQuorum, OffSelectsAsBefore)
     const auto tx = r.add(0x12);
     EXPECT_FALSE(r.pool.relay_quorum_enabled());
     EXPECT_TRUE(selected(r.pool, compute_txid(tx)));
-    EXPECT_TRUE(fifo_selected(r.pool, compute_txid(tx)));
     EXPECT_EQ(r.pool.relay_ineligible_skipped(), 0u);
 }
 

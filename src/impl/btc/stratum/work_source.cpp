@@ -15,12 +15,15 @@
 #include <impl/btc/stratum/tx_data_memo.hpp>   // H5 tx_data memo seam (work_source.cpp:634 churn fix)
 #include <impl/btc/stratum/finder_fee.hpp>  // D2 v35_finder_fee_split integer-exact SSOT
 #include <impl/btc/stratum/bip34_height.hpp> // BIP34 height push (OP_0/OP_1..OP_16 small heights)
+#include <impl/btc/stratum/job_block_fit.hpp> // the job's block weight / sigop fit, the nonce slot
 #include <memory>
 
 #include <impl/btc/coin/header_chain.hpp>
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
+#include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
+#include <core/coin/sigop_cost.hpp>
 #include <impl/btc/coin/transaction.hpp>
 #include <c2pool/merged/merged_mining.hpp>   // MergedMiningManager::has_chain (PR-2a)
 #include <impl/btc/share_types.hpp>          // btc::MergedCoinbaseEntry, BaseScript (frozen aux blob)
@@ -33,12 +36,28 @@
 #include <core/target_utils.hpp>                // chain::target_to_difficulty
 #include <btclibs/util/strencodings.h>          // HexStr, ParseHex
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <utility>
 
 namespace {
+
+// True at most once per `interval_s` for one log line (`at`: the
+// steady-clock second it last returned true, INT64_MIN for never).
+bool log_due(std::atomic<int64_t>& at, int64_t interval_s)
+{
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last = at.load(std::memory_order_relaxed);
+    if (last != std::numeric_limits<int64_t>::min() && now - last < interval_s)
+        return false;
+    return at.compare_exchange_strong(last, now, std::memory_order_relaxed);
+}
+
+constexpr int64_t kRefusalLogIntervalSec = 60;
 
 // ── Byte-stream helpers used by coinbase + header construction ──────────────
 // All encodings are little-endian (Bitcoin wire format). Push helpers append
@@ -126,6 +145,11 @@ BTCWorkSource::BTCWorkSource(btc::coin::HeaderChain&       chain,
     // Runtime coin tag for coin-agnostic core log lines (#732).
     if (config_.coin_symbol.empty())
         config_.coin_symbol = "BTC";
+    // A job is served only with the header its coinbase was built for
+    // (build_connection_coinbase's WorkSnapshot::has_header); a job without
+    // one is held, never assembled from another template read or a stub
+    // coinbase.
+    config_.require_job_snapshot = true;
 
     // ── Zombie-session leak fix: OPT BTC IN to the live-session hygiene knobs
     // (default-off in StratumConfig so other coins stay byte-unchanged; the
@@ -269,22 +293,53 @@ void BTCWorkSource::update_stratum_worker_rtt(const std::string& session_id, dou
 // ─────────────────────────────────────────────────────────────────────────────
 
 std::shared_ptr<const btc::coin::rpc::WorkData>
-BTCWorkSource::cached_template() const
+BTCWorkSource::cached_template(uint32_t* reserve_w_out, int64_t* reserve_s_out) const
 {
     const uint64_t gen = work_generation_.load(std::memory_order_relaxed);
     const uint64_t mep = mempool_.epoch();
     {
+        // A new work generation: this generation's marks become the previous
+        // ones and the new generation starts from none (the decay).
         std::lock_guard<std::mutex> lk(template_mutex_);
-        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep)
-            return template_cache_;
+        if (gen != coinbase_mark_gen_) {
+            coinbase_weight_prev_.store(coinbase_weight_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_sigops_prev_.store(coinbase_sigops_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_mark_gen_ = gen;
+        }
     }
-    auto built = btc::coin::TemplateBuilder::build_template(chain_, mempool_, is_testnet_);
+    const uint32_t reserve_w = coinbase_weight_reserve();
+    const int64_t  reserve_s = coinbase_sigop_reserve();
+    {
+        std::lock_guard<std::mutex> lk(template_mutex_);
+        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep
+            && template_cache_reserve_w_ == reserve_w && template_cache_reserve_s_ == reserve_s) {
+            if (reserve_w_out)
+                *reserve_w_out = reserve_w;
+            if (reserve_s_out)
+                *reserve_s_out = reserve_s;
+            return template_cache_;
+        }
+    }
+    using btc::coin::TemplateBuilder;
+    const uint32_t tx_weight = reserve_w < TemplateBuilder::MAX_BLOCK_WEIGHT
+                             ? TemplateBuilder::MAX_BLOCK_WEIGHT - reserve_w : 0;
+    const int64_t tx_sigops = std::max<int64_t>(
+        0, btc::coin::sigops::BTC_SIGOP_RULES.max_block_cost - reserve_s);
+    auto built = TemplateBuilder::build_template(chain_, mempool_, is_testnet_, nullptr, tx_weight, tx_sigops);
     if (!built) return nullptr;
     auto sp = std::make_shared<const btc::coin::rpc::WorkData>(std::move(*built));
     std::lock_guard<std::mutex> lk(template_mutex_);
     template_cache_       = sp;
     template_cache_gen_   = gen;
     template_cache_epoch_ = mep;
+    template_cache_reserve_w_ = reserve_w;
+    template_cache_reserve_s_ = reserve_s;
+    if (reserve_w_out)
+        *reserve_w_out = reserve_w;
+    if (reserve_s_out)
+        *reserve_s_out = reserve_s;
     return sp;
 }
 
@@ -412,12 +467,77 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
                        " P2PKH login receives NMC at the same key.";
 }
 
+uint32_t BTCWorkSource::coinbase_weight_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_weight_mark_.load(std::memory_order_relaxed),
+                                   coinbase_weight_prev_.load(std::memory_order_relaxed));
+    return std::max<uint32_t>(btc::coin::TemplateBuilder::COINBASE_RESERVE,
+                              mark ? mark + kCoinbaseWeightMargin : 0);
+}
+
+int64_t BTCWorkSource::coinbase_sigop_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_sigops_mark_.load(std::memory_order_relaxed),
+                                   coinbase_sigops_prev_.load(std::memory_order_relaxed));
+    const int64_t scaled = static_cast<int64_t>(mark ? mark + kCoinbaseSigopMargin : 0)
+                         * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+    return std::max<int64_t>(btc::coin::sigops::COINBASE_SIGOP_RESERVE, scaled);
+}
+
 core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     const uint256& prev_share_hash,
     const std::string& extranonce1_hex,
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
 {
+    // The job's block must fit MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST
+    // (bad-blk-weight / bad-blk-sigops). A coinbase too large for the
+    // template's room raises the mark (build_connection_coinbase_once); when
+    // that raises the room, the job is built once more on a template with it.
+    // A job that still does not fit, or whose template cannot be measured,
+    // gets no job: the session holds it (held_reason) and retries.
+    JobFit fit;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto r = build_connection_coinbase_once(prev_share_hash, extranonce1_hex, payout_script,
+                                                merged_addrs, fit);
+        if (fit.fits) {
+            last_job_block_weight_.store(fit.block_weight, std::memory_order_relaxed);
+            return r;
+        }
+        // The room the template was built with is the room it would be built
+        // with again: building again cannot fit.
+        if (!fit.measured
+            || (coinbase_weight_reserve() == fit.template_reserve_w
+                && coinbase_sigop_reserve() == fit.template_reserve_s))
+            break;
+        if (attempt == 0 && log_due(rebuild_log_at_, kRefusalLogIntervalSec))
+            LOG_WARNING << "[BTC-STRATUM] the job's block would be " << fit.block_weight << " WU / "
+                        << fit.block_sigops << " sigop cost (coinbase " << fit.coinbase_weight << " WU, "
+                        << fit.coinbase_sigops << " sigops): building it on a template with room for "
+                        << "this coinbase";
+    }
+    const uint64_t refused =
+        (fit.measured ? jobs_refused_oversize_ : jobs_refused_unmeasured_).fetch_add(1, std::memory_order_relaxed) + 1;
+    core::stratum::CoinbaseResult held;
+    held.held = true;
+    held.held_reason = fit.measured
+        ? "the block with this coinbase would exceed the block weight or sigop limit"
+        : "a template transaction has no weight or sigop count";
+    if (log_due(oversize_log_at_, kRefusalLogIntervalSec))
+        LOG_ERROR << "[BTC-STRATUM] no job: " << held.held_reason << " (block " << fit.block_weight
+                  << " WU / " << fit.block_sigops << " sigop cost, coinbase " << fit.coinbase_weight
+                  << " WU; refused so far: " << refused << ")";
+    return held;
+}
+
+core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
+    const uint256& prev_share_hash,
+    const std::string& extranonce1_hex,
+    const std::vector<unsigned char>& payout_script,
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+    JobFit& fit) const
+{
+    fit = JobFit{};
     // c2pool BTC v35 coinbase layout (Phase 8b — full PPLNS + ref_hash).
     //
     // Reference: core/web_server.cpp::MiningInterface::build_coinbase_parts
@@ -446,8 +566,15 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     // subsidy to the miner, no OP_RETURN. Valid BTC block but no c2pool
     // sharechain credit.
 
-    auto wd = cached_template();
-    if (!wd) return {};
+    auto wd = cached_template(&fit.template_reserve_w, &fit.template_reserve_s);
+    if (!wd) {
+        // No template (the header chain has no tip yet): no job; the session
+        // holds and retries.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = "no block template yet";
+        return held;
+    }
 
     const uint32_t height        = wd->m_data.value("height", 0u);
     const uint64_t coinbasevalue = wd->m_data.value("coinbasevalue", uint64_t{0});
@@ -874,6 +1001,44 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     std::vector<uint8_t> coinb2;
     push_u32_le(coinb2, 0u);  // locktime = 0
 
+    // ── Does the block fit? (bad-blk-weight / bad-blk-sigops) ──
+    // The block's weight: job_block_weight (job_block_fit.hpp). The
+    // coinbase's sigops are legacy only (x4). The transactions: the
+    // template's own "weight" / "sigops"; a transaction without them cannot
+    // be measured, and its job does not fit.
+    {
+        namespace sg = core::coin::sigops;
+        const uint64_t cb_weight = job_coinbase_weight(coinb1.size(), coinb2.size(), segwit_active);
+        uint32_t cb_sigops = sg::script_sigops(sg::Bytes(scriptsig.data(), scriptsig.size()), false);
+        if (segwit_active)
+            cb_sigops += sg::script_sigops(sg::Bytes(witness_commitment_script.data(),
+                                                     witness_commitment_script.size()), false);
+        for (const auto& [script, amount] : outputs)
+            cb_sigops += sg::script_sigops(sg::Bytes(script.data(), script.size()), false);
+        if (!donation_script.empty())
+            cb_sigops += sg::script_sigops(sg::Bytes(donation_script.data(), donation_script.size()), false);
+        TemplateTxTotals txs;
+        if (auto it = wd->m_data.find("transactions"); it != wd->m_data.end())
+            txs = template_tx_totals(*it);
+        fit.measured = txs.measured;
+        const uint64_t block_weight = job_block_weight(coinb1.size(), coinb2.size(), segwit_active,
+                                                       txs.weight, txs.count);
+        const int64_t  block_sigops = txs.sigops + static_cast<int64_t>(cb_sigops)
+                                    * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+        uint32_t prev_w = coinbase_weight_mark_.load(std::memory_order_relaxed);
+        while (cb_weight > prev_w
+               && !coinbase_weight_mark_.compare_exchange_weak(prev_w, static_cast<uint32_t>(cb_weight))) {
+        }
+        uint32_t prev_s = coinbase_sigops_mark_.load(std::memory_order_relaxed);
+        while (cb_sigops > prev_s && !coinbase_sigops_mark_.compare_exchange_weak(prev_s, cb_sigops)) {
+        }
+        fit.block_weight    = block_weight;
+        fit.block_sigops    = block_sigops;
+        fit.coinbase_weight = cb_weight;
+        fit.coinbase_sigops = cb_sigops;
+        fit.fits = fit.measured && job_block_fits(block_weight, block_sigops);
+    }
+
     core::stratum::CoinbaseResult result;
     result.coinb1 = HexStr(std::span<const uint8_t>(coinb1.data(), coinb1.size()));
     result.coinb2 = HexStr(std::span<const uint8_t>(coinb2.data(), coinb2.size()));
@@ -882,6 +1047,16 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     auto& snap = result.snapshot;
     snap.subsidy                    = coinbasevalue;
     snap.segwit_active              = segwit_active;
+    // The job's header from the template this coinbase was built on, so the
+    // header's parent and the coinbase's height (BIP34) are one block's. Its
+    // time is the template's curtime refreshed to now, never below the
+    // template's mintime (as get_current_work_template's).
+    snap.has_header      = true;
+    snap.gbt_prevhash    = wd->m_data.value("previousblockhash", std::string());
+    snap.header_version  = static_cast<uint32_t>(wd->m_data.value("version", 0));
+    snap.block_nbits_hex = wd->m_data.value("bits", std::string());
+    snap.curtime         = btc::coin::restamp_curtime(wd->m_data, static_cast<uint32_t>(std::time(nullptr)));
+    snap.height          = height;
     snap.witness_root               = witness_root_uint;
     if (!witness_commitment_script.empty()) {
         snap.witness_commitment_hex = HexStr(std::span<const uint8_t>(
@@ -926,13 +1101,14 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
         // shared_ptr to it (copies along CoinbaseResult -> JobSnapshot -> JobEntry
         // become refcount bumps, not deep copies of the full mempool tx hex).
         // The memo seam goes one further: it keys a single-slot cache to a
-        // fingerprint over the merkle leaf set (wd->m_hashes), so a repeat call
+        // fingerprint over the merkle leaf set (wd->m_hashes) and each tx's
+        // wtxid (its serialized bytes, witness included), so a repeat call
         // against an UNCHANGED tx set reuses the cached shared_ptr instead of
         // re-serializing the whole mempool -- the dominant churn site in the
-        // 2026-06-02 heaptrack (768MB / 1.2M calls). The key is the exact leaf
-        // set that built this job merkle, so a hit is atomic-with-merkle by
-        // construction. The seam does no locking; build_connection_coinbase runs
-        // on connection threads, so guard the memo members with template_mutex_.
+        // 2026-06-02 heaptrack (768MB / 1.2M calls); a tx whose witness
+        // changed under the same txid is a new key. The seam does no
+        // locking; build_connection_coinbase runs on connection threads, so
+        // guard the memo members with template_mutex_.
         std::lock_guard<std::mutex> lk(template_mutex_);
         snap.tx_data = btc::stratum::detail::tx_data_memo_get_or_build(
             wd->m_hashes, *txs_field, tx_data_fp_, tx_data_memo_);
@@ -965,6 +1141,19 @@ nlohmann::json BTCWorkSource::mining_submit(
         LOG_WARNING << "[BTC-STRATUM] submit reject (no JobSnapshot): user=" << username
                     << " job=" << job_id;
         return reject(21, "Job not found");
+    }
+
+    // The extranonces must fill the coinbase's 8-byte nonce slot: any other
+    // length gives another coinbase than the one the job measured and
+    // committed to.
+    if (!extranonces_fill_slot(extranonce1, extranonce2)) {
+        const uint64_t refused = submits_refused_extranonce_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (log_due(extranonce_log_at_, kRefusalLogIntervalSec))
+            LOG_WARNING << "[BTC-STRATUM] submit reject: extranonce2 of " << extranonce2.size()
+                        << " hex digits (with extranonce1 of " << extranonce1.size()
+                        << ") does not fill the 8-byte nonce slot: user=" << username
+                        << " (refused so far: " << refused << ")";
+        return reject(20, "Invalid extranonce2 length");
     }
 
     // ── Reconstruct full 80-byte block header from JobSnapshot + miner inputs ──

@@ -348,7 +348,7 @@ TEST(BtcCoinPeerPoolP2P, MainBtcWiresThePool)
     // the --bitcoind connection noted under the daemon's key; the mempool
     // exists before the pool is built.
     // (What each note records: relay_notes.hpp, driven in relay_quorum_test.)
-    const auto mp = src.find("btc::coin::Mempool mempool;");
+    const auto mp = src.find("btc::coin::Mempool mempool{btc::coin::BTC_LIMITS};");
     ASSERT_NE(mp, std::string::npos);
     EXPECT_LT(mp, src.find("ph.on_tx_announced = [&mempool, relay_daemon_key]"));
     EXPECT_NE(src.find("mempool.enable_relay_quorum(true);"), std::string::npos);
