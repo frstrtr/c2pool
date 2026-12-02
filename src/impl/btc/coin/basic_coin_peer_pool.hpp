@@ -963,9 +963,11 @@ private:
                 same_group.emplace_back(ep, std::move(group));
                 continue;
             }
-            ++held[group];
-            dial(ep, key, std::move(group), t);
-            --need;
+            const std::string g = group;
+            if (dial(ep, key, std::move(group), t)) {   // a failed dial holds no group
+                ++held[g];
+                --need;
+            }
         }
         // No new group is left and slots are short: a host that allows it
         // takes a second peer in a held group, at most kCoinPoolMaxPerGroupShort.
@@ -979,13 +981,16 @@ private:
             const std::string key = ep.to_string();
             if (m_slots.count(key))
                 continue;
-            ++held[group];
-            dial(ep, key, std::move(group), t);
-            --need;
+            const std::string g = group;
+            if (dial(ep, key, std::move(group), t)) {
+                ++held[g];
+                --need;
+            }
         }
     }
 
-    void dial(const PeerEndpoint& ep, const std::string& key, std::string group, Clock::time_point t)
+    /// True when the dial started (a slot now holds `key`).
+    bool dial(const PeerEndpoint& ep, const std::string& key, std::string group, Clock::time_point t)
     {
         auto slot = std::make_unique<Slot>();
         slot->id = ++m_next_id;
@@ -996,11 +1001,12 @@ private:
         slot->peer = m_host.dial(ep.to_net_service(), hooks(key, slot->id));
         if (!slot->peer) {
             report(m_host.dial_failed, key);
-            return;
+            return false;
         }
         LOG_INFO << m_tag << " coin peer pool: dialing " << key << " (" << (m_slots.size() + 1)
                  << "/" << m_target << " slots)";
         m_slots.emplace(key, std::move(slot));
+        return true;
     }
 
     PoolPeerHooks hooks(const std::string& key, uint64_t id)

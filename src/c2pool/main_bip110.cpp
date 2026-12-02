@@ -1409,6 +1409,8 @@ int run_embedded(bool coin_p2p_discover,
     // c2pool-btc checks plus the v2 committed transaction count and the RDTS
     // weight cap (block_body_check.hpp).
     auto explicit_list = std::make_shared<std::vector<NetService>>(explicit_peers);
+    // The pool's exempt peers: one per --peer entry (Core addnode).
+    auto exempt_list = std::make_shared<std::vector<NetService>>(bip110::coin::exempt_peers(explicit_peers));
     std::shared_ptr<std::function<void()>> keepalive;   // the pool driver
     std::shared_ptr<std::function<void(NetService, int)>> resolve_keepalive;   // host-name --peer
     if (!explicit_peers.empty() || coin_peer_mgr) {
@@ -1420,11 +1422,11 @@ int run_embedded(bool coin_p2p_discover,
         // doubling, at most 30 min).
         auto resolve_peer = std::make_shared<std::function<void(NetService, int)>>();
         std::weak_ptr<std::function<void(NetService, int)>> weak_resolve = resolve_peer;
-        *resolve_peer = [&ioc, explicit_list, weak_resolve](NetService ns, int failures) {
+        *resolve_peer = [&ioc, explicit_list, exempt_list, weak_resolve](NetService ns, int failures) {
             auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(ioc);
             resolver->async_resolve(
                 ns.address(), std::to_string(ns.port()),
-                [&ioc, resolver, explicit_list, weak_resolve, ns, failures](
+                [&ioc, resolver, explicit_list, exempt_list, weak_resolve, ns, failures](
                     const boost::system::error_code& ec,
                     boost::asio::ip::tcp::resolver::results_type results) {
                     if (ec) {
@@ -1443,7 +1445,7 @@ int run_embedded(bool coin_p2p_discover,
                     std::vector<NetService> addrs;
                     for (const auto& r : results)
                         addrs.emplace_back(r.endpoint().address().to_string(), r.endpoint().port());
-                    const size_t n = bip110::coin::add_resolved_peers(*explicit_list, ns, addrs);
+                    const size_t n = bip110::coin::add_resolved_peers(*explicit_list, ns, addrs, exempt_list.get());
                     LOG_INFO << "[EMB-BIP110] explicit fork peer " << ns.to_string()
                              << " resolved: " << n << " address(es) added";
                 });
@@ -1488,14 +1490,11 @@ int run_embedded(bool coin_p2p_discover,
                 });
         };
         // Outbound diversity: one slot per network group (core::netgroup),
-        // the explicit fork peers exempt. The NODE_BLAKE2B fork network is
-        // small, so a second peer may take a held group when no new group is
-        // left and slots are short (at most 2 per group).
-        ph.is_explicit = [explicit_list](const PeerEndpoint& ep) {
-            for (const auto& ns : *explicit_list)
-                if (auto e = PeerEndpoint::from(ns); e && *e == ep)
-                    return true;
-            return false;
+        // one explicit fork peer per --peer entry exempt. The NODE_BLAKE2B
+        // fork network is small, so a second peer may take a held group when
+        // no new group is left and slots are short (at most 2 per group).
+        ph.is_explicit = [exempt_list](const PeerEndpoint& ep) {
+            return bip110::coin::is_exempt_peer(*exempt_list, ep);
         };
         ph.allow_same_group_when_short = true;
         ph.candidates = [explicit_list, mgr, &coin_broadcaster]
