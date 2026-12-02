@@ -327,6 +327,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # merged and block checks share one hash, and the blocks submitted are
     # the same with and without it (MiningInterface::header_scrypt_count).
     # Same fold-into-core_test reasoning as every TU here.
+    # stratum_merged_pseudoshare_test.cpp: an accepted submission at or above
+    # the easiest aux target that is not a pool share (share bits not known
+    # yet, or a pool target harder than the aux one) reaches the work
+    # source's merged check (IWorkSource::check_merged_submission), through a
+    # real StratumServer on loopback; pool shares and blocks still go to
+    # mining_submit only. Same fold-into-core_test reasoning as every TU here.
     # address_encoder_test.cpp: a registered display encoder that returns ""
     # leaves every built-in address form byte-identical (BTC / LTC). Same
     # fold-into-core_test reasoning as every TU here.
@@ -351,6 +357,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         accepted_payout_script_test.cpp
         address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
+        stratum_merged_pseudoshare_test.cpp
         stratum_job_branches_test.cpp
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
