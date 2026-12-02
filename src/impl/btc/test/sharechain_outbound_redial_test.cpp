@@ -18,7 +18,8 @@
 // The REAL btc::Node (real io_context, real core::Factory dial path,
 // shared_ptr-owned + set_lifetime as main_btc.cpp owns it) against a
 // loopback port. The passes are driven through try_connect_peers(), so no
-// 30 s timer wait is involved. Rides btc_share_test.
+// 30 s timer wait is involved. Each test's node keeps its on-disk state
+// in a private data dir. Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -37,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <unistd.h>
 
 namespace {
 
@@ -59,6 +61,34 @@ std::string unique_config_name(const char* tag)
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     return std::string("btc-redial-kat-") + tag + "-" + std::to_string(ticks);
 }
+
+// A private data dir for the node's on-disk state (its sharechain store,
+// address store and config), set before the node is built and restored
+// after it is gone: the KAT never opens the platform default data dir.
+class PrivateDataDir
+{
+public:
+    PrivateDataDir()
+    {
+        m_prev = core::filesystem::data_dir_override();
+        static int seq = 0;
+        m_dir = std::filesystem::temp_directory_path()
+              / ("c2pool-redial-kat-" + std::to_string(::getpid()) + "-" + std::to_string(seq++));
+        std::filesystem::remove_all(m_dir);
+        std::filesystem::create_directories(m_dir);
+        core::filesystem::set_data_dir(m_dir);
+    }
+    ~PrivateDataDir()
+    {
+        core::filesystem::set_data_dir(m_prev);
+        std::error_code ec;
+        std::filesystem::remove_all(m_dir, ec);
+    }
+
+private:
+    std::filesystem::path m_prev;
+    std::filesystem::path m_dir;
+};
 
 struct ConfigDirCleanup
 {
@@ -117,6 +147,7 @@ constexpr std::chrono::milliseconds kDialBudget{8000};
 
 struct Rig
 {
+    PrivateDataDir data_dir;   // first: set before the node, restored after it
     boost::asio::io_context ioc;
     ConfigDirCleanup cleanup;
     btc::Config cfg;
