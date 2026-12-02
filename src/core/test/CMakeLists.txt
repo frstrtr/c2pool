@@ -1,4 +1,9 @@
 if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
+    # netgroup_test.cpp: core::netgroup (core/netgroup.hpp), the outbound
+    # peer-diversity group (Bitcoin Core GetGroup: IPv4 /16, IPv6 /32, a
+    # non-routable address its own group) the BTC and BIP110 pools read. Header-only
+    # over core, FOLDED into the EXISTING core_test target.
+    #
     # known_txs_eviction_test.cpp: recency-preserving bounded eviction of the
     # node-level known-tx relay cache (core/known_txs_eviction.hpp), the shared
     # helper that replaces the wholesale m_known_txs.clear() in all four of the
@@ -385,6 +390,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         sharechain_unverify_test.cpp
         listener_family_test.cpp
         merged_aux_target_le_test.cpp
+        netgroup_test.cpp
         muhash_chacha20_test.cpp
         netaddress_resolution_test.cpp
         p2p_message_stats_test.cpp
