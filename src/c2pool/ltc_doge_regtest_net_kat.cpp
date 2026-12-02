@@ -5,6 +5,8 @@
 #include <c2pool/ltc_doge_chain_net.hpp>
 #include <impl/ltc/address_encoding.hpp>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -14,8 +16,43 @@ static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { \
     std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
 
+// main_ltc.cpp's argument loop: the --regtest branch ends with `continue`.
+// Without it the argument fell through to "Unknown argument: --regtest" and
+// the node exited 1 at start (every --regtest run, e.g. the G3b harness).
+// A source pin, because this KAT links nothing; the run itself is the ctest
+// ltc_regtest_flag_parses (c2pool-ltc --regtest --help, rc 0).
+static void regtest_flag_is_consumed()
+{
+    std::ifstream f(MAIN_LTC_CPP);
+    CHECK(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto at = src.find("arg == \"--regtest\"");
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    const auto open = src.find('{', at);
+    int depth = 0;
+    size_t close = std::string::npos;
+    for (size_t i = open; i != std::string::npos && i < src.size(); ++i) {
+        if (src[i] == '{') ++depth;
+        else if (src[i] == '}' && --depth == 0) { close = i; break; }
+    }
+    CHECK(close != std::string::npos);
+    if (close == std::string::npos) return;
+    const std::string body = src.substr(open, close - open);
+    CHECK(body.find("coin_regtest = true;") != std::string::npos);
+    const auto cont = body.rfind("continue;");
+    CHECK(cont != std::string::npos);
+    // `continue` is the branch's last statement.
+    if (cont != std::string::npos)
+        CHECK(body.find_first_not_of(" \t\r\n", cont + 9) == std::string::npos);
+}
+
 int main()
 {
+    regtest_flag_is_consumed();
+
     // Pre-existing rows: byte-identical to the old main_ltc.cpp lambdas.
     CHECK(p2p_magic_hex("LTC",  false, false, false) == "fbc0b6db");
     CHECK(p2p_magic_hex("ltc",  true,  false, false) == "fdd2c8f1");
