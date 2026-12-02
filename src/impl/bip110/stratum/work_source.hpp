@@ -79,8 +79,8 @@ public:
     // Sharechain WRITE seam (M3). Called when a share meets sharechain (not
     // block) target. Left unset in M2 => shares are validated + counted but not
     // minted into a p2pool sharechain. Returns the share hash or uint256::ZERO.
-    // PR-B (M3): the 4th arg is the miner payout_script derived in mining_submit
-    // from the authorized username (core::address_to_script, donation fallback).
+    // PR-B (M3): the 4th arg is the share's payout_script: the payout the job's
+    // coinbase committed (share_payout_for; no call when it has none).
     // create_local_share REQUIRES it to build the share's PPLNS payout identity;
     // BTC's CreateShareFn is likewise 4-arg (main_btc.cpp:2219). Left unset in
     // M2 (default OFF) => shares are validated + counted but not minted.
@@ -137,6 +137,9 @@ public:
 
     // ── IWorkSource: config + read-only state ────────────────────────────
     const core::stratum::StratumConfig& get_stratum_config() const override { return config_; }
+    // With the share chain on, an empty login is refused (its jobs would all
+    // be held: a job's coinbase commits its payout).
+    std::string authorize_refusal(const std::string& username) const override;
     std::function<uint256()>            get_best_share_hash_fn() const override;
     std::string                         get_current_gbt_prevhash() const override;
     uint64_t                            get_work_generation() const override { return work_generation_.load(); }
@@ -335,12 +338,20 @@ private:
         std::vector<std::vector<unsigned char>> other_txs;
         std::vector<uint256> other_txids;
         uint64_t fee_total{0};
+        // The payout ref_hash_fn_ committed into this coinbase (share chain
+        // on); a share minted on it carries this payout. Empty: none.
+        std::vector<unsigned char> ref_payout;
         std::chrono::steady_clock::time_point at;
     };
     mutable std::mutex           freeze_mutex_;
     mutable std::map<std::string, FreezeEntry> freeze_map_;   // key = hex(h2)
     static constexpr std::chrono::seconds FREEZE_TTL{360};
     void gc_freezes() const;
+    // The payout a share minted on the freeze `f` of `job` carries: with the
+    // share chain on, the payout its coinbase ref committed (false, no share,
+    // when none); else the job's payout, or the username's without one.
+    bool share_payout_for(const HeaderFreeze& f, const core::stratum::JobSnapshot& job,
+                          const std::string& username, std::vector<unsigned char>& out) const;
 };
 
 }  // namespace bip110::stratum
