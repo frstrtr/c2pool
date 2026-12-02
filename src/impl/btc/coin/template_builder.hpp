@@ -302,11 +302,20 @@ public:
     /// (SAFE-ADDITIVE); the guard KAT passes a bool to pin the wiring without
     /// a log scraper. The guard itself is log-only (WARNING), exactly like
     /// LTC/DOGE — it never alters the template.
+    ///
+    /// max_tx_weight / max_tx_sigop_cost: what the selected transactions may
+    /// use of the block's MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST: the rest
+    /// is the coinbase's (the work source sizes it from the coinbases it
+    /// builds). Each transactions[] entry carries its "weight" and "sigops"
+    /// (getblocktemplate's fields) so a job can check its block fits.
     static std::optional<rpc::WorkData> build_template(
         const HeaderChain& chain,
         const Mempool&     pool,
         bool               is_testnet = false,
-        bool*              underfill_tripped = nullptr)
+        bool*              underfill_tripped = nullptr,
+        uint32_t           max_tx_weight = MAX_BLOCK_WEIGHT - COINBASE_RESERVE,
+        int64_t            max_tx_sigop_cost = sigops::BTC_SIGOP_RULES.max_block_cost
+                                               - sigops::COINBASE_SIGOP_RESERVE)
     {
         (void)is_testnet;  // reserved for future per-network rules
         auto t0 = std::chrono::steady_clock::now();
@@ -359,7 +368,7 @@ public:
 
         // ── Transactions from mempool (fee-sorted when UTXO available) ────
         auto [selected_txs, total_fees] =
-            pool.get_sorted_txs_with_fees(MAX_BLOCK_WEIGHT - COINBASE_RESERVE);
+            pool.get_sorted_txs_with_fees(max_tx_weight, max_tx_sigop_cost);
 
         // coinbasevalue = block reward + included transaction fees
         // Matches litecoind's getblocktemplate coinbasevalue field.
@@ -389,6 +398,8 @@ public:
                 entry["fee"] = static_cast<int64_t>(stx.fee);
             else
                 entry["fee"] = nullptr;  // JSON null → p2pool uses base_subsidy fallback
+            entry["weight"] = stx.weight;
+            entry["sigops"] = stx.sigop_cost;
             tx_array.push_back(std::move(entry));
 
             tx_objects.push_back(Transaction(stx.tx));

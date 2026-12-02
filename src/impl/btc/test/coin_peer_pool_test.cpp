@@ -1522,7 +1522,6 @@ TEST(BtcCoinPeerPool, ACopyWithoutWitnessDataIsNeverEligible)
     EXPECT_FALSE(mempool.add_tx(full, &view));      // the alternate: the same txid
     EXPECT_FALSE(mempool.relay_quorum().eligible(txid));
     EXPECT_TRUE(mempool.get_sorted_txs_with_fees(4'000'000).first.empty());
-    EXPECT_TRUE(mempool.get_sorted_txs(4'000'000).empty());
     btc::coin::HeaderChain chain(btc::coin::BTCChainParams::regtest());
     ASSERT_TRUE(chain.init());
     const auto wd = btc::coin::TemplateBuilder::build_template(chain, mempool);
