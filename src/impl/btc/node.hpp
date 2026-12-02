@@ -278,6 +278,13 @@ public:
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
 
+    // INetwork: a dial that never produced a socket (refused, timed out,
+    // unresolved). core::Factory reports it here, not through error() or
+    // close_connection(), which both need a socket. The address leaves the
+    // dialing set so the next maintenance pass dials it again; it leaves the
+    // outbound set only when no connection to it is live.
+    void connect_failed(const NetService& addr) override;
+
     // BaseNode:
     void send_ping(peer_ptr peer) override;
     std::optional<pool::PeerConnectionType> handle_version(std::unique_ptr<RawMessage> rmsg, peer_ptr peer) override;
@@ -477,6 +484,11 @@ public:
     /// Start dialing outbound peers from AddrStore / bootstrap list.
     /// Maintains target outbound peer count active outbound connections.
     void start_outbound_connections();
+
+    /// One dial-maintenance pass (the 30 s timer runs it): dial good peers
+    /// not connected, not being dialed and not banned, up to the outbound
+    /// target, and drive the seed bootstrapper.
+    void try_connect_peers();
 
     // ── have_tx / losing_tx advertisement (SEND side) ─────────────────────
     // c2pool was RECEIVE-ONLY for the p2pool tx-pool advertisement: the

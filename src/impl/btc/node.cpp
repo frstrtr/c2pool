@@ -211,6 +211,18 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     base_t::error(err, service, where);
 }
 
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound =
+        !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_INFO << "[Pool] Outbound dial to " << addr.to_string()
+                 << " failed; will retry on the next maintenance pass";
+}
+
 void NodeImpl::close_connection(const NetService& service)
 {
     // Same rejection tracking as error() — close_connection is another
@@ -1791,52 +1803,52 @@ void NodeImpl::start_outbound_connections()
                     "(custom/federation net) — public COIN seeds suppressed";
     }
 
-    // Try to connect to peers right away
-    auto try_connect_peers = [this]() {
-        size_t outbound = m_outbound_addrs.size();
-        if (outbound >= m_target_outbound_peers || m_connections.size() >= m_max_peers)
-        {
-            // Still drive the FSM on the healthy path so it sees the at/above-
-            // target Snapshot and releases backoff state after hysteresis; the
-            // Healthy branch injects nothing regardless of the exhaustion flag.
-            if (m_seed_bootstrapper)
-                m_seed_bootstrapper->tick();
-            return;
-        }
-
-        size_t needed = m_target_outbound_peers - outbound;
-        auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
-
-        for (auto& ap : good_peers)
-        {
-            if (needed == 0)
-                break;
-            // Skip if already connected, already dialing, or banned
-            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
-                continue;
-
-            LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
-            m_pending_outbound.insert(ap.addr);
-            core::Client::connect(ap.addr);
-            --needed;
-        }
-
-        // Dual-condition guard for seed escalation: after dialing everything we
-        // could this cycle, a non-zero remaining deficit means the normal dial
-        // path could not fill `needed` from its own good-peer set — its
-        // candidates are exhausted. Record it and drive the FSM, which escalates
-        // to seed injection only once starvation has also persisted long enough.
-        m_seed_candidates_exhausted = (needed > 0);
-        if (m_seed_bootstrapper)
-            m_seed_bootstrapper->tick();
-    };
-
     // Initial burst
     try_connect_peers();
 
     // Periodic maintenance — every 30 seconds, check if we need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
-    m_connect_timer->start(30, try_connect_peers);
+    m_connect_timer->start(30, [this]() { try_connect_peers(); });
+}
+
+void NodeImpl::try_connect_peers()
+{
+    size_t outbound = m_outbound_addrs.size();
+    if (outbound >= m_target_outbound_peers || m_connections.size() >= m_max_peers)
+    {
+        // Still drive the FSM on the healthy path so it sees the at/above-
+        // target Snapshot and releases backoff state after hysteresis; the
+        // Healthy branch injects nothing regardless of the exhaustion flag.
+        if (m_seed_bootstrapper)
+            m_seed_bootstrapper->tick();
+        return;
+    }
+
+    size_t needed = m_target_outbound_peers - outbound;
+    auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
+
+    for (auto& ap : good_peers)
+    {
+        if (needed == 0)
+            break;
+        // Skip if already connected, already dialing, or banned
+        if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
+            continue;
+
+        LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
+        m_pending_outbound.insert(ap.addr);
+        core::Client::connect(ap.addr);
+        --needed;
+    }
+
+    // Dual-condition guard for seed escalation: after dialing everything we
+    // could this cycle, a non-zero remaining deficit means the normal dial
+    // path could not fill `needed` from its own good-peer set — its
+    // candidates are exhausted. Record it and drive the FSM, which escalates
+    // to seed injection only once starvation has also persisted long enough.
+    m_seed_candidates_exhausted = (needed > 0);
+    if (m_seed_bootstrapper)
+        m_seed_bootstrapper->tick();
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)
