@@ -482,7 +482,7 @@ int run_coin_peer_pool_p2p_kat()
                   && has(src, "bip110::coin::block_body_rule(b, rdts_cap_for(b));"),
               "[F] a BIP-110-only body failure from 2+ peers is an ERROR naming the rule");
         CHECK(has(src, "bip110::coin::is_peer_hostname(ns)") && has(src, "resolver->async_resolve(")
-                  && has(src, "bip110::coin::add_resolved_peers(*explicit_list, ns, addrs);")
+                  && has(src, "bip110::coin::add_resolved_peers(*explicit_list, ns, addrs, exempt_list.get());")
                   && has(src, "bip110::coin::peer_resolve_backoff_sec(failures);")
                   && has(src, "(*again)(ns, failures + 1);"),
               "[F] a host-name --peer is resolved for the pool, again after a failure");
@@ -507,7 +507,7 @@ int run_coin_peer_pool_p2p_kat()
         // Who is dialed and how each peer is set up.
         CHECK(has(src, "bip110::coin::pool_candidates(") && has(src, "*explicit_list, exclude,")
                   && has(src, "coin_broadcaster ? coin_broadcaster->slot_keys()")
-                  && has(src, "return mgr->get_peers_to_connect(taken);"),
+                  && has(src, "return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);"),
               "[F] candidates: explicit first, then the peer manager, never a fan-out slot");
         const auto dial = src.find("bip110::coin::make_pool_peer<MiniConfig>(");
         CHECK(dial != std::string::npos, "[F] each pooled peer is a bip110 make_pool_peer");
@@ -523,6 +523,16 @@ int run_coin_peer_pool_p2p_kat()
                   && has(src, "ph.disconnected = [mgr](const std::string& k) { mgr->notify_disconnected(k); };")
                   && has(src, "ph.dial_failed  = [mgr](const std::string& k) { mgr->notify_dial_failed(k); };"),
               "[F] the pool reports to the peer manager");
+        // Outbound diversity: the explicit fork peers exempt (holding their
+        // groups), a second peer in a held group when short, and candidates
+        // deep enough for the one-per-group choice.
+        CHECK(has(src, "ph.is_explicit = [exempt_list](const PeerEndpoint& ep) {")
+                  && has(src, "return bip110::coin::is_exempt_peer(*exempt_list, ep);")
+                  && has(src, "bip110::coin::exempt_peers(explicit_peers)")
+                  && has(src, "bip110::coin::add_resolved_peers(*explicit_list, ns, addrs, exempt_list.get());")
+                  && has(src, "ph.allow_same_group_when_short = true;")
+                  && has(src, "return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);"),
+              "[F] the pool's diversity wiring: one exempt peer per --peer entry, same group when short, deep candidates");
         // Headers, caught-up, events.
         CHECK(has(src, "ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };"),
               "[F] the pool reads the caught-up flag");

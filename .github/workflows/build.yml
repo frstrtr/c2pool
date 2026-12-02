@@ -226,7 +226,10 @@ jobs:
         # KATs (xmr_template_primitives_kat, xmr_block_assembly_kat) so they get
         # RUN coverage on this non-sanitizer leg. They are logic/byte-identity
         # KATs (no RandomX JIT); the ASan leg leaves the option OFF. #1543.
-        run: cmake -S . -B build_ci -DCMAKE_TOOLCHAIN_FILE=build_ci/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON -DCOIN_DGB=ON -DXMR_BUILD_RANDOMX=ON -DXMR_BUILD_OPTION_B_KATS=ON -DC2POOL_STRATUM_TLS=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_ci "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_ci/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON -DCOIN_DGB=ON -DXMR_BUILD_RANDOMX=ON -DXMR_BUILD_OPTION_B_KATS=ON -DC2POOL_STRATUM_TLS=ON
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or apt-Boost
       # fallback fails HERE (fast, one TU), not deep in the coin build.
@@ -1123,7 +1126,11 @@ jobs:
         # to typeinfo for leveldb::DB" link errors. All other UBSan checks
         # remain on.
         run: |
-          cmake -S . -B build_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1272,7 +1279,7 @@ jobs:
                     v37_xmr_follow_only_kat v37_xmr_mainnet_refusal_kat \
                     xmr_native_anchor_gate4_kat \
                     xmr_native_snapshot_resume_kat \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
                  # xmr_provenance_gate: previously omitted here because
                  # -fsanitize=undefined rejected its constexpr pointer comparison
                  # (kManifest[i].upstream == &kP2pool). Fixed by replacing the
@@ -1299,7 +1306,7 @@ jobs:
             EXCL="${EXCL}|^v37_convergence_soak\$"
             echo "::notice::v37_convergence_soak (#1905 safety pin) skipped under ASan: this PR does not touch v37 code"
           fi
-          ctest --output-on-failure --no-tests=error -j8 --exclude-regex "${EXCL}"
+          ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" --exclude-regex "${EXCL}"
 
       # cmake/RetryTest.cmake writes its attempt / RETRY lines only into the
       # CTest log of a passing test: report them and keep the log on every run.
@@ -1449,7 +1456,10 @@ jobs:
         run: conan install . --build=missing --output-folder=build_bch --settings=build_type=Release -nr
 
       - name: Configure (-DCOIN_BCH=ON)
-        run: cmake -S . -B build_bch -DCMAKE_TOOLCHAIN_FILE=build_bch/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_BCH=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_bch/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_BCH=ON
 
       - name: Build c2pool-bch binary
         run: cmake --build build_bch --target c2pool-bch -j"${BUILD_J:-8}"
@@ -1606,7 +1616,11 @@ jobs:
 
       - name: Configure (Release + AsAN + UBSan, -DCOIN_BCH=ON)
         run: |
-          cmake -S . -B build_bch_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_bch_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1695,7 +1709,7 @@ jobs:
                     bch_g2_block_assembly_roundtrip_test \
                     bch_dashboard_pplns_current_test \
                     bch_coin_peer_manager_kat_test \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
 
       - name: Run BCH tests under sanitizers
         working-directory: build_bch_asan
@@ -1705,7 +1719,7 @@ jobs:
         # --no-tests=error: per-binary zero-test floor. A `-R "^bch_"` that
         # selects nothing (targets renamed / failed to register) must RED,
         # not green over an empty selection.
-        run: ctest --output-on-failure --no-tests=error -j8 -R "^bch_"
+        run: ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" -R "^bch_"
 
       - name: Upload sanitizer test results on failure
         if: failure()
@@ -2261,7 +2275,7 @@ jobs:
     # building Windows even if the path-filter job fails; on a PR a failed
     # filter leaves wincore empty, which falls back to the old skip.
     needs: changes
-    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true')) }}
+    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue'))) }}
     # Internal PRs / pushes -> self-hosted c2pool-windows-217 (VM217): toolchain
     # probe run 28679257030 green (Python 3.12, Conan 2, CMake, Git, MSVC/VS 2022
     # C++ build tools all provisioned). Fork PRs fall back to GitHub-hosted
@@ -2534,7 +2548,10 @@ jobs:
         run: conan install . --build=missing --output-folder=build_dgb_auxdoge --settings=build_type=Release -nr
 
       - name: Configure (-DCOIN_DGB=ON -DAUX_DOGE=ON)
-        run: cmake -S . -B build_dgb_auxdoge -DCMAKE_TOOLCHAIN_FILE=build_dgb_auxdoge/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_DGB=ON -DAUX_DOGE=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_dgb_auxdoge "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_dgb_auxdoge/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_DGB=ON -DAUX_DOGE=ON
 
       - name: Build c2pool-dgb binary (AUX_DOGE seam ON)
         run: cmake --build build_dgb_auxdoge --target c2pool-dgb -j"${BUILD_J:-8}"
@@ -2669,7 +2686,9 @@ jobs:
       # LEG 1: a missing dashbls is a configure-time FATAL_ERROR, not a warning.
       - name: Configure (C2POOL_DASH_BLS=ON)
         run: |
-          cmake -S . -B build_dash_bls \
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_dash_bls "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_dash_bls/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
