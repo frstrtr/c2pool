@@ -266,6 +266,10 @@ public:
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle (set_lifetime in main_dgb).
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;

@@ -212,6 +212,23 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     base_t::error(err, service, where);
 }
 
+// A dial that ended without a socket never reaches connected(), error() or
+// close_connection(). Its address leaves m_pending_outbound here: the next
+// try_connect_peers pass (or an admin dial) dials it again, an
+// --sharechain-addnode peer that was down at start included.
+// m_outbound_addrs is cleared only when no connection to the address is
+// live. IO thread, as error().
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound = !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_INFO << "[Pool] Outbound dial to " << addr.to_string()
+                 << " failed; it is dialed again on the next maintenance pass";
+}
+
 void NodeImpl::close_connection(const NetService& service)
 {
     // Same rejection tracking as error() — close_connection is another
