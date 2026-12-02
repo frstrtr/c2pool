@@ -79,7 +79,7 @@ TEST(TxFinality, Bip68TimeLockIn512SecondUnits)
 {
     // A coin in block 1000; the median time past of block 999 is T. One unit
     // (512 s) is satisfied in a block whose parent's MTP is >= T + 512.
-    constexpr int64_t T = 1'700'000'000;
+    static constexpr int64_t T = 1'700'000'000;   // static: the capture-less lambda below reads it
     const auto h = [](size_t) -> std::optional<uint32_t> { return 1000; };
     auto mtp_at = [](uint32_t height) -> std::optional<int64_t> {
         if (height == 999) return T;
