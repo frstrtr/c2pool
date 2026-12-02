@@ -181,22 +181,27 @@ TEST(BtcUnderfillGuard, BacklogSlackBoundaryIsStrict) {
 TEST(BtcUnderfillGuard, BuildTripsWhenSelectionGoesEmptyOnFeePayingBacklog) {
     auto chain = make_checkpoint_chain();
 
-    // Seed a funded UTXO so the bulk tx enters the pool with a KNOWN fee
-    // (1'000'000 sat — all outputs zero-value) and lands in the feerate index.
+    // Seed two funded UTXOs so the bulk txs enter the pool with a KNOWN fee
+    // (1'000'000 sat each — all outputs zero-value) and land in the feerate
+    // index.
     UTXOViewCache funded(nullptr);
-    uint256 prev = raw256(0x66);
-    funded.add_coin(Outpoint(prev, 0),
-                    Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
+    const uint256 prevs[2] = {raw256(0x66), raw256(0x67)};
+    for (const auto& prev : prevs)
+        funded.add_coin(Outpoint(prev, 0),
+                        Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
     Mempool mp;
-    // ~9 wire bytes per zero-value empty-script output → 12'000 outputs
-    // (~108 kB) is comfortably past floor+slack. Assert instead of assuming.
-    auto bulk = make_bulk_spend(prev, 0, /*n_outputs=*/12'000, /*salt=*/1);
-    ASSERT_TRUE(mp.add_tx(bulk, &funded));
+    // ~9 wire bytes per zero-value empty-script output → 2 x 6'000 outputs
+    // (~108 kB) is comfortably past floor+slack, each tx within the
+    // mempool's 101,000-vbyte package limit. Assert instead of assuming.
+    for (uint32_t k = 0; k < 2; ++k) {
+        auto bulk = make_bulk_spend(prevs[k], 0, /*n_outputs=*/6'000, /*salt=*/k + 1);
+        ASSERT_TRUE(mp.add_tx(bulk, &funded));
+    }
     ASSERT_GT(mp.byte_size(), UNDERFILL_MIN_FILL_BYTES + UNDERFILL_BACKLOG_SLACK);
     ASSERT_GT(mp.total_fees(), 0u);
 
     // Now wire an EMPTY UTXO view: get_sorted_txs_with_fees()'s stale-input
-    // guard rejects the tx (input not in UTXO, no parent in pool) → selection
+    // guard rejects the txs (input not in UTXO, no parent in pool) → selection
     // returns NOTHING while byte_size()/total_fees() still report the
     // fee-paying backlog. This reproduces the tip-change/stale-window shape
     // of the template-fill regression.

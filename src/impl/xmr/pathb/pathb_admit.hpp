@@ -1692,6 +1692,8 @@ struct ParkedFrame {
     bool rewalk = false;
     std::uint64_t walks = 0;
     bool solicited = false;  // a reply to the node's own request (P-21; not counted in P-15)
+    std::uint64_t src = 0;   // the sender's source key recorded at its enqueue (0: none recorded)
+    std::uint8_t key_fails = 0;  // its job's count of tip events with its seed's keying failed
 };
 
 class DeferredCarriers {
@@ -1749,10 +1751,14 @@ public:
 
     // Parks a DEFERred frame (by its digest). ParentUnknown: the waiting entry
     // (id, claimed parent) is registered in the tree. Returns false when the
-    // digest is held already, or for ParentUnknown when the carrier or its
-    // parent is held (the caller runs such a frame again).
+    // digest is held already (the stored copy takes the larger count), or for
+    // ParentUnknown when the carrier or its parent is held (the caller runs
+    // such a frame again).
     bool park(CarrierTree& tree, ParkedFrame f) {
-        if (frames_.count(f.digest) != 0) return false;
+        if (const auto held = frames_.find(f.digest); held != frames_.end()) {
+            held->second.key_fails = std::max(held->second.key_fails, f.key_fails);
+            return false;
+        }
         f.seq = ++seq_;
         if (f.cause == Missing::ParentUnknown) {
             if (tree.find(f.id) != nullptr) return false;      // placed already
