@@ -303,10 +303,13 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
     EXPECT_EQ(st.admitted.load(), 3u);
     EXPECT_EQ(st.mweb_txs_seen.load(), 3u);
     EXPECT_EQ(st.mweb_fee_skipped_sat.load(), 0u);
+    // unexpected_witness: an LTC pool takes witness data (a DOGE pool
+    // refuses it: doge_mempool_validity_test.cpp).
     for (int c = 0; c < Code::count; ++c) {
         const auto code = static_cast<Code>(c);
         const uint64_t want = (code == Code::mweb_pegin || code == Code::mweb_pegout
-                               || code == Code::hogex || code == Code::vin_empty) ? 0u : 1u;
+                               || code == Code::hogex || code == Code::vin_empty
+                               || code == Code::unexpected_witness) ? 0u : 1u;
         EXPECT_EQ(st.by_code[c].load(), want) << Mempool::reject_code_name(code);
     }
 
