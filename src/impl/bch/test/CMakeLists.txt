@@ -377,6 +377,7 @@ if(BUILD_TESTING)
         template_topology_spend_test.cpp
         work_source_authorize_refusal_test.cpp
         stratum_ibd_gate_test.cpp
+        share_payout_kat_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     # stratum_ibd_gate_test.cpp (no jobs during header IBD) checks that the
