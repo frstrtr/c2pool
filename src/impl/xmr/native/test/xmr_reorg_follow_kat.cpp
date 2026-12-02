@@ -76,14 +76,18 @@
 // ---------------------------------------------------------------------------
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
@@ -93,6 +97,7 @@
 #include "impl/xmr/native/consensus/xmr_reward.hpp"
 #include "impl/xmr/native/contracts/fakes/fake_fetcher.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_node_rx.hpp"
 
 using namespace c2pool::xmr::native;
 
@@ -953,7 +958,7 @@ static void test_alt_rows_restart() {
     std::optional<c2pool::xmr::pathb::RowWeights> w_before;
     std::vector<std::uint8_t> snap;
     ChainIndexOptions sopts;
-    Hash m9{};
+    Hash m9{}, m80{};
     {
         Rig f(8);
         sopts = f.opts;
@@ -978,6 +983,7 @@ static void test_alt_rows_restart() {
             checkf(rh.outcome == OfferOutcome::Connected, "altrestart: main block %llu", static_cast<unsigned long long>(h));
             prev = rh.id;
         }
+        m80 = prev;
         checkf(w_before.has_value() && rows.save(why), "altrestart: P weighted and the table saved (%s)", why.c_str());
         checkf(f.idx->save_snapshot(snap, why), "altrestart: the native snapshot saved (%s)", why.c_str());
     }
@@ -1019,6 +1025,103 @@ static void test_alt_rows_restart() {
         checkf(ok && !g8.idx->held_row(m9).has_value() && kb.has_value() && kb->height == 9 && kb->prev_id == g8.main_ids[7]
                        && rows.weights(m9).has_value(),
                "altrestart: a main-chain row the restarted index does not hold is served as kept (%s)", why.c_str());
+    }
+    {
+        // the seed walk under one hold of the index (with_held_rows) through the kept rows (kept_row): the restarted
+        // index ends at 8; from 80 the walk reads 80 .. 9 as kept rows, then the main row at 8, and returns the
+        // index's row at the seed height 0; then the same while another thread connects the rows 9 .. 40 (each row
+        // sink: the index mutex, then the table's)
+        Rig g8(8);
+        c2pool::xmr::pathb::PathbFollowerRows rows(table);
+        rows.bind(g8.idx);
+        g8.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        const bool ok = rows.load(why);
+        const Hash g0 = genesis_row().id;
+        c2pool::xmr::pathb::SeedMemo memo;
+        const c2pool::xmr::pathb::SeedRowsHold hold = c2pool::xmr::pathb::index_seed_rows(*g8.idx, rows);
+        const auto seed80 = [&] {
+            std::optional<Hash> s;
+            hold([&](const c2pool::xmr::pathb::ISeedRows& r) { s = memo.seed_of(r, m80); });
+            return s;
+        };
+        const std::optional<Hash> s = seed80();
+        checkf(ok && !g8.idx->held_row(m80).has_value() && s == std::optional<Hash>(g0) && memo.seeds() == 0,
+               "seedwalk: from a kept row at 80 through the kept rows to the main row at 8: the seed at 0 (%s)", why.c_str());
+        std::atomic<bool> done{false};
+        std::uint64_t connected = 0;
+        std::thread t([&] {
+            Hash prev = g8.main_ids[7];
+            for (std::uint64_t h = 9; h <= 40; ++h) {
+                const OfferResult r = g8.idx->offer_block(nullptr, Rig::block_for(prev, h, agc_at(*g8.idx, h - 1), 0, 0), true);
+                if (r.outcome != OfferOutcome::Connected) break;
+                prev = r.id;
+                ++connected;
+            }
+            done = true;
+        });
+        std::uint64_t calls = 0, found = 0;
+        while (!done.load()) {
+            ++calls;
+            found += seed80() == std::optional<Hash>(g0) ? 1 : 0;
+        }
+        t.join();
+        checkf(connected == 32 && calls > 0 && found == calls && seed80() == std::optional<Hash>(g0),
+               "seedwalk: beside a thread connecting 9 .. 40 (%llu): %llu walks, each the seed at 0",
+               static_cast<unsigned long long>(connected), static_cast<unsigned long long>(calls));
+        // the factory's seed_of over the index's rows from two threads, beside the keying thread (start, two requests,
+        // wait_idle, stop; its adoption callback on its own thread)
+        struct Eng final : c2pool::xmr::pathb::INodeRxEngine {
+            mutable std::mutex mu;
+            std::set<Hash> keyed;
+            bool ready() const override { return true; }
+            std::string mode_name() const override { return "kat"; }
+            bool resident(const Hash& s) const override {
+                std::lock_guard<std::mutex> lk(mu);
+                return keyed.count(s) != 0;
+            }
+            c2pool::xmr::pathb::RxHash hash(const std::vector<std::uint8_t>&, const Hash& s, Hash& pow) override {
+                std::lock_guard<std::mutex> lk(mu);
+                if (keyed.count(s) == 0) return c2pool::xmr::pathb::RxHash::NotKeyed;
+                pow = s;
+                return c2pool::xmr::pathb::RxHash::Hashed;
+            }
+            bool key(const Hash& s) override {
+                std::lock_guard<std::mutex> lk(mu);
+                keyed.insert(s);
+                return true;
+            }
+            void set_pins(const std::vector<std::pair<std::uint64_t, Hash>>&) override {}
+        } eng;
+        c2pool::xmr::pathb::NodeRxWiring wr;
+        wr.engine = &eng;
+        wr.rows = hold;
+        wr.manual = false;
+        const c2pool::xmr::pathb::NodeRxIo io = c2pool::xmr::pathb::make_node_rx_io(std::move(wr));
+        std::atomic<std::uint64_t> adopted{0}, wrong{0}, asked{0};
+        io.keyer->set_on_adopted([&adopted](const Hash&) { ++adopted; });
+        io.keyer->start();
+        (void)io.keyer->request(g0);
+        std::vector<Hash> prs(g8.main_ids.begin(), g8.main_ids.end());
+        prs.push_back(m80);
+        const auto worker = [&] {
+            for (int i = 0; i < 200; ++i)
+                for (const Hash& pr : prs) {
+                    ++asked;
+                    if (io.seed_of(pr) != std::optional<Hash>(g0)) ++wrong;
+                }
+        };
+        std::thread ta(worker), tb(worker);
+        (void)io.keyer->request(m9);
+        ta.join();
+        tb.join();
+        const std::uint64_t failed = io.keyer->wait_idle();
+        io.keyer->stop();
+        checkf(wrong.load() == 0 && asked.load() == 2 * 200 * prs.size() && failed == 0 && adopted.load() == 2
+                       && io.memo->seeds() == g8.main_ids.size(),
+               "seedwalk: two threads x %llu seed_of calls over the index's rows beside the keying thread: each the seed "
+               "at 0; 2 keyed, 0 failed; the held P_r memoised (%zu)",
+               static_cast<unsigned long long>(asked.load() / 2), io.memo->seeds());
     }
     {
         Rig g(8);  // the restarted node: the same main chain, P not held
