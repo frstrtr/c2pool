@@ -1223,6 +1223,7 @@ private:
             m_bind_vote = c.vote;
             m_server.broadcast_job(*c.session);
         }
+        // Recorded also when broadcast_job built no job (a getjob included); the next template id serves the session.
         c.served_tid = tid;
         return true;
     }

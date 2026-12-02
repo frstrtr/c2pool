@@ -7437,8 +7437,9 @@ std::string order_leg(pb::PathbNode& n, const OrderLeg& L, std::uint64_t x, std:
 // R_MAX + 1, 2 R_MAX - 1, 2 R_MAX, 2 R_MAX + 1 and 500 in one bin; 17 in the lowest open bin and 17 in h(c) + Fresh;
 // two bins with the R_MAX cut inside the lower bin, at its last element and one past it; spread over the open bins
 // (both ends held); with elements each filter leaves out (a sealed bin, h(r) > h(c) + Fresh, placed on the best
-// chain, a tip not held). On a scaffold: tips on a placed side branch J_0 above its fork (Placed) mixed with on-chain
-// tips; at J_0 + 1 the same side tips are left out (Boundary).
+// chain, a tip not held), among 40 eligible and among 3 (each would be a 4th body). On a scaffold: tips on a placed
+// side branch J_0 above its fork (Placed) mixed with on-chain tips; at J_0 + 1 the same side tips are left out
+// (Boundary).
 void carriedorder() {
     const KatNet net;
     const std::uint64_t r_max = pb::kRuledLaneParams.r_max, F = pb::kRuledLaneParams.open_bins,
@@ -7479,6 +7480,11 @@ void carriedorder() {
           "carriedorder: a template at the best tip (position 6); the open bins " + std::to_string(lo) + " .. " +
                   std::to_string(hi));
     const pb::PathbSession s = h.session(2, 9100);
+    const pb::CarrierBodyV3* own_body = n.bodies().get(best);
+    check(own_body != nullptr && best_h >= lo && best_h <= hi && best_pos >= 2 &&
+                  own_body->own.side.tip == chain[best_pos - 2].first,
+          "carriedorder: the best carrier's own receipt: its bin open and carriable (lo <= h <= hi), its tip on the best "
+          "chain (the parent)");
     std::map<std::string, std::pair<std::size_t, std::string>> groups;  // group -> (legs, first failure)
     std::size_t tie_legs = 0, tie_decided = 0;
     const auto run1 = [&](const std::string& group, const OrderLeg& L) {
@@ -7526,6 +7532,13 @@ void carriedorder() {
         L.other = cat(L.other, make(3, spread, unheld));
         L.other.push_back(pb::PendingReceipt{best, n.bodies().get(best)->own, best_h, best_pos - 1, 0});
         run1("filters", L);
+        // each filter against a list of 3 (< R_MAX): one element per filter (a sealed bin, h(r) > h(c) + Fresh, a tip
+        // not held, the best carrier's own receipt), each passing the other filters: a filter left out gives 4 bodies
+        OrderLeg L3{"filters, 3 eligible" + sd, make(3, spread, chain), {}};
+        L3.other = cat(make(1, [&](std::size_t) { return lo - 1; }, chain), make(1, [&](std::size_t) { return hi + 1; }, chain));
+        L3.other = cat(L3.other, make(1, [&](std::size_t) { return lo + 1; }, unheld));
+        L3.other.push_back(pb::PendingReceipt{best, n.bodies().get(best)->own, best_h, best_pos - 1, 0});
+        run1("filters, 3 eligible", L3);
     }
     for (const auto& [group, g] : groups)
         check(g.second.empty(), "carriedorder: " + group + ": " + std::to_string(g.first) +

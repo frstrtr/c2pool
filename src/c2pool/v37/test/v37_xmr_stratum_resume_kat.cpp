@@ -297,9 +297,13 @@ int main() {
     // re-probe reads 5; a2 (holding 4) sends getjob twice; then the trap is lifted and the parked login is served.
     tpl.available = false;
     tpl.tid = 5;
+    const auto parked0 = L.stats().parked_logins;
     const int e8 = connect_to(L.bound_port());
     send_line(e8, kLogin);
-    (void)read_all(e8, 400);
+    const auto park_until = Clock::now() + std::chrono::milliseconds(5000);
+    while (L.stats().parked_logins == parked0 && Clock::now() < park_until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool e_parked = L.stats().parked_logins > parked0;
     tpl.trap = true;
     tpl.available = true;
     const auto trap_until = Clock::now() + std::chrono::milliseconds(5000);
@@ -324,9 +328,10 @@ int main() {
             p = nl + 1;
         }
         check("SR8c after the idle-tick re-probe read template 5 (the parked login's own probe got no job): a2 (holding 4) gets 1 job line, then 0; the parked login is served once its probe gets a job",
-              fails_seen >= 2 && ok_lines(r1) == 1 && count_job_pushes(r1) == 1 && ok_lines(r2) == 1 &&
+              e_parked && fails_seen >= 2 && ok_lines(r1) == 1 && count_job_pushes(r1) == 1 && ok_lines(r2) == 1 &&
                   count_job_pushes(r2) == 0 && q1 - q0 == 1 && q2 == q1 && e_served,
-              "probe misses " + std::to_string(fails_seen) + ", jobs " + std::to_string(count_job_pushes(r1)) + " then " +
+              std::string("login parked ") + (e_parked ? "yes" : "no") + ", probe misses " + std::to_string(fails_seen) +
+                  ", jobs " + std::to_string(count_job_pushes(r1)) + " then " +
                   std::to_string(count_job_pushes(r2)) + ", pushes +" + std::to_string(q1 - q0) + " then +" +
                   std::to_string(q2 - q1) + ", parked login served " + (e_served ? "yes" : "no"));
     }
