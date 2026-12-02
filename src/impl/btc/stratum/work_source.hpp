@@ -96,6 +96,13 @@ extract_coinbase_scriptsig(const std::vector<uint8_t>& coinbase_tx) {
                                       coinbase_tx.begin() + off + len);
 }
 
+// The miner a found block's record names for a submit on `job`: the address of
+// the payout the job's coinbase committed (JobSnapshot::payout_script, before
+// any node-fee substitution), else the login (`username`). After a
+// re-authorize the record so names the payout the job's shares carry.
+std::string job_miner_name(const core::stratum::JobSnapshot& job, const std::string& username,
+                           bool testnet);
+
 class BTCWorkSource : public core::stratum::IWorkSource
 {
 public:
@@ -387,7 +394,7 @@ public:
     struct MergedSubmitInfo {
         std::string parent_hash;                  // the BTC block id (SHA256d of the header)
         std::string parent_prev_hash;             // the job's previousblockhash
-        std::string miner;                        // the login
+        std::string miner;                        // job_miner_name: the job's payout address, else the login
         std::vector<unsigned char> miner_script;  // the minted share's payout
         std::string share_hash;                   // empty: no share was minted
     };

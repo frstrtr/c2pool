@@ -65,6 +65,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_reconcile_test.cpp
         witness_commitment_merkle_test.cpp
         won_block_mints_share_test.cpp
+        mint_job_payout_test.cpp
         mempool_chain_limits_test.cpp
         check_transaction_test.cpp
         template_sigops_test.cpp
