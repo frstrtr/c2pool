@@ -176,7 +176,8 @@ TEST(BtcTemplateSigops, TxSigopCost)
 
 // [2] 20 txs of 1000 OP_CHECKSIG (cost 4000 each): 19 fit with the coinbase's
 // 400 (76,400), the 20th would make 80,400. A tx of 20,000 (cost 80,000) never
-// fits.
+// gets that far: its sigop-adjusted size, 400,000 vbytes, is past the package
+// limit, and the mempool refuses it.
 TEST(BtcTemplateSigops, SelectionStaysWithinTheBlockCap)
 {
     Mempool pool;
@@ -187,8 +188,8 @@ TEST(BtcTemplateSigops, SelectionStaysWithinTheBlockCap)
         pool.set_tx_fee(compute_txid(tx), 100'000 - i);   // distinct feerates, in order
     }
     const auto over = tx_with_checksigs(99, 20000);
-    ASSERT_TRUE(pool.add_tx(over));
-    pool.set_tx_fee(compute_txid(over), 10'000'000);   // the best feerate
+    EXPECT_FALSE(pool.add_tx(over));
+    EXPECT_EQ(pool.refused_too_long_chain(), 1u);
     const auto light = tx_with_checksigs(98, 0);
     ASSERT_TRUE(pool.add_tx(light));
     pool.set_tx_fee(compute_txid(light), 100);
@@ -213,18 +214,28 @@ TEST(BtcTemplateSigops, OverTheCapNeverReachesTheTemplate)
     btc::coin::HeaderChain chain{params};
     ASSERT_TRUE(chain.init());
     Mempool pool;
-    const auto over = tx_with_checksigs(7, 20000);
+    // Four txs of 5,000 OP_CHECKSIG (cost 20,000 each; 100,000 sigop-adjusted
+    // vbytes, within the package limit): with the coinbase's 400 the fourth
+    // would pass 80,000, and stays out.
+    std::vector<uint256> heavy;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto tx = tx_with_checksigs(70 + i, 5000);
+        ASSERT_TRUE(pool.add_tx(tx)) << i;
+        pool.set_tx_fee(compute_txid(tx), 5'000'000 - i);
+        heavy.push_back(compute_txid(tx));
+    }
     const auto ok = tx_with_checksigs(8, 1);
-    ASSERT_TRUE(pool.add_tx(over));
     ASSERT_TRUE(pool.add_tx(ok));
-    pool.set_tx_fee(compute_txid(over), 5'000'000);
     pool.set_tx_fee(compute_txid(ok), 1'000);
     auto wd = btc::coin::TemplateBuilder::build_template(chain, pool);
     ASSERT_TRUE(wd.has_value());
     std::set<std::string> txids;
     for (const auto& t : wd->m_data.at("transactions"))
         txids.insert(t.at("txid").get<std::string>());
-    EXPECT_EQ(txids.count(compute_txid(over).GetHex()), 0u);
+    size_t heavy_in = 0;
+    for (const auto& h : heavy)
+        heavy_in += txids.count(h.GetHex());
+    EXPECT_EQ(heavy_in, 3u);
     EXPECT_EQ(txids.count(compute_txid(ok).GetHex()), 1u);
 }
 
