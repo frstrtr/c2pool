@@ -1,0 +1,402 @@
+name: dash-coinbase-fuzz
+
+# Differential fuzz of the Dash coinbase value: the production C++ in
+# src/impl/dash (subsidy, masternode payee outputs, the v36 amounts rule and
+# both v36 coinbase builders) against the Lean oracle of
+# proto/lean/dash-coinbase, built from its locked closed part only.
+#
+# Pull requests and pushes: a fixed iteration cap and a timeout. Nightly: a
+# longer campaign. The path filter is exactly the two proto directories, this
+# workflow, the compiled sources (compiled-sources.txt) and the c2pool headers
+# the fuzzer reads (tested-headers.txt). The first step checks the filter
+# against the lists; after configure, a second step checks the lists against
+# the compiler. Fork pull requests run on GitHub-hosted runners only, never on
+# the self-hosted fleet.
+
+on:
+  pull_request:
+    paths:
+      - 'proto/lean/dash-coinbase/**'
+      - 'proto/lean/dash-coinbase-fuzz/**'
+      - '.github/workflows/dash-coinbase-fuzz.yml'
+      - 'conanfile.txt'
+      - 'ci/conan/linux-gcc13.profile'
+      - 'src/core/uint256.cpp'
+      - 'src/core/hash.cpp'
+      - 'src/core/log.cpp'
+      - 'src/core/address_utils.cpp'
+      - 'src/btclibs/base58.cpp'
+      - 'src/btclibs/hash.cpp'
+      - 'src/btclibs/util/strencodings.cpp'
+      - 'src/btclibs/util/str.cpp'
+      - 'src/btclibs/util/spanparsing.cpp'
+      - 'src/btclibs/crypto/sha256.cpp'
+      - 'src/btclibs/crypto/ripemd160.cpp'
+      - 'src/btclibs/crypto/sha512.cpp'
+      - 'src/btclibs/crypto/hmac_sha512.cpp'
+      - 'src/impl/dash/crypto/x11/aes_helper.c'
+      - 'src/impl/dash/crypto/x11/blake.c'
+      - 'src/impl/dash/crypto/x11/bmw.c'
+      - 'src/impl/dash/crypto/x11/cubehash.c'
+      - 'src/impl/dash/crypto/x11/echo.c'
+      - 'src/impl/dash/crypto/x11/groestl.c'
+      - 'src/impl/dash/crypto/x11/jh.c'
+      - 'src/impl/dash/crypto/x11/keccak.c'
+      - 'src/impl/dash/crypto/x11/luffa.c'
+      - 'src/impl/dash/crypto/x11/shavite.c'
+      - 'src/impl/dash/crypto/x11/simd.c'
+      - 'src/impl/dash/crypto/x11/skein.c'
+      - 'src/btclibs/attributes.h'
+      - 'src/btclibs/base58.h'
+      - 'src/btclibs/bech32.h'
+      - 'src/btclibs/compat/byteswap.h'
+      - 'src/btclibs/compat/cpuid.h'
+      - 'src/btclibs/compat/endian.h'
+      - 'src/btclibs/crypto/common.h'
+      - 'src/btclibs/crypto/hmac_sha256.h'
+      - 'src/btclibs/crypto/hmac_sha512.h'
+      - 'src/btclibs/crypto/ripemd160.h'
+      - 'src/btclibs/crypto/scrypt.h'
+      - 'src/btclibs/crypto/sha256.h'
+      - 'src/btclibs/crypto/sha512.h'
+      - 'src/btclibs/hash.h'
+      - 'src/btclibs/prevector.h'
+      - 'src/btclibs/serialize.h'
+      - 'src/btclibs/span.h'
+      - 'src/btclibs/tinyformat.h'
+      - 'src/btclibs/uint256.h'
+      - 'src/btclibs/util/spanparsing.h'
+      - 'src/btclibs/util/str.h'
+      - 'src/btclibs/util/strencodings.h'
+      - 'src/core/address_utils.hpp'
+      - 'src/core/coin/utxo.hpp'
+      - 'src/core/coin/utxo_view_cache.hpp'
+      - 'src/core/coin/utxo_view_db.hpp'
+      - 'src/core/coin_params.hpp'
+      - 'src/core/donation.hpp'
+      - 'src/core/filesystem.hpp'
+      - 'src/core/hash.hpp'
+      - 'src/core/leveldb_store.hpp'
+      - 'src/core/log.hpp'
+      - 'src/core/netaddress.hpp'
+      - 'src/core/opscript.hpp'
+      - 'src/core/pack.hpp'
+      - 'src/core/pack_types.hpp'
+      - 'src/core/pow.hpp'
+      - 'src/core/target_utils.hpp'
+      - 'src/core/uint256.hpp'
+      - 'src/core/version_gate.hpp'
+      - 'src/impl/bitcoin_family/coin/base_block.hpp'
+      - 'src/impl/bitcoin_family/coin/base_transaction.hpp'
+      - 'src/impl/dash/address_encoding.hpp'
+      - 'src/impl/dash/coin/block.hpp'
+      - 'src/impl/dash/coin/dash_txid.hpp'
+      - 'src/impl/dash/coin/gentx_coinbase.hpp'
+      - 'src/impl/dash/coin/governance_object.hpp'
+      - 'src/impl/dash/coin/governance_store.hpp'
+      - 'src/impl/dash/coin/rpc_data.hpp'
+      - 'src/impl/dash/coin/subsidy.hpp'
+      - 'src/impl/dash/coin/superblock.hpp'
+      - 'src/impl/dash/coin/transaction.hpp'
+      - 'src/impl/dash/coin/tx_version_rules.hpp'
+      - 'src/impl/dash/coin/utxo_adapter.hpp'
+      - 'src/impl/dash/coin/vendor/bls_canonical.hpp'
+      - 'src/impl/dash/coin/vendor/bls_mode_guard.hpp'
+      - 'src/impl/dash/coin/vendor/dashscript/secp256k1/include/secp256k1.h'
+      - 'src/impl/dash/coin/vendor/masternode_payments.hpp'
+      - 'src/impl/dash/coin/vendor/netinfo.hpp'
+      - 'src/impl/dash/coin/vendor/providertx.hpp'
+      - 'src/impl/dash/coin/vendor/shim.hpp'
+      - 'src/impl/dash/coinbase_builder.hpp'
+      - 'src/impl/dash/config_pool.hpp'
+      - 'src/impl/dash/crypto/hash_x11.hpp'
+      - 'src/impl/dash/crypto/x11/sph_blake.h'
+      - 'src/impl/dash/crypto/x11/sph_bmw.h'
+      - 'src/impl/dash/crypto/x11/sph_cubehash.h'
+      - 'src/impl/dash/crypto/x11/sph_echo.h'
+      - 'src/impl/dash/crypto/x11/sph_groestl.h'
+      - 'src/impl/dash/crypto/x11/sph_jh.h'
+      - 'src/impl/dash/crypto/x11/sph_keccak.h'
+      - 'src/impl/dash/crypto/x11/sph_luffa.h'
+      - 'src/impl/dash/crypto/x11/sph_shavite.h'
+      - 'src/impl/dash/crypto/x11/sph_simd.h'
+      - 'src/impl/dash/crypto/x11/sph_skein.h'
+      - 'src/impl/dash/crypto/x11/sph_types.h'
+      - 'src/impl/dash/params.hpp'
+      - 'src/impl/dash/payout_muldiv.hpp'
+      - 'src/impl/dash/pplns_v36.hpp'
+      - 'src/impl/dash/share.hpp'
+      - 'src/impl/dash/share_chain.hpp'
+      - 'src/impl/dash/share_check.hpp'
+      - 'src/impl/dash/share_messages.hpp'
+      - 'src/impl/dash/share_precheck.hpp'
+      - 'src/impl/dash/share_types.hpp'
+      - 'src/impl/dash/version_negotiation.hpp'
+      - 'src/sharechain/share.hpp'
+      - 'src/sharechain/sharechain.hpp'
+      - 'src/sharechain/skip_list.hpp'
+      - 'src/sharechain/tracker_view.hpp'
+      - 'src/impl/dash/coin/block_producer.hpp'
+      - 'src/impl/dash/coin/dash_deployments.hpp'
+      - 'src/impl/dash/coin/deployment_status.hpp'
+      - 'src/impl/dash/coin/ehf_tracker.hpp'
+      - 'src/impl/dash/coin/mn_state_db.hpp'
+      - 'src/impl/dash/coin/v24_activation.hpp'
+      - 'src/impl/dash/coin/v24_rules.hpp'
+      - 'src/impl/dash/coin/v24_state.hpp'
+      - 'src/impl/dash/coin/vendor/cbtx.hpp'
+      - 'src/impl/dash/coin/vendor/mnhftx.hpp'
+      - 'src/impl/dash/coin/versionbits.hpp'
+  push:
+    branches:
+      - master
+    paths:
+      - 'proto/lean/dash-coinbase/**'
+      - 'proto/lean/dash-coinbase-fuzz/**'
+      - '.github/workflows/dash-coinbase-fuzz.yml'
+      - 'conanfile.txt'
+      - 'ci/conan/linux-gcc13.profile'
+      - 'src/core/uint256.cpp'
+      - 'src/core/hash.cpp'
+      - 'src/core/log.cpp'
+      - 'src/core/address_utils.cpp'
+      - 'src/btclibs/base58.cpp'
+      - 'src/btclibs/hash.cpp'
+      - 'src/btclibs/util/strencodings.cpp'
+      - 'src/btclibs/util/str.cpp'
+      - 'src/btclibs/util/spanparsing.cpp'
+      - 'src/btclibs/crypto/sha256.cpp'
+      - 'src/btclibs/crypto/ripemd160.cpp'
+      - 'src/btclibs/crypto/sha512.cpp'
+      - 'src/btclibs/crypto/hmac_sha512.cpp'
+      - 'src/impl/dash/crypto/x11/aes_helper.c'
+      - 'src/impl/dash/crypto/x11/blake.c'
+      - 'src/impl/dash/crypto/x11/bmw.c'
+      - 'src/impl/dash/crypto/x11/cubehash.c'
+      - 'src/impl/dash/crypto/x11/echo.c'
+      - 'src/impl/dash/crypto/x11/groestl.c'
+      - 'src/impl/dash/crypto/x11/jh.c'
+      - 'src/impl/dash/crypto/x11/keccak.c'
+      - 'src/impl/dash/crypto/x11/luffa.c'
+      - 'src/impl/dash/crypto/x11/shavite.c'
+      - 'src/impl/dash/crypto/x11/simd.c'
+      - 'src/impl/dash/crypto/x11/skein.c'
+      - 'src/btclibs/attributes.h'
+      - 'src/btclibs/base58.h'
+      - 'src/btclibs/bech32.h'
+      - 'src/btclibs/compat/byteswap.h'
+      - 'src/btclibs/compat/cpuid.h'
+      - 'src/btclibs/compat/endian.h'
+      - 'src/btclibs/crypto/common.h'
+      - 'src/btclibs/crypto/hmac_sha256.h'
+      - 'src/btclibs/crypto/hmac_sha512.h'
+      - 'src/btclibs/crypto/ripemd160.h'
+      - 'src/btclibs/crypto/scrypt.h'
+      - 'src/btclibs/crypto/sha256.h'
+      - 'src/btclibs/crypto/sha512.h'
+      - 'src/btclibs/hash.h'
+      - 'src/btclibs/prevector.h'
+      - 'src/btclibs/serialize.h'
+      - 'src/btclibs/span.h'
+      - 'src/btclibs/tinyformat.h'
+      - 'src/btclibs/uint256.h'
+      - 'src/btclibs/util/spanparsing.h'
+      - 'src/btclibs/util/str.h'
+      - 'src/btclibs/util/strencodings.h'
+      - 'src/core/address_utils.hpp'
+      - 'src/core/coin/utxo.hpp'
+      - 'src/core/coin/utxo_view_cache.hpp'
+      - 'src/core/coin/utxo_view_db.hpp'
+      - 'src/core/coin_params.hpp'
+      - 'src/core/donation.hpp'
+      - 'src/core/filesystem.hpp'
+      - 'src/core/hash.hpp'
+      - 'src/core/leveldb_store.hpp'
+      - 'src/core/log.hpp'
+      - 'src/core/netaddress.hpp'
+      - 'src/core/opscript.hpp'
+      - 'src/core/pack.hpp'
+      - 'src/core/pack_types.hpp'
+      - 'src/core/pow.hpp'
+      - 'src/core/target_utils.hpp'
+      - 'src/core/uint256.hpp'
+      - 'src/core/version_gate.hpp'
+      - 'src/impl/bitcoin_family/coin/base_block.hpp'
+      - 'src/impl/bitcoin_family/coin/base_transaction.hpp'
+      - 'src/impl/dash/address_encoding.hpp'
+      - 'src/impl/dash/coin/block.hpp'
+      - 'src/impl/dash/coin/dash_txid.hpp'
+      - 'src/impl/dash/coin/gentx_coinbase.hpp'
+      - 'src/impl/dash/coin/governance_object.hpp'
+      - 'src/impl/dash/coin/governance_store.hpp'
+      - 'src/impl/dash/coin/rpc_data.hpp'
+      - 'src/impl/dash/coin/subsidy.hpp'
+      - 'src/impl/dash/coin/superblock.hpp'
+      - 'src/impl/dash/coin/transaction.hpp'
+      - 'src/impl/dash/coin/tx_version_rules.hpp'
+      - 'src/impl/dash/coin/utxo_adapter.hpp'
+      - 'src/impl/dash/coin/vendor/bls_canonical.hpp'
+      - 'src/impl/dash/coin/vendor/bls_mode_guard.hpp'
+      - 'src/impl/dash/coin/vendor/dashscript/secp256k1/include/secp256k1.h'
+      - 'src/impl/dash/coin/vendor/masternode_payments.hpp'
+      - 'src/impl/dash/coin/vendor/netinfo.hpp'
+      - 'src/impl/dash/coin/vendor/providertx.hpp'
+      - 'src/impl/dash/coin/vendor/shim.hpp'
+      - 'src/impl/dash/coinbase_builder.hpp'
+      - 'src/impl/dash/config_pool.hpp'
+      - 'src/impl/dash/crypto/hash_x11.hpp'
+      - 'src/impl/dash/crypto/x11/sph_blake.h'
+      - 'src/impl/dash/crypto/x11/sph_bmw.h'
+      - 'src/impl/dash/crypto/x11/sph_cubehash.h'
+      - 'src/impl/dash/crypto/x11/sph_echo.h'
+      - 'src/impl/dash/crypto/x11/sph_groestl.h'
+      - 'src/impl/dash/crypto/x11/sph_jh.h'
+      - 'src/impl/dash/crypto/x11/sph_keccak.h'
+      - 'src/impl/dash/crypto/x11/sph_luffa.h'
+      - 'src/impl/dash/crypto/x11/sph_shavite.h'
+      - 'src/impl/dash/crypto/x11/sph_simd.h'
+      - 'src/impl/dash/crypto/x11/sph_skein.h'
+      - 'src/impl/dash/crypto/x11/sph_types.h'
+      - 'src/impl/dash/params.hpp'
+      - 'src/impl/dash/payout_muldiv.hpp'
+      - 'src/impl/dash/pplns_v36.hpp'
+      - 'src/impl/dash/share.hpp'
+      - 'src/impl/dash/share_chain.hpp'
+      - 'src/impl/dash/share_check.hpp'
+      - 'src/impl/dash/share_messages.hpp'
+      - 'src/impl/dash/share_precheck.hpp'
+      - 'src/impl/dash/share_types.hpp'
+      - 'src/impl/dash/version_negotiation.hpp'
+      - 'src/sharechain/share.hpp'
+      - 'src/sharechain/sharechain.hpp'
+      - 'src/sharechain/skip_list.hpp'
+      - 'src/sharechain/tracker_view.hpp'
+      - 'src/impl/dash/coin/block_producer.hpp'
+      - 'src/impl/dash/coin/dash_deployments.hpp'
+      - 'src/impl/dash/coin/deployment_status.hpp'
+      - 'src/impl/dash/coin/ehf_tracker.hpp'
+      - 'src/impl/dash/coin/mn_state_db.hpp'
+      - 'src/impl/dash/coin/v24_activation.hpp'
+      - 'src/impl/dash/coin/v24_rules.hpp'
+      - 'src/impl/dash/coin/v24_state.hpp'
+      - 'src/impl/dash/coin/vendor/cbtx.hpp'
+      - 'src/impl/dash/coin/vendor/mnhftx.hpp'
+      - 'src/impl/dash/coin/versionbits.hpp'
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dash-coinbase-fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Dash coinbase differential fuzz
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 150 || 45 }}
+    env:
+      # Pull requests and pushes: 100,000 inputs. Nightly: 12 workers x 100,000.
+      FUZZ_RUNS: '100000'
+      FUZZ_JOBS: ${{ github.event_name == 'schedule' && '12' || '1' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Path filter equals the fuzzer inputs
+        run: python3 proto/lean/dash-coinbase-fuzz/check_path_filter.py .github/workflows/dash-coinbase-fuzz.yml
+
+      - name: Set per-job Conan home
+        run: |
+          if [ "${{ runner.environment }}" = "github-hosted" ]; then
+            echo "CONAN_HOME=$RUNNER_TEMP/conan2" >> "$GITHUB_ENV"
+          else
+            echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install tools (GitHub-hosted only)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-13 clang libclang-rt-18-dev cmake make
+          pip install "conan==2.*"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check tools (self-hosted)
+        if: runner.environment != 'github-hosted'
+        run: |
+          missing=""
+          for t in clang clang++ cmake conan gcc-13 g++-13; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          printf 'int LLVMFuzzerTestOneInput(const unsigned char*, unsigned long){return 0;}\n' > "$RUNNER_TEMP/probe.cpp"
+          clang++ -fsanitize=fuzzer "$RUNNER_TEMP/probe.cpp" -o "$RUNNER_TEMP/probe" 2>/dev/null || missing="$missing libclang-rt(fuzzer)"
+          if [ -n "$missing" ]; then
+            echo "this runner lacks:$missing (installing them is a host change, not done here)" >&2
+            exit 1
+          fi
+
+      - name: Lean toolchain (the project's own pin)
+        run: |
+          export ELAN_HOME="$RUNNER_TEMP/elan"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --no-modify-path --default-toolchain none
+          "$ELAN_HOME/bin/elan" toolchain install "$(cat proto/lean/dash-coinbase/lean-toolchain)"
+          echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Restore Conan cache (github-hosted only)
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/conan2
+          key: conan2-ubuntu24-gcc13-${{ hashFiles('conanfile.txt', 'ci/conan/linux-gcc13.profile') }}
+
+      - name: Prefer LAN Conan remote
+        run: bash ci/conan/lan-remote.sh
+
+      - name: Conan install (the repository's conanfile.txt)
+        run: |
+          rm -rf build-dash-fuzz
+          for attempt in 1 2 3; do
+            if conan install . -pr:a=ci/conan/linux-gcc13.profile --build=missing --output-folder=build-dash-fuzz/conan; then exit 0; fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+      - name: Configure and build
+        run: |
+          cmake -S proto/lean/dash-coinbase-fuzz -B build-dash-fuzz \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/build-dash-fuzz/conan/conan_toolchain.cmake" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          python3 proto/lean/dash-coinbase-fuzz/check_path_filter.py .github/workflows/dash-coinbase-fuzz.yml \
+            --build-dir build-dash-fuzz
+          cmake --build build-dash-fuzz --target diff_dash_coinbase -j "$(nproc)"
+
+      - name: Fuzz
+        env:
+          LSAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          DASH_FUZZ_STATS: '1'
+        run: |
+          mkdir -p build-dash-fuzz/corpus build-dash-fuzz/artifacts
+          # Seed from the committed corpus; the fuzzer writes only into the build copy.
+          cp proto/lean/dash-coinbase-fuzz/corpus/* build-dash-fuzz/corpus/
+          export FV_FUZZ_ARTIFACT_DIR="$PWD/build-dash-fuzz/artifacts"
+          par=""
+          if [ "$FUZZ_JOBS" -gt 1 ]; then par="-jobs=$FUZZ_JOBS -workers=$FUZZ_JOBS"; fi
+          build-dash-fuzz/diff_dash_coinbase -runs="$FUZZ_RUNS" -max_len=8192 -len_control=0 \
+            -print_final_stats=1 $par -artifact_prefix="$FV_FUZZ_ARTIFACT_DIR/" build-dash-fuzz/corpus
+
+      - name: Upload reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dash-coinbase-fuzz-reproducers
+          path: build-dash-fuzz/artifacts/
+          if-no-files-found: ignore
+
+      - name: Prune runner workspace
+        if: always()
+        uses: ./.github/actions/prune-runner-workspace
