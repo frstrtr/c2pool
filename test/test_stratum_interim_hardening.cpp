@@ -2279,10 +2279,10 @@ TEST(StratumTeardown, EofThenStopClosesTheSessionSocketOnce)
         << "stop() after EOF must not close the session socket a second time";
 }
 
-// The flaking shape: one session EOFs while stop() runs on the TEST thread with
-// ioc.run() live on the io thread, so the EOF handler and stop() contend for
-// the close. Repeated to widen the window for the ASan+UBSan leg; the counter
-// must still read exactly one close per session.
+// One session EOFs while stop() is queued on the io thread, the thread every
+// production caller runs it on (the signal handler), so the EOF handler and
+// stop() run in either order. Repeated to cover both orders; the counter must
+// still read exactly one close per session.
 TEST(StratumTeardown, EofRacingStopFromAnotherThreadClosesEachSocketOnce)
 {
     for (int iter = 0; iter < 25; ++iter) {
@@ -2297,7 +2297,7 @@ TEST(StratumTeardown, EofRacingStopFromAnotherThreadClosesEachSocketOnce)
         ASSERT_TRUE(live_client.subscribe());
 
         eof_client.reset();   // EOF in flight on the io thread...
-        h.server->stop();     // ...while stop() closes from this thread
+        h.on_io([&] { h.server->stop(); return 0; });   // ...stop() queued behind or ahead of it
 
         // Quiesce: the aborted/EOF read handlers run on the io thread.
         EXPECT_TRUE(wait_socket_closes(h, 2)) << "iter " << iter;

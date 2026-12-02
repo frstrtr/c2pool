@@ -422,6 +422,8 @@ if (BUILD_TESTING)
         target_compile_definitions(v37_xmr_o2_randomx_kat PRIVATE V37_XMR_O2_WITH_RANDOMX)
         target_link_libraries(v37_xmr_o2_randomx_kat PRIVATE xmr_coin randomx Threads::Threads)
         add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat)
+        # Suite D's wall figures and its key bound are taken with no other test running.
+        set_tests_properties(v37_xmr_o2_randomx_kat PROPERTIES RUN_SERIAL TRUE)
         # v37_xmr_rx_seed_switch_kat (RX-SEED-SWITCH): the light verifier and the
         # stratum share check across an UN-ANNOUNCED RandomX seed switch (no
         # next_seed_hash, the native template path): every hash equals a fresh

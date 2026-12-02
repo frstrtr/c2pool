@@ -310,6 +310,21 @@ public:
     /// (new_headers fires) or when sharechain tip moves. Triggers stratum
     /// sessions to re-push work on their next heartbeat.
     void bump_work_generation() { work_generation_.fetch_add(1, std::memory_order_relaxed); }
+    /// Jobs refused because their block would pass the weight or sigop limit
+    /// even on a template sized for their coinbase (/local_stats).
+    uint64_t jobs_refused_oversize() const { return jobs_refused_oversize_.load(std::memory_order_relaxed); }
+    /// Jobs refused because a template transaction has no weight or sigop
+    /// count, so their block cannot be measured (/local_stats).
+    uint64_t jobs_refused_unmeasured() const { return jobs_refused_unmeasured_.load(std::memory_order_relaxed); }
+    /// The block weight the last job served was measured at
+    /// (job_block_weight; tests compare it with the won block's bytes).
+    uint64_t last_job_block_weight() const { return last_job_block_weight_.load(std::memory_order_relaxed); }
+    /// Submits refused because their extranonces do not fill the coinbase's
+    /// 8-byte nonce slot (job_block_fit.hpp extranonces_fill_slot) (/local_stats).
+    uint64_t submits_refused_extranonce() const
+    {
+        return submits_refused_extranonce_.load(std::memory_order_relaxed);
+    }
 
     /// Set the current share-target bits (compact-target encoding).
     /// `max_bits` is the easiest the share target can be. Both atomically
@@ -509,8 +524,63 @@ private:
     mutable std::shared_ptr<const btc::coin::rpc::WorkData> template_cache_;
     mutable uint64_t template_cache_gen_{~0ull};
     mutable uint64_t template_cache_epoch_{~0ull};
+    // The coinbase's room in the block. The template leaves the selected
+    // transactions MAX_BLOCK_WEIGHT / MAX_BLOCK_SIGOPS_COST less the largest
+    // coinbase built in this work generation or the one before (its weight
+    // and legacy sigops, plus a margin; at least
+    // TemplateBuilder::COINBASE_RESERVE / Core's 400), and each job checks
+    // that its own block fits (build_connection_coinbase): a coinbase larger
+    // than the mark raises it and the job is built again on a template with
+    // the room; one that still does not fit gets no job (counted:
+    // jobs_refused_oversize). The marks move on with the work generation, so
+    // after the payout set shrinks the room shrinks within two generations.
+    // The reserves are part of the cache key. The weight margin covers a
+    // coinbase that outgrows the mark by a few outputs (a payee joining the
+    // PPLNS window between two jobs) without a rebuild.
+    static constexpr uint32_t kCoinbaseWeightMargin = 2000;  // WU
+    static constexpr uint32_t kCoinbaseSigopMargin  = 4;     // legacy sigops
+    mutable std::atomic<uint32_t> coinbase_weight_mark_{0};    // this generation
+    mutable std::atomic<uint32_t> coinbase_sigops_mark_{0};
+    mutable std::atomic<uint32_t> coinbase_weight_prev_{0};    // the generation before
+    mutable std::atomic<uint32_t> coinbase_sigops_prev_{0};
+    mutable uint64_t              coinbase_mark_gen_{0};        // under template_mutex_
+    mutable std::atomic<uint64_t> jobs_refused_oversize_{0};
+    mutable std::atomic<uint64_t> jobs_refused_unmeasured_{0};
+    mutable std::atomic<uint64_t> last_job_block_weight_{0};
+    mutable std::atomic<uint64_t> submits_refused_extranonce_{0};
+    // Rate limits on the refusal logs (steady-clock seconds of the last line;
+    // kNeverLogged: none yet).
+    static constexpr int64_t kNeverLogged = INT64_MIN;
+    mutable std::atomic<int64_t> oversize_log_at_{kNeverLogged};
+    mutable std::atomic<int64_t> rebuild_log_at_{kNeverLogged};
+    mutable std::atomic<int64_t> extranonce_log_at_{kNeverLogged};
+    // The block a job makes (build_connection_coinbase_once): whether it fits
+    // and, when it does not, what it measured.
+    struct JobFit {
+        bool     fits{true};
+        bool     measured{true};   // every template tx carried its weight and sigops
+        uint64_t block_weight{0};
+        int64_t  block_sigops{0};
+        uint64_t coinbase_weight{0};
+        uint32_t coinbase_sigops{0};
+        // The coinbase room the job's template was built with.
+        uint32_t template_reserve_w{0};
+        int64_t  template_reserve_s{0};
+    };
+    mutable uint32_t template_cache_reserve_w_{0};
+    mutable int64_t  template_cache_reserve_s_{0};
+    uint32_t coinbase_weight_reserve() const;
+    int64_t  coinbase_sigop_reserve() const;
+    core::stratum::CoinbaseResult build_connection_coinbase_once(
+        const uint256& prev_share_hash,
+        const std::string& extranonce1_hex,
+        const std::vector<unsigned char>& payout_script,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        JobFit& fit) const;
     // Build-or-reuse the cached template under template_mutex_.
-    std::shared_ptr<const btc::coin::rpc::WorkData> cached_template() const;
+    // With reserve_w / reserve_s: the coinbase room it was built with.
+    std::shared_ptr<const btc::coin::rpc::WorkData> cached_template(uint32_t* reserve_w = nullptr,
+                                                                    int64_t* reserve_s = nullptr) const;
 
     // Fold the stratum merkle branches from an ALREADY-snapshotted template.
     // build_connection_coinbase uses this overload with the single `wd` it

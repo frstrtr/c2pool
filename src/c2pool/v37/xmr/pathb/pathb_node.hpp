@@ -113,6 +113,7 @@
 #include "impl/xmr/pathb/pathb_relay_wire.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
 
+#include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"  // page_want
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_select.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_timers.hpp"
@@ -173,6 +174,8 @@ struct PathbNodeIo {
     std::function<void(const std::vector<std::uint8_t>& frame, std::optional<std::uint64_t> except)> flood;
     // FB_GETCTX of a Monero block from any peer into the follower within the timeout (a join attempt's context)
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
+    std::function<std::size_t(std::uint64_t peer)> ask_room;
 };
 
 // RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
@@ -543,6 +546,21 @@ public:
         const LaneView v = store_->view_at(store_->best_tip());
         if (!v.ok()) return std::nullopt;
         return v.record(v.pos());
+    }
+    // The lowest Monero height the frame role admits on the best chain: H(base_pos) - (F - 1). None: no view held, or
+    // base_pos below the store's first record (the open heights alone).
+    std::optional<std::uint64_t> lane_floor_height() const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        if (!v.ok()) return std::nullopt;
+        const std::uint64_t base = std::min(store_->base_pos(), v.pos());
+        std::uint64_t h = 0;
+        try {
+            h = v.record(base);
+        } catch (const std::out_of_range&) {
+            return std::nullopt;
+        }
+        const std::uint64_t f1 = cfg_.p.open_bins > 0 ? cfg_.p.open_bins - 1 : 0;
+        return h > f1 ? h - f1 : 0;
     }
     bool poisoned() const noexcept { return poisoned_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
@@ -982,6 +1000,11 @@ public:
     }
     // The deferred store holds a frame of this digest; its cap (J_0).
     bool parked_held(const Hash32& digest) const { return deferred_.holds(digest); }
+    // KATs: the source recorded with a parked frame (none: not parked).
+    std::optional<std::uint64_t> parked_src(const Hash32& digest) const {
+        const ParkedFrame* f = deferred_.get(digest);
+        return f != nullptr ? std::optional<std::uint64_t>(f->src) : std::nullopt;
+    }
     std::uint64_t deferred_cap() const noexcept { return deferred_.cap(); }
     // The digests of every frame the deferred store holds (the seal sweep of parked frames).
     std::vector<Hash32> parked_digests() const { return deferred_.digests(); }
@@ -989,6 +1012,9 @@ public:
     std::uint64_t parent_asks() const noexcept { return parent_asks_; }
     // ... of them sent by reask_parents.
     std::uint64_t parent_reasks() const noexcept { return parent_reasks_; }
+    // The latest time given to tick or on_headers (s); the ids the header pages asked, not placed yet.
+    std::uint64_t clock_now_s() const noexcept { return clock_s_; }
+    std::size_t bodies_asked_count() const noexcept { return bodies_asked_.size(); }
     // The relay's maintenance tick, after tick(now_s): the lowest frame of a parked chain (its parent neither held nor
     // parked) has FC_GETCARRIER(parent) sent while that parent is missing, once it was not asked within P-53 (an ask
     // lost or not served, an ancestor the deferred store evicted), whether or not the best tip moves, while headers first
@@ -1049,7 +1075,19 @@ public:
     // The parked frames marked for a re-walk (data they walked arrived), taken out of the deferred store.
     // The released carriers whose admission failed with a RandomX failure (drain_released): the caller runs them
     // again.
-    std::vector<ParkedFrame> take_rx_failed() { return std::exchange(rx_failed_, {}); }
+    std::vector<ParkedFrame> take_rx_failed() {
+        rx_failed_nk_.clear();
+        return std::exchange(rx_failed_, {});
+    }
+    // ... each with the seed not keyed when that was the failure.
+    std::vector<std::pair<ParkedFrame, std::optional<Hash32>>> take_rx_failed_seeded() {
+        std::vector<std::pair<ParkedFrame, std::optional<Hash32>>> out;
+        for (std::size_t i = 0; i < rx_failed_.size(); ++i)
+            out.emplace_back(std::move(rx_failed_[i]), i < rx_failed_nk_.size() ? rx_failed_nk_[i] : std::nullopt);
+        rx_failed_.clear();
+        rx_failed_nk_.clear();
+        return out;
+    }
     // The unsolicited released carriers placed by a drain (their first placement): the sender and the objects to
     // count in P-15 (the carrier and its carried bodies not pending here).
     struct PlacedRelease {
@@ -1073,6 +1111,7 @@ public:
         std::uint32_t strike = 0;  // a STRIKE: its tokens
         Hash32 id{};               // the frame's id (a STRIKE or BAN line names it)
         Hash32 object{};  // a STRIKE or REFUSE: the id of the body it names (logs only)
+        std::uint64_t src = 0;  // the sender's source key recorded with the frame (0: none recorded)
     };
     std::vector<DrainedResult> take_drained() { return std::exchange(drained_, {}); }
     // The receipts the switches by the journal put back into the pending set (E11), in re-pend order, since the last
@@ -1112,6 +1151,7 @@ public:
         std::vector<std::uint64_t> struck;
         std::vector<Hash32> need_bodies;  // bound, carrying bodies, no body set held
         bool rx_failed = false;           // a Closure admission failed with RandomxFailure: the walk stopped there
+        std::optional<Hash32> rx_not_keyed;  // ... on a seed not keyed: the seed
     };
     WalkBind bind_walked_branch(const std::vector<Hash32>& ids) {
         WalkBind out;
@@ -1171,8 +1211,9 @@ public:
                     AdmitResult r;
                     try {
                         r = admit_frame_from(env(), servers[k], *frame, CarrierRole::Closure);
-                    } catch (const RandomxFailure&) {  // node-internal: the walk stops; what it found so far stays
+                    } catch (const RandomxFailure& e) {  // node-internal: the walk stops; what it found so far stays
                         out.rx_failed = true;
+                        if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) out.rx_not_keyed = nk->seed;
                         break;
                     }
                     if (r.verdict == AdmitVerdict::AdmitCarrier) {
@@ -1249,12 +1290,17 @@ public:
         bool relayed = true;
         bool solicited = false;  // a reply to this node's own request (kept if it parks)
         Arrival arrival;         // its arrival (the template gate's delivery clock)
+        std::uint64_t src = 0;   // the sender's source key recorded at its enqueue (0: none; kept if it parks)
+        std::uint8_t key_fails = 0;  // the job's count of tip events with its seed's keying failed (kept if it parks)
     };
 
     CarrierTicket begin_carrier(std::uint64_t peer, std::span<const std::uint8_t> frame, bool relayed = true,
-                                bool solicited = false, Arrival arrival = {}) {
+                                bool solicited = false, Arrival arrival = {}, std::uint64_t src = 0,
+                                std::uint8_t key_fails = 0) {
         CarrierTicket t;
         t.peer = peer;
+        t.src = src;
+        t.key_fails = key_fails;
         t.solicited = solicited;
         t.relayed = relayed;
         t.arrival = arrival;
@@ -1271,14 +1317,23 @@ public:
         return t;
     }
 
+    // KATs only (no production caller): the next complete_carrier, whoever calls it, throws RandomxNotKeyed(seed)
+    // before any work. One-shot: cleared when it fires (it fires by throwing). Armed by a KAT under the node lock.
+    void test_fail_next_complete(const Hash32& seed) { test_fail_next_complete_ = seed; }
+
     // The placement on the owner executor: when the best chain changed since
     // the ticket's admission, its cheap rows run again (RandomX from the memo).
     NodeEventResult complete_carrier(CarrierTicket t) {
+        if (test_fail_next_complete_) {  // test_fail_next_complete: cleared as it fires
+            const Hash32 seed = *test_fail_next_complete_;
+            test_fail_next_complete_.reset();
+            throw RandomxNotKeyed("RandomX computed no hash: the seed is not keyed (test_fail_next_complete)", seed);
+        }
         if (poisoned_) return node_internal();
         note_body_arrival(t);
         if (t.generation != generation_ && admitted(t.admit))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
-        NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited);
+        NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited, t.src, t.key_fails);
         if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
             CarrierBodyV3 c;
             if (out.admit.id != Hash32{})
@@ -2128,19 +2183,19 @@ public:
                 a = tree_->find(a->first) != nullptr || now_s >= a->second + cfg_.abandon_timeout_s ? bodies_asked_.erase(a)
                                                                                                    : std::next(a);
             const std::uint64_t used = deferred_.size() + bodies_asked_.size();
-            std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
-            std::vector<Hash32> want;
+            const std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
+            // the asked record's room for that server: a hard limit
+            const std::uint64_t rec = io_.ask_room ? io_.ask_room(peer) : std::numeric_limits<std::uint64_t>::max();
             // F deep when fixed (the ids above it not kept) and not deep now (the base dropped): the win stands; the
             // last id is named, the catch-up's next round pages the rest
             const std::vector<Hash32> named = fo.keep_above ? std::vector<Hash32>{} : std::vector<Hash32>{fo.last};
-            for (const Hash32& id : fo.keep_above ? fo.above : named) {
-                if (room == 0 && !want.empty()) break;
-                if (tree_->find(id) != nullptr || tree_->is_waiting(id)) continue;
-                want.push_back(id);
-                bodies_asked_[id] = now_s;
-                if (room > 0) --room;
-            }
-            out.fetch_last = want.empty() ? fo.last : want.back();
+            const PageWant pw = page_want(fo.keep_above ? fo.above : named, room, rec, [&](const Hash32& id) {
+                return tree_->find(id) != nullptr || tree_->is_waiting(id);
+            });
+            const std::vector<Hash32>& want = pw.want;
+            for (const Hash32& id : want) bodies_asked_[id] = now_s;  // only the ids sent
+            // no record room: no id asked and no page in flight (the catch-up asks the headers again)
+            out.fetch_last = !want.empty() ? want.back() : (pw.record_full ? Hash32{} : fo.last);
             const std::size_t per = static_cast<std::size_t>(max_receipts_per_frame(cfg_.p.r_max));
             for (std::size_t i = 0; i < want.size(); i += per) {
                 GetCarrier q;
@@ -3063,6 +3118,7 @@ private:
         closed_.clear();
         release_q_.clear();
         rx_failed_.clear();
+        rx_failed_nk_.clear();
         placed_released_.clear();
         drained_.clear();
         resumed_x1_.reset();
@@ -3262,12 +3318,13 @@ private:
 
     // ---- E7: the placement and what follows it ----
     NodeEventResult settle_carrier(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r,
-                                   bool relayed, bool solicited = false) {
+                                   bool relayed, bool solicited = false, std::uint64_t src = 0,
+                                   std::uint8_t key_fails = 0) {
         ++settle_depth_;
         max_settle_depth_ = std::max(max_settle_depth_, settle_depth_);
         NodeEventResult out;
         try {
-            out = settle_once(peer, frame, r, relayed, solicited);
+            out = settle_once(peer, frame, r, relayed, solicited, src, key_fails);
         } catch (...) {
             --settle_depth_;
             throw;
@@ -3290,13 +3347,17 @@ private:
                 release_q_.pop_front();
                 try {
                     const std::uint64_t fresh = f.solicited ? 0 : carried_not_pending(f.frame);
-                    const NodeEventResult r = complete_carrier(begin_carrier(f.peer, f.frame, true, f.solicited));
+                    const NodeEventResult r =
+                            complete_carrier(begin_carrier(f.peer, f.frame, true, f.solicited, {}, f.src, f.key_fails));
                     drained_.push_back(DrainedResult{f.peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended,
-                                                     r.lost, r.admit.strike, f.id, r.object});
+                                                     r.lost, r.admit.strike, f.id, r.object, f.src});
                     if (!f.solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                                          r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
                         placed_released_.push_back(PlacedRelease{f.peer, 1 + fresh});  // its first placement (P-15)
-                } catch (const RandomxFailure&) {
+                } catch (const RandomxFailure& e) {
+                    const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e);
+                    rx_failed_nk_.resize(rx_failed_.size());
+                    rx_failed_nk_.push_back(nk ? std::optional<Hash32>(nk->seed) : std::nullopt);
                     rx_failed_.push_back(std::move(f));
                 }
             }
@@ -3310,12 +3371,12 @@ private:
     }
 
     NodeEventResult settle_once(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r,
-                                bool relayed, bool solicited = false) {
+                                bool relayed, bool solicited = false, std::uint64_t src = 0, std::uint8_t key_fails = 0) {
         NodeEventResult out;
         out.admit = r;
         if (r.verdict == AdmitVerdict::Defer) {
             out.action = NodeAction::Parked;
-            park(peer, frame, r, solicited);
+            park(peer, frame, r, solicited, src, key_fails);
             return out;
         }
         if (r.verdict != AdmitVerdict::AdmitCarrier) {
@@ -3401,11 +3462,14 @@ private:
         return out;
     }
 
-    void park(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r, bool solicited = false) {
+    void park(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r, bool solicited = false,
+              std::uint64_t src = 0, std::uint8_t key_fails = 0) {
         if (!r.missing || *r.missing == Missing::CopyDeferred) return;
         ParkedFrame f;
         f.digest = r.digest == Hash32{} ? ::v37::sha256d(frame) : r.digest;
         f.peer = peer;
+        f.src = src;
+        f.key_fails = key_fails;
         f.frame = frame;
         f.solicited = solicited;
         f.cause = *r.missing;
@@ -3436,7 +3500,7 @@ private:
         // FC_GETCARRIER(parent) for a frame parked now (a copy held already asks nothing), whose parent is neither held,
         // nor parked, nor asked within P-53, while headers first is not live
         if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer && stored && !headers_first_live()
-            && parent_ask_due(r.fetch)) {
+            && (!io_.ask_room || io_.ask_room(peer) > 0) && parent_ask_due(r.fetch)) {  // the room before the record
             GetCarrier q;
             q.chain_id = cfg_.identity.chain_id;
             q.ids = {r.fetch};
@@ -3963,6 +4027,8 @@ private:
     std::set<std::uint64_t> hold_conns_;
     std::deque<ParkedFrame> release_q_;
     std::vector<ParkedFrame> rx_failed_;  // released carriers whose admission failed with a RandomX failure
+    std::vector<std::optional<Hash32>> rx_failed_nk_;  // ... the seed not keyed of each (when that was the failure)
+    std::optional<Hash32> test_fail_next_complete_;    // test_fail_next_complete (KATs only; one-shot)
     std::vector<PlacedRelease> placed_released_;  // unsolicited released carriers placed by a drain (P-15)
     std::vector<DrainedResult> drained_;          // the outcomes of the drained and walk-bound carriers (take_drained)
     std::vector<Hash32> repended_out_;  // re-pended by a switch, not yet taken for the relay (take_repended)

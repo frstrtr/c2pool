@@ -334,8 +334,9 @@ int run_coin_peer_pool_p2p_kat()
                                                       more_ran = true;
                                                       d.enable_getaddr_discovery();
                                                   });
-            auto* pooled = dynamic_cast<NodeP2PPoolPeer<KatConfig>*>(peer.get());
-            CHECK(pooled != nullptr, "[E] make_pool_peer builds a NodeP2PPoolPeer");
+            auto* stopping = dynamic_cast<StoppingPoolPeer<KatConfig>*>(peer.get());
+            const NodeP2PPoolPeer<KatConfig>* pooled = stopping ? &stopping->inner() : nullptr;
+            CHECK(pooled != nullptr, "[E] make_pool_peer builds a NodeP2PPoolPeer (stopped on drop)");
             if (pooled) {
                 CHECK(pooled->lifetime_managed(), "[E] the driver's lifetime is tracked");
                 CHECK(pooled->label() == "CoinP2P 127.0.0.1:1", "[E] the driver is labelled by its peer");
