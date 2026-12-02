@@ -13,12 +13,14 @@
 #include "block.hpp"
 #include "transaction.hpp"
 #include "sigops.hpp"
+#include "check_transaction.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/tx_finality.hpp>
 #include <core/coin/package_limits.hpp>
 
 #include <algorithm>
@@ -28,9 +30,11 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace btc {
@@ -123,7 +127,11 @@ inline void compute_tx_weight(const MutableTransaction& tx,
 
 // ─── Mempool ─────────────────────────────────────────────────────────────────
 
+struct MempoolTestAccess;   // tests: state admission never produces
+
 class Mempool {
+    friend struct MempoolTestAccess;
+
 public:
     /// Maximum total bytes (legacy serialized) in the pool.
     static constexpr size_t DEFAULT_MAX_BYTES = 300ULL * 1024 * 1024;  // 300 MB
@@ -131,7 +139,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BTC_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)
@@ -143,6 +151,14 @@ public:
     /// Call after each block connection.
     void set_tip_height(uint32_t h) { m_tip_height = h; }
     void set_utxo(core::coin::UTXOViewCache* u) { m_utxo.store(u); }
+    /// The node sets a UTXO view (main_btc, before the work source is built)
+    /// and requires it: a selection that finds none serves a coinbase-only
+    /// template (logged once) rather than txs whose inputs and P2SH / witness
+    /// sigops it cannot check. Not required (tests): no view selects as the
+    /// legacy path does.
+    void set_require_utxo(bool r) { m_require_utxo.store(r); }
+    /// Selections refused for want of a required UTXO view.
+    uint64_t selections_without_view() const { return m_selections_without_view.load(); }
 
     /// Monotonic mutation counter, bumped on every add/remove/clear that
     /// could change the selected tx set. Readers (e.g. the stratum work
@@ -168,6 +184,22 @@ public:
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
     bool add_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
         uint256 txid = compute_txid(tx);
+
+        // Structural validity first (Core CheckTransaction + the mempool
+        // coinbase rejection; check_transaction.hpp): reads only the tx, so it
+        // runs before the mutex. A tx that fails is never priced or stored.
+        // It stays ahead of every other admission rule (a conflict or package
+        // check reads only structurally valid txs).
+        {
+            std::string reason;
+            if (!check_transaction(tx, m_limits, reason)) {
+                // Counted; logged at debug (peers relay such txs).
+                m_refused_structural.fetch_add(1, std::memory_order_relaxed);
+                LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT structural " << reason
+                                << " txid=" << txid.GetHex().substr(0, 16);
+                return false;
+            }
+        }
 
         std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -415,6 +447,8 @@ public:
         return m_pool.size();
     }
 
+    /// Transactions refused by check_transaction (structurally invalid).
+    uint64_t refused_structural() const { return m_refused_structural.load(std::memory_order_relaxed); }
     /// Transactions refused because they spend an outpoint a pool tx claims.
     uint64_t refused_conflict() const { return m_refused_conflict.load(std::memory_order_relaxed); }
     /// Transactions refused for Core's package limits (too-long-mempool-chain:
@@ -458,29 +492,6 @@ public:
         return it->second;
     }
 
-    /// Return up to max_weight BIP141 weight units worth of transactions,
-    /// in FIFO order (oldest first — fair ordering without feerate data).
-    /// Legacy method for backward compatibility.
-    std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        std::vector<MutableTransaction> result;
-        uint32_t total_weight = 0;
-
-        // Iterate by arrival time (oldest first)
-        for (auto& [ts, txid] : m_time_index) {
-            auto it = m_pool.find(txid);
-            if (it == m_pool.end()) continue;
-
-            const auto& entry = it->second;
-            if (total_weight + entry.weight > max_weight) continue;
-
-            total_weight += entry.weight;
-            result.push_back(entry.tx);
-        }
-        return result;
-    }
-
     /// Result struct for fee-aware transaction selection.
     struct SelectedTx {
         MutableTransaction tx;
@@ -514,10 +525,22 @@ public:
     /// Reward-neutral: total_fees sums only INCLUDED txs' known fees, so
     /// coinbasevalue tracks exactly the txs that ship — excluding an invalid tx
     /// correctly excludes its fee (an invalid tx could never have paid it).
+    ///
+    /// With `final_at` (the block being built: its height, its parent's median
+    /// time past and mtp_at for the heights below) a tx not final in that block
+    /// is left out (Core BlockAssembler::TestPackageTransactions: IsFinalTx at
+    /// the height and the median time past, BIP113), and so is a tx whose BIP68
+    /// relative lock-times that block does not satisfy (ConnectBlock
+    /// SequenceLocks; CSV is active on every BTC network). A coin from the UTXO
+    /// view counts at its height, a parent in this template at the template's
+    /// height; a locking input whose height or time is unknown is not
+    /// satisfied (core/coin/tx_finality.hpp). A child of a tx left out is left
+    /// out with it (its parent is never selected).
     std::pair<std::vector<SelectedTx>, uint64_t>
     get_sorted_txs_with_fees(uint32_t max_weight,
                              int64_t max_sigop_cost = sigops::BTC_SIGOP_RULES.max_block_cost
-                                                      - sigops::COINBASE_SIGOP_RESERVE) const {
+                                                      - sigops::COINBASE_SIGOP_RESERVE,
+                             std::optional<core::coin::LockTimeCutoff> final_at = std::nullopt) const {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::vector<SelectedTx> result;
@@ -529,6 +552,59 @@ public:
         std::set<std::pair<uint256, uint32_t>> consumed;
 
         auto* utxo = m_utxo.load();
+        if (!utxo && m_require_utxo.load()) {
+            m_selections_without_view.fetch_add(1);
+            if (!m_logged_no_view.exchange(true))
+                LOG_ERROR << "[BTC-MEMPOOL] no UTXO view on a node that requires one: the block template "
+                             "is coinbase-only until it is set";
+            return {std::move(result), total_fees};
+        }
+        // One UTXO lookup per outpoint per selection: the coin, or nullopt
+        // when it is not in the view (admissible, the sigop count and the
+        // BIP68 coin heights share it).
+        std::map<std::pair<uint256, uint32_t>, std::optional<core::coin::Coin>> utxo_coin_of;
+        auto utxo_coin = [&](const uint256& hash, uint32_t index) -> const std::optional<core::coin::Coin>& {
+            auto [it, inserted] = utxo_coin_of.try_emplace(std::make_pair(hash, index));
+            if (inserted) {
+                core::coin::Coin coin;
+                if (utxo->get_coin(core::coin::Outpoint(hash, index), coin))
+                    it->second = std::move(coin);
+            }
+            return it->second;
+        };
+
+        // The block being built, for IsFinalTx and BIP68: its median times
+        // past looked up once per height in this selection.
+        std::optional<core::coin::LockTimeCutoff> block;
+        std::map<uint32_t, std::optional<int64_t>> mtp_memo;
+        if (final_at && final_at->height != 0) {
+            block = core::coin::LockTimeCutoff{final_at->height, final_at->mtp, {}};
+            if (final_at->mtp_at)
+                block->mtp_at = [&mtp_memo, f = final_at->mtp_at](uint32_t h) -> std::optional<int64_t> {
+                    auto it = mtp_memo.find(h);
+                    if (it == mtp_memo.end())
+                        it = mtp_memo.emplace(h, f(h)).first;
+                    return it->second;
+                };
+        }
+        std::map<uint256, bool> final_of;
+        auto final_here = [&](const MempoolEntry& entry) -> bool {
+            if (!block)
+                return true;
+            auto it = final_of.find(entry.txid);
+            if (it != final_of.end())
+                return it->second;
+            const bool ok = core::coin::final_in_block(entry.tx, [&](size_t i) -> std::optional<uint32_t> {
+                const auto& prevout = entry.tx.vin[i].prevout;
+                if (m_pool.count(prevout.hash))
+                    return block->height;   // a parent in this template
+                if (utxo)
+                    if (const auto& coin = utxo_coin(prevout.hash, prevout.index))
+                        return coin->height;
+                return std::nullopt;
+            }, *block);
+            return final_of.emplace(entry.txid, ok).first->second;
+        };
 
         // Sigop cost (Core GetTransactionSigOpCost): the selected txs' total
         // stays within `max_sigop_cost` (the block's MAX_BLOCK_SIGOPS_COST less
@@ -546,9 +622,8 @@ public:
                 return std::nullopt;
             }
             if (utxo) {
-                core::coin::Coin coin;
-                if (utxo->get_coin(core::coin::Outpoint(hash, index), coin))
-                    return coin.scriptPubKey.m_data;
+                if (const auto& coin = utxo_coin(hash, index))
+                    return coin->scriptPubKey.m_data;
                 return std::nullopt;
             }
             // No UTXO view (the node always sets one; this is the legacy
@@ -575,6 +650,17 @@ public:
         //     confirmed coin we cannot see (unchanged legacy behaviour; the fee
         //     was computable, so the input resolved at add time).
         auto admissible = [&](const MempoolEntry& entry) -> bool {
+            // A tx spending one outpoint twice (Core bad-txns-inputs-duplicate,
+            // refused at admission by check_transaction) never joins a
+            // template, however it reached the pool.
+            {
+                std::set<std::pair<uint256, uint32_t>> own;
+                for (const auto& vin : entry.tx.vin)
+                    if (!own.emplace(vin.prevout.hash, vin.prevout.index).second)
+                        return false;
+            }
+            if (!final_here(entry))
+                return false;   // not final, or its relative lock-times unmet, in this block
             for (const auto& vin : entry.tx.vin) {
                 std::pair<uint256, uint32_t> op(vin.prevout.hash, vin.prevout.index);
                 if (consumed.count(op)) return false;  // intra-template double-spend
@@ -588,9 +674,7 @@ public:
                     if (!selected.count(vin.prevout.hash))
                         return false;  // parent not yet in template — defer
                 } else if (utxo) {
-                    core::coin::Outpoint uop(vin.prevout.hash, vin.prevout.index);
-                    core::coin::Coin coin;
-                    if (!utxo->get_coin(uop, coin))
+                    if (!utxo_coin(vin.prevout.hash, vin.prevout.index))
                         return false;  // absent from UTXO and mempool — stale
                 }
             }
@@ -1073,6 +1157,7 @@ private:
     mutable std::mutex m_mutex;
     // Monotonic tx-set mutation counter; see epoch().
     std::atomic<uint64_t> m_epoch{0};
+    std::atomic<uint64_t> m_refused_structural{0};   // txs check_transaction refused
 
     std::map<uint256, MempoolEntry>  m_pool;        // txid → entry
     std::multimap<time_t, uint256>   m_time_index;  // arrival time → txid (FIFO)
@@ -1097,6 +1182,9 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     uint32_t m_tip_height{0};           // current chain tip (for maturity checks)
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
+    std::atomic<bool>             m_require_utxo{false};
+    mutable std::atomic<bool>     m_logged_no_view{false};
+    mutable std::atomic<uint64_t> m_selections_without_view{0};
 };
 
 } // namespace coin

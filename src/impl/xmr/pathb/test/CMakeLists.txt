@@ -220,6 +220,9 @@ if (BUILD_TESTING)
                 RESOURCE_LOCK v37_xmr_pathb_node_kat_s${_node_shard})
         list(APPEND _node_kat_locks v37_xmr_pathb_node_kat_s${_node_shard})
     endforeach()
+    # Shard 0 runs meterpace alone (its weight in the section table); its TIMEOUT is derived from its measured time
+    # under ASan and UBSan. The other shards keep CTest's default.
+    set_tests_properties(v37_xmr_pathb_node_kat_s0 PROPERTIES TIMEOUT 3240)
     set_property(GLOBAL PROPERTY V37_PATHB_NODE_KAT_LOCKS ${_node_kat_locks})
     add_test(NAME v37_xmr_pathb_node_kat COMMAND v37_xmr_pathb_node_kat --gather=${_node_n} --out=${_node_out})
     set_tests_properties(v37_xmr_pathb_node_kat PROPERTIES
