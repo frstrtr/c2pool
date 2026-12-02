@@ -682,6 +682,15 @@ public:
     }
     // open_state() evaluations since start.
     std::uint64_t open_state_calls() const noexcept { return open_state_calls_; }
+    // The carried lists built since start (E3: one per carried_list call), the receipts keyed for them (one tiebreak
+    // per eligible receipt per build), and the walked ids copied out of the walks of carried_list and omissions_of
+    // (0: those two walks read the verdict only).
+    struct CarriedStats {
+        std::uint64_t builds = 0;
+        std::uint64_t keyed = 0;
+        std::uint64_t walked_copied = 0;
+    };
+    const CarriedStats& carried_stats() const noexcept { return carried_stats_; }
     // The open state and the liveness line of the daemon's status line, computed once per status period: a call
     // less than period_s after the last computation returns the kept values (period_s 0: no status line, none).
     struct StatusSample {
@@ -3243,8 +3252,12 @@ private:
     // best chain at x - 1, h(r) <= h(c) + Fresh, not placed on the best chain,
     // and its tip's branch judged by the S3b-4a walk (the ruling-40 boundary
     // and the closure leave it out); the first R_MAX in the canonical order.
+    // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, best)): the relation of carried_key_less.
+    // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
+    // relation is a strict total order and the m selected, in order, are the first m of a full sort.
     std::vector<ReceiptBodyV3> carried_list(std::uint64_t x, std::uint64_t h_c) {
         std::vector<ReceiptBodyV3> out;
+        ++carried_stats_.builds;
         const CarrierNode& best = tree_->best();
         const LaneView bv = store_->view_at(best.id);
         if (!bv.ok()) return out;
@@ -3252,19 +3265,33 @@ private:
         const AdmitEnv e = env();
         const OwnChain chain(e, best.id);
         ClosureWalk walk(e, chain);
-        std::vector<std::pair<CarriedKey, const PendingReceipt*>> ok;
+        struct Keyed {
+            std::uint64_t bin = 0;  // h(r)
+            Hash32 tb{};            // carried_tiebreak(id, best)
+            const PendingReceipt* r = nullptr;
+        };
+        std::vector<Keyed> ok;
         for (const PendingReceipt* r : pending_.all()) {
             if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
             if (bv.placed_open(r->id)) continue;
-            const WalkResult w = walk.walk_tip(r->body.side.tip);
+            const WalkResult w = walk.walk_tip(r->body.side.tip, false);
+            carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
-            ok.emplace_back(CarriedKey{r->h, r->id}, r);
+            ok.push_back(Keyed{r->h, key_tiebreak(r->id, best.id), r});
         }
-        std::sort(ok.begin(), ok.end(),
-                  [&](const auto& a, const auto& b) { return carried_key_less(a.first, b.first, best.id); });
-        for (std::size_t i = 0; i < ok.size() && out.size() < cfg_.p.r_max; ++i) out.push_back(ok[i].second->body);
+        const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
+        std::partial_sort(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(m), ok.end(),
+                          [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; });
+        out.reserve(m);
+        for (std::size_t i = 0; i < m; ++i) out.push_back(ok[i].r->body);
         (void)x;
         return out;
+    }
+
+    // The carried-list tiebreak of one eligible receipt (one per receipt per build).
+    Hash32 key_tiebreak(const Hash32& id, const Hash32& parent_id) {
+        ++carried_stats_.keyed;
+        return carried_tiebreak(id, parent_id);
     }
 
     // ---- E8: one receipt body ----
@@ -3678,7 +3705,8 @@ private:
                 chain.emplace(e, parent);
                 walk.emplace(e, *chain);
             }
-            const WalkResult w = walk->walk_tip(p->body.side.tip);
+            const WalkResult w = walk->walk_tip(p->body.side.tip, false);
+            carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
             known.push_back(p->id);
         }
@@ -4047,6 +4075,7 @@ private:
     std::uint64_t own_orphaned_ = 0;
     WindowFlagCounts win_flags_;
     mutable std::uint64_t open_state_calls_ = 0;
+    CarriedStats carried_stats_;
     StatusSample sample_;                    // the status line's open state and liveness (status_sample)
     std::optional<std::uint64_t> sample_s_;  // when they were computed
     std::map<std::uint64_t, U128> jbelow_;      // a joined node: the bound work its prunes moved below the floor

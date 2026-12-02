@@ -239,6 +239,17 @@
 //   relayomitgone a carrier run again after its link went down (a
 //                RandomX park): counted in the total, no entry for the
 //                gone link;
+//   carriedorder E3's carried list byte for byte equal to a full std::sort
+//                over carried_key_less (carried_ref) and to the first
+//                R_MAX of the eligible set by that comparator, ties, the R_MAX cut in and at a bin, every
+//                filter, Placed and Boundary tips; a job's list and root;
+//   carriedkeys  one tiebreak per eligible receipt per build;
+//   carriednocopy the carried-list and omission walks copy no walked id;
+//   nonbestnocarrier a job whose tip is not the best tip mints no carrier;
+//   bestmonotone around every call the best tip stays or is preferred by
+//                fork choice; the tree's best tip == the store's;
+//   carriedparenttip a carrier carrying a receipt whose tip is its parent
+//                is admitted;
 //   omitrules    the omission count (E3's carriable list at the parent):
 //                a full carrier none; a receipt left out by one with room
 //                1; the carrier's own receipt pending first not counted;
@@ -357,6 +368,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -383,6 +395,34 @@ struct PathbNodeTestAccess {
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
     static void add_peer(PathbNode& n, std::uint64_t p) { n.peers_[p] = HelloTail{}; }  // a peer past HELLO
     static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) { return n.carried_list(x, h); }
+    // carriedorder's reference: E3's carried list by a full std::sort over carried_key_less (the comparator of
+    // carried_order_ok: every tiebreak computed in the comparison) and the walk with its sets.
+    static std::vector<ReceiptBodyV3> carried_ref(PathbNode& n, std::uint64_t x, std::uint64_t h_c) {
+        std::vector<ReceiptBodyV3> out;
+        const CarrierNode& best = n.tree_->best();
+        const LaneView bv = n.store_->view_at(best.id);
+        if (!bv.ok()) return out;
+        const std::uint64_t H_parent = bv.record(bv.pos());
+        const AdmitEnv e = n.env();
+        const OwnChain chain(e, best.id);
+        ClosureWalk walk(e, chain);
+        std::vector<std::pair<CarriedKey, const PendingReceipt*>> ok;
+        for (const PendingReceipt* r : n.pending_.all()) {
+            if (!open_at(H_parent, r->h, n.cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, n.cfg_.p.fresh_max)) continue;
+            if (bv.placed_open(r->id)) continue;
+            const WalkResult w = walk.walk_tip(r->body.side.tip);
+            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+            ok.emplace_back(CarriedKey{r->h, r->id}, r);
+        }
+        std::sort(ok.begin(), ok.end(),
+                  [&](const auto& a, const auto& b) { return carried_key_less(a.first, b.first, best.id); });
+        for (std::size_t i = 0; i < ok.size() && out.size() < n.cfg_.p.r_max; ++i) out.push_back(ok[i].second->body);
+        (void)x;
+        return out;
+    }
+    static void clear_pending(PathbNode& n) {
+        n.pending_.erase_if([](const PendingReceipt&) { return true; });
+    }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
@@ -7282,6 +7322,527 @@ void relaybindswitch() {
 std::vector<std::uint8_t> best_frame(Harness& h, std::size_t a) {
     h.q.clear();
     return *pb::encode_fc_carrier(0, *h[a].bodies().get(h[a].tree().best().id), pb::kRuledLaneParams.r_max);
+}
+
+// ---------------------------------------------------------------------------
+// The carried-list KATs (E3): carriedorder, carriedkeys, carriednocopy, nonbestnocarrier, bestmonotone,
+// carriedparenttip.
+
+// A pending receipt on `tip` (at position tip_pos) in origin bin `bin`, its id from the bytes `rng` draws. carried_list
+// reads h(r), the id and the tip; the body holds the tip and prev_id at bin - 1.
+pb::PendingReceipt pending_on(const KatNet& net, std::mt19937_64& rng, const pb::Hash32& tip, std::uint64_t tip_pos,
+                              std::uint64_t bin) {
+    pb::ReceiptBodyV3 r;
+    r.blob.major = 16;
+    r.blob.minor = 16;
+    r.blob.timestamp = mon_ts(bin - 1) + 1;
+    r.blob.prev_id = mon_block(bin - 1);
+    r.blob.nonce = static_cast<std::uint32_t>(rng());
+    for (std::uint8_t& x : r.blob.tree_root) x = static_cast<std::uint8_t>(rng());
+    r.blob.tx_count = 1;
+    for (std::uint8_t& x : r.extra_nonce) x = static_cast<std::uint8_t>(rng());
+    const std::size_t payee = static_cast<std::size_t>(rng() % net.refs.size());
+    r.payee = net.refs[payee];
+    r.side.pool_id = net.pool_id;
+    r.side.payee = net.ids[payee];
+    r.side.tip = tip;
+    r.side.give_author_bp = 10;
+    r.reward_total = kReward;
+    return pb::PendingReceipt{pb::receipt_id(r), r, bin, tip_pos, 0};
+}
+
+// Both lists encode (v3 wire bytes) and are byte-equal, body by body.
+bool same_bodies(const std::vector<pb::ReceiptBodyV3>& x, const std::vector<pb::ReceiptBodyV3>& y) {
+    if (x.size() != y.size()) return false;
+    std::vector<std::uint8_t> bx, by;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        bx.clear();
+        by.clear();
+        if (pb::encode_receipt_body_v3(x[i], bx) != pb::WireError::None ||
+            pb::encode_receipt_body_v3(y[i], by) != pb::WireError::None || bx != by)
+            return false;
+    }
+    return true;
+}
+
+// The first R_MAX of `eligible` by std::sort over carried_key_less at `parent`.
+std::vector<pb::ReceiptBodyV3> first_by_comparator(const std::vector<pb::PendingReceipt>& eligible,
+                                                   const pb::Hash32& parent) {
+    std::vector<const pb::PendingReceipt*> v;
+    for (const pb::PendingReceipt& p : eligible) v.push_back(&p);
+    std::sort(v.begin(), v.end(), [&](const pb::PendingReceipt* x, const pb::PendingReceipt* y) {
+        return pb::carried_key_less(pb::CarriedKey{x->h, x->id}, pb::CarriedKey{y->h, y->id}, parent);
+    });
+    std::vector<pb::ReceiptBodyV3> out;
+    for (std::size_t i = 0; i < v.size() && i < pb::kRuledLaneParams.r_max; ++i) out.push_back(v[i]->body);
+    return out;
+}
+
+// The first R_MAX of `eligible` by (h(r), id): the order with no tiebreak (the pending set's id order in a bin).
+std::vector<pb::ReceiptBodyV3> first_by_bin_id(const std::vector<pb::PendingReceipt>& eligible) {
+    std::vector<const pb::PendingReceipt*> v;
+    for (const pb::PendingReceipt& p : eligible) v.push_back(&p);
+    std::sort(v.begin(), v.end(), [](const pb::PendingReceipt* x, const pb::PendingReceipt* y) {
+        return x->h != y->h ? x->h < y->h : x->id < y->id;
+    });
+    std::vector<pb::ReceiptBodyV3> out;
+    for (std::size_t i = 0; i < v.size() && i < pb::kRuledLaneParams.r_max; ++i) out.push_back(v[i]->body);
+    return out;
+}
+
+struct OrderLeg {
+    std::string name;
+    std::vector<pb::PendingReceipt> eligible;
+    std::vector<pb::PendingReceipt> other;  // each left out by a filter
+};
+
+// One carriedorder leg on node n at (x, h_c), its parent the best tip: carried_list against carried_ref and
+// first_by_comparator (of the eligible set), byte for byte, min(n, R_MAX) bodies, carried_order_ok; with a
+// template, the job's carried list and its receipts_root (next_receipts_root(t.tip, ids of carried_ref)). "" when
+// every assertion holds.
+std::string order_leg(pb::PathbNode& n, const OrderLeg& L, std::uint64_t x, std::uint64_t h_c,
+                      const pb::PathbTemplate* t = nullptr, const pb::PathbSession* s = nullptr) {
+    pb::PathbNodeTestAccess::clear_pending(n);
+    for (const pb::PendingReceipt& p : L.eligible) pb::PathbNodeTestAccess::add_pending(n, p);
+    for (const pb::PendingReceipt& p : L.other) pb::PathbNodeTestAccess::add_pending(n, p);
+    if (n.pending().size() != L.eligible.size() + L.other.size())
+        return L.name + ": pending set " + std::to_string(n.pending().size());
+    const pb::Hash32 parent = n.tree().best().id;
+    const std::vector<pb::ReceiptBodyV3> got = pb::PathbNodeTestAccess::carried(n, x, h_c);
+    const std::vector<pb::ReceiptBodyV3> r0 = pb::PathbNodeTestAccess::carried_ref(n, x, h_c);
+    const std::vector<pb::ReceiptBodyV3> r1 = first_by_comparator(L.eligible, parent);
+    const std::size_t want = std::min<std::size_t>(L.eligible.size(), pb::kRuledLaneParams.r_max);
+    if (got.size() != want) return L.name + ": " + std::to_string(got.size()) + " bodies, want " + std::to_string(want);
+    if (!same_bodies(got, r0)) return L.name + ": not byte-equal to carried_ref";
+    if (!same_bodies(got, r1)) return L.name + ": not byte-equal to first_by_comparator";
+    std::map<pb::Hash32, std::uint64_t> bin_of;
+    for (const pb::PendingReceipt& p : L.eligible) bin_of[p.id] = p.h;
+    std::vector<pb::CarriedKey> keys;
+    for (const pb::ReceiptBodyV3& b : got) keys.push_back(pb::CarriedKey{bin_of[pb::receipt_id(b)], pb::receipt_id(b)});
+    if (!pb::carried_order_ok(keys, parent)) return L.name + ": carried_order_ok false";
+    if (t != nullptr && s != nullptr) {
+        const std::optional<pb::PathbJob> j = n.make_job(*t, *s);
+        if (!j) return L.name + ": no job";
+        if (!same_bodies(j->carried, got)) return L.name + ": the job's list not byte-equal";
+        const std::optional<pb::Hash32> rr = n.tree().next_receipts_root(t->tip, ids_of(r0));
+        if (!rr || j->body.side.receipts_root != *rr) return L.name + ": the job's receipts_root";
+    }
+    return "";
+}
+
+// carriedorder: E3's carried list equals, byte for byte, carried_ref (a full std::sort over carried_key_less) and
+// first_by_comparator (the first R_MAX of the eligible set by std::sort over carried_key_less), with
+// carried_order_ok and exactly min(n, R_MAX) bodies; a job's carried list equals it, its receipts_root
+// next_receipts_root(t.tip, ids of carried_ref). Sets from the seeds 11, 22, 33: sizes 0, 1, 2, R_MAX - 1, R_MAX,
+// R_MAX + 1, 2 R_MAX - 1, 2 R_MAX, 2 R_MAX + 1 and 500 in one bin; 17 in the lowest open bin and 17 in h(c) + Fresh;
+// two bins with the R_MAX cut inside the lower bin, at its last element and one past it; spread over the open bins
+// (both ends held); with elements each filter leaves out (a sealed bin, h(r) > h(c) + Fresh, placed on the best
+// chain, a tip not held). On a scaffold: tips on a placed side branch J_0 above its fork (Placed) mixed with on-chain
+// tips; at J_0 + 1 the same side tips are left out (Boundary).
+void carriedorder() {
+    const KatNet net;
+    const std::uint64_t r_max = pb::kRuledLaneParams.r_max, F = pb::kRuledLaneParams.open_bins,
+                        fresh = pb::kRuledLaneParams.fresh_max;
+    std::mt19937_64 rng;
+    using Tips = std::vector<std::pair<pb::Hash32, std::uint64_t>>;
+    const auto make = [&](std::size_t count, const std::function<std::uint64_t(std::size_t)>& bin, const Tips& tips) {
+        std::vector<pb::PendingReceipt> v;
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& tp = tips[static_cast<std::size_t>(rng() % tips.size())];
+            v.push_back(pending_on(net, rng, tp.first, tp.second, bin(k)));
+        }
+        return v;
+    };
+    const auto cat = [](std::vector<pb::PendingReceipt> x, const std::vector<pb::PendingReceipt>& y) {
+        x.insert(x.end(), y.begin(), y.end());
+        return x;
+    };
+    // part 1: a mined chain of 6 positions; carried_list and make_job
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 6; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 40 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    const pb::PathbTemplate t = n.make_template(h.now);
+    const pb::Hash32 best = n.tree().best().id;
+    const std::uint64_t best_pos = n.tree().best().pos, best_h = n.tree().best().h;
+    const pb::LaneView bv = n.store().view_at(best);
+    const std::uint64_t H = bv.ok() ? bv.record(bv.pos()) : F;
+    const std::uint64_t lo = H + 1 - F, hi = t.h + fresh;  // the open, carriable bins: H(best) < b + F, b <= h(c) + Fresh
+    Tips chain;
+    for (std::uint64_t p = 1; p <= best_pos; ++p)
+        if (const std::optional<pb::Hash32> id = n.store().best_at(p)) chain.emplace_back(*id, p);
+    check(t.status == pb::TemplateStatus::Ok && t.tip == best && best_pos == 6 && bv.ok() && chain.size() == 6 &&
+                  lo + 4 * r_max < hi,
+          "carriedorder: a template at the best tip (position 6); the open bins " + std::to_string(lo) + " .. " +
+                  std::to_string(hi));
+    const pb::PathbSession s = h.session(2, 9100);
+    std::map<std::string, std::pair<std::size_t, std::string>> groups;  // group -> (legs, first failure)
+    std::size_t tie_legs = 0, tie_decided = 0;
+    const auto run1 = [&](const std::string& group, const OrderLeg& L) {
+        auto& g = groups[group];
+        ++g.first;
+        const std::string f = order_leg(n, L, t.x, t.h, &t, &s);
+        if (g.second.empty()) g.second = f;
+    };
+    const std::uint64_t mid = lo + (hi - lo) / 2;
+    const std::vector<std::size_t> sizes{0, 1, 2, r_max - 1, r_max, r_max + 1, 2 * r_max - 1, 2 * r_max, 2 * r_max + 1, 500};
+    for (const std::uint64_t seed : {11u, 22u, 33u}) {
+        rng.seed(seed);
+        const std::string sd = " seed " + std::to_string(seed);
+        for (const std::size_t sz : sizes) {
+            OrderLeg L{"one bin, " + std::to_string(sz) + sd, make(sz, [&](std::size_t) { return mid; }, chain), {}};
+            if (sz >= 2) {
+                ++tie_legs;
+                if (!same_bodies(first_by_comparator(L.eligible, best), first_by_bin_id(L.eligible))) ++tie_decided;
+            }
+            run1("one bin", L);
+        }
+        run1("edge bins", OrderLeg{"lowest open bin" + sd, make(r_max + 1, [&](std::size_t) { return lo; }, chain), {}});
+        run1("edge bins", OrderLeg{"h(c) + Fresh" + sd, make(r_max + 1, [&](std::size_t) { return hi; }, chain), {}});
+        for (const std::size_t n1 : {r_max + 3, r_max, r_max - 1}) {
+            const std::vector<pb::PendingReceipt> low = make(n1, [&](std::size_t) { return lo + 10; }, chain);
+            const std::vector<pb::PendingReceipt> up = make(5, [&](std::size_t) { return lo + 11; }, chain);
+            run1("two bins", OrderLeg{"two bins " + std::to_string(n1) + " + 5" + sd, cat(low, up), {}});
+        }
+        run1("two bins", OrderLeg{"two bins " + std::to_string(r_max - 1) + " + 20" + sd,
+                                  cat(make(r_max - 1, [&](std::size_t) { return lo + 10; }, chain),
+                                      make(20, [&](std::size_t) { return lo + 11; }, chain)),
+                                  {}});
+        const auto spread = [&](std::size_t k) { return k == 0 ? lo : k == 1 ? hi : lo + rng() % (hi - lo + 1); };
+        for (const std::size_t sz : {std::size_t{2}, r_max + 1, 2 * r_max + 1, std::size_t{200}})
+            run1("spread", OrderLeg{"spread " + std::to_string(sz) + sd, make(sz, spread, chain), {}});
+        // the filters: a sealed bin, h(r) > h(c) + Fresh, a tip not held, the best carrier's own receipt (placed)
+        OrderLeg L{"filters" + sd, make(40, spread, chain), {}};
+        L.other = cat(make(3, [&](std::size_t) { return lo - 1; }, chain), make(3, [&](std::size_t) { return hi + 1; }, chain));
+        Tips unheld;
+        for (int k = 0; k < 3; ++k) {
+            pb::Hash32 id{};
+            for (std::uint8_t& x : id) x = static_cast<std::uint8_t>(rng());
+            unheld.emplace_back(id, best_pos);
+        }
+        L.other = cat(L.other, make(3, spread, unheld));
+        L.other.push_back(pb::PendingReceipt{best, n.bodies().get(best)->own, best_h, best_pos - 1, 0});
+        run1("filters", L);
+    }
+    for (const auto& [group, g] : groups)
+        check(g.second.empty(), "carriedorder: " + group + ": " + std::to_string(g.first) +
+                                        " legs byte-equal to carried_ref and first_by_comparator, job list and receipts_root equal" +
+                                        (g.second.empty() ? "" : " -- " + g.second));
+    check(tie_decided > 0, "carriedorder: in " + std::to_string(tie_decided) + " of " + std::to_string(tie_legs) +
+                                   " one-bin legs the tiebreak order differs from the id order");
+    // part 2: a scaffold (boundary's shape): the best chain at f + J_0, a side carrier ts at f + 1
+    KatNode sc(net, 1152);
+    const std::uint64_t f = 10;
+    const auto hb = [](std::uint64_t) { return kLaneB0; };
+    const std::vector<pb::Hash32> m1 = scaffold_chain(sc, sc.tree.genesis().id, f, 0x91, hb);
+    const std::vector<pb::Hash32> m2 = scaffold_chain(sc, m1.back(), 2, 0x95, hb);
+    const pb::CarrierBodyV3 tc = scaffold_body(sc, m1.back(), kLaneB0, 0x92, 777, 3);
+    const bool side = place_direct(sc, tc).outcome == pb::WriteOutcome::SideBranch;
+    const pb::Hash32 ts = pb::receipt_id(tc.own);
+    const std::uint64_t j0 = pb::admit_j0(pb::kRuledLaneParams);
+    const std::vector<pb::Hash32> m3 = scaffold_chain(sc, m2.back(), j0 - 2, 0x93, hb);
+    Tips on;  // the top 40 positions of the best chain
+    for (std::size_t k = m3.size() - 40; k < m3.size(); ++k) on.emplace_back(m3[k], f + 2 + 1 + k);
+    const Tips sidetip{{ts, f + 1}};
+    const std::uint64_t slo = kLaneB0 + 1 - F, shi = kLaneB0 + fresh;  // record kLaneB0 on every position; h(c) = kLaneB0
+    const auto sspread = [&](std::size_t k) { return k == 0 ? slo : k == 1 ? shi : slo + rng() % (shi - slo + 1); };
+    for (const int phase : {0, 1}) {
+        if (phase == 1) scaffold_chain(sc, sc.tree.best().id, 1, 0x94, hb);  // ts's fork now J_0 + 1 below the best tip
+        Harness hs(net);
+        hs.nodes.push_back(node_from(hs, sc, 1152, 0));
+        pb::PathbNode& ns = hs[0];
+        const std::uint64_t xs = ns.tree().best().pos + 1;
+        std::size_t legs = 0, placed_tip = 0;
+        std::string fail;
+        for (const std::uint64_t seed : {44u, 55u}) {
+            rng.seed(seed);
+            for (const std::size_t sz : {std::size_t{1}, r_max + 1, 2 * r_max + 1, std::size_t{200}}) {
+                const std::vector<pb::PendingReceipt> main_part = make(sz - sz / 3, sspread, on);
+                const std::vector<pb::PendingReceipt> side_part = make(sz / 3, sspread, sidetip);
+                OrderLeg L{std::string(phase == 0 ? "J_0" : "J_0 + 1") + ", " + std::to_string(sz) + " seed " +
+                                   std::to_string(seed),
+                           phase == 0 ? cat(main_part, side_part) : main_part, phase == 0 ? std::vector<pb::PendingReceipt>{} : side_part};
+                L.other = cat(L.other, make(2, [&](std::size_t) { return slo - 1; }, on));
+                L.other = cat(L.other, make(2, [&](std::size_t) { return shi + 1; }, on));
+                const std::string r = order_leg(ns, L, xs, kLaneB0);
+                ++legs;
+                if (fail.empty()) fail = r;
+                for (const pb::ReceiptBodyV3& b : pb::PathbNodeTestAccess::carried(ns, xs, kLaneB0))
+                    placed_tip += b.side.tip == ts ? 1 : 0;
+            }
+        }
+        if (phase == 0)
+            check(side && ns.tree().best().pos == f + j0 && fail.empty() && placed_tip > 0,
+                  "carriedorder: scaffold at J_0: " + std::to_string(legs) + " legs (on-chain and side tips) byte-equal to "
+                  "carried_ref and first_by_comparator; " + std::to_string(placed_tip) + " side-tip receipts carried (Placed)" + (fail.empty() ? "" : " -- " + fail));
+        else
+            check(ns.tree().best().pos == f + j0 + 1 && fail.empty() && placed_tip == 0,
+                  "carriedorder: scaffold at J_0 + 1: " + std::to_string(legs) + " legs byte-equal to carried_ref and first_by_comparator; no side-tip "
+                  "receipt carried (Boundary)" + (fail.empty() ? "" : " -- " + fail));
+    }
+}
+
+// A chain of 5 positions on node a, a template at its best tip, the open carriable bins [lo, hi] and the best chain's
+// positions 1 .. 5 as tips.
+struct ListBed {
+    const KatNet& net;
+    Harness h;
+    std::size_t a = 0;
+    pb::PathbTemplate t;
+    std::uint64_t lo = 0, hi = 0;
+    std::vector<std::pair<pb::Hash32, std::uint64_t>> chain;
+    explicit ListBed(const KatNet& n) : net(n), h(n) {
+        a = h.add(table0(net), true);
+        for (int i = 0; i < 5; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 60 + static_cast<std::uint32_t>(i));
+        }
+        t = h[a].make_template(h.now);
+        const pb::LaneView bv = h[a].store().view_at(h[a].tree().best().id);
+        const std::uint64_t H = bv.ok() ? bv.record(bv.pos()) : pb::kRuledLaneParams.open_bins;
+        lo = H + 1 - pb::kRuledLaneParams.open_bins;
+        hi = t.h + pb::kRuledLaneParams.fresh_max;
+        for (std::uint64_t p = 1; p <= h[a].tree().best().pos; ++p)
+            if (const std::optional<pb::Hash32> id = h[a].store().best_at(p)) chain.emplace_back(*id, p);
+    }
+    bool ok() const { return t.status == pb::TemplateStatus::Ok && chain.size() == 5 && lo < hi; }
+};
+
+// carriedkeys: one carried_list build keys each eligible receipt once: keyed == eligible per build. One bin, 64
+// eligible and 6 left out (3 in a sealed bin, 3 above h(c) + Fresh): builds + 1, keyed + 64, also through make_job;
+// two bins (40 + 24): keyed + 64.
+void carriedkeys() {
+    const KatNet net;
+    ListBed b(net);
+    pb::PathbNode& n = b.h[b.a];
+    std::mt19937_64 rng(66);
+    const auto add = [&](std::size_t count, std::uint64_t bin) {
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& tp = b.chain[static_cast<std::size_t>(rng() % b.chain.size())];
+            pb::PathbNodeTestAccess::add_pending(n, pending_on(net, rng, tp.first, tp.second, bin));
+        }
+    };
+    const std::uint64_t mid = b.lo + (b.hi - b.lo) / 2;
+    add(64, mid);
+    add(3, b.lo - 1);
+    add(3, b.hi + 1);
+    const pb::PathbNode::CarriedStats s0 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c1 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s1 = n.carried_stats();
+    check(b.ok() && n.pending().size() == 70 && c1.size() == pb::kRuledLaneParams.r_max && s1.builds - s0.builds == 1 &&
+                  s1.keyed - s0.keyed == 64,
+          "carriedkeys: one bin, 64 eligible, 6 left out: one build keys " + std::to_string(s1.keyed - s0.keyed) + " (64)");
+    const std::optional<pb::PathbJob> j = n.make_job(b.t, b.h.session(2, 77));
+    const pb::PathbNode::CarriedStats s2 = n.carried_stats();
+    check(j && j->carried.size() == pb::kRuledLaneParams.r_max && s2.builds - s1.builds == 1 && s2.keyed - s1.keyed == 64,
+          "carriedkeys: make_job builds once and keys " + std::to_string(s2.keyed - s1.keyed) + " (64)");
+    pb::PathbNodeTestAccess::clear_pending(n);
+    add(40, b.lo + 3);
+    add(24, b.lo + 4);
+    const pb::PathbNode::CarriedStats s3 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c2 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s4 = n.carried_stats();
+    check(c2.size() == pb::kRuledLaneParams.r_max && s4.builds - s3.builds == 1 && s4.keyed - s3.keyed == 64,
+          "carriedkeys: two bins (40 + 24): one build keys " + std::to_string(s4.keyed - s3.keyed) + " (64)");
+}
+
+// carriednocopy: the walks of carried_list and omissions_of copy no walked id out (walked_copied + 0). 24
+// pending receipts on the tips at positions 1 .. 4 (4 distinct tips, none the best tip): a carried_list build, a
+// make_job and the omission count of a carrier with room on the best tip (all 24 counted: the walk ran for each).
+void carriednocopy() {
+    const KatNet net;
+    ListBed b(net);
+    pb::PathbNode& n = b.h[b.a];
+    std::mt19937_64 rng(77);
+    std::set<pb::Hash32> tips;
+    for (std::size_t k = 0; k < 24; ++k) {
+        const auto& tp = b.chain[k % 4];
+        tips.insert(tp.first);
+        pb::PathbNodeTestAccess::add_pending(n, pending_on(net, rng, tp.first, tp.second, b.lo + rng() % (b.hi - b.lo + 1)));
+    }
+    const pb::PathbNode::CarriedStats s0 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c1 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s1 = n.carried_stats();
+    check(b.ok() && tips.size() == 4 && n.pending().size() == 24 && c1.size() == pb::kRuledLaneParams.r_max &&
+                  s1.builds - s0.builds == 1 && s1.walked_copied == s0.walked_copied,
+          "carriednocopy: a carried_list build over 24 receipts on 4 tips copies " +
+                  std::to_string(s1.walked_copied - s0.walked_copied) + " walked ids (0)");
+    const std::optional<pb::PathbJob> j = n.make_job(b.t, b.h.session(2, 78));
+    const pb::PathbNode::CarriedStats s2 = n.carried_stats();
+    check(j && s2.builds - s1.builds == 1 && s2.walked_copied == s1.walked_copied,
+          "carriednocopy: make_job copies " + std::to_string(s2.walked_copied - s1.walked_copied) + " walked ids (0)");
+    // a carrier with room on the best tip
+    const pb::Hash32 best = n.tree().best().id;
+    pb::CarrierBodyV3 c;
+    c.own = pending_on(net, rng, best, n.tree().best().pos, b.t.h).body;
+    pb::AdmitResult ar;
+    ar.verdict = pb::AdmitVerdict::AdmitCarrier;
+    ar.id = pb::receipt_id(c.own);
+    ar.carrier = c;
+    ar.store_placements.push_back(pb::admit_detail::placement_of(c.own, ar.id, b.t.h, n.tree().best().pos + 1));
+    const std::uint64_t om = pb::PathbNodeTestAccess::omissions(n, ar);
+    const pb::PathbNode::CarriedStats s3 = n.carried_stats();
+    check(om == 24 && s3.walked_copied == s2.walked_copied,
+          "carriednocopy: omissions_of counts " + std::to_string(om) + " (24) and copies " +
+                  std::to_string(s3.walked_copied - s2.walked_copied) + " walked ids (0)");
+}
+
+// nonbestnocarrier: a job whose tip is not the best tip never mints a carrier. 17 jobs on one tip; a carrier
+// moves the best tip to its child; each of the 17 shares: Pending, its id not in the tree, own_carriers unchanged, the
+// best tip unchanged.
+void nonbestnocarrier() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 x = h[a].tree().best().id;
+    std::vector<pb::PathbJob> jobs;
+    for (std::uint32_t k = 0; k < 17; ++k)
+        if (const std::optional<pb::PathbJob> j = h.job(a, k + 2, 500 + k)) jobs.push_back(*j);
+    h.mine(a, 1, 30);
+    const pb::Hash32 y = h[a].tree().best().id;
+    const pb::CarrierNode* yn = h[a].tree().find(y);
+    const bool moved = jobs.size() == 17 && y != x && yn != nullptr && yn->parent == x;
+    const std::uint64_t own0 = h[a].own_carriers();
+    std::size_t pending = 0, not_placed = 0, own_same = 0, best_same = 0;
+    for (std::uint32_t k = 0; k < jobs.size(); ++k) {
+        const pb::NodeEventResult r = h[a].on_own_share(jobs[k], 500 + k, pb::Hash32{});
+        pending += r.action == pb::NodeAction::Pending ? 1 : 0;
+        not_placed += h[a].tree().find(share_id(jobs[k], 500 + k)) == nullptr ? 1 : 0;
+        own_same += h[a].own_carriers() == own0 ? 1 : 0;
+        best_same += h[a].tree().best().id == y ? 1 : 0;
+    }
+    check(moved && pending == 17 && not_placed == 17 && own_same == 17 && best_same == 17,
+          "nonbestnocarrier: 17 shares of jobs on the parent of the best tip: Pending " + std::to_string(pending) +
+                  ", not in the tree " + std::to_string(not_placed) + ", own_carriers unchanged " + std::to_string(own_same) +
+                  ", best unchanged " + std::to_string(best_same) + " (17 each)");
+}
+
+// bestmonotone: around every call on node B the best tip stays or moves to one fork_choice_prefers, and the
+// tree's best tip equals the store's. B is driven through extensions (A's, then its own), a lighter side branch (kept),
+// a heavier side branch (a switch) and a carrier whose switch_best the store refuses after the marks (undone).
+void bestmonotone() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    std::size_t calls = 0;
+    std::string fail;
+    const auto around = [&](const std::string& what, const std::function<void()>& fn) {
+        const pb::ChainTip before{h[b].tree().best().cum_work, h[b].tree().best().id};
+        fn();
+        const pb::ChainTip after{h[b].tree().best().cum_work, h[b].tree().best().id};
+        ++calls;
+        const bool mono = after.id == before.id || pb::fork_choice_prefers(after, before);
+        if (fail.empty() && (!mono || h[b].tree().best().id != h[b].store().best_tip())) fail = what;
+    };
+    const auto frame = [&](std::size_t i, const pb::Hash32& id) {
+        return *pb::encode_fc_carrier(0, *h[i].bodies().get(id), pb::kRuledLaneParams.r_max);
+    };
+    const auto deliver = [&](std::size_t from, const pb::Hash32& id, const std::string& what) {
+        const std::vector<std::uint8_t> f = frame(from, id);
+        pb::NodeEventResult r;
+        around(what, [&] { r = h[b].on_carrier(from, f); });
+        return r;
+    };
+    const auto best_of = [&](std::size_t i) { return h[i].tree().best().id; };
+    // extensions: A mines 3 (C takes them by the relay, B by the calls)
+    h.cut = {{a, b}, {c, b}};
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 500 + static_cast<std::uint32_t>(i));
+        deliver(a, best_of(a), "A's extension " + std::to_string(i + 1));
+    }
+    // B's own extension (relayed to A and C)
+    around("B mines", [&] {
+        h.tick_monero();
+        h.mine(b, 2, 520);
+    });
+    bool ok = best_of(a) == best_of(b) && best_of(c) == best_of(b) && h[b].tree().best().pos == 4;
+    h.mine(a, 1, 530);
+    deliver(a, best_of(a), "A's extension 5");
+    ok = ok && best_of(b) == best_of(a) && best_of(c) == best_of(a);
+    // C apart: C mines s6; A mines t6, t7
+    h.cut = {{a, b}, {c, b}, {a, c}, {c, a}, {b, c}};
+    h.mine(c, 3, 540);
+    const pb::Hash32 s6 = best_of(c);
+    h.mine(a, 1, 541);
+    deliver(a, best_of(a), "A's extension 6");
+    h.mine(a, 1, 542);
+    const pb::Hash32 t7 = best_of(a);
+    deliver(a, t7, "A's extension 7");
+    // a lighter side branch: s6 below B's best at 7
+    deliver(c, s6, "a lighter side branch");
+    ok = ok && best_of(b) == t7 && h[b].tree().find(s6) != nullptr;
+    // a heavier side branch: s7, s8 on s6
+    h.mine(c, 3, 543);
+    const pb::Hash32 s7 = best_of(c);
+    h.mine(c, 3, 544);
+    const pb::Hash32 s8 = best_of(c);
+    deliver(c, s7, "the side branch at 7");
+    deliver(c, s8, "a heavier side branch");
+    ok = ok && best_of(b) == s8;
+    // A takes s6 .. s8 and mines x9 on s8; B's store refuses switch_best after the marks
+    for (const pb::Hash32& id : {s6, s7, s8}) (void)h[a].on_carrier(c, frame(c, id));
+    h.mine(a, 1, 550);
+    const pb::Hash32 x9 = best_of(a);
+    h[b].faults().fail_switch = true;
+    const pb::NodeEventResult rx = deliver(a, x9, "a refused switch_best");
+    ok = ok && h[a].tree().find(x9) != nullptr && h[a].tree().find(x9)->parent == s8 &&
+         rx.action == pb::NodeAction::NodeInternal && best_of(b) == s8 && h[b].tree().find(x9) == nullptr;
+    check(ok, "bestmonotone: B takes A's extensions and its own, keeps a lighter side branch, switches to a heavier one, "
+              "and undoes a refused switch_best (best at x9's parent, x9 dropped)");
+    check(fail.empty() && calls == 11,
+          "bestmonotone: around each of " + std::to_string(calls) + " calls on B (11) the best tip stays or is preferred by "
+          "fork choice, and the tree's best tip == the store's" + (fail.empty() ? "" : " -- first failure: " + fail));
+}
+
+// carriedparenttip: a carrier that carries a receipt whose tip is the carrier's parent is admitted. C's
+// share of a job on t is a receipt at A (pending, tip t = A's best); A's carrier on t carries it; B admits that
+// carrier (Placed, its best) and places the receipt.
+void carriedparenttip() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 300 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 t = h[a].tree().best().id;
+    const std::optional<pb::PathbJob> jc = h.job(c, 2, 450);
+    pb::ReceiptBodyV3 r = jc ? jc->body : pb::ReceiptBodyV3{};
+    r.blob.nonce = 451;
+    const std::optional<std::vector<std::uint8_t>> rf =
+            pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams);
+    const bool enc = jc && rf.has_value();
+    const std::vector<pb::NodeEventResult> ra = enc ? h[a].on_receipts(c, *rf) : std::vector<pb::NodeEventResult>{};
+    h.pump();
+    const pb::Hash32 rid = pb::receipt_id(r);
+    h.cut = {{a, b}, {c, b}};
+    (void)h.mine(a, 1, 460);
+    const pb::Hash32 cc = h[a].tree().best().id;
+    const pb::CarrierBodyV3* cb = h[a].bodies().get(cc);
+    bool carries = false;
+    for (const pb::ReceiptBodyV3& x : cb ? cb->carried : std::vector<pb::ReceiptBodyV3>{}) carries = carries || pb::receipt_id(x) == rid;
+    const bool shape = enc && ra.size() == 1 && ra[0].action == pb::NodeAction::Pending && r.side.tip == t && cb != nullptr &&
+                       cb->own.side.tip == t && carries;
+    h.cut.clear();
+    h.q.clear();
+    const pb::NodeEventResult rr = h[b].on_carrier(a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max));
+    const pb::LaneView v = h[b].store().view_at(h[b].tree().best().id);
+    const bool b_best = h[b].tree().best().id == cc, placed = v.ok() && v.placed_open(rid);
+    check(shape, "carriedparenttip: A's carrier on t carries a receipt whose tip is t (its parent)");
+    check(shape && rr.admit.verdict == pb::AdmitVerdict::AdmitCarrier && rr.action == pb::NodeAction::Placed && b_best &&
+                  placed,
+          "carriedparenttip: B admits that carrier (Placed, its best tip) and places the receipt -- verdict " +
+                  std::to_string(static_cast<int>(rr.admit.verdict)) + ", action " +
+                  std::to_string(static_cast<int>(rr.action)) + ", best " + (b_best ? "c" : "not c") + ", placed " +
+                  (placed ? "yes" : "no"));
 }
 
 // omitrules: the omission count of a peer's carrier (E3's carriable list at its parent). B makes 17 receipts A also
@@ -20540,6 +21101,12 @@ int main(int argc, char** argv) {
                                 {"wingoldenmb", wingoldenmb, 0},
                                 {"relayomit", relayomit, 0},
                                 {"relayomitgone", relayomitgone, 0},
+                                {"carriedorder", carriedorder, 4},
+                                {"carriedkeys", carriedkeys, 0},
+                                {"carriednocopy", carriednocopy, 0},
+                                {"nonbestnocarrier", nonbestnocarrier, 0},
+                                {"bestmonotone", bestmonotone, 0},
+                                {"carriedparenttip", carriedparenttip, 0},
                                 {"omitrules", omitrules, 0},
                                 {"omitfresh", omitfresh, 0},
                                 {"omitopen", omitopen, 1},
