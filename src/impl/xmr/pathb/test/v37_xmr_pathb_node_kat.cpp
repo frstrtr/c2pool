@@ -335,7 +335,14 @@
 //                its weights admitted; one above the floor DEFERs with no
 //                context and passes on the exact weights; #12 stays exact;
 //                a join replay on a band DEFER ends NotServed (no fetch, no
-//                loop) and waits on the weights.
+//                loop) and waits on the weights;
+//   ebrestart    the prune step roots the tree one position below s2 of the
+//                P-37 floor anchored at base_pos + 1; restarts after falls
+//                and with a larger J load or fault Phase1 at the root by
+//                H(L - J - J_0) against the anchor's; a restarted node mines
+//                as the never-restarted one; a store pruned at the root of
+//                the code before: Phase1 at its root until the floor passes
+//                it.
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <arpa/inet.h>
@@ -2793,12 +2800,12 @@ void relaysmoke() {
 // ---------------------------------------------------------------------------
 // The prune step (P-51; the node's own horizon) over one scaffold chain built
 // once: the store at 5,000 positions (a span whose body floor seals no bin),
-// then 7,000 positions; side carriers forking at the default body floor at
-// 7,000 (fb), one below it (fb - 1) and one above it (fb + 1), held in the
-// chain's tree (not in its store).
+// then 8,400 positions; side carriers forking at the default side floor at
+// 8,400 (fs), one below it (fs - 1) and one above it (fs + 1), held in the
+// chain's tree (not in its store); fb the default body floor at 8,400.
 constexpr std::uint64_t kPruneJ = 1152;
 constexpr std::uint64_t kYoungL = 5000;
-constexpr std::uint64_t kPruneL = 7000;
+constexpr std::uint64_t kPruneL = 8400;
 
 std::optional<std::uint64_t> h_rec(std::uint64_t x) { return h_pos(x); }
 
@@ -2808,7 +2815,9 @@ struct PruneFloorsWant {
 
 // The floors at the tip L of a chain with H(x) = h_pos(x), from the formulas: P-51 (span_bounds and pre_start; none
 // while no bin is sealed at or before the body floor) or a flag (positions through L); the node's own horizon of a
-// store launched here (min(s(L), L - P-04 + 1)) and the view horizon (L - J) - J_0.
+// store launched here (min(s(L), L - P-04 + 1), s(L) one position below the first x with H(x) >= f - Fresh, f the
+// P-37 floor at the anchor L - J + 1: max(b0, H(anchor - J - J_0) - 2 x (F + Fresh) + 1)) and the view horizon
+// (L - J) - J_0.
 PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std::uint64_t> body_keep = std::nullopt,
                             std::optional<std::uint64_t> header_keep = std::nullopt,
                             std::optional<std::uint64_t> side_keep = std::nullopt) {
@@ -2824,11 +2833,15 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
         }
     }
     const auto through = [L](std::uint64_t n) { return L + 1 > n ? L + 1 - n : 0; };
-    const std::uint64_t q0 = L + 1 - J;
-    const std::uint64_t floor_h = h_pos(q0 - 1) - (p.open_bins + p.fresh_max);
+    const std::uint64_t anchor = L + 1 - J;
+    const std::uint64_t at = anchor > J + j0 ? anchor - J - j0 : 0;
+    const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
+    const std::uint64_t ha = h_pos(std::max<std::uint64_t>(at, 1));
+    const std::uint64_t f = std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
+    const std::uint64_t floor_h = f > p.fresh_max + 1 ? f - p.fresh_max - 1 : 0;
     std::uint64_t s = 1;
     while (h_pos(s) <= floor_h) ++s;
-    const std::uint64_t own = std::min(s, through(std::max<std::uint64_t>(1152, J)));
+    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, J)));
     const std::uint64_t view = L - J - j0;
     PruneFloorsWant w;
     w.bodies = std::min({body_keep ? through(*body_keep) : p51_bodies, own, view});
@@ -2841,31 +2854,50 @@ struct PruneChain {
     JoinNet net{900};
     std::optional<KatStoreNode> sn;
     MemoryKv young_kv;
-    std::uint64_t fb = 0;
+    std::uint64_t fb = 0, fs = 0;
     pb::Hash32 side_at{}, side_below{}, side_above{};
+    // the store and the never-restarted node at the fall tips (ebrestart): the lowest tip L_b whose H(L_b - J - J_0)
+    // is the anchor's (L - J + 1 - J - J_0), one below it, and 7,300
+    std::vector<std::uint64_t> falls;
+    std::map<std::uint64_t, MemoryKv> kv_at;
+    std::map<std::uint64_t, std::unique_ptr<KatNode>> node_at;
 };
 
 PruneChain& prune_chain() {
     static PruneChain* c = [] {
         auto* x = new PruneChain;
         x->fb = want_floors(kPruneL, kPruneJ).bodies;
+        x->fs = want_floors(kPruneL, kPruneJ).sides;
         x->sn.emplace(x->net, kPruneJ);
         KatNode& n = x->sn->n;
-        store_chain(*x->sn, x->fb + 5, 0x91, 1, 31);
+        store_chain(*x->sn, x->fs + 5, 0x91, 1, 31);
         const auto side = [&](std::uint64_t fork, std::uint64_t k) {
             const pb::CarrierBodyV3 c = scaffold_carrier(n, *n.store.best_at(fork), h_pos(fork + 1), 0x93, k, 3, {});
             const bool ok = place_direct(n, c).outcome == pb::WriteOutcome::SideBranch;
             check(ok, "prune chain: a side carrier forking at " + std::to_string(fork));
             return pb::receipt_id(c.own);
         };
-        x->side_at = side(x->fb, 70001);
-        x->side_below = side(x->fb - 1, 70002);
-        x->side_above = side(x->fb + 1, 70003);
+        x->side_at = side(x->fs, 70001);
+        x->side_below = side(x->fs - 1, 70002);
+        x->side_above = side(x->fs + 1, 70003);
         store_chain(*x->sn, kYoungL - n.tree.best().pos, 0x91, 1, 32);
         x->young_kv = x->sn->kv;
+        {
+            const std::uint64_t j0 = pb::journal_j0(pb::kRuledLaneParams, pb::kSealDepth);
+            const std::uint64_t at = kPruneL + 1 - kPruneJ - kPruneJ - j0;
+            std::uint64_t lb = at + kPruneJ + j0;
+            while (h_pos(lb - 1 - kPruneJ - j0) == h_pos(at)) --lb;
+            x->falls = {lb - 1, lb, 7300};
+        }
+        for (const std::uint64_t at : x->falls) {
+            store_chain(*x->sn, at - n.tree.best().pos, 0x91, 1, 33 + at);
+            x->kv_at[at] = x->sn->kv;
+            x->node_at[at] = std::make_unique<KatNode>(n);
+        }
         store_chain(*x->sn, kPruneL - n.tree.best().pos, 0x91, 1, 33);
-        check(n.tree.best().pos == kPruneL && x->fb > 0, "prune chain: 7,000 positions, the default body floor "
-                                                                + std::to_string(x->fb));
+        check(n.tree.best().pos == kPruneL && x->fb > 0 && x->fs > x->fb + 1 && x->fs + 5 < kYoungL,
+              "prune chain: 8,400 positions, the default body floor " + std::to_string(x->fb) + ", side floor "
+                      + std::to_string(x->fs));
         return x;
     }();
     return *c;
@@ -2967,8 +2999,9 @@ void prune_young() {
 }
 
 // ---------------------------------------------------------------------------
-// prune_default: at 7,000 positions the default floors: bodies and tree nodes from x0(L') - J_0 - 1, carrier records
-// from the retarget window through the tree's root (below the P-51 header floor), side branches from the body floor.
+// prune_default: at 8,400 positions the default floors: bodies and tree nodes from the node's own horizon (below
+// x0(L') - J_0 - 1), carrier records from the retarget window through the tree's root (below the P-51 header floor),
+// side branches from x0(L') - J_0 - 1.
 // One store batch; K_BLHASH, K_BLEAF, K_BMMR, K_AR unchanged; the lane digest unchanged; the pruned node serves the
 // items it keeps and not the ones below; a restart reloads to the same lane digest and root window; A's bound work
 // below the floor in the prune batch (K_BWORK), loaded at the restart: the same profile, the same rule (4) verdict.
@@ -3109,20 +3142,20 @@ void prune_default() {
 
 // ---------------------------------------------------------------------------
 // prune_flags: --pathb-body-keep 10 (below the node's own horizon: raised to min(s(L), L - P-04 + 1)), --pathb-
-// header-keep 5,000 (records from L - 4,999), --pathb-side-keep 100 (raised to the view horizon); restart.
+// header-keep 8,200 (records from L - 8,199), --pathb-side-keep 100 (raised to the view horizon); restart.
 void prune_flags() {
     PruneChain& c = prune_chain();
     Harness h(c.net);
     pb::PathbNodeConfig cfg = h.config(kat_table(c.net), true, kPruneJ);
     cfg.body_keep = 10;
-    cfg.header_keep = 5000;
+    cfg.header_keep = 8200;
     cfg.side_keep = 100;
     const std::size_t a = load_node(h, c.sn->kv, cfg);
     MemoryKv& kv = *h.kvs.back();
-    const PruneFloorsWant w = want_floors(kPruneL, kPruneJ, 10, 5000, 100);
+    const PruneFloorsWant w = want_floors(kPruneL, kPruneJ, 10, 8200, 100);
     const pb::PathbNode::PruneReport r = h[a].prune(h.now);
     check(r.floors.bodies == w.bodies && r.floors.records == w.records && r.floors.sides == w.sides
-                  && w.bodies < kPruneL + 1 - 10 && w.records == kPruneL + 1 - 5000 && w.sides < kPruneL + 1 - 100,
+                  && w.bodies < kPruneL + 1 - 10 && w.records == kPruneL + 1 - 8200 && w.sides < kPruneL + 1 - 100,
           "prune flags: the floors (" + floors_text(r.floors) + "): bodies and sides raised to the own horizon, records at "
           "the flag");
     check(r.written && r.root == w.bodies && r.first == w.records && !record_at(kv, w.records - 1)
@@ -3136,7 +3169,7 @@ void prune_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// prune_side: the side branches of the tree: forking at the side floor (= the body floor) kept with their bodies;
+// prune_side: the side branches of the tree: forking at the side floor (above the body floor) kept with their bodies;
 // forking one below dropped; one above kept.
 void prune_side() {
     PruneChain& c = prune_chain();
@@ -3146,7 +3179,8 @@ void prune_side() {
     check(a.tree().find(c.side_at) != nullptr && a.tree().find(c.side_below) != nullptr && a.tree().find(c.side_above) != nullptr,
           "prune side: the three side carriers held");
     const pb::PathbNode::PruneReport r = a.prune(h.now);
-    check(r.root == c.fb && r.floors.sides == c.fb, "prune side: root and side floor " + std::to_string(c.fb));
+    check(r.root == c.fb && r.floors.sides == c.fs,
+          "prune side: root " + std::to_string(r.root) + ", side floor " + std::to_string(r.floors.sides));
     check(a.tree().find(c.side_at) != nullptr && a.bodies().get(c.side_at) != nullptr && a.tree().find(c.side_above) != nullptr
                   && a.bodies().get(c.side_above) != nullptr,
           "prune side: the side branches forking at and above the floor kept with their bodies");
@@ -3155,7 +3189,7 @@ void prune_side() {
 }
 
 // ---------------------------------------------------------------------------
-// sideprune: K_PSIDE at the prune. The prune chain's three side carriers (forking at the body floor - 1, at it, above
+// sideprune: K_PSIDE at the prune. The prune chain's three side carriers (forking at the side floor - 1, at it, above
 // it) written as K_PSIDE rows, and two rows that do not place (another id beside a body): one at a position above the
 // floor, one below it; the node loaded from that store holds the three; its prune at floors.sides deletes the row of
 // the branch forking below the floor and the row below the floor, and keeps the other three; restarted, it holds the
@@ -3180,10 +3214,10 @@ void sideprune() {
         if (!r) return;
         pb::LaneBatch b;
         r->id = above_id;
-        r->pos = c.fb + 2;
+        r->pos = c.fs + 2;
         b.put(pb::store_keys::pside(0, above_id), pb::encode_pside(*r));
         r->id = below_id;
-        r->pos = c.fb - 5;
+        r->pos = c.fs - 5;
         b.put(pb::store_keys::pside(0, below_id), pb::encode_pside(*r));
         check(pb::commit_lane_batch(src, b), "sideprune: two rows that do not place written");
     }
@@ -3194,7 +3228,7 @@ void sideprune() {
         held = held && h[a].tree().find(id) != nullptr && h[a].bodies().get(id) != nullptr;
     check(held, "sideprune: the loaded node holds the three side carriers with their bodies (K_PSIDE)");
     const pb::PathbNode::PruneReport r = h[a].prune(h.now);
-    check(r.written && r.floors.sides == c.fb && kv.data.count(pb::store_keys::pside(0, c.side_below)) == 0
+    check(r.written && r.floors.sides == c.fs && kv.data.count(pb::store_keys::pside(0, c.side_below)) == 0
                   && kv.data.count(pb::store_keys::pside(0, c.side_at)) == 1
                   && kv.data.count(pb::store_keys::pside(0, c.side_above)) == 1
                   && kv.data.count(pb::store_keys::pside(0, above_id)) == 1
@@ -3211,17 +3245,17 @@ void sideprune() {
 
 // ---------------------------------------------------------------------------
 // prune_hold: an open join hold keeps its floors (taken at its first request) while the best tip moves on; once the
-// hold ends the floors of the current tip apply.
+// hold ends the floors of the current tip apply. The node at J 64 (its own horizon above the P-51 body floor).
 void prune_hold() {
     PruneChain& c = prune_chain();
     Harness h(c.net);
-    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, kPruneJ));
+    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, 64));
     const pb::JoinServeFloors f0 = h[a].serve_floors_now();
     (void)h[a].serve_getheaders(9, pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, pb::Hash32{}, 16}), h.now);
-    check(h[a].join_holding(9) && f0.bodies == c.fb, "prune hold: an attempt's first request opens the hold at L 7,000");
+    check(h[a].join_holding(9) && f0.bodies == c.fs, "prune hold: an attempt's first request opens the hold at L 8,400");
     h.mon_tip = h_pos(kPruneL) + 1;
     for (int i = 0; i < 48; ++i) {
-        if (i % 4 == 0) h.tick_monero(1);
+        if (i % 4 == 0) h.mon_tip += 1;  // the net's rows reach above kMonTop
         h.mine(a, static_cast<std::size_t>(i % 3), 900 + i);
     }
     h.q.clear();
@@ -3238,13 +3272,224 @@ void prune_hold() {
 }
 
 // ---------------------------------------------------------------------------
+// ebrestart (the restart's P-37 floor; the node's own horizon anchored at base_pos + 1), over the prune chain (8,400
+// positions, J 1,152; H(x) = h_pos(x)); f(L, J) = max(b0, H(L - J - J_0) - 2 x (F + Fresh) + 1), s2 the first
+// position above the tree root with H >= f - Fresh:
+//   prune     the prune step at L roots the tree at s2(anchor) - 1 <= s2(L) - 1; a restart at L loads (phase 1
+//             from s2(L), entry_floor() = f(L)) to the never-restarted node's lane digest and its entries of the
+//             bins f .. f + 4;
+//   fall      a fall to 7,300 (the session's journal base persisted): the restart loads, root_pos() = 7,300 - J,
+//             equal to the never-restarted node at 7,300;
+//   fall edge a fall to L_b (the lowest tip with H(L_b - J - J_0) = H(anchor - J - J_0)) loads; to L_b - 1:
+//             Phase1 at the tree root (the joiner path);
+//   J raised  no fall: a restart with the largest J' whose H(L - J' - J_0) is the anchor's loads; J' + 1: Phase1
+//             at the tree root; J 64 loads;
+//   mining    the restarted node mines 120 positions as the never-restarted node: the same lane digest after
+//             each, no alarm, entry_floor() unchanged;
+//   old root  a store pruned at the root the code before this change wrote (min(P-51, s_old(L), view), s_old the
+//             first x with H(x) > H(L - J) - F - Fresh): the restart at L faults Phase1 at its root (the joiner
+//             path); the same store extended to the first tip whose floor is above H(root) + Fresh loads, one
+//             position before it faults.
+namespace ebn {
+
+const pb::LaneParams& P = pb::kRuledLaneParams;
+
+std::uint64_t j0() { return pb::journal_j0(P, pb::kSealDepth); }
+
+std::uint64_t floor_at(std::uint64_t L, std::uint64_t J) {
+    const std::uint64_t at = L > J + j0() ? L - J - j0() : 0;
+    const std::uint64_t ha = h_pos(at), span2 = 2 * (P.open_bins + P.fresh_max);
+    return std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
+}
+
+std::uint64_t s2_at(std::uint64_t f, std::uint64_t root) {
+    std::uint64_t x = root + 1;
+    while (h_pos(x) + P.fresh_max < f) ++x;
+    return x;
+}
+
+pb::LoadResult load_at(const KatNet& net, MemoryKv& kv, std::uint64_t J) {
+    pb::LoadInputs in;
+    in.T = kat_table(net);
+    in.journal_depth = J;
+    return pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+}
+
+std::string fault_text(const pb::LoadResult& r) {
+    return "fault " + std::to_string(static_cast<int>(r.fault)) + " at " + std::to_string(r.at);
+}
+
+// The entries of the bins lo .. hi at `at` in two stores (each held there).
+bool same_bins(const pb::BinStore& x, const pb::BinStore& y, const pb::Hash32& at, std::uint64_t lo, std::uint64_t hi) {
+    const pb::LaneView a = x.view_at(at), b = y.view_at(at);
+    if (!a.ok() || !b.ok()) return false;
+    for (std::uint64_t bin = lo; bin <= hi; ++bin) {
+        if (!a.entries_held(bin) || !b.entries_held(bin)) return false;
+        const std::vector<const pb::Placement*> ea = a.entries(bin, a.pos()), eb = b.entries(bin, b.pos());
+        if (ea.size() != eb.size()) return false;
+        for (std::size_t i = 0; i < ea.size(); ++i)
+            if (ea[i]->id != eb[i]->id || ea[i]->q != eb[i]->q || ea[i]->p_own != eb[i]->p_own || ea[i]->live != eb[i]->live)
+                return false;
+    }
+    return true;
+}
+
+// The store after a fall to `lf`: the chain's store at lf, its records below the pruned root (and K_BWORK) as the
+// prune at L wrote them, K_PHEAD's first_pos / root_pos / base_pos the prune's, journal_base the session's.
+MemoryKv fallen(const PruneChain& c, const MemoryKv& pruned, std::uint64_t lf, std::uint64_t journal_base) {
+    MemoryKv kv = c.kv_at.at(lf);
+    const pb::StoreHead hp = *pb::decode_phead(pruned.data.at(pb::store_keys::phead(0)));
+    for (std::uint64_t x = 0; x < hp.root_pos; ++x) {
+        const std::string k = pb::store_keys::pcarrier(0, x);
+        const auto it = pruned.data.find(k);
+        if (it == pruned.data.end())
+            kv.data.erase(k);
+        else
+            kv.data[k] = it->second;
+    }
+    for (const auto& [k, v] : keys_of(pruned, pb::store_keys::bwork_prefix(0))) kv.data[k] = v;
+    pb::StoreHead h = *pb::decode_phead(kv.data.at(pb::store_keys::phead(0)));
+    h.first_pos = hp.first_pos;
+    h.root_pos = hp.root_pos;
+    h.base_pos = hp.base_pos;
+    h.journal_base = journal_base;
+    kv.data[pb::store_keys::phead(0)] = pb::encode_phead(h);
+    return kv;
+}
+
+}  // namespace ebn
+
+void ebrestart() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t J = kPruneJ, L = kPruneL;
+    Harness h(c.net);
+    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, J));
+    MemoryKv& kvp = *h.kvs.back();
+    const std::uint64_t anchor = h[a].store().base_pos() + 1;
+    const pb::PathbNode::PruneReport pr = h[a].prune(h.now);
+    const std::uint64_t root = pr.root;
+    const std::uint64_t f_a = floor_at(anchor, J), f_l = floor_at(L, J), s2_l = s2_at(f_l, root);
+    std::printf("  ebrestart: anchor %llu, root %llu, f(anchor) b0 + %llu, f(L) b0 + %llu, s2(L) %llu, falls %llu %llu %llu\n",
+                (unsigned long long)anchor, (unsigned long long)root, (unsigned long long)(f_a - kLaneB0),
+                (unsigned long long)(f_l - kLaneB0), (unsigned long long)s2_l, (unsigned long long)c.falls[0],
+                (unsigned long long)c.falls[1], (unsigned long long)c.falls[2]);
+    // the prune step and the restart at L
+    check(pr.written && anchor == L - J + 1 && root == c.fb && root + 1 == s2_at(f_a, 0) && root <= s2_l - 1,
+          "ebrestart prune: the prune roots the tree at s2(anchor) - 1 = " + std::to_string(root) + " <= s2(L) - 1 = "
+                  + std::to_string(s2_l - 1));
+    {
+        MemoryKv k5 = kvp;
+        const pb::LoadResult r5 = load_at(c.net, k5, J);
+        check(r5.fault == pb::StoreFault::None && r5.state && r5.state->phase1_from == s2_l
+                      && r5.state->store.entry_floor() == f_l,
+              "ebrestart prune: the restart at L loads, phase 1 from s2(L), entry_floor() = f(L): " + fault_text(r5));
+        MemoryKv k5b = kvp;
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, k5b, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, c.sn->n, J, t));
+        check(b != SIZE_MAX && h[b].lane_digest() == h[t].lane_digest()
+                      && same_bins(h[b].store(), h[t].store(), h[t].store().best_tip(), f_l, f_l + 4),
+              "ebrestart prune: the restarted node's lane digest and the entries of the bins f .. f + 4 are the "
+              "never-restarted node's");
+    }
+    // falls
+    for (const std::uint64_t lf : c.falls) {
+        const bool loads = h_pos(lf - J - j0()) >= h_pos(anchor - J - j0());
+        MemoryKv kf = fallen(c, kvp, lf, L - J);
+        MemoryKv kf2 = kf;
+        const pb::LoadResult r = load_at(c.net, kf, J);
+        const std::string tag = "ebrestart " + std::string(lf == 7300 ? "fall" : "fall edge") + " (a fall to " + std::to_string(lf) + "): ";
+        if (!loads) {
+            check(r.fault == pb::StoreFault::Phase1 && r.at == root,
+                  tag + "H(L - J - J_0) below the anchor's: Phase1 at the tree root (the joiner path): " + fault_text(r));
+            continue;
+        }
+        check(r.fault == pb::StoreFault::None && r.state && r.state->store.root_pos() == lf - J
+                      && r.state->store.entry_floor() == floor_at(lf, J),
+              tag + "loads; root_pos() = L - J, not the session's journal base; entry_floor() = f(L): " + fault_text(r));
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, kf2, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, *c.node_at.at(lf), J, t));
+        const std::uint64_t ff = floor_at(lf, J);
+        check(b != SIZE_MAX && h[b].lane_digest() == h[t].lane_digest()
+                      && same_bins(h[b].store(), h[t].store(), h[t].store().best_tip(), ff, ff + 4),
+              tag + "equal to the never-restarted node at " + std::to_string(lf));
+    }
+    // J raised between sessions
+    {
+        std::uint64_t jmax = J;
+        while (h_pos(L - (jmax + 1) - j0()) >= h_pos(anchor - J - j0())) ++jmax;
+        MemoryKv k1 = kvp, k2 = kvp, k3 = kvp;
+        const pb::LoadResult r1 = load_at(c.net, k1, jmax), r2 = load_at(c.net, k2, jmax + 1), r3 = load_at(c.net, k3, 64);
+        check(jmax > J && r1.fault == pb::StoreFault::None && r2.fault == pb::StoreFault::Phase1 && r2.at == root
+                      && r3.fault == pb::StoreFault::None,
+              "ebrestart J raised: no fall; J' " + std::to_string(jmax) + " loads (" + fault_text(r1) + "), J' + 1 faults Phase1 "
+              "at the tree root (" + fault_text(r2) + "), J 64 loads (" + fault_text(r3) + ")");
+    }
+    // mining after the restart
+    {
+        Harness hb(c.net), ht(c.net);
+        MemoryKv k9 = kvp;
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(hb, k9, J, &fault);
+        ht.nodes.push_back(node_from(ht, c.sn->n, J, 0));
+        bool same = b != SIZE_MAX;
+        const std::uint64_t floor0 = same ? hb[b].store().entry_floor() : 0;
+        hb.mon_tip = ht.mon_tip = h_pos(L) + 1;
+        for (int i = 0; i < 120 && same; ++i) {
+            if (i % 12 == 0) {  // the net's rows reach above kMonTop
+                hb.mon_tip += 1;
+                ht.mon_tip += 1;
+            }
+            (void)hb.mine(b, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            (void)ht.mine(0, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            same = hb[b].lane_digest() == ht[0].lane_digest();
+        }
+        check(same && hb[b].store().tip_pos() == L + 120 && hb[b].alarms().count() == 0
+                      && hb[b].store().entry_floor() == floor0,
+              "ebrestart mining: the restarted node mines 120 positions as the never-restarted node (the same lane digest "
+              "after each), no alarm, entry_floor() unchanged");
+    }
+    // a store pruned at the old root
+    {
+        std::uint64_t s_old = 1;
+        const std::uint64_t floor_old = h_pos(L - J) - (P.open_bins + P.fresh_max);
+        while (h_pos(s_old) <= floor_old) ++s_old;
+        const std::uint64_t old_root = std::min(c.fs, s_old);
+        KatStoreNode sn2 = *c.sn;
+        const std::uint64_t nrt = pb::join_n_rt(P);
+        const std::optional<pb::LaneBatch> pb6 =
+                pb::prune_batch(0, sn2.head, sn2.n.tree, sn2.n.store, sn2.n.bodies, old_root + 1 > nrt ? old_root + 1 - nrt : 0, old_root);
+        check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart old root: the old root's prune batch commits");
+        MemoryKv k0 = sn2.kv;
+        const pb::LoadResult r0 = load_at(c.net, k0, J);
+        std::uint64_t l_ok = L;
+        while (floor_at(l_ok, J) <= h_pos(old_root) + P.fresh_max) ++l_ok;
+        store_chain(sn2, l_ok - 1 - L, 0x91, 1, 36);
+        MemoryKv k1 = sn2.kv;
+        const pb::LoadResult r1 = load_at(c.net, k1, J);
+        store_chain(sn2, 1, 0x91, 1, 37);
+        MemoryKv k2 = sn2.kv;
+        const pb::LoadResult r2 = load_at(c.net, k2, J);
+        check(r0.fault == pb::StoreFault::Phase1 && r0.at == old_root && r1.fault == pb::StoreFault::Phase1
+                      && r1.at == old_root && r2.fault == pb::StoreFault::None && sn2.n.tree.best().pos == l_ok,
+              "ebrestart old root: a store pruned at the old root " + std::to_string(old_root) + ": the restart at L faults "
+              "Phase1 at its root (the joiner path; " + fault_text(r0) + "); extended to " + std::to_string(l_ok - 1)
+                      + ": Phase1 (" + fault_text(r1) + "); to " + std::to_string(l_ok) + ": loads (" + fault_text(r2) + ")");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // below: a full node holding its chain from position 0 offers no candidate on a HELLO; once it pruned (no joined x1) it
 // offers none either; its catch-up's reply with no header from its root offers B's tip as a root-evidence pair: the
 // fork (200) lies below its first retained record, so the candidate is in scope, the attempt completes and rule (4)
 // replaces A.
 void below() {
     JoinNet net(900);
-    const std::uint64_t L = 6000, f = 200;
+    const std::uint64_t L = 8400, f = 200;
     ChainShape sb;
     sb.nonce0 = 7300000;
     KatNode a(net, kPruneJ);
@@ -11370,7 +11615,8 @@ void gatehand() {
 }
 
 // gatejp (E-166 (v), E-194 (vi)): a hand-over by JoinerPath is no end. J, a store not caught up, walked D's chain
-// 1..10 (C's 1, 2 and D's own 3..10), its journal base at 6 (above tip - J); C holds C's 1, 2 and its own 3..14
+// 1..10 (C's 1, 2 and D's own 3..10), its store base (StoreHead::base_pos, set by hand) at 6 (above tip - J); C holds
+// C's 1, 2 and its own 3..14
 // (heavier). Three copies of D's carriers are parked at J's relay (run again 20 s later). J meets C: its catch-up steps
 // down to position 2, C's headers win and fork below J's journal base, so C's tip is handed to the joiner (no attempt:
 // one HELLO tail, P-40). Then D connects (its tip held at J). Read after every tick of J for 30 s: held while frames
@@ -11411,7 +11657,7 @@ void gatejp() {
     h.q.clear();
     ok = ok && h[jw].tree().best().pos == 10 && !h[jw].caught_up() && h[c.node].tree().best().pos == 14 &&
          copies.size() == 10;
-    {  // the journal base at 6: above tip - J
+    {  // the store base (StoreHead::base_pos, set by hand) at 6: above tip - J
         pb::StoreHead hd = *pb::decode_phead(kvw.data[pb::store_keys::phead(0)]);
         hd.base_pos = 6;
         kvw.data[pb::store_keys::phead(0)] = pb::encode_phead(hd);
@@ -11459,7 +11705,7 @@ void gatejp() {
           "gatejp: the JoinerPath hand-over is no end: no caught-up line and K_NCU set, D's catch-up ended or not");
 }
 
-// gatejpnp (E-166 (v), P-52): gatejp's shape (J at 10, its journal base at 6; C at 14, heavier, forking at 2; D's tip
+// gatejpnp (E-166 (v), P-52): gatejp's shape (J at 10, its store base at 6; C at 14, heavier, forking at 2; D's tip
 // held at J; three copies of D's carriers parked at J's relay, run again 5 s later) with no live (tip, C) pair at C's
 // JoinerPath reply. Once J handles C's HELLO, C's tip is offered to the joiner and attempted; C answers the attempt's
 // top page with
@@ -11526,7 +11772,7 @@ JpnpOut gate_jp_np(int mode) {
     h.q.clear();
     ok = ok && h[jw].tree().best().pos == 10 && !h[jw].caught_up() && h[c.node].tree().best().pos == 14
          && h[e.node].tree().best().pos == 3 && copies.size() == 10 && top.size() == (mode == 0 ? 3u : 2u);
-    {  // the journal base at 6: above tip - J
+    {  // the store base (StoreHead::base_pos, set by hand) at 6: above tip - J
         pb::StoreHead hd = *pb::decode_phead(kvw.data[pb::store_keys::phead(0)]);
         hd.base_pos = 6;
         kvw.data[pb::store_keys::phead(0)] = pb::encode_phead(hd);
@@ -12605,10 +12851,10 @@ void basedrop() {
 }
 
 // seedprune (the seed need not stay held: the fold carries its state from the request's send): A (journal depth 20,
-// body_keep 5) and B share 1,200 positions (the fork); cut, A mines a of its own, B b. A asks B from A's position 10 with
+// body_keep 5) and B share 3,700 positions (the fork); cut, A mines a of its own, B b. A asks B from A's position 10 with
 // max 50; A prunes (its tree's root above the seed) before the first reply or between pages 1 and 2; the decision:
-//   win deep (a 21, b 29; pruned before the first reply): JoinerPath, fork point 1,200;
-//   win      (a 20, b 28; pruned between pages): FetchBodies, fork point 1,200;
+//   win deep (a 21, b 29; pruned before the first reply): JoinerPath, fork point 3,700;
+//   win      (a 20, b 28; pruned between pages): FetchBodies, fork point 3,700;
 //   loss     (a 24, b 20; pruned between pages): Keep at the reply carrying `stop`.
 void seedprune() {
     struct Case {
@@ -12625,9 +12871,9 @@ void seedprune() {
         s.a = h.nodes.size();
         h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(s.a), nullptr));
         s.b = h.add(table0(net), true);
-        for (std::uint32_t i = 0; i < 1200; ++i) {
+        for (std::uint32_t i = 0; i < 3700; ++i) {
             if (i % 12 == 0) h.tick_monero(1);
-            h.mine(s.a, i % 5, 20000 + i);
+            h.mine(s.a, i % 5, 120000 + i);
         }
         s.fork = h[s.a].tree().best().id;
         s.fork_pos = h[s.a].tree().best().pos;
@@ -12647,7 +12893,7 @@ void seedprune() {
         if (cs.before) (void)h[s.a].prune(h.now);
         std::vector<HK> kinds;
         pb::PathbNode::HeadersOutcome o;
-        for (int p = 0; p < 40; ++p) {
+        for (int p = 0; p < 120; ++p) {
             o = serve_page(h, s);
             kinds.push_back(o.kind);
             if (!cs.before && p == 0) (void)h[s.a].prune(h.now);
@@ -12993,12 +13239,12 @@ void deepband() {
 // deeppruned (S1.5, E-38; a pruned full node offers no HELLO tip; its catch-up's reply with no header from its root
 // offers the peer's tip as a root-evidence pair): deepband's shape at a pruned C. A and C (journal depth 20, body_keep 5)
 // share S positions (F = S); C, cut off, mines d of its own, A d + 8 (heavier) or d - 4 (lighter: C's headers and
-// carriers do not reach A); C prunes (its tree's root above 0), then reconnects; its join worker is stepped every
-// second for 60 s.
+// carriers do not reach A), both on the same Monero heights; C prunes (its tree's root above 0), then reconnects; its
+// join worker is stepped every second for 60 s.
 //   base - 1 (d 21): one attempt, Completed, a joiner switch;
 //   base (d 20), base + 1 (d 19): a journal switch in phase 1; 0 attempts;
 //   lighter, root <= F < base (d 24, A d - 4): Keep at `stop`; 0 attempts;
-//   F < root (d 1,200): one attempt, Completed, a joiner switch.
+//   F < root (d 3,600): one attempt, Completed, a joiner switch.
 struct DeepPruned {
     bool setup = false, healed = false, kept = false;
     bool catchup_open = true, stop_indexed = false;  // the catch-up toward A; A's tip header indexed (the comparison read it)
@@ -13010,7 +13256,7 @@ DeepPruned deep_pruned(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_
     const KatNet net;
     Harness h(net);
     FakeWire w;
-    w.compressed_clock = true;  // A's chain of up to 1,175 shared carriers at a held clock (1,204 frames on one link in one simulated second)
+    w.compressed_clock = true;  // A's chain of up to 3,600 shared carriers at a held clock (3,629 frames on one link in one simulated second)
     DeepPruned o;
     KatRelay a = kat_relay(h, w, table0(net), true, false);
     std::map<std::size_t, std::vector<std::string>> lines;
@@ -13032,13 +13278,10 @@ DeepPruned deep_pruned(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_
     o.f = h[a.node].tree().best().pos;
     w.links[1]->disconnect(w.id(1, 0));
     w.run();
-    for (std::uint64_t i = 0; i < d_c && ok; ++i) {
+    for (std::uint64_t i = 0; i < std::max(d_c, d_a) && ok; ++i) {  // both partitions on the same Monero heights
         if (i % 12 == 0) h.tick_monero();
-        ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
-    }
-    for (std::uint64_t i = 0; i < d_a && ok; ++i) {
-        if (i % 12 == 0) h.tick_monero();
-        ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+        if (i < d_c) ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
+        if (ok && i < d_a) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
     }
     (void)h[c.node].prune(h.now);
     o.root = h[c.node].tree().genesis().pos;
@@ -13089,8 +13332,8 @@ void deeppruned() {
         const char* name;
         std::uint64_t shared, d_c, d_a;
     };
-    for (const Case cs : {Case{"base - 1", 1175, 21, 29}, Case{"base", 1175, 20, 28}, Case{"base + 1", 1175, 19, 27},
-                          Case{"lighter", 1175, 24, 20}, Case{"F < root", 40, 1200, 1208}}) {
+    for (const Case cs : {Case{"base - 1", 3600, 21, 29}, Case{"base", 3600, 20, 28}, Case{"base + 1", 3600, 19, 27},
+                          Case{"lighter", 3600, 24, 20}, Case{"F < root", 40, 3600, 3608}}) {
         const DeepPruned o = deep_pruned(cs.shared, cs.d_c, cs.d_a, std::string(cs.name) == "lighter");
         const std::string tag = std::string("deeppruned ") + cs.name;
         const std::string n0 = cs.name;
@@ -13116,8 +13359,9 @@ void deeppruned() {
     }
 }
 
-// A pruned store not caught up: A and D share `shared` positions; D, cut off, mines `d_c` of its own, A `d_a`; a store
-// not caught up (journal depth 20, body_keep 5) walks D's chain and prunes; it restarts from its store as C2 (wire 2).
+// A pruned store not caught up: A and D share `shared` positions; D, cut off, mines `d_c` of its own, A `d_a` (both on
+// the same Monero heights); a store not caught up (journal depth 20, body_keep 5) walks D's chain and prunes; it
+// restarts from its store as C2 (wire 2).
 // `hide_pos` (C2's view): the P_r of A's carrier at that position hidden (0: none).
 struct PrunedRestart {
     KatNet net;
@@ -13145,13 +13389,10 @@ struct PrunedRestart {
         ok = ok && h[d.node].tree().best().id == h[a.node].tree().best().id;
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
-        for (std::uint64_t i = 0; i < d_c && ok; ++i) {
+        for (std::uint64_t i = 0; i < std::max(d_c, d_a) && ok; ++i) {
             if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, d.node, static_cast<std::size_t>(i % 5), nonce++);
-        }
-        for (std::uint64_t i = 0; i < d_a && ok; ++i) {
-            if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (i < d_c) ok = mine_on(h, w, d.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (ok && i < d_a) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
         }
         a_tip = h[a.node].tree().best().id;
         pb::PathbNodeConfig cfg = h.config(table0(net), false, 20);
@@ -13193,11 +13434,11 @@ struct PrunedRestart {
 };
 
 // rootevid (a pruned full node's reply with no header from its root; a store not caught up): A and D share 40; D mines
-// 1,200 of its own, A 1,208; C2 walked D's chain, pruned (its root above the fork 40). C2 meets A: its catch-up's request from its
+// 3,600 of its own, A 3,608; C2 walked D's chain, pruned (its root above the fork 40). C2 meets A: its catch-up's request from its
 // lowest held position gets no header: the root-evidence line (that position), A's tip a root-evidence pair, the
 // hand-over recorded (no caught-up line at the reply); the attempt Completed, adopted; then the caught-up line.
 void rootevid() {
-    PrunedRestart r(40, 1200, 1208, 0, false);  // 40 shared: the production meter
+    PrunedRestart r(40, 3600, 3608, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -13241,11 +13482,11 @@ void rootevid() {
           "rootevid: one attempt, Completed, adopted; then the caught-up line");
 }
 
-// fd1mark (a deferred catch-up step's offer at a pruned full node): A and D share 1,200; D mines 20 of its own, A 28;
-// C2 walked D's chain, pruned, the P_r of A's position 1,205 hidden at C2. C2's catch-up toward A defers on it past its
+// fd1mark (a deferred catch-up step's offer at a pruned full node): A and D share 3,600; D mines 20 of its own, A 28;
+// C2 walked D's chain, pruned, the P_r of A's position 3,605 hidden at C2. C2's catch-up toward A defers on it past its
 // context's time: A's tip offered to the joiner as a root-evidence pair.
 void fd1mark() {
-    PrunedRestart r(1200, 20, 28, 1205, true);  // 1,200 shared at a held clock (1,200 frames on one link in one simulated second)
+    PrunedRestart r(3600, 20, 28, 3605, true);  // 3,600 shared at a held clock (3,600 frames on one link in one simulated second)
     r.w.connect(0, 2);
     r.w.run();
     const std::uint64_t pa = r.w.id(2, 0);
@@ -14263,8 +14504,9 @@ void adoptdefer() {
 //                 attempt Completed, adopted. J's catch-up toward C restarts: page 1, its continuation answered with no
 //                 header (paused, no catch-up deferral left); the next FC_GETHEADERS to C: from page 1's last header,
 //                 P-53 after that page's send.
-//   seed pruned : C (journal depth 20, body_keep 5) and A share 40; C mines 1,200 of its own, A 1,208; the P_r of A's 41st
-//                 (page 3 of C's comparison from its root) hidden at C. The comparison pauses on it; 15 s later C prunes
+//   seed pruned : C (journal depth 20, body_keep 5) and A share 40; C mines 3,600 of its own, A 3,608 (both on the same
+//                 Monero heights); the P_r of A's 41st (page 3 of C's comparison from its root) hidden at C. The
+//                 comparison pauses on it; 15 s later C prunes
 //                 (the seed, its root, no longer held) and the P_r is shown: the deferral's re-ask is dropped (its seed
 //                 not held); the resume at the next tick, from the paused page's `from`; the comparison runs to its
 //                 decision (JoinerPath at 40).
@@ -14412,13 +14654,10 @@ void adoptresume() {
         }
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
-        for (int i = 0; i < 1200 && ok; ++i) {
+        for (int i = 0; i < 3608 && ok; ++i) {  // both partitions on the same Monero heights
             if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
-        }
-        for (int i = 0; i < 1208 && ok; ++i) {
-            if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (i < 3600) ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (ok) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
         }
         const std::optional<pb::Hash32> a41 = h[a.node].store().best_at(41);
         const pb::Hash32 pr = a41 ? h[a.node].bodies().get(*a41)->own.blob.prev_id : pb::Hash32{};
@@ -14486,7 +14725,7 @@ void adoptresume() {
 }
 
 // e185mark (an empty reply to a request from position 0 at a node that pruned meanwhile): A and C (journal depth 20,
-// body_keep 5) share 1,175 (F); C, cut off, mines 24 of its own, A 20 (lighter; C's headers and carriers do not reach
+// body_keep 5) share 3,600 (F); C, cut off, mines 24 of its own, A 20 (lighter; C's headers and carriers do not reach
 // A). C reconnects unpruned; A's replies to C's catch-up carry no header (the locator walks to position 0); C prunes (its
 // first prune) before the reply to its request from position 0 arrives: A's tip a root-evidence pair; its attempt
 // checks the branch's work from F from C's records (its root <= F < its base): A lighter, OutOfScope, no token; C's
@@ -14495,7 +14734,7 @@ void e185mark() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
-    w.compressed_clock = true;  // A's chain of 1,175 carriers at a held clock (1,175 frames on one link in one simulated second)
+    w.compressed_clock = true;  // A's chain of 3,600 carriers at a held clock (3,600 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);  // wire 0
     KatRelay c = kat_relay(h, w, table0(net), true, false, [](pb::PathbRelayOptions& r) { r.join_min_peers = 1; },
                            [](pb::PathbNodeConfig& cf) {
@@ -14508,7 +14747,7 @@ void e185mark() {
     w.run();
     bool ok = true;
     std::uint32_t nonce = 70000;
-    for (std::uint64_t i = 0; i < 1175 && ok; ++i) {
+    for (std::uint64_t i = 0; i < 3600 && ok; ++i) {
         if (i % 12 == 0) h.tick_monero();
         ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
     }
@@ -14606,7 +14845,7 @@ void e185mark() {
 // rootevidneg (the offer at a pruned full node's root reply leaves no live pair): rootevid's shape, A excluded at C2's
 // joiner before C2 meets A: no root-evidence line; the catch-up ends by its reply (the caught-up line); no attempt.
 void rootevidneg() {
-    PrunedRestart r(40, 1200, 1208, 0, false);  // 40 shared: the production meter
+    PrunedRestart r(40, 3600, 3608, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -20572,6 +20811,7 @@ int main(int argc, char** argv) {
                                 {"prune_side", prune_side, 0, "prune_chain"},
                                 {"sideprune", sideprune, 5, "prune_chain"},
                                 {"prune_hold", prune_hold, 4, "prune_chain"},
+                                {"ebrestart", ebrestart, 40, "prune_chain"},
                                 {"below", below, 111},
                                 {"jobslot", jobslot, 1},
                                 {"minerwithdraw", minerwithdraw, 0},
