@@ -889,11 +889,92 @@ int main() {
 
         // Direct unit checks on the counter.
         expect("script_sigops: 3× CHECKSIG == 3",
-               bip110::coin::sigops::script_sigops({0xac, 0xac, 0xac}, false) == 3);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0xac, 0xac, 0xac}, false) == 3);
         expect("script_sigops: bare CHECKMULTISIG inaccurate == 20",
-               bip110::coin::sigops::script_sigops({0xae}, false) == 20);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0xae}, false) == 20);
         expect("script_sigops: OP_2 CHECKMULTISIG accurate == 2",
-               bip110::coin::sigops::script_sigops({0x52, 0xae}, true) == 2);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0x52, 0xae}, true) == 2);
+
+        // P2SH sigops (Core CScript::GetSigOpCount(scriptSig)): the redeem
+        // script is the LAST item a push-only scriptSig pushes; OP_0..OP_16
+        // are pushes; any other opcode makes it count 0.
+        using Bytes = std::vector<unsigned char>;
+        auto push = [](const Bytes& d) {
+            Bytes s;
+            if (d.size() < 0x4c) s.push_back(static_cast<unsigned char>(d.size()));
+            else { s.push_back(0x4c); s.push_back(static_cast<unsigned char>(d.size())); }
+            s.insert(s.end(), d.begin(), d.end());
+            return s;
+        };
+        const Bytes p2sh_spk = [] {
+            Bytes s = {0xa9, 0x14};
+            s.insert(s.end(), 20, 0x11);
+            s.push_back(0x87);
+            return s;
+        }();
+        auto spend = [](const Bytes& script_sig, std::vector<Bytes> witness = {}) {
+            MutableTransaction tx = mk_tx(h_of(0xD0), 0, 1000);
+            tx.vin[0].scriptSig = OPScript(script_sig.data(), script_sig.data() + script_sig.size());
+            tx.vin[0].scriptWitness.stack = std::move(witness);
+            return tx;   // one output with an empty script: no legacy sigops
+        };
+        auto cost_of = [&](const MutableTransaction& tx, const Bytes& spk) {
+            return bip110::coin::sigops::tx_sigop_cost(
+                tx, [spk](const uint256&, uint32_t) -> std::optional<Bytes> { return spk; });
+        };
+        const Bytes redeem20(20, 0xac);                               // 20 x CHECKSIG
+        Bytes op1_redeem = {0x51};
+        { const Bytes p = push(redeem20); op1_redeem.insert(op1_redeem.end(), p.begin(), p.end()); }
+        Bytes redeem_op1 = push(redeem20);
+        redeem_op1.push_back(0x51);
+        Bytes nonpush = {0x76};
+        { const Bytes p = push(redeem20); nonpush.insert(nonpush.end(), p.begin(), p.end()); }
+        expect("P2SH: OP_1 <redeem 20 x CHECKSIG> counts the redeem script (80)",
+               cost_of(spend(op1_redeem), p2sh_spk) == std::optional<uint32_t>(80));
+        expect("P2SH: <redeem> OP_1 counts 0 (the last item is OP_1's, empty)",
+               cost_of(spend(redeem_op1), p2sh_spk) == std::optional<uint32_t>(0));
+        expect("P2SH: a scriptSig with a non-push opcode counts 0 (its legacy OP_DUP neither)",
+               cost_of(spend(nonpush), p2sh_spk) == std::optional<uint32_t>(0));
+        {
+            Bytes wsh = {0x00, 0x20};
+            wsh.insert(wsh.end(), 32, 0x22);
+            const Bytes ws = {0xac, 0xac, 0xac};
+            expect("P2SH-P2WSH: the witness script's sigops count unscaled (3)",
+                   cost_of(spend(push(wsh), {Bytes(72, 0x30), ws}), p2sh_spk) == std::optional<uint32_t>(3));
+        }
+        {
+            // Three candidates, each spending a P2SH coin with OP_1 <OP_0 OP_IF
+            // 99 x CHECKMULTISIG OP_ENDIF>: 1,980 sigops x 4 = 7,920 each. The
+            // budget (16,000 - 100) holds two; the third waits.
+            Bytes heavy = {0x00, 0x63};
+            heavy.insert(heavy.end(), 99, 0xae);
+            heavy.push_back(0x68);
+            Bytes sig = {0x51};
+            { const Bytes p = push(heavy); sig.insert(sig.end(), p.begin(), p.end()); }
+            std::vector<MempoolEntry> ph;
+            std::set<uint256> pt;
+            for (unsigned k = 0; k < 3; ++k) {
+                MempoolEntry e;
+                e.tx = mk_tx(h_of(0xD8 + k), 0, 1000);
+                e.tx.vin[0].scriptSig = OPScript(sig.data(), sig.data() + sig.size());
+                e.txid = h_of(0xE8 + k);
+                e.fee = 5000 - k;
+                e.weight = 800;
+                e.fee_known = true;
+                e.base_size = 200;
+                ph.push_back(e);
+                pt.insert(e.txid);
+            }
+            ConfirmedInputView v;
+            v.is_confirmed_mature = [](const uint256&, uint32_t) { return true; };
+            v.script_of = [p2sh_spk](const uint256&, uint32_t) -> std::optional<Bytes> { return p2sh_spk; };
+            const AssemblyResult rh = assemble_block_txs(ph, pt, cap, v);
+            std::printf("  [info] P2SH OP_1 template: %zu selected, sigop cost %u\n", rh.txs.size(),
+                        static_cast<unsigned>(rh.total_sigop_cost));
+            expect("P2SH OP_1 spends: two fit the sigop budget, the third does not",
+                   rh.txs.size() == 2 && rh.total_sigop_cost == 2 * 7920
+                   && index_of(rh.txs, h_of(0xEA)) == SIZE_MAX);
+        }
     }
 
     // ── (14) GAP6 unpriceable naming ─────────────────────────────────────────
