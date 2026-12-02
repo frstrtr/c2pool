@@ -532,6 +532,9 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
 # coinbase-only.
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
