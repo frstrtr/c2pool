@@ -1183,25 +1183,25 @@ EdgeBodies edge_bodies(const KatNode& n, std::uint64_t fpos, std::uint64_t nonce
     bool ok = pay_l(rbad, e.tid, e.h_r);
     e.c1 = carrier_on(b, e.pid, h1, {e.rr}, 7, nonce + 3);
     e.c_own = carrier_on(b, e.pid, h1, {e.rr}, 8, nonce + 4);
-    ok = ok && pay_l(e.c_own.own, e.pid, h1);
+    ok = pay_l(e.c_own.own, e.pid, h1) && ok;
     e.c_rcv = carrier_on(b, e.pid, h1, {rbad}, 9, nonce + 5);
     if (fpos > 0) {
         const pb::Hash32 q = *n.store.best_at(fpos - 1);
         e.c_deep = carrier_on(b, q, n.node(q).h + 1, {}, 19, nonce + 15);
     }
-    ok = ok && admit_place(b, e.c1, pb::CarrierRole::Closure).placed;
+    ok = admit_place(b, e.c1, pb::CarrierRole::Closure).placed && ok;
     e.c1id = pb::receipt_id(e.c1.own);
     const std::uint64_t hc1 = b.node(e.c1id).h, h2 = hc1 + 1;
     const auto [t3, h3] = deepest_tip(n, fpos + 1, b.node(e.c1id).H, fpos);
     const pb::ReceiptBodyV3 r2 = body_on(b, e.c1id, hc1, 10, nonce + 6);
     const pb::ReceiptBodyV3 r3 = body_on(b, t3, h3, 11, nonce + 7);
     pb::ReceiptBodyV3 r2bad = body_on(b, e.c1id, hc1, 12, nonce + 8);
-    ok = ok && pay_l(r2bad, e.c1id, hc1);
+    ok = pay_l(r2bad, e.c1id, hc1) && ok;
     const pb::ReceiptBodyV3 r2root = body_on(b, e.c1id, hc1, 13, nonce + 9, {}, flip_mmr);
     e.c2_ok = carrier_on(b, e.c1id, h2, {r2, r3}, 14, nonce + 10);
     e.c2_root = carrier_on(b, e.c1id, h2, {r2, r3}, 15, nonce + 11, {}, flip_mmr);
     e.c2_cb = carrier_on(b, e.c1id, h2, {r2, r3}, 16, nonce + 12);
-    ok = ok && pay_l(e.c2_cb.own, e.c1id, h2);
+    ok = pay_l(e.c2_cb.own, e.c1id, h2) && ok;
     e.c2_rcv = carrier_on(b, e.c1id, h2, {r2bad, r3}, 17, nonce + 13);
     e.c2_rroot = carrier_on(b, e.c1id, h2, {r2root, r3}, 18, nonce + 14);
     e.ok = ok;
@@ -1268,7 +1268,8 @@ void edges_at(const MemoryKv& kv, KatNode& twin, std::uint64_t J, std::uint64_t 
         }
         KatNode tw(twin), rs(*r.n);
         std::string d;
-        check(placed_as_twin(tw, rs, e.c1, fpos, d),
+        const bool c1_ok = placed_as_twin(tw, rs, e.c1, fpos, d);
+        check(c1_ok,
               tag + "c1 (carrying r) on P: placed as at the twin (" + d + "), mmr_root at c1 (one bin sealed there), no "
                     "pending bin, window(c1) the twin's");
         {
@@ -1293,7 +1294,8 @@ void edges_at(const MemoryKv& kv, KatNode& twin, std::uint64_t J, std::uint64_t 
                           && same_word(at, ar),
                   tag + "on c1: " + b.what + ": the twin's word (" + desc(at) + " / " + desc(ar) + ")");
         }
-        check(placed_as_twin(tw, rs, e.c2_ok, fpos, d),
+        const bool c2_placed = placed_as_twin(tw, rs, e.c2_ok, fpos, d);
+        check(c2_placed,
               tag + "c2_ok (carrying r2, r3) on c1: placed as at the twin (" + d + "), mmr_root at c2_ok, no pending bin, "
                     "window(c2_ok) the twin's");
         check(bytes_of(er.rr) == bytes_of(e.rr) && frame_of(er.c1) == frame_of(e.c1) && frame_of(er.c2_ok) == frame_of(e.c2_ok)
@@ -1362,10 +1364,10 @@ void old_branch_at(const MemoryKv& kv0, const KatNode& twin0, std::uint64_t J, s
         const pb::CarrierBodyV3 sc = carrier_on(tw, pid, tw.node(pid).h + 1, {rr}, 3, seed + 8 * fpos + 2);
         const Admitted a = admit_place(tw, sc, pb::CarrierRole::Closure);
         const pb::Hash32 sid = pb::receipt_id(sc.own);
-        ok = ok && a.placed && a.w.outcome == pb::WriteOutcome::SideBranch && pb::put_side(b, 0, tw.tree, tw.store, tw.bodies, sid);
+        ok = a.placed && a.w.outcome == pb::WriteOutcome::SideBranch && pb::put_side(b, 0, tw.tree, tw.store, tw.bodies, sid) && ok;
         sides.emplace_back(fpos, sid);
     }
-    ok = ok && pb::commit_lane_batch(kv, b);
+    ok = pb::commit_lane_batch(kv, b) && ok;
     Reloaded r = reload(net, kv, J);
     check(ok && r.n && r.r.state->side_loaded == 2 && r.n->store.base_pos() == R,
           tag0 + "two side carriers placed at the twin and written as K_PSIDE rows; the store reloads with both ("
@@ -1681,7 +1683,8 @@ void pending_no_adopt() {
     tw.pending = false;
     const pb::AdmitResult an = pb::admit_detail::window_defer(full.n->env(), tw, b, pb::RowId::R26, 1);
     check(an.missing == pb::Missing::MissingBucket && an.fetch == full.n->store.best_tip(),
-          "eb pending: a MissingBucket of a sealed bin's bucket on a full store: FC_GETBUCKETS as before");
+          "eb pending: a MissingBucket of a sealed bin's bucket on a full store: DEFER MissingBucket, FC_GETBUCKETS at the "
+          "best tip");
 }
 
 // ---------------------------------------------------------------------------

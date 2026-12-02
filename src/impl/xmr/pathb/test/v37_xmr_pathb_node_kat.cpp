@@ -340,9 +340,9 @@
 //                P-37 floor anchored at base_pos + 1; restarts after falls
 //                and with a larger J load or fault Phase1 at the root by
 //                H(L - J - J_0) against the anchor's; a restarted node mines
-//                as the never-restarted one; a store pruned at the root of
-//                the code before: Phase1 at its root until the floor passes
-//                it.
+//                as the never-restarted one; a store pruned at min(P-51,
+//                the first x with H(x) > H(L - J) - F - Fresh, view):
+//                Phase1 at its root until the floor passes it.
 //   ebedges      a node restarted from its pruned store and the never-
 //                restarted node: side branches forking at R - J_0 and R - 1
 //                (R = L - J), their carriers carrying receipts: on the fork
@@ -3313,10 +3313,9 @@ void prune_hold() {
 //             at the tree root; J 64 loads;
 //   mining    the restarted node mines 120 positions as the never-restarted node: the same lane digest after
 //             each, no alarm, entry_floor() unchanged;
-//   old root  a store pruned at the root the code before this change wrote (min(P-51, s_old(L), view), s_old the
-//             first x with H(x) > H(L - J) - F - Fresh): the restart at L faults Phase1 at its root (the joiner
-//             path); the same store extended to the first tip whose floor is above H(root) + Fresh loads, one
-//             position before it faults.
+//   span root a store pruned at min(P-51, s_span(L), view), s_span the first x with H(x) > H(L - J) - F - Fresh:
+//             the restart at L faults Phase1 at its root (the joiner path); the same store extended to the first tip
+//             whose floor is above H(root) + Fresh loads, one position before it faults.
 namespace ebn {
 
 const pb::LaneParams& P = pb::kRuledLaneParams;
@@ -3480,30 +3479,30 @@ void ebrestart() {
               "ebrestart mining: the restarted node mines 120 positions as the never-restarted node (the same lane digest "
               "after each), no alarm, entry_floor() unchanged");
     }
-    // a store pruned at the old root
+    // a store pruned at min(P-51, s_span, view)
     {
-        std::uint64_t s_old = 1;
-        const std::uint64_t floor_old = h_pos(L - J) - (P.open_bins + P.fresh_max);
-        while (h_pos(s_old) <= floor_old) ++s_old;
-        const std::uint64_t old_root = std::min(c.fs, s_old);
+        std::uint64_t s_span = 1;
+        const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
+        while (h_pos(s_span) <= floor_span) ++s_span;
+        const std::uint64_t span_root = std::min(c.fs, s_span);
         KatStoreNode sn2 = *c.sn;
         const std::uint64_t nrt = pb::join_n_rt(P);
         const std::optional<pb::LaneBatch> pb6 =
-                pb::prune_batch(0, sn2.head, sn2.n.tree, sn2.n.store, sn2.n.bodies, old_root + 1 > nrt ? old_root + 1 - nrt : 0, old_root);
-        check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart old root: the old root's prune batch commits");
+                pb::prune_batch(0, sn2.head, sn2.n.tree, sn2.n.store, sn2.n.bodies, span_root + 1 > nrt ? span_root + 1 - nrt : 0, span_root);
+        check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart span root: the prune batch at the span root commits");
         MemoryKv k0 = sn2.kv;
         const pb::LoadResult r0 = load_at(c.net, k0, J);
         std::uint64_t l_ok = L;
-        while (floor_at(l_ok, J) <= h_pos(old_root) + P.fresh_max) ++l_ok;
+        while (floor_at(l_ok, J) <= h_pos(span_root) + P.fresh_max) ++l_ok;
         store_chain(sn2, l_ok - 1 - L, 0x91, 1, 36);
         MemoryKv k1 = sn2.kv;
         const pb::LoadResult r1 = load_at(c.net, k1, J);
         store_chain(sn2, 1, 0x91, 1, 37);
         MemoryKv k2 = sn2.kv;
         const pb::LoadResult r2 = load_at(c.net, k2, J);
-        check(r0.fault == pb::StoreFault::Phase1 && r0.at == old_root && r1.fault == pb::StoreFault::Phase1
-                      && r1.at == old_root && r2.fault == pb::StoreFault::None && sn2.n.tree.best().pos == l_ok,
-              "ebrestart old root: a store pruned at the old root " + std::to_string(old_root) + ": the restart at L faults "
+        check(r0.fault == pb::StoreFault::Phase1 && r0.at == span_root && r1.fault == pb::StoreFault::Phase1
+                      && r1.at == span_root && r2.fault == pb::StoreFault::None && sn2.n.tree.best().pos == l_ok,
+              "ebrestart span root: a store pruned at min(P-51, s_span, view) = " + std::to_string(span_root) + ": the restart at L faults "
               "Phase1 at its root (the joiner path; " + fault_text(r0) + "); extended to " + std::to_string(l_ok - 1)
                       + ": Phase1 (" + fault_text(r1) + "); to " + std::to_string(l_ok) + ": loads (" + fault_text(r2) + ")");
     }
@@ -3562,23 +3561,23 @@ EdgeBodies edge_bodies(const KatNode& n, std::uint64_t fpos, std::uint64_t nonce
     bool ok = pay_l(rbad, e.tid, h_r);
     e.c1 = carrier_on(b, e.pid, h1, {rr}, 7, nonce + 3);
     e.c_own = carrier_on(b, e.pid, h1, {rr}, 8, nonce + 4);
-    ok = ok && pay_l(e.c_own.own, e.pid, h1);
+    ok = pay_l(e.c_own.own, e.pid, h1) && ok;
     e.c_rcv = carrier_on(b, e.pid, h1, {rbad}, 9, nonce + 5);
     const pb::Hash32 q = *n.store.best_at(fpos - 1);
     e.c_deep = carrier_on(b, q, n.node(q).h + 1, {}, 19, nonce + 15);
-    ok = ok && admit_place(b, e.c1, pb::CarrierRole::Closure).placed;
+    ok = admit_place(b, e.c1, pb::CarrierRole::Closure).placed && ok;
     e.c1id = pb::receipt_id(e.c1.own);
     const std::uint64_t hc1 = b.node(e.c1id).h, h2 = hc1 + 1;
     const auto [t3, h3] = deepest_tip(n, fpos + 1, b.node(e.c1id).H, fpos);
     const pb::ReceiptBodyV3 r2 = body_on(b, e.c1id, hc1, 10, nonce + 6);
     const pb::ReceiptBodyV3 r3 = body_on(b, t3, h3, 11, nonce + 7);
     pb::ReceiptBodyV3 r2bad = body_on(b, e.c1id, hc1, 12, nonce + 8);
-    ok = ok && pay_l(r2bad, e.c1id, hc1);
+    ok = pay_l(r2bad, e.c1id, hc1) && ok;
     const pb::ReceiptBodyV3 r2root = body_on(b, e.c1id, hc1, 13, nonce + 9, {}, flip_mmr);
     e.c2_ok = carrier_on(b, e.c1id, h2, {r2, r3}, 14, nonce + 10);
     e.c2_root = carrier_on(b, e.c1id, h2, {r2, r3}, 15, nonce + 11, {}, flip_mmr);
     e.c2_cb = carrier_on(b, e.c1id, h2, {r2, r3}, 16, nonce + 12);
-    ok = ok && pay_l(e.c2_cb.own, e.c1id, h2);
+    ok = pay_l(e.c2_cb.own, e.c1id, h2) && ok;
     e.c2_rcv = carrier_on(b, e.c1id, h2, {r2bad, r3}, 17, nonce + 13);
     e.c2_rroot = carrier_on(b, e.c1id, h2, {r2root, r3}, 18, nonce + 14);
     e.ok = ok;
@@ -3604,9 +3603,9 @@ void ebedges_at(Harness& h, std::size_t b, std::size_t t, const KatNode& twin, s
         const std::vector<std::uint8_t> fr = frame_of(cb);
         const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
         d = desc(at) + " / " + desc(ab);
+        if (at.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[t], 7, fr, at);
+        if (ab.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[b], 7, fr, ab);
         if (!(at.verdict == pb::AdmitVerdict::AdmitCarrier && same_word(at, ab))) return false;
-        TA::settle(h[t], 7, fr, at);
-        TA::settle(h[b], 7, fr, ab);
         const pb::Hash32 id = pb::receipt_id(cb.own);
         const pb::LaneView vt = h[t].store().view_at(id), vb = h[b].store().view_at(id), pv = h[b].store().view_at(cb.own.side.tip);
         return h[t].tree().find(id) != nullptr && h[b].tree().find(id) != nullptr && vt.ok() && vb.ok() && pv.ok()
@@ -3630,16 +3629,23 @@ void ebedges_at(Harness& h, std::size_t b, std::size_t t, const KatNode& twin, s
         check(e.ok && window_eq(e.pid) && window_eq(e.tid),
               tag + "window(P) and window(t): the never-restarted node's window_root and mmr_root");
         std::string d;
-        check(ban_both(e.c_own, pb::RowId::R10, true, d), tag + "on P: c_own (its coinbase pays window(L)): the same BAN (" + d + ")");
-        check(ban_both(e.c_rcv, pb::RowId::R26, false, d), tag + "on P: c_rcv (r' pays window(L)): the same BAN (" + d + ")");
-        check(place_both(e.c1, fpos, d) && window_eq(e.c1id),
-              tag + "c1 (carrying r) on P: placed at both (" + d + "), mmr_root at c1, no pending bin, window(c1) equal");
-        check(ban_both(e.c2_root, pb::RowId::R10, true, d), tag + "on c1: c2_root (own mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
-        check(ban_both(e.c2_cb, pb::RowId::R10, true, d), tag + "on c1: c2_cb (own coinbase pays window(L)): the same BAN (" + d + ")");
-        check(ban_both(e.c2_rcv, pb::RowId::R26, false, d), tag + "on c1: c2_rcv (r2' pays window(L)): the same BAN (" + d + ")");
-        check(ban_both(e.c2_rroot, pb::RowId::R27, false, d), tag + "on c1: c2_rroot (r2's mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
-        check(place_both(e.c2_ok, fpos, d), tag + "c2_ok (carrying r2, r3) on c1: placed at both (" + d + "), mmr_root at c2_ok, "
-                                                  "no pending bin, window(c2_ok) equal");
+        bool ok = ban_both(e.c_own, pb::RowId::R10, true, d);
+        check(ok, tag + "on P: c_own (its coinbase pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c_rcv, pb::RowId::R26, false, d);
+        check(ok, tag + "on P: c_rcv (r' pays window(L)): the same BAN (" + d + ")");
+        ok = place_both(e.c1, fpos, d) && window_eq(e.c1id);
+        check(ok, tag + "c1 (carrying r) on P: placed at both (" + d + "), mmr_root at c1, no pending bin, window(c1) equal");
+        ok = ban_both(e.c2_root, pb::RowId::R10, true, d);
+        check(ok, tag + "on c1: c2_root (own mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_cb, pb::RowId::R10, true, d);
+        check(ok, tag + "on c1: c2_cb (own coinbase pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_rcv, pb::RowId::R26, false, d);
+        check(ok, tag + "on c1: c2_rcv (r2' pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_rroot, pb::RowId::R27, false, d);
+        check(ok, tag + "on c1: c2_rroot (r2's mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
+        ok = place_both(e.c2_ok, fpos, d);
+        check(ok, tag + "c2_ok (carrying r2, r3) on c1: placed at both (" + d + "), mmr_root at c2_ok, no pending bin, "
+                        "window(c2_ok) equal");
         if (fpos == R - j0()) {
             const std::vector<std::uint8_t> fr = frame_of(e.c_deep);
             const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
@@ -3720,12 +3726,13 @@ void eboldbranch() {
         const pb::Hash32 pid = *tb.store.best_at(fpos);
         const pb::ReceiptBodyV3 rr = body_on(tb, pid, tb.node(pid).h, 4, 0xEF0000 + 8 * fpos + 1);
         const pb::CarrierBodyV3 sc = carrier_on(tb, pid, tb.node(pid).h + 1, {rr}, 3, 0xEF0000 + 8 * fpos + 2);
-        ok = ok && admit_place(tb, sc, pb::CarrierRole::Closure).placed;
+        const bool built = admit_place(tb, sc, pb::CarrierRole::Closure).placed;
         const pb::Hash32 sid = pb::receipt_id(sc.own);
         sframes.push_back(frame_of(sc));
         const pb::AdmitResult ar = TA::admit_closure(h[a], 7, sframes.back());
-        ok = ok && ar.verdict == pb::AdmitVerdict::AdmitCarrier
-             && TA::settle(h[a], 7, sframes.back(), ar).action == pb::NodeAction::SideBranch;
+        const bool settled = ar.verdict == pb::AdmitVerdict::AdmitCarrier
+                             && TA::settle(h[a], 7, sframes.back(), ar).action == pb::NodeAction::SideBranch;
+        ok = ok && built && settled;
         sides.emplace_back(fpos, sid);
     }
     const pb::PathbNode::PruneReport pr = h[a].prune(h.now);
@@ -3736,7 +3743,9 @@ void eboldbranch() {
     h.nodes.push_back(node_from(h, c.sn->n, J, t));
     for (const std::vector<std::uint8_t>& fr : sframes) {
         const pb::AdmitResult ar = TA::admit_closure(h[t], 7, fr);
-        ok = ok && ar.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(h[t], 7, fr, ar).action == pb::NodeAction::SideBranch;
+        const bool settled =
+                ar.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(h[t], 7, fr, ar).action == pb::NodeAction::SideBranch;
+        ok = ok && settled;
     }
     check(ok && pr.written && b != SIZE_MAX && h[b].store().base_pos() == R && !h[b].store().adopt_bound(),
           "eboldbranch: two side carriers settled at the node (SideBranch) and at the never-restarted node; the pruned "
