@@ -71,7 +71,10 @@
 //       bin of a store without an adopt bound: DEFER MissingEntries, no
 //       fetch; an unpruned joined store: loads, live-equal; root_pos() after
 //       a fall: max(store base, L - J); floors across restarts; J = 2 x J_0;
-//       a pool launched here: floor b0; restored() refusals.
+//       a pool launched here: floor b0; restored() refusals; a store from
+//       genesis through drop_records_below, a tip fall by switch_best and a
+//       switch below base_pos(): root_pos() = first_record_pos() <=
+//       base_pos() - J_0, base_pos() never lower.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -1802,6 +1805,76 @@ void young_pool() {
 }
 
 // ---------------------------------------------------------------------------
+// ratchet (J 64, a store from genesis: no adopt bound, never restarted). After every step: root_pos() =
+// first_record_pos() (the lowest held record), root_pos() = 0 or root_pos() <= base_pos() - J_0, base_pos() not below
+// any earlier base_pos(). Steps: 1,600 positions; drop_records_below(tip): root_pos() = tip - J - J_0 = 384; a side
+// branch of 3 carriers forking at tip - 10 and a side carrier forking at base_pos() - 1; switch_best to the 3-carrier
+// branch's tip (the tip falls 7 positions, base_pos() stays 1,536); drop_records_below(tip) after it (nothing moves);
+// switch_best to the carrier below base_pos(): Deep, nothing moves; switch_best back to the first tip; 200 positions
+// more; drop_records_below(tip): root_pos() = 584.
+void ratchet() {
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 1600, 0xA7, 1, 4001);
+    KatNode& n = sn.n;
+    pb::BinStore& s = n.store;
+    std::uint64_t base_hi = 0;
+    const auto step = [&](const std::string& what) {
+        const std::uint64_t base = s.base_pos();
+        std::printf("  eb ratchet %s: tip %llu, base_pos %llu, root_pos %llu, first_record_pos %llu\n", what.c_str(),
+                    (unsigned long long)s.tip_pos(), (unsigned long long)base, (unsigned long long)s.root_pos(),
+                    (unsigned long long)s.first_record_pos());
+        const bool ok = !s.adopt_bound() && s.root_pos() == s.first_record_pos()
+                        && (s.root_pos() == 0 || s.root_pos() + j0() <= base) && base >= base_hi;
+        check(ok, "eb ratchet " + what + ": root_pos() " + std::to_string(s.root_pos()) + " = first_record_pos() "
+                          + std::to_string(s.first_record_pos()) + ", <= base_pos() - J_0 (base_pos() "
+                          + std::to_string(base) + "), base_pos() not below " + std::to_string(base_hi));
+        base_hi = std::max(base_hi, base);
+    };
+    const std::uint64_t tip0 = s.tip_pos();
+    const pb::Hash32 tip0_id = s.best_tip();
+    step("1,600 positions");
+    (void)s.drop_records_below(tip0);
+    check(s.root_pos() == tip0 - 64 - j0(), "eb ratchet: drop_records_below(tip): root_pos() = tip - J - J_0 = "
+                                                    + std::to_string(s.root_pos()));
+    step("drop_records_below(tip)");
+    const std::uint64_t base0 = s.base_pos();
+    pb::Hash32 parent = *s.best_at(tip0 - 10);
+    bool sides = true;
+    for (std::uint64_t x = tip0 - 9; x <= tip0 - 7; ++x) {
+        const pb::CarrierBodyV3 c = scaffold_carrier(n, parent, h_pos(x), 0xA8, 900000 + x, 3, {});
+        sides = sides && place_direct(n, c).outcome == pb::WriteOutcome::SideBranch;
+        parent = pb::receipt_id(c.own);
+    }
+    const pb::Hash32 side_tip = parent;
+    const pb::CarrierBodyV3 cb = scaffold_carrier(n, *s.best_at(base0 - 1), h_pos(base0), 0xA9, 910000, 3, {});
+    sides = sides && place_direct(n, cb).outcome == pb::WriteOutcome::SideBranch;
+    check(sides, "eb ratchet: a side branch of 3 carriers forking at tip - 10, a side carrier forking at base_pos() - 1");
+    step("side branches placed");
+    const pb::SwitchVerdict v1 = s.switch_best(side_tip);
+    check(v1 == pb::SwitchVerdict::Switched && s.tip_pos() == tip0 - 7 && s.base_pos() == base0,
+          "eb ratchet: switch_best to the 3-carrier branch: the tip falls to " + std::to_string(s.tip_pos())
+                  + ", base_pos() " + std::to_string(s.base_pos()));
+    step("the tip fallen 7 positions");
+    (void)s.drop_records_below(s.tip_pos());
+    step("drop_records_below(tip) after the fall");
+    const pb::SwitchVerdict v2 = s.switch_best(pb::receipt_id(cb.own));
+    check(v2 == pb::SwitchVerdict::Deep && s.tip_pos() == tip0 - 7,
+          "eb ratchet: switch_best to the carrier forking below base_pos(): Deep, the tip stays");
+    step("a switch below base_pos()");
+    const pb::SwitchVerdict v3 = s.switch_best(tip0_id);
+    check(v3 == pb::SwitchVerdict::Switched && s.tip_pos() == tip0 && s.best_tip() == n.tree.best().id,
+          "eb ratchet: switch_best back to the first tip");
+    step("back at the first tip");
+    store_chain(sn, 200, 0xA7, 1, 4002);
+    step("200 positions more");
+    (void)s.drop_records_below(s.tip_pos());
+    check(s.root_pos() == tip0 + 200 - 64 - j0(), "eb ratchet: drop_records_below(tip): root_pos() = tip - J - J_0 = "
+                                                          + std::to_string(s.root_pos()));
+    step("drop_records_below(tip) at 1,800");
+}
+
+// ---------------------------------------------------------------------------
 // restored (restored()): a floor at or below the bin of every placement builds the store (entry_floor() the floor); a
 // placement below the floor, or a nonzero floor below b0, refuses.
 void restored_floor() {
@@ -1867,5 +1940,6 @@ int main(int argc, char** argv) {
     run("ebtwice", eb::restart_twice);
     run("ebj2j0", eb::journal_two_j0);
     run("ebyoung", eb::young_pool);
+    run("ebratchet", eb::ratchet);
     return finish("v37_xmr_pathb_store_kat");
 }

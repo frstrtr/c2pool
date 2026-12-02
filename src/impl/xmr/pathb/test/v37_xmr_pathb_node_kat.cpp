@@ -351,7 +351,11 @@
 //                view horizons;
 //   eboldbranch  side carriers on R - J_0 and R - 1 settled before the
 //                prune: in the restarted node's tree only; a carrier on them
-//                DEFERs there (parked, not placed, no verdict).
+//                DEFERs there (parked, not placed, no verdict);
+//   ebratchet    a node holding its chain from genesis: through the prune
+//                step, a side carrier and an extension, root_pos() =
+//                first_record_pos() <= base_pos() - J_0, base_pos() never
+//                lower.
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <arpa/inet.h>
@@ -3784,6 +3788,61 @@ void eboldbranch() {
                           "node DEFER (Frame: " + desc(af) + "; Closure: " + desc(ac) + "), parked, not placed");
         }
     }
+}
+
+// ebratchet (the prune chain, J 1,152, L 8,400; a node holding the chain from genesis: never restarted, no adopt
+// bound). After every step: root_pos() = first_record_pos(), root_pos() = 0 or root_pos() <= base_pos() - J_0,
+// base_pos() not below any earlier base_pos(). Steps: the prune step; a side carrier on tip - 5 (settled SideBranch, the
+// best tip stays); a carrier on the best tip (settled Placed); the prune step again.
+void ebratchet() {
+    using ebe::j0;
+    using TA = pb::PathbNodeTestAccess;
+    PruneChain& c = prune_chain();
+    Harness h(c.net);
+    h.nodes.push_back(node_from(h, c.sn->n, kPruneJ, 0));
+    pb::PathbNode& nd = h[0];
+    KatNode tb(c.sn->n);
+    std::uint64_t base_hi = 0;
+    const auto step = [&](const std::string& what) {
+        const pb::BinStore& s = nd.store();
+        const std::uint64_t base = s.base_pos();
+        std::printf("  ebratchet %s: tip %llu, base_pos %llu, root_pos %llu, first_record_pos %llu\n", what.c_str(),
+                    (unsigned long long)s.tip_pos(), (unsigned long long)base, (unsigned long long)s.root_pos(),
+                    (unsigned long long)s.first_record_pos());
+        const bool ok = !s.adopt_bound() && s.root_pos() == s.first_record_pos()
+                        && (s.root_pos() == 0 || s.root_pos() + j0() <= base) && base >= base_hi;
+        check(ok, "ebratchet " + what + ": root_pos() " + std::to_string(s.root_pos()) + " = first_record_pos() "
+                          + std::to_string(s.first_record_pos()) + ", <= base_pos() - J_0 (base_pos() "
+                          + std::to_string(base) + "), base_pos() not below " + std::to_string(base_hi));
+        base_hi = std::max(base_hi, base);
+    };
+    step("8,400 positions");
+    const pb::PathbNode::PruneReport p1 = nd.prune(h.now);
+    check(p1.floors_set && nd.store().first_record_pos() > 0,
+          "ebratchet: the prune step drops the records below " + std::to_string(nd.store().first_record_pos()));
+    step("pruned");
+    const std::uint64_t tip = nd.store().tip_pos();
+    const pb::Hash32 pid = *tb.store.best_at(tip - 5);
+    const pb::CarrierBodyV3 sc = carrier_on(tb, pid, tb.node(pid).h + 1, {}, 3, 0xEC0001);
+    const bool sb = admit_place(tb, sc, pb::CarrierRole::Closure).placed;
+    const std::vector<std::uint8_t> fs = frame_of(sc);
+    const pb::AdmitResult as = TA::admit_closure(nd, 7, fs);
+    const bool ss = as.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(nd, 7, fs, as).action == pb::NodeAction::SideBranch;
+    check(sb && ss && nd.store().tip_pos() == tip,
+          "ebratchet: a side carrier on tip - 5 settled SideBranch (" + desc(as) + "), the best tip stays");
+    step("a side carrier on tip - 5");
+    const pb::Hash32 bt = tb.tree.best().id;
+    const pb::CarrierBodyV3 ec = carrier_on(tb, bt, tb.node(bt).h + 1, {}, 4, 0xEC0002);
+    const bool ext_ok = admit_place(tb, ec, pb::CarrierRole::Closure).placed;
+    const std::vector<std::uint8_t> fe = frame_of(ec);
+    const pb::AdmitResult ae = TA::admit_closure(nd, 7, fe);
+    const bool es = ae.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(nd, 7, fe, ae).action == pb::NodeAction::Placed;
+    check(ext_ok && es && nd.store().tip_pos() == tip + 1,
+          "ebratchet: a carrier on the best tip settled Placed (" + desc(ae) + "), tip " + std::to_string(tip + 1));
+    step("a carrier on the best tip");
+    const pb::PathbNode::PruneReport p2 = nd.prune(h.now);
+    check(p2.floors_set, "ebratchet: the prune step again");
+    step("pruned again");
 }
 
 // ---------------------------------------------------------------------------
@@ -21118,6 +21177,7 @@ int main(int argc, char** argv) {
                                 {"ebrestart", ebrestart, 40, "prune_chain"},
                                 {"ebedges", ebedges, 25, "prune_chain"},
                                 {"eboldbranch", eboldbranch, 18, "prune_chain"},
+                                {"ebratchet", ebratchet, 12, "prune_chain"},
                                 {"below", below, 111},
                                 {"jobslot", jobslot, 1},
                                 {"minerwithdraw", minerwithdraw, 0},
