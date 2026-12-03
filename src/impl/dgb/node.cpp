@@ -820,6 +820,7 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     }
 
     // Send remember_tx for txs the peer needs
+    std::int64_t remembered_batch_size = 0;
     if (!needed_txs.empty())
     {
         std::vector<uint256> known_hashes;   // hashes in peer's remote set
@@ -851,6 +852,26 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
             LOG_WARNING << "[send_shares] " << missing << " referenced tx(s) not in "
                            "m_known_txs after the completeness gate — peer may drop "
                            "these shares (share/tx hash accounting mismatch?)";
+
+        // Send-side cap, p2pool-dgb-scrypt p2p.py:382-387 (sendShares): the
+        // batch charges the peer remembered_tx_size per tx, and a batch that
+        // takes the peer's remembered total past MAX_REMEMBERED_TXS_SIZE is not
+        // sent, nor are its shares.
+        for (const auto& th : known_hashes)
+            if (auto it = m_known_txs.find(th); it != m_known_txs.end())
+                remembered_batch_size += dgb::remembered_tx_size(it->second);
+        for (const auto& tx : full_txs)
+            remembered_batch_size += dgb::remembered_tx_size(tx);
+        if (!peer->reserve_remote_remembered(remembered_batch_size))
+        {
+            static int cap_log = 0;
+            if (cap_log++ % 20 == 0)
+                LOG_WARNING << "[send_shares] remember_tx batch of " << remembered_batch_size
+                            << " bytes exceeds the peer's remembered_txs cap ("
+                            << dgb::Peer::MAX_REMEMBERED_TXS_SIZE << "); not sending "
+                            << shares.size() << " share(s) to " << peer->addr().to_string();
+            return {};
+        }
 
         if (!known_hashes.empty() || !full_txs.empty())
         {
@@ -884,6 +905,7 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
         std::vector<uint256> forget_vec(needed_txs.begin(), needed_txs.end());
         auto ftx_msg = message_forget_tx::make_raw(forget_vec);
         peer->write(std::move(ftx_msg));
+        peer->release_remote_remembered(remembered_batch_size);   // p2pool-dgb-scrypt p2p.py:396
     }
 
     LOG_INFO << "[Pool] Sent " << shares.size() << " shares (+" << needed_txs.size()
