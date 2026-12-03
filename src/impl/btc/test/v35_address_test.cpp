@@ -685,14 +685,36 @@ TEST(BtcV35Job, TheJobPaysTheV35Outputs)
     EXPECT_EQ(outs, want);
 }
 
-TEST(BtcV35Job, PayoutWithoutAV35FormHoldsTheJob)
+// A V35 share whose outputs cannot be built (no V35 address form of the
+// payout, the sharechain busy, a short window) gets no job, never the PPLNS
+// map coinbase.
+TEST(BtcV35Job, V35OutputsThatCannotBeBuiltHoldTheJob)
 {
     JobRig r;
     r.ws->set_v35_outputs_fn([](const uint256&, const uint256&, uint64_t, const Script&)
                                  -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs> {
-        btc::stratum::BTCWorkSource::V35JobOutputs o;
-        o.unpayable = true;
-        return o;
+        throw std::invalid_argument("the payout address has no V35 share form");
+    });
+    uint256 prev;
+    prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
+    const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", ParseHex(vec("p2wpkh").script), {});
+    EXPECT_TRUE(cb.held);
+    EXPECT_FALSE(r.pplns_called);
+}
+
+// The share version turned V35 between the V35 outputs and the PPLNS map
+// (the map path set the V35 donation script): no job.
+TEST(BtcV35Job, MapPathThatFindsTheShareV35HoldsTheJob)
+{
+    JobRig r;
+    r.ws->set_v35_outputs_fn([](const uint256&, const uint256&, uint64_t, const Script&)
+                                 -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs> {
+        return std::nullopt;
+    });
+    auto* ws = r.ws.get();
+    r.ws->set_pplns_fn([ws](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+        ws->set_donation_script(donation_v35());
+        return std::map<std::vector<unsigned char>, double>{};
     });
     uint256 prev;
     prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");

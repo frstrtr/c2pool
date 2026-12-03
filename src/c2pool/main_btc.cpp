@@ -2177,7 +2177,13 @@ int main(int argc, char* argv[])
         {
             if (!p2p_node_raw) return std::nullopt;
             auto guard = p2p_node_raw->read_tracker();
-            if (!guard) return std::nullopt;
+            if (!guard) {
+                // The version last minted decides: a V35 job waits for the
+                // sharechain (the job is held), a V36 one takes the map path.
+                if (auto_ratchet->mint_version_peek() < 36)
+                    throw std::runtime_error("the sharechain is busy");
+                return std::nullopt;
+            }
             auto [share_version, desired_ver] =
                 auto_ratchet->get_share_version(*guard, prev_share_hash);
             if (share_version >= 36) return std::nullopt;
@@ -2186,10 +2192,8 @@ int main(int argc, char* argv[])
             ws->set_donation_script(out.donation_script);
             const std::string addr = btc::v35_share_address_for_script(
                 payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
-            if (addr.empty()) {
-                out.unpayable = true;
-                return out;
-            }
+            if (addr.empty())
+                throw std::invalid_argument("the payout address has no V35 share form");
             auto v35 = btc::compute_v35_payouts(*guard, prev_share_hash, block_target, subsidy,
                                                 btc::v35_weight_key(addr));
             out.payouts = std::move(v35.payouts);

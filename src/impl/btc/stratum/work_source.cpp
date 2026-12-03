@@ -31,11 +31,13 @@
 #include <core/pack.hpp>                     // PackStream (frozen merged coinbase serialization)
 
 #include <core/address_utils.hpp>               // address_to_script (for share write path)
+#include <core/donation.hpp>                    // DONATION_SCRIPT (a V35 job's donation)
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/target_utils.hpp>                // chain::target_to_difficulty
 #include <btclibs/util/strencodings.h>          // HexStr, ParseHex
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -691,14 +693,11 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         try {
             v35_out = v35_outputs_fn(prev_share_hash, block_target, coinbasevalue, eff_script);
         } catch (const std::exception& e) {
-            LOG_WARNING << "[BTC-STRATUM] v35_outputs_fn threw: " << e.what()
-                        << " — falling back to the PPLNS map coinbase";
-            v35_out.reset();
-        }
-        if (v35_out && v35_out->unpayable) {
+            // A V35 share whose outputs cannot be built gets no job: any other
+            // coinbase is not the one the verifier rebuilds for it.
             core::stratum::CoinbaseResult held;
             held.held = true;
-            held.held_reason = "payout address has no V35 share form";
+            held.held_reason = std::string("no V35 payouts: ") + e.what();
             return held;
         }
         if (v35_out)
@@ -716,6 +715,23 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
             LOG_WARNING << "[BTC-STRATUM] pplns_fn threw: " << e.what()
                         << " — falling back to single-output coinbase";
             payouts.clear();
+        }
+        // The PPLNS map path found the share V35 (its donation script is the
+        // V35 one): the share version changed after the V35 outputs were
+        // asked for. A share minted on this job would not verify: no job.
+        if (v35_outputs_fn && !eff_script.empty()) {
+            std::vector<unsigned char> now_donation;
+            {
+                std::lock_guard<std::mutex> lk(callback_mutex_);
+                now_donation = donation_script_;
+            }
+            if (std::equal(now_donation.begin(), now_donation.end(),
+                           core::donation::DONATION_SCRIPT.begin(), core::donation::DONATION_SCRIPT.end())) {
+                core::stratum::CoinbaseResult held;
+                held.held = true;
+                held.held_reason = "the share version changed while the job was built";
+                return held;
+            }
         }
     }
 

@@ -142,15 +142,16 @@ public:
 
     /// The outputs of a V35 share this job authors, as the verifier rebuilds
     /// them (btc::compute_v35_payouts: address-string keys, the donation
-    /// last). `unpayable`: the payout script has no V35 address form, so no
-    /// V35 share can carry it and the job is held.
+    /// last).
     struct V35JobOutputs {
         std::vector<std::pair<std::vector<unsigned char>, uint64_t>> payouts;
         uint64_t donation_amount{0};
         std::vector<unsigned char> donation_script;
-        bool unpayable{false};
     };
     /// nullopt when the authored share is not V35 (the PPLNS map path runs).
+    /// Throws when it is V35 and its outputs cannot be built (no V35 address
+    /// form of the payout, the sharechain busy, a short window): the job is
+    /// held, as is a job whose PPLNS map path finds the share V35.
     using V35OutputsFn = std::function<std::optional<V35JobOutputs>(
         const uint256& prev_share_hash,
         const uint256& block_target,
