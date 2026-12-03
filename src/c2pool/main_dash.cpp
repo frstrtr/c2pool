@@ -6296,7 +6296,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // captures cannot outlive their targets.
             web_server->get_mining_interface()->set_node_topology_fn(
                 [ws = work_source, hc = header_chain.get(),
-                 cp = coin_p2p.get(), testnet]() -> nlohmann::json {
+                 cp = coin_p2p.get(), flc = fold_live_ctl, testnet]() -> nlohmann::json {
                     nlohmann::json c = nlohmann::json::object();
                     c["coin"]     = "DASH";
                     c["primary"]  = true;
@@ -6366,6 +6366,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // the one surface that reports serve-path saturation depend
                     // on the serve path. This call takes no lock at all.
                     c["serve_staleness"] = ws->serve_staleness_json();
+                    // --embedded-fold-live only: why the live fold is not at
+                    // the tip, if it is not (gate drops = bodies off the served
+                    // chain; refusals = gaps / prev mismatches).
+                    if (flc) {
+                        const auto fs = flc->stats();
+                        c["fold_live"] = {{"best_height", fs.best_height},
+                                          {"gate_drops", fs.gate_drops},
+                                          {"last_drop_height", fs.last_drop_height},
+                                          {"refusals", fs.refusals},
+                                          {"last_refusal", fs.last_refusal},
+                                          {"stranded", fs.stranded}};
+                    }
                     return nlohmann::json{
                         {"node_symbol", "DASH"},
                         {"auto_detected", false},
@@ -8388,7 +8400,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         // ── PR-C1 (embedded-fold-live) LIVE tip-tracking wiring ──────────────
         // Armed only when --embedded-fold-live opened + VERIFIED a store above.
-        // (A) ADVANCE half (dashd ConnectBlock): every connected block folds
+        // (A) ADVANCE half (dashd ConnectBlock): each served-chain block folds
         //     forward, keeping fold_height tracking the serve tip. Same
         //     block_connected feed as the UTXO/MN legs; a gap simply leaves the
         //     fold behind tip (the guard then withholds). (B) the mempool
@@ -8408,7 +8420,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             coin_feed_subs.push_back(
                 coin_state.block_connected.subscribe(
                     [ctl](const dash::interfaces::BlockConnected& bc) {
-                        ctl->on_block_connected(bc.block, bc.height);
+                        if (ctl->on_block_connected(bc.block, bc.height)) return;
+                        // A body not folded: a side-branch body (gate drop) or
+                        // one the fold refused (a gap, a prev mismatch). The
+                        // fold stays behind tip and the mempool withholds; say
+                        // why, at most once a minute.
+                        static std::chrono::steady_clock::time_point last_log{};
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_log < std::chrono::seconds(60)) return;
+                        last_log = now;
+                        const auto s = ctl->stats();
+                        LOG_INFO << "[FOLD-LIVE] h=" << bc.height << " not folded: fold at h="
+                                 << s.best_height << ", gate drops " << s.gate_drops
+                                 << " (last h=" << s.last_drop_height << "), refusals "
+                                 << s.refusals << " (last: "
+                                 << (s.last_refusal.empty() ? std::string("none") : s.last_refusal)
+                                 << "); fees from the fold withheld until it is at the tip";
                     }));
             node_coin_state.set_fold_coin_lookup(
                 [ctl, hc, hash_at](const ::core::coin::Outpoint& op,
@@ -9146,13 +9173,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             if (auto e = hc->get_header_by_height(q)) return e->hash;
                             return std::nullopt;
                         });
+                    const auto fs = fold_live_ctl->stats();
                     LOG_INFO << "[FOLD-LIVE] reorg to h=" << new_height
                              << (ok ? " -> fold rolled back to the fork point"
                                       " (tip-tracking preserved)"
                                     : " -> fold could not roll back within the"
                                       " retained window; withholding (fee-unknown)"
                                       " until a fresh contiguous fold re-establishes"
-                                      " chain identity");
+                                      " chain identity")
+                             << " [fold h=" << fs.best_height << " vs serve tip h=" << new_height
+                             << ", gate drops " << fs.gate_drops << ", refusals " << fs.refusals
+                             << (fs.last_refusal.empty() ? std::string()
+                                                         : ", last refusal: " + fs.last_refusal)
+                             << "]";
                 }
                 // SML axis: pull the mnlistdiff current AT the new tip. dashcore
                 // computes block (tip+1)'s CbTx merkleRootMNList/Quorums from the
