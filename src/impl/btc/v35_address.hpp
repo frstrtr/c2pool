@@ -23,8 +23,9 @@
 //     bytes, for every witness version (bitcoin/data.py:518-519);
 //   - anything else is an error.
 // Testnet: versions 111 / 196, hrp "tb" only (bitcoin/networks/
-// bitcoin_testnet.py:12-14). --regtest and --testnet4 read V35 addresses with
-// the mainnet values (PoolConfig::is_testnet is false there).
+// bitcoin_testnet.py:12-14); --testnet and --testnet4 read V35 addresses with
+// these values. --regtest reads them with the mainnet values
+// (PoolConfig::is_testnet is false there).
 //
 // A V34/V35 share in a V36 window: the V36 rules (frstrtr/p2pool-merged-v36@
 // 3c96a7935) key its weight by the script THEY derive for its address
@@ -35,7 +36,13 @@
 // padding_bugfix for type >= 35, data.py:165), the bytes reversed back
 // (bitcoin/data.py:593-614): a program shorter than 20 bytes is padded with
 // zero bytes at its END, a longer one loses its trailing zero bytes, and an odd
-// digit count is an error. v36_script_for_v35_address.
+// digit count is an error. v36_script_for_v35_address. Where the V36 rules
+// have no script for it, the share is keyed by the script the V35 rules pay
+// its address (get_share_script); the V36 rules hold no such share.
+//
+// A V35 share minted here carries only an address both rule sets read as the
+// same script (v35_share_address_for_script): base58, P2WPKH, and P2WSH whose
+// program starts and ends with a byte of 0x10 or above.
 //
 // V34/V35 PPLNS keys: the reference keys a share's weight by its address
 // string (data.py:673, WeightsSkipList.get_delta: share.address), the finder
@@ -341,8 +348,8 @@ inline std::string v35_script_to_address(const std::vector<unsigned char>& s, co
 
 /// The address a V35 share minted here carries for `payout_script`: its
 /// canonical string, and only when the reference pays that string exactly
-/// `payout_script`; "" otherwise (such a payout cannot be carried by a V35
-/// share).
+/// `payout_script` and the V36 rules key it by that same script; "" otherwise
+/// (such a payout cannot be carried by a V35 share).
 inline std::string v35_share_address_for_script(const std::vector<unsigned char>& payout_script,
                                                 const V35AddressNet& net)
 {
@@ -351,6 +358,9 @@ inline std::string v35_share_address_for_script(const std::vector<unsigned char>
         return {};
     const auto back = v35_address_to_script(a, net);
     if (!back || *back != payout_script)
+        return {};
+    const auto v36 = v36_script_for_v35_address(a, net);
+    if (!v36 || *v36 != payout_script)
         return {};
     return a;
 }

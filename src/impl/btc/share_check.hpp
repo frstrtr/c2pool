@@ -947,12 +947,15 @@ inline std::vector<unsigned char> get_share_script(const auto* obj)
         // string (v36_script_for_v35_address, v35_address.hpp), which keys the
         // share in every V36 window (V36 PPLNS, the merged weights and payout
         // hash, the PPLNS ring). The V35 rules use the address string itself
-        // (get_share_weight_key, v35_payouts). Empty where the V36 rules have
-        // no script for it.
+        // (get_share_weight_key, v35_payouts). Where the V36 rules have no
+        // script for it, the script the V35 rules pay the address; a share
+        // with neither is invalid (share_address_payable).
         using S = std::remove_cvref_t<decltype(*obj)>;
         std::string addr_str(obj->m_address.m_data.begin(), obj->m_address.m_data.end());
-        if (auto script = v36_script_for_v35_address(addr_str, v35_address_net(PoolConfig::is_testnet),
-                                                     /*padding_bugfix=*/S::version >= 35))
+        const auto net = v35_address_net(PoolConfig::is_testnet);
+        if (auto script = v36_script_for_v35_address(addr_str, net, /*padding_bugfix=*/S::version >= 35))
+            return *script;
+        if (auto script = v35_address_to_script(addr_str, net, /*padding_bugfix=*/S::version >= 35))
             return *script;
         return {};
     }
@@ -1071,6 +1074,9 @@ build_payout_outputs_excluding_donation(
     for (const auto& kv : amounts) {
         if (kv.first == combined_donation_script || kv.first == p2pk_donation_script)
             continue;
+        // No coinbase output ever has an empty script.
+        if (kv.first.empty())
+            throw std::invalid_argument("a payout output has an empty script");
         payout_outputs.emplace_back(kv.first, kv.second);
     }
     return payout_outputs;

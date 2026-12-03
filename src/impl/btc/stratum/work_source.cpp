@@ -736,33 +736,16 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         }
     }
 
-    // Drop any empty-script entries from the PPLNS map BEFORE applying the
-    // finder fee. Empty payout_script means the share's miner had an
-    // unrecognized/unsupported address (e.g. bech32 P2WSH that the stratum
-    // address validator couldn't decode). Their sats would otherwise become
-    // an unspendable 0-script output in the coinbase. Drop them — the value
-    // flows back to the donation residual via the post-PPLNS rebalance below.
-    {
-        size_t dropped_n = 0;
-        uint64_t dropped_value = 0;
-        for (auto it = payouts.begin(); it != payouts.end(); ) {
-            if (it->first.empty()) {
-                dropped_n++;
-                dropped_value += static_cast<uint64_t>(it->second);
-                it = payouts.erase(it);
-            } else {
-                ++it;
-            }
+    // No coinbase output ever has an empty script: a PPLNS map with an
+    // empty-script entry gets no job (the verify side refuses such a gentx,
+    // build_payout_outputs_excluding_donation).
+    for (const auto& [script, amount] : payouts)
+        if (script.empty()) {
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "a payout output has an empty script";
+            return held;
         }
-        if (dropped_n > 0) {
-            LOG_INFO << "[BTC-STRATUM] PPLNS: dropped " << dropped_n
-                     << " empty-script entries (" << dropped_value
-                     << " sats reabsorbed to donation)";
-            // Reabsorb the dropped value into donation so total payouts == subsidy.
-            if (!donation_script.empty())
-                payouts[donation_script] += static_cast<double>(dropped_value);
-        }
-    }
 
     // v35 finder fee (verify-exact): 0.5% of the coinbase value is added to the
     // share-finder's output UNCONDITIONALLY. This mirrors the verify side
@@ -1647,8 +1630,8 @@ std::string BTCWorkSource::authorize_refusal(const std::string& username) const
     if (!btc::v35_share_address_for_script(script, btc::v35_address_net(is_testnet_)).empty())
         return {};
     return "this chain mints V35 shares, which carry only a base58 P2PKH or P2SH address or a "
-           "bech32 v0 address (P2WPKH, or P2WSH whose program starts with a byte of 0x10 or "
-           "above); this payout address has no such form";
+           "bech32 v0 address (P2WPKH, or P2WSH whose program starts and ends with a byte of "
+           "0x10 or above); this payout address has no such form";
 }
 
 void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)

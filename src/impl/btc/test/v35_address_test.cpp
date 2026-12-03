@@ -91,6 +91,7 @@ const Vec kVecs[] = {
     {"len91", "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3zc460", ""},
     {"sep_pos7", "bc1gmk9yu", ""},
     {"sep_pos7_short", "bc1gmk9y", ""},
+    {"sep_pos6_valid_polymod", "tb1cy0ql", ""},
     {"wrong_hrp", "tb1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5wfue9s", ""},
     {"garbage", "not-an-address", ""},
     {"leading_space", " 16x4JVCsq3EsWvNY53hfQQ63kRSrXWSjnF", ""},
@@ -132,11 +133,22 @@ const Vec kV36Vecs[] = {
     {"p2wsh_tail00", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfcqq7mpe6f",
      "001f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e"},
     {"p2wsh_tail0n", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfczs4fhuek", ""},
+    {"p2wsh_tail0f", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfc8s0md4hg", ""},
     {"v1_bech32", "bc1pxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe8sjj58nw",
      "0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"},
     {"v2_len2", "bc1zzg6qehder6", "00141234000000000000000000000000000000000000"},
     {"v16_len40", "bc1sszqc9quyskrg0zyf329cervw37gfry5njj2ed9ucnxdfh8yan606pgdz5wj2tf48wu7mn8",
      "0028808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7"},
+};
+
+// Where the V36 rules have no script for a V35 share's address, the share is
+// keyed in a V36 window by the script the V35 rules pay it (transcribed:
+// '{:040x}' of the big-endian program).
+const Vec kV35KeyedInV36[] = {
+    {"p2wsh_tail0n", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfczs4fhuek",
+     "0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e05"},
+    {"p2wsh_tail0f", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfc8s0md4hg",
+     "0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e0f"},
 };
 
 // Logins: a P2TR address (bech32m) and a P2WSH whose program starts with 0x05.
@@ -159,6 +171,24 @@ std::string hex(const Script& v)
 }
 
 Script key(const std::string& addr) { return btc::v35_weight_key(addr); }
+
+// The key of a V35 share with this address in a V36 window.
+std::string v36_window_key(const Vec& v)
+{
+    if (std::string(v.script).size())
+        return v.script;
+    for (const auto& k : kV35KeyedInV36)
+        if (std::string(k.addr) == v.addr)
+            return k.script;
+    throw std::logic_error(std::string("no V36 window key for ") + v.name);
+}
+
+// A hash link with a 32-byte state, as every share read from the wire has.
+template <typename S>
+void set_hash_state(S& share)
+{
+    share.m_hash_link.m_state.m_data.assign(32, 0x00);
+}
 
 btc::V35AddressNet mainnet() { return btc::v35_address_net(false); }
 
@@ -236,9 +266,25 @@ TEST(BtcV35Address, PayoutWithoutAV35FormIsNotMinted)
     Script wsh_lead00{0x00, 0x20, 0x00, 0x7a};
     for (int i = 1; i < 31; ++i)
         wsh_lead00.push_back(static_cast<unsigned char>(i));
-    for (const auto& s : {p2tr, wsh_lead0n, wsh_lead00}) {
+    // The V36 rules key these by another script (last byte 0x00) or by none
+    // (last byte 0x01-0x0f).
+    Script wsh_tail00{0x00, 0x20};
+    for (int i = 0; i < 31; ++i)
+        wsh_tail00.push_back(static_cast<unsigned char>(0x30 + i));
+    Script wsh_tail05 = wsh_tail00, wsh_tail0f = wsh_tail00;
+    wsh_tail00.push_back(0x00);
+    wsh_tail05.push_back(0x05);
+    wsh_tail0f.push_back(0x0f);
+    for (const auto& s : {p2tr, wsh_lead0n, wsh_lead00, wsh_tail00, wsh_tail05, wsh_tail0f}) {
         SCOPED_TRACE(hex(s));
         EXPECT_EQ(btc::v35_share_address_for_script(s, net), "");
+    }
+    // Both rule sets read these as the same script.
+    for (const char* name : {"p2wpkh", "p2wpkh_lead00", "p2wsh"}) {
+        SCOPED_TRACE(name);
+        for (const auto& v : kV36Vecs)
+            if (std::string(v.name) == name)
+                EXPECT_EQ(btc::v35_share_address_for_script(ParseHex(v.script), net), v.addr);
     }
 }
 
@@ -267,6 +313,7 @@ TEST(BtcV35Address, ShareWithAnUnpayableAddressIsRejected)
         SCOPED_TRACE(v.name);
         btc::PaddingBugfixShare share;
         share.m_coinbase.m_data = {0x03, 0x01, 0x02, 0x03};
+        set_hash_state(share);
         set_address(share, v.addr);
         // (get_share_script, the share's key in a V36 window, is pinned by
         // AV35ShareInAV36WindowIsKeyedByTheV36Script.)
@@ -280,6 +327,7 @@ TEST(BtcV35Address, ShareWithAnUnpayableAddressIsRejected)
     // A V34 share reads its own address without padding.
     btc::SegwitMiningShare v34;
     v34.m_coinbase.m_data = {0x03, 0x01, 0x02, 0x03};
+    set_hash_state(v34);
     const std::string a = kV34Vecs[1].addr;
     v34.m_address.m_data.assign(a.begin(), a.end());
     EXPECT_EQ(init_error(v34), kRejected);
@@ -817,7 +865,7 @@ TEST(BtcV35Address, AV35ShareInAV36WindowIsKeyedByTheV36Script)
         }
         btc::PaddingBugfixShare share(uint256::ZERO, uint256::ZERO);
         set_address(share, v.addr);
-        EXPECT_EQ(hex(btc::get_share_script(&share)), v.script);
+        EXPECT_EQ(hex(btc::get_share_script(&share)), v36_window_key(v));
     }
 }
 
@@ -843,8 +891,7 @@ TEST(BtcV35Tracker, AV36WindowKeysV35SharesByTheV36Script)
     btc::PoolConfig::is_testnet = false;
     std::vector<const Vec*> rows;
     for (const auto& v : kV36Vecs)
-        if (std::string(v.script).size())
-            rows.push_back(&v);
+        rows.push_back(&v);
     btc::ShareTracker tracker;
     uint256 prev = uint256::ZERO;
     for (uint32_t i = 0; i < rows.size(); ++i) {
@@ -859,7 +906,7 @@ TEST(BtcV35Tracker, AV36WindowKeysV35SharesByTheV36Script)
     const auto w = tracker.get_v36_decayed_cumulative_weights(prev, static_cast<int32_t>(rows.size()), unlimited);
     std::set<std::string> want, got;
     for (const auto* r : rows)
-        want.insert(r->script);
+        want.insert(v36_window_key(*r));
     for (const auto& [k, x] : w.weights)
         got.insert(hex(k));
     EXPECT_EQ(got, want);
@@ -873,10 +920,96 @@ TEST(BtcV35Login, AnAddressAV35ShareCannotCarryIsRefused)
     r.ws->set_author_version_fn([&author] { return author; });
     EXPECT_NE(r.ws->authorize_refusal(kP2trLogin), "");
     EXPECT_NE(r.ws->authorize_refusal(kP2wshLead0nLogin), "");
+    // P2WSH whose program ends with 0x00 or 0x01-0x0f.
+    for (const char* name : {"p2wsh_tail00", "p2wsh_tail0n", "p2wsh_tail0f"})
+        for (const auto& v : kV36Vecs)
+            if (std::string(v.name) == name)
+                EXPECT_NE(r.ws->authorize_refusal(v.addr), "") << name;
     for (const char* ok : {vec("p2pkh").addr, vec("p2sh").addr, vec("p2wpkh").addr, vec("p2wpkh_upper").addr,
-                           vec("p2wsh").addr, ""})
+                           vec("p2wsh").addr, "bc1qyy3zxfp9ycnjs2f29vkz6t30xqcnyqqqv2sde2",
+                           "bc1qqqq8lqyps2pcfpvxs7ygnz5t3jxcarusuxwyza", ""})
         EXPECT_EQ(r.ws->authorize_refusal(ok), "") << ok;
     author = 36;
     EXPECT_EQ(r.ws->authorize_refusal(kP2trLogin), "");
     EXPECT_EQ(r.ws->authorize_refusal(kP2wshLead0nLogin), "");
+}
+
+// ---------------------------------------------------------------------------
+// No empty payout script; the separator rule.
+// ---------------------------------------------------------------------------
+
+TEST(BtcV35Address, SeparatorNeedsSixCharactersAfterIt)
+{
+    const auto at7 = btc::v35_detail::bech32_decode("bc1gmk9yu");   // checksum only, valid
+    ASSERT_TRUE(at7.has_value());
+    EXPECT_EQ(at7->first, "bc");
+    EXPECT_TRUE(at7->second.empty());
+    // Five characters after the separator whose polymod is 1: only the length
+    // rule refuses it.
+    EXPECT_FALSE(btc::v35_detail::bech32_decode("tb1cy0ql").has_value());
+    EXPECT_FALSE(btc::v35_detail::bech32_decode("bc1gmk9y").has_value());
+}
+
+TEST(BtcV35Payouts, NoOutputHasAnEmptyScript)
+{
+    const Script p2pkh = ParseHex(vec("p2pkh").script);
+    const Script combined(core::donation::COMBINED_DONATION_SCRIPT.begin(),
+                          core::donation::COMBINED_DONATION_SCRIPT.end());
+    uint64_t donation = 0;
+    std::map<Script, uint64_t> amounts{{p2pkh, 7}, {Script{}, 5}};
+    EXPECT_THROW(btc::build_payout_outputs_excluding_donation(amounts, combined, donation_v35(), donation),
+                 std::invalid_argument);
+    amounts.erase(Script{});
+    EXPECT_EQ(btc::build_payout_outputs_excluding_donation(amounts, combined, donation_v35(), donation).size(), 1u);
+
+    JobRig r;
+    r.ws->set_v35_outputs_fn([](const uint256&, const uint256&, uint64_t, const Script&)
+                                 -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs> {
+        return std::nullopt;
+    });
+    r.ws->set_pplns_fn([&p2pkh](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+        return std::map<std::vector<unsigned char>, double>{{p2pkh, 2000.0}, {Script{}, 1000.0}};
+    });
+    uint256 prev;
+    prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
+    const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", ParseHex(vec("p2wpkh").script), {});
+    EXPECT_TRUE(cb.held);
+    EXPECT_EQ(cb.held_reason, "a payout output has an empty script");
+}
+
+// A V36 window holding V35 shares whose addresses the V36 rules have no
+// script for: the job pays them their V35 script, and no output is empty.
+TEST(BtcV35Job, AV36WindowJobPaysEveryV35ShareAScript)
+{
+    btc::PoolConfig::is_testnet = false;
+    btc::ShareTracker tracker;
+    uint256 prev = uint256::ZERO;
+    uint32_t n = 0;
+    for (const auto& v : kV36Vecs) {
+        auto* s = new btc::PaddingBugfixShare(share_hash(700 + n), prev);
+        fill(s, n);
+        set_address(*s, v.addr);
+        tracker.add(s);
+        prev = share_hash(700 + n);
+        ++n;
+    }
+    JobRig r;
+    r.ws->set_v35_outputs_fn([](const uint256&, const uint256&, uint64_t, const Script&)
+                                 -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs> {
+        return std::nullopt;
+    });
+    r.ws->set_pplns_fn([&tracker](const uint256& tip, const uint256& target, uint64_t subsidy,
+                                  const std::vector<unsigned char>& donation) {
+        return tracker.get_expected_payouts(tip, target, subsidy, donation);
+    });
+    const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", ParseHex(vec("p2wpkh").script), {});
+    ASSERT_FALSE(cb.held) << cb.held_reason;
+    const auto outs = job_outputs(cb);
+    std::set<std::string> paid;
+    for (const auto& [script, amount] : outs) {
+        EXPECT_FALSE(script.empty());
+        paid.insert(hex(script));
+    }
+    for (const auto& k : kV35KeyedInV36)
+        EXPECT_TRUE(paid.count(k.script)) << k.name;
 }

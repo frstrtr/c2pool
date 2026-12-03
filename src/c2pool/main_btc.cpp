@@ -2064,7 +2064,7 @@ int main(int argc, char* argv[])
                     owner_script, btc::v35_address_net(btc::PoolConfig::is_testnet)).empty())
                 LOG_WARNING << "[run] --node-owner-address '" << node_owner_address
                             << "' has no V35 share form: while this node mints V35 shares "
-                               "the fee's jobs are held (use a base58 or a bech32 v0 address)";
+                               "the fee's jobs are held (use a base58 or a bech32 P2WPKH address)";
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
             LOG_INFO << "[run] node-owner fee ARMED: " << node_owner_fee
                      << "% -> " << node_owner_address;
