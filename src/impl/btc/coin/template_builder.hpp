@@ -28,10 +28,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <ctime>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -214,6 +216,113 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
     return near_empty && has_backlog;
 }
 
+// ── Block time (Bitcoin Core UpdateTime; the time-too-old rule) ─────────────
+// A block is invalid ("time-too-old") unless nTime > MedianTimePast(prev).
+// Core's miner never stamps raw wall clock: UpdateTime() sets
+// nTime = max(MTP(prev) + 1, now), and GBT reports mintime = MTP(prev) + 1.
+// Stamping wall clock breaks whenever the chain's MTP runs ahead of local
+// time -- a testnet3 min-diff storm, a skewed peer clock, a fresh regtest
+// chain seeded in the future. The G3b testnet3 block found 2026-10-25 was
+// rejected exactly this way (MTP ~98 min ahead of wall clock).
+inline constexpr uint32_t MEDIAN_TIME_SPAN = 11;
+
+/// Core CBlockIndex::GetMedianTimePast: median nTime over `tip` and up to
+/// MEDIAN_TIME_SPAN-1 ancestors, walked by prev-hash (not height, so a
+/// concurrent reorg cannot splice in another branch). A short chain uses
+/// whatever ancestors exist; the walk stops at a null prev (genesis or a
+/// fast-start checkpoint root). Returns sorted[n/2], matching Core.
+inline uint32_t median_time_past(const HeaderChain& chain, const IndexEntry& tip)
+{
+    std::vector<uint32_t> times;
+    times.reserve(MEDIAN_TIME_SPAN);
+    times.push_back(tip.header.m_timestamp);
+    uint256 prev = tip.header.m_previous_block;
+    while (times.size() < MEDIAN_TIME_SPAN && !prev.IsNull()) {
+        auto e = chain.get_header(prev);
+        if (!e) break;
+        times.push_back(e->header.m_timestamp);
+        prev = e->header.m_previous_block;
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+/// How far below the tip BranchMedianTimes walks (more than any BIP68 time
+/// lock reaches: 0xffff x 512 s).
+inline constexpr size_t kMtpWalkMaxDepth = 65'536;
+
+/// Median times past on the branch ending at `tip`, for BIP68 coin times:
+/// walked back from `tip` by prev-hash (a concurrent reorg cannot splice in
+/// another branch) and kept while one template is built. at(h): the median
+/// time past of the block at height h over a full MEDIAN_TIME_SPAN window of
+/// known headers; nullopt (fails closed: a time lock on that coin is not
+/// met) above the tip, or when the window reaches the seeded root (its
+/// header is not known), a missing header or more than `max_depth` blocks
+/// below the tip.
+class BranchMedianTimes {
+public:
+    BranchMedianTimes(const HeaderChain& chain, const IndexEntry& tip,
+                      size_t max_depth = kMtpWalkMaxDepth)
+        : m_chain(&chain), m_tip_height(tip.height), m_max_depth(max_depth)
+    {
+        if (tip.header.m_previous_block.IsNull()) {   // the root
+            m_end = true;
+            return;
+        }
+        m_times.push_back(tip.header.m_timestamp);
+        m_next = tip.header.m_previous_block;
+    }
+
+    std::optional<int64_t> at(uint32_t h)
+    {
+        if (h > m_tip_height)
+            return std::nullopt;
+        const size_t i = m_tip_height - h;   // m_times[i] is the block at h
+        if (i + MEDIAN_TIME_SPAN > m_max_depth)
+            return std::nullopt;
+        while (m_times.size() < i + MEDIAN_TIME_SPAN) {
+            if (m_end)
+                return std::nullopt;
+            const auto e = m_chain->get_header(m_next);
+            if (!e || e->header.m_previous_block.IsNull()) {   // missing, or the root
+                m_end = true;
+                return std::nullopt;
+            }
+            m_times.push_back(e->header.m_timestamp);
+            m_next = e->header.m_previous_block;
+        }
+        std::array<uint32_t, MEDIAN_TIME_SPAN> w{};
+        std::copy_n(m_times.begin() + static_cast<std::ptrdiff_t>(i), MEDIAN_TIME_SPAN, w.begin());
+        std::sort(w.begin(), w.end());
+        return static_cast<int64_t>(w[MEDIAN_TIME_SPAN / 2]);
+    }
+
+private:
+    const HeaderChain*    m_chain;
+    uint32_t              m_tip_height;
+    size_t                m_max_depth;
+    std::vector<uint32_t> m_times;   // [k]: the block at m_tip_height - k
+    uint256               m_next;    // the next block down
+    bool                  m_end{false};
+};
+
+/// Core UpdateTime: the earliest valid time is MTP + 1; never go below it.
+inline uint32_t clamp_block_time(uint32_t now, uint32_t mtp)
+{
+    return std::max<uint32_t>(now, mtp + 1);
+}
+
+/// Re-stamp a cached template's curtime to "now" without undercutting the
+/// template's own mintime (MTP + 1). Used by the stratum work source, which
+/// refreshes curtime on every job instead of reusing the build-time value.
+inline uint32_t restamp_curtime(const nlohmann::json& tmpl, uint32_t now)
+{
+    uint32_t mintime = 0;
+    if (auto it = tmpl.find("mintime"); it != tmpl.end() && it->is_number())
+        mintime = static_cast<uint32_t>(it->get<int64_t>());
+    return std::max<uint32_t>(now, mintime);
+}
+
 // ─── TemplateBuilder ─────────────────────────────────────────────────────────
 
 /// Builds an LTC block template from a validated HeaderChain and Mempool.
@@ -227,7 +336,7 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 ///   previousblockhash — SHA256d hex of tip header (big-endian display)
 ///   bits              — compact target for next block as 8-char hex
 ///   height            — next block height
-///   curtime           — current wall-clock timestamp
+///   curtime           — max(wall clock, MTP + 1)  (Core UpdateTime)
 ///   coinbasevalue     — miner subsidy in satoshis (no fees — no UTXO set)
 ///   transactions      — array with "data" (hex) and "txid" per tx
 ///   rules             — ["segwit"]
@@ -235,7 +344,7 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 ///   sigoplimit        — 80000
 ///   sizelimit         — 4000000
 ///   weightlimit       — 4000000
-///   mintime           — tip.timestamp + 1
+///   mintime           — MTP(tip) + 1  (nTime > MTP: the time-too-old rule)
 class TemplateBuilder {
 public:
     // BIP9 base version — all modern blocks use 0x20000000 as the base with
@@ -253,11 +362,20 @@ public:
     /// (SAFE-ADDITIVE); the guard KAT passes a bool to pin the wiring without
     /// a log scraper. The guard itself is log-only (WARNING), exactly like
     /// LTC/DOGE — it never alters the template.
+    ///
+    /// max_tx_weight / max_tx_sigop_cost: what the selected transactions may
+    /// use of the block's MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST: the rest
+    /// is the coinbase's (the work source sizes it from the coinbases it
+    /// builds). Each transactions[] entry carries its "weight" and "sigops"
+    /// (getblocktemplate's fields) so a job can check its block fits.
     static std::optional<rpc::WorkData> build_template(
         const HeaderChain& chain,
         const Mempool&     pool,
         bool               is_testnet = false,
-        bool*              underfill_tripped = nullptr)
+        bool*              underfill_tripped = nullptr,
+        uint32_t           max_tx_weight = MAX_BLOCK_WEIGHT - COINBASE_RESERVE,
+        int64_t            max_tx_sigop_cost = sigops::BTC_SIGOP_RULES.max_block_cost
+                                               - sigops::COINBASE_SIGOP_RESERVE)
     {
         (void)is_testnet;  // reserved for future per-network rules
         auto t0 = std::chrono::steady_clock::now();
@@ -268,7 +386,9 @@ public:
 
         const IndexEntry& tip       = *tip_opt;
         uint32_t          next_h    = tip.height + 1;
-        uint32_t          now_ts    = static_cast<uint32_t>(std::time(nullptr));
+        const uint32_t    mtp       = median_time_past(chain, tip);
+        uint32_t          now_ts    = clamp_block_time(
+            static_cast<uint32_t>(std::time(nullptr)), mtp);
 
         // ── Next difficulty ────────────────────────────────────────────────
         auto get_ancestor = [&](uint32_t h) -> std::optional<IndexEntry> {
@@ -307,8 +427,16 @@ public:
         uint64_t subsidy = get_block_subsidy(next_h, chain.params().subsidy_halving_interval);
 
         // ── Transactions from mempool (fee-sorted when UTXO available) ────
+        // Final in this block (IsFinalTx at next_h and the tip's median time
+        // past, BIP113) with their BIP68 relative lock-times met; mtp_at gives
+        // the median time past of an ancestor on the tip's branch (a time
+        // lock's coin time; BranchMedianTimes).
+        auto branch = std::make_shared<BranchMedianTimes>(chain, tip);
+        const core::coin::LockTimeCutoff cutoff{
+            next_h, static_cast<int64_t>(mtp),
+            [branch](uint32_t h) -> std::optional<int64_t> { return branch->at(h); }};
         auto [selected_txs, total_fees] =
-            pool.get_sorted_txs_with_fees(MAX_BLOCK_WEIGHT - COINBASE_RESERVE);
+            pool.get_sorted_txs_with_fees(max_tx_weight, max_tx_sigop_cost, cutoff);
 
         // coinbasevalue = block reward + included transaction fees
         // Matches litecoind's getblocktemplate coinbasevalue field.
@@ -338,6 +466,8 @@ public:
                 entry["fee"] = static_cast<int64_t>(stx.fee);
             else
                 entry["fee"] = nullptr;  // JSON null → p2pool uses base_subsidy fallback
+            entry["weight"] = stx.weight;
+            entry["sigops"] = stx.sigop_cost;
             tx_array.push_back(std::move(entry));
 
             tx_objects.push_back(Transaction(stx.tx));
@@ -384,7 +514,7 @@ public:
         data["sigoplimit"]        = 80000;
         data["sizelimit"]         = 4'000'000;
         data["weightlimit"]       = 4'000'000;
-        data["mintime"]           = static_cast<int64_t>(tip.header.m_timestamp + 1);
+        data["mintime"]           = static_cast<int64_t>(mtp) + 1;
 
         LOG_INFO << "[EMB-BTC] TemplateBuilder: height=" << next_h
                  << " version=0x" << std::hex << block_version << std::dec
@@ -395,6 +525,7 @@ public:
                  << " txs=" << data["transactions"].size()
                  << " tip_ts=" << tip.header.m_timestamp
                  << " now=" << now_ts
+                 << " mtp=" << mtp
                  << " synced=" << chain.is_synced();
         auto t1 = std::chrono::steady_clock::now();
         auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();

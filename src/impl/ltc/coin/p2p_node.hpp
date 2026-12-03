@@ -6,7 +6,9 @@
 #include "node_interface.hpp"
 #include "compact_blocks.hpp"
 #include "mempool.hpp"
+#include "requested_txs.hpp"
 
+#include <atomic>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -64,6 +66,10 @@ private:
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
     bool m_handshake_complete = false;
+    bool m_version_received = false;                 // this connection's peer sent version
+    RequestedTxs m_requested_txs;                    // getdata'd tx hashes (the tx handler)
+    bool m_takes_unrequested_txs = false;            // set_takes_unrequested_txs
+    std::atomic<uint64_t> m_unsolicited_tx_dropped{0};
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
     bool m_peer_supports_cmpct{false};
@@ -169,6 +175,7 @@ public:
     {
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_version_received = false;
         // The highest-version fold is per connection.
         m_peer_cmpct_version_max = 0;
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
@@ -209,6 +216,7 @@ public:
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_version_received = false;
         m_peer.reset();
     }
 
@@ -227,6 +235,12 @@ public:
 
     /// Whether the handshake with the peer is complete.
     bool is_handshake_complete() const { return m_handshake_complete; }
+    /// `tx` messages dropped: nobody asked for them (no getdata).
+    uint64_t unsolicited_tx_dropped() const { return m_unsolicited_tx_dropped.load(); }
+    /// Take this peer's `tx` messages without a matching request: the
+    /// node's own local daemon, whose BIP35 `mempool` answer can outrun the
+    /// request set's bound and expiry. Set before connect().
+    void set_takes_unrequested_txs(bool on) { m_takes_unrequested_txs = on; }
 
     /// Send BIP 35 mempool request — ask peer to announce all mempool txs via inv.
     void send_mempool() {
@@ -259,6 +273,7 @@ public:
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_version_received = false;
     }
 
     void error(const boost::system::error_code& ec, const NetService& service, const std::source_location where = std::source_location::current()) override
@@ -554,6 +569,7 @@ private:
 
     ADD_P2P_HANDLER(version)
     {
+        m_version_received = true;
         m_peer_services = msg->m_services;
         m_peer_version = msg->m_version;
         m_peer_subver = msg->m_subversion;
@@ -571,6 +587,11 @@ private:
 
     ADD_P2P_HANDLER(verack)
     {
+        // The handshake completes with the peer's version, then its verack.
+        if (!m_version_received) {
+            LOG_WARNING << "[" << m_chain_label << "] verack before version: ignored";
+            return;
+        }
         m_peer->init_requests(
             [&](uint256 hash)
             {
@@ -664,6 +685,7 @@ private:
             // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
             if (inv.m_type == inventory_type::wtx) {
                 vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                m_requested_txs.add(inv.m_hash);
                 continue;
             }
 
@@ -675,6 +697,7 @@ private:
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
                 vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                m_requested_txs.add(inv.m_hash);
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
@@ -699,7 +722,7 @@ private:
             }
         }
 
-        if (!vinv.empty())
+        if (!vinv.empty() && m_peer)
         {
             auto msg_getdata = message_getdata::make_raw(vinv);
             m_peer->write(msg_getdata);
@@ -708,6 +731,16 @@ private:
 
     ADD_P2P_HANDLER(tx)
     {
+        // Only a tx this driver asked for (getdata, by txid or wtxid); one
+        // nobody asked for is dropped and counted, unless this peer is the
+        // local daemon (set_takes_unrequested_txs).
+        MutableTransaction mtx(msg->m_tx);
+        const bool asked = m_requested_txs.take(compute_txid(mtx))
+                        || m_requested_txs.take(compute_wtxid(mtx));
+        if (!asked && !m_takes_unrequested_txs) {
+            ++m_unsolicited_tx_dropped;
+            return;
+        }
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 

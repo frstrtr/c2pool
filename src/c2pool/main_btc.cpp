@@ -37,10 +37,12 @@
 #include <core/found_block_lookups.hpp>           // header-bits difficulty by block hash
 #include <impl/btc/coin/template_builder.hpp> // btc::coin::get_block_subsidy — zero-rig block-value projection (dashboard cards)
 #include <impl/btc/coin/tip_reconcile_gate.hpp> // B5b: TipReconcileGate SSOT (10s re-poll cadence + fire predicate) shared with tip_reconcile_test.cpp
+#include <impl/btc/coin/stale_submit_classifier.hpp> // B5: stale-submit sibling-aware verdict SSOT shared with stale_submit_classifier_test.cpp
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/coin/node.hpp>
 #include <impl/btc/coin/coin_peer_manager.hpp> // btc::coin::BtcCoinPeerManager -- BTC-ISOLATED scored/diverse coin-network peer discovery (--coin-p2p-discover)
 #include <impl/btc/coin/coin_peer_pool.hpp>     // btc::coin::CoinPeerPool -- standalone multi-peer coin-network pool (no --bitcoind)
+#include <impl/btc/coin/relay_notes.hpp>        // btc::coin::note_relay_* (relay eligibility)
 #include <impl/btc/coin/coin_peer_pool_p2p.hpp> // btc::coin::NodeP2PPoolPeer -- one pooled connection over NodeP2P
 #include <impl/btc/coin/block_body_check.hpp>   // btc::coin::block_body_matches_header -- pooled block bodies vs their header
 #include <impl/btc/coin/chain_seeds.hpp>        // btc::coin::btc_dns_seeds / btc_fixed_seeds
@@ -739,10 +741,9 @@ int main(int argc, char* argv[])
                  << " height=" << header_chain.height();
     }
 
-    // BTC reuses LTC_LIMITS — both chains share max_money≤2.1e15<8.4e15 (so
-    // LTC's bound never falsely rejects a BTC value) and 100-block coinbase
-    // maturity. pegout_maturity=6 is moot for BTC (no MWEB → no pegouts).
-    // KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
+    // The BTC mempool's money bounds and coinbase maturity are
+    // btc::coin::BTC_LIMITS (Core MAX_MONEY 21M BTC, COINBASE_MATURITY 100,
+    // no pegout). KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
     core::coin::UTXOViewDB utxo_db(utxo_db_path);
     if (!utxo_db.open())
     {
@@ -1340,6 +1341,19 @@ int main(int argc, char* argv[])
             utxo_connect_block(block);
         });
 
+    // The mempool, declared ahead of the coin network arms: the coin peer pool
+    // notes who relayed each transaction into it.
+    btc::coin::Mempool mempool{btc::coin::BTC_LIMITS};
+    // Relay eligibility: a relayed tx joins a template once the configured
+    // local daemon (--bitcoind) sent it, or peers in at least 2 distinct
+    // network groups announced or delivered it (every non-routable peer one
+    // group). Eligibility is keyed on the stored copy's wtxid.
+    mempool.enable_relay_quorum(true);
+    const std::optional<std::string> relay_daemon_key =
+        bitcoind_host.empty() ? std::nullopt
+                              : std::optional<std::string>(NetService(bitcoind_host, bitcoind_port).to_string());
+    mempool.set_relay_protected(relay_daemon_key);
+
     // ── External-bitcoind P2P arm ────────────────────────────────────────────
     // Dials the operator-supplied bitcoind and drives header sync + block relay
     // through it. GUARDED on a non-empty --bitcoind: when running purely via
@@ -1438,8 +1452,9 @@ int main(int argc, char* argv[])
                 return std::make_unique<btc::coin::NodeP2PPoolPeer<btc::Config>>(
                     &ioc, &config, addr, std::move(hooks));
             };
+            // Deep enough for the pool's one-slot-per-network-group choice.
             ph.candidates = [&coin_peer_mgr](const std::set<std::string>& exclude) {
-                return coin_peer_mgr->get_peers_to_connect(exclude);
+                return coin_peer_mgr->get_peers_to_connect(exclude, btc::coin::kCoinPoolCandidateDepth);
             };
             // Peer-manager reporting: a completed handshake as connected; a
             // dropped slot as disconnected if it ever handshaked, else as a
@@ -1475,6 +1490,16 @@ int main(int argc, char* argv[])
             };
             ph.on_block_announced = [&coin_node](const uint256& h) { coin_node.new_block.happened(h); };
             ph.on_tx = [&coin_node](const btc::coin::Transaction& tx) { coin_node.new_tx.happened(tx); };
+            // Relay eligibility: each wtxid announcement (a wtxidrelay peer's;
+            // a txid announcement is never noted) and each delivered copy
+            // under its wtxid, by the peer's quorum key (non-routable peers:
+            // one key).
+            ph.on_tx_announced = [&mempool, relay_daemon_key](const uint256& id, const std::string& key) {
+                btc::coin::note_relay_announcement(mempool, id, key, relay_daemon_key);
+            };
+            ph.on_tx_from = [&mempool, relay_daemon_key](const std::string& key, const btc::coin::Transaction& tx) {
+                btc::coin::note_relay_delivery(mempool, key, btc::coin::MutableTransaction(tx), relay_daemon_key);
+            };
             // A pooled block body goes on only if it was asked for, its header
             // is in the chain and it matches that header (merkle root, one
             // coinbase, no 64-byte tx, BIP 141 witness commitment). The UTXO
@@ -1584,36 +1609,63 @@ int main(int argc, char* argv[])
                 BTC_PROTOCOL_VERSION, locator, uint256::ZERO);
         });
 
-    // B5: stale-submit warning timer. Every 30s, scan pending_submits for
-    // entries older than 60s and log [BTC-SUBMIT] STALE — typically means
-    // bitcoind rejected the block (consensus failure / dup hash / wrong
-    // chain) since an accepted submission should appear in HeaderChain
-    // within seconds. The recursive scheduler uses weak_ptr to itself to
-    // avoid a self-referencing shared_ptr cycle.
+    // B5: stale-submit warning timer. Every 30s, classify pending_submits
+    // older than kStaleSubmitAfter (60s) against HeaderChain's best chain at
+    // the submit's height (btc::coin::classify_pending_submit SSOT):
+    //   Confirmed     -> our block is there (late roundtrip), info log
+    //   SiblingFilled -> a different block (typically one of our own same-height
+    //                    siblings) holds the height; Core silently ignores a
+    //                    same-work second-seen sibling, so this is a lost race,
+    //                    not a reject: info log, no warning
+    //   Stale         -> HeaderChain has nothing at that height: warn as before
+    // The recursive scheduler uses weak_ptr to itself to avoid a
+    // self-referencing shared_ptr cycle.
     auto warn_timer    = std::make_shared<boost::asio::steady_timer>(ioc);
     auto schedule_warn = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_warn = schedule_warn;
-    *schedule_warn = [warn_timer, pending_mu, pending_submits, weak_warn]() {
+    *schedule_warn = [warn_timer, pending_mu, pending_submits, weak_warn, &header_chain]() {
         warn_timer->expires_after(std::chrono::seconds(30));
-        warn_timer->async_wait([warn_timer, pending_mu, pending_submits, weak_warn]
+        warn_timer->async_wait([warn_timer, pending_mu, pending_submits, weak_warn, &header_chain]
                                (const boost::system::error_code& ec) {
             if (ec) return;
             {
+                using btc::coin::PendingSubmitVerdict;
                 std::lock_guard<std::mutex> lk(*pending_mu);
                 auto now = std::chrono::steady_clock::now();
                 for (auto it = pending_submits->begin(); it != pending_submits->end(); ) {
-                    auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
-                        now - it->second.submitted_at).count();
-                    if (age_s >= 60) {
+                    auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                        now - it->second.submitted_at);
+                    std::optional<uint256> best_at_height;
+                    if (age >= btc::coin::kStaleSubmitAfter) {
+                        if (auto e = header_chain.get_header_by_height(it->second.height))
+                            best_at_height = e->block_hash;
+                    }
+                    switch (btc::coin::classify_pending_submit(age, it->first, best_at_height)) {
+                    case PendingSubmitVerdict::Pending:
+                        ++it;
+                        continue;
+                    case PendingSubmitVerdict::Confirmed:
+                        LOG_INFO << "[BTC-SUBMIT] roundtrip CONFIRMED (late): block "
+                                 << it->first.GetHex().substr(0, 16)
+                                 << " height=" << it->second.height
+                                 << " pending " << age.count() << "s";
+                        break;
+                    case PendingSubmitVerdict::SiblingFilled:
+                        LOG_INFO << "[BTC-SUBMIT] SIBLING: block "
+                                 << it->first.GetHex().substr(0, 16)
+                                 << " height=" << it->second.height
+                                 << " lost to " << best_at_height->GetHex().substr(0, 16)
+                                 << " at the same height (not a reject)";
+                        break;
+                    case PendingSubmitVerdict::Stale:
                         LOG_WARNING << "[BTC-SUBMIT] STALE: block "
                                     << it->first.GetHex().substr(0, 16)
                                     << " height=" << it->second.height
-                                    << " pending " << age_s
-                                    << "s — bitcoind likely rejected";
-                        it = pending_submits->erase(it);
-                    } else {
-                        ++it;
+                                    << " pending " << age.count()
+                                    << "s, height not on HeaderChain — bitcoind likely rejected";
+                        break;
                     }
+                    it = pending_submits->erase(it);
                 }
             }
             if (auto self = weak_warn.lock()) (*self)();
@@ -1864,8 +1916,11 @@ int main(int argc, char* argv[])
     // Wiring bitcoind P2P inv_tx → mempool.add_tx is a follow-up phase
     // (current LTC integration uses RPC getrawmempool which we deliberately
     // don't have in embedded mode).
-    btc::coin::Mempool mempool;
     mempool.set_utxo(&utxo_cache);
+    // The view is set before the work source is built, and required: a
+    // template selection that ever finds none is coinbase-only (logged once),
+    // never txs whose inputs and sigops it cannot check.
+    mempool.set_require_utxo(true);
 
     // ── Mempool wiring (Phase 10c) ────────────────────────────────────────
     //
@@ -1881,11 +1936,15 @@ int main(int argc, char* argv[])
     // UTXOs into view, so fees of previously-unknown txs become resolvable.
     // The full_block hook below drives this revalidation each tip change.
     coin_node.new_tx.subscribe(
-        [&mempool, &utxo_cache](const btc::coin::Transaction& tx) {
+        [&mempool, &utxo_cache, relay_daemon_key](const btc::coin::Transaction& tx) {
             // The Transaction → MutableTransaction round-trip is required
             // because Mempool::add_tx takes the mutable variant (matches the
             // pattern used by btc::coin::TemplateBuilder).
             btc::coin::MutableTransaction mtx(tx);
+            // With --bitcoind its connection is the only source of new_tx (the
+            // coin peer pool is built only without it, and notes its own
+            // peers): the configured local daemon, the protected peer.
+            btc::coin::note_daemon_tx(mempool, mtx, relay_daemon_key);
             (void)mempool.add_tx(mtx, &utxo_cache);
         });
 
@@ -2911,6 +2970,23 @@ int main(int argc, char* argv[])
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
+        // /local_stats: jobs refused because their block would pass the
+        // weight or sigop limit (chained after any coin metrics already set).
+        {
+            auto prev_metrics = mi->coin_metrics_fn();
+            std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
+            mi->set_coin_metrics_fn([prev_metrics, weak_ws]() {
+                nlohmann::json out = prev_metrics ? prev_metrics() : nlohmann::json::object();
+                if (!out.is_object())
+                    out = nlohmann::json::object();
+                if (auto ws = weak_ws.lock()) {
+                    out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
+                    out["jobs_refused_unmeasured"] = ws->jobs_refused_unmeasured();
+                    out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
+                }
+                return out;
+            });
+        }
         mi->set_p2p_port(effective_p2p_port);
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
