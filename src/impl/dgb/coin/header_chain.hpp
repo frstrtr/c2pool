@@ -109,6 +109,10 @@ struct HeaderSample {
     // multi-algo proof, or its own target's work): restored as it was when a
     // fork's switch is undone. Set by the chain, not by the caller.
     u256     credit     = 0;
+    // Whether the chain verified this header's own PoW when it appended it
+    // (validated, or a trusted checkpoint header); a continuity header (the
+    // Scrypt-only policy's unchecked non-Scrypt) is not. Set by the chain.
+    bool     verified   = false;
 };
 
 // Outcome of validating + ingesting one header.
@@ -507,7 +511,7 @@ public:
         if (d == HeaderDisposition::ACCEPT_BY_CONTINUITY) {
             // Scrypt-only policy: extends the header chain, work-neutral
             // (NO m_cumulative_work change), unchecked.
-            push_header(h, u256{});
+            push_header(h, u256{}, /*verified=*/false);
             trim_to_window();
             return IngestResult::ACCEPTED_CONTINUITY;
         }
@@ -550,7 +554,7 @@ public:
         // The work credited: the multi-algo proof (GetBlockProof) once the
         // window below the parent is full, else the header's own target's
         // work; Scrypt-only policy: the header's own target's work.
-        push_header(h, append_credit(h));
+        push_header(h, append_credit(h), /*verified=*/true);
         m_cumulative_work += work_from_target(h.target);  // credited
         trim_to_window();
         return d == HeaderDisposition::VALIDATE_SCRYPT ? IngestResult::VALIDATED_SCRYPT : IngestResult::VALIDATED;
@@ -759,7 +763,7 @@ public:
                 return false;
         m_base_height = first_height;
         for (const auto& h : headers)
-            push_header(h, header_work(h.target));
+            push_header(h, header_work(h.target), /*verified=*/true);
         m_trusted_height = first_height + static_cast<uint32_t>(headers.size() - 1);
         trim_to_window();
         return true;
@@ -834,7 +838,7 @@ public:
     void restore_tail(const std::vector<HeaderSample>& tail)
     {
         for (const auto& h : tail)
-            push_header(h, h.credit);   // the credit it had
+            push_header(h, h.credit, h.verified);   // the credit and the check it had
         trim_to_window();
     }
 
@@ -896,6 +900,21 @@ public:
         if (m_chain.empty() || m_chain.back().block_hash.is_zero())
             return std::nullopt;
         return m_chain.back().block_hash;
+    }
+
+    // Whether the tip's own PoW was verified when it was appended (validated,
+    // or a trusted checkpoint header). A continuity header (unchecked) is not.
+    bool tip_verified() const { return !m_chain.empty() && m_chain.back().verified; }
+
+    // The tip a block template builds on: the tip, when its own PoW was
+    // verified; none while the tip is a header whose PoW was not checked, so
+    // no work is served on a parent no proof backs (the template waits for a
+    // verified tip, or takes digibyted's).
+    std::optional<u256> template_tip_hash() const
+    {
+        if (!tip_verified())
+            return std::nullopt;
+        return tip_hash();
     }
 
     // Absolute height of the block the next template builds on top of the tip
@@ -1056,12 +1075,13 @@ private:
     // a range is a difference.
     std::deque<u256>          m_chain_work;
 
-    void push_header(const HeaderSample& h, const u256& credit)
+    void push_header(const HeaderSample& h, const u256& credit, bool verified)
     {
         const uint64_t seq = m_front_seq + m_chain.size();
         const u256 before = m_chain_work.empty() ? m_work_floor : m_chain_work.back();
         m_chain.push_back(h);
         m_chain.back().credit = credit;
+        m_chain.back().verified = verified;
         m_chain_work.push_back(saturating_add(before, credit));
         if (!h.block_hash.is_zero())
             m_index.emplace(h.block_hash.limb[0], seq);

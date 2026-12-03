@@ -294,6 +294,8 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/utxo_order.hpp>
 #include <impl/ltc/coin/utxo_view_stats.hpp>
 #include <impl/ltc/coin/found_block_verify.hpp>
+#include <impl/doge/coin/body_gate.hpp>
+#include <impl/ltc/coin/relay_note.hpp>
 #include <impl/ltc/coin/header_sync.hpp>
 #include <impl/ltc/coin/cold_start_tick.hpp>
 // Phase 5: Embedded DOGE node for daemonless merged mining
@@ -3223,6 +3225,9 @@ int main(int argc, char* argv[]) {
 
                 LOG_INFO << "[EMB-LTC] Creating Mempool + UTXO + MWEBTracker + EmbeddedCoinNode";
                 embedded_pool   = std::make_unique<ltc::coin::Mempool>(core::coin::LTC_LIMITS);
+                // Relay eligibility: a relayed tx joins a template once the
+                // live local daemon or peers in 2 network groups announced it.
+                embedded_pool->enable_relay_quorum(true);
 
                 // UTXO set for transaction fee computation
                 {
@@ -3469,13 +3474,18 @@ int main(int argc, char* argv[]) {
                          << ", MWEB=enabled)";
 
                 // Auto-detect P2P port for the embedded broadcaster
+                // The local daemon (the protected peer) only when configured:
+                // decided before the port's chain default fills in below.
+                const auto ltc_daemon_target = c2pool::ltc_doge::local_daemon_target(
+                    coind_p2p_address, coind_p2p_port, rpc_host,
+                    static_cast<uint16_t>(get_coin_p2p_port(blockchain_to_symbol(blockchain), settings->m_testnet)));
                 if (coind_p2p_port == -1)
                     coind_p2p_port = get_coin_p2p_port(blockchain_to_symbol(blockchain), settings->m_testnet);
                 auto parent_symbol   = blockchain_to_symbol(blockchain);
                 auto p2p_prefix      = get_chain_p2p_prefix(parent_symbol, settings->m_testnet);
 
                 // Determine if user specified a local daemon peer
-                bool has_local_daemon = !coind_p2p_address.empty() || coind_p2p_port > 0;
+                bool has_local_daemon = ltc_daemon_target.has_value();
                 std::string pm_data_dir = (core::filesystem::config_path()
                     / (settings->m_testnet ? "litecoin_testnet" : "litecoin")
                     / "embedded_peers").string();
@@ -3484,9 +3494,8 @@ int main(int argc, char* argv[]) {
                 std::optional<PeerEndpoint> ltc_local_daemon;
                 std::string ltc_daemon_str = "(seed-only)";
                 if (has_local_daemon) {
-                    std::string p2p_host = coind_p2p_address.empty() ? rpc_host : coind_p2p_address;
-                    uint16_t p2p_port = static_cast<uint16_t>(
-                        coind_p2p_port > 0 ? coind_p2p_port : 19335);
+                    const std::string& p2p_host = ltc_daemon_target->first;
+                    const uint16_t p2p_port = ltc_daemon_target->second;
                     ltc_local_daemon = PeerEndpoint::from(p2p_host, p2p_port);
                     if (ltc_local_daemon) {
                         ltc_daemon_str = ltc_local_daemon->to_string();
@@ -3519,18 +3528,23 @@ int main(int argc, char* argv[]) {
                 // Feed mempool transactions into Mempool
                 LOG_INFO << "[EMB-LTC] Wiring P2P tx → Mempool callback";
                 // Admission refuses what an embedded block can never carry
-                // (Mempool::admit: txs with an MWEB part, pegin outputs
-                // without a kernel, empty vin/vout, a loose HogEx) and what is
-                // not final in the next block. An admission that priced a tx
+                // (Mempool::admit: Core CheckTransaction and the mempool
+                // coinbase rule, a loose HogEx, witness data on a chain
+                // without segwit, txs with an MWEB part, pegin outputs
+                // without a kernel) and what is not final in the next block. An admission that priced a tx
                 // (it, a child waiting for it, an orphan it resolved) asks for
                 // a template rebuild, paced to one a second (#2137 S1): the
                 // share-driven refreshes left templates tens of seconds old.
                 embedded_broadcaster->set_on_new_tx(
                     [pool = embedded_pool.get(),
+                     bc = embedded_broadcaster.get(),
                      utxo = ltc_utxo_cache.get(),
                      &web_server](const std::string& peer_key,
                                   const ltc::coin::Transaction& tx) {
                         ltc::coin::MutableTransaction mtx(tx);
+                        // Who sent this copy (relay eligibility, by wtxid);
+                        // the protected peer counts while its slot is handshaked.
+                        ltc::coin::note_relayed_tx(*pool, *bc, peer_key, mtx);
                         const uint64_t priced_before = pool->priced_changes();
                         // Against the view the pool prices against (the full set
                         // once it completed: an unknown input is an orphan there).
@@ -8393,8 +8407,10 @@ int main(int argc, char* argv[]) {
                     };
 
                     // P2P port: explicit (7th field) or auto-detected from symbol
+                    int spec_p2p_port = -1;   // the spec's own field (local daemon)
                     if (parts.size() >= 7 && !parts[6].empty()) {
                         cfg.p2p_port = static_cast<uint16_t>(std::stoul(parts[6]));
+                        spec_p2p_port = cfg.p2p_port;
                     } else {
                         int auto_port = get_coin_p2p_port(cfg.symbol, settings->m_testnet);
                         if (auto_port > 0) {
@@ -8402,18 +8418,20 @@ int main(int argc, char* argv[]) {
                             LOG_INFO << "Auto-detected P2P port for " << cfg.symbol << ": " << auto_port;
                         }
                     }
-                    // P2P address: prefer chain-specific flags, then --merged-coind-p2p-address
-                    if (cfg.symbol == "DOGE" && !doge_p2p_address.empty()) {
-                        cfg.p2p_address = doge_p2p_address;
-                    } else if (!merged_coind_p2p_address.empty()) {
-                        cfg.p2p_address = merged_coind_p2p_address;
-                    } else {
-                        cfg.p2p_address = cfg.rpc_host;
-                    }
                     // --doge-p2p-port overrides auto-detected port
                     if (cfg.symbol == "DOGE" && doge_p2p_port > 0) {
                         cfg.p2p_port = static_cast<uint16_t>(doge_p2p_port);
                         LOG_INFO << "DOGE P2P port overridden via --doge-p2p-port: " << doge_p2p_port;
+                    }
+                    // The local daemon (the broadcaster's protected peer) only
+                    // when configured: --doge-p2p-*, --merged-coind-p2p-*, the
+                    // spec's P2P port. Otherwise none (seed-only), never the
+                    // RPC host at the default port.
+                    {
+                        const auto target = c2pool::ltc_doge::merged_daemon_target(
+                            cfg.symbol, doge_p2p_address, doge_p2p_port, merged_coind_p2p_address,
+                            spec_p2p_port, cfg.rpc_host, cfg.p2p_port);
+                        cfg.p2p_address = target ? target->first : std::string();
                     }
                     // --no-embedded-doge: no DOGE networking of its own at all
                     // (no header chain, no P2P peers, no DNS seeds), even with a
@@ -8470,8 +8488,10 @@ int main(int argc, char* argv[]) {
                         doge::coin::start_doge_chain(*doge_chain, doge_header_checkpoint_str,
                                                      doge::coin::doge_genesis_header(settings->m_testnet, doge_testnet4alpha));
 
-                        if (!doge_pool)
+                        if (!doge_pool) {
                             doge_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
+                            doge_pool->enable_relay_quorum(true);   // as the LTC pool
+                        }
 
                         // The full DOGE UTXO set, built from genesis and strictly
                         // connected. Once it has reached the header tip (synced),
@@ -8905,9 +8925,11 @@ int main(int argc, char* argv[]) {
                                 // Wire DOGE mempool: feed P2P transactions into the template builder's pool
                                 if (doge_pool) {
                                     broadcaster->set_on_new_tx(
-                                        [pool = doge_pool.get()](const std::string& peer_key,
+                                        [pool = doge_pool.get(), bc = broadcaster.get()](const std::string& peer_key,
                                                                  const ltc::coin::Transaction& tx) {
                                             ltc::coin::MutableTransaction mtx(tx);
+                                            // Who sent this copy (relay eligibility, as LTC).
+                                            ltc::coin::note_relayed_tx(*pool, *bc, peer_key, mtx);
                                             // Priced against the set the pool prices against
                                             // (the full set once it is live).
                                             bool added = pool->add_tx(mtx, pool->utxo());
@@ -9218,10 +9240,10 @@ int main(int argc, char* argv[]) {
                                             return std::nullopt;
                                         return e->prev_hash;
                                     };
-                                    // A body about to move the tip (its header taken from it): the
-                                    // txs it confirmed leave the pool first, so no template built on
-                                    // the new tip can carry them.
-                                    host.clean_before_header =
+                                    // A body whose header the chain took onto its active chain: the
+                                    // txs it confirmed leave the pool (a template on the new tip
+                                    // waits for that: Mempool::cleaned_for).
+                                    host.clean_for_header =
                                         [pool = doge_pool.get()](const ltc::coin::BlockType& b, uint32_t h) {
                                             if (!pool)
                                                 return;
@@ -9433,7 +9455,7 @@ int main(int argc, char* argv[]) {
                                             return std::nullopt;
                                         return e->prev_hash;
                                     };
-                                    host.clean_before_header =
+                                    host.clean_for_header =
                                         [pool, full](const ltc::coin::BlockType& b, uint32_t h) {
                                             if (!full->live.load())
                                                 return;
@@ -9630,7 +9652,10 @@ int main(int argc, char* argv[]) {
                                 // "full": anchor, complete, coins, IBD progress, strict
                                 // refusals) with the accrual set's figures under "accrual"
                                 // while it still runs; mode "accrual" without the full set.
-                                // Added next to the coin metrics already wired (LTC's).
+                                // "doge_mempool": the DOGE pool's admission and template
+                                // counters (Mempool::reject_stats_json: templates built,
+                                // degraded by code). Added next to the coin metrics already
+                                // wired (LTC's).
                                 if (doge_lane || doge_full_lane) {
                                     auto* mi = web_server.get_mining_interface();
                                     auto prev_metrics = mi->coin_metrics_fn();
@@ -9638,10 +9663,13 @@ int main(int argc, char* argv[]) {
                                         [prev_metrics, accrual = std::weak_ptr<doge::coin::UtxoLane>(doge_lane),
                                          full_lane = std::weak_ptr<doge::coin::UtxoLane>(doge_full_lane),
                                          acc_utxo = doge_utxo_cache.get(), full_utxo = doge_full_cache.get(),
-                                         dc = doge_chain.get(), full = doge_full, sched, sched_sync, range_sync]() {
+                                         dc = doge_chain.get(), full = doge_full, sched, sched_sync, range_sync,
+                                         dpool = doge_pool.get()]() {
                                             nlohmann::json j = prev_metrics ? prev_metrics() : nlohmann::json::object();
                                             if (!j.is_object())
                                                 j = nlohmann::json::object();
+                                            if (dpool)
+                                                j["doge_mempool"] = dpool->reject_stats_json();
                                             const uint32_t tip = dc->height();
                                             auto describe = [tip](const doge::coin::UtxoLane& l,
                                                                   const core::coin::UTXOViewCache* u) {
@@ -9732,6 +9760,16 @@ int main(int argc, char* argv[]) {
                                         const ltc::coin::BlockType& block) {
                                         auto packed_hdr = pack(static_cast<const ltc::coin::BlockHeaderType&>(block));
                                         auto block_hash = Hash(packed_hdr.get_span());
+                                        // A body that is not the one its header commits to
+                                        // (or carries witness data) is discarded before the
+                                        // lanes or the pool's cleanup see it.
+                                        if (!doge::coin::body_matches_header(block)) {
+                                            LOG_WARNING << "[EMB-DOGE] Full block " << block_hash.GetHex().substr(0, 16)
+                                                        << "... from " << peer
+                                                        << ": its transactions are not the ones its header commits to"
+                                                           " (or carry witness data); discarded";
+                                            return;
+                                        }
                                         uint32_t height = 0;
                                         if (chain) {
                                             auto entry = chain->get_header(block_hash);
@@ -9796,15 +9834,16 @@ int main(int argc, char* argv[]) {
                                                         full_db->put_raw_block(height, raw);
                                                         full_db->prune_raw_blocks(height, explorer_depth_doge);
                                                     }
-                                                    // A body that cannot be placed runs no pass; nor
-                                                    // does an old one (a late copy) that connected
-                                                    // nothing; only the tip's moves the tip height.
-                                                    if (height == 0)
+                                                    // Only a body on the active chain runs the pool's
+                                                    // pass (doge::coin::pool_pass_for_body); only the
+                                                    // tip's moves the tip height.
+                                                    const auto pass = doge::coin::pool_pass_for_body(
+                                                        block_hash, height, doge::coin::active_hash_at(chain, height),
+                                                        chain ? chain->height() : 0,
+                                                        fed.fed == doge::coin::UtxoLane::Fed::Connected);
+                                                    if (!pass.clean)
                                                         return;
-                                                    if (fed.fed != doge::coin::UtxoLane::Fed::Connected
-                                                        && (!chain || height + 1 < chain->height()))
-                                                        return;
-                                                    if (chain && height == chain->height())
+                                                    if (pass.set_tip)
                                                         pool->set_tip_height(height);
                                                     pool->remove_for_block(block);
                                                     if (utxo) {
@@ -9901,10 +9940,13 @@ int main(int argc, char* argv[]) {
                                         // the full lane asked for near the tip) that connected
                                         // nothing runs no pass: it would only push the tip out of
                                         // the pool's cleaned-for list.
-                                        const bool current = !doge_lane || connected_now
-                                                             || (chain && height + 1 >= chain->height());
-                                        if (pool && height > 0 && current) {
-                                            if (chain && height == chain->height())
+                                        // Only a body on the active chain runs it
+                                        // (doge::coin::pool_pass_for_body).
+                                        const auto pass = doge::coin::pool_pass_for_body(
+                                            block_hash, height, doge::coin::active_hash_at(chain, height),
+                                            chain ? chain->height() : 0, !doge_lane || connected_now);
+                                        if (pool && pass.clean) {
+                                            if (pass.set_tip)
                                                 pool->set_tip_height(height);
                                             pool->remove_for_block(block);
                                             if (utxo) {
@@ -9944,6 +9986,9 @@ int main(int argc, char* argv[]) {
                                              doge_full_lane, fpool, full, announcer, tip_rr,
                                              old_tip, old_height, new_tip, new_height]() {
                                       try {
+                                        // Admission's finality: the block after the new tip.
+                                        if (pool)
+                                            doge::coin::set_lock_time_cutoff(*pool, *chain, new_tip);
                                         // The full set's lane sees every tip change (on its pool).
                                         if (doge_full_lane && fpool && full->schedule_ready.load()) {
                                             boost::asio::post(*fpool, [doge_full_lane, old_tip, old_height, new_tip,
@@ -10009,6 +10054,9 @@ int main(int argc, char* argv[]) {
                                             }); // end post(ioc)
                                     });
                                 LOG_INFO << "[EMB-DOGE] Chain reorg handler registered";
+                                if (doge_pool)
+                                    if (const auto t = doge_chain->tip())
+                                        doge::coin::set_lock_time_cutoff(*doge_pool, *doge_chain, t->block_hash);
                                 // Once at startup: a reorg whose tip was persisted but
                                 // whose UTXO side never ran (crash in between) fires no
                                 // tip change.

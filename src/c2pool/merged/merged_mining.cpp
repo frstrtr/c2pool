@@ -1562,6 +1562,7 @@ bool MergedMiningManager::apply_fetch_locked(size_t index, FetchResult& r)
         break;
     case Kind::new_work:
         chain.current_work = std::move(r.work);
+        update_check_difficulty();
         changed = true;
         if (r.via_failover)
             break;
@@ -1785,6 +1786,19 @@ struct MergedMiningManager::SubmitJob
     double                               difficulty{0.0};
     SubmitVerdict                        verdict;
 };
+
+void MergedMiningManager::update_check_difficulty()
+{
+    // The easiest target of any chain: try_submit_merged_blocks checks a
+    // parent hash against every chain's current target.
+    double easiest = 0.0;
+    for (const auto& c : m_chains) {
+        if (c.current_work.target.IsNull()) continue;
+        const double d = chain::target_to_difficulty(c.current_work.target);
+        if (d > 0.0 && (easiest == 0.0 || d < easiest)) easiest = d;
+    }
+    m_check_difficulty.store(easiest * (1.0 - kCheckDifficultyMargin), std::memory_order_release);
+}
 
 void MergedMiningManager::try_submit_merged_blocks(
     const std::string& parent_header_hex,
