@@ -89,6 +89,10 @@ inline uint256 check_hash_link(const HashLinkT& hash_link,
                                const std::vector<unsigned char>& data,
                                const std::vector<unsigned char>& const_ending = {})
 {
+    // The SHA256 mid-state is 32 bytes (pack.FixedStrType(32)).
+    if (hash_link.m_state.m_data.size() != 32)
+        throw std::runtime_error("check_hash_link: state is not 32 bytes");
+
     const uint64_t extra_length = hash_link.m_length % 64; // 512/8 = 64
 
     // hash_link.extra_data handling:
