@@ -378,7 +378,18 @@ struct AuxPow {
         parent_header.SetNull();
     }
 
-    bool IsNull() const { return parent_header.IsNull(); }
+    /// Whether the proof carries a parent header. A leg-only fixture's parent
+    /// is all zero (SetNull); a real one is not -- even a parent whose nBits
+    /// is 0, as namecoin-core's own regtest mining writes it. Namecoin never
+    /// reads the parent's nBits (BlockHeaderType::IsNull's sentinel): its PoW
+    /// is checked against the aux block's bits (CheckProofOfWork).
+    bool has_parent_header() const {
+        const auto& h = parent_header;
+        return h.m_version != 0 || !h.m_previous_block.IsNull() || !h.m_merkle_root.IsNull()
+            || h.m_timestamp != 0 || h.m_bits != 0 || h.m_nonce != 0;
+    }
+
+    bool IsNull() const { return !has_parent_header(); }
 
     /// Canonical Namecoin CAuxPow wire layout, fenced to the NMC tree (only
     /// core/* + nmc::coin types -- no btc/ or bitcoin_family/ include). A
@@ -520,7 +531,7 @@ struct AuxPow {
         // The equality gate only fires once a parent header is present: a real
         // proof always carries one, but a leg-only structural fixture leaves it
         // null and has nothing to match against yet (step 2 may also pend).
-        if (!parent_header.IsNull() &&
+        if (has_parent_header() &&
             reconstructed_parent_merkle != parent_header.m_merkle_root)
             return CheckResult::INVALID;
 
@@ -537,7 +548,7 @@ struct AuxPow {
         // the aux header's difficulty): step 4 is skipped and the proof stays
         // INCOMPLETE, mirroring the null-parent / no-marker gates above.
         bool parent_pow_ok = false;
-        if (!parent_header.IsNull() && aux_bits != 0) {
+        if (has_parent_header() && aux_bits != 0) {
             uint256 parent_powhash = pow_hash(parent_header);
             uint256 aux_target     = chain::bits_to_target(aux_bits);
             // Valid PoW means hash <= target, i.e. NOT (hash > target) — same
@@ -550,7 +561,7 @@ struct AuxPow {
         // Only a structurally-complete proof is VALID: all four legs satisfied
         // against a real parent header, a matched MM-marker commitment, and a
         // parent PoW that clears the aux target. Anything short stays INCOMPLETE.
-        if (parent_pow_ok && mm_marker_matched && !parent_header.IsNull())
+        if (parent_pow_ok && mm_marker_matched && has_parent_header())
             return CheckResult::VALID;
 
         return CheckResult::INCOMPLETE;
@@ -613,6 +624,13 @@ struct NMCChainParams {
     //   sentinel); live cross-check vs .140 namecoind deferred to PE item4 soak.
     int32_t aux_chain_id{static_cast<int32_t>(NMC_AUXPOW_CHAIN_ID)};                // = 0x0001; namecoin-core@6697dba src/kernel/chainparams.cpp:179/345/620/725
 
+    // segwit_height: consensus.SegwitHeight, from namecoin-core
+    // src/kernel/chainparams.cpp (mainnet 475000, testnet 232000, regtest 0).
+    // At and after it a block template activates the segwit rule, and its
+    // coinbase carries the witness commitment. -1 (unset): never.
+    int32_t segwit_height{-1};
+    bool is_segwit_active(int32_t height) const { return segwit_height >= 0 && height >= segwit_height; }
+
     int64_t difficulty_adjustment_interval() const {
         return target_timespan / target_spacing;
     }
@@ -653,6 +671,7 @@ struct NMCChainParams {
         // (src/kernel/chainparams.cpp). AuxPoW MAY appear at/after height 19200;
         // chain_id stays 1 (field default, nAuxpowChainId = 0x0001).
         p.auxpow_activation_height = 19200;
+        p.segwit_height = 475000;   // CMainParams consensus.SegwitHeight
         return p;
     }
 
@@ -681,6 +700,7 @@ struct NMCChainParams {
         // (fStrictChainId=false). AuxPoW is active from genesis on testnet, so
         // is_auxpow_active(0) must be true.
         p.auxpow_activation_height = 0;
+        p.segwit_height = 232000;   // CTestNetParams consensus.SegwitHeight
         return p;
     }
 
@@ -723,6 +743,42 @@ struct NMCChainParams {
         g.m_timestamp = 1303000001;
         g.m_bits      = 0x1c007fff;
         g.m_nonce     = 0xa21ea192;  // 2719621522
+        return g;
+    }
+
+    /// NMC regtest params, from namecoin-core src/kernel/chainparams.cpp
+    /// CRegTestParams: powLimit 2^255-1, a one-day timespan with 10-minute
+    /// spacing, fPowAllowMinDifficultyBlocks and fPowNoRetargeting,
+    /// nAuxpowStartHeight 0, nAuxpowChainId 1, pchMessageStart fabfb5da, and
+    /// Bitcoin's regtest genesis (CreateTestnetGenesisBlock(1296688602, 2,
+    /// 0x207fffff, 1, 50 * COIN), hash 0f9188f1..2206).
+    static constexpr int64_t REGTEST_TARGET_TIMESPAN = 24 * 60 * 60;   // one day
+    static constexpr int64_t REGTEST_TARGET_SPACING  = 600;            // 10 minutes
+
+    static NMCChainParams regtest() {
+        NMCChainParams p;
+        p.target_timespan = REGTEST_TARGET_TIMESPAN;
+        p.target_spacing  = REGTEST_TARGET_SPACING;
+        p.allow_min_difficulty = true;
+        p.no_retargeting = true;
+        p.pow_limit.SetHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        p.genesis_hash.SetHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+        p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
+        p.auxpow_activation_height = 0;
+        p.segwit_height = 0;        // CRegTestParams consensus.SegwitHeight
+        return p;
+    }
+
+    /// Namecoin regtest genesis header (Bitcoin's regtest genesis).
+    /// SHA256d(header) == regtest().genesis_hash.
+    static BlockHeaderType regtest_genesis_header() {
+        BlockHeaderType g;
+        g.m_previous_block.SetNull();
+        g.m_version = 1;
+        g.m_merkle_root.SetHex("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
+        g.m_timestamp = 1296688602;
+        g.m_bits      = 0x207fffff;
+        g.m_nonce     = 2;
         return g;
     }
 };

@@ -342,7 +342,7 @@ if (BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/src/impl/xmr/stratum/xmr_stratum.cpp)
     target_compile_features(v37_xmr_stratum_resume_kat PRIVATE cxx_std_20)
     target_include_directories(v37_xmr_stratum_resume_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_coin Threads::Threads)
+    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_pathb xmr_coin Threads::Threads)
     add_test(NAME v37_xmr_stratum_resume_kat COMMAND v37_xmr_stratum_resume_kat)
     # v37_xmr_stratum_dos_kat (NET-DOS, stratum): the listener's DoS policy over
     # loopback from 127.0.0.x source addresses -- the minimum requested
@@ -422,6 +422,8 @@ if (BUILD_TESTING)
         target_compile_definitions(v37_xmr_o2_randomx_kat PRIVATE V37_XMR_O2_WITH_RANDOMX)
         target_link_libraries(v37_xmr_o2_randomx_kat PRIVATE xmr_coin randomx Threads::Threads)
         add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat)
+        # Suite D's wall figures and its key bound are taken with no other test running.
+        set_tests_properties(v37_xmr_o2_randomx_kat PROPERTIES RUN_SERIAL TRUE)
         # v37_xmr_rx_seed_switch_kat (RX-SEED-SWITCH): the light verifier and the
         # stratum share check across an UN-ANNOUNCED RandomX seed switch (no
         # next_seed_hash, the native template path): every hash equals a fresh
@@ -640,6 +642,14 @@ if (BUILD_TESTING)
             add_test(NAME ${_pathb_relay_kat} COMMAND ${_pathb_relay_kat})
         endif()
     endforeach()
+    # v37_xmr_relay_discovery_kat never runs while a v37_xmr_pathb_node_kat shard runs: it holds every shard's
+    # RESOURCE_LOCK, listed in the GLOBAL property V37_PATHB_NODE_KAT_LOCKS (set in src/impl/xmr/pathb/test).
+    get_property(_node_kat_locks GLOBAL PROPERTY V37_PATHB_NODE_KAT_LOCKS)
+    if (NOT _node_kat_locks)
+        message(FATAL_ERROR
+            "V37_PATHB_NODE_KAT_LOCKS is empty: src/impl/xmr/pathb/test must be configured before src/c2pool/v37/test")
+    endif()
+    set_tests_properties(v37_xmr_relay_discovery_kat PROPERTIES RESOURCE_LOCK "${_node_kat_locks}")
     #   v37_xmr_ctx_pow_kat        receipt CONTEXT WORK: a Monero block a peer
     #                               serves as a receipt's context (FB_CTX) is
     #                               used only if our own verified chain index

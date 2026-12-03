@@ -73,8 +73,13 @@ bch::coin::BlockType make_block(const uint256& prev, uint32_t nonce) {
     b.m_merkle_root.SetHex(
         "1111111111111111111111111111111111111111111111111111111111111111");
     b.m_timestamp = 1500000000 + nonce;   // pre-ASERT-anchor era timestamps
-    b.m_bits = 0x1d00ffff;
+    // Minable PoW (regtest powLimit; the params below use it): every header
+    // is PoW-checked.
+    b.m_bits = 0x207fffff;
     b.m_nonce = nonce;
+    while (!bch::coin::check_pow(bch::coin::block_hash(static_cast<const bch::coin::BlockHeaderType&>(b)),
+                                 b.m_bits, bch::coin::bch_pow_limit_regtest()))
+        ++b.m_nonce;
     return b;
 }
 
@@ -117,10 +122,10 @@ int main() {
     // Header chain seeded at the synthetic checkpoint = seed_hash @ H.
     BCHChainParams params = BCHChainParams::mainnet();
     params.fast_start_checkpoint = BCHChainParams::Checkpoint{H, seed_hash};
+    params.pow_limit = bch_pow_limit_regtest();   // minable test PoW
     HeaderChain chain(params);
     CHECK(chain.init());
     CHECK(chain.tip() && chain.tip()->block_hash == seed_hash);
-    chain.set_peer_tip_height(H + 5000);   // far-ahead tip => structural-only (PoW skipped)
 
     // UTXO view: X, Y, Z all live at start.
     uint256 hx; hx.SetHex(OUTPOINT_X);

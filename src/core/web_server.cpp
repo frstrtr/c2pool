@@ -1837,7 +1837,19 @@ MiningInterface::build_job_coinbase(
     if (tmpl.contains("bits"))
         bits = static_cast<uint32_t>(std::stoul(
             tmpl["bits"].get<std::string>(), nullptr, 16));
-    uint32_t timestamp = tmpl.value("curtime", uint32_t(0));
+    // The template's curtime: an integer above zero, else 0 (none). The
+    // ref_hash timestamp and the job header's curtime are this one value.
+    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
+        const auto it = tmpl.find("curtime");
+        if (it == tmpl.end())
+            return 0;
+        if (it->is_number_unsigned())
+            return static_cast<uint32_t>(it->get<uint64_t>());
+        if (it->is_number_integer() && it->get<int64_t>() > 0)
+            return static_cast<uint32_t>(it->get<int64_t>());
+        return 0;
+    }();
+    uint32_t timestamp = tmpl_curtime;
 
     std::vector<uint256> branches_u256;
     branches_u256.reserve(ws.merkle_branches.size());
@@ -1981,6 +1993,36 @@ MiningInterface::build_job_coinbase(
     // The generation's shared tx hex: every job of every session built on
     // this template points at the same vector.
     snap.tx_data = ws.tx_data;
+    // The header this coinbase belongs to, from the same frozen template
+    // (tmpl is ws.tmpl, the one the coinbase's height and the ref_hash's bits
+    // and timestamp were read from; WorkSnapshot::has_header: the session
+    // issues them as one job). Only a template naming a non-zero parent,
+    // non-zero bits and a height; else none, and a job under
+    // require_job_snapshot is held. A field of another type reads as absent.
+    {
+        const auto str = [&tmpl](const char* key) {
+            const auto it = tmpl.find(key);
+            return it != tmpl.end() && it->is_string() ? it->get<std::string>() : std::string();
+        };
+        const std::string prev_hex = str("previousblockhash");
+        const std::string bits_hex = str("bits");
+        const auto height_it = tmpl.find("height");
+        const auto version_it = tmpl.find("version");
+        const bool prev_ok = !prev_hex.empty() && prev_hex.find_first_not_of('0') != std::string::npos;
+        const bool bits_ok = !bits_hex.empty() && bits_hex.find_first_not_of('0') != std::string::npos;
+        const bool height_ok = height_it != tmpl.end() && height_it->is_number_integer()
+                               && height_it->get<int64_t>() > 0;
+        if (prev_ok && bits_ok && height_ok) {
+            snap.has_header = true;
+            snap.gbt_prevhash = prev_hex;
+            snap.header_version = version_it != tmpl.end() && version_it->is_number_integer()
+                                      ? static_cast<uint32_t>(version_it->get<int64_t>())
+                                      : 0x20000000u;
+            snap.block_nbits_hex = bits_hex;
+            snap.curtime = tmpl_curtime;
+            snap.height = static_cast<uint32_t>(height_it->get<int64_t>());
+        }
+    }
     return {std::move(cb1), std::move(cb2), std::move(snap)};
 }
 
@@ -3159,6 +3201,16 @@ nlohmann::json MiningInterface::getinfo(const std::string& request_id)
         if (!m_cached_template.is_null() && m_cached_template.contains("height"))
             block_height = m_cached_template["height"].get<uint64_t>();
     }
+    // #891 coin-side: coin targets that drive their own work pipeline (DASH)
+    // never fill m_cached_template, so "blocks" stayed 0 on a node synced to
+    // the mainnet tip while networkhashps was already live. Fall back to the
+    // same coin-work summary /local_stats reads for block_value_height. Called
+    // after the block above so m_work_mutex is not held across the hook.
+    if (block_height == 0 && m_coin_work_fn) {
+        auto cw = m_coin_work_fn();
+        if (cw.valid)
+            block_height = cw.height;
+    }
     // Real network hashrate -- same source as /global_rate (net_difficulty
     // * 2^32 / block_period, template fallback). Previously left at 0.0,
     // which made the dashboard graphs/stats tabs report networkhashps:0
@@ -3608,6 +3660,9 @@ std::string MiningInterface::block_explorer_prefix() const
         for (auto& ch : label) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
         if (label == "BCH") return "https://blockchair.com/bitcoin-cash/block/";
         if (label == "NMC") return "https://nmc.tokenview.io/en/blockdetail/";
+        // BIP-110 runs on Blockchain::BITCOIN, but a Bitcoin explorer holds
+        // none of its fork blocks: the node's own explorer, or no link.
+        if (label == "BIP110") return own_explorer_block_prefix();
     }
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -3621,6 +3676,16 @@ std::string MiningInterface::block_explorer_prefix() const
     case Blockchain::DIGIBYTE: return "https://digiexplorer.info/block/";
     default:                   return "";   // unknown coin -> caller emits null
     }
+}
+
+std::string MiningInterface::own_explorer_block_prefix() const
+{
+    if (!m_explorer_enabled)
+        return "";
+    std::string base = m_explorer_url.empty() ? std::string("/explorer") : m_explorer_url;
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
+    return base + "/block?q=";
 }
 
 std::string MiningInterface::merged_block_explorer_prefix(const std::string& chain_label,
@@ -7523,7 +7588,36 @@ nlohmann::json MiningInterface::rest_local_stats()
     // set_stratum_hashrate_fn only once it is actually listening. Display
     // only; reads a std::function set at startup, no tracker or peer state,
     // so no new lock surface.
-    result["node_role"] = m_stratum_hashrate_fn ? "mining" : "relay";
+    //
+    // Daemonless basis (#942 residual): an acceptor with no template source
+    // cannot hand a miner any work, so that node is a relay too. "none" is
+    // asserted ONLY when a coin node is attached and reports neither an
+    // embedded template source nor an RPC client. Lanes that never attach one
+    // (btc, dgb, bch, dash without dashd) emit template_source null, meaning
+    // unknown, and keep the Stratum basis: a missing signal is not evidence
+    // that there is no daemon. Same flags /api/node_topology reads on this
+    // thread; no tracker or peer state, so no new lock surface.
+    const bool ts_embedded = m_embedded_display_override.value_or(
+        m_coin_node && m_coin_node->is_embedded());
+    const bool ts_rpc = (m_coin_node && m_coin_node->has_rpc())
+                        || m_coin_rpc_available.load(std::memory_order_relaxed);
+    const char* template_source = nullptr;
+    if (ts_embedded && ts_rpc) template_source = "embedded+rpc";
+    else if (ts_embedded)      template_source = "embedded";
+    else if (ts_rpc)           template_source = "rpc";
+    else if (m_coin_node)      template_source = "none";
+    if (template_source)
+        result["template_source"] = template_source;
+    else
+        result["template_source"] = nullptr;
+
+    const bool has_acceptor = static_cast<bool>(m_stratum_hashrate_fn);
+    const bool no_template  = template_source
+                              && std::string(template_source) == "none";
+    result["node_role"] = (has_acceptor && !no_template) ? "mining" : "relay";
+    result["node_role_basis"] = !has_acceptor ? "no_stratum"
+                              : no_template   ? "no_template_source"
+                                              : "stratum";
 
     // #959 active/total: a session count alone hides dead rigs that stay
     // authorized, so the headline splits live contributors from SILENT
@@ -8145,6 +8239,59 @@ nlohmann::json MiningInterface::rest_local_stats()
         result["merged_rebuild"]["jobs_merged_other_best"] = m_merged_basis_mismatch_jobs.load();
     }
 
+    // Pool-stats-site fields, additive (the fields p2pool forks serve for
+    // pool listing monitors; p2poolBCH web.py local_stats):
+    //   network_height       the height of the block the template builds
+    //                        (getblocktemplate "height"); null without one.
+    //   payment_scheme       set_payment_scheme ("PPLNS" unless the node
+    //                        pays one address: "SOLO").
+    //   last_block_found     ts of the newest CONFIRMED found block of this
+    //                        node's primary chain in the found-block ledger
+    //                        (pending, orphaned and stale rows skipped); null
+    //                        if none.
+    //   miner_count          distinct miner addresses among the connected
+    //                        stratum workers (a rig suffix is not a miner).
+    //   min_payout_threshold the smallest payout, in coins
+    //                        (set_min_payout_threshold_sat); null when unset.
+    {
+        nlohmann::json network_height = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_work_mutex);
+            if (!m_cached_template.is_null() && m_cached_template.contains("height")
+                && m_cached_template["height"].is_number_integer())
+                network_height = m_cached_template["height"].get<int64_t>();
+        }
+        if (network_height.is_null() && coin_work.valid && coin_work.height > 0)
+            network_height = static_cast<int64_t>(coin_work.height);
+        result["network_height"] = std::move(network_height);
+        {
+            std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
+            result["payment_scheme"] = m_payment_scheme;
+        }
+        {
+            uint64_t last_ts = 0;
+            std::lock_guard<std::mutex> lock(m_blocks_mutex);
+            for (const auto& b : m_found_blocks) {
+                if (b.status != BlockStatus::confirmed || !is_primary_found_block(b))
+                    continue;
+                if (b.ts > last_ts) last_ts = b.ts;
+            }
+            result["last_block_found"] = last_ts ? nlohmann::json(last_ts) : nlohmann::json(nullptr);
+        }
+        {
+            std::set<std::string> miners;
+            for (const auto& [sid, w] : effective_stratum_workers()) {
+                const std::string base = w.username.substr(0, w.username.find('.'));
+                if (!base.empty())
+                    miners.insert(base);
+            }
+            result["miner_count"] = static_cast<uint64_t>(miners.size());
+        }
+        const int64_t dust = m_min_payout_threshold_sat.load(std::memory_order_relaxed);
+        result["min_payout_threshold"] = dust >= 0 ? nlohmann::json(static_cast<double>(dust) / 1e8)
+                                                   : nlohmann::json(nullptr);
+    }
+
     // Coin-side metrics (LTC embedded: "ltc_mweb" — the MWEB state window,
     // compact-block and full-block fetch counters).
     coin_metrics_fn_t coin_metrics;
@@ -8392,10 +8539,14 @@ nlohmann::json MiningInterface::rest_web_currency_info()
             result["address_explorer_url_prefix"] = m_custom_address_explorer;
             result["block_explorer_url_prefix"]   = m_custom_block_explorer;
             result["tx_explorer_url_prefix"]      = m_custom_tx_explorer;
+        } else if (const std::string own = own_explorer_block_prefix(); !own.empty()) {
+            // No public explorer indexes the BIP-110 fork. The node's bundled
+            // explorer serves blocks (/block?q=); it has no address page and
+            // resolves mempool txs only, so those two prefixes stay absent.
+            result["block_explorer_url_prefix"] = own;
         }
-        // else: no public BIP-110 fork explorer exists yet -> omit the prefixes
-        // entirely (honesty rule: the frontend renders NO explorer link rather
-        // than a wrong mainnet-Bitcoin URL for a fork-chain hash).
+        // else (explorer off): no prefixes -> the frontend renders no explorer
+        // link, never a mainnet-Bitcoin URL for a fork-chain hash.
     } else
     switch (m_blockchain) {
     case Blockchain::LITECOIN:
@@ -8583,10 +8734,12 @@ nlohmann::json MiningInterface::rest_web_currency_info()
                 {"name",   result.value("name",   std::string())},
                 {"primary", true},
             };
-            if (result.contains("address_explorer_url_prefix")) {
-                primary["address_explorer_url_prefix"] = result["address_explorer_url_prefix"];
-                primary["block_explorer_url_prefix"]   = result["block_explorer_url_prefix"];
-                primary["tx_explorer_url_prefix"]      = result["tx_explorer_url_prefix"];
+            // Each prefix on its own: a coin may carry a block prefix alone.
+            for (const char* key : {"address_explorer_url_prefix",
+                                    "block_explorer_url_prefix",
+                                    "tx_explorer_url_prefix"}) {
+                if (result.contains(key))
+                    primary[key] = result[key];
             }
             coins.push_back(primary);
         }
@@ -9996,16 +10149,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
         nlohmann::json blocks_arr = nlohmann::json::array();
         int blocks_found = 0;
         double confirmed_rewards = 0, maturing_rewards = 0;
-        // Block explorer URL prefix — use custom if set, else Blockchair
-        std::string explorer_prefix;
-        if (!m_custom_block_explorer.empty()) {
-            explorer_prefix = m_custom_block_explorer;
-        } else {
-            bool is_ltc = (m_blockchain == Blockchain::LITECOIN);
-            explorer_prefix = is_ltc
-                ? (m_testnet ? "https://blockchair.com/litecoin/testnet/block/" : "https://blockchair.com/litecoin/block/")
-                : "https://blockchair.com/bitcoin/block/";
-        }
+        // The coin's own block explorer (the /recent_blocks prefix); none
+        // known -> explorer_url null.
+        const std::string explorer_prefix = block_explorer_prefix();
 
         // One payee, however the address is spelled: compared by the script
         // it pays (found_block_miner_pays; a pre-fix raw-hex row by the hash
@@ -10032,7 +10178,9 @@ nlohmann::json MiningInterface::rest_miner_payouts(const std::string& address)
                         {"block_height", b.height},
                         {"block_hash", b.hash},
                         {"block_reward", payout_estimate},
-                        {"explorer_url", explorer_prefix + b.hash},
+                        {"explorer_url", explorer_prefix.empty()
+                                             ? nlohmann::json(nullptr)
+                                             : nlohmann::json(explorer_prefix + b.hash)},
                         {"status", status_str[static_cast<int>(b.status)]},
                         {"estimated_payout", payout_estimate},
                         {"confirmations", b.confirmations},
@@ -13894,6 +14042,50 @@ nlohmann::json MiningInterface::mining_authorize(const std::string& username, co
     return true;
 }
 
+namespace {
+// The primary address of a stratum login: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME].
+std::string stratum_primary_address(const std::string& username)
+{
+    std::string primary_addr = username;
+    auto dot_pos = primary_addr.rfind('.');
+    if (dot_pos != std::string::npos && dot_pos > 20)
+        primary_addr = primary_addr.substr(0, dot_pos);
+    auto comma_pos = primary_addr.find(',');
+    if (comma_pos != std::string::npos)
+        primary_addr = primary_addr.substr(0, comma_pos);
+    return primary_addr;
+}
+} // namespace
+
+std::string MiningInterface::submit_miner(const std::string& username) const
+{
+    if (m_solo_mode)
+        return m_solo_address.empty() ? username : m_solo_address;
+    return stratum_primary_address(username);
+}
+
+double MiningInterface::merged_check_difficulty() const
+{
+    return m_mm_manager ? m_mm_manager->check_difficulty() : 0.0;
+}
+
+void MiningInterface::check_merged_submission(const std::string& username,
+                                              const std::string& extranonce1,
+                                              const std::string& extranonce2,
+                                              const std::string& ntime,
+                                              const std::string& nonce,
+                                              const JobSnapshot* job)
+{
+    if (!m_mm_manager || extranonce1.empty()) return;
+    const std::string header_hex = derive_block_header_hex(extranonce1, extranonce2, ntime, nonce, job);
+    if (header_hex.empty()) return;
+    const auto header_bytes = ParseHex(header_hex);
+    const core::stratum::SharePow header_pow =
+        submission_pow(header_bytes, job ? &job->gate_pow : nullptr);
+    check_merged_mining(header_hex, extranonce1, extranonce2, job,
+                        submit_miner(username), uint256(), {}, &header_pow);
+}
+
 nlohmann::json MiningInterface::mining_submit(const std::string& username, const std::string& job_id, const std::string& extranonce1, const std::string& extranonce2, const std::string& ntime, const std::string& nonce, const std::string& request_id,
     const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const JobSnapshot* job)
@@ -13936,7 +14128,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
         LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
-        std::string payout_address = m_solo_address.empty() ? username : m_solo_address;
+        std::string payout_address = submit_miner(username);
         
         // Calculate payout allocation if we have a payout manager
         if (m_payout_manager_ptr) {
@@ -14053,15 +14245,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
         // Extract primary address from multiaddress username format.
         // Format: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME]
-        std::string primary_addr = username;
-        {
-            auto dot_pos = primary_addr.rfind('.');
-            if (dot_pos != std::string::npos && dot_pos > 20)
-                primary_addr = primary_addr.substr(0, dot_pos);
-            auto comma_pos = primary_addr.find(',');
-            if (comma_pos != std::string::npos)
-                primary_addr = primary_addr.substr(0, comma_pos);
-        }
+        std::string primary_addr = submit_miner(username);
         // The share's payout and merged addresses. A stratum job carries the
         // ones its ref_hash committed to (decide_job_payout, at job time: the
         // node fee draw and the redistribution of an empty login happen there,
