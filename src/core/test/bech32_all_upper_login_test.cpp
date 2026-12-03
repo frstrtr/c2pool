@@ -12,9 +12,13 @@
 //   - Mixed case is unchanged: a lower-case hrp with upper-case data reads as
 //     the case-folded address; an upper-case hrp with lower-case data is no
 //     bech32 address.
+//   - An all-upper-case base58 address that starts with a bech32 hrp and
+//     "1" stays a base58 address: is_address_for_chain takes an all-upper-case
+//     string by its hrp only if it decodes under it.
 //   - mining.authorize with an all-upper-case own address: the job pays the
-//     script of its lower-case form (LTC with redistribute_unusable_logins,
-//     BTC, BIP110), through a real core::StratumServer on 127.0.0.1.
+//     script of its lower-case form under the address's 20-byte login key
+//     (LTC with redistribute_unusable_logins, BTC, BIP110), through a real
+//     core::StratumServer on 127.0.0.1.
 // ---------------------------------------------------------------------------
 
 #include <core/address_utils.hpp>
@@ -64,6 +68,13 @@ const std::vector<uint8_t> kProg20 = {0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 
                                       0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43, 0x3b, 0xd6};
 const std::string kProg20Hex = "751e76e8199196d454941c45d1b3a323f1433bd6";
 
+// An LTC P2PKH address (version 0x30) in base58 that is all upper case and
+// starts with "LTC1", and its hash160.
+const std::string kLtcUpperBase58 = "LTC1YBEVYCG48TH96416VKFPG94Y61LC5Y";
+const std::vector<uint8_t> kLtcUpperBase58Hash = {0x57, 0x62, 0xe8, 0x8b, 0xd6, 0x42, 0xd9, 0xad, 0x75, 0x82,
+                                                  0xc2, 0x4c, 0x53, 0x5f, 0x15, 0x63, 0x25, 0xe8, 0xc1, 0xaf};
+const std::string kLtcUpperBase58HashHex = "5762e88bd642d9ad7582c24c535f156325e8c1af";
+
 std::vector<uint8_t> prog32()
 {
     std::vector<uint8_t> p(32);
@@ -76,6 +87,15 @@ Bytes witness_script(const std::vector<uint8_t>& prog)
 {
     Bytes s{0x00, static_cast<unsigned char>(prog.size())};
     s.insert(s.end(), prog.begin(), prog.end());
+    return s;
+}
+
+Bytes p2pkh_script(const std::vector<uint8_t>& hash)
+{
+    Bytes s{0x76, 0xa9, 0x14};
+    s.insert(s.end(), hash.begin(), hash.end());
+    s.push_back(0x88);
+    s.push_back(0xac);
     return s;
 }
 
@@ -137,8 +157,10 @@ TEST(Bech32AllUpper, DecoderComparesTheHrpOfAnAllUpperAddressLowerCased)
         ASSERT_TRUE(bech32::decode_segwit(to_upper(hrp), s.all_upper, witver, prog)) << s.all_upper;
         EXPECT_EQ(witver, 0);
         EXPECT_EQ(prog, kProg20);
-        // Unchanged: a mixed-case address keeps the exact hrp compare.
+        // Unchanged: a mixed-case address keeps the exact hrp compare, so an
+        // upper-case hrp with lower-case data decodes under neither hrp.
         EXPECT_FALSE(bech32::decode_segwit(to_upper(hrp), s.upper_hrp_mixed, witver, prog)) << s.upper_hrp_mixed;
+        EXPECT_FALSE(bech32::decode_segwit(hrp, s.upper_hrp_mixed, witver, prog)) << s.upper_hrp_mixed;
         prog.clear();
         ASSERT_TRUE(bech32::decode_segwit(hrp, s.lower_hrp_mixed, witver, prog)) << s.lower_hrp_mixed;
         EXPECT_EQ(prog, kProg20);
@@ -247,6 +269,32 @@ TEST(Bech32AllUpper, MergedChainAllUpperAddressIsThatChains)
     EXPECT_EQ(r2.primary, to_upper(ltc_addr));
 }
 
+// An all-upper-case base58 address that starts with a bech32 hrp and "1" is
+// no bech32 address: every reader takes it as base58, as typed.
+TEST(Bech32AllUpper, AllUpperBase58AddressStartingWithAnHrpReadsAsBase58)
+{
+    const std::string& a = kLtcUpperBase58;
+    const Bytes p2pkh = p2pkh_script(kLtcUpperBase58Hash);
+    std::string type;
+    EXPECT_EQ(core::address_to_hash160(a, type), kLtcUpperBase58HashHex);
+    EXPECT_EQ(type, "p2pkh");
+    EXPECT_EQ(core::address_to_script(a), p2pkh);
+
+    const auto ltc = ltc::address_acceptance(/*testnet=*/false);
+    Bytes script;
+    EXPECT_EQ(core::classify_address_for_coin(a, ltc, script), core::AddressCoinMatch::Own);
+    EXPECT_EQ(script, p2pkh);
+    EXPECT_EQ(core::decide_payout_address(a, ltc, {}), core::PayoutAddressDecision::AcceptOwn);
+    EXPECT_EQ(core::accepted_payout_script(a, ltc), p2pkh);
+
+    // A chain whose hrp is "ltc" takes it by its base58 version only; an
+    // all-upper-case bech32 address of that hrp it takes by the hrp.
+    EXPECT_TRUE(core::is_address_for_chain(a, {"ltc"}, {0x30}));
+    EXPECT_FALSE(core::is_address_for_chain(a, {"ltc"}, {0x1e}));
+    EXPECT_FALSE(core::is_address_for_chain(a, {"ltc"}, {}));
+    EXPECT_TRUE(core::is_address_for_chain(to_upper(bech32::encode_segwit("ltc", 0, kProg20)), {"ltc"}, {}));
+}
+
 // ── mining.authorize through a real StratumServer ─────────────────────────
 
 namespace {
@@ -256,6 +304,7 @@ struct PayoutSource : core::stratum::IWorkSource {
     core::stratum::StratumConfig cfg;
     mutable std::mutex mu;
     mutable std::vector<Bytes> payouts;
+    mutable std::vector<core::stratum::PayoutKey> keys;   // the login key of every job
 
     const core::stratum::StratumConfig& get_stratum_config() const override { return cfg; }
     std::function<uint256()> get_best_share_hash_fn() const override
@@ -275,6 +324,18 @@ struct PayoutSource : core::stratum::IWorkSource {
     }
     std::vector<std::string> get_stratum_merkle_branches() const override { return {}; }
     std::pair<std::string, std::string> get_coinbase_parts() const override { return {"01000000", "00000000"}; }
+    core::stratum::CoinbaseResult build_connection_coinbase_for(
+        const core::stratum::PayoutKey& key, const uint256& prev, const std::string& extranonce1,
+        const std::vector<unsigned char>& payout,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged, const std::optional<uint16_t>&,
+        const std::optional<double>&) const override
+    {
+        {
+            std::lock_guard<std::mutex> l(mu);
+            keys.push_back(key);
+        }
+        return build_connection_coinbase(prev, extranonce1, payout, merged);
+    }
     core::stratum::CoinbaseResult build_connection_coinbase(
         const uint256&, const std::string&, const std::vector<unsigned char>& payout,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&) const override
@@ -378,6 +439,7 @@ struct LoginOutcome {
     bool authorized{false};
     bool notified{false};          // a job was sent on authorize
     std::optional<Bytes> payout;   // the payout script of the last job (the one sent on authorize)
+    std::optional<core::stratum::PayoutKey> key;   // that job's login key
 };
 
 LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const std::string& user)
@@ -412,6 +474,8 @@ LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const st
     std::lock_guard<std::mutex> l(ws->mu);
     if (!ws->payouts.empty())
         out.payout = ws->payouts.back();
+    if (!ws->keys.empty())
+        out.key = ws->keys.back();
     return out;
 }
 
@@ -425,17 +489,26 @@ std::shared_ptr<PayoutSource> payout_source(const core::CoinAddressAcceptance& a
     return ws;
 }
 
-// One login through a real StratumServer: authorized, and the job sent after
-// the authorize reply pays the P2WPKH script of kProg20.
-void expect_job_pays_the_address_script(const core::CoinAddressAcceptance& acc, bool redistribute,
-                                        const std::string& login)
+// One login through a real StratumServer: authorized, and the job sent on
+// authorize pays `script` under the login key `key` (the address's 20 bytes).
+void expect_job_pays(const core::CoinAddressAcceptance& acc, bool redistribute, const std::string& login,
+                     const Bytes& script, const std::vector<uint8_t>& key)
 {
     SCOPED_TRACE(login);
     const auto o = authorize_and_job(payout_source(acc, redistribute), login);
     EXPECT_TRUE(o.authorized);
     ASSERT_TRUE(o.notified) << "no job";
     ASSERT_TRUE(o.payout.has_value());
-    EXPECT_EQ(*o.payout, witness_script(kProg20));
+    EXPECT_EQ(*o.payout, script);
+    ASSERT_TRUE(o.key.has_value());
+    EXPECT_EQ(std::vector<uint8_t>(o.key->begin(), o.key->end()), key);
+}
+
+// The P2WPKH script of kProg20, under the login key kProg20.
+void expect_job_pays_the_address_script(const core::CoinAddressAcceptance& acc, bool redistribute,
+                                        const std::string& login)
+{
+    expect_job_pays(acc, redistribute, login, witness_script(kProg20), kProg20);
 }
 
 const core::CoinAddressAcceptance& ltc_acc()
@@ -473,6 +546,14 @@ TEST(StratumAllUpperLogin, LtcLowerHrpMixed)
 {
     expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true,
                                        spellings("ltc", kProg20).lower_hrp_mixed);
+}
+
+// An all-upper-case base58 LTC address that starts with "LTC1": the job pays
+// its P2PKH script under its hash160.
+TEST(StratumAllUpperLogin, LtcAllUpperBase58)
+{
+    expect_job_pays(ltc_acc(), /*redistribute=*/true, kLtcUpperBase58, p2pkh_script(kLtcUpperBase58Hash),
+                    kLtcUpperBase58Hash);
 }
 
 // BTC and BIP110: an all-upper-case own address is authorized and is the

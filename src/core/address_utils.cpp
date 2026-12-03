@@ -205,13 +205,22 @@ bool is_address_for_chain(const std::string& address,
     const std::vector<std::string>& chain_hrps,
     const std::vector<uint8_t>& chain_versions)
 {
-    // Check bech32 (an all-upper-case address reads as its lower-case form)
+    // Check bech32. An all-upper-case address reads as its lower-case form
+    // (BIP173) and is the chain's only if it decodes under the chain's hrp;
+    // one that does not is read as base58 below.
     const std::string folded = bech32::fold_all_upper(address);
     for (const auto& hrp : chain_hrps) {
         std::string prefix = hrp + "1";
         if (folded.size() > prefix.size() &&
             folded.substr(0, prefix.size()) == prefix)
-            return true;
+        {
+            if (folded == address)
+                return true;
+            int witver = -1;
+            std::vector<uint8_t> prog;
+            if (bech32::decode_segwit(hrp, folded, witver, prog))
+                return true;
+        }
     }
     // Check base58 version byte
     if (address.size() >= 25) {
