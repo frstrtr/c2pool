@@ -2065,8 +2065,17 @@ void NodeImpl::sync_standing_remembered(const peer_ptr& peer, bool bodies_only)
     std::vector<uint256> by_hash;
     std::vector<coin::MutableTransaction> bodies;
     std::size_t skipped = 0;
+    // The share relay rule of tx_wire_identity.hpp holds for the standing set
+    // too: a peer that keys txs by instance hash cannot hold a version 2 asset
+    // unlock under its stable txid. It would store the body under the instance
+    // hash, so this set would bill, and later forget_tx, an id the peer never
+    // stored. Such a tx is not made standing for that peer; a share listing it
+    // is withheld from the push and served by sharereq (send_shares).
+    const bool instance_keyed = dash::peer_keys_txs_by_instance_hash(peer->m_other_subversion);
     for (const auto& [h, tx] : m_current_template) {
         if (standing.count(h))
+            continue;
+        if (instance_keyed && !dash::instance_keyed_peer_finds(h, tx))
             continue;
         const std::size_t charge = remembered_tx_size(tx);
         if (peer->m_remote_remembered_size + charge >= MAX_STANDING_REMEMBERED_SIZE) {
