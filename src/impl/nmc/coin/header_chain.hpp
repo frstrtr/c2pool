@@ -1110,21 +1110,54 @@ public:
     /// locator stays correct across reorgs without a separate height index.
     /// Returns hashes tip..root: dense near the tip, doubling the stride after
     /// the first 10 entries, with the chain root always anchoring the list.
+    /// The best chain's hashes by height are kept between calls
+    /// (m_best_chain), so a call walks only the headers connected since the
+    /// last one, down to where they meet it (a reorg's fork point), not the
+    /// whole history: during the NMC IBD it is asked once per 2000-header
+    /// batch, and the full walk is ~850k lookups under m_mutex.
     std::vector<uint256> get_locator() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<uint256> locator;
         if (m_tip.IsNull()) return locator;
 
+        // A tip and index size whose walk found a dangling link: the fallback
+        // locator computed for them, not another full walk per call.
+        const bool dangling = m_fallback_valid && m_fallback_tip == m_tip
+                           && m_fallback_size == m_index.size();
+        if (!dangling && refresh_best_chain_locked()) {
+            int64_t step = 1;
+            for (int64_t h = static_cast<int64_t>(m_best_chain.size()) - 1; h >= 0; h -= step) {
+                locator.push_back(m_best_chain[static_cast<size_t>(h)]);
+                if (locator.size() > 10)
+                    step *= 2;
+            }
+            if (locator.back() != m_best_chain.front())
+                locator.push_back(m_best_chain.front());
+            return locator;
+        }
+        if (dangling)
+            return m_fallback_locator;
+
+        // A dangling parent link (not produced by connect_locked; a damaged
+        // store could): the full walk, stopping cleanly at the gap, kept until
+        // the tip or the index changes.
+        if (!m_dangling_logged) {
+            m_dangling_logged = true;
+            LOG_WARNING << "[EMB-NMC] get_locator: the tip's ancestry has a dangling parent link;"
+                        << " the locator stops at the gap";
+        }
         // Materialise the tip's ancestry (tip..root) via parent links.
         std::vector<uint256> ancestry;
         uint256 cursor = m_tip;
         while (true) {
+            ++m_locator_steps;
             auto it = m_index.find(cursor);
             if (it == m_index.end()) break;        // dangling link -- stop cleanly
             ancestry.push_back(cursor);
             if (it->second.height == 0) break;     // reached chain root
             cursor = it->second.header.m_previous_block;
         }
+        if (ancestry.empty()) return locator;
 
         // BIP 31-style exponential backoff over the ancestry.
         int64_t step = 1;
@@ -1136,6 +1169,10 @@ public:
         // Guarantee the chain root anchors the locator.
         if (locator.back() != ancestry.back())
             locator.push_back(ancestry.back());
+        m_fallback_valid = true;
+        m_fallback_tip = m_tip;
+        m_fallback_size = m_index.size();
+        m_fallback_locator = locator;
         return locator;
     }
 
@@ -1208,6 +1245,12 @@ public:
     /// blob -- so it survives a reopen. The rejection half still runs first:
     /// nothing unproven (or premature, or orphan) gets in.
     bool add_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
+        // A header already stored is the idempotent reject connect_locked
+        // would return: answered before the proof is checked, so a batch a
+        // second peer re-sends costs a lookup per header, not a verify.
+        if (has_header(block_hash(header)))
+            return false;
+        m_auxpow_checks.fetch_add(1, std::memory_order_relaxed);
         if (verify_auxpow_header(header, auxpow) != AuxPow::CheckResult::VALID) {
             LOG_WARNING << "[EMB-NMC] reject auxpow header "
                         << block_hash(header).ToString()
@@ -1508,6 +1551,64 @@ private:
                  << " tip=" << (m_tip.IsNull() ? "(null)" : m_tip.ToString().substr(0, 16))
                  << " height=" << m_tip_height;
     }
+
+    // get_locator's cache: m_best_chain[h] is the best chain's hash at height
+    // h, root..tip. Brought up to m_tip by walking down from it until a
+    // height whose cached hash is the one walked (the old tip, or a reorg's
+    // fork point), then replacing the cache above that height. Caller holds
+    // m_mutex. false (cache cleared) on a dangling parent link.
+    bool refresh_best_chain_locked() const {
+        if (!m_best_chain.empty() && m_best_chain.back() == m_tip)
+            return true;
+        std::vector<uint256> segment;   // tip downward
+        uint256 cursor = m_tip;
+        while (true) {
+            ++m_locator_steps;
+            auto it = m_index.find(cursor);
+            if (it == m_index.end()) {
+                m_best_chain.clear();
+                return false;
+            }
+            const size_t h = it->second.height;
+            if (h < m_best_chain.size() && m_best_chain[h] == cursor) {
+                m_best_chain.resize(h + 1);
+                break;
+            }
+            segment.push_back(cursor);
+            if (h == 0) {
+                m_best_chain.clear();
+                break;
+            }
+            cursor = it->second.header.m_previous_block;
+        }
+        m_best_chain.insert(m_best_chain.end(), segment.rbegin(), segment.rend());
+        return true;
+    }
+
+public:
+    /// AuxPoW proofs checked by add_auxpow_header (a header already stored
+    /// is answered before its proof is checked and is not counted).
+    uint64_t auxpow_checks() const { return m_auxpow_checks.load(std::memory_order_relaxed); }
+    /// Index lookups get_locator has made walking parent links (KAT: a call
+    /// whose tip has not changed makes none).
+    uint64_t locator_walk_steps() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_locator_steps;
+    }
+
+private:
+    std::atomic<uint64_t> m_auxpow_checks{0};
+    // get_locator's cache (refresh_best_chain_locked), under m_mutex. Filled
+    // on the first get_locator call only (the embedded NMC sync's): 32 bytes
+    // a header, ~27 MB at 850k; a binary that never asks NMC peers for
+    // headers allocates none of it.
+    mutable std::vector<uint256> m_best_chain;
+    mutable uint64_t m_locator_steps{0};          // index lookups by get_locator (KAT)
+    mutable bool m_fallback_valid{false};         // a dangling walk's locator, for:
+    mutable uint256 m_fallback_tip;               //   this tip
+    mutable size_t m_fallback_size{0};            //   and this index size
+    mutable std::vector<uint256> m_fallback_locator;
+    mutable bool m_dangling_logged{false};
 
     NMCChainParams m_params;
     std::string    m_db_path;

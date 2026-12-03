@@ -338,7 +338,7 @@ int run_embedded(bool coin_p2p_discover,
     if (!utxo_db.open())
         LOG_WARNING << "[EMB-BIP110] UTXOViewDB open failed — running without UTXO persistence";
     core::coin::UTXOViewCache utxo_cache(&utxo_db);
-    bip110::coin::Mempool mempool;
+    bip110::coin::Mempool mempool{bip110::coin::BIP110_LIMITS};
     mempool.set_on_added([&tx_quorum](const uint256& /*txid*/, const uint256& wtxid) {
         tx_quorum.set_pooled(wtxid, true);
     });

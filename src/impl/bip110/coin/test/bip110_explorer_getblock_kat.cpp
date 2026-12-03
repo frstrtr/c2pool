@@ -138,6 +138,8 @@ int run_utxo_rollback_kat();
 int run_header_chain_checks_kat();
 // The UTXO view and the work while the headers resync (bip110_utxo_resync_kat.cpp).
 int run_utxo_resync_kat();
+// What a relayed transaction must meet (bip110_tx_admission_kat.cpp).
+int run_tx_admission_kat();
 
 int main()
 {
@@ -269,6 +271,7 @@ int main()
     g_fail += run_utxo_rollback_kat();
     g_fail += run_header_chain_checks_kat();
     g_fail += run_utxo_resync_kat();
+    g_fail += run_tx_admission_kat();
 
     if (g_fail == 0) std::printf("\nALL PASS: bip110 explorer retention + full-then-partial getblock"
                                  " + cmpct short ids + coin peer pool\n");

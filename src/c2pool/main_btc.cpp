@@ -74,6 +74,7 @@
 #include <impl/nmc/coin/aux_chain_embedded.hpp>   // nmc::coin::AuxChainEmbedded + HeaderChain + Mempool
 #include <impl/nmc/coin/chain_seeds.hpp>          // nmc_dns_seeds / nmc_fixed_seeds (#980)
 #include <impl/nmc/coin/headers_wire.hpp>         // parse_nmc_headers_message (AuxPoW intact)
+#include <impl/nmc/coin/header_sync.hpp>          // nmc::coin::HeaderSync (Core-style getheaders)
 #include <impl/ltc/config_coin.hpp>               // ltc::config::P2PData/RPCData — BroadcasterConfig adapter dep (coin_broadcaster.hpp; main_ltc pulls it via config.hpp)
 #include <c2pool/merged/coin_broadcaster.hpp>     // CoinBroadcaster (NMC coin-P2P header-feed)
 #include <c2pool/merged/merged_donation.hpp>      // merged_donation_script (aux coinbase donation)
@@ -924,60 +925,74 @@ int main(int argc, char* argv[])
                         LOG_INFO << "NMC peer reports height " << h;
                     });
 
+                // Who is asked for headers, and when (Core-style, as the LTC
+                // lane's DOGE arm): one peer per tick while catching up and
+                // only with no ask unanswered, every peer once synced; a full
+                // batch with new headers asks its sender for more; a chain
+                // that stops growing sets the peers asked aside (stall rule).
+                using NmcHeaderSync = nmc::coin::HeaderSync<c2pool::merged::CoinBroadcaster>;
+                auto nmc_sync = std::make_shared<NmcHeaderSync>(bcaster_ptr);
+
                 // The AuxPoW-carrying join point: parse the raw 'headers'
                 // payload to (header, optional<AuxPow>) and admit via
                 // add_auxpow_header (proof-verified) / add_header (own-PoW).
                 // Serialized on a 1-thread pool (mirror DOGE/LTC-side NMC).
+                // The batch's ask is answered once the batch is taken, back on
+                // the io_context, so the tick asks no second peer meanwhile.
                 broadcaster->set_raw_headers_sink(
-                    [nc, nmc_hdr_pool, bcaster_ptr, &ioc](
-                        const std::string& /*peer*/,
+                    [nc, nmc_hdr_pool, nmc_sync, &ioc](
+                        const std::string& peer,
                         const uint8_t* d, size_t n) {
                         auto payload = std::make_shared<std::vector<uint8_t>>(d, d + n);
                         boost::asio::post(*nmc_hdr_pool,
-                            [payload, nc, bcaster_ptr, &ioc]() {
-                                auto parsed = nmc::coin::parse_nmc_headers_message(
-                                    payload->data(), payload->size());
+                            [payload, peer, nc, nmc_sync, &ioc]() {
                                 int acc = 0;
-                                uint256 last_hash;
-                                for (auto& wh : parsed) {
-                                    bool ok = wh.auxpow
-                                        ? nc->add_auxpow_header(wh.header, *wh.auxpow)
-                                        : nc->add_header(wh.header);
-                                    if (ok) ++acc;
-                                    last_hash = nmc::coin::block_hash(wh.header);
+                                size_t total = 0;
+                                try {
+                                    auto parsed = nmc::coin::parse_nmc_headers_message(
+                                        payload->data(), payload->size());
+                                    total = parsed.size();
+                                    for (auto& wh : parsed) {
+                                        bool ok = wh.auxpow
+                                            ? nc->add_auxpow_header(wh.header, *wh.auxpow)
+                                            : nc->add_header(wh.header);
+                                        if (ok) ++acc;
+                                    }
+                                } catch (const std::exception& e) {
+                                    LOG_WARNING << "[EMB-NMC] headers from " << peer << ": " << e.what();
                                 }
                                 if (acc > 0)
                                     LOG_INFO << "[EMB-NMC] admitted " << acc << "/"
-                                             << parsed.size() << " headers, height="
-                                             << nc->height();
-                                bool full_batch = (parsed.size() >= 2000);
-                                if (acc > 0 || full_batch) {
-                                    boost::asio::post(ioc,
-                                        [acc, last_hash, nc, bcaster_ptr]() {
-                                          try {
-                                            if (acc > 0 && !last_hash.IsNull())
-                                                bcaster_ptr->request_headers({last_hash}, uint256::ZERO);
-                                            else
-                                                bcaster_ptr->request_headers(nc->get_locator(), uint256::ZERO);
-                                          } catch (const std::exception& e) {
-                                            LOG_WARNING << "[EMB-NMC] post-process: " << e.what();
-                                          }
-                                        });
-                                }
+                                             << total << " headers from " << peer
+                                             << ", height=" << nc->height();
+                                boost::asio::post(ioc, [acc, total, peer, nc, nmc_sync]() {
+                                    try {
+                                        nmc_sync->taken(peer, acc, total, [nc] { return nc->get_locator(); },
+                                                        nc->height(), NmcHeaderSync::Clock::now());
+                                    } catch (const std::exception& e) {
+                                        LOG_WARNING << "[EMB-NMC] post-process: " << e.what();
+                                    }
+                                });
                             });
                     });
 
-                // Periodic getheaders sync timer (5s unsynced / 60s synced)
+                // Periodic getheaders tick (5s unsynced / 60s synced).
                 auto nmc_sync_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
                 auto nmc_sync_timer = std::make_shared<boost::asio::steady_timer>(ioc);
                 *nmc_sync_fn = [nmc_sync_fn, nmc_sync_timer,
-                                nc, bcaster_ptr](boost::system::error_code ec) {
+                                nc, nmc_sync](boost::system::error_code ec) {
                     if (ec) return;
-                    int interval = nc->is_synced() ? 60 : 5;
-                    nmc_sync_timer->expires_after(std::chrono::seconds(interval));
+                    const bool synced = nc->is_synced();
+                    nmc_sync_timer->expires_after(std::chrono::seconds(synced ? 60 : 5));
                     nmc_sync_timer->async_wait(*nmc_sync_fn);
                     try {
-                        bcaster_ptr->request_headers(nc->get_locator(), uint256::ZERO);
+                        const std::string asked = nmc_sync->tick(
+                            [nc] { return nc->get_locator(); }, synced, nc->height(),
+                            NmcHeaderSync::Clock::now());
+                        if (!synced && !asked.empty())
+                            LOG_INFO << "[EMB-NMC] getheaders -> " << asked
+                                     << " (catching up, height=" << nc->height()
+                                     << " peer_height=" << nc->peer_tip_height() << ")";
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[EMB-NMC] Header sync error: " << e.what();
                     }
