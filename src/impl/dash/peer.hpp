@@ -14,6 +14,7 @@
 // Pure state struct, no socket/IO — header-only, rig-free, fenced to src/impl/dash/.
 
 #include "coin/transaction.hpp"
+#include "remembered_txs.hpp"    // dash::RememberedLedger / MAX_REMEMBERED_TXS_BYTES
 #include "tx_inject_relay.hpp"   // #157 M2: dash::PeerInjectGuard
 #include "alert_relay.hpp"       // D-MINER.7: dash::alert::PeerAlertGuard
 
@@ -43,6 +44,10 @@ struct Peer
     // === remembered-transaction protocol state ===
     std::set<uint256> m_remote_txs;                       // hashes the remote peer has advertised
     std::map<uint256, coin::Transaction> m_remembered_txs; // full txs keyed by hash
+    // Charge of every entry in m_remembered_txs (100 + packed size), capped at
+    // MAX_REMEMBERED_TXS_BYTES (remembered_txs.hpp). remember_tx / forget_tx
+    // go through it so a forget refunds exactly what the remember charged.
+    dash::RememberedLedger<std::map<uint256, coin::Transaction>> m_remembered_ledger;
 
     // #950 F1: this peer's STANDING remembered set, hash -> the canonical charge
     // (100 + packed size) we billed for it. It tracks the CURRENT template:

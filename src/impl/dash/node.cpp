@@ -7,6 +7,7 @@
 #include "think_gate.hpp"     // dash::think:: think-slot protocol + clean-cycle tip decision (#854)
 #include "clean_drop_tails.hpp"  // dash::drop_tails (clean Step 3, per-pass cap)
 #include "tx_wire_identity.hpp"  // dash::peer_keys_txs_by_instance_hash (v24 stable-txid unlocks)
+#include "remembered_txs.hpp"    // dash::remembered_tx_size / PeerKnownTxs
 
 #include <cassert>
 
@@ -1652,13 +1653,10 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 }
 
 // #950: canonical's per-entry remembered-tx charge, 100 + packed_size(tx)
-// (sender p2p.py:259/:261/:267/:379, receiver :469/:485). Used by the standing
-// set and by the send_shares bracket so both bill the peer exactly as it counts.
-static std::size_t remembered_tx_size(const coin::Transaction& tx)
-{
-    coin::MutableTransaction mtx(tx);
-    return 100 + pack(coin::TX_WITH_WITNESS(mtx)).get_span().size();
-}
+// (sender p2p.py:259/:261/:267/:379, receiver :469/:485) is
+// dash::remembered_tx_size (remembered_txs.hpp). The standing set, the
+// send_shares bracket and the remember_tx receivers all use it, so both ends
+// of a link bill exactly the same bytes.
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
                                            const std::vector<uint256>& share_hashes)
@@ -2021,6 +2019,27 @@ NodeImpl::LocalAddResult NodeImpl::add_local_share_ex(ShareType share, bool bloc
     if (think_after)
         run_think();
     return {hash, LocalAddStatus::added};
+}
+
+bool NodeImpl::tx_held_by_peer_or_template(const uint256& hash) const
+{
+    for (const auto& set : m_recent_template_tx_sets)
+        if (set.count(hash))
+            return true;
+    for (const auto& [addr, p] : m_connections)
+        if (p && p->m_remembered_txs.count(hash))
+            return true;
+    return false;
+}
+
+void NodeImpl::learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge)
+{
+    if (m_known_txs.contains(hash))
+        return;
+    m_known_txs.emplace(hash, tx);
+    m_peer_known_txs.note(hash, charge);
+    m_peer_known_txs.evict_to_cap(m_known_txs, MAX_PEER_KNOWN_TXS_BYTES,
+                                  [this](const uint256& h) { return tx_held_by_peer_or_template(h); });
 }
 
 // #950: standing remembered-set seed (canonical p2p.py:267-269). Declared in

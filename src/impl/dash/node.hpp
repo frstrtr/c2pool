@@ -118,6 +118,17 @@ protected:
     // daemon. Reception-slice protocol handlers look up tx hashes here.
     std::map<uint256, coin::Transaction> m_known_txs;
 
+    // The m_known_txs entries learned from peers' remember_tx bodies, oldest
+    // first, kept within MAX_PEER_KNOWN_TXS_BYTES (remembered_txs.hpp): past
+    // it the oldest are dropped unless a peer still remembers one or a
+    // retained template lists it. IO-thread only, like m_known_txs.
+    dash::PeerKnownTxs m_peer_known_txs;
+    static constexpr std::size_t MAX_PEER_KNOWN_TXS_BYTES = 16 * dash::MAX_REMEMBERED_TXS_BYTES;
+    // Store a tx a peer sent in a remember_tx body, charged `charge` bytes.
+    void learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge);
+    // True while a connected peer remembers `hash` or a retained template lists it.
+    bool tx_held_by_peer_or_template(const uint256& hash) const;
+
     // Embedded coin-state (S8 embedded_gbt live-wire capstone). The node-held
     // bundle build_embedded_workdata() consumes (MN list + mempool + tip
     // params) plus the maintainer that keeps it current off the async
@@ -440,10 +451,12 @@ protected:
     // on any recent job stays fully backable; a tx leaves m_known_txs only once it
     // has fallen out of EVERY retained set (peer-remembered txs are separate).
     static constexpr size_t RETAINED_TEMPLATE_TX_SETS = 8;
-    // #950: canonical p2pool's max_remembered_txs_size (p2p.py:30). A peer
-    // disconnects if an inbound remember_tx pushes its remembered_txs_size
-    // over this (p2p.py:488), so the standing-remember seed stays under it.
-    static constexpr std::size_t MAX_REMEMBERED_TXS_SIZE = 2500000;
+    // #950: canonical p2pool-dash's max_remembered_txs_size (p2p.py:30). A peer
+    // disconnects once an inbound remember_tx brings its remembered_txs_size
+    // to this (p2p.py:488, `>=`), so the standing set and the send_shares
+    // bracket together stay strictly under it. Our own receivers apply the
+    // same rule (remembered_txs.hpp).
+    static constexpr std::size_t MAX_REMEMBERED_TXS_SIZE = dash::MAX_REMEMBERED_TXS_BYTES;
     // #950 F1: room the standing set always leaves under that cap for the
     // send_shares bracket. A standing arrival is admitted only while the
     // peer's count stays strictly below MAX_STANDING_REMEMBERED_SIZE, so any
