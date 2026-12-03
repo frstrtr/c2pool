@@ -410,11 +410,13 @@ public:
     /// Drop the peer `key`: it sent a tx whose scripts fail under the
     /// mandatory flags (Core MaybePunishNodeForTx). Its address is not dialed
     /// for DISCOURAGE_FOR (every dial goes through connect_peer), and it is
-    /// disconnected if connected. Never the local daemon's slot; a peer the
-    /// operator named (connect-only) is never discouraged (Core never
-    /// discourages its manual peers), only disconnected. Dropped again, an
-    /// address goes to the back of the eviction order. Call on the broadcaster's
-    /// io_context.
+    /// disconnected if connected. Dropped again, an address goes to the back
+    /// of the eviction order. Never the local daemon's slot; a peer the
+    /// operator named (connect-only) is neither discouraged nor disconnected,
+    /// only logged: Litecoin Core 0.21.4 MaybeDiscourageAndDisconnect
+    /// (net_processing.cpp:4162-4166, a manual peer), Dogecoin Core 1.14.9
+    /// SendRejectsAndCheckIfBanned (net_processing.cpp:2811-2814, an addnode
+    /// peer). Call on the broadcaster's io_context.
     void drop_peer(const std::string& key)
     {
         if (m_local_daemon && m_local_daemon->to_string() == key)
@@ -422,15 +424,18 @@ public:
         bool connected = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!manual_peer(key)) {
-                auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
-                if (!fresh)
-                    m_discouraged_order.erase(std::find(m_discouraged_order.begin(), m_discouraged_order.end(), key));
-                m_discouraged_order.push_back(key);
-                while (m_discouraged_order.size() > MAX_DISCOURAGED) {
-                    m_discouraged.erase(m_discouraged_order.front());
-                    m_discouraged_order.pop_front();
-                }
+            if (manual_peer(key)) {
+                LOG_WARNING << "[" << m_symbol << "] Not dropping manually connected peer " << key
+                            << " (a tx it sent fails under the mandatory script flags)";
+                return;
+            }
+            auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
+            if (!fresh)
+                m_discouraged_order.erase(std::find(m_discouraged_order.begin(), m_discouraged_order.end(), key));
+            m_discouraged_order.push_back(key);
+            while (m_discouraged_order.size() > MAX_DISCOURAGED) {
+                m_discouraged.erase(m_discouraged_order.front());
+                m_discouraged_order.pop_front();
             }
             connected = m_peers.count(key) != 0;
         }

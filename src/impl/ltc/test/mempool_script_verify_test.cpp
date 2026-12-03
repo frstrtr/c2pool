@@ -23,13 +23,20 @@
 //     applies none and drops no peer;
 //   - required and not set, the pool's templates take no tx; main_ltc sets
 //     both pools, main_dgb requires them on its aux DOGE pool;
-//   - a tx is checked again when it needs it (H2): priced after admission
+//   - a tx is checked again when it needs it: priced after admission
 //     (its coin in the view at the next block, or its in-pool parent
 //     arriving), admitted while the next height was unknown, or verified
 //     under the flags below an activation the next block reaches (left out
-//     until then);
-//   - one sender cannot fill the check queue (a per-sender bound, a byte
-//     bound); an orphan whose promotion meets a bound stays an orphan;
+//     until then); that check names the tx's sender (its bounds; dropped on
+//     a failure under the mandatory flags), one that does not fit is taken
+//     at the next block, and a tx found above the sigop bound then leaves
+//     the pool;
+//   - the check queue: at most MAX_SCRIPT_JOBS_PER_PEER checks and
+//     MAX_SCRIPT_JOB_BYTES_PER_PEER bytes wait per sender, MAX_SCRIPT_JOBS
+//     and MAX_SCRIPT_JOB_BYTES in all; the live local daemon is bounded by
+//     the totals only; a sender's slots are free again once its checks ran;
+//     an orphan whose promotion meets a bound stays an orphan, keeps its
+//     relay record and is taken at the next block;
 //   - get_sorted_txs keeps the same script rules.
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
@@ -710,7 +717,7 @@ TEST(MempoolScriptVerify, MainLtcWiresBothPools)
     EXPECT_EQ(count("bc->drop_peer(key);"), 2u);
 }
 
-// ── Checks queued after admission (H2), bounds per sender, and the rest ─────
+// ── Checks queued after admission, bounds per sender, and the rest ──────────
 
 namespace {
 
@@ -721,6 +728,14 @@ core::coin::Coin op_true_coin(int64_t value, uint32_t height)
     c.scriptPubKey.m_data = {0x51};
     c.height = height;
     return c;
+}
+
+/// A tx's vsize as the check queue counts it: its weight / 4, rounded up.
+size_t vsize_of(const MutableTransaction& tx)
+{
+    uint32_t base = 0, witness = 0, weight = 0;
+    ltc::coin::compute_tx_weight(tx, base, witness, weight);
+    return (static_cast<size_t>(weight) + 3) / 4;
 }
 
 } // namespace
@@ -785,6 +800,7 @@ TEST(MempoolScriptVerify, ATxPricedLaterIsCheckedThen)
         r.pool.recompute_unknown_fees(&r.view);
         r.pool.wait_scripts_idle();
         EXPECT_FALSE(r.pool.contains(compute_txid(bad))) << "its check removes it";
+        EXPECT_EQ(r.drops(), std::vector<std::string>{"peer-b"}) << "the check names its sender";
     }
     {
         // The parent arrives after its child (a partial view admits the
@@ -835,9 +851,10 @@ TEST(MempoolScriptVerify, ATxPricedLaterIsCheckedThen)
     }
 }
 
-// One sender cannot fill the check queue: at its per-sender bound its next
-// tx is refused (verify_backlog) while another sender's still goes in; the
-// queued bytes are bounded too.
+// At MAX_SCRIPT_JOBS_PER_PEER checks waiting from one sender, its next tx is
+// refused (verify_backlog, not remembered) while another sender's still goes
+// in; once its checks ran, its slots are free again. The bytes waiting are
+// bounded in all (what waits counts) and per sender.
 TEST(MempoolScriptVerify, TheCheckQueueIsBoundedPerSenderAndInBytes)
 {
     Gate gate;
@@ -858,21 +875,127 @@ TEST(MempoolScriptVerify, TheCheckQueueIsBoundedPerSenderAndInBytes)
     EXPECT_FALSE(r.pool.recently_refused(compute_wtxid(third)));
     EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-b")) << "another sender still goes in";
 
-    // Bytes: three small txs wait (under 100 vbytes each); a bound of 300
-    // leaves no room for a tx of about 460 vbytes.
-    r.pool.set_script_job_limits(100, 100, 300);
+    // Its checks ran: peer-a's slots are free again.
+    gate.open(4);
+    r.pool.wait_scripts_idle();
+    ASSERT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-z"));
+    gate.wait_entered(5);   // the worker holds that one; the queue is empty
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a"));
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a")) << "its slots were released";
+
+    // Bytes in all: peer-a's two small txs wait. A bound one vbyte short of
+    // them plus a ~460-vbyte tx refuses that tx, which alone fits.
+    const size_t small = vsize_of(op_true_spend());
     const auto big = [&]() {
         auto tx = op_true_spend();
         tx.vout[0].scriptPubKey.m_data.assign(400, 0x6a);   // ~460 vbytes
         return tx;
     }();
-    EXPECT_EQ(code_of(r.pool.admit(big, &r.view, "peer-c")), "verify_backlog") << "past the byte bound";
+    ASSERT_GT(vsize_of(big), 2 * small);
+    r.pool.set_script_job_limits(100, 100, vsize_of(big) + 2 * small - 1);
+    EXPECT_EQ(code_of(r.pool.admit(big, &r.view, "peer-c")), "verify_backlog") << "past the byte bound with what waits";
+    // Bytes per sender: peer-a's two waiting take its whole share.
+    r.pool.set_script_job_limits(100, 100, 1'000'000, 2 * small);
+    EXPECT_EQ(code_of(r.pool.admit(op_true_spend(), &r.view, "peer-a")), "verify_backlog") << "peer-a's bytes";
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-d")) << "another sender's still go in";
+    gate.open(1'000'000);
+    r.pool.wait_scripts_idle();
+    r.pool.set_script_job_limits(100, 100, vsize_of(big));
+    EXPECT_FALSE(r.pool.admit(big, &r.view, "peer-c")) << "alone it fits";
+    r.pool.wait_scripts_idle();
+}
+
+// The live local daemon (set_relay_protected) is bounded by the queue's
+// totals only: past the per-sender bound its txs still go in, up to
+// MAX_SCRIPT_JOBS. Not live, it is bounded like any sender.
+TEST(MempoolScriptVerify, TheLiveLocalDaemonIsBoundedByTheTotalsOnly)
+{
+    Gate gate;
+    Rig r(false, gate.fn());
+    uint8_t tag = 0;
+    auto op_true_spend = [&]() {
+        const uint256 f = coin_txid(0xe9, ++tag);
+        r.view.add_coin(Outpoint(f, 0), op_true_coin(COIN, LTC_TIP - 200));
+        return spend(f, 0, COIN - 10'000, tag);
+    };
+    const std::string daemon = "127.0.0.1:9333";
+    r.pool.set_script_job_limits(5, 1, 1'000'000);
+    ASSERT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-z"));
+    gate.wait_entered(1);   // the worker holds that one; the queue is empty
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, daemon));
+    EXPECT_EQ(code_of(r.pool.admit(op_true_spend(), &r.view, daemon)), "verify_backlog")
+        << "not live: bounded per sender";
+    r.pool.set_relay_protected(daemon);
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, daemon)) << "live: past the per-sender bound";
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, daemon));
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a"));
+    EXPECT_EQ(code_of(r.pool.admit(op_true_spend(), &r.view, "peer-a")), "verify_backlog")
+        << "another sender is bounded";
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, daemon));   // five wait
+    EXPECT_EQ(code_of(r.pool.admit(op_true_spend(), &r.view, daemon)), "verify_backlog") << "the total bound";
     gate.open(1'000'000);
     r.pool.wait_scripts_idle();
 }
 
-// An orphan whose promotion meets the queue bound goes back to the orphans
-// (the next block's retry takes it), not lost.
+// A check the pool queues itself (a tx priced after admission) names the
+// tx's sender: the sender's bound applies, and a check that does not fit
+// leaves the tx unchecked, taken again at the next block.
+TEST(MempoolScriptVerify, ACheckQueuedLaterNamesItsSender)
+{
+    Gate gate;
+    Rig r(false, gate.fn());
+    r.pool.set_script_job_limits(100, 1, 1'000'000);
+    const uint256 f = coin_txid(0xeb, 0);
+    sf::SpendSpec s;
+    s.kind = Kind::p2pkh;
+    s.seed = 1;
+    s.amount = COIN;
+    s.prevouts = {pv(f, 0)};
+    s.outputs = {{Kind::p2pkh, 0x7c, COIN - 10'000}};
+    const auto later = tx_of(sf::signed_spend(s));
+    ASSERT_FALSE(r.pool.admit(later, &r.view, "peer-a"));   // its coin unknown: no check yet
+    uint8_t tag = 0;
+    auto op_true_spend = [&]() {
+        const uint256 g = coin_txid(0xec, ++tag);
+        r.view.add_coin(Outpoint(g, 0), op_true_coin(COIN, LTC_TIP - 200));
+        return spend(g, 0, COIN - 10'000, tag);
+    };
+    ASSERT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-z"));
+    gate.wait_entered(1);   // the worker holds that one; the queue is empty
+    ASSERT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a"));   // peer-a at its bound
+    r.view.add_coin(Outpoint(f, 0), coin_at(Kind::p2pkh, 1, COIN, LTC_TIP - 200));
+    r.pool.recompute_unknown_fees(&r.view);   // its check is peer-a's: past the bound
+    EXPECT_FALSE(r.pool.get_entry(compute_txid(later))->check_queued) << "not queued: taken at the next block";
+    EXPECT_FALSE(selected(r.pool, later));
+    gate.open(2);
+    r.pool.wait_scripts_idle();
+    r.pool.recompute_unknown_fees(&r.view);   // the next block's pass
+    gate.wait_entered(3);
+    gate.open(3);
+    r.pool.wait_scripts_idle();
+    EXPECT_TRUE(selected(r.pool, later));
+}
+
+// A tx priced after admission whose sigop cost is above the standard bound
+// (16,000) leaves the pool when its check would be queued, remembered as
+// refused.
+TEST(MempoolScriptVerify, ATxPricedLaterAboveTheSigopBoundLeavesThePool)
+{
+    Rig r(false);
+    const uint256 f = coin_txid(0xea, 0);
+    auto tx = spend(f, 0, COIN - 10'000, 1);
+    tx.vout[0].scriptPubKey.m_data.assign(4'100, 0xac);   // 4,100 OP_CHECKSIG: a legacy sigop cost of 16,400
+    ASSERT_FALSE(r.pool.admit(tx, &r.view, "peer-a"));   // its coin unknown: not counted yet
+    r.view.add_coin(Outpoint(f, 0), op_true_coin(COIN, LTC_TIP - 200));
+    r.pool.recompute_unknown_fees(&r.view);
+    r.pool.wait_scripts_idle();
+    EXPECT_FALSE(r.pool.contains(compute_txid(tx)));
+    EXPECT_EQ(code_count(r.pool, Mempool::Reject::too_many_sigops), 1u);
+    EXPECT_TRUE(r.pool.recently_refused(compute_wtxid(tx)));
+}
+
+// An orphan whose promotion meets the queue bound goes back to the orphans;
+// the next block's retry takes it.
 TEST(MempoolScriptVerify, AnOrphanMeetingTheQueueBoundStaysAnOrphan)
 {
     TempDb t;
@@ -907,6 +1030,56 @@ TEST(MempoolScriptVerify, AnOrphanMeetingTheQueueBoundStaysAnOrphan)
     EXPECT_FALSE(pool.contains(compute_txid(child)));
     gate.open(1'000'000);
     pool.wait_scripts_idle();
+}
+
+// With the relay quorum on, an orphan whose promotion meets the queue bound
+// keeps its relay record when it is parked again: the next block's retry
+// admits it, it is eligible and, checked, selected.
+TEST(MempoolScriptVerify, AReParkedOrphanKeepsItsRelayRecord)
+{
+    TempDb t;
+    core::coin::SyncState st;
+    st.anchor_height = 0;
+    st.strict = 1;
+    st.synced = 1;
+    ASSERT_TRUE(t.cache->set_sync_state(st));
+    Gate gate;
+    Mempool pool(core::coin::LTC_LIMITS);
+    pool.set_utxo(t.cache.get());
+    pool.set_tip_height(LTC_TIP);
+    pool.set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); }, gate.fn());
+    pool.enable_relay_quorum(true);
+    pool.set_script_job_limits(100, 1, 1'000'000);
+    uint8_t tag = 0;
+    auto fund = [&]() {
+        const uint256 f = coin_txid(0xed, ++tag);
+        t.cache->add_coin(Outpoint(f, 0), op_true_coin(2 * COIN, LTC_TIP - 200));
+        return f;
+    };
+    const std::string sender = "10.1.0.1:9333";
+    ASSERT_FALSE(pool.admit(spend(fund(), 0, COIN, 1), t.cache.get(), "peer-z"));
+    gate.wait_entered(1);
+    ASSERT_FALSE(pool.admit(spend(fund(), 0, COIN, 2), t.cache.get(), sender));   // the sender at its bound
+    auto parent = spend(fund(), 0, COIN, 3);
+    parent.vout[0].scriptPubKey.m_data = {0x51};   // its child's check passes
+    const auto child = spend(compute_txid(parent), 0, COIN - 10'000, 4);
+    auto noted = [&](const MutableTransaction& tx) {   // by two network groups: eligible
+        pool.note_relay(compute_wtxid(tx), sender);
+        pool.note_relay(compute_wtxid(tx), "10.2.0.1:9333");
+    };
+    noted(parent);
+    noted(child);
+    EXPECT_EQ(code_of(pool.admit(child, t.cache.get(), sender)), "missing_inputs");
+    ASSERT_FALSE(pool.admit(parent, t.cache.get(), "peer-p"));
+    ASSERT_TRUE(pool.is_orphan(compute_txid(child))) << "its promotion met the sender's bound";
+    EXPECT_TRUE(pool.relay_quorum().eligible(compute_wtxid(child))) << "its relay record is kept";
+    gate.open(1'000'000);
+    pool.wait_scripts_idle();
+    EXPECT_EQ(pool.retry_orphans(t.cache.get()), 1) << "the next block's retry admits it";
+    pool.wait_scripts_idle();
+    EXPECT_TRUE(pool.contains(compute_txid(child)));
+    EXPECT_TRUE(pool.relay_quorum().eligible(compute_wtxid(child)));
+    EXPECT_TRUE(selected(pool, child)) << "eligible and checked";
 }
 
 // get_sorted_txs (no production caller) keeps the script rules too.

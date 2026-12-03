@@ -96,6 +96,7 @@ struct MempoolEntry {
     uint32_t verified_flags{0};  // the script flags they passed under
     uint64_t generation{0};      // the pool's insertion count when it entered (a script result names it)
     bool     check_queued{false}; // a script check for it waits or runs
+    std::string from_peer;        // its sender at admission (empty: none); a check queued later names it
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -403,8 +404,9 @@ public:
     /// pool's worker thread).
     using DropPeerFn = std::function<void(const std::string& peer)>;
 
-    /// Templates take no tx from this pool until set_script_flags: one ERROR
-    /// line, and every selection is empty (template_scripts_unset).
+    /// Templates take no tx from this pool until set_script_flags: every
+    /// selection is empty (template_scripts_unset). One WARNING line while
+    /// the pool holds no tx (no feed yet), one ERROR line once it holds some.
     void require_script_flags() { m_require_script_flags.store(true); }
 
     /// Script checks on. A tx admitted with every input known is checked on
@@ -461,6 +463,7 @@ public:
             m_jobs.clear();
             m_jobs_per_peer.clear();
             m_job_bytes = 0;
+            note_job_room_locked();
         }
         m_job_cv.notify_all();
         m_idle_cv.notify_all();
@@ -470,12 +473,16 @@ public:
     std::thread::id script_worker_id() const { return m_worker_id.load(); }
     bool script_worker_stopping() const { return m_worker_stop.load(); }
     /// The check queue's bounds (MAX_SCRIPT_JOBS, MAX_SCRIPT_JOBS_PER_PEER,
-    /// MAX_SCRIPT_JOB_BYTES by default; tests set smaller ones).
-    void set_script_job_limits(size_t total, size_t per_peer, size_t bytes) {
+    /// MAX_SCRIPT_JOB_BYTES, MAX_SCRIPT_JOB_BYTES_PER_PEER by default; tests
+    /// set smaller ones).
+    void set_script_job_limits(size_t total, size_t per_peer, size_t bytes,
+                               size_t per_peer_bytes = std::numeric_limits<size_t>::max()) {
         std::lock_guard<std::mutex> lock(m_job_mu);
         m_max_jobs = total;
         m_max_jobs_per_peer = per_peer;
         m_max_job_bytes = bytes;
+        m_max_job_bytes_per_peer = per_peer_bytes;
+        note_job_room_locked();
     }
 
     ~Mempool() { stop_script_worker(); }
@@ -513,7 +520,15 @@ public:
         if (pooled)
             m_relay_quorum.set_pooled(wtxid, true);
     }
-    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    /// The protected peer (the live local daemon's key, nullopt: none). Its
+    /// script checks are bounded by the queue's totals only, not per sender.
+    void set_relay_protected(std::optional<std::string> peer_key) {
+        {
+            std::lock_guard<std::mutex> lock(m_job_mu);
+            m_daemon_key = peer_key.value_or(std::string());
+        }
+        m_relay_quorum.set_protected(std::move(peer_key));
+    }
     const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
     Mempool& operator=(const Mempool&) = delete;
 
@@ -553,7 +568,7 @@ public:
             tx_size,                 // tx-size: weight above MAX_STANDARD_TX_WEIGHT (Dogecoin: at it or above)
             too_many_sigops,         // bad-txns-too-many-sigops: sigop cost above MAX_STANDARD_TX_SIGOPS_COST
             recent_reject,           // its wtxid was refused since the tip last changed (Core recentRejects)
-            verify_backlog,          // MAX_SCRIPT_JOBS script checks are waiting
+            verify_backlog,          // a bound of the script check queue is reached (MAX_SCRIPT_JOBS, MAX_SCRIPT_JOB_BYTES; its sender's MAX_SCRIPT_JOBS_PER_PEER, MAX_SCRIPT_JOB_BYTES_PER_PEER)
             mandatory_script_verify_flag_failed,      // its scripts fail under the mandatory flags (P2SH): its sender is dropped
             non_mandatory_script_verify_flag_failed,  // its scripts pass under P2SH alone, fail under the block's flags
             count
@@ -588,13 +603,17 @@ public:
         return is_dogecoin(m_limits) ? weight >= MAX_STANDARD_TX_WEIGHT : weight > MAX_STANDARD_TX_WEIGHT;
     }
 
-    /// Script checks waiting for the worker, at most (verify_backlog past it).
+    /// Script checks waiting for the worker (verify_backlog past a bound): at
+    /// most MAX_SCRIPT_JOBS (5,000) and MAX_SCRIPT_JOB_BYTES (32 MiB) in all;
+    /// from one sender at most MAX_SCRIPT_JOBS_PER_PEER (1,000) and
+    /// MAX_SCRIPT_JOB_BYTES_PER_PEER (8 MiB). Bytes are the tx's vsize: its
+    /// weight / 4, rounded up. The protected peer (the live local daemon,
+    /// set_relay_protected) and checks with no sender are bounded by the
+    /// totals only.
     static constexpr size_t MAX_SCRIPT_JOBS = 5'000;
-    /// Of those, from one sender at most, and their size (bytes without
-    /// witness plus witness, the tx's vsize rounded up) at most: one sender
-    /// cannot fill the queue.
     static constexpr size_t MAX_SCRIPT_JOBS_PER_PEER = 1'000;
     static constexpr size_t MAX_SCRIPT_JOB_BYTES = 32ULL * 1024 * 1024;
+    static constexpr size_t MAX_SCRIPT_JOB_BYTES_PER_PEER = 8ULL * 1024 * 1024;
     /// Wtxids refused since the tip last changed, at most (Core keeps 120,000
     /// in a rolling filter); the oldest is forgotten first.
     static constexpr size_t MAX_RECENT_REJECTS = 50'000;
@@ -732,13 +751,15 @@ private:
         r.txid = compute_txid(tx);
         const uint256 wtxid = compute_wtxid(tx);
         // A refused tx keeps no relay record, but for a duplicate (the
-        // notes qualify the stored copy) and a parked orphan (they wait
-        // with it).
+        // notes qualify the stored copy), a parked orphan (they wait with
+        // it) and verify_backlog (a promoted orphan is parked again and a
+        // relayed tx may be admitted later; the record is bounded and
+        // expires).
         auto refuse = [&](Reject::Code c) -> std::optional<Reject> {
             r.code = c;
             if (count)
                 m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
-            if (c != Reject::duplicate && c != Reject::missing_inputs)
+            if (c != Reject::duplicate && c != Reject::missing_inputs && c != Reject::verify_backlog)
                 m_relay_quorum.forget(wtxid);
             return r;
         };
@@ -874,11 +895,11 @@ private:
             return refuse(Reject::verify_backlog);
         const uint64_t priced_before = m_priced_seq.load(std::memory_order_relaxed);
         uint64_t generation = 0;
-        if (!add_tx_impl(tx, utxo, &generation, queue_job))
+        if (!add_tx_impl(tx, utxo, &generation, queue_job, from_peer))
             return refuse(Reject::duplicate);
         if (queue_job && !enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags,
                                                        from_peer, job_bytes}))
-            unmark_check_queued(r.txid, generation);   // checked later (queue_pending_checks)
+            unmark_check_queued(r.txid, generation);   // collected again at the next block (collect_checks_locked)
         if (count) {
             m_stats.admitted.fetch_add(1, std::memory_order_relaxed);
             if (utxo && m_priced_seq.load(std::memory_order_relaxed) == priced_before)
@@ -907,7 +928,7 @@ private:
     /// priced now, and theirs in turn, instead of at the next block.
     void reprice_children(const uint256& parent, core::coin::UTXOViewCache* utxo) {
         std::unique_lock<std::mutex> lock(m_mutex);
-        std::vector<uint256> priced;   // children priced now: their script checks (H2)
+        std::vector<uint256> priced;   // children priced now: their script checks
         std::deque<uint256> work{parent};
         while (!work.empty()) {
             const uint256 p = work.front();
@@ -1080,12 +1101,12 @@ public:
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
     /// Returns false if the txid is already in the pool.
     bool add_tx_unchecked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo = nullptr) {
-        return add_tx_impl(tx, utxo, nullptr, false);
+        return add_tx_impl(tx, utxo, nullptr, false, std::string());
     }
 
 private:
     bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation,
-                     bool check_queued) {
+                     bool check_queued, const std::string& from_peer) {
         uint256 txid = compute_txid(tx);
         const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
@@ -1104,6 +1125,7 @@ private:
         entry.dup_inputs  = dup_inputs;
         entry.generation  = ++m_generation;
         entry.check_queued = check_queued;
+        entry.from_peer   = from_peer;
         if (generation)
             *generation = entry.generation;
 
@@ -1477,10 +1499,19 @@ public:
         // Script checks required (require_script_flags) and not set: no tx.
         if (m_require_script_flags.load() && !m_script_flags) {
             m_stats.template_scripts_unset.fetch_add(1, std::memory_order_relaxed);
-            if (!m_scripts_unset_logged.exchange(true))
+            // Once each: a WARNING while the pool holds no tx (no feed yet),
+            // an ERROR once it holds txs its templates leave out.
+            if (m_pool.empty()) {
+                if (!m_scripts_unset_warned.exchange(true))
+                    LOG_WARNING << "[EMB-" << (is_dogecoin(m_limits) ? "DOGE" : "LTC")
+                                << "] Mempool: script checks are required and not set"
+                                << " (set_script_flags): its templates carry no transactions"
+                                << " (the pool holds none)";
+            } else if (!m_scripts_unset_logged.exchange(true)) {
                 LOG_ERROR << "[EMB-" << (is_dogecoin(m_limits) ? "DOGE" : "LTC")
                           << "] Mempool: script checks are required and not set"
                           << " (set_script_flags): its templates carry no transactions";
+            }
             return {std::move(result), total_fees};
         }
         std::set<uint256> selected;
@@ -1748,7 +1779,7 @@ public:
                      << (parked > 0 ? " parked=" + std::to_string(parked) : std::string())
                      << (dropped > 0 ? " dropped_invalid=" + std::to_string(dropped) : std::string());
         }
-        // Script checks for what needs one now (H2): txs priced here, txs
+        // Script checks for what needs one now: txs priced here, txs
         // admitted while the next height was unknown, and txs verified under
         // flags the next block now exceeds.
         auto jobs = collect_checks_locked(utxo, nullptr);
@@ -2393,7 +2424,7 @@ private:
         MutableTransaction                   tx;
         std::vector<core::coin::SpentOutput> spent;
         uint32_t                             flags{0};
-        std::string                          from_peer;   // empty: a check the pool queued itself (no sender)
+        std::string                          from_peer;   // the tx's sender (empty: none)
         size_t                               bytes{0};    // its vsize, counted against MAX_SCRIPT_JOB_BYTES
     };
 
@@ -2429,23 +2460,25 @@ private:
         }
     }
 
-    size_t script_jobs_waiting() const {
-        std::lock_guard<std::mutex> lock(m_job_mu);
-        return m_jobs.size();
-    }
-
-    /// Whether a check from `peer` of `bytes` fits the queue's bounds (all
-    /// jobs, this sender's, their bytes). A check the pool queues itself
-    /// (empty peer) is bounded by the total and the bytes only.
+    /// Whether a check from `peer` of `bytes` fits the queue's bounds: the
+    /// totals (checks, bytes), then this sender's (checks, bytes). A check
+    /// with no sender, or from the protected peer (the live local daemon),
+    /// is bounded by the totals only.
     bool script_job_fits_locked(const std::string& peer, size_t bytes) const {
         if (m_jobs.size() >= m_max_jobs || m_job_bytes + bytes > m_max_job_bytes)
             return false;
-        if (!peer.empty()) {
-            auto it = m_jobs_per_peer.find(peer);
-            if (it != m_jobs_per_peer.end() && it->second >= m_max_jobs_per_peer)
-                return false;
-        }
-        return true;
+        if (peer.empty() || peer == m_daemon_key)
+            return true;
+        static const PeerJobs none{};
+        auto it = m_jobs_per_peer.find(peer);
+        const PeerJobs& pj = it != m_jobs_per_peer.end() ? it->second : none;
+        return pj.n < m_max_jobs_per_peer && pj.bytes + bytes <= m_max_job_bytes_per_peer;
+    }
+
+    /// The checks the queue can still take in all (read without m_job_mu:
+    /// collect_checks_locked runs under m_mutex and copies no more).
+    void note_job_room_locked() {
+        m_job_room.store(m_jobs.size() < m_max_jobs ? m_max_jobs - m_jobs.size() : 0, std::memory_order_relaxed);
     }
     bool script_job_fits(const std::string& peer, size_t bytes) const {
         std::lock_guard<std::mutex> lock(m_job_mu);
@@ -2453,16 +2486,20 @@ private:
     }
 
     /// Queue a check; false when stopped or past a bound (the tx stays
-    /// unchecked; queue_pending_checks queues it again later).
+    /// unchecked; collect_checks_locked takes it again at the next block).
     bool enqueue_script_job(ScriptJob job) {
         {
             std::lock_guard<std::mutex> lock(m_job_mu);
             if (m_worker_stop.load() || !script_job_fits_locked(job.from_peer, job.bytes))
                 return false;
             m_job_bytes += job.bytes;
-            if (!job.from_peer.empty())
-                ++m_jobs_per_peer[job.from_peer];
+            if (!job.from_peer.empty()) {
+                auto& pj = m_jobs_per_peer[job.from_peer];
+                ++pj.n;
+                pj.bytes += job.bytes;
+            }
             m_jobs.push_back(std::move(job));
+            note_job_room_locked();
         }
         m_job_cv.notify_one();
         return true;
@@ -2473,8 +2510,11 @@ private:
         m_job_bytes -= std::min(m_job_bytes, job.bytes);
         if (!job.from_peer.empty()) {
             auto it = m_jobs_per_peer.find(job.from_peer);
-            if (it != m_jobs_per_peer.end() && --it->second == 0)
-                m_jobs_per_peer.erase(it);
+            if (it != m_jobs_per_peer.end()) {
+                it->second.bytes -= std::min(it->second.bytes, job.bytes);
+                if (--it->second.n == 0)
+                    m_jobs_per_peer.erase(it);
+            }
         }
     }
 
@@ -2485,14 +2525,17 @@ private:
             it->second.check_queued = false;
     }
 
-    /// Checks for the pool's txs that need one now (H2): priced since they
+    /// Checks for the pool's txs that need one now: priced since they
     /// were admitted (every input known), admitted while the next block's
     /// height was unknown, or verified under flags the next block now
     /// exceeds (an activation height passed). Only txs with no check
     /// pending and every coin known (view or in-pool parent); a tx above
     /// the standard sigop cost leaves the pool with its descendants. `only`
     /// limits the scan to those txids (a parent's children); else the
-    /// whole pool.
+    /// whole pool. Each check names the tx's sender (MempoolEntry::from_peer:
+    /// its bounds, and dropped on a failure under the mandatory flags). No
+    /// more are copied than the queue can take now; the rest are taken at
+    /// the next block.
     std::vector<ScriptJob> collect_checks_locked(core::coin::UTXOViewCache* utxo,
                                                  const std::vector<uint256>* only) {
         std::vector<ScriptJob> jobs;
@@ -2500,9 +2543,10 @@ private:
         if (!utxo || !m_script_flags || h == 0)
             return jobs;
         const uint32_t need = m_script_flags(h);
+        const size_t room = m_job_room.load(std::memory_order_relaxed);
         std::vector<std::pair<uint256, uint256>> too_costly;   // (txid, wtxid)
         auto consider = [&](const uint256& txid, MempoolEntry& e) {
-            if (e.check_queued || (e.scripts_ok && (e.verified_flags & need) == need))
+            if (jobs.size() >= room || e.check_queued || (e.scripts_ok && (e.verified_flags & need) == need))
                 return;
             auto spent = spent_outputs_locked(e.tx, utxo);
             if (!spent)
@@ -2514,7 +2558,7 @@ private:
                 return;
             }
             e.check_queued = true;
-            jobs.push_back(ScriptJob{txid, e.wtxid, e.generation, e.tx, std::move(*spent), need, std::string(),
+            jobs.push_back(ScriptJob{txid, e.wtxid, e.generation, e.tx, std::move(*spent), need, e.from_peer,
                                      (static_cast<size_t>(e.weight) + 3) / 4});
         };
         if (only) {
@@ -2570,6 +2614,7 @@ private:
                 job = std::move(m_jobs.front());
                 m_jobs.pop_front();
                 forget_job_locked(job);
+                note_job_room_locked();
                 m_job_running = true;
             }
             try {
@@ -2755,16 +2800,21 @@ private:
     ScriptVerifyFn m_script_verify;
     std::atomic<bool> m_require_script_flags{false};
     mutable std::atomic<bool> m_scripts_unset_logged{false};
+    mutable std::atomic<bool> m_scripts_unset_warned{false};
     uint64_t m_generation{0};                      // insertions so far (m_mutex)
     mutable std::mutex m_job_mu;
     std::condition_variable m_job_cv;
     mutable std::condition_variable m_idle_cv;
     std::deque<ScriptJob> m_jobs;
-    std::map<std::string, size_t> m_jobs_per_peer;  // waiting checks by sender (m_job_mu)
-    size_t m_job_bytes{0};                          // their vsize (m_job_mu)
+    struct PeerJobs { size_t n{0}; size_t bytes{0}; };
+    std::map<std::string, PeerJobs> m_jobs_per_peer; // waiting checks by sender, their vsize (m_job_mu)
+    size_t m_job_bytes{0};                           // their vsize in all (m_job_mu)
     size_t m_max_jobs{MAX_SCRIPT_JOBS};
     size_t m_max_jobs_per_peer{MAX_SCRIPT_JOBS_PER_PEER};
     size_t m_max_job_bytes{MAX_SCRIPT_JOB_BYTES};
+    size_t m_max_job_bytes_per_peer{MAX_SCRIPT_JOB_BYTES_PER_PEER};
+    std::string m_daemon_key;                        // the protected peer (m_job_mu); empty: none
+    std::atomic<size_t> m_job_room{MAX_SCRIPT_JOBS}; // m_max_jobs - m_jobs.size() (note_job_room_locked)
     bool m_job_running{false};
     std::atomic<bool> m_worker_stop{false};
     std::atomic<std::thread::id> m_worker_id{};
