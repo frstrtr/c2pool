@@ -20,6 +20,7 @@
 #include <impl/dgb/share_tracker.hpp>
 #include <impl/dgb/stored_share_filter.hpp>
 
+#include <core/pack.hpp>
 #include <core/uint256.hpp>
 
 #include <gtest/gtest.h>
@@ -97,6 +98,40 @@ std::string check_refusal(dgb::ShareTracker& tracker, const uint256& parent)
     return {};
 }
 
+// A V35 run of `count` shares on a null root; the deepest `k36` desire 36.
+uint256 build_v35_window(dgb::ShareTracker& tracker, int count, int k36, uint64_t salt)
+{
+    uint256 prev;
+    for (int i = 0; i < count; ++i) {
+        const uint256 h = hx((salt << 24) + 0x7e00 + static_cast<uint64_t>(i));
+        auto* sh = new dgb::PaddingBugfixShare();
+        sh->m_hash = h;
+        sh->m_prev_hash = prev;
+        sh->m_desired_version = i < k36 ? 36 : 35;
+        sh->m_bits = 0x1e0fffff;
+        sh->m_max_bits = 0x1e0fffff;
+        dgb::ShareType st;
+        st = sh;
+        tracker.add(st);
+        prev = h;
+    }
+    return prev;
+}
+
+int64_t version_of(dgb::ShareType& st)
+{
+    int64_t v = 0;
+    st.invoke([&](auto* o) { v = std::remove_pointer_t<decltype(o)>::version; });
+    return v;
+}
+
+bool is_version_refusal(const std::string& why)
+{
+    return why.find("invalid version jump") != std::string::npos
+        || why.find("is not accepted") != std::string::npos
+        || why.find("switch without") != std::string::npos;
+}
+
 std::string rule(int64_t parent, int64_t share, bool history, bool* weight = nullptr)
 {
     return dgb::version_transition_refusal(parent, share, history, weight);
@@ -139,6 +174,27 @@ TEST(DgbShareVersionSet, LoadShareRefusesTypesBelow35BeforeParsing)
         } catch (const std::exception& e) {
             EXPECT_EQ(std::string(e.what()), "obsolete share version " + std::to_string(type));
         }
+    }
+
+    // A packed V35 share loads through both overloads.
+    dgb::PaddingBugfixShare v35;
+    v35.m_coinbase.m_data = {0x03, 0x01, 0x02, 0x03};
+    v35.m_hash_link.m_state.m_data.assign(32, 0x00);
+    dgb::ShareType packed_st;
+    packed_st = new dgb::PaddingBugfixShare(v35);
+    auto packed = pack(packed_st);
+    const std::vector<unsigned char> bytes(reinterpret_cast<const unsigned char*>(packed.data()),
+                                           reinterpret_cast<const unsigned char*>(packed.data()) + packed.size());
+    {
+        std::vector<unsigned char> copy = bytes;
+        PackStream ps(copy);
+        auto loaded = dgb::load_share(35, ps, NetService{"test", 0});
+        EXPECT_EQ(version_of(loaded), 35);
+    }
+    {
+        chain::RawShare raw(35, BaseScript(bytes));
+        auto loaded = dgb::load_share(raw, NetService{"test", 0});
+        EXPECT_EQ(version_of(loaded), 35);
     }
 }
 
@@ -252,4 +308,38 @@ TEST(DgbShareVersionSet, StoredSharesOfAVersionNotAcceptedAndTheirDescendantsAre
         EXPECT_TRUE(f.version_refused(34, hx(8)));
         EXPECT_EQ(f.skipped, 1);
     }
+}
+
+// With the ratchet, 35 -> 36 on a parent exactly chain_length deep: the
+// window [CL*9/10, CL) behind the parent (288 shares) needs >= 60% of its
+// work desiring 36 (173 of 288 shares; 172 is refused).
+TEST(DgbShareVersionSet, ShareCheckUpgradeTo36NeedsSixtyPercentOfTheWindow)
+{
+    RatchetFlag ratchet(true);
+    const auto params = dgb::make_coin_params(false);
+    const int cl = static_cast<int>(params.chain_length);
+    ASSERT_EQ(cl, 2880);
+    const int window = cl / 10;
+    const int at60 = (window * 60 + 99) / 100;
+    ASSERT_EQ(at60, 173);
+
+    dgb::ShareTracker under;
+    const uint256 tip_under = build_v35_window(under, cl, at60 - 1, 5);
+    ASSERT_EQ(under.chain.get_height(tip_under), cl);
+    EXPECT_EQ(check_refusal<dgb::MergedMiningShare>(under, tip_under), "switch without enough hash power upgraded");
+
+    dgb::ShareTracker enough;
+    const uint256 tip_enough = build_v35_window(enough, cl, at60, 6);
+    ASSERT_EQ(enough.chain.get_height(tip_enough), cl);
+    const std::string why = check_refusal<dgb::MergedMiningShare>(enough, tip_enough);
+    EXPECT_FALSE(is_version_refusal(why)) << why;
+}
+
+TEST(DgbShareVersionSet, ShareCheckV35OnV36PassesTheGateWithTheRatchet)
+{
+    RatchetFlag ratchet(true);
+    dgb::ShareTracker tracker;
+    const uint256 v36 = build_run<dgb::MergedMiningShare>(tracker, 1, uint256(), 7);
+    const std::string why = check_refusal<dgb::PaddingBugfixShare>(tracker, v36);
+    EXPECT_FALSE(is_version_refusal(why)) << why;
 }
