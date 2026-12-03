@@ -3528,9 +3528,10 @@ int main(int argc, char* argv[]) {
                 // Feed mempool transactions into Mempool
                 LOG_INFO << "[EMB-LTC] Wiring P2P tx → Mempool callback";
                 // Admission refuses what an embedded block can never carry
-                // (Mempool::admit: txs with an MWEB part, pegin outputs
-                // without a kernel, empty vin/vout, a loose HogEx) and what is
-                // not final in the next block. An admission that priced a tx
+                // (Mempool::admit: Core CheckTransaction and the mempool
+                // coinbase rule, a loose HogEx, witness data on a chain
+                // without segwit, txs with an MWEB part, pegin outputs
+                // without a kernel) and what is not final in the next block. An admission that priced a tx
                 // (it, a child waiting for it, an orphan it resolved) asks for
                 // a template rebuild, paced to one a second (#2137 S1): the
                 // share-driven refreshes left templates tens of seconds old.

@@ -290,6 +290,34 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
         pool.set_lock_time_cutoff(0, 0);
     }
 
+    // Core CheckTransaction and the mempool coinbase rule, one refusal each.
+    {
+        auto code_of = [&](const MutableTransaction& t) {
+            const auto rr = pool.admit(t, nullptr);
+            return rr ? std::string(Mempool::reject_code_name(rr->code)) : std::string("admitted");
+        };
+        MutableTransaction big = pay(0x20, 1000, std::vector<unsigned char>(1'000'001, 0x61));
+        EXPECT_EQ(code_of(big), "oversize");
+        EXPECT_EQ(code_of(pay(0x21, -1)), "vout_negative");
+        EXPECT_EQ(code_of(pay(0x22, core::coin::LTC_LIMITS.max_money + 1)), "vout_toolarge");
+        MutableTransaction sum = pay(0x23, core::coin::LTC_LIMITS.max_money);
+        sum.vout.push_back(sum.vout[0]);
+        EXPECT_EQ(code_of(sum), "txouttotal_toolarge");
+        MutableTransaction dup = pay(0x24, 1000);
+        dup.vin.push_back(dup.vin[0]);
+        EXPECT_EQ(code_of(dup), "inputs_duplicate");
+        MutableTransaction cb = pay(0x25, 1000);
+        cb.vin[0].prevout.hash.SetNull();
+        cb.vin[0].prevout.index = 0xffffffff;
+        cb.vin[0].scriptSig.m_data = {0x01};
+        EXPECT_EQ(code_of(cb), "cb_length");
+        cb.vin[0].scriptSig.m_data = {0x01, 0x02};
+        EXPECT_EQ(code_of(cb), "coinbase");
+        MutableTransaction nul = pay(0x26, 1000);
+        nul.vin.push_back(cb.vin[0]);
+        EXPECT_EQ(code_of(nul), "prevout_null");
+    }
+
     // The rules key on MWEB data only: an ordinary legacy tx (any coin
     // sharing this pool, e.g. DOGE) is admitted as before.
     MutableTransaction legacy = pay(0x07, 5000, {0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
