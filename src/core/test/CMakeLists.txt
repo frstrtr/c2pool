@@ -456,6 +456,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_local_share_hash_rates_test.cpp
         web_server_luck_inputs_test.cpp
         local_stats_pool_site_fields_test.cpp
+        miningcore_pools_test.cpp
         web_server_luck_test.cpp
         web_server_merged_drop_test.cpp
         web_server_merged_payout_source_test.cpp

@@ -374,6 +374,11 @@ public:
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
     nlohmann::json rest_local_stats();
     nlohmann::json rest_p2pool_global_stats();
+    // GET /api/miningcore/pools: this node's pool in the Miningcore /api/pools
+    // shape that pool directories poll (Mining Scan and others). Built only
+    // from what /global_stats and /local_stats already serve; see the
+    // definition for what each field counts.
+    nlohmann::json rest_miningcore_pools();
     nlohmann::json rest_web_version();
     nlohmann::json rest_web_currency_info();
     nlohmann::json rest_payout_addr();

@@ -856,6 +856,8 @@ void HttpSession::process_request()
                     rest_result = mining_interface_->rest_sync_status();
                 else if (target == "/p2pool_global_stats")
                     rest_result = mining_interface_->rest_p2pool_global_stats();
+                else if (target == "/api/miningcore/pools")
+                    rest_result = mining_interface_->rest_miningcore_pools();
 
                 // ── Additional p2pool-compatible REST endpoints ────────────────
                 else if (target == "/rate")

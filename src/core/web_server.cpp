@@ -8331,6 +8331,99 @@ nlohmann::json MiningInterface::rest_p2pool_global_stats()
     return result;
 }
 
+// Miningcore's /api/pools shape (Miningcore Api/Responses), the format pool
+// directories poll. One entry: this node's primary chain. The fields come
+// from /global_stats and /local_stats, so the two can never disagree:
+//   poolStats.poolHashrate      the P2P pool's hashrate (pool_hash_rate): the
+//                               whole share chain, every node's miners;
+//   poolStats.connectedMiners   distinct payout addresses holding shares in
+//                               the share-chain window, pool-wide
+//                               (unique_miners), the same scope as the rate;
+//   poolStats.connectedWorkers  stratum sessions on THIS node (local_workers);
+//   networkStats.blockHeight    the chain tip: the template builds tip + 1
+//                               (network_height); null without a template;
+//   totalBlocks / lastPoolBlockTime  this node's CONFIRMED primary-chain rows
+//                               of the found-block ledger (merged, pending,
+//                               orphaned and stale rows are not counted).
+// poolFeePercent is the node fee (/fee). Payouts are in the coinbase of each
+// found block: there is no balance to process and no payment total to report,
+// so totalPaid is not served.
+nlohmann::json MiningInterface::rest_miningcore_pools()
+{
+    const nlohmann::json gs = rest_global_stats();
+    const nlohmann::json ls = rest_local_stats();
+    const nlohmann::json ci = rest_web_currency_info();
+
+    const std::string symbol = ci.value("symbol", std::string{});
+    std::string id = symbol;
+    for (auto& c : id)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    nlohmann::json coin = {{"type", symbol}, {"name", ci.value("name", symbol)}};
+    static const std::pair<const char*, const char*> kAlgorithms[] = {
+        {"LTC", "Scrypt"}, {"DOGE", "Scrypt"}, {"DGB", "Scrypt"}, {"BTC", "SHA256"},
+        {"BCH", "SHA256"}, {"NMC", "SHA256"}, {"DASH", "X11"}, {"BIP110", "BLAKE2b"}};
+    for (const auto& [sym, algo] : kAlgorithms)
+        if (symbol == sym)
+            coin["algorithm"] = algo;
+
+    const auto number_or = [](const nlohmann::json& j, const char* key, double fallback) {
+        return (j.contains(key) && j[key].is_number()) ? j[key].get<double>() : fallback;
+    };
+
+    nlohmann::json block_height = nullptr;
+    if (ls.contains("network_height") && ls["network_height"].is_number_integer()
+        && ls["network_height"].get<int64_t>() > 0)
+        block_height = ls["network_height"].get<int64_t>() - 1;
+
+    uint64_t total_blocks = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_blocks_mutex);
+        for (const auto& b : m_found_blocks)
+            if (b.status == BlockStatus::confirmed && is_primary_found_block(b))
+                ++total_blocks;
+    }
+    nlohmann::json last_block_time = nullptr;
+    if (ls.contains("last_block_found") && ls["last_block_found"].is_number_unsigned()) {
+        const std::time_t ts = static_cast<std::time_t>(ls["last_block_found"].get<uint64_t>());
+        std::tm tm{};
+#ifdef _WIN32
+        gmtime_s(&tm, &ts);
+#else
+        gmtime_r(&ts, &tm);
+#endif
+        char buf[32];
+        std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+        last_block_time = std::string(buf);
+    }
+
+    nlohmann::json pool = nlohmann::json::object();
+    pool["id"] = id;
+    pool["coin"] = std::move(coin);
+    pool["paymentProcessing"] = {
+        {"enabled", true},
+        {"minimumPayment", number_or(ls, "min_payout_threshold", 0.0)},
+        {"payoutScheme", ls.value("payment_scheme", std::string("PPLNS"))},
+    };
+    pool["poolFeePercent"] = m_pool_fee_percent;
+    pool["poolStats"] = {
+        {"connectedMiners", gs.value("unique_miners", 0)},
+        {"connectedWorkers", gs.value("local_workers", 0)},
+        {"poolHashrate", number_or(gs, "pool_hash_rate", 0.0)},
+    };
+    pool["networkStats"] = {
+        {"networkType", m_testnet ? "testnet" : "mainnet"},
+        {"networkHashrate", number_or(gs, "network_hashrate", 0.0)},
+        {"networkDifficulty", number_or(gs, "network_block_difficulty", 0.0)},
+        {"blockHeight", std::move(block_height)},
+        {"rewardType", "POW"},
+    };
+    pool["totalBlocks"] = total_blocks;
+    pool["lastPoolBlockTime"] = std::move(last_block_time);
+
+    return {{"pools", nlohmann::json::array({std::move(pool)})}};
+}
+
 nlohmann::json MiningInterface::rest_web_version()
 {
     return m_pool_version;
