@@ -2647,9 +2647,11 @@ private:
         return out;
     }
 
-    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) the phase-1 start of a restart
-    // replay (the first position above the tree's root with H(x) > H(q0 - 1) - F - Fresh, q0 = max(base_pos + 1,
-    // L - J + 1)), P-04 = max(the backfill formula, J).
+    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) = one position below the first
+    // position x with H(x) >= f(L) - Fresh, f(L) the P-37 floor at the anchor (max(b0, H(anchor - J - J_0) -
+    // 2 x (F + Fresh) + 1)), the anchor base_pos + 1 (the lowest best tip a switch of this session reaches), x searched
+    // in [the first record above genesis, q0 - 1], q0 = max(base_pos + 1, L - J + 1) (the store head's base);
+    // P-04 = max(the backfill formula, J).
     std::uint64_t own_body_horizon() const {
         const std::uint64_t tip = store_->tip_pos();
         const std::uint64_t J = store_->journal_depth();
@@ -2659,9 +2661,14 @@ private:
         const LaneView v = store_->view_at(store_->best_tip());
         const std::uint64_t lo = std::max(tree_->genesis().pos + 1, store_->first_record_pos());
         if (!v.ok() || q0 == 0 || q0 - 1 > tip || q0 - 1 < lo) return std::min(back, q0 > 0 ? q0 - 1 : 0);
-        const std::uint64_t span = cfg_.p.open_bins + cfg_.p.fresh_max;
-        const std::uint64_t hq = v.record(q0 - 1);
-        const std::uint64_t floor_h = hq > span ? hq - span : 0;
+        const std::uint64_t anchor = store_->base_pos() + 1;
+        const std::uint64_t j0 = admit_j0(cfg_.p);
+        const std::uint64_t dj = J > UINT64_MAX - j0 ? UINT64_MAX : J + j0;
+        const std::uint64_t at = anchor > dj ? anchor - dj : 0;
+        const std::uint64_t ha = v.record(std::max(at, lo));
+        const std::uint64_t span2 = 2 * (cfg_.p.open_bins + cfg_.p.fresh_max);
+        const std::uint64_t f = std::max(store_->b0(), (ha > span2 ? ha - span2 : 0) + 1);
+        const std::uint64_t floor_h = f > cfg_.p.fresh_max + 1 ? f - cfg_.p.fresh_max - 1 : 0;
         // H is monotone along the chain: the first x in [lo, q0 - 1] with H(x) > floor_h
         std::uint64_t a = lo, b = q0 - 1;
         while (a < b) {
@@ -2671,7 +2678,7 @@ private:
             else
                 a = m + 1;
         }
-        return std::min(a, back);
+        return std::min(a > 0 ? a - 1 : 0, back);
     }
 
     static ServeResult token(ServeResult r, FrameToken t) {
