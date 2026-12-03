@@ -454,22 +454,24 @@ public:
     /// Disconnect the tip block using its stored undo record (reorg support
     /// within the undo window). `block` must be the tip body — its vin
     /// outpoints key the spent-coin restore, exactly like dashd's
-    /// DisconnectBlock walks the block against CBlockUndo.
+    /// DisconnectBlock walks the block against CBlockUndo. `block_hash` must
+    /// be computed from `block` itself (its X11 header hash), never taken
+    /// from the fold's own cursor: it is the identity checked against the tip.
     bool disconnect_tip(const BlockType& block, const uint256& block_hash)
     {
         if (!m_store) return refuse("replay-utxo-not-open");
         if (!m_have_cursor || m_best_height == 0)
             return refuse("replay-utxo-disconnect-no-tip");
-        if (!flush()) return false;  // simplify: operate on a consistent store
 
         const uint32_t h = m_best_height;
         // The body must be the tip block itself: `block_hash` is its identity
         // (the hash its feeder passed to on_replay_block), checked before the
-        // undo record is read or anything is written.
+        // store is flushed, the undo record is read, or anything is written.
         if (!(block_hash == m_best_hash))
             return refuse("replay-utxo-disconnect-not-tip: h=" + std::to_string(h) +
                           " got=" + block_hash.GetHex().substr(0, 16) +
                           " tip=" + m_best_hash.GetHex().substr(0, 16));
+        if (!flush()) return false;  // simplify: operate on a consistent store
         BlockUndo undo;
         {
             std::vector<uint8_t> u;

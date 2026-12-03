@@ -777,6 +777,16 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRefusesMismatchedBodyWithoutWriting)
               std::string::npos) << fold.refusal();
     expect_untouched("vin-count body");
 
+    // Same tx count and vin counts, but the last tx's only output is
+    // unspendable: the body adds fewer spendable outputs than the undo
+    // record removes.
+    auto tx_b_burn = make_spend({{a_id, 0}}, {{0, {0x6a}}});
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_burn}),
+                                     fake_block_hash(3)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-added-count-mismatch"),
+              std::string::npos) << fold.refusal();
+    expect_untouched("burn-output body");
+
     // The right body still undoes h=3 exactly.
     ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     auto after = fold.hash_serialized_2();
@@ -784,11 +794,12 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRefusesMismatchedBodyWithoutWriting)
     EXPECT_EQ(after->hash.GetHex(), at_h2->hash.GetHex());
 }
 
-// #2069 follow-up (a): disconnect walks the same output-skip rule as connect.
-// h=3 mixes OP_RETURN outputs between spendable ones, a zero-value spendable
-// output, an empty-vin special tx with outputs (type 9), an empty-vin special
-// tx with no outputs (type 6), and a tx whose only output is OP_RETURN. The
-// undo must leave exactly the h=2 set, and the block must fold again.
+// Disconnect walks the same output-skip rule as connect. h=3 mixes OP_RETURN
+// outputs between spendable ones, a zero-value spendable output, an output
+// whose script is over 10000 bytes, an empty-vin special tx with outputs
+// (type 9), an empty-vin special tx with no outputs (type 6), and a tx whose
+// only output is OP_RETURN. The undo must leave exactly the h=2 set, and the
+// block must fold again.
 TEST(ReplayUtxoFoldTest, DisconnectTipSkipsUnspendableOutputsLikeConnect)
 {
     TmpDir tmp;
@@ -815,14 +826,17 @@ TEST(ReplayUtxoFoldTest, DisconnectTipSkipsUnspendableOutputsLikeConnect)
     qc.type = 6;
     qc.extra_payload = {0x06, 0x06};
     auto burn = make_spend({{x_id, 0}}, {{0, op_return}});
+    const std::vector<uint8_t> oversize(10001, 0x51);  // IsUnspendable: size > 10000
     auto mixed = make_spend({{y_id, 0}},
-                            {{0, op_return}, {100, p2pkh(0x41)}, {0, op_return}, {200, p2pkh(0x42)}});
+                            {{0, op_return}, {100, p2pkh(0x41)}, {0, op_return}, {200, p2pkh(0x42)},
+                             {300, oversize}});
     auto blk3 = make_block({cb3, unlock, qc, burn, mixed});
     ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
     EXPECT_TRUE(fold.have_coin({dash_txid(cb3), 2})) << "zero-value spendable output folds";
     EXPECT_FALSE(fold.have_coin({dash_txid(cb3), 1})) << "OP_RETURN never folds";
     EXPECT_TRUE(fold.have_coin({dash_txid(unlock), 1}));
     EXPECT_TRUE(fold.have_coin({dash_txid(mixed), 3}));
+    EXPECT_FALSE(fold.have_coin({dash_txid(mixed), 4})) << "a script over 10000 bytes never folds";
 
     ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     EXPECT_TRUE(fold.have_coin({x_id, 0}));
@@ -1103,9 +1117,9 @@ BlockType make_linked_block(std::vector<MutableTransaction> txs, const uint256& 
     return b;
 }
 
-// #2069 follow-up (d): a different block redelivered at the fold-tip height is
-// acked by the fold but must not replace the retained body. A later reorg then
-// undoes the block the fold really connected, instead of stranding the fold.
+// A different block redelivered at the fold-tip height is acked by the fold
+// and does not replace the retained body: a later reorg undoes the block the
+// fold connected.
 TEST(FoldLiveController, RedeliveredDifferentTipBodyKeepsRetainedBody)
 {
     TmpDir dir;
@@ -1142,10 +1156,9 @@ TEST(FoldLiveController, RedeliveredDifferentTipBodyKeepsRetainedBody)
         << "x's spend of A is undone; y does not spend A";
 }
 
-// #2069 follow-up (e): a side-branch sibling of the next block arrives before
-// the main block. With the served-chain gate it is not folded, the main block
-// folds, and the next main block links onto it. Without the gate the sibling
-// would be folded and the fold would leave the served chain.
+// A side-branch sibling of the next block arrives before the main block. The
+// fold folds only the served chain's block at each height: the sibling is not
+// folded, the main block folds, and the next main block links onto it.
 TEST(FoldLiveController, SideBranchSiblingIsNotFolded)
 {
     TmpDir dir;
@@ -1216,6 +1229,11 @@ TEST(FoldLiveController, GateDeclinesUnindexedHeightAndLinkageRefusesOffTipBlock
         EXPECT_FALSE(ctl.on_block_connected(main2, 2));
         EXPECT_EQ(ctl.gate_drops(), 1u);
         EXPECT_EQ(fold->best_height(), 1u);
+        const auto st = ctl.stats();
+        EXPECT_EQ(st.gate_drops, 1u);
+        EXPECT_EQ(st.last_drop_height, 2u);
+        EXPECT_EQ(st.refusals, 0u) << "a gate drop is not a fold refusal";
+        EXPECT_EQ(st.best_height, 1u);
     }
     {   // Gate off: the sibling folds, and linkage then refuses main3.
         FoldLiveController ctl(fold);
@@ -1224,6 +1242,12 @@ TEST(FoldLiveController, GateDeclinesUnindexedHeightAndLinkageRefusesOffTipBlock
         EXPECT_NE(fold->refusal().find("replay-utxo-prev-mismatch"), std::string::npos)
             << fold->refusal();
         EXPECT_EQ(fold->best_height(), 2u) << "never folded onto the other branch";
+        const auto st = ctl.stats();
+        EXPECT_EQ(st.refusals, 1u) << "the refused body is counted";
+        EXPECT_NE(st.last_refusal.find("replay-utxo-prev-mismatch"), std::string::npos)
+            << "stats name the fold's refusal: " << st.last_refusal;
+        EXPECT_EQ(st.gate_drops, 0u);
+        EXPECT_EQ(st.best_height, 2u);
     }
 }
 
@@ -1582,16 +1606,27 @@ TEST(FoldLiveController, EvictionKeepsTheBodiesAfterTheTip)
     EXPECT_EQ(r.fold->best_height(), 3u) << "a3 drained after a2";
 }
 
-// #2069 follow-up (e): main_dash builds the live fold with prev-hash linkage
-// on and hands its controller the served-chain hash function.
+// main_dash builds the live fold with prev-hash linkage on and hands its
+// controller the served-chain hash function.
 TEST(FoldLiveController, MainWiresLinkageAndServedChainGate)
 {
     std::ifstream in(DASH_MAIN_SRC);
     ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
     std::stringstream buf;
     buf << in.rdbuf();
+    // Strip /* */ blocks, then // line comments, so commented-out wiring
+    // never satisfies the pin.
+    std::string src = buf.str(), nob;
+    for (std::size_t i = 0; i < src.size();) {
+        if (src.compare(i, 2, "/*") == 0) {
+            const auto e = src.find("*/", i + 2);
+            i = (e == std::string::npos) ? src.size() : e + 2;
+            continue;
+        }
+        nob += src[i++];
+    }
     std::string code;
-    std::istringstream lines(buf.str());
+    std::istringstream lines(nob);
     for (std::string line; std::getline(lines, line);) {
         const auto c = line.find("//");
         code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
@@ -1601,14 +1636,19 @@ TEST(FoldLiveController, MainWiresLinkageAndServedChainGate)
     const auto opts_set = code.rfind("live_opts.check_prev_linkage = true;", ctor);
     ASSERT_NE(opts_set, std::string::npos) << "live fold built without prev linkage";
     EXPECT_LT(ctor - opts_set, 400u);
+    EXPECT_EQ(code.substr(opts_set, ctor - opts_set).find("check_prev_linkage = false"),
+              std::string::npos) << "prev linkage switched off again before the constructor";
     const std::string want_ctor =
         "fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(live_opts)";
     EXPECT_EQ(code.compare(ctor, want_ctor.size(), want_ctor), 0)
         << code.substr(ctor, want_ctor.size() + 8);
     // The gate is set inside the live-feed wiring block, before the
     // block_connected subscription that feeds the controller.
-    const auto wire = code.find("if (fold_live_ctl) {\n            auto ctl = fold_live_ctl;");
+    const auto wire = code.find("if (fold_live_ctl) {");
     ASSERT_NE(wire, std::string::npos);
+    const auto ctl_bind = code.find("auto ctl = fold_live_ctl;", wire);
+    ASSERT_NE(ctl_bind, std::string::npos);
+    EXPECT_LT(ctl_bind - wire, 80u) << "the wiring block binds the controller first";
     const auto gate = code.find("ctl->set_canonical_hash_fn(hash_at);", wire);
     const auto sub = code.find("coin_state.block_connected.subscribe(", wire);
     ASSERT_NE(gate, std::string::npos) << "live controller not given the served-chain hash function";
