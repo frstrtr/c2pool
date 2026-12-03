@@ -503,6 +503,22 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verbatim against it over random forests, the safety net, the REAL
     # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
     # recorded store. Same folding rule.
+    #
+    # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
+    # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
+    # activation height against litecoind's GetBlockScriptFlags and dogecoind's
+    # ConnectBlock. Same folding rule.
+    #
+    # script_vectors_test.cpp: Litecoin Core's and Dogecoin Core v1.14.9's own
+    # script_tests / tx_valid / tx_invalid / sighash vectors (vectors/, see
+    # vectors/README.md) plus BIP341's wallet vectors, run through the Bitcoin
+    # Core v27.2 interpreter vendored in btclibs_script, directly and through
+    # core::coin::verify_tx_scripts. Same folding rule.
+    #
+    # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
+    # verify_input_script driven with spends signed here by libsecp256k1
+    # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
+    # Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -593,6 +609,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         redistribute_split_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
+        script_flags_test.cpp
+        script_vectors_test.cpp
+        script_verify_api_test.cpp
         self_connection_ban_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
@@ -624,11 +643,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_link_libraries(share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)  # OBJECT-lib SCC direct-naming (#22/#39)
     # core_utxo: gettxoutsetinfo (utxo_stats_ltc) for the full LTC view's KAT (#2137 S2).
     target_link_libraries(share_test PRIVATE core_utxo)
+    target_link_libraries(share_test PRIVATE core_script_verify)  # script_*_test.cpp
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
         LTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp"
-        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")   # #1129 5-lane structural guard
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."   # #1129 5-lane structural guard
+        C2POOL_SCRIPT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")  # script_vectors_test.cpp
 
     include(GoogleTest)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
