@@ -1837,7 +1837,19 @@ MiningInterface::build_job_coinbase(
     if (tmpl.contains("bits"))
         bits = static_cast<uint32_t>(std::stoul(
             tmpl["bits"].get<std::string>(), nullptr, 16));
-    uint32_t timestamp = tmpl.value("curtime", uint32_t(0));
+    // The template's curtime: an integer above zero, else 0 (none). The
+    // ref_hash timestamp and the job header's curtime are this one value.
+    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
+        const auto it = tmpl.find("curtime");
+        if (it == tmpl.end())
+            return 0;
+        if (it->is_number_unsigned())
+            return static_cast<uint32_t>(it->get<uint64_t>());
+        if (it->is_number_integer() && it->get<int64_t>() > 0)
+            return static_cast<uint32_t>(it->get<int64_t>());
+        return 0;
+    }();
+    uint32_t timestamp = tmpl_curtime;
 
     std::vector<uint256> branches_u256;
     branches_u256.reserve(ws.merkle_branches.size());
@@ -1981,6 +1993,36 @@ MiningInterface::build_job_coinbase(
     // The generation's shared tx hex: every job of every session built on
     // this template points at the same vector.
     snap.tx_data = ws.tx_data;
+    // The header this coinbase belongs to, from the same frozen template
+    // (tmpl is ws.tmpl, the one the coinbase's height and the ref_hash's bits
+    // and timestamp were read from; WorkSnapshot::has_header: the session
+    // issues them as one job). Only a template naming a non-zero parent,
+    // non-zero bits and a height; else none, and a job under
+    // require_job_snapshot is held. A field of another type reads as absent.
+    {
+        const auto str = [&tmpl](const char* key) {
+            const auto it = tmpl.find(key);
+            return it != tmpl.end() && it->is_string() ? it->get<std::string>() : std::string();
+        };
+        const std::string prev_hex = str("previousblockhash");
+        const std::string bits_hex = str("bits");
+        const auto height_it = tmpl.find("height");
+        const auto version_it = tmpl.find("version");
+        const bool prev_ok = !prev_hex.empty() && prev_hex.find_first_not_of('0') != std::string::npos;
+        const bool bits_ok = !bits_hex.empty() && bits_hex.find_first_not_of('0') != std::string::npos;
+        const bool height_ok = height_it != tmpl.end() && height_it->is_number_integer()
+                               && height_it->get<int64_t>() > 0;
+        if (prev_ok && bits_ok && height_ok) {
+            snap.has_header = true;
+            snap.gbt_prevhash = prev_hex;
+            snap.header_version = version_it != tmpl.end() && version_it->is_number_integer()
+                                      ? static_cast<uint32_t>(version_it->get<int64_t>())
+                                      : 0x20000000u;
+            snap.block_nbits_hex = bits_hex;
+            snap.curtime = tmpl_curtime;
+            snap.height = static_cast<uint32_t>(height_it->get<int64_t>());
+        }
+    }
     return {std::move(cb1), std::move(cb2), std::move(snap)};
 }
 

@@ -498,6 +498,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # embedded template's m_hashes folds back to the txid merkle root
     # [coinbase, tx1..txN], N = 0..9 and 33. Same folding rule.
     #
+    # ltc_stratum_job_header_test.cpp: an LTC stratum job is one template
+    # unit: MiningInterface sets WorkSnapshot::has_header with the header of
+    # the template its coinbase was built from (none from a template without
+    # a non-zero parent, non-zero bits and a height), and under the LTC
+    # default config (require_job_snapshot) a job without one is not served
+    # and a served job carries the snapshot's header, through a real
+    # core::StratumServer on 127.0.0.1. Same folding rule.
+    #
     # clean_drop_tails_test.cpp: clean_tracker's drop-tails step with a
     # per-pass head-height cache (clean_drop_tails.hpp, X1 A3): master's loop
     # verbatim against it over random forests, the safety net, the REAL
@@ -575,6 +583,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
+        ltc_stratum_job_header_test.cpp
         ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
         ltc_utxo_full_rerun_test.cpp

@@ -1927,6 +1927,9 @@ namespace {
 // The LTC node's compiled StratumConfig with each deadline that is ON cut to a
 // test-sized value; a deadline that is OFF stays off. So these KATs see the
 // node LTC actually runs: where LTC leaves a protection off, they see it off.
+// LTC's defaults require a job snapshot (require_job_snapshot): its work
+// source (MiningInterface) freezes each job's header with its coinbase, so
+// a test serving LTC's config sets snap_header on the fake source too.
 core::stratum::StratumConfig ltc_config_short(uint32_t handshake_s, uint32_t idle_s,
                                               uint32_t keepalive_notify_s)
 {
@@ -1981,6 +1984,7 @@ TEST(LtcStratumZombie, NeverAuthorizingConnectionIsDroppedAtTheDeadline)
 {
     ServerHarness h;
     h.ws->cfg = ltc_config_short(/*handshake*/ 1, /*idle*/ 1800, /*keepalive notify*/ 25);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     ASSERT_TRUE(h.start());
 
     Client miner;
@@ -2014,6 +2018,7 @@ TEST(LtcStratumZombie, IdleReaperReapsInboundSilenceButKeepsAQuietRig)
     // No authorize deadline here, so only the reaper can close a session. The
     // reaper sweeps every max(15 s, min(60 s, timeout / 2)): first sweep at 15 s.
     h.ws->cfg = ltc_config_short(/*handshake*/ 0, /*idle*/ 2, /*keepalive notify*/ 1);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     ASSERT_TRUE(h.start());
 
     Client rig;          // authorized, then silent
@@ -2055,6 +2060,7 @@ TEST(LtcStratumZombie, AtTheCapAZombieMakesRoomForANewMiner)
 {
     ServerHarness h;
     h.ws->cfg = ltc_config_short(/*handshake*/ 30, /*idle*/ 2, /*keepalive notify*/ 25);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     h.ws->cfg.max_stratum_connections = 2;
     ASSERT_TRUE(h.start());
 
