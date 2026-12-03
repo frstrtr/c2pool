@@ -377,7 +377,7 @@ struct UpperClient {
 struct LoginOutcome {
     bool authorized{false};
     bool notified{false};
-    std::optional<Bytes> payout;   // the first job's payout script
+    std::optional<Bytes> payout;   // the payout script of the job sent after authorize
 };
 
 LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const std::string& user)
@@ -397,6 +397,9 @@ LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const st
         c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {user, "x"}}});
         if (auto r = c.wait(2))
             out.authorized = r->contains("result") && (*r)["result"].is_boolean() && (*r)["result"].get<bool>();
+        // The job sent after subscribe is built with no login; the one after
+        // the authorize reply carries the login's payout.
+        c.notified = false;
         for (int i = 0; i < 40 && !c.notified; ++i)
             c.wait(-1, 100);
         out.notified = c.notified;
@@ -409,7 +412,7 @@ LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const st
     io.join();
     std::lock_guard<std::mutex> l(ws->mu);
     if (!ws->payouts.empty())
-        out.payout = ws->payouts.front();
+        out.payout = ws->payouts.back();
     return out;
 }
 
