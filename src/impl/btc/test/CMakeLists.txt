@@ -46,6 +46,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
         relay_quorum_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reorg_supersede_test.cpp
         rpc_conf_test.cpp
         rpc_send_deadline_test.cpp
