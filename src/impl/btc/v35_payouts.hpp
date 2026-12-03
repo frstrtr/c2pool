@@ -20,6 +20,12 @@
 // Keys: v35_weight_key(string) for V34/V35 shares; any other key is a script,
 // read as its canonical address (v35_script_to_address), the string the
 // reference derives from such a share's pubkey_hash.
+//
+// padding_bugfix: the reference prints bech32 programs with '{:040x}' once its
+// process-wide flag is set (load_share of a type >= 35 share, data.py:50-53;
+// think() while the best share is V35, data.py:853), else '{:x}'. Here it is
+// the version of the share whose generation transaction is built: true for
+// V35, false for V34.
 // ---------------------------------------------------------------------------
 
 #include <impl/btc/v35_address.hpp>
@@ -63,7 +69,8 @@ inline V35Payouts v35_payouts(const std::map<std::vector<unsigned char>, uint288
                               uint64_t subsidy,
                               const std::vector<unsigned char>& finder_key,
                               const V35AddressNet& net,
-                              const std::string& donation_address)
+                              const std::string& donation_address,
+                              bool padding_bugfix = true)
 {
     std::map<std::vector<unsigned char>, uint288> keyed;
     for (const auto& [k, w] : weights)
@@ -107,7 +114,7 @@ inline V35Payouts v35_payouts(const std::map<std::vector<unsigned char>, uint288
     for (auto& [k, a] : dests) {
         if (is_v35_weight_key(k)) {
             const std::string addr = v35_key_address(k);
-            auto script = v35_address_to_script(addr, net);
+            auto script = v35_address_to_script(addr, net, padding_bugfix);
             if (!script)
                 throw std::invalid_argument("V35 payouts: address is not payable on this network");
             out.payouts.emplace_back(std::move(*script), a);

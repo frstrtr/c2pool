@@ -2060,6 +2060,11 @@ int main(int argc, char* argv[])
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         auto owner_script = core::address_to_script(node_owner_address);
         if (!owner_script.empty()) {
+            if (btc::v35_share_address_for_script(
+                    owner_script, btc::v35_address_net(btc::PoolConfig::is_testnet)).empty())
+                LOG_WARNING << "[run] --node-owner-address '" << node_owner_address
+                            << "' has no V35 share form: while this node mints V35 shares "
+                               "the fee's jobs are held (use a base58 or a bech32 v0 address)";
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
             LOG_INFO << "[run] node-owner fee ARMED: " << node_owner_fee
                      << "% -> " << node_owner_address;
@@ -2195,11 +2200,19 @@ int main(int argc, char* argv[])
             if (addr.empty())
                 throw std::invalid_argument("the payout address has no V35 share form");
             auto v35 = btc::compute_v35_payouts(*guard, prev_share_hash, block_target, subsidy,
-                                                btc::v35_weight_key(addr));
+                                                btc::v35_weight_key(addr),
+                                                /*padding_bugfix=*/share_version >= 35);
             out.payouts = std::move(v35.payouts);
             out.donation_amount = v35.donation_amount;
             return out;
         });
+
+    // The version this node mints: below 36, a login a V35 share cannot
+    // carry is refused at mining.authorize (the hook above would hold its
+    // every job).
+    work_source->set_author_version_fn([auto_ratchet]() -> int64_t {
+        return auto_ratchet->mint_version_peek();
+    });
 
     work_source->set_ref_hash_fn(
         [p2p_node_raw, auto_ratchet, donation_u16, &merged_configs,

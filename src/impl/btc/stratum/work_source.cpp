@@ -21,6 +21,7 @@
 #include <impl/btc/coin/header_chain.hpp>
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
+#include <impl/btc/v35_address.hpp>             // v35_share_address_for_script (the V35 login refusal)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
 #include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
 #include <core/coin/sigop_cost.hpp>
@@ -1619,6 +1620,35 @@ void BTCWorkSource::set_v35_outputs_fn(V35OutputsFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
     v35_outputs_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_author_version_fn(std::function<int64_t()> fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    author_version_fn_ = std::move(fn);
+}
+
+std::string BTCWorkSource::authorize_refusal(const std::string& username) const
+{
+    std::function<int64_t()> author_version_fn;
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        author_version_fn = author_version_fn_;
+    }
+    if (!author_version_fn || username.empty() || author_version_fn() >= 36)
+        return {};
+    // The login's own-coin payout script, as its jobs pay it; other logins
+    // (another chain's address, an invalid one) are decided elsewhere.
+    std::vector<unsigned char> script;
+    if (core::classify_address_for_coin(username, btc::address_acceptance(is_testnet_, is_regtest_), script)
+            != core::AddressCoinMatch::Own
+        || script.empty())
+        return {};
+    if (!btc::v35_share_address_for_script(script, btc::v35_address_net(is_testnet_)).empty())
+        return {};
+    return "this chain mints V35 shares, which carry only a base58 P2PKH or P2SH address or a "
+           "bech32 v0 address (P2WPKH, or P2WSH whose program starts with a byte of 0x10 or "
+           "above); this payout address has no such form";
 }
 
 void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)

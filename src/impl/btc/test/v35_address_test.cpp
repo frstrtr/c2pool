@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <span>
@@ -84,6 +85,12 @@ const Vec kVecs[] = {
     {"v2_len2", "bc1zzg6qehder6", "00140000000000000000000000000000000000001234"},
     {"v16_len40", "bc1sszqc9quyskrg0zyf329cervw37gfry5njj2ed9ucnxdfh8yan606pgdz5wj2tf48wu7mn8",
      "0028808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7"},
+    {"witver17", "bc13xqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe8swxw9xz", ""},
+    {"v1_len41", "bc1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9yu7uncn", ""},
+    {"len90_prog50", "bc1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktpd9chnqvfjxnuxsc", ""},
+    {"len91", "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3zc460", ""},
+    {"sep_pos7", "bc1gmk9yu", ""},
+    {"sep_pos7_short", "bc1gmk9y", ""},
     {"wrong_hrp", "tb1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5wfue9s", ""},
     {"garbage", "not-an-address", ""},
     {"leading_space", " 16x4JVCsq3EsWvNY53hfQQ63kRSrXWSjnF", ""},
@@ -97,6 +104,44 @@ const Vec kV34Vecs[] = {
     {"v34_p2wpkh_lead0n", "bc1qq5qsyqcyq5rqwzqfpg9scrgwpugpzysnnt5mkm", ""},
     {"v34_p2wpkh_lead00", "bc1qqq2szqsrqszsvpcgpy9qkrqdpc83qygjqvc9cu", "0013150102030405060708090a0b0c0d0e0f101112"},
 };
+
+// Testnet (versions 111 / 196, hrp "tb" only; bitcoin_testnet.py:12-14).
+const Vec kTestnetVecs[] = {
+    {"tn_p2wpkh", "tb1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5wfue9s", "00142122232425262728292a2b2c2d2e2f3031323334"},
+    {"tn_bcrt", "bcrt1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5vq95je", ""},
+    {"tn_p2pkh", "mmU1bYHre4g8J2r9ncg3EKJNcR3ZPucTY3", "76a9144142434445464748494a4b4c4d4e4f505152535488ac"},
+    {"tn_p2sh", "2MyCHHmdLzQ4boshWsGz8SySF7HwjtWnNQ9", "a9144142434445464748494a4b4c4d4e4f505152535487"},
+    {"tn_main_p2pkh", "16x4JVCsq3EsWvNY53hfQQ63kRSrXWSjnF", ""},
+    {"tn_main_p2wpkh", "bc1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5y0827r", ""},
+};
+
+// The script the V36 rules (p2pool-merged-v36@3c96a7935) derive for a V35
+// share's address, its key in a V36 window (bitcoin/data.py:482-489,
+// :533-546, :593-614, transcribed; padding set).
+const Vec kV36Vecs[] = {
+    {"p2pkh", "16x4JVCsq3EsWvNY53hfQQ63kRSrXWSjnF", "76a9144142434445464748494a4b4c4d4e4f505152535488ac"},
+    {"p2sh", "37e5E2hKNwZFc64yC9NFq2Sytwja2DSbqY", "a9144142434445464748494a4b4c4d4e4f505152535487"},
+    {"p2wpkh", "bc1qyy3zxfp9ycnjs2f29vkz6t30xqcnyve5y0827r", "00142122232425262728292a2b2c2d2e2f3031323334"},
+    {"p2wpkh_upper", "BC1QYY3ZXFP9YCNJS2F29VKZ6T30XQCNYVE5Y0827R", "00142122232425262728292a2b2c2d2e2f3031323334"},
+    {"p2wpkh_lead00", "bc1qqqq8lqyps2pcfpvxs7ygnz5t3jxcarusuxwyza", "001400007f808182838485868788898a8b8c8d8e8f90"},
+    {"p2wpkh_tail00", "bc1qyy3zxfp9ycnjs2f29vkz6t30xqcnyqqqv2sde2", "00142122232425262728292a2b2c2d2e2f3031320000"},
+    {"p2wsh", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe8sdeyzws",
+     "0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"},
+    {"p2wsh_lead00", "bc1qqpaqzqsrqszsvpcgpy9qkrqdpc83qygjzv2p29shrqv35xcur50qcqq3mh",
+     "0020007a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"},
+    {"p2wsh_tail00", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfcqq7mpe6f",
+     "001f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e"},
+    {"p2wsh_tail0n", "bc1qxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfczs4fhuek", ""},
+    {"v1_bech32", "bc1pxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe8sjj58nw",
+     "0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"},
+    {"v2_len2", "bc1zzg6qehder6", "00141234000000000000000000000000000000000000"},
+    {"v16_len40", "bc1sszqc9quyskrg0zyf329cervw37gfry5njj2ed9ucnxdfh8yan606pgdz5wj2tf48wu7mn8",
+     "0028808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7"},
+};
+
+// Logins: a P2TR address (bech32m) and a P2WSH whose program starts with 0x05.
+constexpr const char* kP2trLogin = "bc1pxqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe8s8wytkv";
+constexpr const char* kP2wshLead0nLogin = "bc1qq5qsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0suafwzx";
 
 constexpr const char* kDonationAddress = "1Kz5QaUPDtKrj5SqW5tFkn7WZh8LmQaQi4";
 
@@ -734,4 +779,104 @@ TEST(BtcV35Job, AV36AuthorTakesThePplnsMap)
     const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", ParseHex(vec("p2wpkh").script), {});
     ASSERT_FALSE(cb.held) << cb.held_reason;
     EXPECT_TRUE(r.pplns_called);
+}
+
+// ---------------------------------------------------------------------------
+// The review fixes: testnet values, the V36 rules' key of a V35 share, a V34
+// share's payouts, the login refusal.
+// ---------------------------------------------------------------------------
+
+TEST(BtcV35Address, TestnetReadsItsOwnValuesOnly)
+{
+    const auto tn = btc::v35_address_net(true);
+    for (const auto& v : kTestnetVecs) {
+        SCOPED_TRACE(v.name);
+        const auto s = btc::v35_address_to_script(v.addr, tn);
+        if (std::string(v.script).empty())
+            EXPECT_FALSE(s.has_value()) << v.addr << " -> " << (s ? hex(*s) : "");
+        else {
+            ASSERT_TRUE(s.has_value()) << v.addr;
+            EXPECT_EQ(hex(*s), v.script);
+        }
+    }
+    // The canonical string of a testnet script is its "tb" address.
+    EXPECT_EQ(btc::v35_share_address_for_script(ParseHex(kTestnetVecs[0].script), tn), kTestnetVecs[0].addr);
+}
+
+TEST(BtcV35Address, AV35ShareInAV36WindowIsKeyedByTheV36Script)
+{
+    btc::PoolConfig::is_testnet = false;
+    for (const auto& v : kV36Vecs) {
+        SCOPED_TRACE(v.name);
+        const auto s = btc::v36_script_for_v35_address(v.addr, mainnet());
+        if (std::string(v.script).empty())
+            EXPECT_FALSE(s.has_value()) << v.addr << " -> " << (s ? hex(*s) : "");
+        else {
+            ASSERT_TRUE(s.has_value()) << v.addr;
+            EXPECT_EQ(hex(*s), v.script);
+        }
+        btc::PaddingBugfixShare share(uint256::ZERO, uint256::ZERO);
+        set_address(share, v.addr);
+        EXPECT_EQ(hex(btc::get_share_script(&share)), v.script);
+    }
+}
+
+TEST(BtcV35Payouts, AV34ShareIsPaidWithoutPadding)
+{
+    const auto& v34 = kV34Vecs[2];   // program 00 15 01..12
+    std::map<Script, uint288> weights{{key(v34.addr), uint288(7 * 65535)}};
+    const uint64_t subsidy = 312500000;
+    const auto v34_out = btc::v35_payouts(weights, uint288(7 * 65535), subsidy, key(v34.addr), mainnet(),
+                                          kDonationAddress, /*padding_bugfix=*/false);
+    ASSERT_EQ(v34_out.payouts.size(), 1u);
+    EXPECT_EQ(hex(v34_out.payouts[0].first), v34.script);
+    const auto v35_out = btc::v35_payouts(weights, uint288(7 * 65535), subsidy, key(v34.addr), mainnet(),
+                                          kDonationAddress);
+    ASSERT_EQ(v35_out.payouts.size(), 1u);
+    EXPECT_EQ(hex(v35_out.payouts[0].first), hex(*btc::v35_address_to_script(v34.addr, mainnet())));
+    EXPECT_NE(v35_out.payouts[0].first, v34_out.payouts[0].first);
+    EXPECT_EQ(v35_out.payouts[0].second, v34_out.payouts[0].second);
+}
+
+TEST(BtcV35Tracker, AV36WindowKeysV35SharesByTheV36Script)
+{
+    btc::PoolConfig::is_testnet = false;
+    std::vector<const Vec*> rows;
+    for (const auto& v : kV36Vecs)
+        if (std::string(v.script).size())
+            rows.push_back(&v);
+    btc::ShareTracker tracker;
+    uint256 prev = uint256::ZERO;
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+        auto* s = new btc::PaddingBugfixShare(share_hash(500 + i), prev);
+        fill(s, i);
+        set_address(*s, rows[i]->addr);
+        tracker.add(s);
+        prev = share_hash(500 + i);
+    }
+    uint288 unlimited;
+    unlimited.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    const auto w = tracker.get_v36_decayed_cumulative_weights(prev, static_cast<int32_t>(rows.size()), unlimited);
+    std::set<std::string> want, got;
+    for (const auto* r : rows)
+        want.insert(r->script);
+    for (const auto& [k, x] : w.weights)
+        got.insert(hex(k));
+    EXPECT_EQ(got, want);
+}
+
+TEST(BtcV35Login, AnAddressAV35ShareCannotCarryIsRefused)
+{
+    JobRig r;
+    int64_t author = 35;
+    EXPECT_EQ(r.ws->authorize_refusal(kP2trLogin), "") << "no author version: no refusal";
+    r.ws->set_author_version_fn([&author] { return author; });
+    EXPECT_NE(r.ws->authorize_refusal(kP2trLogin), "");
+    EXPECT_NE(r.ws->authorize_refusal(kP2wshLead0nLogin), "");
+    for (const char* ok : {vec("p2pkh").addr, vec("p2sh").addr, vec("p2wpkh").addr, vec("p2wpkh_upper").addr,
+                           vec("p2wsh").addr, ""})
+        EXPECT_EQ(r.ws->authorize_refusal(ok), "") << ok;
+    author = 36;
+    EXPECT_EQ(r.ws->authorize_refusal(kP2trLogin), "");
+    EXPECT_EQ(r.ws->authorize_refusal(kP2wshLead0nLogin), "");
 }

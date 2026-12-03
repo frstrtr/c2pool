@@ -943,12 +943,16 @@ inline std::vector<unsigned char> get_share_script(const auto* obj)
         return pubkey_hash_to_script(obj->m_pubkey_hash, obj->m_pubkey_type);
     else if constexpr (requires { obj->m_address; })
     {
-        // V34/V35: the script the reference pays the share's address string
-        // (v35_address.hpp). share_init_verify rejects every share whose
-        // address has none, so a share in the tracker always has one; the
-        // empty script is for unverified input only.
+        // V34/V35: the script the V36 rules derive for the share's address
+        // string (v36_script_for_v35_address, v35_address.hpp), which keys the
+        // share in every V36 window (V36 PPLNS, the merged weights and payout
+        // hash, the PPLNS ring). The V35 rules use the address string itself
+        // (get_share_weight_key, v35_payouts). Empty where the V36 rules have
+        // no script for it.
+        using S = std::remove_cvref_t<decltype(*obj)>;
         std::string addr_str(obj->m_address.m_data.begin(), obj->m_address.m_data.end());
-        if (auto script = v35_address_to_script(addr_str, v35_address_net(PoolConfig::is_testnet)))
+        if (auto script = v36_script_for_v35_address(addr_str, v35_address_net(PoolConfig::is_testnet),
+                                                     /*padding_bugfix=*/S::version >= 35))
             return *script;
         return {};
     }
@@ -983,13 +987,15 @@ inline std::string v35_pool_donation_address()
 // max(0, min(height, REAL_CHAIN_LENGTH) - 1) shares, up to
 // 65535 * SPREAD * target_to_average_attempts(block_target)), then
 // v35_payouts. The job and create_local_share_v35 build their outputs here;
-// generate_share_transaction walks the same window.
+// generate_share_transaction walks the same window. padding_bugfix: the
+// built share is V35 (true) or V34 (false), v35_payouts.hpp.
 template <typename TrackerT>
 V35Payouts compute_v35_payouts(TrackerT& tracker,
                                const uint256& prev_hash,
                                const uint256& block_target,
                                uint64_t subsidy,
-                               const std::vector<unsigned char>& finder_key)
+                               const std::vector<unsigned char>& finder_key,
+                               bool padding_bugfix = true)
 {
     std::map<std::vector<unsigned char>, uint288> weights;
     uint288 total_weight;
@@ -1015,7 +1021,8 @@ V35Payouts compute_v35_payouts(TrackerT& tracker,
         }
     }
     return v35_payouts(weights, total_weight, subsidy, finder_key,
-                       v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address());
+                       v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address(),
+                       padding_bugfix);
 }
 
 // ============================================================================
@@ -1284,7 +1291,8 @@ uint256 generate_share_transaction(const ShareT& share, TrackerT& tracker, bool 
     // own string, replace the script-keyed list above.
     if (!use_v36_pplns) {
         auto v35 = v35_payouts(weights, total_weight, subsidy, get_share_weight_key(&share),
-                               v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address());
+                               v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address(),
+                               /*padding_bugfix=*/std::remove_cvref_t<decltype(share)>::version >= 35);
         payout_outputs = std::move(v35.payouts);
         donation_amount = v35.donation_amount;
     }

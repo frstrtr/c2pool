@@ -22,8 +22,20 @@
 //     an odd digit count is an error; the script is 0x00, the byte count, the
 //     bytes, for every witness version (bitcoin/data.py:518-519);
 //   - anything else is an error.
-// Testnet: versions 111 / 196, hrp "tb" (networks/bitcoin_testnet.py), and the
-// regtest hrp "bcrt".
+// Testnet: versions 111 / 196, hrp "tb" only (bitcoin/networks/
+// bitcoin_testnet.py:12-14). --regtest and --testnet4 read V35 addresses with
+// the mainnet values (PoolConfig::is_testnet is false there).
+//
+// A V34/V35 share in a V36 window: the V36 rules (frstrtr/p2pool-merged-v36@
+// 3c96a7935) key its weight by the script THEY derive for its address
+// (data.py:1381 share.new_script = address_to_script2; WeightsSkipList V36 and
+// get_v36_decayed weights key by new_script, data.py:2504, :2648). Base58 is
+// read as above; a bech32 program is read as a little-endian integer
+// (bitcoin/data.py:533-546) and printed with '{:040x}' (load_share sets
+// padding_bugfix for type >= 35, data.py:165), the bytes reversed back
+// (bitcoin/data.py:593-614): a program shorter than 20 bytes is padded with
+// zero bytes at its END, a longer one loses its trailing zero bytes, and an odd
+// digit count is an error. v36_script_for_v35_address.
 //
 // V34/V35 PPLNS keys: the reference keys a share's weight by its address
 // string (data.py:673, WeightsSkipList.get_delta: share.address), the finder
@@ -38,6 +50,7 @@
 #include <btclibs/base58.h>
 #include <core/hash.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -60,7 +73,7 @@ inline V35AddressNet v35_address_net(bool testnet)
     V35AddressNet n;
     n.p2pkh = 111;
     n.p2sh = 196;
-    n.hrps = {"tb", "bcrt"};
+    n.hrps = {"tb"};
     return n;
 }
 
@@ -167,6 +180,86 @@ inline std::vector<uint8_t> to5(const std::vector<uint8_t>& d)
     return out;
 }
 
+enum class Legacy { NotBase58, WrongNet, Ok };
+
+/// The base58 part of address_to_pubkey_hash (bitcoin/data.py:441-450; the
+/// V36 rules read it the same way, bitcoin/data.py:515-525): exactly the
+/// canonical base58check of version + 20-byte hash; a version other than the
+/// network's two is an error, not a fall-through to bech32.
+inline Legacy legacy_script(const std::string& addr, const V35AddressNet& net, std::vector<unsigned char>& out)
+{
+    // DecodeBase58Check skips leading/trailing whitespace; the reference's
+    // base58_decode does not (and bech32_decode then rejects it), so the
+    // string must be exactly the canonical encoding of its payload.
+    std::vector<unsigned char> payload;
+    if (!DecodeBase58Check(addr, payload, 21) || payload.size() != 21
+        || EncodeBase58Check(Span<const unsigned char>(payload.data(), payload.size())) != addr)
+        return Legacy::NotBase58;
+    if (payload[0] == net.p2pkh) {
+        out = {0x76, 0xa9, 0x14};
+        out.insert(out.end(), payload.begin() + 1, payload.end());
+        out.push_back(0x88);
+        out.push_back(0xac);
+        return Legacy::Ok;
+    }
+    if (payload[0] == net.p2sh) {
+        out = {0xa9, 0x14};
+        out.insert(out.end(), payload.begin() + 1, payload.end());
+        out.push_back(0x87);
+        return Legacy::Ok;
+    }
+    return Legacy::WrongNet;   // "address not for this net!"
+}
+
+/// segwit_addr.decode(hrp, addr) for the network's hrp: (witver, program).
+inline std::optional<std::pair<uint8_t, std::vector<uint8_t>>> segwit_decode(const std::string& addr,
+                                                                             const V35AddressNet& net)
+{
+    const auto dec = bech32_decode(addr);
+    if (!dec || dec->second.empty())
+        return std::nullopt;
+    bool hrp_ok = false;
+    for (const auto& h : net.hrps)
+        hrp_ok = hrp_ok || h == dec->first;
+    if (!hrp_ok)
+        return std::nullopt;
+    const uint8_t witver = dec->second[0];
+    auto prog = from5(std::vector<uint8_t>(dec->second.begin() + 1, dec->second.end()));
+    if (!prog || prog->size() < 2 || prog->size() > 40 || witver > 16)
+        return std::nullopt;
+    if (witver == 0 && prog->size() != 20 && prog->size() != 32)
+        return std::nullopt;
+    return std::make_pair(witver, std::move(*prog));
+}
+
+/// 0x00, the byte count, the bytes of '{:040x}'.format(n) ('{:x}' without
+/// padding_bugfix), n the integer whose big-endian bytes are `be`; the bytes
+/// reversed when `reverse_out`. nullopt for an odd digit count.
+inline std::optional<std::vector<unsigned char>> int_script(const std::vector<uint8_t>& be, bool padding_bugfix,
+                                                            bool reverse_out)
+{
+    static const char* H = "0123456789abcdef";
+    std::string hex;
+    for (uint8_t b : be) {
+        hex += H[b >> 4];
+        hex += H[b & 15];
+    }
+    const auto nz = hex.find_first_not_of('0');
+    hex = nz == std::string::npos ? std::string("0") : hex.substr(nz);
+    if (padding_bugfix && hex.size() < 40)
+        hex.insert(0, 40 - hex.size(), '0');
+    if (hex.size() % 2)
+        return std::nullopt;
+    std::vector<unsigned char> bytes;
+    for (size_t i = 0; i < hex.size(); i += 2)
+        bytes.push_back(static_cast<unsigned char>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    if (reverse_out)
+        std::reverse(bytes.begin(), bytes.end());
+    std::vector<unsigned char> s{0x00, static_cast<unsigned char>(bytes.size())};
+    s.insert(s.end(), bytes.begin(), bytes.end());
+    return s;
+}
+
 } // namespace v35_detail
 
 /// The output script the reference pays a V34/V35 share address, or nullopt
@@ -177,63 +270,41 @@ inline std::optional<std::vector<unsigned char>> v35_address_to_script(const std
                                                                        const V35AddressNet& net,
                                                                        bool padding_bugfix = true)
 {
-    // Base58check of exactly version + 20-byte hash + checksum.
-    {
-        // DecodeBase58Check skips leading/trailing whitespace; the reference's
-        // base58_decode does not (and bech32_decode then rejects it), so the
-        // string must be exactly the canonical encoding of its payload.
-        std::vector<unsigned char> payload;
-        if (DecodeBase58Check(addr, payload, 21) && payload.size() == 21
-            && EncodeBase58Check(Span<const unsigned char>(payload.data(), payload.size())) == addr) {
-            std::vector<unsigned char> s;
-            if (payload[0] == net.p2pkh) {
-                s = {0x76, 0xa9, 0x14};
-                s.insert(s.end(), payload.begin() + 1, payload.end());
-                s.push_back(0x88);
-                s.push_back(0xac);
-                return s;
-            }
-            if (payload[0] == net.p2sh) {
-                s = {0xa9, 0x14};
-                s.insert(s.end(), payload.begin() + 1, payload.end());
-                s.push_back(0x87);
-                return s;
-            }
-            return std::nullopt;   // "address not for this net!": an error, not a fall-through
-        }
+    std::vector<unsigned char> legacy;
+    switch (v35_detail::legacy_script(addr, net, legacy)) {
+    case v35_detail::Legacy::Ok:       return legacy;
+    case v35_detail::Legacy::WrongNet: return std::nullopt;
+    case v35_detail::Legacy::NotBase58: break;
     }
-    const auto dec = v35_detail::bech32_decode(addr);
-    if (!dec || dec->second.empty())
-        return std::nullopt;
-    bool hrp_ok = false;
-    for (const auto& h : net.hrps)
-        hrp_ok = hrp_ok || h == dec->first;
-    if (!hrp_ok)
-        return std::nullopt;
-    const uint8_t witver = dec->second[0];
-    const auto prog = v35_detail::from5(std::vector<uint8_t>(dec->second.begin() + 1, dec->second.end()));
-    if (!prog || prog->size() < 2 || prog->size() > 40 || witver > 16)
-        return std::nullopt;
-    if (witver == 0 && prog->size() != 20 && prog->size() != 32)
+    const auto w = v35_detail::segwit_decode(addr, net);
+    if (!w)
         return std::nullopt;
     // '{:040x}'.format(int(program)): the significant hex digits, left-padded
     // with '0' to 40 ('{:x}': not padded); an odd count cannot be unhexlified.
-    static const char* H = "0123456789abcdef";
-    std::string hex;
-    for (uint8_t b : *prog) {
-        hex += H[b >> 4];
-        hex += H[b & 15];
+    return v35_detail::int_script(w->second, padding_bugfix, /*reverse_out=*/false);
+}
+
+/// The script the V36 rules (p2pool-merged-v36@3c96a7935) derive for a V34/V35
+/// share's address string (share.new_script, data.py:1381), which keys that
+/// share's weight in a V36 window; nullopt where they raise. Base58 as
+/// v35_address_to_script; bech32: int(reversed(program)) printed with '{:040x}'
+/// ('{:x}' without padding_bugfix), the bytes reversed (bitcoin/data.py:533-546,
+/// :593-614).
+inline std::optional<std::vector<unsigned char>> v36_script_for_v35_address(const std::string& addr,
+                                                                            const V35AddressNet& net,
+                                                                            bool padding_bugfix = true)
+{
+    std::vector<unsigned char> legacy;
+    switch (v35_detail::legacy_script(addr, net, legacy)) {
+    case v35_detail::Legacy::Ok:       return legacy;
+    case v35_detail::Legacy::WrongNet: return std::nullopt;
+    case v35_detail::Legacy::NotBase58: break;
     }
-    const auto nz = hex.find_first_not_of('0');
-    hex = nz == std::string::npos ? std::string("0") : hex.substr(nz);
-    if (padding_bugfix && hex.size() < 40)
-        hex.insert(0, 40 - hex.size(), '0');
-    if (hex.size() % 2)
+    const auto w = v35_detail::segwit_decode(addr, net);
+    if (!w)
         return std::nullopt;
-    std::vector<unsigned char> s{0x00, static_cast<unsigned char>(hex.size() / 2)};
-    for (size_t i = 0; i < hex.size(); i += 2)
-        s.push_back(static_cast<unsigned char>(std::stoul(hex.substr(i, 2), nullptr, 16)));
-    return s;
+    std::vector<uint8_t> le(w->second.rbegin(), w->second.rend());
+    return v35_detail::int_script(le, padding_bugfix, /*reverse_out=*/true);
 }
 
 /// The canonical V35 address string of a payout script (base58 P2PKH/P2SH,

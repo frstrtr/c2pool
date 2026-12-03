@@ -394,6 +394,16 @@ public:
     /// startup; when it yields outputs they replace the PPLNS map path.
     void set_v35_outputs_fn(V35OutputsFn fn);
 
+    /// Wire the version of the shares this node mints (main_btc: the
+    /// ratchet's last minted version). Below 36, a login whose payout has no
+    /// V35 share form is refused (authorize_refusal). Unset: no refusal.
+    void set_author_version_fn(std::function<int64_t()> fn);
+
+    /// mining.authorize: while this node mints V35 shares, a payout address a
+    /// V35 share cannot carry (v35_share_address_for_script) is refused with
+    /// the reason; its every job would be held.
+    std::string authorize_refusal(const std::string& username) const override;
+
     /// Wire the ref_hash producer. Called once at startup. May be left
     /// unset; in that case the coinbase OP_RETURN is omitted (degraded
     /// mode, but coinbase still valid for BTC).
@@ -524,6 +534,7 @@ private:
     mutable std::mutex          callback_mutex_;
     PplnsFn                     pplns_fn_;
     V35OutputsFn                v35_outputs_fn_;
+    std::function<int64_t()>    author_version_fn_;
     RefHashFn                   ref_hash_fn_;
     CreateShareFn               create_share_fn_;
     MergedSubmitScopeFn         merged_submit_scope_fn_;   // found NMC block record (main_btc)
