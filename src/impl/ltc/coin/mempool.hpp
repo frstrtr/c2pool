@@ -49,7 +49,9 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
+#include <core/coin/check_transaction.hpp>
 #include <core/coin/sigop_cost.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/utxo_view_cache.hpp>
 
 #include <nlohmann/json.hpp>
@@ -62,6 +64,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
@@ -75,6 +78,7 @@ namespace coin {
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
+    uint256  wtxid;             // the stored copy's, witness included (relay eligibility)
     uint32_t base_size{0};      // legacy serialized bytes (no witness)
     uint32_t witness_size{0};   // extra bytes for witness data
     uint32_t weight{0};         // base_size*4 + witness_size  (BIP 141)
@@ -82,6 +86,7 @@ struct MempoolEntry {
     bool     fee_known{false};  // true when fee was computed from UTXO lookups
     time_t   time_added{0};
     int64_t  sigop_cost{-1};    // GetTransactionSigOpCost under the pool's rules (-1: not known yet)
+    bool     dup_inputs{false}; // an outpoint spent twice within it (set at insertion)
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -306,16 +311,30 @@ public:
         return core::coin::sigops::LTC_SIGOP_RULES;
     }
 
+    /// Whether these limits are Dogecoin's (DOGE_LIMITS); any other are
+    /// Litecoin's.
+    static bool is_dogecoin(const core::coin::ChainLimits& l) {
+        const auto& d = core::coin::DOGE_LIMITS;
+        return l.max_money == d.max_money && l.coinbase_maturity == d.coinbase_maturity
+            && l.pegout_maturity == d.pegout_maturity;
+    }
+
     /// Whether the chain these limits are enforces BIP68. Litecoin: yes
     /// (CSV active since 1,201,536 on mainnet, 6,048 on testnet; litecoind's
     /// mempool applies it at every height, STANDARD_LOCKTIME_VERIFY_FLAGS).
-    /// Dogecoin: no (its CSV deployment never activated: the BIP9 condition
-    /// needs block versions with top bits 001, and Dogecoin Core mines
-    /// version 4 with the AuxPoW chain id).
+    /// Dogecoin: no (its CSV deployment failed: BIP9 bit 0, May 2016 to May
+    /// 2017, status "failed" since 1,703,520; the condition needs block
+    /// versions with top bits 001, and Dogecoin Core mines version 4 with
+    /// the AuxPoW chain id).
     static bool bip68_for(const core::coin::ChainLimits& l) {
-        const auto& d = core::coin::DOGE_LIMITS;
-        return !(l.max_money == d.max_money && l.coinbase_maturity == d.coinbase_maturity
-                 && l.pegout_maturity == d.pegout_maturity);
+        return !is_dogecoin(l);
+    }
+
+    /// Whether the chain these limits are accepts witness data in a block.
+    /// Litecoin: yes. Dogecoin: no (no segwit; ContextualCheckBlock:
+    /// unexpected-witness).
+    static bool witness_for(const core::coin::ChainLimits& l) {
+        return !is_dogecoin(l);
     }
 
     explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
@@ -325,6 +344,7 @@ public:
         : m_limits(limits)
         , m_sigop_rules(sigop_rules.value_or(sigop_rules_for(limits)))
         , m_bip68(bip68_for(limits))
+        , m_witness(witness_for(limits))
         , m_max_bytes(max_bytes)
         , m_expiry_sec(expiry_sec)
     {}
@@ -370,6 +390,33 @@ public:
 
     // Disable copy
     Mempool(const Mempool&) = delete;
+
+    /// Relay eligibility (core::coin::TxAnnounceQuorum). When on, a relayed
+    /// tx joins a template only once its senders qualify: the protected
+    /// peer (the node's own daemon of this chain, set while its slot is
+    /// handshaked) sent it, or peers in 2 distinct network groups did. Keyed
+    /// by wtxid: what qualifies is the stored copy, witness included; a copy
+    /// with other witness data under the same txid does not. Its in-pool
+    /// descendants wait with it. Admission is unchanged. Off by default (a
+    /// pool fed directly, as in tests, has no senders). A backlog of
+    /// ineligible txs is not selected, so an UNDERFILL warning can fire
+    /// while the pool holds them.
+    void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on); }
+    bool relay_quorum_enabled() const { return m_relay_quorum_on.load(); }
+    /// A peer (PeerEndpoint::to_string()) sent the tx whose wtxid this is.
+    /// The record is marked pooled when the pool holds that copy.
+    void note_relay(const uint256& wtxid, const std::string& peer_key) {
+        m_relay_quorum.note(wtxid, peer_key);
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pooled = m_pool_wtxids.count(wtxid) > 0;
+        }
+        if (pooled)
+            m_relay_quorum.set_pooled(wtxid, true);
+    }
+    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
     Mempool& operator=(const Mempool&) = delete;
 
     // ─── Admission ───────────────────────────────────────────────────────
@@ -392,6 +439,17 @@ public:
             non_final,               // not final in the next block (CheckFinalTx)
             hogaddr_spend,           // spends a HogAddr (a HogEx output 0), which only the next HogEx spends
             non_bip68_final,         // its relative lock-times are not satisfied in the next block (CheckSequenceLocks)
+            unexpected_witness,      // witness data on a chain without segwit (Dogecoin; ContextualCheckBlock: unexpected-witness)
+            // Core CheckTransaction (check_transaction) and the mempool
+            // coinbase rule; vin_empty and vout_empty above are its first two.
+            oversize,                // bad-txns-oversize: its size without witness above MAX_TX_BASE_SIZE
+            vout_negative,           // bad-txns-vout-negative
+            vout_toolarge,           // bad-txns-vout-toolarge: an output above MAX_MONEY
+            txouttotal_toolarge,     // bad-txns-txouttotal-toolarge: the outputs' sum above MAX_MONEY
+            inputs_duplicate,        // bad-txns-inputs-duplicate: an outpoint spent twice within the tx
+            cb_length,               // bad-cb-length
+            prevout_null,            // bad-txns-prevout-null
+            coinbase,                // a coinbase, never a mempool tx
             count
         };
         Code     code{malformed};
@@ -400,6 +458,26 @@ public:
         int64_t  mweb_fee{0};        // kernel fees of the MWEB part
         size_t   n_pegins{0};
     };
+
+    /// The bound on a tx's size without witness (or MWEB) data: Litecoin
+    /// Core MAX_BLOCK_WEIGHT / 4 (4,000,000 / 4), Dogecoin Core 1.14
+    /// MAX_BLOCK_BASE_SIZE: 1,000,000 bytes on both.
+    static constexpr uint64_t MAX_TX_BASE_SIZE = 1'000'000;
+
+    /// The Reject code of a core::coin::check_transaction reason.
+    static Reject::Code check_transaction_code(const std::string& why) {
+        if (why == "bad-txns-vin-empty")           return Reject::vin_empty;
+        if (why == "bad-txns-vout-empty")          return Reject::vout_empty;
+        if (why == "bad-txns-oversize")            return Reject::oversize;
+        if (why == "bad-txns-vout-negative")       return Reject::vout_negative;
+        if (why == "bad-txns-vout-toolarge")       return Reject::vout_toolarge;
+        if (why == "bad-txns-txouttotal-toolarge") return Reject::txouttotal_toolarge;
+        if (why == "bad-txns-inputs-duplicate")    return Reject::inputs_duplicate;
+        if (why == "bad-cb-length")                return Reject::cb_length;
+        if (why == "bad-txns-prevout-null")        return Reject::prevout_null;
+        if (why == "coinbase")                     return Reject::coinbase;
+        return Reject::malformed;
+    }
 
     static const char* reject_code_name(Reject::Code c) {
         switch (c) {
@@ -417,6 +495,15 @@ public:
             case Reject::missing_inputs:         return "missing_inputs";
             case Reject::non_final:              return "non_final";
             case Reject::hogaddr_spend:          return "hogaddr_spend";
+            case Reject::unexpected_witness:     return "unexpected_witness";
+            case Reject::oversize:               return "oversize";
+            case Reject::vout_negative:          return "vout_negative";
+            case Reject::vout_toolarge:          return "vout_toolarge";
+            case Reject::txouttotal_toolarge:    return "txouttotal_toolarge";
+            case Reject::inputs_duplicate:       return "inputs_duplicate";
+            case Reject::cb_length:              return "cb_length";
+            case Reject::prevout_null:           return "prevout_null";
+            case Reject::coinbase:               return "coinbase";
             case Reject::non_bip68_final:        return "non_bip68_final";
             case Reject::count:                  break;
         }
@@ -444,6 +531,7 @@ public:
         std::atomic<uint64_t> orphans_promoted{0};      // orphans admitted once their parent was
         std::atomic<uint64_t> orphans_dropped{0};       // orphans expired, evicted or too large
         std::atomic<uint64_t> admitted_unpriced{0};     // admitted with a view but fee unknown (an input the partial view lacks)
+        std::atomic<uint64_t> relay_ineligible_skipped{0}; // selections that left a tx out: its announcers do not qualify yet (enable_relay_quorum)
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -453,10 +541,15 @@ public:
     /// Kernel ids remembered for mweb_txs_seen_distinct.
     static constexpr size_t   MWEB_SEEN_DISTINCT_KEPT = 4096;
 
-    /// Admit `tx` (nullopt) or say why not, checking in this order: empty vin
-    /// or vout unless MWEB-only (CheckTransaction), a HogEx, an MWEB part, a
-    /// pegin output without one (litecoind PreChecks refuses each of these);
-    /// not final in the next block (CheckFinalTx, once set_lock_time_cutoff
+    /// Admit `tx` (nullopt) or say why not, checking in this order: Core
+    /// CheckTransaction (core::coin::check_transaction: empty vin or vout
+    /// unless MWEB-only, size without witness above MAX_TX_BASE_SIZE, an
+    /// output negative or above MAX_MONEY, outputs summing above it, an
+    /// outpoint spent twice, a coinbase scriptSig outside 2..100 bytes, a
+    /// null prevout) and the mempool rule that no coinbase is admitted; a
+    /// HogEx; witness data on a chain without segwit; an MWEB part, a pegin
+    /// output without one (litecoind PreChecks refuses each of these); not
+    /// final in the next block (CheckFinalTx, once set_lock_time_cutoff
     /// named it); then the pool's own duplicate check; then, with a view, the
     /// inputs: a HogAddr input (hogaddr_spend: a HogEx output 0, which the
     /// next block's HogEx spends as its vin[0]), then inputs_invalid;
@@ -478,21 +571,33 @@ private:
                                     bool count) {
         Reject r;
         r.txid = compute_txid(tx);
+        // A refused tx keeps no relay record, but for a duplicate (the
+        // notes qualify the stored copy) and a parked orphan (they wait
+        // with it).
         auto refuse = [&](Reject::Code c) -> std::optional<Reject> {
             r.code = c;
             if (count)
                 m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
+            if (c != Reject::duplicate && c != Reject::missing_inputs)
+                m_relay_quorum.forget(compute_wtxid(tx));
             return r;
         };
 
-        if (!tx.IsMWEBOnly()) {
-            if (tx.vin.empty())
-                return refuse(Reject::vin_empty);
-            if (tx.vout.empty())
-                return refuse(Reject::vout_empty);
+        // Core CheckTransaction first (Litecoin Core consensus/tx_check.cpp,
+        // Dogecoin Core 1.14 validation.cpp), then the mempool coinbase rule;
+        // an MWEB-only tx has no canonical inputs or outputs.
+        {
+            std::string why;
+            if (!core::coin::check_transaction(
+                    tx, m_limits, MAX_TX_BASE_SIZE,
+                    [](const MutableTransaction& t) { return pack(TX_NO_WITNESS(t)).size(); }, why,
+                    tx.IsMWEBOnly()))
+                return refuse(check_transaction_code(why));
         }
         if (tx.m_hogEx)
             return refuse(Reject::hogex);
+        if (!m_witness && tx.HasWitness())
+            return refuse(Reject::unexpected_witness);
 
         bool pegin_output = false;
         for (const auto& out : tx.vout)
@@ -624,6 +729,17 @@ private:
 public:
     const RejectStats& reject_stats() const { return m_stats; }
 
+    /// A template built on this pool and served: nullptr = it took the
+    /// pool's priced txs; else its degraded code (core::coin::
+    /// kTemplateDegradedKey; it took nothing from the pool). Counted for
+    /// /local_stats ("templates_built", "template_degraded": code -> n).
+    void note_template(const char* degraded) const {
+        std::lock_guard<std::mutex> lock(m_template_mu);
+        ++m_templates_built;
+        if (degraded)
+            ++m_template_degraded[degraded];
+    }
+
     /// Orphans waiting for a parent.
     size_t orphan_count() const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -662,7 +778,8 @@ public:
         return admitted;
     }
 
-    /// {"admitted", "rejected": {code: n}, "mweb_txs_seen", "mweb_fee_skipped_sat",
+    /// {"templates_built", "template_degraded": {code: n},
+    ///  "admitted", "rejected": {code: n}, "mweb_txs_seen", "mweb_fee_skipped_sat",
     ///  "mweb_txs_seen_distinct", "mweb_fee_skipped_distinct_sat",
     ///  "pegins_seen", "pegouts_seen", "template_tx_dropped",
     ///  "template_sigop_skipped", "template_sigop_cost", "template_bip68_skipped",
@@ -674,8 +791,20 @@ public:
         for (int c = 0; c < Reject::count; ++c)
             rejected[reject_code_name(static_cast<Reject::Code>(c))] =
                 m_stats.by_code[c].load(std::memory_order_relaxed);
+        nlohmann::json degraded = nlohmann::json::object();
+        uint64_t templates_built = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_template_mu);
+            templates_built = m_templates_built;
+            for (const auto& [code, n] : m_template_degraded)
+                degraded[code] = n;
+        }
         return {
+            {"templates_built", templates_built},
+            {"template_degraded", std::move(degraded)},
             {"admitted", m_stats.admitted.load(std::memory_order_relaxed)},
+            {"relay_ineligible_skipped", m_stats.relay_ineligible_skipped.load(std::memory_order_relaxed)},
+            {"relay_quorum_size", m_relay_quorum.size()},
             {"rejected", std::move(rejected)},
             {"mweb_txs_seen", m_stats.mweb_txs_seen.load(std::memory_order_relaxed)},
             {"mweb_fee_skipped_sat", m_stats.mweb_fee_skipped_sat.load(std::memory_order_relaxed)},
@@ -729,6 +858,7 @@ public:
     /// Returns false if the txid is already in the pool.
     bool add_tx_unchecked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo = nullptr) {
         uint256 txid = compute_txid(tx);
+        const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
         std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -739,8 +869,10 @@ public:
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
+        entry.wtxid = compute_wtxid(tx);
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
+        entry.dup_inputs  = dup_inputs;
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
@@ -757,6 +889,8 @@ public:
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
         m_total_bytes += stored.base_size;
+        m_pool_wtxids.insert(stored.wtxid);
+        m_relay_quorum.set_pooled(stored.wtxid, true);
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
@@ -896,6 +1030,8 @@ public:
         m_total_bytes = 0;
         m_orphans.clear();
         m_orphans_by_parent.clear();
+        m_relay_quorum.clear();
+        m_pool_wtxids.clear();
     }
 
     // ─── Queries ─────────────────────────────────────────────────────────
@@ -985,23 +1121,23 @@ public:
         return it->second;
     }
 
-    /// Return up to max_weight BIP141 weight units worth of transactions,
-    /// in FIFO order (oldest first — fair ordering without feerate data).
-    /// Legacy method for backward compatibility.
+    /// Up to max_weight BIP141 weight units of transactions in arrival order
+    /// (oldest first), without feerates (the test/ suites). The selection's
+    /// belt holds here too: no tx no block can carry (an MWEB part, witness
+    /// data on a chain without segwit, an outpoint spent twice within it).
     std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-
         std::vector<MutableTransaction> result;
         uint32_t total_weight = 0;
-
-        // Iterate by arrival time (oldest first)
-        for (auto& [ts, txid] : m_time_index) {
+        for (const auto& [ts, txid] : m_time_index) {
             auto it = m_pool.find(txid);
-            if (it == m_pool.end()) continue;
-
+            if (it == m_pool.end())
+                continue;
             const auto& entry = it->second;
-            if (total_weight + entry.weight > max_weight) continue;
-
+            if (entry.dup_inputs || !block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
+                continue;
+            if (total_weight + entry.weight > max_weight)
+                continue;
             total_weight += entry.weight;
             result.push_back(entry.tx);
         }
@@ -1138,16 +1274,32 @@ public:
         const uint32_t spend_height = (final_at && final_at->height != 0) ? final_at->height
                                     : (m_tip_height > 0 ? m_tip_height + 1 : 0);
 
-        // Belt under admit(): a tx no block can carry never joins a template,
-        // however it reached the pool. Counted per template; expected 0.
+        // Belt under admit(): a tx no block can carry (an MWEB part, witness
+        // data on a chain without segwit, an outpoint spent twice within it,
+        // MempoolEntry::dup_inputs) never joins a template, however it
+        // reached the pool. Counted per template; expected 0.
         std::set<uint256> barred;
         for (const auto& [txid, entry] : m_pool)
-            if (!block_can_carry(entry.tx))
+            if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness())
+                || entry.dup_inputs)
                 barred.insert(txid);
         if (!barred.empty()) {
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);
             LOG_WARNING << "[EMB] Mempool: " << barred.size()
                         << " tx(s) no block can carry kept out of the template";
+        }
+        // Relay eligibility (enable_relay_quorum): a tx whose senders do not
+        // qualify is kept out, judged by the stored copy's wtxid; its
+        // descendants wait (parents before children below).
+        if (m_relay_quorum_on.load()) {
+            uint64_t ineligible = 0;
+            for (const auto& [txid, entry] : m_pool)
+                if (!barred.count(txid) && !m_relay_quorum.eligible(entry.wtxid)) {
+                    barred.insert(txid);
+                    ++ineligible;
+                }
+            if (ineligible)
+                m_stats.relay_ineligible_skipped.fetch_add(ineligible, std::memory_order_relaxed);
         }
 
         // Can `entry` join the template given the current selection state?
@@ -1619,6 +1771,7 @@ private:
         compute_tx_weight(tx, base_size, witness_size, weight);
         if (weight >= MAX_ORPHAN_WEIGHT) {
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
+            m_relay_quorum.forget(compute_wtxid(tx));
             return;  // Core AddOrphanTx: ignoring large orphan
         }
         const time_t now = std::time(nullptr);
@@ -1629,7 +1782,7 @@ private:
             for (auto it = m_orphans.begin(); it != m_orphans.end(); ++it)
                 if (it->second.time_added < oldest->second.time_added)
                     oldest = it;
-            erase_orphan_locked(oldest->first);
+            drop_orphan_locked(oldest->first);
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
         }
         Orphan o;
@@ -1639,6 +1792,17 @@ private:
         for (const auto& p : parents)
             m_orphans_by_parent.emplace(p, txid);
         m_orphans.emplace(txid, std::move(o));
+    }
+
+    /// An orphan that leaves for good (expired, evicted, confirmed or
+    /// precluded by a block): its relay record goes with it. A promoted
+    /// orphan keeps its record (erase_orphan_locked).
+    void drop_orphan_locked(const uint256 txid) {
+        auto it = m_orphans.find(txid);
+        if (it == m_orphans.end())
+            return;
+        m_relay_quorum.forget(compute_wtxid(it->second.tx));
+        erase_orphan_locked(txid);
     }
 
     void erase_orphan_locked(const uint256& txid) {
@@ -1663,7 +1827,7 @@ private:
             if (o.time_added + ORPHAN_EXPIRE_SECS <= now)
                 old.push_back(txid);
         for (const auto& txid : old) {
-            erase_orphan_locked(txid);
+            drop_orphan_locked(txid);
             m_stats.orphans_dropped.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -1689,7 +1853,7 @@ private:
                 gone.push_back(txid);
         }
         for (const auto& txid : gone)
-            erase_orphan_locked(txid);
+            drop_orphan_locked(txid);
     }
 
     /// Every orphan's txid (caller holds the mutex).
@@ -1863,6 +2027,8 @@ private:
     void remove_tx_locked(const uint256& txid) {
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
+        m_relay_quorum.forget(it->second.wtxid);   // every removal path (confirm, conflict, evict, expire) ends here
+        m_pool_wtxids.erase(it->second.wtxid);
 
         m_total_bytes -= it->second.base_size;
 
@@ -1959,6 +2125,10 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     core::coin::sigops::SigopRules m_sigop_rules;  // the block sigop limit and what counts towards it
     bool m_bip68;                                  // BIP68 checked at admission and selection (bip68_for)
+    bool m_witness;                                // the chain accepts witness data (witness_for)
+    core::coin::TxAnnounceQuorum m_relay_quorum;   // relay eligibility (enable_relay_quorum)
+    std::set<uint256> m_pool_wtxids;               // the stored copies' wtxids (the quorum's pooled marks)
+    std::atomic<bool> m_relay_quorum_on{false};
     std::atomic<uint32_t> m_tip_height{0};  // current chain tip (maturity); set from the io_context and the DOGE full set's thread
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
     LockTimeCutoff m_lock_time_cutoff;          // the next block, for admission's finality check (m_mutex)
@@ -1970,6 +2140,11 @@ private:
     time_t  m_last_cleaned_time{0};
 
     mutable RejectStats m_stats;   // template_tx_dropped counts in const selection
+
+    // Templates built on this pool and their degraded codes (note_template).
+    mutable std::mutex m_template_mu;
+    mutable uint64_t m_templates_built{0};
+    mutable std::map<std::string, uint64_t> m_template_degraded;
 
     // Kernel ids of the MWEB txs refused lately (note_mweb_kernel_seen).
     std::mutex m_mweb_seen_mutex;

@@ -68,6 +68,7 @@ class HeaderChain;
 }  // namespace c2pool::dgb
 namespace dgb::coin {
 class Mempool;
+struct u256;
 }  // namespace dgb::coin
 namespace c2pool::merged {
 class MergedMiningManager;
@@ -250,6 +251,20 @@ public:
         const std::string& ntime, const std::string& nonce,
         const std::string& request_id,
         const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
+        const core::stratum::JobSnapshot* job) override;
+
+    /// The merged (DOGE) check of an accepted submission the stratum session
+    /// does not hand to mining_submit (not a pool share, not a block) and
+    /// whose difficulty is at or above merged_check_difficulty(): the merged
+    /// manager's check_difficulty() while it has a chain, else 0.
+    /// check_merged_submission builds the submission's header, coinbase and
+    /// scrypt as mining_submit does and runs mining_submit's merged submit
+    /// only: no share is minted and no DGB block is sent.
+    double merged_check_difficulty() const override;
+    void check_merged_submission(
+        const std::string& username,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
         const core::stratum::JobSnapshot* job) override;
 
     /// Per-coin PoW-hash difficulty for a pseudoshare. DGB-Scrypt =
@@ -678,6 +693,16 @@ private:
     // The merged submit: bound by set_merged_mining_manager, replaced by
     // set_merged_submit_fn_for_test. Empty: no merged submit.
     MergedSubmitFn                       merged_submit_fn_;
+
+    /// The merged submit of one submission (mining_submit and
+    /// check_merged_submission): its 80-byte header, its coinbase, the job's
+    /// merkle branches (the coinbase is leaf 0) and its scrypt PoW hash, to
+    /// merged_submit_fn_ (set_merged_mining_manager binds the manager's
+    /// try_submit_merged_blocks, run while it has chains). Unset: nothing.
+    void check_merged_mining(const std::vector<uint8_t>& header,
+                             const std::vector<uint8_t>& coinbase,
+                             const std::vector<std::string>& merkle_branches,
+                             const dgb::coin::u256& pow_hash);
 
     // External-daemon GBT tip fallback (set_gbt_tip_fn). Empty until bound in
     // main_dgb; while empty the embedded-empty-chain path is byte-identical to

@@ -143,7 +143,9 @@ private:
     bool m_peer_supports_cmpct{false};
     uint64_t m_peer_cmpct_version{0};
     bool m_peer_wants_cmpct_announce{false};
-    // BIP 339 wtxidrelay state
+    // BIP 339 wtxidrelay state: we sent wtxidrelay (to a 70016 peer, before
+    // verack); the peer sent its own before its verack.
+    bool m_sent_wtxidrelay{false};
     bool m_peer_wtxidrelay{false};
     // Peer metadata from version message
     uint64_t m_peer_services{0};
@@ -306,6 +308,8 @@ public:
         }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_sent_wtxidrelay = false;
+        m_peer_wtxidrelay = false;
         m_getaddr_sent = false;   // fresh Connection -> re-arm the one-shot getaddr
         m_self_addr_sent = false; // fresh Connection -> re-announce our self-addr
         m_connected_at = std::chrono::steady_clock::now();  // stamp THIS connection
@@ -619,6 +623,19 @@ public:
     /// One transaction by its txid (getdata MSG_WITNESS_TX, as above).
     void request_tx(const uint256& txid) { request_tx(std::vector<uint256>{txid}); }
 
+    /// Transactions by their wtxids (getdata MSG_WTX, BIP 339), of a peer
+    /// that negotiated wtxidrelay (wtxidrelay_negotiated()).
+    void request_wtx(const std::vector<uint256>& wtxids)
+    {
+        if (!m_peer || wtxids.empty()) return;
+        std::vector<inventory_type> vinv;
+        vinv.reserve(wtxids.size());
+        for (const auto& h : wtxids)
+            vinv.emplace_back(inventory_type::wtx, h);
+        auto msg = message_getdata::make_raw(vinv);
+        m_peer->write(msg);
+    }
+
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     /// Works for any block regardless of MWEB support.
     void request_block(const uint256& block_hash)
@@ -633,6 +650,11 @@ public:
     /// Whether this peer supports compact blocks (BIP 152).
     bool supports_compact_blocks() const { return m_peer_supports_cmpct; }
     bool peer_wtxidrelay() const { return m_peer_wtxidrelay; }
+    /// BIP 339 negotiated: both sides sent wtxidrelay before verack, so the
+    /// peer announces transactions by wtxid (MSG_WTX) only.
+    bool wtxidrelay_negotiated() const { return m_sent_wtxidrelay && m_peer_wtxidrelay; }
+    /// The peer advertises NODE_WITNESS (its version's services).
+    bool peer_has_witness() const { return (m_peer_services & SVC_NODE_WITNESS) != 0; }
     /// Peer's service flags from version message (for NODE_BLOOM check etc.)
     uint64_t peer_services() const { return m_peer_services; }
     /// Check if peer supports NODE_BLOOM (required for BIP 35 mempool).
@@ -908,6 +930,12 @@ private:
         // Notify header chain of peer's tip height for fast-sync scrypt skip.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
+        // BIP 339: wtxidrelay before verack, to a peer of version 70016 or later.
+        if (msg->m_version >= 70016) {
+            auto wtxidrelay_msg = message_wtxidrelay::make_raw();
+            m_peer->write(wtxidrelay_msg);
+            m_sent_wtxidrelay = true;
+        }
         auto verack_msg = message_verack::make_raw();
         m_peer->write(verack_msg);
     }
@@ -1046,12 +1074,19 @@ private:
         for (auto& inv : msg->m_invs)
         {
             auto btype = inv.base_type();
-            // BIP 339: MSG_WTX (type 5) uses wtxid instead of txid.
-            // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
-            // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
+            // BIP 339 (Bitcoin Core net_processing): with wtxidrelay
+            // negotiated a peer announces by wtxid (MSG_WTX) only, without it
+            // by txid (MSG_TX) only; an announcement of the other kind is
+            // ignored.
+            if (inv.m_type == inventory_type::wtx || btype == inventory_type::tx) {
+                if ((inv.m_type == inventory_type::wtx) != wtxidrelay_negotiated())
+                    continue;
+            }
+            // A MSG_WTX announcement is fetched with a MSG_WTX getdata (the
+            // wtxid; a MSG_WITNESS_TX getdata looks the hash up as a txid).
             if (inv.m_type == inventory_type::wtx) {
                 if (wants_fetch(inv.m_hash, false))
-                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                    vinv.push_back(inventory_type(inventory_type::wtx, inv.m_hash));
                 continue;
             }
 
@@ -1490,7 +1525,9 @@ private:
 
     ADD_P2P_HANDLER(wtxidrelay)
     {
-        // BIP 339: Peer wants wtxid-based tx relay
+        // BIP 339: the peer's wtxidrelay counts before its verack only.
+        if (m_handshake_complete)
+            return;
         m_peer_wtxidrelay = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] Peer supports wtxidrelay (BIP 339)";
     }
