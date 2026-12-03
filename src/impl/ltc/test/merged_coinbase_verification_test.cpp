@@ -21,26 +21,40 @@
 //   [6]  a coinbase that moves a satoshi between payees, pays an outside
 //        script, or pays its donation to a third script does not pass;
 //   [7]  the scriptSig is the share's (Step 3b), else the canonical one;
-//   [8]  the header chain id (nVersion >> 16): DOGE 0x62; a chain counted
-//        unverifiable only when it has a witness commitment, is not DOGE and
-//        is not merge-mined here;
+//   [8]  the header chain id (nVersion >> 16): DOGE 0x62, always rebuilt; a
+//        chain counted unverifiable when it has a witness commitment, or is
+//        neither in the aux chain table nor merge-mined here;
 //   [9]  the unmarked commitment shape: none in the scriptSigs c2pool builds
 //        (heights at the 1-4 byte BIP34 boundaries, 2000 state roots), found
 //        at p = 0 and p = 20, not at p = 21;
 //   [10] merged_payout_hash_problem: a null claim where one is expected is
 //        "missing";
 //   [11] verify_merged_coinbase_commitment on a share over a share chain:
-//        the minted coinbase passes; moved satoshi, chain id, merged marker
-//        without info and the unmarked shape are refused; in log-only mode
-//        each is counted by peer IP and accepted; below REAL_CHAIN_LENGTH
-//        nothing is rebuilt;
+//        the minted coinbase passes; moved satoshi and chain id are refused;
+//        a merged marker without info and the unmarked shape are refused for
+//        a 3601 share and not checked for a V36 one (p2pool data.py
+//        :428-430); in log-only mode each is counted by peer IP and accepted;
+//        below REAL_CHAIN_LENGTH nothing is rebuilt; a merged block of an
+//        unverifiable chain is counted and not rebuilt;
 //   [12] share_check binds merged_payout_hash through the helper and the
 //        mode, and the node notes its merged chains;
 //   [13] C2POOL_MERGED_COINBASE_CHECK: exactly "log" is log-only, any other
 //        value or none enforces;
 //   [14] the summary line: due at the first merged block rebuilt and every
 //        1000th, the same in both modes, with the process-wide counters; a
-//        merged block rebuilt and matched is counted.
+//        merged block rebuilt and matched is counted;
+//   [15] a window holding a V36 share with no DOGE address of its own is not
+//        rebuilt (counted unverifiable_tier15), whether or not this node's
+//        Tier 1.5 table holds its miner; the count reads the share alone (a
+//        V36 share with a weight key, not a 3601 one) and covers exactly the
+//        window's REAL_CHAIN_LENGTH shares;
+//   [16] a throw from the weights or the rebuild is counted and judged like
+//        a mismatch: accepted in log-only mode, refused enforced;
+//   [17] a window without V36 weight carries no merged payouts and checks
+//        no merged block (the header, the aux root);
+//   [18] the by-peer and by-tag counts hold at most 256 keys, then "(other)";
+//   [19] the share check reads the weights without the [DOGE-PPLNS]
+//        breakdown.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -55,9 +69,15 @@
 #include <mutex>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
 
 #include <btclibs/util/strencodings.h>
 #include <c2pool/merged/merged_donation.hpp>
@@ -461,12 +481,18 @@ TEST(MergedCoinbaseVerification, ChainIdsAndTheUnverifiableCount)
     EXPECT_EQ(ltc::DOGE_AUX_CHAIN_ID, 98u);
     EXPECT_FALSE(ltc::merged_chain_has_witness_commitment(98));
     EXPECT_TRUE(ltc::merged_chain_has_witness_commitment(16)) << "BELLS";
-    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(98, /*witness=*/true, /*mined=*/false))
-        << "DOGE is rebuilt even if its row had a witness commitment";
-    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(98, false, false));
-    EXPECT_TRUE(ltc::merged_coinbase_unverifiable(16, true, false));
-    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(16, true, true)) << "a chain merge-mined here is rebuilt";
-    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(63, false, false));
+    EXPECT_TRUE(ltc::merged_chain_is_known(98));
+    EXPECT_TRUE(ltc::merged_chain_is_known(63)) << "PEP";
+    EXPECT_TRUE(ltc::merged_chain_is_known(8225)) << "JKC testnet";
+    EXPECT_FALSE(ltc::merged_chain_is_known(0x7777));
+    // (chain, witness commitment, merge-mined here, known)
+    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(98, true, false, false)) << "DOGE is always rebuilt";
+    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(98, false, false, true));
+    EXPECT_TRUE(ltc::merged_coinbase_unverifiable(16, true, false, true));
+    EXPECT_TRUE(ltc::merged_coinbase_unverifiable(16, true, true, true)) << "the rebuild writes no witness commitment";
+    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(63, false, false, true)) << "a known chain without one";
+    EXPECT_TRUE(ltc::merged_coinbase_unverifiable(0x7777, false, false, false)) << "neither known nor merge-mined";
+    EXPECT_FALSE(ltc::merged_coinbase_unverifiable(0x7777, false, true, false)) << "merge-mined here";
 }
 
 // [9]
@@ -540,10 +566,13 @@ uint256 hx(uint64_t n)
 }
 
 using S = ltc::MergedMiningShare;
+using S3601 = ltc::MergedMiningShareV3601;
 
-S* make_share(uint64_t id, const uint256& prev)
+// A share on `prev`; by default it names its own DOGE address (Tier 1).
+template <typename T = S>
+T* make_share(uint64_t id, const uint256& prev, bool doge_address = true)
 {
-    auto* sh = new S();
+    auto* sh = new T();
     sh->m_hash = hx(id);
     sh->m_prev_hash = prev;
     sh->m_desired_version = 36;
@@ -554,8 +583,61 @@ S* make_share(uint64_t id, const uint256& prev)
     sh->m_pubkey_hash.SetHex(std::string(38, '0') + std::to_string(id % 5 + 1) + "1");
     sh->m_hash_link.m_state.m_data.assign(32, 0x4c);
     sh->m_hash_link.m_length = 64;
+    if (doge_address) {
+        ltc::MergedAddressEntry a;
+        a.m_chain_id = 98;
+        a.m_script.m_data = p2pkh(static_cast<unsigned char>(0xd0 + id % 5));
+        sh->m_merged_addresses.push_back(a);
+    }
     return sh;
 }
+
+// Boost.Log sink capture (as in auto_ratchet_blocked_by_test.cpp).
+class LogCapture
+{
+public:
+    LogCapture() : stream_(boost::make_shared<std::ostringstream>())
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(stream_);
+        backend->auto_flush(true);
+        sink_ = boost::make_shared<sink_t>(backend);
+        boost::log::core::get()->add_sink(sink_);
+    }
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink_); }
+    std::string str() const { return stream_->str(); }
+    void clear() { stream_->str(std::string()); }
+
+private:
+    using sink_t = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> stream_;
+    boost::shared_ptr<sink_t> sink_;
+};
+
+// [16] The tracker, its merged payout weights throwing.
+struct ThrowingWeights
+{
+    Tracker& t;
+    decltype(std::declval<Tracker&>().chain)& chain;
+    explicit ThrowingWeights(Tracker& x) : t(x), chain(x.chain) {}
+    auto get_v36_merged_weights(const uint256& start, int32_t n, const uint288& desired)
+    {
+        return t.get_v36_merged_weights(start, n, desired);
+    }
+    uint64_t count_merged_node_local_keys(const uint256& best, uint32_t chain_id)
+    {
+        return t.count_merged_node_local_keys(best, chain_id);
+    }
+    ltc::MergedPayoutWeights get_merged_payout_weights(const uint256&, uint32_t, bool)
+    {
+        throw std::runtime_error("weights unavailable");
+    }
+    template <typename... A>
+    static auto merged_payouts_from_weights(A&&... a)
+    {
+        return Tracker::merged_payouts_from_weights(std::forward<A>(a)...);
+    }
+};
 
 class MergedShareCheck : public ::testing::Test {
 protected:
@@ -582,10 +664,11 @@ protected:
 
     // A share on `prev` carrying `e` (when given), its coinbase committing to
     // e's block with the merged mining marker.
-    std::unique_ptr<S> share_on(const uint256& prev, uint64_t id, const ltc::MergedCoinbaseEntry* e,
+    template <typename T = S>
+    std::unique_ptr<T> share_on(const uint256& prev, uint64_t id, const ltc::MergedCoinbaseEntry* e,
                                 Bytes coinbase = {})
     {
-        std::unique_ptr<S> x(make_share(id, prev));
+        std::unique_ptr<T> x(make_share<T>(id, prev));
         x->peer_addr = NetService("203.0.113.7", 9326);
         if (e) {
             x->m_merged_coinbase_info.push_back(*e);
@@ -604,7 +687,32 @@ protected:
         return x;
     }
 
-    std::string verify(const S& x) { return ltc::verify_merged_coinbase_commitment(x, tracker_, params_); }
+    template <typename T>
+    std::string verify(const T& x) { return ltc::verify_merged_coinbase_commitment(x, tracker_, params_); }
+
+    // A share on `prev` added to the tracker; its hash.
+    uint256 add_on(const uint256& prev, uint64_t id, bool doge_address = true)
+    {
+        ltc::ShareType st;
+        st = make_share(id, prev, doge_address);
+        tracker_.add(st);
+        return hx(id);
+    }
+
+    // The coinbase minted on `prev` with a satoshi moved between two payees.
+    ltc::MergedCoinbaseEntry moved_on(const uint256& prev, uint64_t value, uint32_t chain_id = 98,
+                                      uint32_t header_chain = 98)
+    {
+        Bytes minted;
+        minted_entry(prev, value, &minted);
+        const Bytes sig = script_sig_of(minted);
+        auto split = ltc::canonical_merged_payees<Tracker>(tracker_.get_merged_payout_weights(prev, 98), value,
+                                                           single(), {combined()});
+        split.payees[0].second -= 1;
+        split.payees[1].second += 1;
+        return entry_for(ltc::canonical_merged_coinbase_tx(sig, split.payees, split.donation, single()), value,
+                         6482600, sig, chain_id, header_chain);
+    }
 
     // The coinbase this node would mint on `prev`, and its info.
     ltc::MergedCoinbaseEntry minted_entry(const uint256& prev, uint64_t value, Bytes* tx_out = nullptr)
@@ -647,15 +755,18 @@ TEST_F(MergedShareCheck, TheMintedCoinbasePassesAndOthersAreRefused)
     auto other_chain = entry_for(minted, value, 6482600, sig, /*chain_id=*/16, /*header=*/98);
     EXPECT_NE(verify(*share_on(tip_, 0xa003, &other_chain)), "");
 
-    // No merged info: the marker, or the unmarked shape, is refused.
+    // No merged info: for a 3601 share the marker, or the unmarked shape, is
+    // refused; a V36 share is not checked (p2pool data.py :428-430).
     Bytes marked = ParseHex("03a8ea622cfabe6d6d");
     marked.insert(marked.end(), 40, 0x00);
-    EXPECT_NE(verify(*share_on(tip_, 0xa004, nullptr, marked)), "");
+    EXPECT_NE(verify(*share_on<S3601>(tip_, 0xa004, nullptr, marked)), "");
     Bytes unmarked = ParseHex("03a8ea62");
     unmarked.insert(unmarked.end(), 32, 0xcd);
     for (unsigned char b : {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}) unmarked.push_back(b);
-    EXPECT_NE(verify(*share_on(tip_, 0xa005, nullptr, unmarked)), "");
-    EXPECT_EQ(verify(*share_on(tip_, 0xa006, nullptr, ParseHex("03a8ea62082f6332706f6f6c2f"))), "");
+    EXPECT_NE(verify(*share_on<S3601>(tip_, 0xa005, nullptr, unmarked)), "");
+    EXPECT_EQ(verify(*share_on<S3601>(tip_, 0xa006, nullptr, ParseHex("03a8ea62082f6332706f6f6c2f"))), "");
+    EXPECT_EQ(verify(*share_on(tip_, 0xa007, nullptr, marked)), "") << "V36";
+    EXPECT_EQ(verify(*share_on(tip_, 0xa008, nullptr, unmarked)), "") << "V36";
 }
 
 TEST_F(MergedShareCheck, LogOnlyCountsByPeerAndAccepts)
@@ -687,7 +798,7 @@ TEST_F(MergedShareCheck, LogOnlyCountsByPeerAndAccepts)
     EXPECT_EQ(verify(*share_on(tip_, 0xb001 + salt, &moved)), "") << "accepted in log-only mode";
     Bytes marked = ParseHex("03a8ea622cfabe6d6d");
     marked.insert(marked.end(), 40, 0x00);
-    EXPECT_EQ(verify(*share_on(tip_, 0xb002 + salt, nullptr, marked)), "");
+    EXPECT_EQ(verify(*share_on<S3601>(tip_, 0xb002 + salt, nullptr, marked)), "");
     EXPECT_EQ(st.would_refuse.load(), before + 2);
     {
         std::lock_guard<std::mutex> lk(st.mu);
@@ -764,8 +875,9 @@ TEST(MergedCoinbaseVerification, TheSummaryLineNamesTheModeAndTheCounters)
     const auto& st = ltc::merged_coinbase_check_stats();
     const auto counters = [&] {
         return " verified=" + std::to_string(st.verified.load()) + " unverifiable="
-             + std::to_string(st.unverifiable.load()) + " would_refuse=" + std::to_string(st.would_refuse.load())
-             + " refused=" + std::to_string(st.refused.load());
+             + std::to_string(st.unverifiable.load()) + " unverifiable_tier15="
+             + std::to_string(st.unverifiable_tier15.load()) + " errors=" + std::to_string(st.rebuild_errors.load())
+             + " would_refuse=" + std::to_string(st.would_refuse.load()) + " refused=" + std::to_string(st.refused.load());
     };
     const auto was = ltc::merged_coinbase_check_mode();
     ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::LOG_ONLY);
@@ -773,4 +885,161 @@ TEST(MergedCoinbaseVerification, TheSummaryLineNamesTheModeAndTheCounters)
     ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::ENFORCE);
     EXPECT_EQ(ltc::merged_coinbase_summary_line(), "[MERGED-CB] mode=enforce" + counters());
     ltc::set_merged_coinbase_check_mode(was);
+}
+
+// [11] A merged block of an unverifiable chain is counted and not rebuilt.
+TEST_F(MergedShareCheck, AMergedBlockOfAnUnverifiableChainIsNotRebuilt)
+{
+    const uint64_t value = 1000013082187ull;
+    auto& st = ltc::merged_coinbase_check_stats();
+    const uint64_t before = st.unverifiable.load();
+    const auto unknown = moved_on(tip_, value, 0x7777, 0x7777);
+    const auto bells = moved_on(tip_, value, 16, 16);
+    EXPECT_EQ(verify(*share_on(tip_, 0xe401, &unknown)), "") << "neither known nor merge-mined";
+    EXPECT_EQ(verify(*share_on(tip_, 0xe402, &bells)), "") << "a witness commitment";
+    EXPECT_EQ(st.unverifiable.load(), before + 2);
+    const auto doge = moved_on(tip_, value);
+    EXPECT_NE(verify(*share_on(tip_, 0xe403, &doge)), "") << "DOGE is rebuilt";
+}
+
+// [15] Whether a share's key may come from the Tier 1.5 table: from the share
+// alone.
+TEST(MergedCoinbaseVerification, AKeyMayBeNodeLocalOnlyForAV36ShareWithoutItsOwnAddress)
+{
+    std::unique_ptr<S> own(make_share(0xe001, uint256()));
+    std::unique_ptr<S> none(make_share(0xe002, uint256(), false));
+    std::unique_ptr<S> other(make_share(0xe003, uint256(), false));
+    ltc::MergedAddressEntry a;
+    a.m_chain_id = 16;
+    a.m_script.m_data = p2pkh(0x11);
+    other->m_merged_addresses.push_back(a);
+    std::unique_ptr<S> v35(make_share(0xe004, uint256(), false));
+    v35->m_desired_version = 35;
+    std::unique_ptr<S3601> f(make_share<S3601>(0xe005, uint256(), false));
+    EXPECT_FALSE(Tracker::merged_key_may_be_node_local(own.get(), 98));
+    EXPECT_TRUE(Tracker::merged_key_may_be_node_local(none.get(), 98));
+    EXPECT_TRUE(Tracker::merged_key_may_be_node_local(other.get(), 98)) << "an address for another chain only";
+    EXPECT_FALSE(Tracker::merged_key_may_be_node_local(other.get(), 16));
+    EXPECT_FALSE(Tracker::merged_key_may_be_node_local(v35.get(), 98)) << "no weight below 36";
+    EXPECT_FALSE(Tracker::merged_key_may_be_node_local(f.get(), 98)) << "3601: its own parent script";
+}
+
+// [15] A window holding a V36 share with no DOGE address of its own is not
+// rebuilt, whether or not this node's table holds the share's miner.
+TEST_F(MergedShareCheck, AWindowWithANodeLocalKeyIsNotRebuilt)
+{
+    const uint64_t value = 1000013082187ull;
+    // The miner of 0xe101 names its address in the fixture's shares (the
+    // table holds it); the miner of 0xe102 never does.
+    const uint256 known = add_on(tip_, 0xe101, false);
+    {
+        auto* fresh = make_share(0xe102, tip_, false);
+        fresh->m_pubkey_hash.SetHex(std::string(38, '0') + "77");
+        ltc::ShareType st;
+        st = fresh;
+        tracker_.add(st);
+    }
+    const uint256 fresh = hx(0xe102);
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(tip_, 98), 0u);
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(known, 98), 1u);
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(fresh, 98), 1u);
+
+    auto& st = ltc::merged_coinbase_check_stats();
+    const uint64_t tier15 = st.unverifiable_tier15.load(), verified = st.verified.load();
+    const auto on_known = moved_on(known, value);
+    const auto on_fresh = moved_on(fresh, value);
+    EXPECT_EQ(verify(*share_on(known, 0xe111, &on_known)), "") << "the table holds the miner";
+    EXPECT_EQ(verify(*share_on(fresh, 0xe112, &on_fresh)), "") << "the table lacks the miner";
+    EXPECT_EQ(st.unverifiable_tier15.load(), tier15 + 2);
+    EXPECT_EQ(st.verified.load(), verified);
+    const auto on_tip = moved_on(tip_, value);
+    EXPECT_NE(verify(*share_on(tip_, 0xe113, &on_tip)), "") << "a window without one is rebuilt";
+}
+
+// [15] The count covers exactly the window's REAL_CHAIN_LENGTH (400) shares,
+// per chain.
+TEST_F(MergedShareCheck, TheNodeLocalCountCoversExactlyTheWindow)
+{
+    uint256 prev = add_on(tip_, 0xf000, false);
+    for (uint64_t i = 1; i <= 399; ++i)
+        prev = add_on(prev, 0xf000 + i);
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(prev, 98), 1u) << "its last share";
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(prev, 16), 400u) << "no share names a chain-16 address";
+    const uint256 next = add_on(prev, 0xf000 + 400);
+    EXPECT_EQ(tracker_.count_merged_node_local_keys(next, 98), 0u) << "out of the window";
+}
+
+// [16] A throw from the weights is counted, accepted in log-only mode and
+// refused enforced.
+TEST_F(MergedShareCheck, AThrowIsCountedAndAcceptedInLogOnlyMode)
+{
+    const auto e = minted_entry(tip_, 1000013082187ull);
+    static uint64_t run = 0;
+    const uint64_t salt = ++run * (5ull << 32);
+    ThrowingWeights tw(tracker_);
+    auto& st = ltc::merged_coinbase_check_stats();
+    const uint64_t errors = st.rebuild_errors.load(), would = st.would_refuse.load();
+    ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::LOG_ONLY);
+    EXPECT_EQ(ltc::verify_merged_coinbase_commitment(*share_on(tip_, 0xe201 + salt, &e), tw, params_), "");
+    EXPECT_EQ(st.rebuild_errors.load(), errors + 1);
+    EXPECT_EQ(st.would_refuse.load(), would + 1);
+    ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::ENFORCE);
+    EXPECT_EQ(ltc::verify_merged_coinbase_commitment(*share_on(tip_, 0xe202 + salt, &e), tw, params_),
+              "merged coinbase rebuild: weights unavailable");
+    EXPECT_EQ(st.rebuild_errors.load(), errors + 2);
+}
+
+// [17] A window without V36 weight checks no merged block: a merged block
+// hash other than the aux root passes there and is refused at a V36 window.
+TEST_F(MergedShareCheck, AWindowWithoutV36WeightChecksNoMergedBlock)
+{
+    uint256 prev;
+    for (uint64_t i = 1; i <= 405; ++i) {
+        auto* sh = make_share(0x9000 + i, prev, false);
+        sh->m_desired_version = 35;
+        ltc::ShareType st;
+        st = sh;
+        tracker_.add(st);
+        prev = hx(0x9000 + i);
+    }
+    const auto e = minted_entry(tip_, 1000013082187ull);
+    auto off_root = [&](const uint256& on, uint64_t id) {
+        auto x = share_on(on, id, &e);
+        x->m_coinbase.m_data[9] ^= 0x01;   // a byte of the aux merkle root
+        return x;
+    };
+    EXPECT_EQ(verify(*off_root(prev, 0x9a01)), "");
+    EXPECT_NE(verify(*off_root(tip_, 0x9a02)).find("aux_merkle_root"), std::string::npos);
+}
+
+// [18] The by-peer and by-tag counts are bounded.
+TEST(MergedCoinbaseVerification, ThePeerAndTagCountsAreBounded)
+{
+    EXPECT_EQ(ltc::MERGED_COINBASE_STATS_MAX_KEYS, 256u);
+    std::map<std::string, uint64_t> m;
+    for (int i = 0; i < 300; ++i)
+        ltc::merged_coinbase_count_bounded(m, "k" + std::to_string(i));
+    EXPECT_EQ(m.size(), 257u);
+    EXPECT_EQ(m["(other)"], 44u);
+    EXPECT_EQ(ltc::merged_coinbase_count_bounded(m, "k0"), 2u) << "a key it holds still counts";
+}
+
+// [19] The share check reads the weights without the [DOGE-PPLNS] breakdown
+// (logged otherwise once per new height).
+TEST_F(MergedShareCheck, TheShareCheckReadsTheWeightsQuietly)
+{
+    const auto e = minted_entry(tip_, 1000013082187ull);
+    struct Loud {
+        bool was = boost::log::core::get()->get_logging_enabled();
+        Loud() { boost::log::core::get()->set_logging_enabled(true); }
+        ~Loud() { boost::log::core::get()->set_logging_enabled(was); }
+    } loud;
+    LogCapture cap;
+    tracker_.get_merged_payout_weights(hx(0x1000 + 301), 98);
+    cap.clear();
+    tracker_.get_merged_payout_weights(hx(0x1000 + 302), 98);
+    ASSERT_NE(cap.str().find("[DOGE-PPLNS]"), std::string::npos) << "logged at a new height otherwise";
+    cap.clear();
+    EXPECT_EQ(verify(*share_on(tip_, 0xe301, &e)), "");
+    EXPECT_EQ(cap.str().find("[DOGE-PPLNS]"), std::string::npos);
 }
