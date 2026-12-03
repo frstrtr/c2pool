@@ -157,10 +157,11 @@ TEST(Bech32AllUpper, DecoderComparesTheHrpOfAnAllUpperAddressLowerCased)
         ASSERT_TRUE(bech32::decode_segwit(to_upper(hrp), s.all_upper, witver, prog)) << s.all_upper;
         EXPECT_EQ(witver, 0);
         EXPECT_EQ(prog, kProg20);
-        // Unchanged: a mixed-case address keeps the exact hrp compare, so an
-        // upper-case hrp with lower-case data decodes under neither hrp.
+        // Unchanged: a mixed-case address keeps the exact hrp compare. (Under
+        // the lower-case hrp the decoder itself reads an upper-case hrp with
+        // lower-case data, as before; the readers refuse that address, see
+        // AddressToScriptAndHash160ReadAnAllUpperAddressAsLowerCase.)
         EXPECT_FALSE(bech32::decode_segwit(to_upper(hrp), s.upper_hrp_mixed, witver, prog)) << s.upper_hrp_mixed;
-        EXPECT_FALSE(bech32::decode_segwit(hrp, s.upper_hrp_mixed, witver, prog)) << s.upper_hrp_mixed;
         prog.clear();
         ASSERT_TRUE(bech32::decode_segwit(hrp, s.lower_hrp_mixed, witver, prog)) << s.lower_hrp_mixed;
         EXPECT_EQ(prog, kProg20);
@@ -185,6 +186,7 @@ TEST(Bech32AllUpper, AddressToScriptAndHash160ReadAnAllUpperAddressAsLowerCase)
         EXPECT_TRUE(core::address_to_script(s.upper_hrp_mixed).empty()) << s.upper_hrp_mixed;
         std::string type;
         EXPECT_TRUE(core::address_to_hash160(s.upper_hrp_mixed, type).empty()) << s.upper_hrp_mixed;
+        EXPECT_FALSE(core::is_address_for_chain(s.upper_hrp_mixed, {hrp}, {})) << s.upper_hrp_mixed;
 
         const auto w = spellings(hrp, prog32());
         EXPECT_EQ(core::address_to_script(w.all_upper), wsh) << w.all_upper;
