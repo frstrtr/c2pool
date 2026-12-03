@@ -17,8 +17,9 @@
 // This controller ports exactly those two halves onto the fold so it becomes a
 // true tip-tracking view, and adds a fail-closed serving guard:
 //
-//   * ADVANCE (dashd ConnectBlock): on_block_connected() applies each connected
-//     block to the fold in ascending, no-gap order, advancing R toward the tip.
+//   * ADVANCE (dashd ConnectBlock): on_block_connected() applies each block of
+//     the served chain to the fold in ascending, no-gap order, advancing R
+//     toward the tip.
 //     It also retains the block body in a bounded ring so the undo half can key
 //     the spent-coin restore, exactly like dashd hands DisconnectBlock the block
 //     it is undoing.
@@ -58,6 +59,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace dash {
@@ -92,14 +94,40 @@ public:
         std::lock_guard<std::mutex> lk(m_mu);
         if (!m_fold) return false;
         const uint256 hash = block_identity(block);
+        // The fold folds only the served chain's block at each height:
+        // block_connected also fires for side-branch bodies whose header is
+        // known, and those are not folded.
+        if (m_canonical_hash_at) {
+            const auto want = m_canonical_hash_at(height);
+            if (!want || !(*want == hash)) {
+                ++m_gate_drops;
+                m_last_drop_height = height;
+                return false;
+            }
+        }
         const bool ok = m_fold->on_replay_block(height, hash, block);
-        // Retain the body only for the height the fold now actually sits at, so
-        // the undo half has the exact block it must disconnect.
-        if (ok && m_fold->have_cursor() && m_fold->best_height() == height) {
+        if (!ok) {
+            ++m_refusals;
+            m_last_refusal = m_fold->refusal();
+        }
+        // Retain the body only when it is the block the fold now sits on, so
+        // the undo half has exactly the block it must disconnect. A
+        // redelivery of a different block at the tip height is acked by the
+        // fold but must not replace the retained body.
+        if (ok && m_fold->have_cursor() && m_fold->best_height() == height &&
+            m_fold->best_hash() == hash) {
             m_bodies[height] = block;
             prune_bodies_locked();
         }
         return ok;
+    }
+
+    /// The served chain's hash at a height (from the header chain). When set,
+    /// on_block_connected folds and retains only blocks of that chain.
+    void set_canonical_hash_fn(HashAtFn fn)
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        m_canonical_hash_at = std::move(fn);
     }
 
     // ── UNDO (dashd DisconnectBlock) ───────────────────────────────────────
@@ -120,7 +148,8 @@ public:
             if (want && *want == m_fold->best_hash())
                 return true;  // fold tip already on the switched chain
             auto it = m_bodies.find(h);
-            if (it == m_bodies.end() || !m_fold->disconnect_tip(it->second)) {
+            if (it == m_bodies.end() ||
+                !m_fold->disconnect_tip(it->second, block_identity(it->second))) {
                 m_reorg_stranded = true;  // fail-closed
                 return false;
             }
@@ -154,10 +183,42 @@ public:
     }
 
     std::shared_ptr<ReplayFold> fold() const { return m_fold; }
+    /// Bodies the served-chain gate declined (side branch, or a height the
+    /// header chain does not index yet). A fold that stops advancing while
+    /// this grows is waiting for a body that is not on the served chain.
+    uint64_t gate_drops() const
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        return m_gate_drops;
+    }
+
     bool reorg_stranded() const
     {
         std::lock_guard<std::mutex> lk(m_mu);
         return m_reorg_stranded;
+    }
+
+    /// One consistent snapshot for logs and the status surface: why the fold
+    /// is not advancing, if it is not.
+    struct LiveStats {
+        uint64_t gate_drops = 0;        // bodies not on the served chain
+        uint32_t last_drop_height = 0;
+        uint64_t refusals = 0;          // bodies the fold refused (gap, prev mismatch, ...)
+        std::string last_refusal;       // the fold's refusal text for the last one
+        uint32_t best_height = 0;       // fold tip height (0 = no cursor)
+        bool stranded = false;
+    };
+    LiveStats stats() const
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        LiveStats s;
+        s.gate_drops = m_gate_drops;
+        s.last_drop_height = m_last_drop_height;
+        s.refusals = m_refusals;
+        s.last_refusal = m_last_refusal;
+        s.best_height = (m_fold && m_fold->have_cursor()) ? m_fold->best_height() : 0;
+        s.stranded = m_reorg_stranded;
+        return s;
     }
     uint32_t best_height() const
     {
@@ -193,6 +254,11 @@ private:
     std::map<uint32_t, BlockType>  m_bodies;             // retained undo bodies
     std::size_t                    m_body_ring_cap = 100;
     bool                           m_reorg_stranded = false;
+    HashAtFn                       m_canonical_hash_at;  // unset: no chain gate
+    uint64_t                       m_gate_drops = 0;
+    uint32_t                       m_last_drop_height = 0;
+    uint64_t                       m_refusals = 0;
+    std::string                    m_last_refusal;
 };
 
 } // namespace coin
