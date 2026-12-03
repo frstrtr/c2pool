@@ -33,6 +33,17 @@
 //       fails is banned BY ADDRESS: dropped, its other queued receipts dropped
 //       with no RandomX evaluation, its redial refused at accept and never
 //       HELLO-ok, while a peer from 127.0.0.3 connects and passes HELLO
+//   K6  relay: a receipt job and a carrier job of a peer dialing from
+//       127.0.0.2, held for a seed not keyed; keyed, the re-run finds the PoW
+//       below d: the address is BANNED through the source recorded with the
+//       job, the link up (control) or gone before the verdict; a redial from
+//       127.0.0.2 is refused at accept
+//   K6-e..k relay: the source recorded with a job or a stored frame, its
+//       link gone: the placement re-hold (e), a released carrier parked
+//       again (f), a walked frame run again (g), a frame held by seed (h),
+//       parked digests run again (i, through the node's park), a drained BAN
+//       (j) and STRIKE (k), and a job verdict's STRIKE (k); controls with the
+//       link up; a sender with no address key (127.0.0.1): nothing applied
 // Loopback only (127.0.0.x); a RandomX stub; no monerod.
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -45,7 +56,11 @@
 #include <chrono>
 #include <mutex>
 #include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "xmr_pathb_relay_test_util.hpp"
 #include <c2pool/v37/carrier_net.hpp>
@@ -105,6 +120,257 @@ struct Srv {
         node.set_now_fn([this] { return base + std::chrono::seconds(offset_s.load()); });
     }
 };
+
+// A raw peer dialing from `src` (127.0.0.x); its up / down events recorded.
+struct RawPeer {
+    std::atomic<PeerId> pid{0};
+    std::atomic<bool> down{false};
+    CarrierPeerNode node;  // last: destroyed first (its threads use the members above)
+    explicit RawPeer(const char* src) {
+        node.set_dial_source(src);
+        node.set_on_peer_event([this](PeerId q, bool up) {
+            if (up) pid = q;
+            else down = true;
+        });
+    }
+    // The link to n's relay, n's HELLO sent on it (another node nonce).
+    PeerId dial(RNode& n, u16 port) {
+        const PeerId q = node.add_peer_id("127.0.0.1", port);
+        if (q) node.send_to(q, n.hello_bytes(n.r().node_nonce() ^ 0x5151, 0));
+        return q;
+    }
+};
+
+// K6's RandomX stub: the body with nonce kNkNonce answers "seed not keyed" until `keyed`, then fails its PoW.
+static constexpr std::uint32_t kNkNonce = 0x0BADC0DE;
+struct NkStub {
+    std::atomic<bool> keyed{false};
+    std::mutex m;
+    pb::Hash32 seed{};
+    bool seen = false;
+};
+
+// K6: a receipt (`carrier` false) or carrier job of E (127.0.0.2) held for its seed, not keyed; E's link gone before the
+// verdict (`leave`) or up; keyed, the re-run fails the PoW: 127.0.0.2 banned by address, a redial refused at accept.
+static void k6(Checker& C, bool carrier, bool leave) {
+    const std::string tag = std::string("K6 ") + (carrier ? "carrier" : "receipt") + (leave ? ", link gone" : ", link up");
+    Rig rig;
+    auto B = rig.make("B", Rig::opts(true), /*launch=*/true);
+    const auto nk = std::make_shared<NkStub>();
+    B->rx = [nk](const pb::HashingBlob& b, std::uint64_t, const pb::Hash32& seed) {
+        if (b.nonce != kNkNonce) return true;
+        if (nk->keyed.load()) return false;  // keyed now: the PoW fails
+        {
+            std::lock_guard<std::mutex> lk(nk->m);
+            nk->seed = seed;
+            nk->seen = true;
+        }
+        throw pb::RandomxNotKeyed("K6: the seed is not keyed", seed);
+    };
+    std::string why;
+    C(B->start(why), tag + ": relay B starts " + why);
+    const u16 port = B->port();
+    // a carrier: a job on B's best tip; a receipt: a job on a tip B has moved past
+    const bool c1 = rig.mine(*B, 0, 11).action == pb::NodeAction::Placed;
+    const std::optional<pb::PathbJob> j = rig.job(*B, 4, 77);
+    const bool c2 = carrier || rig.mine(*B, 0, 12).action == pb::NodeAction::Placed;
+    C(c1 && c2 && j.has_value() && (!carrier || j->tip == B->best()), tag + ": B mines; a job");
+    if (!j) return;
+    std::vector<u8> frame;
+    if (carrier) {
+        pb::CarrierBodyV3 c;
+        c.own = body_of(*j, kNkNonce);
+        c.carried = j->carried;
+        frame = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max).value_or(std::vector<u8>{});
+    } else {
+        frame = pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{body_of(*j, kNkNonce)}, pb::kRuledLaneParams)
+                        .value_or(std::vector<u8>{});
+    }
+    const auto& s = B->st();
+    RawPeer e("127.0.0.2");
+    const PeerId ep = e.dial(*B, port);
+    C(ep != 0 && wait_until([&] { return B->r().ready_peers().size() == 1; }, 5000ms, 10ms),
+      tag + ": E (from 127.0.0.2) passes HELLO at B");
+    e.node.send_to(ep, frame);
+    C(!frame.empty() && wait_until([&] { return B->r().seed_held() == 1; }, 5000ms, 10ms) && s.bans.load() == 0,
+      tag + ": E's frame held for its seed (not keyed); no ban");
+    if (leave) {
+        e.node.stop();
+        C(wait_until([&] { return B->r().ready_peers().empty(); }, 5000ms, 10ms), tag + ": E's link gone before the verdict");
+    }
+    pb::Hash32 seed{};
+    bool seen = false;
+    {
+        std::lock_guard<std::mutex> lk(nk->m);
+        seed = nk->seed;
+        seen = nk->seen;
+    }
+    nk->keyed = true;
+    B->r().on_seed_keyed(seed);
+    C(seen && wait_until([&] { return s.addr_bans.load() == 1; }, 5000ms, 10ms) &&
+              B->links.net().is_banned_key(key_of("127.0.0.2")) && B->r().seed_held() == 0,
+      tag + ": keyed, its re-run fails the PoW: 127.0.0.2 BANNED BY ADDRESS (the source recorded with the job)");
+    if (!leave) C(wait_until([&] { return e.down.load(); }, 5000ms, 10ms), tag + ": E's link dropped");
+    e.node.stop();
+    RawPeer e2("127.0.0.2");
+    const u64 ref0 = B->links.net().refused_banned();
+    (void)e2.dial(*B, port);
+    C(wait_until([&] { return B->links.net().refused_banned() == ref0 + 1 && e2.down.load(); }, 5000ms, 10ms) &&
+              B->r().ready_peers().empty(),
+      tag + ": E redials from 127.0.0.2: refused at accept");
+    e2.node.stop();
+    if (C.fail) B->dump_logs();
+}
+
+// K6-e..k: the sites fed with the source recorded with the job or the stored frame.
+static void k6_sites(Checker& C) {
+    Rig rig;
+    auto B = rig.make("B", Rig::opts(true), /*launch=*/true);
+    std::string why;
+    C(B->start(why), "K6-sites: relay B starts " + why);
+    const u16 port = B->port();
+    const auto& s = B->st();
+    const u64 A2 = key_of("127.0.0.2"), A4 = key_of("127.0.0.4"), A5 = key_of("127.0.0.5");
+    const pb::Hash32 seedX = pk::seq32(0x5e);
+    const auto frame_of = [](u8 tag) { return std::vector<u8>{pb::kOpFcCarrier, pb::kFrameVersion1, 0, 0, 0, 0, tag}; };
+    const auto parked = [](u64 peer, u64 src, std::vector<u8> f) {
+        pb::ParkedFrame pf;
+        pf.peer = peer;
+        pf.src = src;
+        pf.frame = std::move(f);
+        return pf;
+    };
+    // E (127.0.0.2) passes HELLO; B's link id for it
+    RawPeer e("127.0.0.2");
+    const PeerId ep = e.dial(*B, port);
+    C(ep != 0 && wait_until([&] { return B->r().ready_peers().size() == 1; }, 5000ms, 10ms), "K6-sites: E (127.0.0.2) at B");
+    const u64 pE = B->r().ready_peers().empty() ? 0 : B->r().ready_peers().front();
+
+    // (i) parked digests run again: E's carrier whose parent B does not hold is parked by the node with E's address;
+    // E leaves; the digest runs again and parks again with the address recorded with the job
+    const bool c1 = rig.mine(*B, 0, 11).action == pb::NodeAction::Placed;
+    const std::optional<pb::PathbJob> j = rig.job(*B, 4, 77);
+    std::vector<u8> fi;
+    if (c1 && j) {
+        pb::CarrierBodyV3 c;
+        c.own = body_of(*j, 0x1234);
+        c.own.side.tip = pk::seq32(0x55);  // a parent B does not hold: DEFER ParentUnknown
+        fi = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max).value_or(std::vector<u8>{});
+    }
+    const auto parked_src = [&](const pb::Hash32& d) {
+        return B->r().with_node([&](pb::PathbNode& n) { return n.parked_src(d); });
+    };
+    const auto one_digest = [&]() -> std::optional<pb::Hash32> {
+        const std::vector<pb::Hash32> ds = B->r().with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+        if (ds.size() != 1) return std::nullopt;
+        return ds.front();
+    };
+    e.node.send_to(ep, fi);
+    C(!fi.empty() && wait_until([&] { return one_digest().has_value(); }, 5000ms, 10ms) &&
+              parked_src(*one_digest()) == std::optional<u64>(A2),
+      "K6-i: E's frame parked by the node with E's address recorded (the begin_carrier -> park hops)");
+    e.node.stop();
+    C(wait_until([&] { return B->r().ready_peers().empty(); }, 5000ms, 10ms), "K6-sites: E's link gone");
+    if (const std::optional<pb::Hash32> d = one_digest()) {
+        const u64 rr0 = s.parked_reruns.load();
+        B->r().test_rerun_digests({*d});
+        C(wait_until([&] { return s.parked_reruns.load() == rr0 + 1 && parked_src(*d).has_value(); }, 5000ms, 10ms) &&
+                  parked_src(*d) == std::optional<u64>(A2),
+          "K6-i: run again with E's link gone: parked again with E's address (rerun_digests)");
+    } else {
+        C(false, "K6-i: one parked digest");
+    }
+
+    // (e) the placement re-hold; (f) rx_retry; (g) rx_rerun; (h) rx_not_keyed: each with E's gone link id and a
+    // recorded address
+    const std::vector<u8> fe = frame_of('e'), ff = frame_of('f'), fg = frame_of('g'), fh = frame_of('h');
+    B->r().test_rehold_placement(pE, A4, fe, seedX);
+    C(B->r().test_job_src(fe) == std::optional<u64>(A4), "K6-e: the placement re-hold keeps the job's recorded address");
+    B->r().test_effects({parked(pE, A4, ff)}, {}, {}, {});
+    C(B->r().test_job_src(ff) == std::optional<u64>(A4), "K6-f: a released carrier parked again (rx_retry) keeps its recorded address");
+    B->r().test_effects({}, {parked(pE, A4, fg)}, {}, {});
+    C(B->r().test_job_src(fg) == std::optional<u64>(A4), "K6-g: a walked frame run again (rx_rerun) keeps its recorded address");
+    B->r().test_effects({}, {}, {{parked(pE, A4, fh), seedX}}, {});
+    C(B->r().test_job_src(fh) == std::optional<u64>(A4), "K6-h: a frame held by seed (rx_not_keyed) keeps its recorded address");
+
+    // (k) a drained STRIKE and a job verdict's STRIKE: the tokens come from the recorded address
+    {
+        const double t0 = B->r().test_src_tokens(A2);
+        pb::PathbNode::DrainedResult d;
+        d.peer = pE;
+        d.verdict = pb::AdmitVerdict::Strike;
+        d.strike = 1;
+        d.src = A2;
+        B->r().test_effects({}, {}, {}, {d});
+        C(B->r().test_src_tokens(A2) <= t0 - 0.5, "K6-k: a drained STRIKE, E's link gone: one token from E's address");
+        const double t5 = B->r().test_src_tokens(A5);
+        pb::NodeEventResult r;
+        r.admit.verdict = pb::AdmitVerdict::Strike;
+        r.admit.strike = 1;
+        (void)B->r().test_apply_result(pE, r, false, A5);
+        C(B->r().test_src_tokens(A5) <= t5 - 0.5, "K6-k: a job verdict's STRIKE, its link gone: one token from the recorded address");
+    }
+
+    // (j) a drained BAN, E's link gone: E's address banned; a redial refused
+    {
+        const u64 b0 = s.addr_bans.load();
+        pb::PathbNode::DrainedResult d;
+        d.peer = pE;
+        d.verdict = pb::AdmitVerdict::Ban;
+        d.src = A2;
+        B->r().test_effects({}, {}, {}, {d});
+        C(wait_until([&] { return s.addr_bans.load() == b0 + 1; }, 5000ms, 10ms) && B->links.net().is_banned_key(A2),
+          "K6-j: a drained BAN, E's link gone: 127.0.0.2 BANNED BY ADDRESS");
+        RawPeer e2("127.0.0.2");
+        const u64 ref0 = B->links.net().refused_banned();
+        (void)e2.dial(*B, port);
+        C(wait_until([&] { return B->links.net().refused_banned() == ref0 + 1 && e2.down.load(); }, 5000ms, 10ms),
+          "K6-j: E redials from 127.0.0.2: refused at accept");
+        e2.node.stop();
+    }
+
+    // a sender with no address key (127.0.0.1), its link gone: a drained BAN is not applied and no budget entry is
+    // made, with its link id recorded or none (0)
+    {
+        RawPeer l("127.0.0.1");
+        (void)l.dial(*B, port);
+        C(wait_until([&] { return B->r().ready_peers().size() == 1; }, 5000ms, 10ms), "K6-n: L (127.0.0.1) at B");
+        const u64 pL = B->r().ready_peers().empty() ? 0 : B->r().ready_peers().front();
+        l.node.stop();
+        C(wait_until([&] { return B->r().ready_peers().empty(); }, 5000ms, 10ms), "K6-n: L's link gone");
+        const u64 b0 = s.addr_bans.load(), n0 = s.bans.load();
+        for (const u64 src : {pL, u64{0}}) {
+            pb::PathbNode::DrainedResult d;
+            d.peer = pL;
+            d.verdict = pb::AdmitVerdict::Ban;
+            d.src = src;
+            B->r().test_effects({}, {}, {}, {d});
+        }
+        C(s.addr_bans.load() == b0 && s.bans.load() == n0 && !B->r().test_src_known(pL),
+          "K6-n: no address key and the link gone: the drained BAN not applied, no budget entry");
+    }
+
+    // controls, the link up (127.0.0.3): none recorded (0) falls back to the link's address
+    {
+        const u64 A3 = key_of("127.0.0.3");
+        RawPeer g("127.0.0.3");
+        (void)g.dial(*B, port);
+        C(wait_until([&] { return B->r().ready_peers().size() == 1; }, 5000ms, 10ms), "K6-ctl: G (127.0.0.3) at B");
+        const u64 pG = B->r().ready_peers().empty() ? 0 : B->r().ready_peers().front();
+        const std::vector<u8> fc = frame_of('c');
+        B->r().test_effects({}, {}, {{parked(pG, 0, fc), seedX}}, {});
+        C(B->r().test_job_src(fc) == std::optional<u64>(A3), "K6-ctl: link up, none recorded: the job takes the link's address");
+        const u64 b0 = s.addr_bans.load();
+        pb::PathbNode::DrainedResult d;
+        d.peer = pG;
+        d.verdict = pb::AdmitVerdict::Ban;
+        B->r().test_effects({}, {}, {}, {d});
+        C(wait_until([&] { return s.addr_bans.load() == b0 + 1 && g.down.load(); }, 5000ms, 10ms) && B->links.net().is_banned_key(A3),
+          "K6-ctl: link up, a drained BAN: 127.0.0.3 BANNED BY ADDRESS and its link dropped");
+        g.node.stop();
+    }
+    if (C.fail) B->dump_logs();
+}
 
 int main() {
     Checker C;
@@ -297,5 +563,10 @@ int main() {
         good.stop();
         if (C.fail) B->dump_logs();
     }
+
+    // ── K6 relay: a deferred BAN by the source recorded with the job ───────
+    for (const bool carrier : {false, true})
+        for (const bool leave : {false, true}) k6(C, carrier, leave);
+    k6_sites(C);
     return C.done("v37_xmr_relay_addr_ban_kat");
 }

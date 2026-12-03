@@ -399,6 +399,21 @@ public:
         }
     }
 
+    /// The local daemon's slot key ("host:port") while that slot has
+    /// completed a handshake (a daemon of this chain answered); nullopt with
+    /// no local daemon configured, or before (or after) its handshake.
+    std::optional<std::string> live_local_daemon_key() const
+    {
+        if (!m_local_daemon)
+            return std::nullopt;
+        const std::string key = m_local_daemon->to_string();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        if (it != m_peers.end() && it->second && it->second->node_p2p.is_handshake_complete())
+            return key;
+        return std::nullopt;
+    }
+
     int connected_count() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -750,6 +765,10 @@ private:
             if (m_request_mempool) {
                 peer->node_p2p.enable_mempool_request();
             }
+            // The local daemon's txs are taken without a matching request
+            // (its BIP35 answer can outrun the request set).
+            if (m_local_daemon && *m_local_daemon == endpoint)
+                peer->node_p2p.set_takes_unrequested_txs(true);
 
             peer->node_p2p.connect(addr);
 

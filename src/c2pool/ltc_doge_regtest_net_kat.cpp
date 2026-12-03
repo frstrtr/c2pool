@@ -16,6 +16,35 @@ static int g_fail = 0;
 
 int main()
 {
+    // The local daemon (protected peer) only from an explicit configuration:
+    // nothing configured (port -1 unset, 0 disabled) -> none, never a default
+    // 127.0.0.1 dial.
+    CHECK(!local_daemon_target("", -1, "127.0.0.1", 9333).has_value());
+    CHECK(!local_daemon_target("", 0, "127.0.0.1", 9333).has_value());
+    CHECK((local_daemon_target("192.168.86.197", -1, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9333})));
+    CHECK((local_daemon_target("192.168.86.197", 9444, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9444})));
+    CHECK((local_daemon_target("", 9444, "10.0.0.1", 9333)
+           == std::make_pair(std::string("10.0.0.1"), uint16_t{9444})));
+
+    // DOGE (a merged chain) the same: no --doge-p2p-*, --merged-coind-p2p-*
+    // or spec P2P port -> none, never the RPC host at 22556.
+    using P = std::pair<std::string, uint16_t>;
+    CHECK(!merged_daemon_target("DOGE", "", 0, "", -1, "127.0.0.1", 22556).has_value());
+    CHECK(!merged_daemon_target("DOGE", "", 0, "", -1, "", 22556).has_value());
+    CHECK((merged_daemon_target("DOGE", "192.168.86.24", 0, "", -1, "127.0.0.1", 22556)
+           == P("192.168.86.24", 22556)));
+    CHECK((merged_daemon_target("DOGE", "", 22557, "", -1, "10.0.0.2", 22556)
+           == P("10.0.0.2", 22557)));
+    CHECK((merged_daemon_target("DOGE", "", 0, "192.168.86.25", -1, "127.0.0.1", 22556)
+           == P("192.168.86.25", 22556)));
+    CHECK((merged_daemon_target("DOGE", "", 0, "", 22558, "10.0.0.3", 22556)
+           == P("10.0.0.3", 22558)));
+    CHECK((merged_daemon_target("DOGE", "192.168.86.24", 22559, "192.168.86.25", 22558, "127.0.0.1", 22556)
+           == P("192.168.86.24", 22559)));   // the DOGE flags first
+    CHECK(!merged_daemon_target("NMC", "192.168.86.24", 22559, "", -1, "127.0.0.1", 8334).has_value());
+
     // Pre-existing rows: byte-identical to the old main_ltc.cpp lambdas.
     CHECK(p2p_magic_hex("LTC",  false, false, false) == "fbc0b6db");
     CHECK(p2p_magic_hex("ltc",  true,  false, false) == "fdd2c8f1");

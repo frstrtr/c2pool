@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -39,6 +40,7 @@ namespace coin {
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
+    uint256  wtxid;             // SHA256d(with-witness): this stored copy's bytes
     uint32_t base_size{0};      // legacy serialized bytes (no witness)
     uint32_t witness_size{0};   // extra bytes for witness data
     uint32_t weight{0};         // base_size*4 + witness_size  (BIP 141)
@@ -97,6 +99,27 @@ public:
     /// Call after each block connection.
     void set_tip_height(uint32_t h) { m_tip_height = h; }
     void set_utxo(core::coin::UTXOViewCache* u) { m_utxo.store(u); }
+    /// Told the txid and wtxid of every entry admitted, with the pool lock
+    /// held: it must not call back into the pool. Set before the pool is in
+    /// use.
+    void set_on_added(std::function<void(const uint256& txid, const uint256& wtxid)> f)
+    { m_on_added = std::move(f); }
+
+    /// Told the txid and wtxid of every entry that leaves the pool
+    /// (confirmed, conflicted, evicted, expired, cleared), with the pool lock
+    /// held: it must not call back into the pool. Set before the pool is in
+    /// use.
+    void set_on_removed(std::function<void(const uint256& txid, const uint256& wtxid)> f)
+    { m_on_removed = std::move(f); }
+
+    /// The wtxid of the copy stored under `txid`, if any.
+    std::optional<uint256> wtxid_of(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pool.find(txid);
+        if (it == m_pool.end()) return std::nullopt;
+        return it->second.wtxid;
+    }
 
     // GAP2 — read access to the live UTXO view so the work source can build the
     // template-time input_confirmed predicate over the SAME view the pricer used
@@ -180,6 +203,7 @@ public:
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
+        entry.wtxid = Hash(pack(TX_WITH_WITNESS(tx)).get_span());
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
         entry.time_added  = std::time(nullptr);
 
@@ -198,6 +222,8 @@ public:
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
         m_total_bytes += stored.base_size;
+        if (m_on_added)
+            m_on_added(txid, stored.wtxid);
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
@@ -337,6 +363,9 @@ public:
     /// Clear the entire mempool.
     void clear() {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_on_removed)
+            for (const auto& [txid, entry] : m_pool)
+                m_on_removed(txid, entry.wtxid);
         m_pool.clear();
         m_time_index.clear();
         m_feerate_index.clear();
@@ -378,90 +407,6 @@ public:
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return std::nullopt;
         return it->second;
-    }
-
-    /// Return up to max_weight BIP141 weight units worth of transactions,
-    /// in FIFO order (oldest first — fair ordering without feerate data).
-    /// Legacy method for backward compatibility.
-    std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        std::vector<MutableTransaction> result;
-        uint32_t total_weight = 0;
-
-        // Iterate by arrival time (oldest first)
-        for (auto& [ts, txid] : m_time_index) {
-            auto it = m_pool.find(txid);
-            if (it == m_pool.end()) continue;
-
-            const auto& entry = it->second;
-            if (total_weight + entry.weight > max_weight) continue;
-
-            total_weight += entry.weight;
-            result.push_back(entry.tx);
-        }
-        return result;
-    }
-
-    /// Result struct for fee-aware transaction selection.
-    struct SelectedTx {
-        MutableTransaction tx;
-        uint64_t fee{0};
-        bool     fee_known{false};
-    };
-
-    /// Return transactions sorted by feerate (highest first), up to max_weight.
-    /// Transactions with known fees are prioritized; unknown-fee txs fill remaining space.
-    /// Returns total_fees across all selected transactions (known fees only).
-    std::pair<std::vector<SelectedTx>, uint64_t>
-    get_sorted_txs_with_fees(uint32_t max_weight) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        std::vector<SelectedTx> result;
-        uint64_t total_fees = 0;
-        uint32_t total_weight = 0;
-        std::set<uint256> selected;
-
-        // Pass 1: highest feerate first (known-fee txs)
-        auto* utxo = m_utxo.load();
-        for (auto it = m_feerate_index.begin(); it != m_feerate_index.end(); ++it) {
-            auto pit = m_pool.find(it->second);
-            if (pit == m_pool.end()) continue;
-            const auto& entry = pit->second;
-            if (!entry.fee_known) continue;
-            if (total_weight + entry.weight > max_weight) continue;
-
-            // Guard: verify inputs still exist in UTXO (or parent mempool tx).
-            // Catches stale txs in the window between tip-change and full_block arrival.
-            if (utxo) {
-                bool inputs_ok = true;
-                for (const auto& vin : entry.tx.vin) {
-                    core::coin::Outpoint op(vin.prevout.hash, vin.prevout.index);
-                    core::coin::Coin coin;
-                    if (!utxo->get_coin(op, coin)) {
-                        // Check if parent is in mempool (CPFP chain)
-                        if (!m_pool.count(vin.prevout.hash) ||
-                            vin.prevout.index >= m_pool.at(vin.prevout.hash).tx.vout.size()) {
-                            inputs_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (!inputs_ok) continue;  // skip stale tx
-            }
-
-            total_weight += entry.weight;
-            total_fees += entry.fee;
-            result.push_back({entry.tx, entry.fee, true});
-            selected.insert(entry.txid);
-        }
-
-        // Unknown-fee txs excluded from template — they'll be included
-        // after fee revalidation once UTXO processes their input blocks.
-        // Including them with fee=0 would cause coinbasevalue mismatch
-        // vs p2pool (which gets accurate fees from daemon GBT).
-
-        return {std::move(result), total_fees};
     }
 
     /// Re-attempt fee computation for all transactions with fee_known=false.
@@ -920,7 +865,10 @@ private:
             }
         }
 
+        const uint256 removed_wtxid = it->second.wtxid;
         m_pool.erase(it);
+        if (m_on_removed)
+            m_on_removed(txid, removed_wtxid);
         m_epoch.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -939,7 +887,6 @@ private:
 
     /// Feerate index: feerate (sat/vbyte, descending) → txid.
     /// Only contains entries with fee_known=true.
-    /// Used by get_sorted_txs_with_fees() for optimal block template building.
     std::multimap<double, uint256, std::greater<double>> m_feerate_index;
 
     /// Conflict detection: (prev_txid, prev_n) → spending mempool txid.
@@ -957,6 +904,8 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     uint32_t m_tip_height{0};           // current chain tip (for maturity checks)
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
+    std::function<void(const uint256&, const uint256&)> m_on_removed;   // see set_on_removed
+    std::function<void(const uint256&, const uint256&)> m_on_added;     // see set_on_added
 };
 
 } // namespace coin

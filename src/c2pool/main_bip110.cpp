@@ -31,6 +31,8 @@
 #include <impl/bip110/coin/coin_peer_pool.hpp>     // bip110::coin::CoinPeerPool -- the pool of fork peers (shared with c2pool-btc)
 #include <impl/bip110/coin/coin_peer_pool_p2p.hpp> // bip110::coin::make_pool_peer -- one pooled fork-peer connection
 #include <impl/bip110/coin/block_body_check.hpp>   // bip110::coin::block_body_matches_header -- pooled bodies vs their header + BIP-110 block rules
+#include <core/coin/tx_announce_quorum.hpp>        // which relayed txs a template may carry
+#include <impl/bip110/coin/witness_alternates.hpp> // another witness for a stored txid
 #include <impl/bip110/coin/broadcaster.hpp>        // M3 PR-C2 NODE_BLAKE2B fan-out pool
 #include <impl/bip110/coin/broadcaster_full.hpp>   // M3 PR-C2 found-block keystone
 #include <impl/bip110/coin/inbound_listener.hpp>   // coin-p2p INBOUND accept path (:8333)
@@ -288,6 +290,21 @@ int run_embedded(bool coin_p2p_discover,
     MiniConfig config;
     config.coin()->m_p2p.prefix = { std::byte{0xf9}, std::byte{0xbe}, std::byte{0xb4}, std::byte{0xd9} };
 
+    // Template eligibility: a relayed transaction may go into a template once
+    // peers in at least two network groups (IPv4 /16, IPv6 /32) announced or
+    // sent the copy the mempool holds, by its wtxid (the witness included).
+    // The coin peer pool reports each MSG_WTX announcement of a pooled peer
+    // that negotiated wtxidrelay and each transaction a pooled peer delivers
+    // asked of it, with the slot's key, from a peer that advertises
+    // NODE_WITNESS (on_tx_announced, on_tx_from); a peer that is not routable
+    // counts as one group with every other such peer (relay_quorum_key). The
+    // quorum knows which ids the mempool holds, and an entry leaving it is
+    // forgotten. Declared before the coin peer pool.
+    core::coin::TxAnnounceQuorum tx_quorum;
+    // A copy of a stored txid with another witness: swapped in once its wtxid
+    // is eligible and the stored copy's is not (the mempool loop below).
+    bip110::coin::WitnessAlternates tx_alternates;
+
     bip110::coin::Node<MiniConfig> coin_node(&ioc, &config);
 
     // The NODE_BLAKE2B peer manager (--coin-p2p-discover; built below). Declared
@@ -321,6 +338,12 @@ int run_embedded(bool coin_p2p_discover,
         LOG_WARNING << "[EMB-BIP110] UTXOViewDB open failed — running without UTXO persistence";
     core::coin::UTXOViewCache utxo_cache(&utxo_db);
     bip110::coin::Mempool mempool{bip110::coin::BIP110_LIMITS};
+    mempool.set_on_added([&tx_quorum](const uint256& /*txid*/, const uint256& wtxid) {
+        tx_quorum.set_pooled(wtxid, true);
+    });
+    mempool.set_on_removed([&tx_quorum](const uint256& /*txid*/, const uint256& wtxid) {
+        tx_quorum.forget(wtxid);
+    });
     mempool.set_utxo(&utxo_cache);
     mempool.set_tip_height(header_chain.height());
     // BIP-110 keeps txid over the NON-witness serialization (segwit-invariant).
@@ -427,6 +450,7 @@ int run_embedded(bool coin_p2p_discover,
                 && header_chain.height() >= header_chain.params().blake2b_height
                 && utxo_follower && utxo_follower->fresh();
         });
+    work_source->set_tx_eligibility([&tx_quorum](const uint256& wtxid) { return tx_quorum.eligible(wtxid); });
     LOG_INFO << "[EMB-BIP110] mempool tx-serving "
              << (serve_mempool_txs ? "ENABLED" : "DISABLED (coinbase-only)")
              << " — daemonless ingest+price+select+xcheck";
@@ -1222,9 +1246,11 @@ int run_embedded(bool coin_p2p_discover,
     // its output values to the tier-3 priced-parent side table (self-authenticating
     // — a fetched parent that a child spends is priced from THESE bytes).
     coin_node.new_tx.subscribe(
-        [&mempool, &utxo_cache](const bip110::coin::Transaction& tx) {
+        [&mempool, &utxo_cache, &tx_alternates](const bip110::coin::Transaction& tx) {
             bip110::coin::MutableTransaction mtx(tx);
             mempool.add_parent_priced(mtx);         // T3: record output values
+            if (tx_alternates.offer(mempool, mtx))  // the txid is held with another witness
+                return;
             (void)mempool.add_tx(mtx, &utxo_cache);  // T1/T2: admit + price
         });
 
@@ -1406,6 +1432,8 @@ int run_embedded(bool coin_p2p_discover,
     // c2pool-btc checks plus the v2 committed transaction count and the RDTS
     // weight cap (block_body_check.hpp).
     auto explicit_list = std::make_shared<std::vector<NetService>>(explicit_peers);
+    // The pool's exempt peers: one per --peer entry (Core addnode).
+    auto exempt_list = std::make_shared<std::vector<NetService>>(bip110::coin::exempt_peers(explicit_peers));
     std::shared_ptr<std::function<void()>> keepalive;   // the pool driver
     std::shared_ptr<std::function<void(NetService, int)>> resolve_keepalive;   // host-name --peer
     if (!explicit_peers.empty() || coin_peer_mgr) {
@@ -1417,11 +1445,11 @@ int run_embedded(bool coin_p2p_discover,
         // doubling, at most 30 min).
         auto resolve_peer = std::make_shared<std::function<void(NetService, int)>>();
         std::weak_ptr<std::function<void(NetService, int)>> weak_resolve = resolve_peer;
-        *resolve_peer = [&ioc, explicit_list, weak_resolve](NetService ns, int failures) {
+        *resolve_peer = [&ioc, explicit_list, exempt_list, weak_resolve](NetService ns, int failures) {
             auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(ioc);
             resolver->async_resolve(
                 ns.address(), std::to_string(ns.port()),
-                [&ioc, resolver, explicit_list, weak_resolve, ns, failures](
+                [&ioc, resolver, explicit_list, exempt_list, weak_resolve, ns, failures](
                     const boost::system::error_code& ec,
                     boost::asio::ip::tcp::resolver::results_type results) {
                     if (ec) {
@@ -1440,7 +1468,7 @@ int run_embedded(bool coin_p2p_discover,
                     std::vector<NetService> addrs;
                     for (const auto& r : results)
                         addrs.emplace_back(r.endpoint().address().to_string(), r.endpoint().port());
-                    const size_t n = bip110::coin::add_resolved_peers(*explicit_list, ns, addrs);
+                    const size_t n = bip110::coin::add_resolved_peers(*explicit_list, ns, addrs, exempt_list.get());
                     LOG_INFO << "[EMB-BIP110] explicit fork peer " << ns.to_string()
                              << " resolved: " << n << " address(es) added";
                 });
@@ -1484,6 +1512,14 @@ int run_embedded(bool coin_p2p_discover,
                         peer.enable_mempool_request();   // BIP35 pull (skipped if peer !NODE_BLOOM)
                 });
         };
+        // Outbound diversity: one slot per network group (core::netgroup),
+        // one explicit fork peer per --peer entry exempt. The NODE_BLAKE2B
+        // fork network is small, so a second peer may take a held group when
+        // no new group is left and slots are short (at most 2 per group).
+        ph.is_explicit = [exempt_list](const PeerEndpoint& ep) {
+            return bip110::coin::is_exempt_peer(*exempt_list, ep);
+        };
+        ph.allow_same_group_when_short = true;
         ph.candidates = [explicit_list, mgr, &coin_broadcaster]
                         (const std::set<std::string>& exclude) {
             return bip110::coin::pool_candidates(
@@ -1491,7 +1527,7 @@ int run_embedded(bool coin_p2p_discover,
                 coin_broadcaster ? coin_broadcaster->slot_keys() : std::vector<std::string>{},
                 mgr ? std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)>(
                           [mgr](const std::set<std::string>& taken) {
-                              return mgr->get_peers_to_connect(taken);
+                              return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);
                           })
                     : nullptr);
         };
@@ -1531,6 +1567,12 @@ int run_embedded(bool coin_p2p_discover,
         };
         ph.on_block_announced = [&coin_node](const uint256& h) { coin_node.new_block.happened(h); };
         ph.on_tx = [&coin_node](const bip110::coin::Transaction& tx) { coin_node.new_tx.happened(tx); };
+        ph.on_tx_announced = [&tx_quorum](const uint256& wtxid, const std::string& key) {
+            tx_quorum.note(wtxid, btc::coin::relay_quorum_key(key, std::nullopt));
+        };
+        ph.on_tx_from = [&tx_quorum](const std::string& key, const bip110::coin::Transaction& tx) {
+            tx_quorum.note(bip110::coin::Bip110PoolCoin::wtxid(tx), btc::coin::relay_quorum_key(key, std::nullopt));
+        };
         // A pooled block body goes on only if it was asked for, its header is in
         // the chain and it matches that header and the BIP-110 block rules
         // (rdts_cap_for, above).
@@ -2948,12 +2990,17 @@ int run_embedded(bool coin_p2p_discover,
         auto last_epoch = std::make_shared<uint64_t>(mempool.epoch());
         auto mp_loop = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_mp = mp_loop;
-        *mp_loop = [mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch]() {
+        *mp_loop = [mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch,
+                    &tx_alternates, &tx_quorum, &utxo_cache]() {
             mp_timer->expires_after(std::chrono::seconds(5));
-            mp_timer->async_wait([mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch]
+            mp_timer->async_wait([mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch,
+                                  &tx_alternates, &tx_quorum, &utxo_cache]
                                  (const boost::system::error_code& ec) {
                 if (ec) return;
                 parent_resolver->pump();
+                // The eligible copy of a txid replaces an ineligible stored one.
+                tx_alternates.resolve(mempool, &utxo_cache,
+                                      [&tx_quorum](const uint256& w) { return tx_quorum.eligible(w); });
                 uint64_t e = mempool.epoch();
                 if (e != *last_epoch) { *last_epoch = e; work_source->bump_work_generation(); }
                 if (auto self = weak_mp.lock()) (*self)();

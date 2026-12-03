@@ -424,7 +424,7 @@ struct Rig {
     // A job of node n for payee k on its best tip (none: no template).
     std::optional<pb::PathbJob> job(RNode& n, std::size_t payee, std::uint32_t extra_nonce = 0) {
         return n.r().with_node([&](pb::PathbNode& pn) -> std::optional<pb::PathbJob> {
-            const pb::PathbTemplate t = pn.make_template(h.now);
+            const pb::PathbTemplate t = pk::listed(pn, pn.make_template(h.now));
             if (t.status != pb::TemplateStatus::Ok) return std::nullopt;
             return pn.make_job(t, h.session(payee, extra_nonce));
         });
