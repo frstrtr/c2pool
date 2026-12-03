@@ -24,7 +24,7 @@
 //        attempts
 //   4    apply_lane_gate (the ops' apply_gate); the preview against its
 //        return: a mismatch on a pass that dropped its template is counted
-//        apart (a2_drop_mismatch), any other is counted as a gate mismatch
+//        apart (drop_mismatch), any other is counted as a gate mismatch
 // The --mine job push and the hits found after the drain (step 5) follow the
 // pass in the caller. One build per pass at most; none on a pass that clears,
 // drops or is neither an attempt nor a check.
@@ -60,9 +60,11 @@ namespace c2pool::xmr::pathb {
 // Kept across passes.
 struct ServePassState {
     bool redo = false;                       // the last pass dropped the template it made
-    PassTemplate last = PassTemplate::None;  // the outcome of the last pass whose make_template ran
+    PassTemplate last = PassTemplate::None;  // the outcome of the last pass whose make_template ran (sticky); nothing
+                                             // reads it (the drain's gate reads this pass's outcome); kept for mutation
+                                             // tests
     std::uint64_t gate_mismatch = 0;         // preview != gate on a pass that dropped no template
-    std::uint64_t a2_drop_mismatch = 0;      // preview != gate on a pass that dropped its template
+    std::uint64_t drop_mismatch = 0;         // preview != gate on a pass that dropped its template
     std::uint64_t drops = 0;                 // templates dropped (their tip not the best tip at the tick)
     std::uint64_t voids = 0;                 // lists voided at the tick (drops included)
     std::uint64_t reissues = 0;              // held templates re-issued
@@ -176,7 +178,7 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
     if (out.gate_closed != out.preview_closed) {
         out.mismatch = true;
         if (out.action == TickAction::VoidDrop)
-            ++st.a2_drop_mismatch;
+            ++st.drop_mismatch;
         else
             ++st.gate_mismatch;
     }

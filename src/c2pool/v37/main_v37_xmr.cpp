@@ -1846,12 +1846,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("carried list void: the held template's tip is not the best tip (voids=%llu)\n",
                         static_cast<unsigned long long>(serve_state.voids));
         if (pass.mismatch)
-            std::printf("%slane gate: preview=%s gate=%s%s (preview-mismatch=%llu a2-drop=%llu)\n",
+            std::printf("%slane gate: preview=%s gate=%s%s (preview-mismatch=%llu drop=%llu)\n",
                         pass.action == pb::TickAction::VoidDrop ? "" : "ALARM: ", pass.preview_closed ? "closed" : "open",
                         gate_closed ? "closed" : "open",
                         pass.action == pb::TickAction::VoidDrop ? " on a pass that dropped its template" : "",
                         static_cast<unsigned long long>(serve_state.gate_mismatch),
-                        static_cast<unsigned long long>(serve_state.a2_drop_mismatch));
+                        static_cast<unsigned long long>(serve_state.drop_mismatch));
 
         {  // a store not caught up building templates while a peer's HELLO tip is not held and no verified header wins
             const bool uc = relay->with_node([](pb::PathbNode& n) { return n.unverified_claims(); });
@@ -2014,7 +2014,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  stratum: conns=%llu active=%llu logins=%llu parked=%llu shares=%llu rejected=%llu "
                         "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu) "
                         "demoted=%llu (live %llu, dead %llu, sealed %llu, evicted %llu, watched %zu) jobs=%llu "
-                        "min-diff=%llu gate=%s preview-mismatch=%llu a2-drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
+                        "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
                         static_cast<unsigned long long>(ls.connections), static_cast<unsigned long long>(ls.active),
                         static_cast<unsigned long long>(ls.logins), static_cast<unsigned long long>(ls.parked_logins),
                         static_cast<unsigned long long>(ls.accepted_shares), static_cast<unsigned long long>(ls.rejected_submits),
@@ -2027,7 +2027,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(jobs.issued_count()),
                         static_cast<unsigned long long>(listener.min_difficulty_effective()), gate_closed ? "closed" : "open",
                         static_cast<unsigned long long>(serve_state.gate_mismatch),
-                        static_cast<unsigned long long>(serve_state.a2_drop_mismatch),
+                        static_cast<unsigned long long>(serve_state.drop_mismatch),
                         static_cast<unsigned long long>(nv.carried_seq), static_cast<unsigned long long>(serve_state.reissues),
                         static_cast<unsigned long long>(serve_state.drops));
 #if defined(V37_XMR_O2_WITH_RANDOMX)

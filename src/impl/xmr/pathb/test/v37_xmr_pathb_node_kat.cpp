@@ -331,10 +331,14 @@
 //   tickguard    the tick off the best tip voids the list at each site; a
 //                made template is dropped and the next pass attempts; the
 //                drop pass's preview/gate difference counted apart;
-//   mineevict    a hit on a job of the template a pass evicts is judged;
+//   mineevict    a share and a Monero block on a job of the template a pass
+//                evicts are judged; the Monero block is submitted;
 //   listpins     the tip in the compare, a new seq for a returning list,
 //                h_c not compared (a lower h_c voids), the void off best;
 //   listadopt    an adoption voids the current list;
+//   demotedseal  a demoted own receipt's watch ends sealed (its origin bin
+//                sealed at the best tip while it was pending), evicted (P-09)
+//                or placed dead, each counted once;
 //   ctxgate      frames parked on a Monero input run again per (cause, id)
 //                only when that input is held: no storm on a P_r held
 //                without its weights, no context asked for it; the seed;
@@ -19031,9 +19035,9 @@ void minegate() {
     check(pd.preview_closed && pd.gate_closed && !pd.mismatch && rig.dropped == s.dropped + 1 && rig.net_submitted == s.net,
           "minegate: a pass whose template step clears on a resume: fresh false, the queued Monero block dropped (" +
                   std::to_string(rig.dropped - s.dropped) + "); preview == gate (held)");
-    check(rig.st.gate_mismatch == 0 && rig.st.a2_drop_mismatch == 0,
+    check(rig.st.gate_mismatch == 0 && rig.st.drop_mismatch == 0,
           "minegate: preview == gate on every pass above (gate mismatches " + std::to_string(rig.st.gate_mismatch) +
-                  ", a2 " + std::to_string(rig.st.a2_drop_mismatch) + ")");
+                  ", drop " + std::to_string(rig.st.drop_mismatch) + ")");
     // no template step this pass; the listener gate closed, the lane open, the held template on the best tip
     const pb::ServePassOut po = rig.pass(in_attempt(false));
     tid = rig.mine_job();
@@ -19053,9 +19057,9 @@ void minegate() {
     const pb::ServePassOut pm = rig.pass(in_none(true));
     rig.gate_fresh.reset();
     check(po2.action == pb::TickAction::SetTemplate && pm.mismatch && !pm.preview_closed && pm.gate_closed &&
-                  rig.st.gate_mismatch == 1 && rig.st.a2_drop_mismatch == 0,
+                  rig.st.gate_mismatch == 1 && rig.st.drop_mismatch == 0,
           "minegate: the gate held where the preview is open on a pass that dropped nothing: a gate mismatch (" +
-                  std::to_string(rig.st.gate_mismatch) + "), not a2 (" + std::to_string(rig.st.a2_drop_mismatch) + ")");
+                  std::to_string(rig.st.gate_mismatch) + "), not drop (" + std::to_string(rig.st.drop_mismatch) + ")");
 }
 
 // minelate: a hit found after the drain is judged after the tick: T1 (the miner's job J1); a receipt admitted; a check
@@ -19091,7 +19095,7 @@ void minelate() {
 // tickguard: the tick's guard at each site. The made template (Ok): a drained Placed hit moves the best tip after the
 // view: the list voided (seq + 1), the template dropped (the id unchanged, no notify, no build), and the next pass
 // attempts with nothing else moved. The same on a resume with no template held (after HOLD): the queued Monero block
-// SUBMITTED, the preview open and the gate held: counted once as a2_drop_mismatch, not as a gate mismatch. The held
+// SUBMITTED, the preview open and the gate held: counted once as drop_mismatch, not as a gate mismatch. The held
 // template on a NoTemplate pass and on a check: another node's carrier moves the best tip between the drain and the
 // tick: the list voided (seq + 1), no build, no re-issue. A pass whose best tip moved before it: the made template on
 // the new tip is set (a new id) while the held one is on the old tip.
@@ -19130,7 +19134,7 @@ void tickguard() {
     const std::uint32_t tid3 = rig.mine_job();
     check(p3n.due == pb::ServeDue::Attempt && p3n.action == pb::TickAction::SetTemplate && tid3 == p3n.tid,
           "tickguard: the next pass with nothing else moved attempts (the redo) and sets a template");
-    // a resume with no template held: the Monero block submitted, the a2 mismatch counted
+    // a resume with no template held: the Monero block submitted, the drop mismatch counted
     rig.hold = true;
     rig.script = pb::TemplateStatus::Hold;
     (void)rig.pass(in_attempt(true));
@@ -19138,15 +19142,15 @@ void tickguard() {
     const std::vector<std::uint8_t> fb = b_carrier(4100);
     const std::uint32_t tid_net = rig.js.network_job(tid3, kRigMine) ? tid3 : 0;
     rig.queue.push_back(RigHit{tid_net, 4011, true, false});
-    const std::uint64_t net0 = rig.net_submitted, a2_0 = rig.st.a2_drop_mismatch, gm0 = rig.st.gate_mismatch;
+    const std::uint64_t net0 = rig.net_submitted, dm0 = rig.st.drop_mismatch, gm0 = rig.st.gate_mismatch;
     rig.on_drain = [&] { (void)n.on_carrier(b, fb); };
     const pb::ServePassOut p4 = rig.pass(in_attempt(true));
     rig.on_drain = nullptr;
     check(tid_net != 0 && p4.action == pb::TickAction::VoidDrop && !p4.preview_closed && p4.gate_closed &&
-                  rig.net_submitted == net0 + 1 && rig.st.a2_drop_mismatch == a2_0 + 1 && rig.st.gate_mismatch == gm0,
+                  rig.net_submitted == net0 + 1 && rig.st.drop_mismatch == dm0 + 1 && rig.st.gate_mismatch == gm0,
           "tickguard: a resume whose made template is dropped (no template held): the queued Monero block SUBMITTED (" +
-                  std::to_string(rig.net_submitted - net0) + "), preview open, gate held: a2_drop_mismatch " +
-                  std::to_string(rig.st.a2_drop_mismatch - a2_0) + " (1), gate mismatch " +
+                  std::to_string(rig.net_submitted - net0) + "), preview open, gate held: drop_mismatch " +
+                  std::to_string(rig.st.drop_mismatch - dm0) + " (1), gate mismatch " +
                   std::to_string(rig.st.gate_mismatch - gm0) + " (0)");
     // the held template on a NoTemplate pass
     const pb::ServePassOut p5 = rig.pass(in_none(false));  // the redo: a template on the new best tip
@@ -19190,10 +19194,11 @@ void tickguard() {
                   "on the new tip " + action_name(p9.action) + " with a new id");
 }
 
-// mineevict: a hit on a job of the template this pass's set_template evicts from the ring is judged (the drain runs
+// mineevict: hits on a job of the template this pass's set_template evicts from the ring are judged (the drain runs
 // before the tick and the set): the miner's job J on T1; a list change (J's seq behind); T2 .. T4 set (the ring of
-// kKeptTemplates full); the hit on J queued; pass 5 (Ok): the hit run as an own share (Pending), not stale; after the
-// pass T1 is out of the ring (no job of it for own shares or the network).
+// kKeptTemplates full); a share and a Monero block on J queued; pass 5 (Ok): both run as own shares (Pending), none
+// stale; the Monero block SUBMITTED; after the pass T1 is out of the ring (no job of it for own shares or the
+// network).
 void mineevict() {
     const KatNet net;
     Harness h(net);
@@ -19210,12 +19215,20 @@ void mineevict() {
     for (std::size_t k = 1; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)rig.pass(in_attempt(true));
     const bool ring_full = rig.js.template_id() == t1 + pb::PathbJobSource::kKeptTemplates - 1 && rig.js.issued(t1, kRigMine);
     rig.queue.push_back(RigHit{t1, 5001});
-    const std::uint64_t own0 = rig.own_calls, stale0 = rig.stale;
+    rig.queue.push_back(RigHit{t1, 5002, true, false});
+    const std::uint64_t own0 = rig.own_calls, stale0 = rig.stale, net0 = rig.net_submitted, nst0 = rig.net_stale;
+    const std::size_t res0 = rig.results.size();
     const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const bool both_pending = rig.results.size() == res0 + 2 && rig.results[res0].action == pb::NodeAction::Pending &&
+                              rig.results[res0 + 1].action == pb::NodeAction::Pending;
     check(p1.action == pb::TickAction::SetTemplate && t1 != 0 && r.action == pb::NodeAction::Pending && ring_full &&
-                  p5.action == pb::TickAction::SetTemplate && rig.own_calls == own0 + 1 && rig.stale == stale0 &&
-                  !rig.results.empty() && rig.results.back().action == pb::NodeAction::Pending,
-          "mineevict: a hit on a job of the template this pass evicts: run as an own share (Pending), not stale");
+                  p5.action == pb::TickAction::SetTemplate && rig.own_calls == own0 + 2 && rig.stale == stale0 &&
+                  both_pending,
+          "mineevict: a share and a Monero block on a job of the template this pass evicts: both run as own shares "
+          "(Pending), none stale");
+    check(rig.net_submitted == net0 + 1 && rig.net_stale == nst0,
+          "mineevict: the Monero block on a job of the template this pass evicts: SUBMITTED (" +
+                  std::to_string(rig.net_submitted - net0) + "), not stale (" + std::to_string(rig.net_stale - nst0) + ")");
     check(!rig.js.issued(t1, kRigMine) && !rig.js.network_job(t1, kRigMine),
           "mineevict: after the pass that template is out of the ring");
 }
@@ -19328,6 +19341,140 @@ void listadopt() {
           "listadopt: setup (J ticked a list at its best tip; A's tip offered; the attempt adopts)");
     check(voided && seq1 > seq0, "listadopt: after the adoption no list is current and the seq moved on (" +
                                          std::to_string(seq0) + " -> " + std::to_string(seq1) + ")");
+}
+
+// demotedseal: the watch of a demoted own receipt ends when it leaves the pending set. Sealed: the share of a job
+// whose list was withdrawn, admitted pending and watched; the best chain moves on by another node's carriers (none
+// carries it) until its origin bin seals at the best tip: sealed + 1, live, dead and evicted unchanged, the watch
+// empty, held and counted 0 sealed while the bin is open. Evicted (P-09 of 2): the demoted receipt in the oldest bin,
+// then a receipt in a newer bin: it is evicted, and at the next best-tip change evicted + 1, the watch empty. Dead:
+// another node's carrier at the next position, one Fresh step of Monero height up, does not carry it; the node's next
+// carrier carries it: placed dead (h(r) below that position's record): dead + 1, the watch empty.
+void demotedseal() {
+    const KatNet net;
+    {  // sealed
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const std::uint64_t origin = p1 ? p1->h : 0;
+        const std::uint64_t F = n.config().p.open_bins;
+        if (!(j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending && p1 &&
+              n.demoted_counts().own == d0.own + 1 && n.demoted_watch_size() == 1)) {
+            check(false, "demotedseal: setup (a list change, the earlier job's share Pending, demoted and watched)");
+            return;
+        }
+        bool open_held = true;
+        int moves = 0;
+        for (int i = 0; i < 80; ++i) {
+            const std::optional<std::uint64_t> H = n.best_record();
+            if (H && *H >= origin + F) break;
+            open_held = open_held && n.pending().holds(d1) && n.demoted_watch_size() == 1 &&
+                        n.demoted_counts().sealed == d0.sealed;
+            h.tick_monero(n.config().p.fresh_max);
+            h.mine(b, 1, 800 + static_cast<std::uint32_t>(i));
+            ++moves;
+        }
+        const std::optional<std::uint64_t> H = n.best_record();
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(H && *H >= origin + F && moves > 0 && open_held && !n.pending().holds(d1) && d2.sealed == d0.sealed + 1 &&
+                      d2.live == d0.live && d2.dead == d0.dead && d2.evicted == d0.evicted && n.demoted_watch_size() == 0,
+              "demotedseal: the demoted receipt (origin bin " + std::to_string(origin) + ") held and watched while its bin "
+              "is open; after " + std::to_string(moves) + " carriers of another node (H " + std::to_string(H.value_or(0)) +
+              ") it seals: sealed + " + std::to_string(d2.sealed - d0.sealed) + " (1), live + " +
+              std::to_string(d2.live - d0.live) + ", dead + " + std::to_string(d2.dead - d0.dead) + ", evicted + " +
+              std::to_string(d2.evicted - d0.evicted) + " (0 each), watched " + std::to_string(n.demoted_watch_size()));
+    }
+    {  // evicted
+        Harness h(net);
+        h.pending_cap = 2;
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        h.tick_monero();
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const pb::PendingReceipt* pr = n.pending().get(r.id);
+        const bool setup = j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
+                           p1 && pr && p1->h < pr->h && n.pending().size() == 2 && n.demoted_watch_size() == 1;
+        const GotReceipt r2 = receipt_to(h, b, a, 4, 701, 901);
+        h.q.clear();
+        const bool evicted_now = r2.action == pb::NodeAction::Pending && !n.pending().holds(d1) && n.pending().size() == 2 &&
+                                 n.demoted_watch_size() == 1;
+        h.mine(b, 1, 960);
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(setup && evicted_now && d2.evicted == d0.evicted + 1 && d2.sealed == d0.sealed && d2.live == d0.live &&
+                      d2.dead == d0.dead && n.demoted_watch_size() == 0,
+              "demotedseal: P-09 of 2: the demoted receipt (the oldest bin) evicted by a newer one; at the next best-tip "
+              "change evicted + " + std::to_string(d2.evicted - d0.evicted) + " (1), sealed + " +
+              std::to_string(d2.sealed - d0.sealed) + " (0), watched " + std::to_string(n.demoted_watch_size()));
+    }
+    {  // dead
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const std::uint64_t origin = p1 ? p1->h : 0;
+        const bool setup = j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
+                           p1 && n.demoted_watch_size() == 1;
+        h.tick_monero(n.config().p.fresh_max);
+        h.mine(b, 1, 970);
+        const std::optional<std::uint64_t> Hn = n.best_record();
+        const bool next = n.tree().best().id == h[b].tree().best().id && n.pending().holds(d1) && Hn && *Hn > origin;
+        const pb::PathbTemplate t2 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j2 = n.make_job(t2, h.session(2, 502));
+        const pb::NodeEventResult r2 = j2 ? n.on_own_share(*j2, 502, pb::Hash32{}) : pb::NodeEventResult{};
+        const pb::CarrierBodyV3* c2 = j2 ? n.bodies().get(share_id(*j2, 502)) : nullptr;
+        const bool carried = c2 != nullptr && holds_all(ids_of(c2->carried), {d1});
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(setup && next && carried && r2.action == pb::NodeAction::Placed && !n.pending().holds(d1) &&
+                      d2.dead == d0.dead + 1 && d2.live == d0.live && d2.sealed == d0.sealed && d2.evicted == d0.evicted &&
+                      n.demoted_watch_size() == 0,
+              "demotedseal: the demoted receipt (h(r) " + std::to_string(origin) + ") carried only after another node's "
+              "carrier at the next position (record " + std::to_string(Hn.value_or(0)) + "): placed dead: dead + " +
+              std::to_string(d2.dead - d0.dead) + " (1), live + " + std::to_string(d2.live - d0.live) + " (0), watched " +
+              std::to_string(n.demoted_watch_size()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -22385,6 +22532,7 @@ int main(int argc, char** argv) {
                                 {"mineevict", mineevict, 0},
                                 {"listpins", listpins, 0},
                                 {"listadopt", listadopt, 1},
+                                {"demotedseal", demotedseal, 1},
                                 {"ctxgate", ctxgate, 1},
                                 {"parkidx", parkidx, 0},
                                 {"catchjoin", catchjoin, 0},
