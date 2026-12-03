@@ -4,23 +4,28 @@
 // max_remembered_txs_size as the LTC network's peers run it
 // (p2pool-merged-v36@b91879d p2p.py:40 and :561-562). A peer's remembered set
 // is capped at 25,000,000 bytes, each tx charged its packed size plus 100
-// bytes, and a peer whose set reaches the cap is disconnected. Those peers
-// send their whole template tx set as remember_tx when they connect and keep
-// it remembered at ours.
+// bytes, and a peer whose set reaches the cap is disconnected. A python peer
+// whose current share version at connect is below 34 sends its template tx
+// set as remember_tx when it connects and keeps it remembered at our node
+// (p2p.py:222-223, :263-284).
 //
 //   [1] a standing set of 24,999,999 bytes is kept; one of 25,000,000 bytes
 //       disconnects the peer, and the tx that reaches the cap is not added to
-//       the known txs;
+//       the known txs; a segwit tx is charged its packed size with witness;
 //   [2] a hash-only entry is charged the packed size of the known tx, with
 //       the same boundary;
 //   [3] share txs on top of a standing set that reach the cap disconnect;
 //   [4] send side: remember_cap_prefix keeps one remember_tx strictly under
 //       Peer::MAX_REMEMBER_TX_SEND (2,500,000 bytes), charging a tx several
 //       shares list once;
-//   [5] the sender charges each tx exactly as the receiver does, the prefix
-//       it allows stays under 2,500,000 bytes at the receiver, and one share
-//       more goes over;
-//   [6] send_shares sends only that prefix.
+//   [5] send_shares' plan (remember_send_plan) charges each tx, a segwit tx
+//       included, exactly as the receiver does; the prefix it allows stays
+//       under 2,500,000 bytes at the receiver, and one share more goes over;
+//   [6] send_shares sends only that prefix and takes its needed txs from the
+//       plan;
+//   [7] the plan leaves out the txs the peer announced or remembered at our
+//       node, charges the rest with witness plus 100 bytes, and charges a tx
+//       we do not hold nothing.
 //
 // [1]-[3] run against both handlers (ltc::Legacy, ltc::Actual), each with a
 // real loopback socket peer and a private data dir. Rides share_test.
@@ -44,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -162,6 +168,24 @@ Tx make_tx_with_script(uint32_t seq, std::size_t script_len)
 
 Tx make_tx(uint32_t seq) { return make_tx_with_script(seq, kScript); }
 
+// A segwit tx: one input with a 2-item witness (72 and 33 bytes), which adds
+// 110 bytes with witness (marker, flag, item count, two length-prefixed items).
+Tx make_segwit_tx(uint32_t seq, std::size_t script_len)
+{
+    Tx t = make_tx_with_script(seq, script_len);
+    t.mtx.vin[0].scriptWitness.stack = {std::vector<unsigned char>(72, 0x30),
+                                        std::vector<unsigned char>(33, 0x02)};
+    auto packed = pack(ltc::coin::TX_WITH_WITNESS(t.mtx));
+    t.hash = Hash(packed.get_span());
+    t.charge = static_cast<std::int64_t>(packed.size()) + kOverhead;
+    return t;
+}
+
+std::int64_t packed_without_witness(const Tx& t)
+{
+    return static_cast<std::int64_t>(pack(ltc::coin::TX_NO_WITNESS(t.mtx)).size());
+}
+
 // A tx whose charge (packed size + 100) is exactly `charge`.
 Tx make_tx_charged(uint32_t seq, std::int64_t charge)
 {
@@ -279,6 +303,17 @@ TYPED_TEST(LtcRememberedTxCapHandlers, AStandingSetIsKeptBelowTheCapAndDisconnec
         EXPECT_TRUE(node.closed[0] == p.peer->addr());
         EXPECT_FALSE(node.knows(txs.back().hash)) << "the tx that reaches the cap is not added";
     }
+    {
+        CapProbe<TypeParam> node;
+        SocketPeer p;
+        const Tx sw = make_segwit_tx(50, 1'000);
+        ASSERT_EQ(sw.charge, packed_without_witness(sw) + 110 + kOverhead) << "harness: the witness is packed";
+        node.handle(remember_bodies({sw}), p.peer);
+        EXPECT_TRUE(node.closed.empty());
+        ASSERT_EQ(p.peer->m_remembered_txs_bytes.count(sw.hash), 1u) << "keyed by the hash with witness";
+        EXPECT_EQ(p.peer->m_remembered_txs_bytes.at(sw.hash), sw.charge) << "charged with witness plus 100";
+        EXPECT_EQ(p.peer->m_remembered_txs_size, sw.charge);
+    }
 }
 
 // [2]
@@ -362,27 +397,27 @@ class LtcRememberSendCapRoundTrip : public PrivateDataDirTest {};
 // [5]
 TEST_F(LtcRememberSendCapRoundTrip, ThePrefixStaysUnderTheSendCapAtTheReceiverAndOneShareMoreDoesNot)
 {
-    // 8 shares of 2 txs each, ~300 kB per tx, ~4.8 MB in all.
+    // 8 shares of 2 txs each, ~300 kB per tx, ~4.8 MB in all; the first tx
+    // of every share is segwit.
     std::vector<Tx> txs;
     for (uint32_t i = 0; i < 16; ++i)
-        txs.push_back(make_tx_with_script(600 + i, 300'000));
-    std::map<uint256, const Tx*> by_hash;
+        txs.push_back(i % 2 == 0 ? make_segwit_tx(600 + i, 300'000) : make_tx_with_script(600 + i, 300'000));
+    std::map<uint256, ltc::coin::Transaction> known;   // send_shares' m_known_txs
     for (const auto& t : txs)
-        by_hash[t.hash] = &t;
+        known.emplace(t.hash, ltc::coin::Transaction(t.mtx));
     std::vector<std::vector<uint256>> refs(8);
     for (std::size_t s = 0; s < refs.size(); ++s)
         refs[s] = {txs[2 * s].hash, txs[2 * s + 1].hash};
 
-    // send_shares' charge: packed size with witness of the held tx, plus 100.
-    const auto charge = [&](const uint256& h) -> std::int64_t {
-        ltc::coin::Transaction held(by_hash.at(h)->mtx);
-        return ltc::Peer::remembered_tx_charge(
-            static_cast<std::int64_t>(pack(ltc::coin::TX_WITH_WITNESS(held)).size()));
-    };
-    const std::size_t fits = ltc::remember_cap_prefix(
-        refs, ltc::Peer::MAX_REMEMBER_TX_SEND, [](const uint256&) { return true; }, charge);
+    const ltc::Peer fresh{};   // holds none of the txs
+    const auto plan = ltc::remember_send_plan(fresh, known, refs);
+    const std::size_t fits = plan.fits;
     ASSERT_GT(fits, 0u);
     ASSERT_LT(fits, refs.size()) << "harness: the whole batch does not fit";
+    EXPECT_EQ(plan.needed.size(), 2 * fits) << "the txs of the prefix, and only those";
+    for (std::size_t i = 0; i < txs.size(); ++i)
+        EXPECT_EQ(plan.needed.count(txs[i].hash), i < 2 * fits ? 1u : 0u) << "tx " << i;
+    const auto charge = [&](const uint256& h) { return ltc::remember_send_charge(known, h); };
     const auto first_shares = [&](std::size_t n) {
         return std::vector<Tx>(txs.begin(), txs.begin() + static_cast<std::ptrdiff_t>(2 * n));
     };
@@ -432,17 +467,57 @@ TEST(LtcRememberSendCap, SendSharesSendsOnlyThePrefixThatFits)
     const std::string body = cpp.substr(from, to - from);
 
     const auto gate   = body.find("core::retain_backable_shares(");
-    const auto cap    = body.find("ltc::remember_cap_prefix(\n            per_share_refs, ltc::Peer::MAX_REMEMBER_TX_SEND,");
-    const auto trim   = body.find("shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());");
-    const auto needed = body.find("std::set<uint256> needed_txs;");
+    const auto cap    = body.find("const auto plan = ltc::remember_send_plan(*peer, m_known_txs, per_share_refs);");
+    const auto trim   = body.find("shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(plan.fits), shares.end());");
+    const auto needed = body.find("const std::set<uint256>& needed_txs = plan.needed;");
     const auto rtx    = body.find("message_remember_tx::make_raw(");
     ASSERT_NE(gate, std::string::npos);
-    ASSERT_NE(cap, std::string::npos) << "the prefix is taken against MAX_REMEMBER_TX_SEND";
+    ASSERT_NE(cap, std::string::npos) << "the prefix and the needed txs come from remember_send_plan";
     ASSERT_NE(trim, std::string::npos) << "shares past the prefix are dropped from this send";
-    ASSERT_NE(needed, std::string::npos);
+    ASSERT_NE(needed, std::string::npos) << "the txs to remember are the plan's";
+    EXPECT_EQ(body.find("m_remembered_txs.count("), std::string::npos) << "no needed rule of its own";
+    EXPECT_EQ(body.find("remembered_tx_charge("), std::string::npos) << "no charge of its own";
     ASSERT_NE(rtx, std::string::npos);
     EXPECT_LT(gate, cap);
     EXPECT_LT(cap, trim);
     EXPECT_LT(trim, needed) << "the txs to remember are collected over the prefix only";
     EXPECT_LT(needed, rtx);
+}
+
+// [7]
+TEST(LtcRememberSendCap, ThePlanLeavesOutWhatThePeerHoldsAndChargesTheRestWithWitness)
+{
+    const Tx announced = make_tx_with_script(700, 1'000);
+    const Tx remembered = make_tx_with_script(701, 1'000);
+    const Tx sw = make_segwit_tx(702, 1'000);
+    const Tx plain = make_tx_with_script(703, 2'000);
+    const Tx unheld = make_tx_with_script(704, 1'000);
+    std::map<uint256, ltc::coin::Transaction> known;
+    for (const Tx* t : {&announced, &remembered, &sw, &plain})
+        known.emplace(t->hash, ltc::coin::Transaction(t->mtx));
+
+    ltc::Peer peer{};
+    peer.m_remote_txs.insert(announced.hash);                                       // have_tx
+    peer.m_remembered_txs.emplace(remembered.hash, ltc::coin::Transaction(remembered.mtx)); // at our node
+
+    EXPECT_FALSE(ltc::remember_send_needed(peer, announced.hash));
+    EXPECT_FALSE(ltc::remember_send_needed(peer, remembered.hash));
+    EXPECT_TRUE(ltc::remember_send_needed(peer, sw.hash));
+    EXPECT_EQ(ltc::remember_send_charge(known, sw.hash), sw.charge) << "packed with witness, plus 100";
+    EXPECT_EQ(ltc::remember_send_charge(known, sw.hash), packed_without_witness(sw) + 110 + kOverhead);
+    EXPECT_EQ(ltc::remember_send_charge(known, plain.hash), plain.charge);
+    EXPECT_EQ(ltc::remember_send_charge(known, unheld.hash), 0) << "a tx we do not hold";
+
+    const std::vector<std::vector<uint256>> refs{{announced.hash, remembered.hash, sw.hash}, {plain.hash}};
+    const std::int64_t both = sw.charge + plain.charge;
+    {
+        const auto plan = ltc::remember_send_plan(peer, known, refs, both + 1);
+        EXPECT_EQ(plan.fits, 2u) << "only the needed txs are charged";
+        EXPECT_EQ(plan.needed, (std::set<uint256>{sw.hash, plain.hash}));
+    }
+    {
+        const auto plan = ltc::remember_send_plan(peer, known, refs, both);
+        EXPECT_EQ(plan.fits, 1u) << "a total that reaches the cap does not fit";
+        EXPECT_EQ(plan.needed, (std::set<uint256>{sw.hash}));
+    }
 }

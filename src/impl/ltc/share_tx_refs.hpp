@@ -68,12 +68,13 @@ inline constexpr bool has_nested_new_tx_hashes =
 // Send side of the per-peer remembered-tx cap (p2pool p2p.py sendShares): the
 // remember_tx that precedes a shares message must keep the receiver's
 // remembered set under its cap. Returns the length of the longest prefix of
-// `per_share_refs` whose distinct txs with needed(hash) == true, each charged
-// charge(hash), total strictly less than `cap`. send_shares sends only that
-// prefix; the rest stay unsent and are offered again later.
-template <typename NeededFn, typename ChargeFn>
+// `per_share_refs` (each element a share's list of tx hashes) whose distinct
+// txs with needed(hash) == true, each charged charge(hash), total strictly less
+// than `cap`. send_shares sends only that prefix; the shares past it are not
+// pushed, and a peer fetches them with sharereq.
+template <typename PerShareRefs, typename NeededFn, typename ChargeFn>
 inline std::size_t remember_cap_prefix(
-    const std::vector<std::vector<uint256>>& per_share_refs,
+    const PerShareRefs& per_share_refs,
     std::int64_t cap, NeededFn needed, ChargeFn charge)
 {
     std::set<uint256> counted;
