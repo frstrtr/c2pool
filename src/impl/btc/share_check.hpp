@@ -7,7 +7,7 @@
 #include "config_pool.hpp"
 #include "share.hpp"
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
-#include <impl/btc/version_follow.hpp> // a lower version follows only a V36+ parent
+#include <impl/btc/version_follow.hpp> // which share version may follow which
 #include "share_messages.hpp"
 #include "share_types.hpp"
 
@@ -1777,11 +1777,11 @@ bool share_check(const ShareT& share,
     if (share.m_timestamp > now + 600)
         throw std::invalid_argument("share timestamp is too far in the future");
 
-    // 2. Version switch enforcement — canonical 60% weighted switch rule.
-    // p2pool data.py check() (lines 1396-1414): a version BOUNDARY
-    // (share.version != parent.version) is only valid when, in the sampling
-    // window [CHAIN_LENGTH*9/10, CHAIN_LENGTH] behind the PARENT, the new
-    // version holds >= 60% of the PPLNS-WEIGHTED desired-version counts.
+    // 2. Version switch enforcement — which share version may follow which
+    // (version_follow.hpp). With history, a switch to the parent's successor
+    // is only valid when, in the sampling window [CHAIN_LENGTH*9/10,
+    // CHAIN_LENGTH] behind the PARENT, the new version holds >= 60% of the
+    // PPLNS-WEIGHTED desired-version counts.
     // The weight is target_to_average_attempts per share — get_desired_version_weights,
     // matching canonical get_desired_version_counts (data.py:2651) — NOT a flat count.
     // F10/(b): the prior non-canonical 95%-flat-count should_punish_version
@@ -1803,30 +1803,16 @@ bool share_check(const ShareT& share,
             auto prev_height = tracker.chain.get_height(share.m_prev_hash);
             const bool have_history = (prev_height >= chain_length);
 
-            // Only a +1 upgrade boundary WITH history consults the PPLNS-weighted
-            // desired-version window; compute it lazily there (preserving the prior
-            // fetch behavior — no get_desired_version_weights call on other shapes)
-            // and pass empty otherwise. The SSOT reads window_weights only in that
-            // branch, so accept/reject is byte-for-byte identical to the prior inline.
-            std::map<uint64_t, uint288> window_weights;
-            if (have_history && share_ver == parent_version + 1)
-            {
+            // The successor table and both history arms: version_follow.hpp.
+            // The PPLNS-weighted desired-version window is fetched only for a
+            // switch to the parent's successor with history.
+            btc::verify_version_follow(parent_version, share_ver, have_history, [&] {
                 uint32_t window_start = (static_cast<uint32_t>(chain_length) * 9) / 10;
                 uint32_t window_size  = static_cast<uint32_t>(chain_length) / 10;
                 auto ancestor = tracker.chain.get_nth_parent_key(share.m_prev_hash, window_start);
-                window_weights = tracker.get_desired_version_weights(
+                return tracker.get_desired_version_weights(
                     ancestor, static_cast<int32_t>(window_size));
-            }
-
-            // SSOT (PR #597): core::version_gate::verify_version_transition holds the
-            // canonical p2pool data.py check() boundary rule (same-version ok; +1 needs
-            // >=60% weighted support AND history; -1 AutoRatchet deactivation ok; other
-            // jumps throw; insufficient-history rejects only +1). floor defaults to
-            // V36_ACTIVATION_VERSION — BTC threads the default (no obsolescence branch).
-            // First the BTC rule on a lower version (version_follow.hpp).
-            btc::verify_version_follow(parent_version, share_ver, have_history);
-            core::version_gate::verify_version_transition<uint288>(
-                parent_version, share_ver, window_weights, have_history);
+            });
         }
     }
 

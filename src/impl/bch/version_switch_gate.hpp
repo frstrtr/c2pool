@@ -38,14 +38,52 @@ inline bool version_switch_underweight(const uint288& new_ver_weight,
     return new_ver_weight < threshold;
 }
 
-// With CHAIN_LENGTH shares of history behind the parent, a downgrade by one
-// (parent_version == share_version + 1) is admitted only from a V36 or later
-// parent (the ratchet stepping back: V35 after V36). Below V36 the reference
-// (p2poolBCH@154df0b47 data.py:497-510) admits only a share of the parent's
-// type or of the type it succeeds; V34 after V35 "can't follow".
-inline bool downgrade_admitted(int64_t parent_version, int64_t share_version)
+// Which share version may follow which.
+//
+// The successor of each version (the version a share may switch up to):
+//     17, 32, 33, 34 -> 35        35 -> 36        36 -> none
+// Matches the reference implementation: p2poolBCH@154df0b47 data.py:635-661
+// (17, 32, 33, 34 -> 35; 35 -> none) and p2pool-merged-v36@3c96a7935
+// data.py:2400-2403 (35 -> 36).
+//
+// With CHAIN_LENGTH shares of history behind the parent (p2poolBCH
+// data.py:499-508, merged-v36 data.py:1486-1499):
+//     the parent's version      -> ok
+//     the parent's successor    -> needs 60% of the window's weight
+//                                  (version_switch_underweight above)
+//     V35 after V36             -> ok
+//     any other version         -> refused ("can't follow")
+// Without that history (p2poolBCH data.py:509-510):
+//     the parent's successor    -> refused ("switch without enough history")
+//     any other version         -> ok
+
+// The version a share of `version` may switch up to; 0 when there is none.
+constexpr int64_t successor_version(int64_t version)
 {
-    return parent_version == share_version + 1 && parent_version >= 36;
+    switch (version) {
+    case 17: case 32: case 33: case 34:
+        return 35;
+    case 35:
+        return 36;
+    default:
+        return 0;
+    }
+}
+
+enum class VersionFollow { Ok, NeedsMajority, NoHistory, Refused };
+
+constexpr VersionFollow version_follow(int64_t parent_version, int64_t share_version, bool have_history)
+{
+    const bool switch_up = successor_version(parent_version) != 0 && share_version == successor_version(parent_version);
+    if (!have_history)
+        return switch_up ? VersionFollow::NoHistory : VersionFollow::Ok;
+    if (share_version == parent_version)
+        return VersionFollow::Ok;
+    if (switch_up)
+        return VersionFollow::NeedsMajority;
+    if (parent_version >= 36 && successor_version(share_version) == parent_version)
+        return VersionFollow::Ok;
+    return VersionFollow::Refused;
 }
 
 } // namespace bch
