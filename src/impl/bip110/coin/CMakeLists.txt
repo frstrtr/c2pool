@@ -262,6 +262,7 @@ add_executable(bip110_explorer_getblock_kat
     test/bip110_block_body_check_kat.cpp
     test/bip110_coin_peer_pool_kat.cpp
     test/bip110_coin_peer_pool_p2p_kat.cpp
+    test/bip110_relay_eligibility_kat.cpp
     test/bip110_utxo_rollback_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )

@@ -747,6 +747,11 @@ void jobs_wait_for_login()
 
 } // namespace pa
 
+// (20) relayed transactions in the template (bip110_relay_template_kat.cpp).
+int run_relay_template_kat();
+// (21) finality in the template's block (bip110_template_finality_kat.cpp).
+int run_template_finality_kat();
+
 int main() {
     using namespace bip110::coin;
     std::printf("bip110_m3_serving_kat — daemonless tx-serving reward-safety\n");
@@ -1472,6 +1477,12 @@ int main() {
 
     // ── (19) sharechain jobs wait for the login; a share carries its job's payout
     pa::jobs_wait_for_login();
+
+    // ── (20) relayed transactions in the template (bip110_relay_template_kat.cpp)
+    g_fail += run_relay_template_kat();
+
+    // ── (21) finality in the template's block (bip110_template_finality_kat.cpp)
+    g_fail += run_template_finality_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

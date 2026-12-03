@@ -20,7 +20,8 @@
 // set_fetch_filter, connect, chain_label, is_handshake_complete, peer_subver,
 // peer_start_height, send_getheaders, submit_block_raw, request_full_block and
 // request_tx(txid) (and request_tx(std::vector<uint256>) if it has one: one
-// getdata for request_txs); the sink's new_headers / new_block / new_tx /
+// getdata for request_txs), peer_wtxidrelay / request_wtx / peer_has_witness
+// where it has them; the sink's new_headers / new_block / new_tx /
 // full_block events.
 
 #include "basic_coin_peer_pool.hpp"
@@ -133,6 +134,15 @@ public:
             m_node->request_wtx(wtxids);
         else
             PoolPeer::request_wtxs(wtxids);
+    }
+    /// NODE_WITNESS where the driver knows it (peer_has_witness); else the
+    /// PoolPeer default (yes).
+    bool witness() const override
+    {
+        if constexpr (requires(const Driver& d) { d.peer_has_witness(); })
+            return m_node->peer_has_witness();
+        else
+            return true;
     }
 
     /// One getdata for all of them where the driver takes a list
