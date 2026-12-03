@@ -1586,6 +1586,51 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
+    // Per-peer remembered-tx cap, send side: the remember_tx below stays
+    // strictly under Peer::MAX_REMEMBER_TX_SEND, each tx charged as the
+    // receiver charges it (100 + packed size). Shares past the longest prefix
+    // that fits stay unsent this round and are offered again on a later pass.
+    // The bound covers all the peer remembers from us: a remember_tx kept
+    // standing at the peer outside this function counts in the prefix total.
+    {
+        std::vector<std::vector<uint256>> per_share_refs;
+        per_share_refs.reserve(shares.size());
+        for (auto& share : shares)
+        {
+            std::vector<uint256> refs;
+            share.invoke([&](auto* obj) {
+                if (const auto* new_txs = ltc::new_tx_hashes(obj))
+                    refs = *new_txs;
+            });
+            per_share_refs.push_back(std::move(refs));
+        }
+        const std::size_t fits = ltc::remember_cap_prefix(
+            per_share_refs, ltc::Peer::MAX_REMEMBER_TX_SEND,
+            [&](const uint256& th) {
+                return !peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th);
+            },
+            [&](const uint256& th) -> std::int64_t {
+                auto it = m_known_txs.find(th);
+                if (it == m_known_txs.end())
+                    return 0;
+                return ltc::Peer::remembered_tx_charge(static_cast<std::int64_t>(
+                    pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            });
+        if (fits < shares.size())
+        {
+            static int cap_log = 0;
+            if (cap_log++ % 20 == 0)
+                LOG_WARNING << "[send_shares] withholding " << (shares.size() - fits)
+                            << " share(s) from " << peer->addr().to_string()
+                            << " this round: their txs would reach "
+                            << ltc::Peer::MAX_REMEMBER_TX_SEND
+                            << " remembered bytes at the peer";
+            shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());
+            if (shares.empty())
+                return {};
+        }
+    }
+
     // Collect transactions that the peer doesn't know about
     std::set<uint256> needed_txs;
     for (auto& share : shares)

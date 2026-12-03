@@ -13,16 +13,24 @@
 //       the known txs;
 //   [2] a hash-only entry is charged the packed size of the known tx, with
 //       the same boundary;
-//   [3] share txs on top of a standing set that reach the cap disconnect.
+//   [3] share txs on top of a standing set that reach the cap disconnect;
+//   [4] send side: remember_cap_prefix keeps one remember_tx strictly under
+//       Peer::MAX_REMEMBER_TX_SEND (2,500,000 bytes), charging a tx several
+//       shares list once;
+//   [5] the sender charges each tx exactly as the receiver does, the prefix
+//       it allows stays under 2,500,000 bytes at the receiver, and one share
+//       more goes over;
+//   [6] send_shares sends only that prefix.
 //
-// Each runs against both handlers (ltc::Legacy, ltc::Actual), each with a real
-// loopback socket peer and a private data dir. Rides share_test.
+// [1]-[3] run against both handlers (ltc::Legacy, ltc::Actual), each with a
+// real loopback socket peer and a private data dir. Rides share_test.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
 #include <impl/ltc/node.hpp>
 #include <impl/ltc/messages.hpp>
+#include <impl/ltc/share_tx_refs.hpp>
 
 #include <core/filesystem.hpp>
 #include <core/hash.hpp>
@@ -34,11 +42,18 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unistd.h>
 #include <vector>
+
+#ifndef C2POOL_IMPL_DIR
+#error "C2POOL_IMPL_DIR must be defined by CMake to the path of src/impl"
+#endif
 
 namespace {
 
@@ -307,4 +322,127 @@ TYPED_TEST(LtcRememberedTxCapHandlers, ShareTxsOnTopOfAStandingSetThatReachTheCa
     // A share's tx charged 300 bytes reaches the cap.
     node.handle(remember_bodies({make_tx_charged(301, 300)}), p.peer);
     EXPECT_EQ(node.closed.size(), 1u);
+}
+
+// ---- send side ----------------------------------------------------------
+
+// [4]
+TEST(LtcRememberSendCap, KeepsTheLongestPrefixStrictlyUnderTheSendCap)
+{
+    static_assert(ltc::Peer::MAX_REMEMBER_TX_SEND == 2'500'000);
+    static_assert(ltc::Peer::remembered_tx_charge(0) == kOverhead);
+    constexpr std::int64_t kSend = ltc::Peer::MAX_REMEMBER_TX_SEND;
+
+    const uint256 a(1), b(2), c(3), d(4), e(5);
+    const std::map<uint256, std::int64_t> charge{
+        {a, 1'000'000}, {b, 1'000'000}, {c, 1'000'000}, {d, 499'999}, {e, 500'000}};
+    const auto ch = [&](const uint256& h) { return charge.at(h); };
+    const auto all = [](const uint256&) { return true; };
+    using Refs = std::vector<std::vector<uint256>>;
+    const auto prefix = [&](const Refs& refs) {
+        return ltc::remember_cap_prefix(refs, kSend, all, ch);
+    };
+
+    EXPECT_EQ(prefix(Refs{{a}, {b}, {c}}), 2u);
+    EXPECT_EQ(prefix(Refs{{a}, {b}, {d}}), 3u) << "2,499,999 bytes fit";
+    EXPECT_EQ(prefix(Refs{{a}, {b}, {e}}), 2u) << "2,500,000 bytes do not";
+    EXPECT_EQ(prefix(Refs{{a, b}, {a, b}, {b, a}, {d}}), 4u)
+        << "a tx in several shares is charged once";
+    EXPECT_EQ(prefix(Refs{{a, a, b}, {d}}), 2u) << "a tx listed twice in one share is charged once";
+    EXPECT_EQ(ltc::remember_cap_prefix(Refs{{a}, {b}, {c}}, kSend,
+                                       [&](const uint256& h) { return h != c; }, ch), 3u)
+        << "a tx the peer already holds is not sent and not charged";
+    EXPECT_EQ(prefix(Refs{{}, {}, {a}}), 3u) << "a share with no new-tx list costs nothing";
+    EXPECT_EQ(prefix(Refs{{a, b, c}, {d}}), 0u) << "a share over the cap on its own is not sent";
+    EXPECT_EQ(prefix(Refs{}), 0u);
+}
+
+class LtcRememberSendCapRoundTrip : public PrivateDataDirTest {};
+
+// [5]
+TEST_F(LtcRememberSendCapRoundTrip, ThePrefixStaysUnderTheSendCapAtTheReceiverAndOneShareMoreDoesNot)
+{
+    // 8 shares of 2 txs each, ~300 kB per tx, ~4.8 MB in all.
+    std::vector<Tx> txs;
+    for (uint32_t i = 0; i < 16; ++i)
+        txs.push_back(make_tx_with_script(600 + i, 300'000));
+    std::map<uint256, const Tx*> by_hash;
+    for (const auto& t : txs)
+        by_hash[t.hash] = &t;
+    std::vector<std::vector<uint256>> refs(8);
+    for (std::size_t s = 0; s < refs.size(); ++s)
+        refs[s] = {txs[2 * s].hash, txs[2 * s + 1].hash};
+
+    // send_shares' charge: packed size with witness of the held tx, plus 100.
+    const auto charge = [&](const uint256& h) -> std::int64_t {
+        ltc::coin::Transaction held(by_hash.at(h)->mtx);
+        return ltc::Peer::remembered_tx_charge(
+            static_cast<std::int64_t>(pack(ltc::coin::TX_WITH_WITNESS(held)).size()));
+    };
+    const std::size_t fits = ltc::remember_cap_prefix(
+        refs, ltc::Peer::MAX_REMEMBER_TX_SEND, [](const uint256&) { return true; }, charge);
+    ASSERT_GT(fits, 0u);
+    ASSERT_LT(fits, refs.size()) << "harness: the whole batch does not fit";
+    const auto first_shares = [&](std::size_t n) {
+        return std::vector<Tx>(txs.begin(), txs.begin() + static_cast<std::ptrdiff_t>(2 * n));
+    };
+
+    {
+        CapProbe<ltc::Actual> node;
+        SocketPeer p;
+        node.handle(remember_bodies(first_shares(fits)), p.peer);
+        EXPECT_TRUE(node.closed.empty());
+        for (std::size_t i = 0; i < 2 * fits; ++i)
+            EXPECT_EQ(p.peer->m_remembered_txs_bytes.at(txs[i].hash), charge(txs[i].hash))
+                << "the receiver charges tx " << i << " what the sender counted";
+        EXPECT_LT(p.peer->m_remembered_txs_size, 2'500'000)
+            << "under a receiver that disconnects over 2,500,000 bytes";
+    }
+    {
+        CapProbe<ltc::Actual> node;
+        SocketPeer p;
+        node.handle(remember_bodies(first_shares(fits + 1)), p.peer);
+        EXPECT_TRUE(node.closed.empty()) << "under this receiver's own cap";
+        EXPECT_GT(p.peer->m_remembered_txs_size, 2'500'000)
+            << "one share more would go over a receiver capped at 2,500,000 bytes";
+    }
+}
+
+namespace {
+
+std::string rtx_read_text(const std::string& path)
+{
+    std::ifstream in(path);
+    EXPECT_TRUE(in.good()) << "cannot open " << path;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+} // namespace
+
+// [6]
+TEST(LtcRememberSendCap, SendSharesSendsOnlyThePrefixThatFits)
+{
+    const std::string cpp = rtx_read_text(std::string(C2POOL_IMPL_DIR) + "/ltc/node.cpp");
+    const auto from = cpp.find("std::vector<uint256> NodeImpl::send_shares(");
+    const auto to = cpp.find("void NodeImpl::post_broadcast_share(", from);
+    ASSERT_NE(from, std::string::npos);
+    ASSERT_NE(to, std::string::npos);
+    const std::string body = cpp.substr(from, to - from);
+
+    const auto gate   = body.find("core::retain_backable_shares(");
+    const auto cap    = body.find("ltc::remember_cap_prefix(\n            per_share_refs, ltc::Peer::MAX_REMEMBER_TX_SEND,");
+    const auto trim   = body.find("shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());");
+    const auto needed = body.find("std::set<uint256> needed_txs;");
+    const auto rtx    = body.find("message_remember_tx::make_raw(");
+    ASSERT_NE(gate, std::string::npos);
+    ASSERT_NE(cap, std::string::npos) << "the prefix is taken against MAX_REMEMBER_TX_SEND";
+    ASSERT_NE(trim, std::string::npos) << "shares past the prefix are dropped from this send";
+    ASSERT_NE(needed, std::string::npos);
+    ASSERT_NE(rtx, std::string::npos);
+    EXPECT_LT(gate, cap);
+    EXPECT_LT(cap, trim);
+    EXPECT_LT(trim, needed) << "the txs to remember are collected over the prefix only";
+    EXPECT_LT(needed, rtx);
 }

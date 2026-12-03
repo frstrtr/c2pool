@@ -53,11 +53,23 @@ struct Peer
     static constexpr std::int64_t MAX_REMEMBERED_TXS_SIZE = 25000000;
     static constexpr std::int64_t REMEMBERED_TX_OVERHEAD = 100;
 
+    // Send side: the remember_tx of one send_shares stays strictly under this
+    // many bytes, charged as the receiver charges them (remembered_tx_charge).
+    // TODO: raise to MAX_REMEMBERED_TXS_SIZE once no c2pool receiver capped at
+    // 2,500,000 bytes is left on the network.
+    static constexpr std::int64_t MAX_REMEMBER_TX_SEND = 2500000;
+
+    /// What one remembered tx of `packed_bytes` costs; the sender uses it too.
+    static constexpr std::int64_t remembered_tx_charge(std::int64_t packed_bytes)
+    {
+        return packed_bytes + REMEMBERED_TX_OVERHEAD;
+    }
+
     /// Store one remembered tx and charge its packed size to this peer.
     void remember_tx(const uint256& hash, const coin::Transaction& tx,
                      std::int64_t packed_bytes)
     {
-        const std::int64_t charge = packed_bytes + REMEMBERED_TX_OVERHEAD;
+        const std::int64_t charge = remembered_tx_charge(packed_bytes);
         auto it = m_remembered_txs_bytes.find(hash);
         if (it != m_remembered_txs_bytes.end())
             m_remembered_txs_size -= it->second;   // insert_or_assign overwrite

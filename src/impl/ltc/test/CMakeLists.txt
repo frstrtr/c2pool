@@ -75,7 +75,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     #
     # remembered_txs_cap_test.cpp: the per-peer remembered-tx cap
     # (25,000,000 bytes, p2pool-merged-v36 p2p.py:40) through the real
-    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary.
+    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary; and
+    # the send side: remember_cap_prefix under 2,500,000 bytes, the sender's
+    # charge against the receiver's, and send_shares sending only that prefix.
     #
     # per_peer_ingest_test.cpp: #1600 per-peer ingest-budget fairness — one peer
     # cannot exceed its per-peer slice while others still admit, releases
