@@ -14,9 +14,13 @@
 //         not;
 //   - a peer drop_peer drops (a tx failing under the mandatory script
 //     flags) is not dialed for DISCOURAGE_FOR: connect_peer, which every
-//     dial goes through, skips it; the local daemon's slot is never
-//     discouraged; at most MAX_DISCOURAGED addresses are kept.
+//     dial goes through, skips it; the local daemon's slot and a peer the
+//     operator named (connect-only) are never discouraged; at most
+//     MAX_DISCOURAGED addresses are kept, an address dropped again going to
+//     the back.
 // ---------------------------------------------------------------------------
+#include <fstream>
+#include <sstream>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -436,50 +440,70 @@ TEST(RelayPeerWiring, AnotherPeersUnaskedTxIsDropped)
 }
 
 
-// A dropped peer is not dialed: start() dials the connect-only peers at once
-// through connect_peer, and skips one drop_peer discouraged. The local
-// daemon's slot is never discouraged and is dialed.
-TEST(RelayPeerWiring, ADroppedPeerIsNotDialedAgain)
+// drop_peer discourages a peer's address (not dialed for DISCOURAGE_FOR),
+// never the local daemon's slot nor a peer the operator named
+// (connect-only): that one is disconnected and still dialed (start() dials
+// the connect-only peers at once).
+TEST(RelayPeerWiring, ADroppedPeerIsDiscouragedButNeverTheDaemonOrAManualPeer)
 {
     QuietLog quiet;
-    for (const bool dropped_first : {false, true}) {
-        FakeDaemon daemon({});
-        FakeDaemon other({});
-        const auto dir = std::filesystem::temp_directory_path()
-            / ("c2pool-ltc-discourage-" + std::to_string(::getpid()) + "-" + std::to_string(dropped_first));
-        std::filesystem::create_directories(dir);
-        boost::asio::io_context ioc;
-        auto guard = boost::asio::make_work_guard(ioc);
-        c2pool::merged::PeerManagerConfig pm;
-        pm.max_peers = 4;
-        pm.min_peers = 1;
-        pm.connect_only = {NetService(other.host, other.port)};
-        auto bc = std::make_unique<CoinBroadcaster>(ioc, "LTC", kPrefix, PeerEndpoint::from(daemon.host, daemon.port),
-                                                    dir.string(), pm);
-        if (dropped_first) {
-            bc->drop_peer(other.key());
-            bc->drop_peer(daemon.key());
-            EXPECT_TRUE(bc->is_discouraged(other.key()));
-            EXPECT_FALSE(bc->is_discouraged(daemon.key())) << "never the local daemon's slot";
-        }
-        std::thread io([&] { ioc.run(); });
-        on_io(ioc, [&] { bc->start(); });
-        const auto end = std::chrono::steady_clock::now() + 1500ms;
-        while (std::chrono::steady_clock::now() < end && (daemon.accepts.load() < 1 || other.accepts.load() < 1))
-            std::this_thread::sleep_for(20ms);
-        EXPECT_EQ(daemon.accepts.load(), 1) << "the daemon is dialed";
-        EXPECT_EQ(other.accepts.load(), dropped_first ? 0 : 1) << (dropped_first ? "discouraged: not dialed" : "dialed");
-        on_io(ioc, [&] { bc->stop(); });
-        on_io(ioc, [&] { bc.reset(); });
-        guard.reset();
-        ioc.stop();
-        io.join();
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
+    FakeDaemon daemon({});
+    FakeDaemon other({});
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool-ltc-discourage-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    boost::asio::io_context ioc;
+    auto guard = boost::asio::make_work_guard(ioc);
+    c2pool::merged::PeerManagerConfig pm;
+    pm.max_peers = 4;
+    pm.min_peers = 1;
+    pm.connect_only = {NetService(other.host, other.port)};
+    auto bc = std::make_unique<CoinBroadcaster>(ioc, "LTC", kPrefix, PeerEndpoint::from(daemon.host, daemon.port),
+                                                dir.string(), pm);
+    bc->drop_peer("10.7.0.1:9333");
+    bc->drop_peer(other.key());
+    bc->drop_peer(daemon.key());
+    EXPECT_TRUE(bc->is_discouraged("10.7.0.1:9333"));
+    EXPECT_FALSE(bc->is_discouraged(other.key())) << "a connect-only peer is never discouraged";
+    EXPECT_FALSE(bc->is_discouraged(daemon.key())) << "never the local daemon's slot";
+    std::thread io([&] { ioc.run(); });
+    on_io(ioc, [&] { bc->start(); });
+    const auto end = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < end && (daemon.accepts.load() < 1 || other.accepts.load() < 1))
+        std::this_thread::sleep_for(20ms);
+    EXPECT_EQ(daemon.accepts.load(), 1) << "the daemon is dialed";
+    EXPECT_EQ(other.accepts.load(), 1) << "the connect-only peer is still dialed";
+    on_io(ioc, [&] { bc->stop(); });
+    on_io(ioc, [&] { bc.reset(); });
+    guard.reset();
+    ioc.stop();
+    io.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
-// At most MAX_DISCOURAGED addresses: the oldest goes first.
+// Every dial goes through connect_peer, and connect_peer skips a
+// discouraged address first (the only dial path a discouraged, non-manual
+// address can take is the maintenance tick's, which needs a routable peer).
+TEST(RelayPeerWiring, ConnectPeerSkipsADiscouragedAddress)
+{
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/merged/coin_broadcaster.hpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto at = src.find("void connect_peer(const PeerEndpoint& endpoint)");
+    ASSERT_NE(at, std::string::npos);
+    const auto body = src.substr(at, 600);
+    const auto gate = body.find("if (discouraged_locked(key)) {");
+    const auto dial = body.find("if (m_peers.count(key)) {");
+    ASSERT_NE(gate, std::string::npos) << "connect_peer checks the discouraged set";
+    ASSERT_NE(dial, std::string::npos);
+    EXPECT_LT(gate, dial) << "before anything else";
+}
+
+// At most MAX_DISCOURAGED addresses: the oldest goes first, and an address
+// dropped again goes to the back.
 TEST(RelayPeerWiring, AtMostMaxDiscouragedAddressesAreKept)
 {
     QuietLog quiet;
@@ -496,6 +520,10 @@ TEST(RelayPeerWiring, AtMostMaxDiscouragedAddressesAreKept)
         EXPECT_FALSE(bc.is_discouraged(key(0))) << "the oldest went first";
         EXPECT_TRUE(bc.is_discouraged(key(1)));
         EXPECT_TRUE(bc.is_discouraged(key(CoinBroadcaster::MAX_DISCOURAGED)));
+        bc.drop_peer(key(1));                                  // dropped again: to the back
+        bc.drop_peer(key(CoinBroadcaster::MAX_DISCOURAGED + 1)); // one more: the oldest now is key(2)
+        EXPECT_TRUE(bc.is_discouraged(key(1))) << "refreshed, not evicted";
+        EXPECT_FALSE(bc.is_discouraged(key(2)));
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

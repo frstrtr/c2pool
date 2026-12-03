@@ -14,6 +14,7 @@
 #include <impl/ltc/coin/p2p_node.hpp>
 #include <impl/ltc/coin/node_interface.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -409,8 +410,11 @@ public:
     /// Drop the peer `key`: it sent a tx whose scripts fail under the
     /// mandatory flags (Core MaybePunishNodeForTx). Its address is not dialed
     /// for DISCOURAGE_FOR (every dial goes through connect_peer), and it is
-    /// disconnected if connected. Never the local daemon's slot. Call on the
-    /// broadcaster's io_context.
+    /// disconnected if connected. Never the local daemon's slot; a peer the
+    /// operator named (connect-only) is never discouraged (Core never
+    /// discourages its manual peers), only disconnected. Dropped again, an
+    /// address goes to the back of the eviction order. Call on the broadcaster's
+    /// io_context.
     void drop_peer(const std::string& key)
     {
         if (m_local_daemon && m_local_daemon->to_string() == key)
@@ -418,12 +422,15 @@ public:
         bool connected = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
-            if (fresh)
+            if (!manual_peer(key)) {
+                auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
+                if (!fresh)
+                    m_discouraged_order.erase(std::find(m_discouraged_order.begin(), m_discouraged_order.end(), key));
                 m_discouraged_order.push_back(key);
-            while (m_discouraged_order.size() > MAX_DISCOURAGED) {
-                m_discouraged.erase(m_discouraged_order.front());
-                m_discouraged_order.pop_front();
+                while (m_discouraged_order.size() > MAX_DISCOURAGED) {
+                    m_discouraged.erase(m_discouraged_order.front());
+                    m_discouraged_order.pop_front();
+                }
             }
             connected = m_peers.count(key) != 0;
         }
@@ -904,6 +911,15 @@ private:
     // Addresses not dialed until their time (drop_peer; m_mutex), oldest first.
     std::map<std::string, std::chrono::steady_clock::time_point> m_discouraged;
     std::deque<std::string> m_discouraged_order;
+
+    // A peer the operator named (PeerManagerConfig::connect_only).
+    bool manual_peer(const std::string& key) const
+    {
+        for (const auto& addr : m_peer_manager.config().connect_only)
+            if (auto ep = PeerEndpoint::from(addr); ep && ep->to_string() == key)
+                return true;
+        return false;
+    }
 
     bool discouraged_locked(const std::string& key) const
     {

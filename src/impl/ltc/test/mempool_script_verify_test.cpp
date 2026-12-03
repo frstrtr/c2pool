@@ -22,7 +22,15 @@
 //     generation) is not applied; a pool destroyed with checks pending
 //     applies none and drops no peer;
 //   - required and not set, the pool's templates take no tx; main_ltc sets
-//     both pools.
+//     both pools, main_dgb requires them on its aux DOGE pool;
+//   - a tx is checked again when it needs it (H2): priced after admission
+//     (its coin in the view at the next block, or its in-pool parent
+//     arriving), admitted while the next height was unknown, or verified
+//     under the flags below an activation the next block reaches (left out
+//     until then);
+//   - one sender cannot fill the check queue (a per-sender bound, a byte
+//     bound); an orphan whose promotion meets a bound stays an orphan;
+//   - get_sorted_txs keeps the same script rules.
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
 #include "script_spend_fixtures.hpp"
@@ -700,4 +708,245 @@ TEST(MempoolScriptVerify, MainLtcWiresBothPools)
     EXPECT_EQ(count("core::coin::verify_tx_scripts);"), 2u);
     EXPECT_EQ(count("admit(mtx, pool->utxo(), peer_key)"), 2u);
     EXPECT_EQ(count("bc->drop_peer(key);"), 2u);
+}
+
+// ── Checks queued after admission (H2), bounds per sender, and the rest ─────
+
+namespace {
+
+core::coin::Coin op_true_coin(int64_t value, uint32_t height)
+{
+    core::coin::Coin c;
+    c.value = value;
+    c.scriptPubKey.m_data = {0x51};
+    c.height = height;
+    return c;
+}
+
+} // namespace
+
+// Verified under the flags below an activation height, a tx is left out once
+// the block being built is at that height, until a check under the new flags
+// (queued at the next block) passes.
+TEST(MempoolScriptVerify, ATxVerifiedBelowAnActivationIsCheckedAgainAtIt)
+{
+    namespace fl = core::coin::script_flags;
+    Rig r(false);
+    const uint32_t act = LTC_TIP + 2;
+    r.pool.set_script_flags(
+        [act](uint32_t h) {
+            const uint32_t f = ltc::coin::ltc_script_flags(h);
+            return h < act ? (f & ~fl::TAPROOT) : f;
+        },
+        core::coin::verify_tx_scripts);
+    const auto tx = r.spend_of(Kind::p2wpkh, 2, 0xe0);
+    ASSERT_FALSE(r.pool.admit(tx, &r.view, "peer-a"));
+    r.pool.wait_scripts_idle();
+    ASSERT_TRUE(selected(r.pool, tx)) << "next block below the activation";
+    EXPECT_EQ(r.pool.get_entry(compute_txid(tx))->verified_flags & fl::TAPROOT, 0u);
+
+    r.pool.set_tip_height(LTC_TIP + 1);   // the next block is at the activation height
+    EXPECT_FALSE(selected(r.pool, tx)) << "verified under the flags below it";
+    r.pool.recompute_unknown_fees(&r.view);   // the next block's pass queues the check
+    r.pool.wait_scripts_idle();
+    EXPECT_TRUE(selected(r.pool, tx));
+    EXPECT_NE(r.pool.get_entry(compute_txid(tx))->verified_flags & fl::TAPROOT, 0u);
+}
+
+// A tx priced after admission is checked then: its coin appears in the view
+// (the next block's pass), or its in-pool parent arrives (the parent's
+// admission); one admitted while the next height was unknown is checked at
+// the next block. A bad signature found that way leaves the pool.
+TEST(MempoolScriptVerify, ATxPricedLaterIsCheckedThen)
+{
+    {
+        Rig r(false);
+        const uint256 f = coin_txid(0xe1, 0);
+        sf::SpendSpec s;
+        s.kind = Kind::p2pkh;
+        s.seed = 1;
+        s.amount = COIN;
+        s.prevouts = {pv(f, 0)};
+        s.outputs = {{Kind::p2pkh, 0x79, COIN - 10'000}};
+        const auto good = tx_of(sf::signed_spend(s));
+        ASSERT_FALSE(r.pool.admit(good, &r.view, "peer-a"));
+        EXPECT_FALSE(r.pool.get_entry(compute_txid(good))->fee_known);
+        r.view.add_coin(Outpoint(f, 0), coin_at(Kind::p2pkh, 1, COIN, LTC_TIP - 200));
+        r.pool.recompute_unknown_fees(&r.view);
+        r.pool.wait_scripts_idle();
+        EXPECT_TRUE(selected(r.pool, good)) << "checked once its coin is known";
+
+        const uint256 g = coin_txid(0xe2, 0);
+        s.prevouts = {pv(g, 0)};
+        s.bad_signature = true;
+        const auto bad = tx_of(sf::signed_spend(s));
+        ASSERT_FALSE(r.pool.admit(bad, &r.view, "peer-b"));
+        r.view.add_coin(Outpoint(g, 0), coin_at(Kind::p2pkh, 1, COIN, LTC_TIP - 200));
+        r.pool.recompute_unknown_fees(&r.view);
+        r.pool.wait_scripts_idle();
+        EXPECT_FALSE(r.pool.contains(compute_txid(bad))) << "its check removes it";
+    }
+    {
+        // The parent arrives after its child (a partial view admits the
+        // child unpriced): the child is checked when the parent prices it.
+        Rig r(false);
+        sf::SpendSpec ps;
+        ps.kind = Kind::p2pkh;
+        ps.seed = 1;
+        ps.amount = 2 * COIN;
+        ps.prevouts = {pv(r.fund(Kind::p2pkh, 1, 2 * COIN, 0xe3), 0)};
+        ps.outputs = {{Kind::p2wpkh, 6, COIN}};
+        const auto parent = tx_of(sf::signed_spend(ps));
+        sf::SpendSpec cs;
+        cs.kind = Kind::p2wpkh;
+        cs.seed = 6;
+        cs.amount = COIN;
+        cs.prevouts = {pv(compute_txid(parent), 0)};
+        cs.outputs = {{Kind::p2pkh, 0x7a, COIN - 10'000}};
+        const auto child = tx_of(sf::signed_spend(cs));
+        ASSERT_FALSE(r.pool.admit(child, &r.view, "peer-c"));
+        ASSERT_FALSE(r.pool.admit(parent, &r.view, "peer-p"));
+        r.pool.wait_scripts_idle();
+        EXPECT_TRUE(selected(r.pool, child)) << "checked when its parent priced it";
+    }
+    {
+        // Admitted while the next height was unknown (no tip yet).
+        core::coin::UTXOViewCache view(nullptr);
+        Mempool pool(core::coin::LTC_LIMITS);
+        pool.set_utxo(&view);
+        pool.set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); },
+                              core::coin::verify_tx_scripts);
+        const uint256 f = coin_txid(0xe4, 0);
+        view.add_coin(Outpoint(f, 0), coin_at(Kind::p2pkh, 1, COIN, LTC_TIP - 200));
+        sf::SpendSpec s;
+        s.kind = Kind::p2pkh;
+        s.seed = 1;
+        s.amount = COIN;
+        s.prevouts = {pv(f, 0)};
+        s.outputs = {{Kind::p2pkh, 0x7b, COIN - 10'000}};
+        const auto tx = tx_of(sf::signed_spend(s));
+        ASSERT_FALSE(pool.admit(tx, &view));
+        pool.wait_scripts_idle();
+        EXPECT_FALSE(pool.get_entry(compute_txid(tx))->scripts_ok);
+        pool.set_tip_height(LTC_TIP);
+        pool.recompute_unknown_fees(&view);
+        pool.wait_scripts_idle();
+        EXPECT_TRUE(selected(pool, tx));
+    }
+}
+
+// One sender cannot fill the check queue: at its per-sender bound its next
+// tx is refused (verify_backlog) while another sender's still goes in; the
+// queued bytes are bounded too.
+TEST(MempoolScriptVerify, TheCheckQueueIsBoundedPerSenderAndInBytes)
+{
+    Gate gate;
+    Rig r(false, gate.fn());
+    uint8_t tag = 0;
+    auto op_true_spend = [&]() {
+        const uint256 f = coin_txid(0xe5, ++tag);
+        r.view.add_coin(Outpoint(f, 0), op_true_coin(COIN, LTC_TIP - 200));
+        return spend(f, 0, COIN - 10'000, tag);
+    };
+    r.pool.set_script_job_limits(100, 2, 1'000'000);
+    ASSERT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-z"));
+    gate.wait_entered(1);   // the worker holds that one; the queue is empty
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a"));
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-a"));
+    const auto third = op_true_spend();
+    EXPECT_EQ(code_of(r.pool.admit(third, &r.view, "peer-a")), "verify_backlog") << "peer-a at its bound";
+    EXPECT_FALSE(r.pool.recently_refused(compute_wtxid(third)));
+    EXPECT_FALSE(r.pool.admit(op_true_spend(), &r.view, "peer-b")) << "another sender still goes in";
+
+    // Bytes: three small txs wait (under 100 vbytes each); a bound of 300
+    // leaves no room for a tx of about 460 vbytes.
+    r.pool.set_script_job_limits(100, 100, 300);
+    const auto big = [&]() {
+        auto tx = op_true_spend();
+        tx.vout[0].scriptPubKey.m_data.assign(400, 0x6a);   // ~460 vbytes
+        return tx;
+    }();
+    EXPECT_EQ(code_of(r.pool.admit(big, &r.view, "peer-c")), "verify_backlog") << "past the byte bound";
+    gate.open(1'000'000);
+    r.pool.wait_scripts_idle();
+}
+
+// An orphan whose promotion meets the queue bound goes back to the orphans
+// (the next block's retry takes it), not lost.
+TEST(MempoolScriptVerify, AnOrphanMeetingTheQueueBoundStaysAnOrphan)
+{
+    TempDb t;
+    core::coin::SyncState st;
+    st.anchor_height = 0;
+    st.strict = 1;
+    st.synced = 1;
+    ASSERT_TRUE(t.cache->set_sync_state(st));
+    Gate gate;
+    Mempool pool(core::coin::LTC_LIMITS);
+    pool.set_utxo(t.cache.get());
+    pool.set_tip_height(LTC_TIP);
+    pool.set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); }, gate.fn());
+    pool.set_script_job_limits(100, 1, 1'000'000);
+    uint8_t tag = 0;
+    auto fund = [&]() {
+        const uint256 f = coin_txid(0xe6, ++tag);
+        t.cache->add_coin(Outpoint(f, 0), op_true_coin(2 * COIN, LTC_TIP - 200));
+        return f;
+    };
+    ASSERT_FALSE(pool.admit(spend(fund(), 0, COIN, 1), t.cache.get(), "peer-z"));
+    gate.wait_entered(1);
+    ASSERT_FALSE(pool.admit(spend(fund(), 0, COIN, 2), t.cache.get(), "peer-o"));   // peer-o at its bound
+    const auto parent = spend(fund(), 0, COIN, 3);
+    // Its check never runs here (it would fail: an empty scriptSig for the
+    // parent's P2PKH output); only where the promotion leaves it matters.
+    const auto child = spend(compute_txid(parent), 0, COIN - 10'000, 4);
+    EXPECT_EQ(code_of(pool.admit(child, t.cache.get(), "peer-o")), "missing_inputs");
+    ASSERT_TRUE(pool.is_orphan(compute_txid(child)));
+    ASSERT_FALSE(pool.admit(parent, t.cache.get(), "peer-p"));
+    EXPECT_TRUE(pool.is_orphan(compute_txid(child))) << "promotion met peer-o's bound: back to the orphans";
+    EXPECT_FALSE(pool.contains(compute_txid(child)));
+    gate.open(1'000'000);
+    pool.wait_scripts_idle();
+}
+
+// get_sorted_txs (no production caller) keeps the script rules too.
+TEST(MempoolScriptVerify, GetSortedTxsKeepsTheScriptRules)
+{
+    core::coin::UTXOViewCache view(nullptr);
+    Mempool unset(core::coin::LTC_LIMITS);
+    unset.set_utxo(&view);
+    unset.set_tip_height(LTC_TIP);
+    unset.require_script_flags();
+    const uint256 f = coin_txid(0xe7, 0);
+    view.add_coin(Outpoint(f, 0), op_true_coin(COIN, LTC_TIP - 200));
+    ASSERT_FALSE(unset.admit(spend(f, 0, COIN - 10'000, 1), &view));
+    EXPECT_TRUE(unset.get_sorted_txs(4'000'000).empty()) << "required and not set";
+
+    namespace fl = core::coin::script_flags;
+    Rig r(false);
+    const uint32_t act = LTC_TIP + 2;
+    r.pool.set_script_flags(
+        [act](uint32_t h) {
+            const uint32_t fv = ltc::coin::ltc_script_flags(h);
+            return h < act ? (fv & ~fl::TAPROOT) : fv;
+        },
+        core::coin::verify_tx_scripts);
+    const auto tx = r.spend_of(Kind::p2pkh, 1, 0xe8);
+    ASSERT_FALSE(r.pool.admit(tx, &r.view));
+    r.pool.wait_scripts_idle();
+    EXPECT_EQ(r.pool.get_sorted_txs(4'000'000).size(), 1u);
+    r.pool.set_tip_height(LTC_TIP + 1);
+    EXPECT_TRUE(r.pool.get_sorted_txs(4'000'000).empty()) << "verified under the flags below the activation";
+}
+
+// main_dgb's aux DOGE pool requires script checks (it has no feed or view
+// yet; whoever adds them sets the flags).
+TEST(MempoolScriptVerify, MainDgbRequiresScriptChecksOnItsDogePool)
+{
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_dgb.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    EXPECT_NE(src.find("doge_aux_pool->require_script_flags();"), std::string::npos);
 }

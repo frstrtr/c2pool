@@ -95,6 +95,7 @@ struct MempoolEntry {
     bool     scripts_ok{false};  // its scripts passed under verified_flags (set_script_flags)
     uint32_t verified_flags{0};  // the script flags they passed under
     uint64_t generation{0};      // the pool's insertion count when it entered (a script result names it)
+    bool     check_queued{false}; // a script check for it waits or runs
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -458,6 +459,8 @@ public:
             std::lock_guard<std::mutex> lock(m_job_mu);
             m_worker_stop.store(true);
             m_jobs.clear();
+            m_jobs_per_peer.clear();
+            m_job_bytes = 0;
         }
         m_job_cv.notify_all();
         m_idle_cv.notify_all();
@@ -466,6 +469,14 @@ public:
     }
     std::thread::id script_worker_id() const { return m_worker_id.load(); }
     bool script_worker_stopping() const { return m_worker_stop.load(); }
+    /// The check queue's bounds (MAX_SCRIPT_JOBS, MAX_SCRIPT_JOBS_PER_PEER,
+    /// MAX_SCRIPT_JOB_BYTES by default; tests set smaller ones).
+    void set_script_job_limits(size_t total, size_t per_peer, size_t bytes) {
+        std::lock_guard<std::mutex> lock(m_job_mu);
+        m_max_jobs = total;
+        m_max_jobs_per_peer = per_peer;
+        m_max_job_bytes = bytes;
+    }
 
     ~Mempool() { stop_script_worker(); }
 
@@ -579,6 +590,11 @@ public:
 
     /// Script checks waiting for the worker, at most (verify_backlog past it).
     static constexpr size_t MAX_SCRIPT_JOBS = 5'000;
+    /// Of those, from one sender at most, and their size (bytes without
+    /// witness plus witness, the tx's vsize rounded up) at most: one sender
+    /// cannot fill the queue.
+    static constexpr size_t MAX_SCRIPT_JOBS_PER_PEER = 1'000;
+    static constexpr size_t MAX_SCRIPT_JOB_BYTES = 32ULL * 1024 * 1024;
     /// Wtxids refused since the tip last changed, at most (Core keeps 120,000
     /// in a rolling filter); the oldest is forgotten first.
     static constexpr size_t MAX_RECENT_REJECTS = 50'000;
@@ -744,6 +760,7 @@ private:
                 return refuse(check_transaction_code(why));
         }
         // Core IsStandardTx: tx-size (Dogecoin refuses at the bound too).
+        size_t job_bytes = 0;
         {
             uint32_t base_size = 0, witness_size = 0, weight = 0;
             compute_tx_weight(tx, base_size, witness_size, weight);
@@ -751,6 +768,7 @@ private:
                 note_recent_reject(wtxid);
                 return refuse(Reject::tx_size);
             }
+            job_bytes = (static_cast<size_t>(weight) + 3) / 4;
         }
         if (tx.m_hogEx)
             return refuse(Reject::hogex);
@@ -852,14 +870,15 @@ private:
             }
         }
 
-        if (queue_job && script_jobs_waiting() >= MAX_SCRIPT_JOBS)
+        if (queue_job && !script_job_fits(from_peer, job_bytes))
             return refuse(Reject::verify_backlog);
         const uint64_t priced_before = m_priced_seq.load(std::memory_order_relaxed);
         uint64_t generation = 0;
-        if (!add_tx_impl(tx, utxo, &generation))
+        if (!add_tx_impl(tx, utxo, &generation, queue_job))
             return refuse(Reject::duplicate);
-        if (queue_job)
-            enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags, from_peer});
+        if (queue_job && !enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags,
+                                                       from_peer, job_bytes}))
+            unmark_check_queued(r.txid, generation);   // checked later (queue_pending_checks)
         if (count) {
             m_stats.admitted.fetch_add(1, std::memory_order_relaxed);
             if (utxo && m_priced_seq.load(std::memory_order_relaxed) == priced_before)
@@ -887,7 +906,8 @@ private:
     /// The pool's unpriced children of `parent` (admitted before it) are
     /// priced now, and theirs in turn, instead of at the next block.
     void reprice_children(const uint256& parent, core::coin::UTXOViewCache* utxo) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::unique_lock<std::mutex> lock(m_mutex);
+        std::vector<uint256> priced;   // children priced now: their script checks (H2)
         std::deque<uint256> work{parent};
         while (!work.empty()) {
             const uint256 p = work.front();
@@ -907,9 +927,13 @@ private:
                     m_feerate_index.emplace(cit->second.feerate(), cit->first);
                     m_priced_seq.fetch_add(1, std::memory_order_relaxed);
                     work.push_back(cit->first);
+                    priced.push_back(cit->first);
                 }
             }
         }
+        auto jobs = collect_checks_locked(utxo, &priced);
+        lock.unlock();
+        enqueue_collected(jobs);
     }
 
 public:
@@ -955,7 +979,13 @@ public:
         }
         int admitted = 0;
         for (const auto& [txid, tx, from_peer] : ready) {
-            if (!admit_one(tx, utxo, /*count=*/false, from_peer)) {
+            const auto rr = admit_one(tx, utxo, /*count=*/false, from_peer);
+            if (rr && rr->code == Reject::verify_backlog) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                park_orphan_locked(tx, txid, {}, from_peer);   // the next block's retry takes it again
+                continue;
+            }
+            if (!rr) {
                 ++admitted;
                 m_stats.orphans_promoted.fetch_add(1, std::memory_order_relaxed);
                 admitted += promote_orphans_of(txid, utxo);
@@ -1050,11 +1080,12 @@ public:
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
     /// Returns false if the txid is already in the pool.
     bool add_tx_unchecked(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo = nullptr) {
-        return add_tx_impl(tx, utxo, nullptr);
+        return add_tx_impl(tx, utxo, nullptr, false);
     }
 
 private:
-    bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation) {
+    bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation,
+                     bool check_queued) {
         uint256 txid = compute_txid(tx);
         const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
@@ -1072,6 +1103,7 @@ private:
         entry.time_added  = std::time(nullptr);
         entry.dup_inputs  = dup_inputs;
         entry.generation  = ++m_generation;
+        entry.check_queued = check_queued;
         if (generation)
             *generation = entry.generation;
 
@@ -1327,11 +1359,16 @@ public:
     /// (oldest first), without feerates (the test/ suites). The selection's
     /// belt holds here too: no tx no block can carry (an MWEB part, witness
     /// data on a chain without segwit, an outpoint spent twice within it),
-    /// and with script checks on, none whose scripts have not passed.
+    /// and with script checks on, none whose scripts have not passed under
+    /// the next block's flags (and none at all while they are required and
+    /// not set). No production caller: templates use get_sorted_txs_with_fees.
     std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<MutableTransaction> result;
         uint32_t total_weight = 0;
+        if (m_require_script_flags.load() && !m_script_flags)
+            return result;
+        const uint32_t need = m_script_flags ? m_script_flags(spend_height_locked()) : 0;
         for (const auto& [ts, txid] : m_time_index) {
             auto it = m_pool.find(txid);
             if (it == m_pool.end())
@@ -1339,7 +1376,7 @@ public:
             const auto& entry = it->second;
             if (entry.dup_inputs || !block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness()))
                 continue;
-            if (m_script_flags && !entry.scripts_ok)
+            if (m_script_flags && (!entry.scripts_ok || (entry.verified_flags & need) != need))
                 continue;
             if (total_weight + entry.weight > max_weight)
                 continue;
@@ -1652,7 +1689,7 @@ public:
         if (!utxo) return 0;
         const int promoted = retry_orphans(utxo);
         const bool full_view = utxo->anchor_height() == 0;
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::unique_lock<std::mutex> lock(m_mutex);
         int resolved = 0;
         int still_unknown = 0;
         int parked = 0;
@@ -1711,6 +1748,12 @@ public:
                      << (parked > 0 ? " parked=" + std::to_string(parked) : std::string())
                      << (dropped > 0 ? " dropped_invalid=" + std::to_string(dropped) : std::string());
         }
+        // Script checks for what needs one now (H2): txs priced here, txs
+        // admitted while the next height was unknown, and txs verified under
+        // flags the next block now exceeds.
+        auto jobs = collect_checks_locked(utxo, nullptr);
+        lock.unlock();
+        enqueue_collected(jobs);
         return resolved;
     }
 
@@ -2140,7 +2183,13 @@ private:
                 waiting = take_resolved_orphans_locked(candidates, utxo);
             }
             for (const auto& [txid, tx, from_peer] : waiting) {
-                if (!admit_one(tx, utxo, /*count=*/false, from_peer)) {
+                const auto rr = admit_one(tx, utxo, /*count=*/false, from_peer);
+                if (rr && rr->code == Reject::verify_backlog) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    park_orphan_locked(tx, txid, {}, from_peer);   // the next block's retry takes it again
+                    continue;
+                }
+                if (!rr) {
                     ++admitted;
                     m_stats.orphans_promoted.fetch_add(1, std::memory_order_relaxed);
                     work.push_back(txid);
@@ -2344,7 +2393,8 @@ private:
         MutableTransaction                   tx;
         std::vector<core::coin::SpentOutput> spent;
         uint32_t                             flags{0};
-        std::string                          from_peer;
+        std::string                          from_peer;   // empty: a check the pool queued itself (no sender)
+        size_t                               bytes{0};    // its vsize, counted against MAX_SCRIPT_JOB_BYTES
     };
 
     /// The coin each input spends: the view's, else an in-pool parent's
@@ -2384,14 +2434,118 @@ private:
         return m_jobs.size();
     }
 
-    void enqueue_script_job(ScriptJob job) {
+    /// Whether a check from `peer` of `bytes` fits the queue's bounds (all
+    /// jobs, this sender's, their bytes). A check the pool queues itself
+    /// (empty peer) is bounded by the total and the bytes only.
+    bool script_job_fits_locked(const std::string& peer, size_t bytes) const {
+        if (m_jobs.size() >= m_max_jobs || m_job_bytes + bytes > m_max_job_bytes)
+            return false;
+        if (!peer.empty()) {
+            auto it = m_jobs_per_peer.find(peer);
+            if (it != m_jobs_per_peer.end() && it->second >= m_max_jobs_per_peer)
+                return false;
+        }
+        return true;
+    }
+    bool script_job_fits(const std::string& peer, size_t bytes) const {
+        std::lock_guard<std::mutex> lock(m_job_mu);
+        return script_job_fits_locked(peer, bytes);
+    }
+
+    /// Queue a check; false when stopped or past a bound (the tx stays
+    /// unchecked; queue_pending_checks queues it again later).
+    bool enqueue_script_job(ScriptJob job) {
         {
             std::lock_guard<std::mutex> lock(m_job_mu);
-            if (m_worker_stop.load())
-                return;
+            if (m_worker_stop.load() || !script_job_fits_locked(job.from_peer, job.bytes))
+                return false;
+            m_job_bytes += job.bytes;
+            if (!job.from_peer.empty())
+                ++m_jobs_per_peer[job.from_peer];
             m_jobs.push_back(std::move(job));
         }
         m_job_cv.notify_one();
+        return true;
+    }
+
+    /// A job taken off the queue (or dropped): its counts go.
+    void forget_job_locked(const ScriptJob& job) {
+        m_job_bytes -= std::min(m_job_bytes, job.bytes);
+        if (!job.from_peer.empty()) {
+            auto it = m_jobs_per_peer.find(job.from_peer);
+            if (it != m_jobs_per_peer.end() && --it->second == 0)
+                m_jobs_per_peer.erase(it);
+        }
+    }
+
+    void unmark_check_queued(const uint256& txid, uint64_t generation) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pool.find(txid);
+        if (it != m_pool.end() && it->second.generation == generation)
+            it->second.check_queued = false;
+    }
+
+    /// Checks for the pool's txs that need one now (H2): priced since they
+    /// were admitted (every input known), admitted while the next block's
+    /// height was unknown, or verified under flags the next block now
+    /// exceeds (an activation height passed). Only txs with no check
+    /// pending and every coin known (view or in-pool parent); a tx above
+    /// the standard sigop cost leaves the pool with its descendants. `only`
+    /// limits the scan to those txids (a parent's children); else the
+    /// whole pool.
+    std::vector<ScriptJob> collect_checks_locked(core::coin::UTXOViewCache* utxo,
+                                                 const std::vector<uint256>* only) {
+        std::vector<ScriptJob> jobs;
+        const uint32_t h = spend_height_locked();
+        if (!utxo || !m_script_flags || h == 0)
+            return jobs;
+        const uint32_t need = m_script_flags(h);
+        std::vector<std::pair<uint256, uint256>> too_costly;   // (txid, wtxid)
+        auto consider = [&](const uint256& txid, MempoolEntry& e) {
+            if (e.check_queued || (e.scripts_ok && (e.verified_flags & need) == need))
+                return;
+            auto spent = spent_outputs_locked(e.tx, utxo);
+            if (!spent)
+                return;
+            const auto cost = tx_sigop_cost(e.tx, STANDARD_SIGOP_RULES,
+                [&](size_t i) -> const std::vector<unsigned char>* { return &(*spent)[i].script_pubkey; });
+            if (cost && *cost > MAX_STANDARD_TX_SIGOPS_COST) {
+                too_costly.emplace_back(txid, e.wtxid);
+                return;
+            }
+            e.check_queued = true;
+            jobs.push_back(ScriptJob{txid, e.wtxid, e.generation, e.tx, std::move(*spent), need, std::string(),
+                                     (static_cast<size_t>(e.weight) + 3) / 4});
+        };
+        if (only) {
+            for (const auto& txid : *only) {
+                auto it = m_pool.find(txid);
+                if (it != m_pool.end())
+                    consider(it->first, it->second);
+            }
+        } else {
+            for (auto& [txid, e] : m_pool)
+                consider(txid, e);
+        }
+        for (const auto& [txid, wtxid] : too_costly) {
+            if (!m_pool.count(txid))
+                continue;
+            m_stats.by_code[Reject::too_many_sigops].fetch_add(1, std::memory_order_relaxed);
+            note_recent_reject(wtxid);
+            remove_with_descendants_locked(txid);
+        }
+        return jobs;
+    }
+
+    /// Queue checks collected under the lock; one that does not fit stays
+    /// unchecked and is collected again at the next block.
+    void enqueue_collected(std::vector<ScriptJob>& jobs) {
+        for (auto& job : jobs) {
+            const uint256 txid = job.txid;
+            const uint64_t generation = job.generation;
+            if (!enqueue_script_job(std::move(job)))
+                unmark_check_queued(txid, generation);
+        }
     }
 
     void start_script_worker() {
@@ -2415,6 +2569,7 @@ private:
                 }
                 job = std::move(m_jobs.front());
                 m_jobs.pop_front();
+                forget_job_locked(job);
                 m_job_running = true;
             }
             try {
@@ -2422,6 +2577,7 @@ private:
             } catch (const std::exception& e) {
                 LOG_WARNING << "[EMB] Mempool: script check of " << job.txid.GetHex().substr(0, 16)
                             << " did not run: " << e.what() << " (the tx stays unverified)";
+                unmark_check_queued(job.txid, job.generation);
             }
             {
                 std::lock_guard<std::mutex> lock(m_job_mu);
@@ -2491,6 +2647,7 @@ private:
                 m_stats.script_results_stale.fetch_add(1, std::memory_order_relaxed);
             if (passed) {
                 if (current) {
+                    it->second.check_queued = false;
                     it->second.scripts_ok = true;
                     it->second.verified_flags = job.flags;
                     m_stats.scripts_verified.fetch_add(1, std::memory_order_relaxed);
@@ -2603,6 +2760,11 @@ private:
     std::condition_variable m_job_cv;
     mutable std::condition_variable m_idle_cv;
     std::deque<ScriptJob> m_jobs;
+    std::map<std::string, size_t> m_jobs_per_peer;  // waiting checks by sender (m_job_mu)
+    size_t m_job_bytes{0};                          // their vsize (m_job_mu)
+    size_t m_max_jobs{MAX_SCRIPT_JOBS};
+    size_t m_max_jobs_per_peer{MAX_SCRIPT_JOBS_PER_PEER};
+    size_t m_max_job_bytes{MAX_SCRIPT_JOB_BYTES};
     bool m_job_running{false};
     std::atomic<bool> m_worker_stop{false};
     std::atomic<std::thread::id> m_worker_id{};
