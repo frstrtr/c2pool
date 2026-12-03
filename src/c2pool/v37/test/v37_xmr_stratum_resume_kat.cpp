@@ -39,6 +39,10 @@
 //        last read: the template push (SR8a), a login's probe (SR8b, a second
 //        client logs in at a new id), the idle-tick re-probe (SR8c, a parked
 //        login whose own probe gets no job).
+//   SR9  the Path B job source's re-issue (the current template with a new
+//        carried list under a new template id) and the template push: one job
+//        line to each logged-in session; a push with no new id (the list
+//        unchanged): none.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -48,17 +52,22 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
+#include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
 #include "c2pool/v37/xmr/xmr_stratum_listener.hpp"
 
 namespace strat = ::v37::xmr::stratum;
+namespace pb = ::c2pool::xmr::pathb;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -366,6 +375,72 @@ int main() {
                   gotK.substr(0, 50) + "'");
         ::close(k);
         L7.stop();
+    }
+    // ── SR9: the job source's re-issue and the template push ─────────────
+    {
+        pb::PathbJobSource js9([](const pb::PathbTemplate& t, const pb::PathbSession&) -> std::optional<pb::PathbJob> {
+            pb::PathbJob j;
+            j.body.blob.major = 16;
+            j.body.blob.minor = 16;
+            j.body.blob.timestamp = 1700000000ull + t.h;
+            std::copy(t.p_r.begin(), t.p_r.end(), j.body.blob.prev_id.begin());
+            j.body.blob.tree_root.fill(0x5a);
+            j.body.blob.tx_count = 1;
+            j.h = t.h;
+            j.d = t.d;
+            if (t.carried) {
+                j.carried = t.carried->bodies;
+                j.carried_seq = t.carried->seq;
+            }
+            return j;
+        });
+        pb::PathbTemplate t9;
+        t9.status = pb::TemplateStatus::Ok;
+        t9.h = 3000;
+        t9.hf = 16;
+        t9.d = 16;
+        t9.p_r.fill(0x31);
+        auto set1 = std::make_shared<pb::CarriedSet>();
+        set1->seq = 1;
+        t9.carried = set1;
+        const std::uint32_t tid1 = js9.set_template(t9, pb::JobNetwork{});
+        StubVerifier v9; NullSink s9;
+        c2pool::v37n::xmr::o2::StratumListenerOptions o9;
+        o9.bind_host = "127.0.0.1"; o9.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L9(js9, v9, s9, o9);
+        L9.set_session_binder([&js9](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js9.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L9.bind(); !e.empty()) { check("SR9 bind", false, e); return 1; }
+        L9.start();
+        int k9[3];
+        bool logged = true;
+        for (int i = 0; i < 3; ++i) {
+            k9[i] = connect_to(L9.bound_port());
+            send_line(k9[i], kLogin);
+            logged = is_login_result(read_line(k9[i], 3000)) && logged;
+        }
+        auto set2 = std::make_shared<pb::CarriedSet>();
+        set2->seq = 2;
+        const auto q0 = L9.stats().job_pushes;
+        const std::uint32_t tid2 = js9.reissue(set2);
+        L9.notify_new_template();
+        int jobs = 0;
+        for (int i = 0; i < 3; ++i) jobs += count_job_pushes(read_all(k9[i], 600)) == 1 ? 1 : 0;
+        const auto q1 = L9.stats().job_pushes;
+        L9.notify_new_template();   // the list unchanged: no new id
+        int quiet = 0;
+        for (int i = 0; i < 3; ++i) quiet += count_job_pushes(read_all(k9[i], 400));
+        const auto q2 = L9.stats().job_pushes;
+        const std::optional<pb::PathbTemplate> cur9 = js9.current();
+        check("SR9 a re-issue (a new template id, the carried list replaced) pushes one job to each of 3 sessions; a push "
+              "with no new id pushes none",
+              logged && tid2 != 0 && tid2 != tid1 && cur9 && cur9->carried == set2 && jobs == 3 && q1 - q0 == 3 &&
+                  quiet == 0 && q2 == q1,
+              "ids " + std::to_string(tid1) + " -> " + std::to_string(tid2) + ", sessions with one job " +
+                  std::to_string(jobs) + ", pushes +" + std::to_string(q1 - q0) + " then +" + std::to_string(q2 - q1));
+        for (int i = 0; i < 3; ++i) ::close(k9[i]);
+        L9.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
