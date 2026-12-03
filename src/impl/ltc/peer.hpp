@@ -27,7 +27,7 @@ struct Peer
 
     // ── Per-peer remembered-tx store, BYTE-BOUNDED (p2pool parity) ────────
     // p2pool p2p.py bounds this store and raises PeerMisbehavingError('too much
-    // transaction data stored') past the cap. The c2pool port carried the bound
+    // transaction data stored') once it reaches the cap. The c2pool port carried the bound
     // over as two COMMENTED-OUT lines, so a single peer could grow this map
     // without limit: the only erase path is that same peer sending forget_tx,
     // and nothing obliges it to. Full coin::Transaction objects, peer-driven —
@@ -44,9 +44,13 @@ struct Peer
     std::map<uint256, std::int64_t> m_remembered_txs_bytes;
     std::int64_t m_remembered_txs_size = 0;
 
-    // p2pool p2p.py: 2.5 MB, plus its ~100 B per-entry bookkeeping charge. (The
-    // 25000000 in the commented-out line this replaces has one zero too many.)
-    static constexpr std::int64_t MAX_REMEMBERED_TXS_SIZE = 2500000;
+    // p2pool p2p.py max_remembered_txs_size as the LTC network's peers run it
+    // (p2pool-merged-v36@b91879d p2p.py:40 and :561-562): a peer's remembered
+    // set is capped at 25,000,000 bytes, each tx charged its packed size plus
+    // 100 bytes, and a peer whose set reaches the cap is disconnected. Those
+    // peers keep their whole template tx set remembered at ours for the life
+    // of the connection.
+    static constexpr std::int64_t MAX_REMEMBERED_TXS_SIZE = 25000000;
     static constexpr std::int64_t REMEMBERED_TX_OVERHEAD = 100;
 
     /// Store one remembered tx and charge its packed size to this peer.
@@ -75,9 +79,12 @@ struct Peer
         if (m_remembered_txs_size < 0) m_remembered_txs_size = 0;
     }
 
+    /// True once the remembered set reaches the cap (p2pool: `>=`). Checked
+    /// after each entry; within one remember_tx the set only grows, so this
+    /// fires exactly when p2pool's check at the message end would.
     bool remembered_txs_over_cap() const
     {
-        return m_remembered_txs_size > MAX_REMEMBERED_TXS_SIZE;
+        return m_remembered_txs_size >= MAX_REMEMBERED_TXS_SIZE;
     }
 
     // Send side of the tx-pool advertisement: our reconstruction of what this

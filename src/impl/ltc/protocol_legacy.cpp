@@ -323,7 +323,7 @@ void Legacy::HANDLER(remember_tx)
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                             << " exceeded remembered_txs cap ("
-                            << peer->m_remembered_txs_size << " > "
+                            << peer->m_remembered_txs_size << " >= "
                             << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                             << " bytes) — disconnecting";
                 close_connection(peer->addr());
@@ -354,7 +354,7 @@ void Legacy::HANDLER(remember_tx)
         {
             LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                         << " exceeded remembered_txs cap ("
-                        << peer->m_remembered_txs_size << " > "
+                        << peer->m_remembered_txs_size << " >= "
                         << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                         << " bytes) — disconnecting";
             close_connection(peer->addr());
