@@ -292,6 +292,18 @@ public:
     void disconnect() override { }
     void connected(std::shared_ptr<core::Socket> socket) override;
 
+    // core::Factory::Client reports a dial that produced no socket
+    // (ECONNREFUSED / ETIMEDOUT / resolve error) here, not through error() or
+    // close_connection(), which both need a socket. The address leaves the
+    // dialing set, so the next maintenance pass may dial it again. The
+    // Factory calls this only through a live shared_ptr to the node
+    // (set_lifetime; main_bip110 owns the node with make_shared). IO thread.
+    // Inline, as every other coin's node override.
+    void connect_failed(const NetService& addr) override
+    {
+        m_pending_outbound.erase(addr);
+    }
+
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;

@@ -24,6 +24,10 @@
 //       (dashboard.html loadPeers: p.address, p.version, p.incoming, p.uptime).
 //   (c) erase one + republish -> back to the remaining peer only; erase all +
 //       republish -> [] again (empty only when genuinely none).
+//   (d) a dial that produced no socket (a refused loopback port; the node
+//       shared_ptr-owned and set_lifetime'd as main_bip110 owns it) leaves the
+//       dialing set (m_pending_outbound), which the maintenance pass skips:
+//       the next pass may dial the address again.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -121,6 +125,7 @@ struct TestNode : public bip110::pool::Node
     TestNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
         : bip110::pool::Node(ctx, cfg) {}
 
+
     // Build a peer over a real (init'd) socket; register it exactly as the IO
     // thread would (m_peers keyed by nonce; m_outbound_addrs holds outbound addrs).
     void inject(StubCommunicator* stub, LoopbackPair& pair, uint64_t nonce,
@@ -172,6 +177,31 @@ nlohmann::json find_entry(const nlohmann::json& arr, const std::string& address)
 }
 
 } // namespace
+
+// (d): the node as main_bip110 builds it. NodeImpl is a virtual base, so the
+// most-derived class constructs it: (ctx, cfg) here, else its default
+// constructor leaves the Factory's Client without an io_context.
+struct DialNode : public bip110::pool::Node
+{
+    DialNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
+        : bip110::pool::NodeImpl(ctx, cfg), bip110::pool::Node(ctx, cfg) {}
+
+    // As the maintenance pass dials: mark the address as dialing, then connect.
+    void dial(const NetService& a)
+    {
+        this->m_pending_outbound.insert(a);
+        core::Client::connect(a);
+    }
+    bool dialing(const NetService& a) const { return this->m_pending_outbound.contains(a); }
+    // The Factory's report of a dial with no socket, counted, then handled as
+    // shipped.
+    int dial_failures = 0;
+    void connect_failed(const NetService& a) override
+    {
+        ++dial_failures;
+        bip110::pool::Node::connect_failed(a);
+    }
+};
 
 int main()
 {
@@ -268,6 +298,30 @@ int main()
     {
         auto j = node.get_peer_info_json();
         expect_true("[c] feed is EMPTY again once all peers are gone", j.empty());
+    }
+
+    // (d) A dial that produced no socket leaves the dialing set.
+    {
+        std::uint16_t port = 0;
+        {
+            boost::asio::io_context p;
+            boost::asio::ip::tcp::acceptor a(p, {boost::asio::ip::make_address("127.0.0.1"), 0});
+            port = a.local_endpoint().port();
+        }   // closed: a connect to it is refused
+        boost::asio::io_context dial_ioc;
+        Config dial_cfg;
+        auto dn = std::make_shared<DialNode>(&dial_ioc, &dial_cfg);
+        dn->set_lifetime(dn);
+        const NetService refused("127.0.0.1", port);
+        dn->dial(refused);
+        expect_true("[d] the dial is marked as dialing", dn->dialing(refused));
+        for (int i = 0; i < 100 && dn->dial_failures == 0; ++i) {
+            dial_ioc.restart();
+            dial_ioc.run_for(std::chrono::milliseconds(20));
+        }
+        expect_true("[d] the Factory reports the refused dial (connect_failed)", dn->dial_failures == 1);
+        expect_true("[d] a refused dial leaves the dialing set: the next maintenance pass may dial it again",
+                    !dn->dialing(refused));
     }
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
