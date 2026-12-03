@@ -8335,7 +8335,6 @@ int main(int argc, char* argv[]) {
                     c2pool::merged::AuxChainConfig cfg;
                     cfg.symbol       = parts[0];
                     cfg.chain_id     = static_cast<uint32_t>(std::stoul(parts[1]));
-                    ltc::note_merge_mined_chain(cfg.chain_id);   // its merged blocks are always rebuilt (share_check)
                     if (parts.size() >= 4) cfg.rpc_host = parts[2];
                     if (parts.size() >= 4) cfg.rpc_port = static_cast<uint16_t>(std::stoul(parts[3]));
                     if (parts.size() >= 6) cfg.rpc_userpass = parts[4] + ":" + parts[5];

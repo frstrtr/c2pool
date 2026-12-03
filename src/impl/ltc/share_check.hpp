@@ -1848,6 +1848,7 @@ inline void set_merged_coinbase_check_mode(MergedCoinbaseCheckMode m)
 
 struct MergedCoinbaseCheckStats
 {
+    // Each share's merged blocks are counted once (merged_coinbase_first_tally).
     std::atomic<uint64_t> verified{0};       // merged blocks whose coinbase was rebuilt and matched
     std::atomic<uint64_t> unverifiable{0};   // merged blocks of a chain not rebuilt (merged_coinbase_unverifiable)
     std::atomic<uint64_t> unverifiable_tier15{0};   // merged blocks whose window may key a share node-locally
@@ -1860,14 +1861,29 @@ struct MergedCoinbaseCheckStats
 };
 
 // The by-peer and by-tag maps hold at most this many keys; past it, a new key
-// is counted under "(other)".
+// is counted under "|other|" (no tag or address has that form).
 inline constexpr std::size_t MERGED_COINBASE_STATS_MAX_KEYS = 256;
 inline uint64_t merged_coinbase_count_bounded(std::map<std::string, uint64_t>& m, const std::string& key)
 {
     auto it = m.find(key);
     if (it == m.end())
-        it = m.try_emplace(m.size() < MERGED_COINBASE_STATS_MAX_KEYS ? key : std::string("(other)"), 0).first;
+        it = m.try_emplace(m.size() < MERGED_COINBASE_STATS_MAX_KEYS ? key : std::string("|other|"), 0).first;
     return ++it->second;
+}
+
+// True the first time a share's merged blocks are counted in this process. A
+// share checked again (attempt_verify runs the check until the share
+// verifies) is not counted again, so the counters count shares. At most
+// MERGED_COINBASE_TALLY_MAX hashes are held; past it the set starts over.
+inline constexpr std::size_t MERGED_COINBASE_TALLY_MAX = 32768;
+inline bool merged_coinbase_first_tally(const uint256& share_hash)
+{
+    static std::mutex mu;
+    static std::set<uint256> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.size() >= MERGED_COINBASE_TALLY_MAX)
+        seen.clear();
+    return seen.insert(share_hash).second;
 }
 inline MergedCoinbaseCheckStats& merged_coinbase_check_stats()
 {
@@ -1876,7 +1892,8 @@ inline MergedCoinbaseCheckStats& merged_coinbase_check_stats()
 }
 
 // The summary line: logged at the first merged block rebuilt and matched,
-// then at every MERGED_COINBASE_SUMMARY_EVERY-th, the same in both modes.
+// then at every MERGED_COINBASE_SUMMARY_EVERY-th, the same in both modes. Its
+// counters count shares (merged_coinbase_first_tally).
 inline constexpr uint64_t MERGED_COINBASE_SUMMARY_EVERY = 1000;
 inline bool merged_coinbase_summary_due(uint64_t verified)
 {
@@ -2128,40 +2145,15 @@ inline bool merged_chain_is_known(uint32_t chain_id)
 
 inline constexpr uint32_t DOGE_AUX_CHAIN_ID = 0x62;
 
-// The chain ids this node merge-mines (its merged chain configuration).
-struct MergeMinedChains
-{
-    std::mutex mu;
-    std::set<uint32_t> ids;
-};
-inline MergeMinedChains& merge_mined_chains()
-{
-    static MergeMinedChains m;
-    return m;
-}
-inline void note_merge_mined_chain(uint32_t chain_id)
-{
-    auto& m = merge_mined_chains();
-    std::lock_guard<std::mutex> lk(m.mu);
-    m.ids.insert(chain_id);
-}
-inline bool is_merge_mined_chain(uint32_t chain_id)
-{
-    auto& m = merge_mined_chains();
-    std::lock_guard<std::mutex> lk(m.mu);
-    return m.ids.count(chain_id) != 0;
-}
-
 // True when a merged block of the chain is counted as unverifiable instead of
 // rebuilt: a chain whose coinbase carries a witness commitment (the rebuild
-// writes none), or a chain this node neither knows (merged_chain_is_known)
-// nor merge-mines (p2pool data.py :481-483 skips a chain it cannot map).
-// DOGE is always rebuilt.
-inline bool merged_coinbase_unverifiable(uint32_t chain_id, bool witness_commitment, bool merge_mined, bool known)
+// writes none), or a chain not in the aux chain table (merged_chain_is_known),
+// whatever this node's merged chain configuration. DOGE is always rebuilt.
+inline bool merged_coinbase_unverifiable(uint32_t chain_id, bool witness_commitment, bool known)
 {
     if (chain_id == DOGE_AUX_CHAIN_ID)
         return false;
-    return witness_commitment || !(known || merge_mined);
+    return witness_commitment || !known;
 }
 
 // The merged_payout_hash claim against the one expected at the previous
@@ -2278,11 +2270,20 @@ std::string verify_merged_coinbase_commitment(
                         << c2pool::merged::merged_rule_stats().would_reject.load() << " so far): " << why;
     }
 
+    // Each share's merged blocks are counted once (merged_coinbase_first_tally).
+    const bool tally = merged_coinbase_first_tally(share.m_hash);
+    auto& st = merged_coinbase_check_stats();
+
     // A window without V36 weight carries no merged payouts: no merged block
     // is checked (p2pool data.py :485-486). Whether the window has V36 weight
-    // does not depend on the chain.
-    if (tracker.get_v36_merged_weights(share.m_prev_hash, chain_len, max_weight).total_weight.IsNull())
-        return {};
+    // does not depend on the chain. A throw is judged as in the loop below.
+    try {
+        if (tracker.get_v36_merged_weights(share.m_prev_hash, chain_len, max_weight).total_weight.IsNull())
+            return {};
+    } catch (const std::exception& e) {
+        if (tally) ++st.rebuild_errors;
+        return merged_coinbase_verdict(std::string("merged coinbase rebuild: ") + e.what(), share);
+    }
 
     using TrackerType = std::remove_reference_t<TrackerT>;
     for (const auto& info : share.m_merged_coinbase_info) {
@@ -2310,8 +2311,8 @@ std::string verify_merged_coinbase_commitment(
             continue;
         }
         if (merged_coinbase_unverifiable(chain_id, merged_chain_has_witness_commitment(chain_id),
-                                         is_merge_mined_chain(chain_id), merged_chain_is_known(chain_id))) {
-            ++merged_coinbase_check_stats().unverifiable;
+                                         merged_chain_is_known(chain_id))) {
+            if (tally) ++st.unverifiable;
             continue;
         }
 
@@ -2323,7 +2324,7 @@ std::string verify_merged_coinbase_commitment(
         std::string problem;
         try {
             if (tracker.count_merged_node_local_keys(share.m_prev_hash, chain_id) != 0) {
-                ++merged_coinbase_check_stats().unverifiable_tier15;
+                if (tally) ++st.unverifiable_tier15;
                 continue;
             }
             const auto w = tracker.get_merged_payout_weights(share.m_prev_hash, chain_id, /*log_breakdown=*/false);
@@ -2331,13 +2332,14 @@ std::string verify_merged_coinbase_commitment(
                 continue;   // no weights: nothing to rebuild (data.py :485-486)
             problem = merged_coinbase_problem<TrackerType>(w, info);
         } catch (const std::exception& e) {
-            ++merged_coinbase_check_stats().rebuild_errors;
+            if (tally) ++st.rebuild_errors;
             problem = std::string("merged coinbase rebuild: ") + e.what();
         }
         auto why = merged_coinbase_verdict(problem, share);
         if (!why.empty())
             return why;
-        if (merged_coinbase_summary_due(++merged_coinbase_check_stats().verified))
+        // Only a coinbase that matched is verified (log-only accepts the rest).
+        if (problem.empty() && tally && merged_coinbase_summary_due(++st.verified))
             LOG_INFO << merged_coinbase_summary_line();
     }
 
