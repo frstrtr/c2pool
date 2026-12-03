@@ -942,8 +942,17 @@ nlohmann::json Bip110WorkSource::mining_submit(
                                    "address (user=" << username << ") — not a "
                                    "BIP-110 address; refusing to misdirect funds";
             }
-            if (payout_script.empty()) payout_script = donation_script_;
-            create_share_fn_(mint_cb, hdr, *job, payout_script);
+            // A payout whose private key is public (core/known_key_payout.hpp)
+            // mints no share, for that payout or for any other script. The won
+            // block is relayed whatever the payout.
+            if (core::is_known_key_payout_script(payout_script)) {
+                LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
+                            << username << "): " << core::known_key_payout_refusal(username)
+                            << " (block relayed, no share minted)";
+            } else {
+                if (payout_script.empty()) payout_script = donation_script_;
+                create_share_fn_(mint_cb, hdr, *job, payout_script);
+            }
         }
         return nlohmann::json(true);
     }
@@ -953,7 +962,9 @@ nlohmann::json Bip110WorkSource::mining_submit(
     // the callback mints via bip110::pool::create_local_share. The payout_script
     // is derived here from the authorized username (the miner's own address),
     // falling back to the node-owner/donation script — the same identity the
-    // coinbase pays — so the minted share's PPLNS payout is consistent.
+    // coinbase pays — so the minted share's PPLNS payout is consistent. A
+    // known-key payout (core/known_key_payout.hpp) mints no share and the
+    // submit is refused.
     if (create_share_fn_) {
         std::vector<unsigned char> coinbase;
         {
@@ -975,13 +986,17 @@ nlohmann::json Bip110WorkSource::mining_submit(
                                "address (user=" << username << ") — not a BIP-110 "
                                "address; refusing to misdirect funds";
         }
-        // A payout whose private key is public (core/known_key_payout.hpp):
-        // mining.authorize refuses such a login, so this only holds the line
-        // if one reaches here; the share then pays the donation script.
+        // A payout whose private key is public (core/known_key_payout.hpp)
+        // mints no share, for that payout or for any other script: the submit
+        // is refused with error 24 and the reason. mining.authorize refuses
+        // such a login as well.
         if (core::is_known_key_payout_script(payout_script)) {
+            const std::string why = core::known_key_payout_refusal(username);
             LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
-                        << username << "): " << core::known_key_payout_refusal(username);
-            payout_script.clear();
+                        << username << "): " << why << " (no share minted)";
+            return nlohmann::json::array({
+                false, nlohmann::json::array({24, "Unauthorized: " + why, nullptr})
+            });
         }
         if (payout_script.empty()) payout_script = donation_script_;
         create_share_fn_(coinbase, hdr, *job, payout_script);
