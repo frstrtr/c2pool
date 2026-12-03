@@ -402,6 +402,32 @@ void run_known_key_submit()
                     "none to the donation script)", o.minted.empty());
         expect_true("[KK] known-key won-block arm: reply true", o.reply == nlohmann::json(true));
     }
+    // (c) The job's committed payout is the known-key script (share_payout_for
+    // reads job.payout_script), the login an ordinary one: no share on either
+    // arm, the share arm refused, the won block relayed.
+    job.has_payout = true;
+    job.payout_script = key_script;
+    {
+        const Outcome o = submit(control_addr, share_nonce);
+        expect_true("[KK] known-key job payout, share arm: create_share_fn not called", o.minted.empty());
+        expect_true("[KK] known-key job payout, share arm: reply [false, [24, ...]]",
+                    o.reply.is_array() && o.reply.size() == 2 && o.reply[0] == false
+                        && o.reply[1].is_array() && o.reply[1].size() == 3 && o.reply[1][0] == 24);
+    }
+    {
+        const Outcome o = submit(control_addr, block_nonce);
+        expect_true("[KK] known-key job payout, won-block arm: the block reached submit_block_fn", o.relayed == 1);
+        expect_true("[KK] known-key job payout, won-block arm: create_share_fn not called", o.minted.empty());
+    }
+    // The job's committed payout an ordinary script: one share paying it.
+    job.payout_script = control_script;
+    {
+        const Outcome o = submit(key_addr, share_nonce);
+        expect_true("[KK] control job payout: exactly one share minted, paying the job's payout",
+                    o.minted.size() == 1 && o.minted[0] == control_script);
+    }
+    job.has_payout = false;
+    job.payout_script.clear();
 }
 
 } // namespace
