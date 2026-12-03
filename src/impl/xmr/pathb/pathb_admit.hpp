@@ -489,14 +489,17 @@ public:
     ClosureWalk(const AdmitEnv& env, const OwnChain& own) : env_(env), own_(own), closure_(true) {}
 
     // The walk of a carried receipt's tip t.
-    // claim_based, walked and refuted_sets accumulate over the frame's tips.
-    WalkResult walk_tip(const Hash32& t) {
+    // claim_based, walked and refuted_sets accumulate over the frame's tips. with_sets false: walked, refuted_sets
+    // and tokens are left empty (the walk and its verdict are the same).
+    WalkResult walk_tip(const Hash32& t, bool with_sets = true) {
         WalkResult out;
         const Res r = resolve_id(t);
         out.claim_based = claim_;
-        out.walked.assign(walked_.begin(), walked_.end());
-        out.refuted_sets = refuted_;
-        out.tokens = tokens_;
+        if (with_sets) {
+            out.walked.assign(walked_.begin(), walked_.end());
+            out.refuted_sets = refuted_;
+            out.tokens = tokens_;
+        }
         switch (r.kind) {
             case Kind::Pass:
                 out.f = r.st->f;
@@ -1172,6 +1175,12 @@ inline AdmitResult window_defer(const AdmitEnv& env, const TipWindow& tw, const 
         case WindowDefer::Inconsistent: return defer(Missing::MissingBlock, row, idx, tw.missing_id);
         case WindowDefer::MissingWeights: return defer(Missing::MissingWeights, row, idx, tw.missing_id);
         case WindowDefer::MissingBucket: {
+            if (tw.pending && !env.store.adopt_bound()) {
+                // a pending bin of a store without an adopt bound: no served bucket fills it (no fetch, no re-run)
+                AdmitResult r = defer(Missing::MissingEntries, row, idx);
+                r.fetch_bin = tw.missing_bin;
+                return r;
+            }
             // FC_GETBUCKETS at a bound carrier on the best chain above the bin's seal
             AdmitResult r = defer(Missing::MissingBucket, row, idx, env.store.best_tip());
             r.fetch_bin = tw.missing_bin;
@@ -1692,6 +1701,8 @@ struct ParkedFrame {
     bool rewalk = false;
     std::uint64_t walks = 0;
     bool solicited = false;  // a reply to the node's own request (P-21; not counted in P-15)
+    std::uint64_t src = 0;   // the sender's source key recorded at its enqueue (0: none recorded)
+    std::uint8_t key_fails = 0;  // its job's count of tip events with its seed's keying failed
 };
 
 class DeferredCarriers {
@@ -1749,10 +1760,14 @@ public:
 
     // Parks a DEFERred frame (by its digest). ParentUnknown: the waiting entry
     // (id, claimed parent) is registered in the tree. Returns false when the
-    // digest is held already, or for ParentUnknown when the carrier or its
-    // parent is held (the caller runs such a frame again).
+    // digest is held already (the stored copy takes the larger count), or for
+    // ParentUnknown when the carrier or its parent is held (the caller runs
+    // such a frame again).
     bool park(CarrierTree& tree, ParkedFrame f) {
-        if (frames_.count(f.digest) != 0) return false;
+        if (const auto held = frames_.find(f.digest); held != frames_.end()) {
+            held->second.key_fails = std::max(held->second.key_fails, f.key_fails);
+            return false;
+        }
         f.seq = ++seq_;
         if (f.cause == Missing::ParentUnknown) {
             if (tree.find(f.id) != nullptr) return false;      // placed already

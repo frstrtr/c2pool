@@ -39,7 +39,7 @@ jobs:
     name: BCH gate G3a — populated-regtest block production
     # Skipped on the merge queue's merge_group run (called from ci-required.yml);
     # the skip reports success under the required "caller / job" context.
-    if: github.event_name != 'merge_group'
+    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue')) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     # ccache for the gate's from-source c2pool build: cmake reads
     # CMAKE_<LANG>_COMPILER_LAUNCHER from the env as cache-var defaults, so the
