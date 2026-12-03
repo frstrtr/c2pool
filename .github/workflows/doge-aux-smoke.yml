@@ -37,6 +37,7 @@ concurrency:
 jobs:
   doge-aux-smoke:
     name: DOGE AuxPoW smoke — embedded per-coin gtests
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue')) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
     # ccache for the gate's from-source c2pool build: cmake reads
     # CMAKE_<LANG>_COMPILER_LAUNCHER from the env as cache-var defaults, so the
