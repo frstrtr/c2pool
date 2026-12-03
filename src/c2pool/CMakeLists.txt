@@ -148,6 +148,12 @@ target_link_libraries(c2pool
 )
 target_link_libraries(c2pool c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# Script verification (core_script_verify -> btclibs_script, the vendored
+# Bitcoin Core interpreter) is linked into no binary yet. Build it with this
+# target anyway: the Windows and macOS CI jobs build only `c2pool`, and this is
+# how they compile the interpreter against their own libsecp256k1. Build order
+# only; the c2pool binary is unchanged.
+add_dependencies(c2pool core_script_verify)
 
 # Enhanced version with explicit name (for backward compatibility)
 add_executable(c2pool_enhanced main_ltc.cpp)
@@ -532,8 +538,13 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
 # coinbase-only.
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
+    bip110_relay_template_kat.cpp
+    bip110_template_finality_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )

@@ -69,8 +69,12 @@
 //     confirmed transactions leave the mempool only as they expire);
 //   - transactions: fetched from the first announcer; the others are kept,
 //     and one not received after kCoinPoolTxRetrySec is asked of the next.
-//     At most kCoinPoolSeenTxMax tracked, the oldest evicted first, each for
-//     kCoinPoolSeenTtlSec;
+//     At most kCoinPoolSeenTxMax records, the oldest dropped first, each for
+//     kCoinPoolSeenTtlSec; a caller's fetch of one asked before renews its
+//     ask with a new record, and a dropped record takes its transaction only
+//     when it is that transaction's newest. Announcements and deliveries
+//     reach the relay sink (on_tx_announced, on_tx_from) only from a peer
+//     that relays witness data (PoolPeer::witness);
 //   - a won block goes to every pooled peer with a completed handshake; the
 //     same bytes (SHA256d of the whole block) once per kCoinPoolRelayDedupSec;
 //   - the dashboard rows: one per pooled peer with a completed handshake;
@@ -87,6 +91,7 @@
 
 #include "header_source_step.hpp"
 
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>
@@ -150,6 +155,20 @@ inline constexpr int64_t kCoinPoolBodyHoldSec       = 60;
 inline constexpr uint32_t kCoinPoolMaxBodyGap       = 6;
 inline constexpr int64_t kCoinPoolSeenTtlSec        = 600;
 inline constexpr int64_t kCoinPoolTxRetrySec        = 60;
+
+/// The key a relay quorum (core::coin::TxAnnounceQuorum) notes for a pooled
+/// peer: its own key when it is the protected peer (the configured local
+/// daemon) or routable; else the one shared key kRelayNonRoutableKey, so every
+/// non-routable peer (loopback, private, link-local, ...) counts as a single
+/// network group, however many there are and on whichever ports.
+inline constexpr const char* kRelayNonRoutableKey = "non-routable";
+inline std::string relay_quorum_key(const std::string& peer_key, const std::optional<std::string>& protected_key)
+{
+    if (protected_key && peer_key == *protected_key)
+        return peer_key;
+    const std::string host = core::coin::TxAnnounceQuorum::host_of(peer_key);
+    return classify_address(host) == AddrClass::routable ? peer_key : std::string(kRelayNonRoutableKey);
+}
 inline constexpr size_t  kCoinPoolTxAnnouncersMax   = 8;
 inline constexpr size_t  kCoinPoolSeenTxMax         = 50000;
 inline constexpr int64_t kCoinPoolRelayDedupSec     = 120;
@@ -369,6 +388,14 @@ public:
         for (const auto& h : txids)
             request_tx(h);
     }
+    /// BIP 339: the peer negotiated wtxidrelay, so it announces transactions
+    /// by wtxid (MSG_WTX), and a transaction it announced is asked of it by
+    /// wtxid (request_wtxs: getdata MSG_WTX). Default: no.
+    virtual bool        wtxidrelay() const { return false; }
+    virtual void        request_wtxs(const std::vector<uint256>& wtxids) { request_txs(wtxids); }
+    /// The peer relays witness data (it advertises NODE_WITNESS where the
+    /// connection knows its services). Default: yes.
+    virtual bool        witness() const { return true; }
 };
 
 /// What the pool needs from its surroundings.
@@ -438,6 +465,13 @@ struct BasicCoinPeerPoolHost {
     std::function<void(const std::string& key)>              on_unconnecting_headers;
     std::function<void(const uint256&)>                      on_block_announced;  // optional
     std::function<void(const Transaction&)>                  on_tx;               // optional
+    /// Relay eligibility (optional): every transaction announcement a
+    /// wtxidrelay slot makes (BIP 339: the id is a wtxid; a txid
+    /// announcement is never reported), and every transaction a slot
+    /// delivers (asked of it, before on_tx), each with that slot's key; from
+    /// a slot whose peer relays witness data (PoolPeer::witness) only.
+    std::function<void(const uint256& id, const std::string& key)>      on_tx_announced;
+    std::function<void(const std::string& key, const Transaction& tx)> on_tx_from;
     /// A valid block body, once, on arrival (mempool cleanup, work refresh).
     std::function<void(const BlockType&)>                    on_full_block;       // optional
     /// The same body in chain order (the UTXO connect; optional). For a body
@@ -616,9 +650,9 @@ public:
 
     /// getdata for `txids` from one pooled peer with a completed handshake,
     /// the next one each call (a caller's own fetches, such as the parents a
-    /// mempool needs to price a transaction; not tracked, and not retried).
-    /// A transaction that arrives goes to on_tx like any other. Returns the
-    /// number of peers asked (0 or 1).
+    /// mempool needs to price a transaction; not retried). Each is recorded as
+    /// asked of that peer, so its answer goes to on_tx like any other. Returns
+    /// the number of peers asked (0 or 1).
     size_t request_txs(const std::vector<uint256>& txids)
     {
         if (txids.empty())
@@ -627,6 +661,9 @@ public:
         if (live.empty())
             return 0;
         Slot* s = live[m_req_rr++ % live.size()];
+        const auto t = now();
+        for (const auto& h : txids)
+            note_tx_asked(h, *s, t);
         s->peer->request_txs(txids);
         return 1;
     }
@@ -731,6 +768,16 @@ private:
         uint64_t              asked{0};
         std::vector<uint64_t> announcers;   // not asked yet, in order
         bool                  received{false};
+        bool                  wtxid{false};   // the id is a wtxid (announced by a wtxidrelay peer)
+        uint64_t              record{0};      // its newest record (TxRecord::seq)
+    };
+
+    /// When a transaction was asked (the order of m_tx_order); a record older
+    /// than its transaction's newest is dropped without it.
+    struct TxRecord {
+        Clock::time_point at;
+        uint256           hash;
+        uint64_t          seq;
     };
 
     struct PublishedRow {
@@ -1224,6 +1271,9 @@ private:
             m_bodies.at(hash).eligible = eligible;
             return true;
         }
+        // A txid (MSG_TX) announcement is never noted.
+        if (m_host.on_tx_announced && s->peer->wtxidrelay() && s->peer->witness())
+            m_host.on_tx_announced(hash, key);
         auto it = m_txs.find(hash);
         if (it != m_txs.end()) {
             TxState& tx = it->second;
@@ -1233,15 +1283,13 @@ private:
                 tx.announcers.push_back(s->id);
             return false;
         }
-        while (m_txs.size() >= kCoinPoolSeenTxMax && !m_tx_order.empty()) {
-            m_txs.erase(m_tx_order.front().second);   // the oldest first
-            m_tx_order.pop_front();
-        }
-        TxState tx;
+        TxState& tx = m_txs[hash];
         tx.asked_at = t;
         tx.asked = s->id;
-        m_txs.emplace(hash, std::move(tx));
-        m_tx_order.emplace_back(t, hash);
+        // A wtxidrelay peer announces by wtxid (BIP 339), and its driver asks
+        // for an announced id with the matching getdata.
+        tx.wtxid = s->peer->wtxidrelay();
+        record_tx(hash, tx, t);
         return true;
     }
 
@@ -1284,21 +1332,61 @@ private:
 
     void on_tx(const std::string& key, uint64_t id, const Transaction& tx)
     {
-        if (!find(key, id))
+        Slot* s = find(key, id);
+        if (!s)
             return;
         auto it = m_txs.find(Coin::txid(tx));
         if constexpr (requires(const Transaction& x) { x.HasWitness(); }) {
             if (it == m_txs.end() && tx.HasWitness())
                 it = m_txs.find(Coin::wtxid(tx));
         }
-        if (it != m_txs.end()) {
-            if (it->second.received)
-                return;   // already passed on
-            it->second.received = true;
-            it->second.announcers.clear();
-        }
+        // Only a transaction asked of this connection is passed on: one never
+        // asked for, or asked of another peer, is dropped.
+        if (it == m_txs.end() || it->second.asked != id)
+            return;
+        if (it->second.received)
+            return;   // already passed on
+        it->second.received = true;
+        it->second.announcers.clear();
+        if (m_host.on_tx_from && s->peer->witness())
+            m_host.on_tx_from(key, tx);
         if (m_host.on_tx)
             m_host.on_tx(tx);
+    }
+
+    /// A new record of `hash` (asked at `t`), the newest of `tx`; at most
+    /// kCoinPoolSeenTxMax records, the oldest dropped first.
+    void record_tx(const uint256& hash, TxState& tx, Clock::time_point t)
+    {
+        tx.record = ++m_tx_seq;
+        while (m_tx_order.size() >= kCoinPoolSeenTxMax)
+            drop_oldest_tx_record();
+        m_tx_order.push_back(TxRecord{t, hash, tx.record});
+    }
+
+    /// The oldest record goes; its transaction goes with it unless it has a
+    /// newer record (asked again since).
+    void drop_oldest_tx_record()
+    {
+        const TxRecord r = m_tx_order.front();
+        m_tx_order.pop_front();
+        auto it = m_txs.find(r.hash);
+        if (it != m_txs.end() && it->second.record == r.seq)
+            m_txs.erase(it);
+    }
+
+    /// Record `hash` as asked of `s` now (a caller's fetch): its answer from
+    /// `s` is passed on. One asked before is asked anew (a new record); one
+    /// already passed on stays so.
+    void note_tx_asked(const uint256& hash, Slot& s, Clock::time_point t)
+    {
+        auto it = m_txs.find(hash);
+        if (it != m_txs.end() && it->second.received)
+            return;
+        TxState& tx = it != m_txs.end() ? it->second : m_txs[hash];
+        tx.asked = s.id;
+        tx.asked_at = t;
+        record_tx(hash, tx, t);
     }
 
     /// A transaction not received kCoinPoolTxRetrySec after it was asked for
@@ -1314,7 +1402,16 @@ private:
                 Slot* s = find_id(next);
                 if (!s || !s->peer->handshaked())
                     continue;
-                s->peer->request_tx(hash);
+                // A wtxid is asked by wtxid, of a wtxidrelay peer only; a txid
+                // of any peer (by txid; for a tx without witness the two are
+                // the same id).
+                if (tx.wtxid) {
+                    if (!s->peer->wtxidrelay())
+                        continue;
+                    s->peer->request_wtxs({hash});   // getdata MSG_WTX
+                } else {
+                    s->peer->request_tx(hash);
+                }
                 tx.asked = next;
                 tx.asked_at = t;
                 break;
@@ -1324,10 +1421,8 @@ private:
 
     void prune_seen(Clock::time_point t)
     {
-        while (!m_tx_order.empty() && secs(t - m_tx_order.front().first) >= kCoinPoolSeenTtlSec) {
-            m_txs.erase(m_tx_order.front().second);
-            m_tx_order.pop_front();
-        }
+        while (!m_tx_order.empty() && secs(t - m_tx_order.front().at) >= kCoinPoolSeenTtlSec)
+            drop_oldest_tx_record();
     }
 
     void on_full_block(const std::string& key, uint64_t id, const BlockType& block)
@@ -1680,7 +1775,8 @@ private:
     std::map<uint256, Body>    m_bodies;
     std::map<uint256, Held>    m_held;
     std::map<uint256, TxState> m_txs;
-    std::deque<std::pair<Clock::time_point, uint256>> m_tx_order;   // oldest first
+    std::deque<TxRecord>       m_tx_order;   // oldest first
+    uint64_t                   m_tx_seq{0};
     std::map<uint256, std::pair<Clock::time_point, size_t>> m_relayed;
 
     // Any thread.

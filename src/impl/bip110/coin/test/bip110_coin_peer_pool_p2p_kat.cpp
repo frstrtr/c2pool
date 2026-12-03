@@ -28,6 +28,12 @@
 //       connected in chain order by the BLAKE2b identity; the won-block relay,
 //       the mempool's parent fetches, the fan-out (relay and crawl only, never
 //       a pooled peer), the driver and the dashboard.
+//   [T] peer_has_witness follows the NODE_WITNESS bit of the peer's
+//       version (none before it). BIP 339: wtxidrelay goes before verack to
+//       a 70016 peer only, the peer's counts before its verack only, and
+//       both make it negotiated; negotiated, a MSG_WTX inv and request_wtx
+//       ask by MSG_WTX and a MSG_TX inv is ignored; not negotiated, a MSG_TX
+//       inv asks by MSG_WITNESS_TX and a MSG_WTX inv is ignored.
 
 #include <impl/bip110/coin/coin_peer_pool_p2p.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
@@ -41,6 +47,7 @@
 
 #include <boost/asio.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +208,25 @@ bool near_after(const std::string& src, size_t from, const char* what, size_t wi
     return at != std::string::npos && at - from <= window;
 }
 
+/// The messages the far end of a loopback socket has received so far:
+/// (command, payload) by the P2P framing (magic, command, length, checksum).
+std::vector<std::pair<std::string, std::vector<unsigned char>>> read_messages(boost::asio::ip::tcp::socket& s)
+{
+    std::vector<unsigned char> buf(s.available());
+    if (!buf.empty())
+        boost::asio::read(s, boost::asio::buffer(buf));
+    std::vector<std::pair<std::string, std::vector<unsigned char>>> out;
+    for (size_t at = 0; at + 24 <= buf.size();) {
+        std::string cmd(reinterpret_cast<const char*>(&buf[at + 4]), 12);
+        cmd = cmd.substr(0, cmd.find('\0'));
+        const uint32_t len = buf[at + 16] | (buf[at + 17] << 8) | (buf[at + 18] << 16) | (uint32_t(buf[at + 19]) << 24);
+        if (at + 24 + len > buf.size()) break;
+        out.emplace_back(cmd, std::vector<unsigned char>(buf.begin() + at + 24, buf.begin() + at + 24 + len));
+        at += 24 + len;
+    }
+    return out;
+}
+
 } // namespace
 
 int run_coin_peer_pool_p2p_kat()
@@ -242,9 +268,8 @@ int run_coin_peer_pool_p2p_kat()
                                                  inventory_type(inventory_type::tx, th),
                                                  inventory_type(inventory_type::wtx, wh)}),
                      NetService("127.0.0.1", 8333));
-        CHECK(asked.size() == 3 && asked[0] == std::make_pair(bh, true)
-                  && asked[1] == std::make_pair(th, false) && asked[2] == std::make_pair(wh, false),
-              "[B] the filter is asked about the block, the tx and the wtx");
+        CHECK(asked.size() == 2 && asked[0] == std::make_pair(bh, true) && asked[1] == std::make_pair(th, false),
+              "[B] the filter is asked about the block and the tx (a MSG_WTX inv without wtxidrelay is ignored)");
         CHECK(announced == std::vector<uint256>{bh}, "[B] the block announcement still reaches the sink");
     }
 
@@ -334,8 +359,9 @@ int run_coin_peer_pool_p2p_kat()
                                                       more_ran = true;
                                                       d.enable_getaddr_discovery();
                                                   });
-            auto* pooled = dynamic_cast<NodeP2PPoolPeer<KatConfig>*>(peer.get());
-            CHECK(pooled != nullptr, "[E] make_pool_peer builds a NodeP2PPoolPeer");
+            auto* stopping = dynamic_cast<StoppingPoolPeer<KatConfig>*>(peer.get());
+            const NodeP2PPoolPeer<KatConfig>* pooled = stopping ? &stopping->inner() : nullptr;
+            CHECK(pooled != nullptr, "[E] make_pool_peer builds a NodeP2PPoolPeer (stopped on drop)");
             if (pooled) {
                 CHECK(pooled->lifetime_managed(), "[E] the driver's lifetime is tracked");
                 CHECK(pooled->label() == "CoinP2P 127.0.0.1:1", "[E] the driver is labelled by its peer");
@@ -581,6 +607,128 @@ int run_coin_peer_pool_p2p_kat()
             ++rows;
         CHECK(rows == 2 && has(src, "coin_pool ? coin_pool->live_count() : 0"),
               "[F] the dashboard lists and counts the pooled peers");
+    }
+
+    // ── [T] NODE_WITNESS, from the peer's version ─────────────────────────────
+    {
+        constexpr uint64_t kWitness = uint64_t{1} << 3;
+        for (const uint64_t services : {1 | kWitness | p2p::COIN_NODE_BLAKE2B, 1 | p2p::COIN_NODE_BLAKE2B}) {
+            boost::asio::io_context ioc;
+            KatConfig cfg;
+            bip110::interfaces::Node sink;
+            auto node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+            boost::asio::ip::tcp::acceptor acc(ioc, {boost::asio::ip::make_address("127.0.0.1"), 0});
+            auto mine = std::make_unique<boost::asio::ip::tcp::socket>(ioc);
+            mine->connect(acc.local_endpoint());
+            boost::asio::ip::tcp::socket theirs(ioc);
+            acc.accept(theirs);
+            node->connected(core::make_socket(std::move(mine), core::connection_type::outgoing, node.get()));
+            CHECK(!node->peer_has_witness(), "[T] before the peer's version: no NODE_WITNESS");
+            node->handle(p2p::message_version::make_raw(
+                             70016, services, core::timestamp(),
+                             addr_t{services, NetService("127.0.0.1", 8333)},
+                             addr_t{services, NetService("0.0.0.0", 8333)},
+                             core::random::random_nonce(), "/kat:1.0/", 100),
+                         NetService("127.0.0.1", 8333));
+            if (services & kWitness)
+                CHECK(node->peer_has_witness(), "[T] a version with NODE_WITNESS: peer_has_witness");
+            else
+                CHECK(!node->peer_has_witness(), "[T] a version without NODE_WITNESS: not peer_has_witness");
+        }
+    }
+
+    // ── [T] BIP 339 wtxidrelay; announcements by the negotiated kind ──────────
+    {
+        // A driver connected over loopback; `ver` and `services` are its
+        // peer's version; then the peer's wtxidrelay (before its verack) if
+        // `peer_wtxidrelay`.
+        struct Wired {
+            boost::asio::io_context ioc;
+            KatConfig cfg;
+            bip110::interfaces::Node sink;
+            std::shared_ptr<KatNode> node;
+            boost::asio::ip::tcp::acceptor acc{ioc, {boost::asio::ip::make_address("127.0.0.1"), 0}};
+            boost::asio::ip::tcp::socket theirs{ioc};
+            std::vector<std::pair<std::string, std::vector<unsigned char>>> msgs;
+            Wired(uint32_t ver, uint64_t services, bool peer_wtxidrelay)
+            {
+                node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+                auto mine = std::make_unique<boost::asio::ip::tcp::socket>(ioc);
+                mine->connect(acc.local_endpoint());
+                acc.accept(theirs);
+                node->connected(core::make_socket(std::move(mine), core::connection_type::outgoing, node.get()));
+                node->handle(p2p::message_version::make_raw(
+                                 ver, services, core::timestamp(),
+                                 addr_t{services, NetService("127.0.0.1", 8333)},
+                                 addr_t{services, NetService("0.0.0.0", 8333)},
+                                 core::random::random_nonce(), "/kat:1.0/", 100),
+                             NetService("127.0.0.1", 8333));
+                if (peer_wtxidrelay)
+                    node->handle(p2p::message_wtxidrelay::make_raw(), NetService("127.0.0.1", 8333));
+            }
+            /// What the driver wrote so far: commands, and the inventory types of its getdata.
+            std::vector<std::string> cmds;
+            std::vector<uint32_t> getdata_types;
+            void drain()
+            {
+                ioc.run_for(std::chrono::milliseconds(150));
+                for (const auto& [cmd, payload] : read_messages(theirs)) {
+                    cmds.push_back(cmd);
+                    if (cmd != "getdata" || payload.size() < 1) continue;
+                    for (size_t at = 1; at + 36 <= payload.size(); at += 36)
+                        getdata_types.push_back(static_cast<uint32_t>(payload[at])
+                                                | (static_cast<uint32_t>(payload[at + 1]) << 8)
+                                                | (static_cast<uint32_t>(payload[at + 2]) << 16)
+                                                | (static_cast<uint32_t>(payload[at + 3]) << 24));
+                }
+            }
+        };
+        constexpr uint64_t kWitness = uint64_t{1} << 3;
+        const uint64_t fork_witness = 1 | kWitness | p2p::COIN_NODE_BLAKE2B;
+        using p2p::inventory_type;
+        const NetService from("127.0.0.1", 8333);
+        const uint256 h1 = sha256d_of(v2_header(51)), h2 = sha256d_of(v2_header(52));
+
+        // Negotiated: wtxidrelay before verack both ways; a MSG_WTX inv is
+        // fetched by MSG_WTX, a MSG_TX inv is ignored; request_wtx asks by MSG_WTX.
+        Wired neg(70016, fork_witness, true);
+        neg.drain();
+        const auto wr = std::find(neg.cmds.begin(), neg.cmds.end(), "wtxidrelay");
+        const auto va = std::find(neg.cmds.begin(), neg.cmds.end(), "verack");
+        CHECK(wr != neg.cmds.end() && va != neg.cmds.end() && wr < va,
+              "[T] version 70016: wtxidrelay is sent, before verack");
+        CHECK(neg.node->wtxidrelay_negotiated(), "[T] the peer's wtxidrelay before its verack: negotiated");
+        neg.node->handle(p2p::message_inv::make_raw({inventory_type(inventory_type::wtx, h1)}), from);
+        neg.node->handle(p2p::message_inv::make_raw({inventory_type(inventory_type::tx, h2)}), from);
+        neg.node->request_wtx({h2});
+        neg.drain();
+        CHECK(neg.getdata_types == (std::vector<uint32_t>{5, 5}),
+              "[T] negotiated: a MSG_WTX inv and request_wtx ask by MSG_WTX; a MSG_TX inv is ignored");
+
+        // Not negotiated (the peer sent no wtxidrelay): a MSG_TX inv is
+        // fetched by MSG_WITNESS_TX, a MSG_WTX inv is ignored.
+        Wired plain(70016, fork_witness, false);
+        plain.node->handle(p2p::message_inv::make_raw({inventory_type(inventory_type::wtx, h1)}), from);
+        plain.node->handle(p2p::message_inv::make_raw({inventory_type(inventory_type::tx, h2)}), from);
+        plain.drain();
+        CHECK(!plain.node->wtxidrelay_negotiated()
+                  && plain.getdata_types == (std::vector<uint32_t>{0x40000001}),
+              "[T] not negotiated: a MSG_TX inv asks by MSG_WITNESS_TX; a MSG_WTX inv is ignored");
+
+        // Version 70015: no wtxidrelay sent, and the peer's is ignored.
+        Wired old(70015, fork_witness, true);
+        old.drain();
+        CHECK(std::find(old.cmds.begin(), old.cmds.end(), "wtxidrelay") == old.cmds.end()
+                  && std::find(old.cmds.begin(), old.cmds.end(), "verack") != old.cmds.end()
+                  && !old.node->wtxidrelay_negotiated(),
+              "[T] version 70015: verack, no wtxidrelay, the peer's not negotiated");
+
+        // A wtxidrelay after the handshake completed is ignored.
+        Wired late(70016, fork_witness, false);
+        late.node->handle(p2p::message_verack::make_raw(), from);
+        late.node->handle(p2p::message_wtxidrelay::make_raw(), from);
+        CHECK(!late.node->peer_wtxidrelay() && !late.node->wtxidrelay_negotiated(),
+              "[T] a wtxidrelay after verack is ignored");
     }
 
     std::printf("%s\n", g_fail == 0 ? "bip110_coin_peer_pool_p2p_kat PASS" : "bip110_coin_peer_pool_p2p_kat FAIL");
