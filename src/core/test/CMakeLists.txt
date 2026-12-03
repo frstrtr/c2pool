@@ -294,6 +294,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # sigop_cost_test.cpp: core/coin/sigop_cost.hpp on the scriptSig shapes
     # Core's GetSigOpCount(scriptSig) / CountWitnessSigOps read (the last
     # push of a push-only scriptSig; 0 when it does not parse). Same folding.
+    # package_limits_test.cpp: core/coin/package_limits.hpp, Core's mempool
+    # package limits over a toy pool in any arrival order (BIP110's admission
+    # KAT set), the walk bound under a pool's resource limits, NO_LIMITS.
+    # Same folding.
     # stratum_refusal_log_test.cpp: the rate limit on the stratum server's
     # "connection refused" WARN lines (core/stratum_refusal_log.hpp, header
     # only): first refusal at once, then one summary per window. Same folding.
@@ -405,6 +409,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         netaddress_resolution_test.cpp
         p2p_message_stats_test.cpp
         pack_test.cpp
+        package_limits_test.cpp
         packet_test.cpp
         payout_manager_rules_test.cpp
         pool_luck_test.cpp
