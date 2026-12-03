@@ -359,7 +359,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
                    main_dgb_wiring_test.cpp dormant_chain_revive_test.cpp mint_retry_test.cpp
-                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp
+                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp share_version_set_test.cpp
                    v35_share_info_test.cpp oracle_vectors_test.cpp start_difficulty_test.cpp
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp

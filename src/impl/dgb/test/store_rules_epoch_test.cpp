@@ -180,6 +180,11 @@ TEST(DgbStoreRulesEpoch, TheNodeRunsItBeforeTheLoadAndHonoursIt)
     EXPECT_LT(call, hpp.find("load_persisted_shares();", call));
     EXPECT_EQ(hpp.find("wipe_store_if_rules_changed"), std::string::npos);
     EXPECT_NE(cpp.find("if (meta.is_verified && m_trust_stored_verified) {"), std::string::npos);
-    // Stored V36 shares are not loaded while held.
-    EXPECT_NE(cpp.find("if (ver >= 36 && !dgb::v36_shares_accepted()) {"), std::string::npos);
+    // Stored shares of a version not accepted (V36 while held, below 35) are
+    // not loaded, nor their descendants.
+    const auto by_version = cpp.find("if (version_filter.version_refused(static_cast<int64_t>(ver), hash))");
+    ASSERT_NE(by_version, std::string::npos);
+    const auto by_parent = cpp.find("if (version_filter.parent_refused(stored_prev, hash))", by_version);
+    ASSERT_NE(by_parent, std::string::npos);
+    EXPECT_LT(by_parent, cpp.find("m_tracker.add(share);", by_parent));
 }
