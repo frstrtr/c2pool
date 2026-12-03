@@ -268,13 +268,13 @@ TEST(BtcV35Address, ShareWithAnUnpayableAddressIsRejected)
         btc::PaddingBugfixShare share;
         share.m_coinbase.m_data = {0x03, 0x01, 0x02, 0x03};
         set_address(share, v.addr);
+        // (get_share_script, the share's key in a V36 window, is pinned by
+        // AV35ShareInAV36WindowIsKeyedByTheV36Script.)
         if (std::string(v.script).empty()) {
             EXPECT_EQ(init_error(share), kRejected) << v.addr;
             EXPECT_FALSE(btc::share_address_payable(share)) << v.addr;
-            EXPECT_TRUE(btc::get_share_script(&share).empty()) << v.addr;
         } else {
             EXPECT_TRUE(btc::share_address_payable(share)) << v.addr;
-            EXPECT_EQ(hex(btc::get_share_script(&share)), v.script);
         }
     }
     // A V34 share reads its own address without padding.
