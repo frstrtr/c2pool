@@ -1859,6 +1859,24 @@ inline MergedCoinbaseCheckStats& merged_coinbase_check_stats()
     return s;
 }
 
+// The summary line: logged at the first merged block rebuilt and matched,
+// then at every MERGED_COINBASE_SUMMARY_EVERY-th, the same in both modes.
+inline constexpr uint64_t MERGED_COINBASE_SUMMARY_EVERY = 1000;
+inline bool merged_coinbase_summary_due(uint64_t verified)
+{
+    return verified == 1 || verified % MERGED_COINBASE_SUMMARY_EVERY == 0;
+}
+inline std::string merged_coinbase_summary_line()
+{
+    const auto& st = merged_coinbase_check_stats();
+    const bool log_only = merged_coinbase_check_mode() == MergedCoinbaseCheckMode::LOG_ONLY;
+    return std::string("[MERGED-CB] mode=") + (log_only ? "log-only" : "enforce")
+         + " verified=" + std::to_string(st.verified.load())
+         + " unverifiable=" + std::to_string(st.unverifiable.load())
+         + " would_refuse=" + std::to_string(st.would_refuse.load())
+         + " refused=" + std::to_string(st.refused.load());
+}
+
 // The printable runs (4+ characters) of a coinbase scriptSig, joined by '|',
 // at most 40 characters: the tag a share's builder wrote ("-" when none).
 inline std::string merged_coinbase_tag(const std::vector<unsigned char>& script_sig)
@@ -2265,7 +2283,8 @@ std::string verify_merged_coinbase_commitment(
         auto why = merged_coinbase_verdict(merged_coinbase_problem<TrackerType>(w, info), share);
         if (!why.empty())
             return why;
-        ++merged_coinbase_check_stats().verified;
+        if (merged_coinbase_summary_due(++merged_coinbase_check_stats().verified))
+            LOG_INFO << merged_coinbase_summary_line();
     }
 
     return {};

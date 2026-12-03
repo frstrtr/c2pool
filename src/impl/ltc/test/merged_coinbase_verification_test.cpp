@@ -37,7 +37,10 @@
 //   [12] share_check binds merged_payout_hash through the helper and the
 //        mode, and the node notes its merged chains;
 //   [13] C2POOL_MERGED_COINBASE_CHECK: exactly "log" is log-only, any other
-//        value or none enforces.
+//        value or none enforces;
+//   [14] the summary line: due at the first merged block rebuilt and every
+//        1000th, the same in both modes, with the process-wide counters; a
+//        merged block rebuilt and matched is counted.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -694,6 +697,19 @@ TEST_F(MergedShareCheck, LogOnlyCountsByPeerAndAccepts)
     EXPECT_NE(verify(*share_on(tip_, 0xb003 + salt, &moved)), "") << "refused again once enforced";
 }
 
+// [14] A merged block rebuilt and matched is counted (the summary line's
+// verified=).
+TEST_F(MergedShareCheck, ARebuiltMergedBlockIsCounted)
+{
+    const uint64_t value = 1000013082187ull;
+    Bytes minted;
+    const auto e = minted_entry(tip_, value, &minted);
+    auto& st = ltc::merged_coinbase_check_stats();
+    const uint64_t before = st.verified.load();
+    EXPECT_EQ(verify(*share_on(tip_, 0xd001, &e)), "");
+    EXPECT_EQ(st.verified.load(), before + 1);
+}
+
 TEST_F(MergedShareCheck, BelowRealChainLengthNothingIsRebuilt)
 {
     ASSERT_LT(tracker_.chain.get_height(shallow_), 400);
@@ -729,4 +745,32 @@ TEST(MergedCoinbaseVerification, TheEnvironmentNamesTheMode)
         SCOPED_TRACE(v ? v : "(unset)");
         EXPECT_EQ(ltc::merged_coinbase_check_mode_of(v), MergedCoinbaseCheckMode::ENFORCE);
     }
+}
+
+// [14] The summary line is due at the first merged block rebuilt, then at
+// every MERGED_COINBASE_SUMMARY_EVERY-th (1000).
+TEST(MergedCoinbaseVerification, TheSummaryLineIsDueAtTheFirstAndEveryThousandth)
+{
+    EXPECT_EQ(ltc::MERGED_COINBASE_SUMMARY_EVERY, 1000u);
+    for (uint64_t n : {1ull, 1000ull, 2000ull, 1000000ull})
+        EXPECT_TRUE(ltc::merged_coinbase_summary_due(n)) << n;
+    for (uint64_t n : {2ull, 3ull, 999ull, 1001ull, 1999ull, 2001ull})
+        EXPECT_FALSE(ltc::merged_coinbase_summary_due(n)) << n;
+}
+
+// [14] The same line in both modes: the mode, then the process-wide counters.
+TEST(MergedCoinbaseVerification, TheSummaryLineNamesTheModeAndTheCounters)
+{
+    const auto& st = ltc::merged_coinbase_check_stats();
+    const auto counters = [&] {
+        return " verified=" + std::to_string(st.verified.load()) + " unverifiable="
+             + std::to_string(st.unverifiable.load()) + " would_refuse=" + std::to_string(st.would_refuse.load())
+             + " refused=" + std::to_string(st.refused.load());
+    };
+    const auto was = ltc::merged_coinbase_check_mode();
+    ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::LOG_ONLY);
+    EXPECT_EQ(ltc::merged_coinbase_summary_line(), "[MERGED-CB] mode=log-only" + counters());
+    ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::ENFORCE);
+    EXPECT_EQ(ltc::merged_coinbase_summary_line(), "[MERGED-CB] mode=enforce" + counters());
+    ltc::set_merged_coinbase_check_mode(was);
 }
