@@ -130,6 +130,8 @@ int run_cmpct_shortid_kat();
 int run_block_body_check_kat();
 int run_coin_peer_pool_kat();
 int run_coin_peer_pool_p2p_kat();
+// Which relayed transactions a template may take (bip110_relay_eligibility_kat.cpp).
+int run_relay_eligibility_kat();
 // A UTXO-view rollback that fails half-way (bip110_utxo_rollback_kat.cpp).
 int run_utxo_rollback_kat();
 // The header chain connect rules below the fork (bip110_header_chain_checks_kat.cpp).
@@ -263,6 +265,7 @@ int main()
     g_fail += run_block_body_check_kat();
     g_fail += run_coin_peer_pool_kat();
     g_fail += run_coin_peer_pool_p2p_kat();
+    g_fail += run_relay_eligibility_kat();
     g_fail += run_utxo_rollback_kat();
     g_fail += run_header_chain_checks_kat();
     g_fail += run_utxo_resync_kat();

@@ -230,6 +230,16 @@ inline std::vector<unsigned char> accepted_payout_script(const std::string& addr
 using AddressDecoderFn = std::function<std::vector<unsigned char>(const std::string&)>;
 void register_address_decoder(AddressDecoderFn fn);
 
+// -- Generic coin-registered display encoders ----------------------------------
+// A coin module may register an opaque script -> display-address encoder that
+// script_to_address (and so classify_script) consults BEFORE its built-in
+// base58 / bech32 forms ("" == "not mine, use the built-in form"). Display
+// only: no payout script, share or consensus path reads it. Nothing is
+// registered unless a coin registers it (BCH: CashAddr), so every other binary
+// renders exactly as before.
+using AddressEncoderFn = std::function<std::string(const std::vector<unsigned char>&)>;
+void register_address_encoder(AddressEncoderFn fn);
+
 /// Convert a raw scriptPubKey to a human-readable address string.
 /// Supports P2PKH, P2SH, P2WPKH, P2WSH. Returns "" on unrecognised script.
 /// bech32_hrp: "tltc", "ltc", "bc", "tb" etc.

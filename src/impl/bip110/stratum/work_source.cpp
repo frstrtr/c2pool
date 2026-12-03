@@ -9,6 +9,10 @@
 #include "../pool/share_types.hpp"        // F1b: SegwitDataDefault none-sentinel wtxid root
 #include "../coin/mempool.hpp"            // M3 tx-serving
 #include "../coin/block_assembler.hpp"    // M3 ancestor-package tx selection
+#include "../coin/template_filter.hpp"    // final / eligible template candidates
+#include "../coin/template_finality.hpp"  // final in the block the template builds
+
+#include <memory>
 #include "serve_xcheck.hpp"               // GAP5 independent fee re-derivation
 #include "../params.hpp"                  // RDTS_MAX_BLOCK_WEIGHT / SIGOPS_COST
 #include "../pow.hpp"
@@ -169,6 +173,16 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
     NextWork w = next_work();
     if (!w.ok) return out;  // chain not synced -> core suppresses the job
 
+    // The sharechain job waits for the miner's login: its coinbase ref_hash
+    // (ref_hash_fn_) commits the payout, and a job built with none (the one
+    // sent at subscribe, before mining.authorize) could only mint a share that
+    // pays nobody. Held: the core sends the job once the login set the payout.
+    if (ref_hash_fn_ && payout_script.empty()) {
+        CoinbaseResult held;
+        held.held = true;
+        return held;
+    }
+
     // ── M3 DAEMONLESS MEMPOOL TX-SELECTION ───────────────────────────────────
     // Good-citizen mandate: include REAL network txs, not coinbase-only EMPTY
     // blocks. Select from the embedded P2P-ingested, daemonlessly-priced mempool
@@ -181,7 +195,11 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
     std::vector<bip110::coin::AssembledTx> sel_txs;
     uint64_t fee_total = 0;
     {
-        const bool ready = serve_txs_ && mempool_
+        // The sharechain job (pplns_fn_ set) is coinbase-only: a share's
+        // generation transaction carries no fees (generate_share_transaction),
+        // so a tx-bearing coinbase could not verify. Serve it without txs
+        // rather than refuse the job below.
+        const bool ready = serve_txs_ && mempool_ && !pplns_fn_
                          && (!utxo_ready_fn_ || utxo_ready_fn_());
         if (ready) {
             // Coinbase reserve: leaves room for the coinbase tx itself (script +
@@ -219,9 +237,41 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 return c.scriptPubKey.m_data;
             };
 
+            // Only transactions eligible (set_tx_eligibility: the announce
+            // quorum on the stored copy's wtxid) are candidates; a dropped one
+            // leaves pool_txids too, so its in-pool children are excluded
+            // before the assembler builds any ancestor closure.
+            const bip110::coin::TemplateFilterResult fr =
+                bip110::coin::filter_template_candidates(priced, pool_txids, tx_eligible_);
+            // Only transactions final in the block this template builds
+            // (height w.height; IsFinalTx at the tip's median time past,
+            // BIP113; BIP68 relative lock-times, a coin at its height in the
+            // view) are candidates. The times are the branch's, walked back
+            // from w.prev; a tip whose median time past that branch cannot
+            // give (a header missing, or a null header such as a checkpoint
+            // root) leaves none.
+            std::optional<core::coin::LockTimeCutoff> cutoff;
+            if (const auto tip_e = chain_.get_header(w.prev)) {
+                auto branch = std::make_shared<bip110::coin::BranchTimes<bip110::coin::IndexEntry>>(
+                    w.prev, tip_e->height, [this](const uint256& h) { return chain_.get_header(h); });
+                cutoff = bip110::coin::template_lock_cutoff(
+                    tip_e->height, [branch](uint32_t h) { return (*branch)(h); });
+            }
+            const bip110::coin::TemplateFilterResult ff = bip110::coin::filter_final_candidates(
+                priced, pool_txids, cutoff,
+                [uv](const uint256& h, uint32_t i) -> std::optional<uint32_t> {
+                    if (!uv) return std::nullopt;
+                    core::coin::Coin c;
+                    if (!uv->get_coin(core::coin::Outpoint(h, i), c)) return std::nullopt;
+                    return c.height;
+                });
+
             auto asm_res = bip110::coin::assemble_block_txs(priced, pool_txids, cap, view);
             sel_txs   = std::move(asm_res.txs);
             fee_total = asm_res.total_fee;
+            // The filtered-out candidates are named with the assembler's own.
+            asm_res.excluded.insert(asm_res.excluded.begin(), ff.excluded.begin(), ff.excluded.end());
+            asm_res.excluded.insert(asm_res.excluded.begin(), fr.excluded.begin(), fr.excluded.end());
 
             // GAP6 — good-citizen naming: fee-unknown (unpriceable) entries are
             // filtered by snapshot_priced() before the assembler, so they never
@@ -732,6 +782,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         e.other_txs      = std::move(other_txs_bytes);   // BIP144 body txs, block order
         e.other_txids    = std::move(other_txids);
         e.fee_total      = fee_total;
+        if (sharechain_ref) e.ref_payout = payout_script;   // what ref_hash_fn_ committed
         e.at = std::chrono::steady_clock::now();
         freeze_map_[to_hex(f.h2)] = std::move(e);
     }
@@ -780,6 +831,16 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         // ref_hash_fn serializes. NOT the 0xff None-sentinel.
     }
     return out;
+}
+
+std::vector<uint256> Bip110WorkSource::frozen_txids(const std::string& coinb1_hex) const
+{
+    const auto c1 = from_hex(coinb1_hex);
+    if (c1.size() < 36) return {};
+    const std::string key = to_hex(parse_h2_from_wire_coinb1(c1));
+    std::lock_guard<std::mutex> lk(freeze_mutex_);
+    const auto it = freeze_map_.find(key);
+    return it == freeze_map_.end() ? std::vector<uint256>{} : it->second.other_txids;
 }
 
 bool Bip110WorkSource::recompute_pow(
@@ -935,34 +996,19 @@ nlohmann::json Bip110WorkSource::mining_submit(
                 auto it = freeze_map_.find(to_hex(f.h2));
                 if (it != freeze_map_.end()) mint_cb = it->second.coinbase;
             }
-            // #961: validate against BIP-110's OWN version bytes / HRP before
-            // building a script, so a foreign-coin address is rejected (→ empty
-            // → donation fallback) rather than repurposed into a wrong-coin
-            // payout that MISDIRECTS funds. Accepted set REGISTRY-SOURCED
-            // (bip110::address_acceptance) and derived from the TRUE network so a
-            // --regtest address is accepted rather than rejected as Foreign.
+            // The share carries the payout the job committed to (its coinbase
+            // ref_hash was built for it); a job without one mints no share.
             std::vector<unsigned char> payout_script;
-            {
-                auto amatch = core::classify_address_for_coin(
-                    username, bip110::address_acceptance(is_testnet_, is_regtest_),
-                    payout_script);
-                if (amatch == core::AddressCoinMatch::Foreign)
-                    LOG_WARNING << "[BIP110-STRATUM] REJECTED foreign-coin payout "
-                                   "address (user=" << username << ") — not a "
-                                   "BIP-110 address; refusing to misdirect funds";
-            }
-            if (payout_script.empty()) payout_script = donation_script_;
-            create_share_fn_(mint_cb, hdr, *job, payout_script);
+            if (share_payout_for(f, *job, username, payout_script))
+                create_share_fn_(mint_cb, hdr, *job, payout_script);
         }
         return nlohmann::json(true);
     }
 
     // SHARE ARM (M3 seam): p2pool sharechain write. Unset in M2 -> validated +
     // counted by the core, no mint. When set (main_bip110 --bip110-sharechain),
-    // the callback mints via bip110::pool::create_local_share. The payout_script
-    // is derived here from the authorized username (the miner's own address),
-    // falling back to the node-owner/donation script — the same identity the
-    // coinbase pays — so the minted share's PPLNS payout is consistent.
+    // the callback mints via bip110::pool::create_local_share, with the payout
+    // the job's coinbase committed (share_payout_for).
     if (create_share_fn_) {
         std::vector<unsigned char> coinbase;
         {
@@ -970,24 +1016,70 @@ nlohmann::json Bip110WorkSource::mining_submit(
             auto it = freeze_map_.find(to_hex(f.h2));
             if (it != freeze_map_.end()) coinbase = it->second.coinbase;
         }
-        // #961: validate against BIP-110's OWN version bytes / HRP before
-        // building a script (see the won-block arm above) — a foreign-coin
-        // address is rejected (→ empty → donation fallback), never repurposed.
-        // Accepted set REGISTRY-SOURCED and network-derived (incl. regtest).
+        // The share carries the payout the job committed to (its coinbase
+        // ref_hash was built for it); a job without one mints no share.
         std::vector<unsigned char> payout_script;
-        {
-            auto amatch = core::classify_address_for_coin(
-                username, bip110::address_acceptance(is_testnet_, is_regtest_),
-                payout_script);
-            if (amatch == core::AddressCoinMatch::Foreign)
-                LOG_WARNING << "[BIP110-STRATUM] REJECTED foreign-coin payout "
-                               "address (user=" << username << ") — not a BIP-110 "
-                               "address; refusing to misdirect funds";
-        }
-        if (payout_script.empty()) payout_script = donation_script_;
-        create_share_fn_(coinbase, hdr, *job, payout_script);
+        if (share_payout_for(f, *job, username, payout_script))
+            create_share_fn_(coinbase, hdr, *job, payout_script);
     }
     return nlohmann::json(true);
+}
+
+std::string Bip110WorkSource::authorize_refusal(const std::string& username) const
+{
+    // The share chain on: a job's coinbase commits its payout and an empty
+    // login has none, so its every job would be held. Tell the miner.
+    if (ref_hash_fn_ && username.empty())
+        return "a payout address is required as the username";
+    return {};
+}
+
+bool Bip110WorkSource::share_payout_for(const HeaderFreeze& f, const JobSnapshot& job,
+                                        const std::string& username,
+                                        std::vector<unsigned char>& out) const
+{
+    // The share chain on: the payout ref_hash_fn_ committed into this job's
+    // coinbase, kept with its freeze (keyed by the h2 that commits the
+    // coinbase). The share's ref must be that one; with none, no share.
+    if (ref_hash_fn_) {
+        out.clear();
+        {
+            std::lock_guard<std::mutex> lk(freeze_mutex_);
+            auto it = freeze_map_.find(to_hex(f.h2));
+            if (it != freeze_map_.end()) out = it->second.ref_payout;
+        }
+        if (out.empty()) {
+            LOG_WARNING << "[BIP110-STRATUM] no share minted: the job's coinbase "
+                           "committed no payout (user=" << username << ")";
+            return false;
+        }
+        return true;
+    }
+    // No coinbase commitment: the payout the job was built for (the core's
+    // decide_job_payout, as core MiningInterface::mining_submit reads it).
+    if (job.has_payout) {
+        out = job.payout_script;
+        if (out.empty()) {
+            LOG_WARNING << "[BIP110-STRATUM] no share minted: the job has no payout "
+                           "(user=" << username << ")";
+            return false;
+        }
+        return true;
+    }
+    // A caller without a committed payout: decided now from the username.
+    // #961: validate against BIP-110's OWN version bytes / HRP before building
+    // a script, so a foreign-coin address is rejected (→ empty → donation
+    // fallback) rather than repurposed into a wrong-coin payout. Accepted set
+    // REGISTRY-SOURCED (bip110::address_acceptance), network-derived (regtest).
+    out.clear();
+    auto amatch = core::classify_address_for_coin(
+        username, bip110::address_acceptance(is_testnet_, is_regtest_), out);
+    if (amatch == core::AddressCoinMatch::Foreign)
+        LOG_WARNING << "[BIP110-STRATUM] REJECTED foreign-coin payout "
+                       "address (user=" << username << ") — not a BIP-110 "
+                       "address; refusing to misdirect funds";
+    if (out.empty()) out = donation_script_;
+    return true;
 }
 
 void Bip110WorkSource::register_stratum_worker(const std::string& id, const WorkerInfo& info)

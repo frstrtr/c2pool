@@ -75,6 +75,7 @@ add_test(NAME bip110_peer_discovery_kat COMMAND bip110_peer_discovery_kat)
 # closure as the sibling coin KAT.
 add_executable(bip110_dial_lifetime_realnode_kat
     test/bip110_dial_lifetime_realnode_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c   # (H) the pooled peer's BLAKE2b block identity
 )
 target_compile_definitions(bip110_dial_lifetime_realnode_kat PRIVATE __C2POOL_COIN_BIP110__=1)
 target_link_libraries(bip110_dial_lifetime_realnode_kat
@@ -262,6 +263,7 @@ add_executable(bip110_explorer_getblock_kat
     test/bip110_block_body_check_kat.cpp
     test/bip110_coin_peer_pool_kat.cpp
     test/bip110_coin_peer_pool_p2p_kat.cpp
+    test/bip110_relay_eligibility_kat.cpp
     test/bip110_utxo_rollback_kat.cpp
     test/bip110_header_chain_checks_kat.cpp
     test/bip110_utxo_resync_kat.cpp
