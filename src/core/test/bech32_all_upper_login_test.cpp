@@ -426,38 +426,78 @@ std::shared_ptr<PayoutSource> payout_source(const core::CoinAddressAcceptance& a
     return ws;
 }
 
+// One login through a real StratumServer: authorized, and the job sent after
+// the authorize reply pays the P2WPKH script of kProg20.
+void expect_job_pays_the_address_script(const core::CoinAddressAcceptance& acc, bool redistribute,
+                                        const std::string& login)
+{
+    SCOPED_TRACE(login);
+    const auto o = authorize_and_job(payout_source(acc, redistribute), login);
+    EXPECT_TRUE(o.authorized);
+    ASSERT_TRUE(o.notified) << "no job";
+    ASSERT_TRUE(o.payout.has_value());
+    EXPECT_EQ(*o.payout, witness_script(kProg20));
+}
+
+const core::CoinAddressAcceptance& ltc_acc()
+{
+    static const auto a = ltc::address_acceptance(/*testnet=*/false);
+    return a;
+}
+const core::CoinAddressAcceptance& btc_acc()
+{
+    static const auto a = btc::address_acceptance(false, false);
+    return a;
+}
+const core::CoinAddressAcceptance& bip110_acc()
+{
+    static const auto a = bip110::address_acceptance(false, false);
+    return a;
+}
+
 } // namespace
 
 // LTC (redistribute_unusable_logins): an all-upper-case own address is the
 // job's payout, as its lower-case form is. A lower-case hrp with upper-case
 // data pays the case-folded script, as before.
-TEST(StratumAllUpperLogin, LtcJobPaysTheAddressScript)
+TEST(StratumAllUpperLogin, LtcAllUpper)
 {
-    const auto acc = ltc::address_acceptance(/*testnet=*/false);
-    const auto s = spellings("ltc", kProg20);
-    const Bytes wpkh = witness_script(kProg20);
-    for (const auto* a : {&s.all_upper, &s.lower, &s.lower_hrp_mixed}) {
-        SCOPED_TRACE(*a);
-        const auto o = authorize_and_job(payout_source(acc, /*redistribute=*/true), *a);
-        EXPECT_TRUE(o.authorized);
-        ASSERT_TRUE(o.notified) << "no job";
-        ASSERT_TRUE(o.payout.has_value());
-        EXPECT_EQ(*o.payout, wpkh);
-    }
+    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kProg20).all_upper);
+}
+
+TEST(StratumAllUpperLogin, LtcLower)
+{
+    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kProg20).lower);
+}
+
+TEST(StratumAllUpperLogin, LtcLowerHrpMixed)
+{
+    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true,
+                                       spellings("ltc", kProg20).lower_hrp_mixed);
 }
 
 // BTC and BIP110: an all-upper-case own address is authorized and is the
-// job's payout.
-TEST(StratumAllUpperLogin, BtcAndBip110JobPaysTheAddressScript)
+// job's payout, as its lower-case form is.
+TEST(StratumAllUpperLogin, BtcAllUpper)
 {
-    const Bytes wpkh = witness_script(kProg20);
-    for (const auto& acc : {btc::address_acceptance(false, false), bip110::address_acceptance(false, false)}) {
-        const auto s = spellings(acc.bech32_hrps.front(), kProg20);
-        SCOPED_TRACE(s.all_upper);
-        const auto o = authorize_and_job(payout_source(acc, /*redistribute=*/false), s.all_upper);
-        EXPECT_TRUE(o.authorized);
-        ASSERT_TRUE(o.notified) << "no job";
-        ASSERT_TRUE(o.payout.has_value());
-        EXPECT_EQ(*o.payout, wpkh);
-    }
+    expect_job_pays_the_address_script(btc_acc(), /*redistribute=*/false,
+                                       spellings(btc_acc().bech32_hrps.front(), kProg20).all_upper);
+}
+
+TEST(StratumAllUpperLogin, BtcLower)
+{
+    expect_job_pays_the_address_script(btc_acc(), /*redistribute=*/false,
+                                       spellings(btc_acc().bech32_hrps.front(), kProg20).lower);
+}
+
+TEST(StratumAllUpperLogin, Bip110AllUpper)
+{
+    expect_job_pays_the_address_script(bip110_acc(), /*redistribute=*/false,
+                                       spellings(bip110_acc().bech32_hrps.front(), kProg20).all_upper);
+}
+
+TEST(StratumAllUpperLogin, Bip110Lower)
+{
+    expect_job_pays_the_address_script(bip110_acc(), /*redistribute=*/false,
+                                       spellings(bip110_acc().bech32_hrps.front(), kProg20).lower);
 }
