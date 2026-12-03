@@ -216,7 +216,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 core::coin::Coin c;
                 if (!uv->get_coin(op, c)) return false;
                 if (!core::coin::money_range(c.value, lim)) return false;
-                return tiph == 0 || c.is_mature(tiph, lim);
+                return tiph == 0 || c.is_mature(tiph + 1, lim);   // spend height: the next block
             };
             view.script_of = [uv](const uint256& h, uint32_t i)
                 -> std::optional<std::vector<unsigned char>> {
@@ -686,7 +686,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         if (ok) {
             core::coin::UTXOViewCache* uv = mempool_ ? mempool_->utxo() : nullptr;
             const core::coin::ChainLimits lim =
-                mempool_ ? mempool_->limits() : core::coin::LTC_LIMITS;
+                mempool_ ? mempool_->limits() : bip110::coin::BIP110_LIMITS;
             auto utxo_get = [uv](const core::coin::Outpoint& op, core::coin::Coin& c) -> bool {
                 return uv && uv->get_coin(op, c);
             };
