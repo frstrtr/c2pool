@@ -72,11 +72,13 @@ bool check_transaction(const Tx& tx, const ChainLimits& lim, uint64_t max_base_s
     for (const auto& out : tx.vout) {
         if (out.value < 0)             { reason = "bad-txns-vout-negative"; return false; }
         if (out.value > lim.max_money) { reason = "bad-txns-vout-toolarge"; return false; }
-        value_out += out.value;
-        if (!money_range(value_out, lim)) {
+        // The sum stays within MAX_MONEY: checked before adding (value_out
+        // is never above it, so the difference cannot overflow).
+        if (out.value > lim.max_money - value_out) {
             reason = "bad-txns-txouttotal-toolarge";
             return false;
         }
+        value_out += out.value;
     }
     if (has_duplicate_inputs(tx)) {
         reason = "bad-txns-inputs-duplicate";

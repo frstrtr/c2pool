@@ -14042,6 +14042,50 @@ nlohmann::json MiningInterface::mining_authorize(const std::string& username, co
     return true;
 }
 
+namespace {
+// The primary address of a stratum login: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME].
+std::string stratum_primary_address(const std::string& username)
+{
+    std::string primary_addr = username;
+    auto dot_pos = primary_addr.rfind('.');
+    if (dot_pos != std::string::npos && dot_pos > 20)
+        primary_addr = primary_addr.substr(0, dot_pos);
+    auto comma_pos = primary_addr.find(',');
+    if (comma_pos != std::string::npos)
+        primary_addr = primary_addr.substr(0, comma_pos);
+    return primary_addr;
+}
+} // namespace
+
+std::string MiningInterface::submit_miner(const std::string& username) const
+{
+    if (m_solo_mode)
+        return m_solo_address.empty() ? username : m_solo_address;
+    return stratum_primary_address(username);
+}
+
+double MiningInterface::merged_check_difficulty() const
+{
+    return m_mm_manager ? m_mm_manager->check_difficulty() : 0.0;
+}
+
+void MiningInterface::check_merged_submission(const std::string& username,
+                                              const std::string& extranonce1,
+                                              const std::string& extranonce2,
+                                              const std::string& ntime,
+                                              const std::string& nonce,
+                                              const JobSnapshot* job)
+{
+    if (!m_mm_manager || extranonce1.empty()) return;
+    const std::string header_hex = derive_block_header_hex(extranonce1, extranonce2, ntime, nonce, job);
+    if (header_hex.empty()) return;
+    const auto header_bytes = ParseHex(header_hex);
+    const core::stratum::SharePow header_pow =
+        submission_pow(header_bytes, job ? &job->gate_pow : nullptr);
+    check_merged_mining(header_hex, extranonce1, extranonce2, job,
+                        submit_miner(username), uint256(), {}, &header_pow);
+}
+
 nlohmann::json MiningInterface::mining_submit(const std::string& username, const std::string& job_id, const std::string& extranonce1, const std::string& extranonce2, const std::string& ntime, const std::string& nonce, const std::string& request_id,
     const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const JobSnapshot* job)
@@ -14084,7 +14128,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
         LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
-        std::string payout_address = m_solo_address.empty() ? username : m_solo_address;
+        std::string payout_address = submit_miner(username);
         
         // Calculate payout allocation if we have a payout manager
         if (m_payout_manager_ptr) {
@@ -14201,15 +14245,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
         // Extract primary address from multiaddress username format.
         // Format: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME]
-        std::string primary_addr = username;
-        {
-            auto dot_pos = primary_addr.rfind('.');
-            if (dot_pos != std::string::npos && dot_pos > 20)
-                primary_addr = primary_addr.substr(0, dot_pos);
-            auto comma_pos = primary_addr.find(',');
-            if (comma_pos != std::string::npos)
-                primary_addr = primary_addr.substr(0, comma_pos);
-        }
+        std::string primary_addr = submit_miner(username);
         // The share's payout and merged addresses. A stratum job carries the
         // ones its ref_hash committed to (decide_job_payout, at job time: the
         // node fee draw and the redistribution of an empty login happen there,

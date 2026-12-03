@@ -81,6 +81,8 @@ TEST(CoreCheckTransaction, EachRuleByItsCoreName)
     EXPECT_EQ(why(big), "bad-txns-oversize");
 
     EXPECT_EQ(why(spend({{1, 0}}, {-1})), "bad-txns-vout-negative");
+    EXPECT_EQ(why(spend({{1, 0}}, {0})), "ok") << "a zero-value output";
+    EXPECT_EQ(why(spend({{1, 0}}, {1000, 0})), "ok") << "a zero-value output beside another";
     EXPECT_EQ(why(spend({{1, 0}, {1, 1}, {2, 0}}, {1000})), "ok");
     EXPECT_EQ(why(spend({{1, 0}, {2, 0}, {1, 0}}, {1000})), "bad-txns-inputs-duplicate");
     EXPECT_EQ(why(spend({{1, 0}, {0, 0xffffffffu}}, {1000})), "ok") << "hash 1 index max is not null";
