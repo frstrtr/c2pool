@@ -5504,6 +5504,9 @@ int main(int argc, char* argv[]) {
                 }
                 ltc::PoolConfig::v3601_activation_time_override = static_cast<uint32_t>(*v3601_activation_time);
             }
+            if (ltc::merged_coinbase_check_mode() == ltc::MergedCoinbaseCheckMode::LOG_ONLY)
+                LOG_WARNING << "[Sharechain] merged coinbase rules: LOG-ONLY (C2POOL_MERGED_COINBASE_CHECK=log): "
+                               "a share that does not pass is logged and accepted";
             if (ltc::PoolConfig::v3601_activation_time() == 0xFFFFFFFFu)
                 LOG_INFO << "[Sharechain] share version 3601 flag day: not scheduled";
             else
@@ -8332,6 +8335,7 @@ int main(int argc, char* argv[]) {
                     c2pool::merged::AuxChainConfig cfg;
                     cfg.symbol       = parts[0];
                     cfg.chain_id     = static_cast<uint32_t>(std::stoul(parts[1]));
+                    ltc::note_merge_mined_chain(cfg.chain_id);   // its merged blocks are always rebuilt (share_check)
                     if (parts.size() >= 4) cfg.rpc_host = parts[2];
                     if (parts.size() >= 4) cfg.rpc_port = static_cast<uint16_t>(std::stoul(parts[3]));
                     if (parts.size() >= 6) cfg.rpc_userpass = parts[4] + ":" + parts[5];
