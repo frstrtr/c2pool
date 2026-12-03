@@ -321,7 +321,7 @@ uint16_t free_port_upper()
 struct UpperClient {
     int fd = -1;
     std::string buf;
-    bool notified = false;
+    int notifies = 0;   // mining.notify messages read
     explicit UpperClient(uint16_t port)
     {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -359,7 +359,7 @@ struct UpperClient {
                 nlohmann::json j;
                 try { j = nlohmann::json::parse(line); } catch (...) { continue; }
                 if (j.contains("method") && j["method"] == "mining.notify")
-                    notified = true;
+                    ++notifies;
                 if (id >= 0 && j.contains("id") && j["id"].is_number() && j["id"].get<int>() == id)
                     return j;
             }
@@ -376,8 +376,8 @@ struct UpperClient {
 
 struct LoginOutcome {
     bool authorized{false};
-    bool notified{false};
-    std::optional<Bytes> payout;   // the payout script of the job sent after authorize
+    bool notified{false};          // a job was sent on authorize
+    std::optional<Bytes> payout;   // the payout script of the last job (the one sent on authorize)
 };
 
 LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const std::string& user)
@@ -397,12 +397,11 @@ LoginOutcome authorize_and_job(const std::shared_ptr<PayoutSource>& ws, const st
         c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {user, "x"}}});
         if (auto r = c.wait(2))
             out.authorized = r->contains("result") && (*r)["result"].is_boolean() && (*r)["result"].get<bool>();
-        // The job sent after subscribe is built with no login; the one after
-        // the authorize reply carries the login's payout.
-        c.notified = false;
-        for (int i = 0; i < 40 && !c.notified; ++i)
+        // The first job, sent on subscribe, is built with no login; the
+        // second, sent on authorize, carries the login's payout.
+        for (int i = 0; i < 40 && c.notifies < 2; ++i)
             c.wait(-1, 100);
-        out.notified = c.notified;
+        out.notified = c.notifies >= 2;
     }
     std::promise<void> done;
     boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
