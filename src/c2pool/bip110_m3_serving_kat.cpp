@@ -41,6 +41,30 @@
 #include <impl/bip110/stratum/work_source.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
 #include <core/stratum_types.hpp>
+#include <core/stratum_server.hpp>              // (17) a real StratumServer
+#include <impl/bip110/params.hpp>               // (17) address_acceptance
+#include <impl/bip110/pool/config_pool.hpp>     // (17) get_donation_script
+#include <impl/bip110/pool/share_tracker.hpp>   // (17) the empty tracker behind pplns_fn
+#include <core/target_utils.hpp>               // (19) block difficulty
+#include <btclibs/bech32.h>
+
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <nlohmann/json.hpp>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+#include <chrono>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 #include <core/coin/utxo_view_db.hpp>
 #include <core/coin/utxo_view_cache.hpp>
@@ -153,6 +177,580 @@ bip110::coin::ConfirmedInputView mk_synth_view(const uint256& confirmed) {
 }
 
 } // namespace
+
+
+// ── (17) helpers: the work a miner gets on an EMPTY share chain ─────────────
+// With the share chain on (pplns_fn set), an empty ShareTracker behind the
+// PPLNS producer and mempool tx-serving on: a real core::StratumServer on
+// 127.0.0.1 serves a test client. A job is MINEABLE when the work source finds
+// the header freeze for the coinb1 the miner received (compute_share_difficulty
+// of a submit > 0). With a priced tx in the mempool the sharechain job must
+// still be mineable and coinbase-only (no merkle branches): were it refused,
+// require_job_snapshot would make the core suppress it and the miner would get
+// no job at all.
+namespace ec {
+
+bip110::coin::MutableTransaction ec_mk_tx(const uint256& prev, uint32_t idx, int64_t value)
+{
+    bip110::coin::MutableTransaction tx;
+    bip110::coin::TxIn in;
+    in.prevout.hash = prev;
+    in.prevout.index = idx;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    bip110::coin::TxOut out;
+    out.value = value;
+    out.scriptPubKey.m_data = {0x00, 0x14, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                               0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11};
+    tx.vout.push_back(out);
+    return tx;
+}
+
+uint16_t free_port()
+{
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::acceptor a(io, {boost::asio::ip::make_address("127.0.0.1"), 0});
+    return a.local_endpoint().port();
+}
+
+struct Client {
+    int fd = -1;
+    std::string buf;
+    explicit Client(uint16_t port)
+    {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        struct timeval tv{0, 50000};
+        if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    ~Client()
+    {
+        if (fd >= 0) ::close(fd);
+    }
+    void send(const nlohmann::json& j)
+    {
+        const std::string line = j.dump() + "\n";
+        (void)::send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+    }
+    std::vector<nlohmann::json> seen;   // every line received, in order; never dropped
+    // The first received line for which pred() is true, within ms.
+    std::optional<nlohmann::json> wait_for(const std::function<bool(const nlohmann::json&)>& pred, int ms = 4000)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        for (;;) {
+            size_t nl;
+            while ((nl = buf.find('\n')) != std::string::npos) {
+                const std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                try {
+                    seen.push_back(nlohmann::json::parse(line));
+                } catch (...) {
+                }
+            }
+            for (const auto& j : seen)
+                if (pred(j)) return j;
+            if (std::chrono::steady_clock::now() >= until) break;
+            char tmp[65536];
+            const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+            if (n > 0) buf.append(tmp, static_cast<size_t>(n));
+            if (n == 0) break;
+        }
+        return std::nullopt;
+    }
+    std::optional<nlohmann::json> wait_id(int id)
+    {
+        return wait_for([id](const nlohmann::json& j) { return j.contains("id") && j["id"] == id; });
+    }
+    std::optional<nlohmann::json> wait_method(const std::string& m)
+    {
+        return wait_for([m](const nlohmann::json& j) { return j.contains("method") && j["method"] == m; });
+    }
+};
+
+// What one miner session saw.
+struct Session {
+    bool authorized = false;
+    std::string extranonce1;
+    int en2_size = 0;
+    std::optional<nlohmann::json> notify;   // mining.notify params
+    std::optional<nlohmann::json> submit;   // the response to one mining.submit
+};
+
+Session run_session(const std::shared_ptr<bip110::stratum::Bip110WorkSource>& ws, const std::string& login)
+{
+    Session s;
+    boost::asio::io_context ioc;
+    auto guard = boost::asio::make_work_guard(ioc);
+    const uint16_t port = free_port();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    if (!srv->start()) {
+        std::printf("  stratum server failed to start on %u\n", port);
+        return s;
+    }
+    std::thread io([&] { ioc.run(); });
+    {
+        Client c(port);
+        if (c.fd >= 0) {
+            c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+            if (auto r = c.wait_id(1); r && (*r)["result"].is_array() && (*r)["result"].size() >= 3) {
+                s.extranonce1 = (*r)["result"][1].get<std::string>();
+                s.en2_size = (*r)["result"][2].get<int>();
+            }
+            c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login, "x"}}});
+            if (auto r = c.wait_id(2)) s.authorized = (*r)["result"].is_boolean() && (*r)["result"].get<bool>();
+            if (auto n = c.wait_method("mining.notify")) s.notify = (*n)["params"];
+            if (s.notify && s.notify->is_array() && s.notify->size() >= 9) {
+                const auto& p = *s.notify;
+                const std::string en2(static_cast<size_t>(s.en2_size > 0 ? s.en2_size : 4) * 2, '0');
+                c.send({{"id", 3},
+                        {"method", "mining.submit"},
+                        {"params", {login, p[0], en2, p[7], "00000000"}}});
+                s.submit = c.wait_id(3);
+            }
+        }
+    }
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    guard.reset();
+    ioc.stop();
+    io.join();
+    return s;
+}
+
+// compute_share_difficulty of an all-zero-nonce submit on the notified job.
+double job_difficulty(const bip110::stratum::Bip110WorkSource& ws, const Session& s)
+{
+    if (!s.notify || !s.notify->is_array() || s.notify->size() < 9) return -1.0;
+    const auto& p = *s.notify;
+    const std::string en2(static_cast<size_t>(s.en2_size > 0 ? s.en2_size : 4) * 2, '0');
+    return ws.compute_share_difficulty(p[2].get<std::string>(), p[3].get<std::string>(), s.extranonce1, en2,
+                                       p[7].get<std::string>(), "00000000", 0, p[1].get<std::string>(),
+                                       p[6].get<std::string>(), {});
+}
+
+void empty_chain_work()
+{
+    std::printf("(17) the work a miner gets on an empty share chain, mempool serving on\n");
+
+    // Regtest-shaped header chain at genesis; pow_limit at difficulty 1 so a
+    // share at the regtest share target is not also a block.
+    bip110::coin::BTCChainParams params = bip110::coin::BTCChainParams::regtest();
+    params.pow_limit.SetHex("00000000ffff0000000000000000000000000000000000000000000000000000");
+    bip110::coin::HeaderChain chain(params);
+    const bool chain_ok = chain.init();
+    expect("header chain init (genesis tip)", chain_ok && static_cast<bool>(chain.tip()));
+
+    // The real pricing path: a mature coin in the UTXO view, a spend paying 10000 sat fee.
+    const std::string db_path = (std::filesystem::temp_directory_path() /
+                                 ("bip110_empty_chain_kat_utxo_" + std::to_string(::getpid()))).string();
+    core::coin::UTXOViewDB db(db_path);
+    db.open();
+    core::coin::UTXOViewCache utxo(&db);
+    const uint256 funding = h_of(0x77);
+    utxo.add_coin(core::coin::Outpoint(funding, 0),
+                  core::coin::Coin(100000, OPScript{}, /*height*/ 1, /*coinbase*/ false));
+
+    // The empty share chain behind the PPLNS producer, as main_bip110 wires it.
+    bip110::pool::ShareTracker tracker;
+    const auto donation = bip110::pool::PoolConfig::get_donation_script(36);
+
+    // The login: a regtest P2WPKH of an ordinary hash.
+    const std::vector<uint8_t> h(20, 0x5a);
+    const std::string login = bech32::encode_segwit("bcrt", 0, h);
+
+    auto make_ws = [&](bip110::coin::Mempool* pool, int& mint_calls) {
+        auto ws = std::make_shared<bip110::stratum::Bip110WorkSource>(
+            chain, /*is_testnet=*/false,
+            [](const std::vector<unsigned char>&, uint32_t) { return false; });
+        ws->set_regtest(true);
+        const auto acc = bip110::address_acceptance(false, /*regtest=*/true);
+        ws->set_payout_acceptance(acc.p2pkh_versions, acc.p2sh_versions, acc.bech32_hrps);
+        ws->set_share_target(0x207fffff, 0x207fffff);
+        ws->set_donation_script(donation);
+        ws->set_best_share_hash_fn([] { return uint256::ZERO; });
+        ws->set_pplns_fn([&tracker](const uint256& prev, const uint256& target, uint64_t subsidy,
+                                    const std::vector<unsigned char>& don) {
+            return tracker.get_expected_payouts(prev, target, subsidy, don);
+        });
+        ws->set_create_share_fn([&mint_calls](const std::vector<unsigned char>&, const std::vector<unsigned char>&,
+                                              const core::stratum::JobSnapshot&,
+                                              const std::vector<unsigned char>&) {
+            ++mint_calls;
+            return uint256::ZERO;
+        });
+        ws->set_mempool(pool, /*serve=*/true, [] { return true; });
+        return ws;
+    };
+
+    // The PPLNS producer on the empty chain pays the whole subsidy to the donation script.
+    {
+        const auto pm = tracker.get_expected_payouts(uint256::ZERO, uint256::ZERO, 5000000000ULL, donation);
+        expect("empty chain: PPLNS map is non-empty (donation takes the subsidy)",
+               pm.size() == 1 && pm.count(donation) == 1);
+    }
+
+    // ── [A] serving on, nothing priced ─────────────────────────────────────
+    std::printf("[A] serving on, empty mempool\n");
+    {
+        bip110::coin::Mempool pool;
+        pool.set_utxo(&utxo);
+        pool.set_tip_height(1000);
+        int mints = 0;
+        auto ws = make_ws(&pool, mints);
+        const auto cbr = ws->build_connection_coinbase(uint256::ZERO, "00000000", {}, {});
+        expect("[A] build_connection_coinbase returns a coinbase", !cbr.coinb1.empty());
+        const Session s = run_session(ws, login);
+        expect("[A] miner authorized", s.authorized);
+        expect("[A] miner received mining.notify", s.notify.has_value());
+        const double d = job_difficulty(*ws, s);
+        std::printf("      job difficulty of a zero-nonce submit = %g\n", d);
+        expect("[A] the job is mineable (header freeze found, difficulty > 0)", d > 0.0);
+    }
+
+    // ── [B] serving on, one priced tx ──────────────────────────────────────
+    std::printf("[B] serving on, one priced tx in the mempool\n");
+    {
+        bip110::coin::Mempool pool;
+        pool.set_utxo(&utxo);
+        pool.set_tip_height(1000);
+        expect("[B] priced tx admitted", pool.add_tx(ec_mk_tx(funding, 0, 90000), &utxo));
+        expect("[B] mempool fee known (10000 sat)", pool.total_fees() == 10000);
+        int mints = 0;
+        auto ws = make_ws(&pool, mints);
+        const auto cbr = ws->build_connection_coinbase(uint256::ZERO, "00000000", {}, {});
+        std::printf("      build_connection_coinbase coinb1=%zu hex chars held=%d\n", cbr.coinb1.size(),
+                    cbr.held ? 1 : 0);
+        const Session s = run_session(ws, login);
+        expect("[B] miner authorized", s.authorized);
+        expect("[B] miner received a job (mining.notify)", s.notify.has_value());
+        const double d = job_difficulty(*ws, s);
+        std::printf("      job difficulty of a zero-nonce submit = %g\n", d);
+        if (s.notify && s.notify->size() >= 9) {
+            const std::string c1 = (*s.notify)[2].get<std::string>();
+            const std::string c2 = (*s.notify)[3].get<std::string>();
+            std::printf("      notify coinb1=%s\n      notify coinb2=%s\n", c1.c_str(), c2.c_str());
+            const bool stub = c1 == "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff";
+            std::printf("      coinb1 is the core stub: %s\n", stub ? "yes" : "no");
+            if (stub) {
+                // The stub pays 50 BTC (00f2052a01000000) to P2PKH(hash160 = 20 zero bytes).
+                const bool pays_zero_hash =
+                    c2.find("00f2052a01000000" "1976a914" "0000000000000000000000000000000000000000" "88ac") !=
+                    std::string::npos;
+                std::printf("      stub coinb2 pays 50 BTC to P2PKH(0x00*20): %s\n", pays_zero_hash ? "yes" : "no");
+            }
+        }
+        if (s.submit) std::printf("      submit answer: %s\n", s.submit->dump().c_str());
+        std::printf("      mint attempts: %d\n", mints);
+        expect("[B] the job is mineable with a priced tx in the mempool (difficulty > 0)", d > 0.0);
+        expect("[B] the sharechain job is coinbase-only (no merkle branches)",
+             s.notify && s.notify->size() >= 9 && (*s.notify)[4].is_array() && (*s.notify)[4].empty());
+    }
+
+    std::error_code rec;
+    std::filesystem::remove_all(db_path, rec);
+}
+
+} // namespace ec
+
+
+// ── (19) helpers: sharechain jobs wait for the login; a share carries the
+//      payout its job committed to (one session re-authorizing; two sessions
+//      interleaved) ─────────────────────────────────────────────────────────
+namespace pa {
+
+uint16_t free_port()
+{
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::acceptor a(io, {boost::asio::ip::make_address("127.0.0.1"), 0});
+    return a.local_endpoint().port();
+}
+
+struct Client {
+    int fd = -1;
+    std::string buf;
+    std::vector<nlohmann::json> seen;   // every line received, in order
+    explicit Client(uint16_t port)
+    {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { ::close(fd); fd = -1; }
+        struct timeval tv{0, 50000};
+        if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    ~Client() { if (fd >= 0) ::close(fd); }
+    void send(const nlohmann::json& j)
+    {
+        const std::string line = j.dump() + "\n";
+        (void)::send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+    }
+    // Read for `ms`, keeping every line.
+    void pump(int ms)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
+            char tmp[65536];
+            const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+            if (n > 0) buf.append(tmp, static_cast<size_t>(n));
+            if (n == 0) break;
+            size_t nl;
+            while ((nl = buf.find('\n')) != std::string::npos) {
+                try { seen.push_back(nlohmann::json::parse(buf.substr(0, nl))); } catch (...) {}
+                buf.erase(0, nl + 1);
+            }
+        }
+    }
+    std::optional<nlohmann::json> last(const std::string& method) const
+    {
+        std::optional<nlohmann::json> r;
+        for (const auto& j : seen) if (j.contains("method") && j["method"] == method) r = j;
+        return r;
+    }
+    std::optional<nlohmann::json> reply(int id) const
+    {
+        for (const auto& j : seen) if (j.contains("id") && j["id"] == id) return j;
+        return std::nullopt;
+    }
+};
+
+std::vector<unsigned char> p2wpkh(uint8_t fill)
+{
+    std::vector<unsigned char> s = {0x00, 0x14};
+    s.insert(s.end(), 20, fill);
+    return s;
+}
+
+void jobs_wait_for_login()
+{
+    std::printf("(19) sharechain jobs wait for the login; a share carries the payout its job's ref committed\n");
+    bip110::coin::BTCChainParams params = bip110::coin::BTCChainParams::regtest();
+    bip110::coin::HeaderChain chain(params);
+    expect("[19] header chain init (genesis tip)", chain.init() && static_cast<bool>(chain.tip()));
+
+    std::mutex mu;
+    int blocks = 0;
+    std::map<uint256, std::vector<unsigned char>> ref_payout;   // ref_hash -> the payout it committed
+    struct Mint { uint256 ref; std::vector<unsigned char> payout; };
+    std::vector<Mint> mints;
+
+    auto ws = std::make_shared<bip110::stratum::Bip110WorkSource>(
+        chain, /*is_testnet=*/false, [&](const std::vector<unsigned char>&, uint32_t) {
+            std::lock_guard<std::mutex> l(mu);
+            ++blocks;
+            return true;
+        });
+    ws->set_regtest(true);
+    const auto acc = bip110::address_acceptance(false, /*regtest=*/true);
+    ws->set_payout_acceptance(acc.p2pkh_versions, acc.p2sh_versions, acc.bech32_hrps);
+    const auto donation = bip110::pool::PoolConfig::get_donation_script(36);
+    ws->set_donation_script(donation);
+    // A share target far easier than the block's (regtest 0x207fffff): a
+    // pool share is a block about half the time, so both arms are reachable.
+    constexpr uint32_t kShareBits = 0x2100ffff;
+    ws->set_share_target(kShareBits, kShareBits);
+    // The share chain on: an empty chain pays the donation; the ref commits
+    // the payout it is given, recorded by its ref_hash.
+    ws->set_pplns_fn([donation](const uint256&, const uint256&, uint64_t subsidy,
+                                const std::vector<unsigned char>&) {
+        return std::map<std::vector<unsigned char>, double>{{donation, static_cast<double>(subsidy)}};
+    });
+    uint64_t refs = 0;
+    ws->set_ref_hash_fn([&](const uint256&, const std::vector<unsigned char>&,
+                            const std::vector<unsigned char>& payout, uint64_t, uint32_t,
+                            uint32_t timestamp) {
+        std::lock_guard<std::mutex> l(mu);
+        core::stratum::RefHashResult r;
+        char tail[17];
+        std::snprintf(tail, sizeof tail, "%016llx", static_cast<unsigned long long>(++refs));
+        r.ref_hash = uint256S("19" + std::string(46, '0') + tail);
+        r.bits = r.max_bits = kShareBits;
+        r.timestamp = timestamp;
+        ref_payout[r.ref_hash] = payout;
+        return r;
+    });
+    ws->set_create_share_fn([&](const std::vector<unsigned char>&, const std::vector<unsigned char>&,
+                                const core::stratum::JobSnapshot& job, const std::vector<unsigned char>& payout) {
+        std::lock_guard<std::mutex> l(mu);
+        mints.push_back({job.frozen_ref.ref_hash, payout});
+        return uint256::ZERO;
+    });
+
+    boost::asio::io_context ioc;
+    auto work = boost::asio::make_work_guard(ioc);
+    const uint16_t port = free_port();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    expect("[19] stratum server started", srv->start());
+    std::thread io([&] { ioc.run(); });
+    const std::string login_a = bech32::encode_segwit("bcrt", 0, std::vector<uint8_t>(20, 0x5a));
+    const std::string login_b = bech32::encode_segwit("bcrt", 0, std::vector<uint8_t>(20, 0x6b));
+    {
+        Client e(port);   // an empty login
+        e.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        e.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {"", "x"}}});
+        e.pump(600);
+        const auto r = e.reply(2);
+        expect("[19c] an empty login is refused at mining.authorize",
+               r && (*r)["result"] == false && (*r)["error"].is_array()
+                 && (*r)["error"][1].get<std::string>().find("payout address is required") != std::string::npos);
+    }
+    {
+        Client c(port);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        c.pump(1200);
+        std::string en1;
+        size_t en2_size = 4;
+        if (auto r = c.reply(1); r && (*r)["result"].is_array() && (*r)["result"].size() >= 3) {
+            en1 = (*r)["result"][1].get<std::string>();
+            en2_size = (*r)["result"][2].get<size_t>();
+        }
+        expect("[19a] no job is sent before the login", !c.last("mining.notify").has_value());
+        c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login_a, "x"}}});
+        c.pump(800);
+        const auto job_a = c.last("mining.notify");
+        expect("[19a] the job arrives after the login", job_a.has_value());
+        double required = 0.0;
+        if (auto d = c.last("mining.set_difficulty"); d && (*d)["params"].is_array())
+            required = (*d)["params"][0].get<double>();
+        // Log in again as B: the job sent for A stays live, and its ref
+        // committed A's payout, so its shares must pay A.
+        c.send({{"id", 3}, {"method", "mining.authorize"}, {"params", {login_b, "x"}}});
+        c.pump(800);
+        if (job_a) {
+            const auto p = (*job_a)["params"];
+            const std::string en2(en2_size * 2, '0');
+            const uint32_t nbits = static_cast<uint32_t>(std::stoul(p[6].get<std::string>(), nullptr, 16));
+            const double block_diff = chain::target_to_difficulty(chain::bits_to_target(nbits));
+            std::printf("      job difficulty %g, block difficulty %g\n", required, block_diff);
+            // Grind one nonce for each arm: a pool share that is not a block
+            // (the share arm), and one that is (the won-block arm).
+            std::optional<std::string> share_nonce, block_nonce;
+            for (uint32_t n = 0; n < 4096 && (!share_nonce || !block_nonce); ++n) {
+                char nonce[9];
+                std::snprintf(nonce, sizeof nonce, "%08x", n);
+                const double d = ws->compute_share_difficulty(
+                    p[2].get<std::string>(), p[3].get<std::string>(), en1, en2, p[7].get<std::string>(),
+                    nonce, 0, p[1].get<std::string>(), p[6].get<std::string>(), {});
+                if (!(d >= required * 1.001)) continue;
+                if (d < block_diff * 0.999 && !share_nonce) share_nonce = nonce;
+                if (d >= block_diff * 1.001 && !block_nonce) block_nonce = nonce;
+            }
+            expect("[19b] a nonce for each arm", share_nonce && block_nonce);
+            if (share_nonce && block_nonce) {
+                c.send({{"id", 10}, {"method", "mining.submit"},
+                        {"params", {login_b, p[0], en2, p[7], *share_nonce}}});
+                c.pump(600);
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    expect("[19b] the share arm minted one share (no block)", mints.size() == 1 && blocks == 0);
+                    expect("[19b] share arm: the share pays the payout its job's ref committed (A, not the login B)",
+                           mints.size() == 1 && ref_payout.count(mints[0].ref)
+                             && mints[0].payout == ref_payout[mints[0].ref] && mints[0].payout == p2wpkh(0x5a));
+                }
+                c.send({{"id", 11}, {"method", "mining.submit"},
+                        {"params", {login_b, p[0], en2, p[7], *block_nonce}}});
+                c.pump(600);
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    expect("[19b] the won-block arm sent the block and minted its share", blocks == 1 && mints.size() == 2);
+                    expect("[19b] won-block arm: the share pays the payout its job's ref committed (A, not the login B)",
+                           mints.size() == 2 && ref_payout.count(mints[1].ref)
+                             && mints[1].payout == ref_payout[mints[1].ref] && mints[1].payout == p2wpkh(0x5a));
+                }
+            }
+        }
+    }
+    {
+        // (19d) Two sessions interleaved: S1 logs in as A, S2 as B, both hold
+        // a job; S2 submits first, then S1. Each share pays the payout its
+        // own job's ref committed.
+        struct Sess { Client& c; std::string en1; size_t en2_size = 4; std::optional<nlohmann::json> job; double required = 0; };
+        Client c1(port), c2(port);
+        Sess s1{c1}, s2{c2};
+        for (Sess* s : {&s1, &s2}) {
+            s->c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+            s->c.pump(600);
+            if (auto r = s->c.reply(1); r && (*r)["result"].is_array() && (*r)["result"].size() >= 3) {
+                s->en1 = (*r)["result"][1].get<std::string>();
+                s->en2_size = (*r)["result"][2].get<size_t>();
+            }
+        }
+        s1.c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login_a, "x"}}});
+        s1.c.pump(800);
+        s2.c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login_b, "x"}}});
+        s2.c.pump(800);
+        s1.c.pump(300);
+        for (Sess* s : {&s1, &s2}) {
+            s->job = s->c.last("mining.notify");
+            if (auto d = s->c.last("mining.set_difficulty"); d && (*d)["params"].is_array())
+                s->required = (*d)["params"][0].get<double>();
+        }
+        expect("[19d] both sessions hold a job", s1.job.has_value() && s2.job.has_value());
+        // A share-arm nonce (a pool share that is not a block) for a session's job.
+        auto share_nonce = [&](const Sess& s) -> std::optional<std::string> {
+            const auto p = (*s.job)["params"];
+            const std::string en2(s.en2_size * 2, '0');
+            const uint32_t nbits = static_cast<uint32_t>(std::stoul(p[6].get<std::string>(), nullptr, 16));
+            const double block_diff = chain::target_to_difficulty(chain::bits_to_target(nbits));
+            for (uint32_t n = 0; n < 4096; ++n) {
+                char nonce[9];
+                std::snprintf(nonce, sizeof nonce, "%08x", n);
+                const double d = ws->compute_share_difficulty(
+                    p[2].get<std::string>(), p[3].get<std::string>(), s.en1, en2, p[7].get<std::string>(),
+                    nonce, 0, p[1].get<std::string>(), p[6].get<std::string>(), {});
+                if (d >= s.required * 1.001 && d < block_diff * 0.999) return std::string(nonce);
+            }
+            return std::nullopt;
+        };
+        if (s1.job && s2.job) {
+            const auto n1 = share_nonce(s1), n2 = share_nonce(s2);
+            expect("[19d] a share nonce for each session's job", n1 && n2);
+            size_t before = 0;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                before = mints.size();
+            }
+            if (n1 && n2) {
+                const auto p1 = (*s1.job)["params"], p2 = (*s2.job)["params"];
+                s2.c.send({{"id", 20}, {"method", "mining.submit"},
+                           {"params", {login_b, p2[0], std::string(s2.en2_size * 2, '0'), p2[7], *n2}}});
+                s2.c.pump(600);
+                s1.c.send({{"id", 20}, {"method", "mining.submit"},
+                           {"params", {login_a, p1[0], std::string(s1.en2_size * 2, '0'), p1[7], *n1}}});
+                s1.c.pump(600);
+                std::lock_guard<std::mutex> l(mu);
+                const bool two = mints.size() == before + 2;
+                expect("[19d] interleaved: S2's share pays B, then S1's share pays A, each its job's committed payout",
+                       two && mints[before].payout == p2wpkh(0x6b) && mints[before + 1].payout == p2wpkh(0x5a)
+                         && ref_payout.count(mints[before].ref) && mints[before].payout == ref_payout[mints[before].ref]
+                         && ref_payout.count(mints[before + 1].ref)
+                         && mints[before + 1].payout == ref_payout[mints[before + 1].ref]);
+            }
+        }
+    }
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    work.reset();
+    ioc.stop();
+    io.join();
+}
+
+} // namespace pa
+
+// (20) relayed transactions in the template (bip110_relay_template_kat.cpp).
+int run_relay_template_kat();
+// (21) finality in the template's block (bip110_template_finality_kat.cpp).
+int run_template_finality_kat();
 
 int main() {
     using namespace bip110::coin;
@@ -580,11 +1178,92 @@ int main() {
 
         // Direct unit checks on the counter.
         expect("script_sigops: 3× CHECKSIG == 3",
-               bip110::coin::sigops::script_sigops({0xac, 0xac, 0xac}, false) == 3);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0xac, 0xac, 0xac}, false) == 3);
         expect("script_sigops: bare CHECKMULTISIG inaccurate == 20",
-               bip110::coin::sigops::script_sigops({0xae}, false) == 20);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0xae}, false) == 20);
         expect("script_sigops: OP_2 CHECKMULTISIG accurate == 2",
-               bip110::coin::sigops::script_sigops({0x52, 0xae}, true) == 2);
+               core::coin::sigops::script_sigops(std::vector<unsigned char>{0x52, 0xae}, true) == 2);
+
+        // P2SH sigops (Core CScript::GetSigOpCount(scriptSig)): the redeem
+        // script is the LAST item a push-only scriptSig pushes; OP_0..OP_16
+        // are pushes; any other opcode makes it count 0.
+        using Bytes = std::vector<unsigned char>;
+        auto push = [](const Bytes& d) {
+            Bytes s;
+            if (d.size() < 0x4c) s.push_back(static_cast<unsigned char>(d.size()));
+            else { s.push_back(0x4c); s.push_back(static_cast<unsigned char>(d.size())); }
+            s.insert(s.end(), d.begin(), d.end());
+            return s;
+        };
+        const Bytes p2sh_spk = [] {
+            Bytes s = {0xa9, 0x14};
+            s.insert(s.end(), 20, 0x11);
+            s.push_back(0x87);
+            return s;
+        }();
+        auto spend = [](const Bytes& script_sig, std::vector<Bytes> witness = {}) {
+            MutableTransaction tx = mk_tx(h_of(0xD0), 0, 1000);
+            tx.vin[0].scriptSig = OPScript(script_sig.data(), script_sig.data() + script_sig.size());
+            tx.vin[0].scriptWitness.stack = std::move(witness);
+            return tx;   // one output with an empty script: no legacy sigops
+        };
+        auto cost_of = [&](const MutableTransaction& tx, const Bytes& spk) {
+            return bip110::coin::sigops::tx_sigop_cost(
+                tx, [spk](const uint256&, uint32_t) -> std::optional<Bytes> { return spk; });
+        };
+        const Bytes redeem20(20, 0xac);                               // 20 x CHECKSIG
+        Bytes op1_redeem = {0x51};
+        { const Bytes p = push(redeem20); op1_redeem.insert(op1_redeem.end(), p.begin(), p.end()); }
+        Bytes redeem_op1 = push(redeem20);
+        redeem_op1.push_back(0x51);
+        Bytes nonpush = {0x76};
+        { const Bytes p = push(redeem20); nonpush.insert(nonpush.end(), p.begin(), p.end()); }
+        expect("P2SH: OP_1 <redeem 20 x CHECKSIG> counts the redeem script (80)",
+               cost_of(spend(op1_redeem), p2sh_spk) == std::optional<uint32_t>(80));
+        expect("P2SH: <redeem> OP_1 counts 0 (the last item is OP_1's, empty)",
+               cost_of(spend(redeem_op1), p2sh_spk) == std::optional<uint32_t>(0));
+        expect("P2SH: a scriptSig with a non-push opcode counts 0 (its legacy OP_DUP neither)",
+               cost_of(spend(nonpush), p2sh_spk) == std::optional<uint32_t>(0));
+        {
+            Bytes wsh = {0x00, 0x20};
+            wsh.insert(wsh.end(), 32, 0x22);
+            const Bytes ws = {0xac, 0xac, 0xac};
+            expect("P2SH-P2WSH: the witness script's sigops count unscaled (3)",
+                   cost_of(spend(push(wsh), {Bytes(72, 0x30), ws}), p2sh_spk) == std::optional<uint32_t>(3));
+        }
+        {
+            // Three candidates, each spending a P2SH coin with OP_1 <OP_0 OP_IF
+            // 99 x CHECKMULTISIG OP_ENDIF>: 1,980 sigops x 4 = 7,920 each. The
+            // budget (16,000 - 100) holds two; the third waits.
+            Bytes heavy = {0x00, 0x63};
+            heavy.insert(heavy.end(), 99, 0xae);
+            heavy.push_back(0x68);
+            Bytes sig = {0x51};
+            { const Bytes p = push(heavy); sig.insert(sig.end(), p.begin(), p.end()); }
+            std::vector<MempoolEntry> ph;
+            std::set<uint256> pt;
+            for (unsigned k = 0; k < 3; ++k) {
+                MempoolEntry e;
+                e.tx = mk_tx(h_of(0xD8 + k), 0, 1000);
+                e.tx.vin[0].scriptSig = OPScript(sig.data(), sig.data() + sig.size());
+                e.txid = h_of(0xE8 + k);
+                e.fee = 5000 - k;
+                e.weight = 800;
+                e.fee_known = true;
+                e.base_size = 200;
+                ph.push_back(e);
+                pt.insert(e.txid);
+            }
+            ConfirmedInputView v;
+            v.is_confirmed_mature = [](const uint256&, uint32_t) { return true; };
+            v.script_of = [p2sh_spk](const uint256&, uint32_t) -> std::optional<Bytes> { return p2sh_spk; };
+            const AssemblyResult rh = assemble_block_txs(ph, pt, cap, v);
+            std::printf("  [info] P2SH OP_1 template: %zu selected, sigop cost %u\n", rh.txs.size(),
+                        static_cast<unsigned>(rh.total_sigop_cost));
+            expect("P2SH OP_1 spends: two fit the sigop budget, the third does not",
+                   rh.txs.size() == 2 && rh.total_sigop_cost == 2 * 7920
+                   && index_of(rh.txs, h_of(0xEA)) == SIZE_MAX);
+        }
     }
 
     // ── (14) GAP6 unpriceable naming ─────────────────────────────────────────
@@ -792,6 +1471,18 @@ int main() {
         ws.unregister_stratum_worker("sess-1");
         expect("rtt: registry empty after unregister", ws.snapshot_stratum_workers().empty());
     }
+
+    // ── (17) empty share chain: a mineable, coinbase-only job ────────────────
+    ec::empty_chain_work();
+
+    // ── (19) sharechain jobs wait for the login; a share carries its job's payout
+    pa::jobs_wait_for_login();
+
+    // ── (20) relayed transactions in the template (bip110_relay_template_kat.cpp)
+    g_fail += run_relay_template_kat();
+
+    // ── (21) finality in the template's block (bip110_template_finality_kat.cpp)
+    g_fail += run_template_finality_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

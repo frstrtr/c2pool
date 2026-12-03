@@ -9,6 +9,8 @@
 //   set_template  the shared template of the best tip (one template id per
 //                 template), with the Monero network difficulty and the RandomX
 //                 seeds of its height; clear(): no template
+//   reissue       the current template with a new carried list under a new
+//                 template id (the issued jobs of the earlier ids are kept)
 //   bind          the session of one job's extra_nonce (payee and stated vote;
 //                 the listener's session binder): taken by the next get_job of
 //                 that extra_nonce on every return path
@@ -120,19 +122,17 @@ public:
     // A new template (a new template id); returns the id.
     std::uint32_t set_template(const PathbTemplate& t, const JobNetwork& net) {
         std::lock_guard<std::mutex> lk(mu_);
-        ++next_tid_;
-        if (next_tid_ == 0) ++next_tid_;
         tpl_ = t;
         net_ = net;
-        tid_ = next_tid_;
-        kept_.push_back(tid_);
-        while (kept_.size() > kKeptTemplates) {
-            const std::uint32_t old = kept_.front();
-            kept_.pop_front();
-            withdrawn_.erase(old);
-            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
-        }
-        return tid_;
+        return next_id_locked();
+    }
+    // The current template with the carried list `set` (every other field and the network values kept) under a new
+    // template id; returns the id, 0 with no template.
+    std::uint32_t reissue(const std::shared_ptr<const CarriedSet>& set) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tpl_) return 0;
+        tpl_->carried = set;
+        return next_id_locked();
     }
     // The template withdrawn: no new job; the issued jobs of the kept templates stay for a Monero block found on
     // them (network_job, rebuild_blob, candidate) and are withdrawn for own shares (issued: a share on one is stale).
@@ -291,6 +291,20 @@ public:
     }
 
 private:
+    // The next template id for the current template; the ring keeps the issued jobs of the last kKeptTemplates ids.
+    std::uint32_t next_id_locked() {
+        ++next_tid_;
+        if (next_tid_ == 0) ++next_tid_;
+        tid_ = next_tid_;
+        kept_.push_back(tid_);
+        while (kept_.size() > kKeptTemplates) {
+            const std::uint32_t old = kept_.front();
+            kept_.pop_front();
+            withdrawn_.erase(old);
+            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
+        }
+        return tid_;
+    }
     static void fill(const IssuedJob& j, ::v37::xmr::stratum::TemplateJob& out) {
         out.blob = j.hashing_blob;
         out.nonce_offset = j.nonce_offset;

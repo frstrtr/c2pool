@@ -7,6 +7,17 @@
 #include <gtest/gtest.h>
 
 #include <impl/btc/coin/coin_peer_pool.hpp>
+#include <core/netgroup.hpp>
+#include <impl/btc/coin/coin_peer_manager.hpp>
+
+#include <boost/asio/io_context.hpp>
+#include <fstream>
+#include <iterator>
+#include <impl/btc/coin/header_chain.hpp>
+#include <impl/btc/coin/mempool.hpp>
+#include <impl/btc/coin/relay_notes.hpp>
+#include <impl/btc/coin/template_builder.hpp>
+#include <core/coin/utxo_view_cache.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -72,12 +83,26 @@ std::pair<Transaction, uint256> make_tx(uint32_t locktime)
 
 struct FakePeer;
 
+// Outbound diversity in the harness. The default candidates (44.1.<i>.7) share
+// one /16, so each address is its own group in this harness (the host's
+// netgroup seam); per_host_groups false runs core::netgroup.
+struct Diversity {
+    bool per_host_groups = true;          // false: core::netgroup
+    bool allow_short = false;             // allow_same_group_when_short
+    std::set<std::string> explicit_keys;  // host:port of explicit peers
+    // The candidate source (unset: the harness's `candidates` list).
+    std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> source;
+};
+
 struct Harness {
     Clock::time_point t = Clock::time_point{} + std::chrono::hours(1000);
     std::map<std::string, FakePeer*> peers;   // current connections by key
     std::vector<std::pair<std::string, uint16_t>> candidates;
     std::map<std::string, int> connected_reports;
     std::set<std::string> reported_disconnected, reported_failed;
+    std::set<std::string> refuse_dial;        // keys whose dial gives no peer
+    std::vector<std::pair<uint256, std::string>> tx_announced;   // on_tx_announced
+    std::vector<std::pair<std::string, uint256>> tx_from;         // on_tx_from: key, the copy's wtxid
     std::map<uint256, uint32_t> chain;        // header hash -> height
     uint32_t height = 100;
     bool caught_up = false;
@@ -95,7 +120,8 @@ struct Harness {
     int forwarded_txs = 0;
     std::unique_ptr<CoinPeerPool> pool;
 
-    explicit Harness(size_t n_candidates = 20, size_t target = kCoinPoolTargetPeers);
+    explicit Harness(size_t n_candidates = 20, size_t target = kCoinPoolTargetPeers,
+                     Diversity div = {});
 
     std::vector<uint256> locator() const { return {root}; }
 
@@ -159,6 +185,13 @@ struct FakePeer : PoolPeer {
     }
     void request_block(const uint256& h) override { requested.push_back(h); }
     void request_tx(const uint256& h) override { requested_txs.push_back(h); }
+    bool wtxid_relay{false};                 // BIP 339 negotiated
+    std::vector<uint256> requested_wtxs;
+    bool wtxidrelay() const override { return wtxid_relay; }
+    void request_wtxs(const std::vector<uint256>& v) override
+    {
+        requested_wtxs.insert(requested_wtxs.end(), v.begin(), v.end());
+    }
 
     /// A headers message, as NodeP2P reports one.
     void send_headers(const std::vector<BlockHeaderType>& hdrs)
@@ -174,7 +207,7 @@ struct FakePeer : PoolPeer {
     }
 };
 
-Harness::Harness(size_t n_candidates, size_t target)
+Harness::Harness(size_t n_candidates, size_t target, Diversity div)
 {
     root = some_hash(0);
     tip_hash = root;
@@ -183,6 +216,8 @@ Harness::Harness(size_t n_candidates, size_t target)
         candidates.emplace_back("44.1." + std::to_string(i) + ".7", 8333);
     CoinPeerPoolHost h;
     h.dial = [this](const NetService& a, PoolPeerHooks hk) -> std::unique_ptr<PoolPeer> {
+        if (refuse_dial.count(a.to_string()))
+            return nullptr;
         return std::make_unique<FakePeer>(&peers, a.to_string(), std::move(hk));
     };
     // The peer manager's shape: candidates not excluded and not backed off.
@@ -196,6 +231,19 @@ Harness::Harness(size_t n_candidates, size_t target)
                 out.push_back(*ep);
         }
         return out;
+    };
+    if (div.source)
+        h.candidates = div.source;
+    if (div.per_host_groups)
+        h.netgroup = [](const PeerEndpoint& ep) { return ep.host(); };
+    h.allow_same_group_when_short = div.allow_short;
+    if (!div.explicit_keys.empty())
+        h.is_explicit = [keys = div.explicit_keys](const PeerEndpoint& ep) {
+            return keys.count(ep.to_string()) != 0;
+        };
+    h.on_tx_announced = [this](const uint256& id, const std::string& k) { tx_announced.emplace_back(id, k); };
+    h.on_tx_from = [this](const std::string& k, const Transaction& tx) {
+        tx_from.emplace_back(k, btc::coin::BtcPoolCoin::wtxid(tx));
     };
     h.connected = [this](const std::string& k) { ++connected_reports[k]; };
     h.disconnected = [this](const std::string& k) { reported_disconnected.insert(k); };
@@ -1341,4 +1389,432 @@ TEST(BtcCoinPeerPool, DroppedConnectionEventsAreIgnored)
     EXPECT_EQ(hx.forwarded_txs, 0);
     saved.block_announced(some_hash(45));
     EXPECT_EQ(hx.announced, 0);
+}
+
+// ── Outbound diversity: one slot per network group ────────────────────────
+namespace {
+
+std::set<std::string> dialed_groups(Harness& hx)
+{
+    std::set<std::string> out;
+    for (const auto& [key, p] : hx.peers)
+        out.insert(core::netgroup(key.substr(0, key.rfind(':'))));
+    return out;
+}
+
+}  // namespace
+
+// Two candidates in one /16: one dial; in two /16s: both.
+TEST(BtcCoinPeerPool, OneSlotPerNetworkGroup)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{/*per_host_groups=*/false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 1u);
+
+    Harness hy(0, kCoinPoolTargetPeers, Diversity{false});
+    hy.caught_up = true;
+    hy.candidates = {{"44.1.0.7", 8333}, {"44.2.0.7", 8333}};
+    hy.pool->tick();
+    EXPECT_EQ(hy.pool->slot_count(), 2u);
+}
+
+// Eight candidates over three /16s: exactly three dials; the other slots stay
+// empty until a candidate from a new group appears (no doubling up).
+TEST(BtcCoinPeerPool, EightCandidatesInThreeGroupsGiveThreeDials)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"44.1.2.7", 8333},
+                     {"51.7.0.1", 8333}, {"51.7.3.1", 8333}, {"51.7.4.1", 8333},
+                     {"88.9.0.2", 8333}, {"88.9.5.2", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 3u);
+    EXPECT_EQ(dialed_groups(hx), (std::set<std::string>{"4:44.1", "4:51.7", "4:88.9"}));
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 3u);   // still three: no group is new
+
+    hx.candidates.push_back({"95.3.0.4", 8333});   // a new group appears
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 4u);
+}
+
+// An explicit peer is exempt from the rule.
+TEST(BtcCoinPeerPool, ExplicitPeerIsExemptFromTheGroupRule)
+{
+    Diversity d{false};
+    d.explicit_keys = {"44.1.9.7:8333"};
+    Harness hx(0, kCoinPoolTargetPeers, d);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}, {"44.1.8.7", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 2u);
+    EXPECT_EQ(hx.peers.count("44.1.0.7:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("44.1.9.7:8333"), 1u);   // explicit, in a held group
+    EXPECT_EQ(hx.peers.count("44.1.8.7:8333"), 0u);
+}
+
+// IPv6 by /32; LAN and loopback addresses are not grouped together.
+TEST(BtcCoinPeerPool, Ipv6GroupsAndLanPeers)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"2a01:4f8:1:2::1", 8333}, {"2a01:4f8:9:9::1", 8333}, {"2a02:4f8:1:2::1", 8333},
+                     {"192.168.1.10", 8333}, {"192.168.1.11", 8333}, {"127.0.0.1", 18444}};
+    hx.pool->tick();
+    // 2a01:04f8 once, 2a02:04f8, and every LAN/loopback address: 5 dials.
+    EXPECT_EQ(hx.pool->slot_count(), 5u);
+    EXPECT_EQ(hx.peers.count("2a01:4f8:9:9::1:8333"), 0u);
+}
+
+// The small fork network's shape: three candidates in one /16. A host that
+// allows it takes a second peer there (no new group is left, slots are short),
+// never a third; without the flag, one.
+TEST(BtcCoinPeerPool, SameGroupWhenShortIsCappedAtTwo)
+{
+    for (bool allow : {false, true}) {
+        Diversity d{false};
+        d.allow_short = allow;
+        Harness hx(0, kCoinPoolTargetPeers, d);
+        hx.caught_up = true;
+        hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"44.1.2.7", 8333}};
+        hx.pool->tick();
+        EXPECT_EQ(hx.pool->slot_count(), allow ? 2u : 1u) << "allow=" << allow;
+    }
+    // New groups first: with a new group on offer, it takes that before a
+    // second peer in a held group.
+    Diversity d{false};
+    d.allow_short = true;
+    Harness hx(0, /*target=*/2, d);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.1.7", 8333}, {"51.7.0.1", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 2u);
+    EXPECT_EQ(hx.peers.count("51.7.0.1:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("44.1.1.7:8333"), 0u);
+}
+
+// An explicit peer is exempt from the check but holds its group: a candidate in
+// the explicit peer's /16 gets no dial.
+TEST(BtcCoinPeerPool, ExplicitPeerHoldsItsGroup)
+{
+    Diversity d{false};
+    d.explicit_keys = {"1.2.3.4:8333"};
+    Harness hx(0, kCoinPoolTargetPeers, d);
+    hx.caught_up = true;
+    hx.candidates = {{"1.2.3.4", 8333}, {"1.2.9.9", 8333}};
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 1u);
+    EXPECT_EQ(hx.peers.count("1.2.3.4:8333"), 1u);
+    EXPECT_EQ(hx.peers.count("1.2.9.9:8333"), 0u);
+}
+
+// The candidates come from the peer manager deep enough to reach new groups:
+// its best-scored peers share one /16, and the next ones sit in four others.
+// With target 4 the pool dials one of the first and three of the others.
+TEST(BtcCoinPeerPool, DeepCandidatesReachNewGroups)
+{
+    boost::asio::io_context ioc;
+    btc::coin::BtcPeerManagerConfig cfg;
+    cfg.addrman_key0 = 0x51f2a3b4c5d6e7f0ULL;   // a fixed bucket key: deterministic addrman
+    cfg.addrman_key1 = 0x0f1e2d3c4b5a6978ULL;
+    btc::coin::BtcCoinPeerManager mgr(ioc, "BTC", ".", cfg);
+    for (const char* host : {"8.8.0.1", "8.8.0.2", "8.8.0.3", "9.9.0.1", "23.5.0.1", "31.7.0.1", "45.1.0.1"})
+        mgr.add_discovered_peer(NetService(host, 8333));
+    ASSERT_EQ(mgr.peer_stats().total, 7);
+    // The three in 8.8/16 score best (a broadcast success each).
+    for (const char* key : {"8.8.0.1:8333", "8.8.0.2:8333", "8.8.0.3:8333"})
+        mgr.record_broadcast_success(key);
+
+    Diversity d{false};
+    d.source = [&mgr](const std::set<std::string>& exclude) {
+        return mgr.get_peers_to_connect(exclude, kCoinPoolCandidateDepth);
+    };
+    Harness hx(0, /*target=*/4, d);
+    hx.caught_up = true;
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 4u);
+    EXPECT_EQ(dialed_groups(hx).size(), 4u);
+    EXPECT_EQ(dialed_groups(hx).count("4:8.8"), 1u);
+}
+
+// main_btc asks its peer manager for that depth.
+TEST(BtcCoinPeerPool, MainAsksTheManagerForDeepCandidates)
+{
+    std::ifstream in(BTC_MAIN_SRC);
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(src.empty());
+    EXPECT_NE(src.find("coin_peer_mgr->get_peers_to_connect(exclude, btc::coin::kCoinPoolCandidateDepth)"),
+              std::string::npos);
+}
+
+// A dial that gives no peer holds no group and takes no slot: the next
+// candidate of its group is dialed in the same refill, and the slots are
+// filled from the rest.
+TEST(BtcCoinPeerPool, AFailedDialHoldsNoGroup)
+{
+    Harness hx(0, /*target=*/2, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}, {"51.7.0.1", 8333}};
+    hx.refuse_dial = {"44.1.0.7:8333"};
+    hx.pool->tick();
+    EXPECT_EQ(hx.reported_failed, (std::set<std::string>{"44.1.0.7:8333"}));
+    EXPECT_EQ(hx.pool->slot_count(), 2u);
+    EXPECT_NE(hx.peer("44.1.9.7:8333"), nullptr);
+    EXPECT_NE(hx.peer("51.7.0.1:8333"), nullptr);
+}
+
+// A group whose peer is dropped is free again: its other candidate is dialed.
+TEST(BtcCoinPeerPool, AFreedGroupIsDialedAgain)
+{
+    Harness hx(0, kCoinPoolTargetPeers, Diversity{false});
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"44.1.9.7", 8333}};
+    hx.pool->tick();
+    ASSERT_EQ(hx.pool->slot_count(), 1u);
+    ASSERT_NE(hx.peer("44.1.0.7:8333"), nullptr);
+    hx.advance(kCoinPoolDialTimeoutSec);   // it never handshakes: dropped as a failed dial
+    hx.pool->tick();
+    hx.pool->tick();
+    EXPECT_EQ(hx.peer("44.1.0.7:8333"), nullptr);
+    EXPECT_NE(hx.peer("44.1.9.7:8333"), nullptr);
+    EXPECT_EQ(hx.pool->slot_count(), 1u);
+}
+
+// The manager's deep list reaches past its best-scored groups: eight peers
+// in four /16s score best, four more sit in a /16 each, and six slots take
+// six groups (a list six deep would hold four groups at most).
+TEST(BtcCoinPeerPool, DeepCandidatesReachPastTheBestScoredGroups)
+{
+    boost::asio::io_context ioc;
+    btc::coin::BtcPeerManagerConfig cfg;
+    cfg.addrman_key0 = 0x51f2a3b4c5d6e7f0ULL;
+    cfg.addrman_key1 = 0x0f1e2d3c4b5a6978ULL;
+    btc::coin::BtcCoinPeerManager mgr(ioc, "BTC", ".", cfg);
+    const std::vector<std::string> best = {"8.8.0.1", "8.8.0.2", "9.9.0.1", "9.9.0.2",
+                                           "23.5.0.1", "23.5.0.2", "31.7.0.1", "31.7.0.2"};
+    for (const auto& host : best)
+        mgr.add_discovered_peer(NetService(host, 8333));
+    for (const char* host : {"45.1.0.1", "46.1.0.1", "47.1.0.1", "48.1.0.1"})
+        mgr.add_discovered_peer(NetService(host, 8333));
+    ASSERT_EQ(mgr.peer_stats().total, 12);
+    for (const auto& host : best)
+        mgr.record_broadcast_success(host + ":8333");
+
+    Diversity d{false};
+    d.source = [&mgr](const std::set<std::string>& exclude) {
+        return mgr.get_peers_to_connect(exclude, kCoinPoolCandidateDepth);
+    };
+    Harness hx(0, /*target=*/6, d);
+    hx.caught_up = true;
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->slot_count(), 6u);
+    EXPECT_EQ(dialed_groups(hx).size(), 6u);
+}
+
+// A deep list is not cut by the manager's own dial budget: with as many keys
+// taken as its max_peers it still gives the pool candidates (the pool
+// decides what it dials); the default call gives none.
+TEST(BtcCoinPeerPool, DeepCandidatesIgnoreTheManagersDialBudget)
+{
+    boost::asio::io_context ioc;
+    btc::coin::BtcPeerManagerConfig cfg;
+    cfg.addrman_key0 = 0x51f2a3b4c5d6e7f0ULL;
+    cfg.addrman_key1 = 0x0f1e2d3c4b5a6978ULL;
+    cfg.max_peers = 2;
+    btc::coin::BtcCoinPeerManager mgr(ioc, "BTC", ".", cfg);
+    for (const char* host : {"8.8.0.1", "9.9.0.1", "23.5.0.1"})
+        mgr.add_discovered_peer(NetService(host, 8333));
+    const std::set<std::string> taken = {"51.7.0.1:8333", "52.7.0.1:8333"};
+    EXPECT_TRUE(mgr.get_peers_to_connect(taken).empty());
+    EXPECT_EQ(mgr.get_peers_to_connect(taken, kCoinPoolCandidateDepth).size(), 3u);
+}
+
+// The peer manager groups by core::netgroup too: an IPv6 address that embeds
+// an IPv4 one (6to4) shares that IPv4's /16, so of three peers in one /16 its
+// list holds two (its own cap per group).
+TEST(BtcCoinPeerPool, TheManagerGroupsByCoreNetgroup)
+{
+    boost::asio::io_context ioc;
+    btc::coin::BtcPeerManagerConfig cfg;
+    cfg.addrman_key0 = 0x51f2a3b4c5d6e7f0ULL;
+    cfg.addrman_key1 = 0x0f1e2d3c4b5a6978ULL;
+    btc::coin::BtcCoinPeerManager mgr(ioc, "BTC", ".", cfg);
+    for (const char* host : {"8.8.0.1", "8.8.0.2", "2002:808:3::1", "9.9.0.1"})
+        mgr.add_discovered_peer(NetService(host, 8333));
+    ASSERT_EQ(mgr.peer_stats().total, 4);
+    EXPECT_EQ(btc::coin::peer_network_group("2002:808:3::1"), "4:8.8");
+    size_t in_8_8 = 0;
+    for (const auto& ep : mgr.get_peers_to_connect({}, kCoinPoolCandidateDepth))
+        in_8_8 += core::netgroup(ep) == "4:8.8" ? 1 : 0;
+    EXPECT_EQ(in_8_8, 2u);
+}
+
+// BIP 339: a transaction a wtxidrelay peer announced is tracked by its wtxid
+// and asked again (of the next announcer) by wtxid, of a wtxidrelay peer only;
+// its answer is passed on.
+TEST(BtcCoinPeerPool, WtxidAnnouncedTransactionsAreAskedByWtxid)
+{
+    Harness hx;
+    hx.caught_up = true;
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    FakePeer* a = live[0];
+    FakePeer* c = live[1];   // no wtxidrelay
+    FakePeer* b = live[2];
+    a->wtxid_relay = true;
+    b->wtxid_relay = true;
+
+    // A witness transaction: its txid and wtxid differ.
+    MutableTransaction mtx;
+    mtx.version = 2;
+    mtx.locktime = 9;
+    TxIn in;
+    in.prevout.hash.SetHex("abcd");
+    in.prevout.index = 0;
+    in.sequence = 0xffffffff;
+    in.scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    mtx.vin.push_back(in);
+    TxOut out;
+    out.value = 1000;
+    out.scriptPubKey.m_data.assign(22, 0x51);
+    mtx.vout.push_back(out);
+    const Transaction tx(mtx);
+    const uint256 txid = btc::coin::BtcPoolCoin::txid(tx);
+    const uint256 wtxid = btc::coin::BtcPoolCoin::wtxid(tx);
+    ASSERT_NE(txid, wtxid);
+
+    EXPECT_TRUE(a->hooks.fetch(wtxid, false));    // asked of A (its driver: MSG_WTX)
+    EXPECT_FALSE(c->hooks.fetch(wtxid, false));   // an announcer without wtxidrelay
+    EXPECT_FALSE(b->hooks.fetch(wtxid, false));
+    hx.advance(kCoinPoolTxRetrySec);
+    hx.pool->tick();
+    EXPECT_TRUE(c->requested_txs.empty());         // never asked by txid with a wtxid
+    EXPECT_TRUE(c->requested_wtxs.empty());
+    ASSERT_EQ(b->requested_wtxs.size(), 1u);
+    EXPECT_EQ(b->requested_wtxs[0], wtxid);
+    EXPECT_TRUE(b->requested_txs.empty());
+
+    b->hooks.tx(tx);                               // B answers: matched by wtxid
+    EXPECT_EQ(hx.forwarded_txs, 1);
+}
+
+// Relay eligibility's sink: every announcement a wtxidrelay slot makes is
+// reported with the slot's key (the asked one and the later announcers, a
+// repeat too); a slot without wtxidrelay (its ids are txids) never is; a
+// delivery only from the slot it was asked of, with the copy's wtxid, before
+// on_tx.
+TEST(BtcCoinPeerPool, AnnouncementsAndDeliveriesCarryTheSlotsKey)
+{
+    Harness hx;
+    hx.caught_up = true;
+    hx.pool->tick();
+    handshake(hx, 4);
+    auto live = handshaked_peers(hx);
+    FakePeer* a = live[0];
+    FakePeer* b = live[1];
+    FakePeer* c = live[2];
+    FakePeer* d = live[3];   // no wtxidrelay
+    a->wtxid_relay = b->wtxid_relay = c->wtxid_relay = true;
+    const auto [tx, txid] = make_tx(77);   // no witness: its wtxid is its txid
+    EXPECT_TRUE(a->hooks.fetch(txid, false));
+    EXPECT_FALSE(b->hooks.fetch(txid, false));
+    EXPECT_FALSE(b->hooks.fetch(txid, false));
+    EXPECT_FALSE(d->hooks.fetch(txid, false));
+    const uint256 block_hash = some_hash(7);
+    (void)c->hooks.fetch(block_hash, true);   // a block: not a transaction announcement
+    ASSERT_EQ(hx.tx_announced.size(), 3u);
+    EXPECT_EQ(hx.tx_announced[0], std::make_pair(txid, a->key));
+    EXPECT_EQ(hx.tx_announced[1], std::make_pair(txid, b->key));
+    EXPECT_EQ(hx.tx_announced[2], std::make_pair(txid, b->key));
+
+    c->hooks.tx(tx);   // unsolicited: dropped, not noted
+    b->hooks.tx(tx);   // not asked of b
+    EXPECT_TRUE(hx.tx_from.empty());
+    EXPECT_EQ(hx.forwarded_txs, 0);
+    a->hooks.tx(tx);
+    ASSERT_EQ(hx.tx_from.size(), 1u);
+    EXPECT_EQ(hx.tx_from[0], std::make_pair(a->key, btc::coin::BtcPoolCoin::wtxid(tx)));
+    EXPECT_EQ(hx.forwarded_txs, 1);
+}
+
+// A txid (MSG_TX) announcement is never noted; a delivery is noted under the
+// delivered copy's wtxid, from the connection it was asked of. A tx's txid
+// announced from three /16s by peers without wtxidrelay and a copy without
+// witness data delivered by the one it was asked of (the copy with witness
+// data offered by peers it was not asked of): the stored copy is never
+// eligible and on no template path, the notes being what main_btc makes of
+// the pool's sink (relay_notes.hpp).
+TEST(BtcCoinPeerPool, ACopyWithoutWitnessDataIsNeverEligible)
+{
+    Harness hx(0);
+    hx.caught_up = true;
+    hx.candidates = {{"44.1.0.7", 8333}, {"51.7.0.1", 8333}, {"60.2.0.1", 8333}};
+    hx.pool->tick();
+    handshake(hx, 3);
+    auto live = handshaked_peers(hx);
+    ASSERT_EQ(live.size(), 3u);
+
+    // A P2WPKH spend (a 72-byte signature and a 33-byte key as its witness).
+    const uint256 coin_txid = some_hash(901);
+    MutableTransaction full;
+    full.version = 2;
+    full.locktime = 0;
+    TxIn in;
+    in.prevout.hash = coin_txid;
+    in.prevout.index = 0;
+    in.sequence = 0xffffffff;
+    in.scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    in.scriptWitness.stack.push_back(std::vector<unsigned char>(33, 0x02));
+    full.vin.push_back(in);
+    TxOut out;
+    out.value = 90000;
+    out.scriptPubKey.m_data.assign(22, 0x51);
+    full.vout.push_back(out);
+    MutableTransaction no_witness = full;
+    no_witness.vin[0].scriptWitness.stack.clear();
+    const uint256 txid = btc::coin::compute_txid(full);
+    ASSERT_EQ(btc::coin::compute_txid(no_witness), txid);
+    ASSERT_EQ(btc::coin::relay_wtxid_of(no_witness), txid);
+    ASSERT_NE(btc::coin::relay_wtxid_of(full), txid);
+
+    FakePeer* asked = nullptr;
+    for (FakePeer* p : live)
+        if (p->hooks.fetch(txid, false))
+            asked = p;
+    ASSERT_NE(asked, nullptr);
+    EXPECT_TRUE(hx.tx_announced.empty()) << "txid announcements are never noted";
+    for (FakePeer* p : live)
+        if (p != asked)
+            p->hooks.tx(Transaction(full));   // not asked of it: dropped
+    asked->hooks.tx(Transaction(no_witness));
+    ASSERT_EQ(hx.tx_from.size(), 1u);
+
+    // What main_btc notes, and the pool the copy enters.
+    core::coin::UTXOViewCache view(nullptr);
+    core::coin::Coin coin;
+    coin.value = 100000;
+    coin.height = 1;
+    coin.scriptPubKey.m_data = {0x00, 0x14};
+    coin.scriptPubKey.m_data.insert(coin.scriptPubKey.m_data.end(), 20, 0x11);   // P2WPKH
+    view.add_coin(core::coin::Outpoint(coin_txid, 0), coin);
+    btc::coin::Mempool mempool;
+    mempool.set_utxo(&view);
+    mempool.enable_relay_quorum(true);
+    for (const auto& [id, key] : hx.tx_announced)
+        btc::coin::note_relay_announcement(mempool, id, key, std::nullopt);
+    ASSERT_EQ(hx.tx_from[0].first, asked->key);
+    ASSERT_EQ(hx.tx_from[0].second, btc::coin::relay_wtxid_of(no_witness));
+    btc::coin::note_relay_delivery(mempool, asked->key, no_witness, std::nullopt);
+    ASSERT_TRUE(mempool.add_tx(no_witness, &view));   // stored first
+    EXPECT_FALSE(mempool.add_tx(full, &view));      // the alternate: the same txid
+    EXPECT_FALSE(mempool.relay_quorum().eligible(txid));
+    EXPECT_TRUE(mempool.get_sorted_txs_with_fees(4'000'000).first.empty());
+    btc::coin::HeaderChain chain(btc::coin::BTCChainParams::regtest());
+    ASSERT_TRUE(chain.init());
+    const auto wd = btc::coin::TemplateBuilder::build_template(chain, mempool);
+    ASSERT_TRUE(wd.has_value());
+    EXPECT_TRUE(wd->m_data.at("transactions").empty());
 }
