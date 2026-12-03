@@ -2163,6 +2163,40 @@ int main(int argc, char* argv[])
             }
         });
 
+    // V35 author outputs: the payouts generate_share_transaction rebuilds for
+    // the share (btc::compute_v35_payouts), the finder keyed by the address
+    // string create_local_share_v35 writes; nullopt when the authored share
+    // is V36 (the PPLNS map above runs).
+    work_source->set_v35_outputs_fn(
+        [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+                       const uint256& prev_share_hash,
+                       const uint256& block_target,
+                       uint64_t subsidy,
+                       const std::vector<unsigned char>& payout_script)
+        -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs>
+        {
+            if (!p2p_node_raw) return std::nullopt;
+            auto guard = p2p_node_raw->read_tracker();
+            if (!guard) return std::nullopt;
+            auto [share_version, desired_ver] =
+                auto_ratchet->get_share_version(*guard, prev_share_hash);
+            if (share_version >= 36) return std::nullopt;
+            btc::stratum::BTCWorkSource::V35JobOutputs out;
+            out.donation_script = btc::PoolConfig::get_donation_script(share_version);
+            ws->set_donation_script(out.donation_script);
+            const std::string addr = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
+            if (addr.empty()) {
+                out.unpayable = true;
+                return out;
+            }
+            auto v35 = btc::compute_v35_payouts(*guard, prev_share_hash, block_target, subsidy,
+                                                btc::v35_weight_key(addr));
+            out.payouts = std::move(v35.payouts);
+            out.donation_amount = v35.donation_amount;
+            return out;
+        });
+
     work_source->set_ref_hash_fn(
         [p2p_node_raw, auto_ratchet, donation_u16, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
@@ -2208,9 +2242,7 @@ int main(int argc, char* argv[])
             p.timestamp           = timestamp;
             // p.bits / p.max_bits set below from compute_share_target
 
-            // Pubkey extract — MUST mirror create_local_share_v35
-            // (share_check.hpp:2230-2242) so the address string the mint
-            // freezes into the share equals the one this ref_hash commits to.
+            // Pubkey extract (the V36 share's pubkey_hash / pubkey_type):
             // P2PKH  (25B): 76 a9 14 <20> 88 ac -> type 0
             // P2SH   (23B): a9 14 <20> 87        -> type 2
             // P2WPKH (22B): 00 14 <20>           -> type 1
@@ -2230,10 +2262,12 @@ int main(int argc, char* argv[])
                 std::memcpy(p.pubkey_hash.begin(), payout_script.data(), 20);
             }
             // V35 shares serialize the ADDRESS string (VarStr), not the
-            // pubkey_hash — populate it with the SAME derivation the mint
-            // uses (share_check.hpp:2242). Leaving it empty made the
-            // template ref_hash diverge from attempt_verify's recompute.
-            p.address = btc::pubkey_hash_to_address(p.pubkey_hash, p.pubkey_type);
+            // pubkey_hash: the string create_local_share_v35 writes
+            // (v35_share_address_for_script), so the template ref_hash equals
+            // attempt_verify's recompute. A payout without a V35 address form
+            // gets no V35 job (BTCWorkSource holds it).
+            p.address = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
 
             // Segwit (v33+): the frozen ref serializes segwit_data (txid
             // merkle branches + wtxid merkle root) for segwit-active share

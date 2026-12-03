@@ -1602,6 +1602,15 @@ void NodeImpl::load_persisted_shares()
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
+            // V34/V35: a share whose address the reference cannot pay is
+            // invalid (share_init_verify rejects it on receipt); one stored
+            // before that check is not loaded.
+            bool address_payable = true;
+            share.ACTION({ address_payable = share_address_payable(*obj); });
+            if (!address_payable) {
+                ++skipped_load;
+                continue;
+            }
             if (!m_chain->contains(share.hash()))
             {
                 m_tracker.add(share);

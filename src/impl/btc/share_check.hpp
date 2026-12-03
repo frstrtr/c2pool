@@ -9,6 +9,8 @@
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
 #include "share_messages.hpp"
 #include "share_types.hpp"
+#include "v35_address.hpp"
+#include "v35_payouts.hpp"
 
 #include <core/hash.hpp>
 #include <core/pack.hpp>
@@ -468,6 +470,20 @@ inline std::pair<uint256, uint64_t> compute_ref_hash_for_work(const RefHashParam
     return {ref_hash, nonce};
 }
 
+// V34/V35: whether the reference turns the share's address into a payout
+// script (Share.__init__: address_to_script2 with padding_bugfix set for share
+// type >= 35, data.py:50-53). Shares without an address field always pass.
+template <typename ShareT>
+inline bool share_address_payable(const ShareT& share)
+{
+    if constexpr (requires { share.m_address; }) {
+        const std::string addr(share.m_address.m_data.begin(), share.m_address.m_data.end());
+        return v35_address_to_script(addr, v35_address_net(PoolConfig::is_testnet),
+                                     /*padding_bugfix=*/ShareT::version >= 35).has_value();
+    }
+    return true;
+}
+
 // Thread-local state from share_init_verify — read by attempt_verify() without re-computing scrypt.
 inline thread_local bool g_last_init_is_block = false;
 inline thread_local uint256 g_last_pow_hash;  // scrypt hash of the share header
@@ -508,6 +524,12 @@ uint256 share_init_verify(const ShareT& share, bool check_pow = true)
 
     if (share.m_merkle_link.m_branch.size() > 16)
         throw std::invalid_argument("merkle branch too long");
+
+    // V34/V35: the share's address must turn into a payout script, exactly as
+    // the reference reads it (Share.__init__ address_to_script2,
+    // jtoomim/p2pool@ece15b03f data.py:428-431; v35_address.hpp).
+    if (!share_address_payable(share))
+        throw std::invalid_argument("share address is not payable on this network");
 
     constexpr int64_t ver = ShareT::version;
 
@@ -921,17 +943,79 @@ inline std::vector<unsigned char> get_share_script(const auto* obj)
         return pubkey_hash_to_script(obj->m_pubkey_hash, obj->m_pubkey_type);
     else if constexpr (requires { obj->m_address; })
     {
-        // V34/V35: m_address contains a human-readable address string.
-        // Convert to scriptPubKey for PPLNS weight computation.
+        // V34/V35: the script the reference pays the share's address string
+        // (v35_address.hpp). share_init_verify rejects every share whose
+        // address has none, so a share in the tracker always has one; the
+        // empty script is for unverified input only.
         std::string addr_str(obj->m_address.m_data.begin(), obj->m_address.m_data.end());
-        auto script = core::address_to_script(addr_str);
-        if (!script.empty())
-            return script;
-        // Fallback: return raw bytes (shouldn't happen with valid addresses)
-        return obj->m_address.m_data;
+        if (auto script = v35_address_to_script(addr_str, v35_address_net(PoolConfig::is_testnet)))
+            return *script;
+        return {};
     }
     else
         return pubkey_hash_to_script(obj->m_pubkey_hash, 0);
+}
+
+// The V34/V35 PPLNS weight key of a share: its address string (tagged,
+// v35_weight_key), as the reference keys it (data.py:673, WeightsSkipList:
+// share.address); shares without an address field by their script, read as
+// its canonical address by v35_payouts.
+inline std::vector<unsigned char> get_share_weight_key(const auto* obj)
+{
+    if constexpr (requires { obj->m_address; })
+        return v35_weight_key(std::string(obj->m_address.m_data.begin(), obj->m_address.m_data.end()));
+    else
+        return get_share_script(obj);
+}
+
+// The donation address of the V35 generation transaction
+// (donation_script_to_address, data.py:69-73).
+inline std::string v35_pool_donation_address()
+{
+    const auto& d = core::donation::DONATION_SCRIPT;
+    return v35_donation_address(std::vector<unsigned char>(d.begin(), d.end()),
+                                v35_address_net(PoolConfig::is_testnet));
+}
+
+// The payouts of a V35 share whose parent is `prev_hash` and whose own address
+// key is `finder_key` (v35_weight_key of its address string): the window the
+// reference walks (data.py:250-256: from the grandparent,
+// max(0, min(height, REAL_CHAIN_LENGTH) - 1) shares, up to
+// 65535 * SPREAD * target_to_average_attempts(block_target)), then
+// v35_payouts. The job and create_local_share_v35 build their outputs here;
+// generate_share_transaction walks the same window.
+template <typename TrackerT>
+V35Payouts compute_v35_payouts(TrackerT& tracker,
+                               const uint256& prev_hash,
+                               const uint256& block_target,
+                               uint64_t subsidy,
+                               const std::vector<unsigned char>& finder_key)
+{
+    std::map<std::vector<unsigned char>, uint288> weights;
+    uint288 total_weight;
+    if (!prev_hash.IsNull() && tracker.chain.contains(prev_hash))
+    {
+        const auto chain_len = static_cast<int32_t>(PoolConfig::real_chain_length());
+        const auto height = tracker.chain.get_height(prev_hash);
+        const auto last = tracker.chain.get_last(prev_hash);
+        if (!(height >= chain_len || last.IsNull()))
+            throw std::invalid_argument(
+                "share chain not long enough for PPLNS verification (height="
+                + std::to_string(height) + " need=" + std::to_string(chain_len) + ")");
+        uint256 pplns_start;
+        tracker.chain.get(prev_hash).share.invoke([&](auto* s) { pplns_start = s->m_prev_hash; });
+        const auto walk_count = static_cast<int32_t>(std::max(0, std::min(chain_len, height) - 1));
+        const auto max_weight = chain::target_to_average_attempts(block_target)
+                                * PoolConfig::SPREAD * 65535;
+        if (!pplns_start.IsNull() && tracker.chain.contains(pplns_start) && walk_count > 0)
+        {
+            auto result = tracker.get_cumulative_weights(pplns_start, walk_count, max_weight);
+            weights = std::move(result.weights);
+            total_weight = result.total_weight;
+        }
+    }
+    return v35_payouts(weights, total_weight, subsidy, finder_key,
+                       v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address());
 }
 
 // ============================================================================
@@ -1194,6 +1278,16 @@ uint256 generate_share_transaction(const ShareT& share, TrackerT& tracker, bool 
     constexpr size_t MAX_OUTPUTS = 4000;
     if (payout_outputs.size() > MAX_OUTPUTS)
         payout_outputs.erase(payout_outputs.begin(), payout_outputs.end() - MAX_OUTPUTS);
+
+    // Pre-V36: the payouts of the reference's V35 generation transaction
+    // (v35_payouts.hpp), keyed by the shares' address strings and the finder's
+    // own string, replace the script-keyed list above.
+    if (!use_v36_pplns) {
+        auto v35 = v35_payouts(weights, total_weight, subsidy, get_share_weight_key(&share),
+                               v35_address_net(PoolConfig::is_testnet), v35_pool_donation_address());
+        payout_outputs = std::move(v35.payouts);
+        donation_amount = v35.donation_amount;
+    }
 
     // --- 4. Serialise the coinbase transaction ---
     // Non-witness serialization (for txid computation):
@@ -2239,36 +2333,16 @@ uint256 create_local_share_v35(
     share.m_bits       = share_bits;
     share.m_nonce      = 0;
 
-    // V35: address as string (VarStr), convert from payout_script
+    // V35: the share carries its payout as the canonical address string of
+    // payout_script, and only a string the reference pays exactly
+    // payout_script (v35_share_address_for_script); any other payout cannot be
+    // carried by a V35 share.
     {
-        uint160 pubkey_hash;
-        uint8_t pubkey_type = 0;
-        if (payout_script.size() == 25 && payout_script[0] == 0x76) {
-            std::memcpy(pubkey_hash.data(), payout_script.data() + 3, 20);
-            pubkey_type = 0;
-        } else if (payout_script.size() == 23 && payout_script[0] == 0xa9) {
-            std::memcpy(pubkey_hash.data(), payout_script.data() + 2, 20);
-            pubkey_type = 2;
-        } else if (payout_script.size() == 22 && payout_script[0] == 0x00) {
-            std::memcpy(pubkey_hash.data(), payout_script.data() + 2, 20);
-            pubkey_type = 1;
-        } else if (payout_script.size() >= 20) {
-            std::memcpy(pubkey_hash.data(), payout_script.data(), 20);
-        }
-        std::string addr_str = pubkey_hash_to_address(pubkey_hash, pubkey_type);
+        const std::string addr_str =
+            v35_share_address_for_script(payout_script, v35_address_net(PoolConfig::is_testnet));
+        if (addr_str.empty())
+            throw std::invalid_argument("payout script has no V35 address form");
         share.m_address.m_data.assign(addr_str.begin(), addr_str.end());
-        {
-            auto roundtrip = core::address_to_script(addr_str);
-            static const char* H = "0123456789abcdef";
-            std::string ps_hex, rt_hex;
-            for (auto b : payout_script) { ps_hex += H[b>>4]; ps_hex += H[b&0xf]; }
-            for (auto b : roundtrip) { rt_hex += H[b>>4]; rt_hex += H[b&0xf]; }
-            LOG_INFO << "[V35-ADDR] type=" << (int)pubkey_type
-                     << " addr=" << addr_str
-                     << " payout_script=" << ps_hex
-                     << " roundtrip=" << rt_hex
-                     << " match=" << (payout_script == roundtrip ? "YES" : "NO");
-        }
     }
 
     // Chain position: absheight and abswork
@@ -2401,68 +2475,14 @@ uint256 create_local_share_v35(
     if (!actual_coinbase_bytes.empty()) {
         coinbase_bytes_for_hashlink = actual_coinbase_bytes;
     } else {
-        // Fallback: reconstruct coinbase from V35 PPLNS walk
-        // V35: flat weights, grandparent start, height-1 window, 199/200 formula, finder fee
-        // Reference: p2pool data.py lines 878-965
-        std::map<std::vector<unsigned char>, uint288> weights;
-        uint288 total_weight;
-
-        if (!prev_share.IsNull() && tracker.chain.contains(prev_share))
-        {
-            // V35: start from grandparent (prev_share.prev_hash)
-            uint256 pplns_start;
-            tracker.chain.get(prev_share).share.invoke([&](auto* s) {
-                pplns_start = s->m_prev_hash;
-            });
-
-            if (!pplns_start.IsNull()) {
-                auto height = tracker.chain.get_height(prev_share);
-                int32_t max_shares = std::max(0, std::min(height,
-                    static_cast<int32_t>(PoolConfig::real_chain_length())) - 1);
-                auto block_target = chain::bits_to_target(share.m_min_header.m_bits);
-                auto desired_weight = chain::target_to_average_attempts(block_target)
-                                      * uint288(PoolConfig::SPREAD) * uint288(65535);
-                // Flat weight accumulation (not decayed)
-                auto result = tracker.get_cumulative_weights(pplns_start, max_shares, desired_weight);
-                weights = std::move(result.weights);
-                total_weight = result.total_weight;
-            }
-        }
-
-        std::map<std::vector<unsigned char>, uint64_t> amounts;
-        if (!total_weight.IsNull()) {
-            for (auto& [script, weight] : weights) {
-                // V35: 99.5% to PPLNS — subsidy * 199 * weight / (200 * total_weight)
-                uint64_t amount = (uint288(subsidy) * uint288(199) * weight
-                                   / (uint288(200) * total_weight)).GetLow64();
-                if (amount > 0) amounts[script] = amount;
-            }
-        }
-        // V35: add 0.5% finder fee to the share creator's payout script
-        amounts[payout_script] = (amounts.count(payout_script) ? amounts[payout_script] : 0)
-                                 + subsidy / 200;
-        uint64_t sum_amounts = 0;
-        for (auto& [s, a] : amounts) sum_amounts += a;
-        // V35: no minimum donation enforcement (unlike v36)
-        uint64_t donation_amount = (subsidy > sum_amounts) ? (subsidy - sum_amounts) : 0;
-
-        // F11: canonical exclude-then-append donation handling (p2pool data.py
-        // generate_transaction). The per-miner dests list excludes BOTH donation
-        // scripts; a COMBINED_DONATION_SCRIPT-keyed weight folds into the single
-        // donation-last output, and any DONATION_SCRIPT-keyed weight is dropped.
-        const std::vector<unsigned char> combined_donation_script(
-            core::donation::COMBINED_DONATION_SCRIPT.begin(), core::donation::COMBINED_DONATION_SCRIPT.end());
-        const std::vector<unsigned char> p2pk_donation_script(
-            core::donation::DONATION_SCRIPT.begin(), core::donation::DONATION_SCRIPT.end());
-        auto payout_outputs = build_payout_outputs_excluding_donation(
-            amounts, combined_donation_script, p2pk_donation_script, donation_amount);
-        std::sort(payout_outputs.begin(), payout_outputs.end(),
-            [](const auto& a, const auto& b) {
-                if (a.second != b.second) return a.second < b.second;
-                return a.first < b.first;
-            });
-        if (payout_outputs.size() > 4000)
-            payout_outputs.erase(payout_outputs.begin(), payout_outputs.end() - 4000);
+        // Fallback: the outputs the verifier rebuilds for this share (the V35
+        // window and v35_payouts, keyed by the address string set above).
+        auto v35 = compute_v35_payouts(tracker, prev_share,
+                                       chain::bits_to_target(share.m_min_header.m_bits), subsidy,
+                                       v35_weight_key(std::string(share.m_address.m_data.begin(),
+                                                                  share.m_address.m_data.end())));
+        auto& payout_outputs = v35.payouts;
+        const uint64_t donation_amount = v35.donation_amount;
 
         PackStream gentx;
         { uint32_t v = 1; gentx.write(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&v), 4)); }

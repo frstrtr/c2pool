@@ -610,11 +610,13 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
 
     // Snapshot callbacks under the lock (invoke them unlocked).
     PplnsFn pplns_fn;
+    V35OutputsFn v35_outputs_fn;
     RefHashFn ref_hash_fn;
     std::vector<unsigned char> donation_script;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         pplns_fn        = pplns_fn_;
+        v35_outputs_fn  = v35_outputs_fn_;
         ref_hash_fn     = ref_hash_fn_;
         donation_script = donation_script_;
     }
@@ -668,9 +670,44 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         scriptsig.insert(scriptsig.end(), POOL_TAG.begin(), POOL_TAG.end());
     }
 
+    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that
+    // receives this share's finder fee (and, via the committed share, its future
+    // PPLNS weight). effective_payout_script substitutes the node owner's script
+    // for ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
+    // miner_script) so the SAME decision is reproduced at submit time
+    // (mining_submit, on the job's payout) — no new coinbase output, no
+    // share-format change. Default (fee 0 / no owner) => eff_script == payout_script,
+    // byte-identical to the pre-fee coinbase. eff_script also feeds the ref_hash_fn
+    // below so the OP_RETURN commits to the substituted identity.
+    const std::vector<unsigned char> eff_script =
+        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
+
+    // ── V35 author: the exact outputs the verifier rebuilds for the share
+    // (address-string keys, the finder keyed by the string the mint writes).
+    std::optional<V35JobOutputs> v35_out;
+    if (v35_outputs_fn && !eff_script.empty()) {
+        uint256 block_target;
+        if (block_bits != 0) block_target.SetCompact(block_bits);
+        try {
+            v35_out = v35_outputs_fn(prev_share_hash, block_target, coinbasevalue, eff_script);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BTC-STRATUM] v35_outputs_fn threw: " << e.what()
+                        << " — falling back to the PPLNS map coinbase";
+            v35_out.reset();
+        }
+        if (v35_out && v35_out->unpayable) {
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "payout address has no V35 share form";
+            return held;
+        }
+        if (v35_out)
+            donation_script = v35_out->donation_script;
+    }
+
     // ── PPLNS payouts ──
     std::map<std::vector<unsigned char>, double> payouts;
-    if (pplns_fn) {
+    if (pplns_fn && !v35_out) {
         uint256 block_target;
         if (block_bits != 0) block_target.SetCompact(block_bits);
         try {
@@ -720,19 +757,6 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     // being present and could diverge from verify by up to the cap. Integer floor
     // division (subsidy//200), no float on the money path; the moved value is an
     // exact integer satoshi count (<= 2^53, exact in double).
-    //
-    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that
-    // receives this share's finder fee (and, via the committed share, its future
-    // PPLNS weight). effective_payout_script substitutes the node owner's script
-    // for ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
-    // miner_script) so the SAME decision is reproduced at submit time
-    // (mining_submit, on the job's payout) — no new coinbase output, no
-    // share-format change. Default (fee 0 / no owner) => eff_script == payout_script,
-    // byte-identical to the pre-fee coinbase. eff_script also feeds the ref_hash_fn
-    // below so the OP_RETURN commits to the substituted identity.
-    const std::vector<unsigned char> eff_script =
-        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-
     if (!payouts.empty() && coinbasevalue > 0 && !eff_script.empty()) {
         payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
     }
@@ -783,6 +807,10 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         uint64_t paid = 0;
         for (const auto& [script, amount] : outputs) paid += amount;
         donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
+    }
+    if (v35_out) {
+        outputs = std::move(v35_out->payouts);
+        donation_amount = v35_out->donation_amount;
     }
 
     // ── Freeze the segwit inputs to the ref_hash BEFORE computing it ──
@@ -1569,6 +1597,12 @@ void BTCWorkSource::set_pplns_fn(PplnsFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
     pplns_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_v35_outputs_fn(V35OutputsFn fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    v35_outputs_fn_ = std::move(fn);
 }
 
 void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)

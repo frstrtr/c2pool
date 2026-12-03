@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -138,6 +139,23 @@ public:
         const uint256& block_target,
         uint64_t subsidy,
         const std::vector<unsigned char>& donation_script)>;
+
+    /// The outputs of a V35 share this job authors, as the verifier rebuilds
+    /// them (btc::compute_v35_payouts: address-string keys, the donation
+    /// last). `unpayable`: the payout script has no V35 address form, so no
+    /// V35 share can carry it and the job is held.
+    struct V35JobOutputs {
+        std::vector<std::pair<std::vector<unsigned char>, uint64_t>> payouts;
+        uint64_t donation_amount{0};
+        std::vector<unsigned char> donation_script;
+        bool unpayable{false};
+    };
+    /// nullopt when the authored share is not V35 (the PPLNS map path runs).
+    using V35OutputsFn = std::function<std::optional<V35JobOutputs>(
+        const uint256& prev_share_hash,
+        const uint256& block_target,
+        uint64_t subsidy,
+        const std::vector<unsigned char>& payout_script)>;
 
     /// Computes the ref_hash AND walks the share tracker for all
     /// chain-derived values needed to populate snap.frozen_ref. Phase 12:
@@ -371,6 +389,10 @@ public:
     /// blocks still produced).
     void set_pplns_fn(PplnsFn fn);
 
+    /// Wire the V35 author outputs (see V35OutputsFn). Called once at
+    /// startup; when it yields outputs they replace the PPLNS map path.
+    void set_v35_outputs_fn(V35OutputsFn fn);
+
     /// Wire the ref_hash producer. Called once at startup. May be left
     /// unset; in that case the coinbase OP_RETURN is omitted (degraded
     /// mode, but coinbase still valid for BTC).
@@ -500,6 +522,7 @@ private:
     // PPLNS + ref_hash + share-create callbacks (from ShareTracker via main_btc.cpp)
     mutable std::mutex          callback_mutex_;
     PplnsFn                     pplns_fn_;
+    V35OutputsFn                v35_outputs_fn_;
     RefHashFn                   ref_hash_fn_;
     CreateShareFn               create_share_fn_;
     MergedSubmitScopeFn         merged_submit_scope_fn_;   // found NMC block record (main_btc)
