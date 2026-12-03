@@ -7,6 +7,7 @@
 #include "config_pool.hpp"
 #include "share.hpp"
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
+#include <impl/btc/version_follow.hpp> // a lower version follows only a V36+ parent
 #include "share_messages.hpp"
 #include "share_types.hpp"
 
@@ -1822,6 +1823,8 @@ bool share_check(const ShareT& share,
             // >=60% weighted support AND history; -1 AutoRatchet deactivation ok; other
             // jumps throw; insufficient-history rejects only +1). floor defaults to
             // V36_ACTIVATION_VERSION — BTC threads the default (no obsolescence branch).
+            // First the BTC rule on a lower version (version_follow.hpp).
+            btc::verify_version_follow(parent_version, share_ver, have_history);
             core::version_gate::verify_version_transition<uint288>(
                 parent_version, share_ver, window_weights, have_history);
         }

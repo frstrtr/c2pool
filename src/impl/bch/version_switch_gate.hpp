@@ -38,4 +38,14 @@ inline bool version_switch_underweight(const uint288& new_ver_weight,
     return new_ver_weight < threshold;
 }
 
+// With CHAIN_LENGTH shares of history behind the parent, a downgrade by one
+// (parent_version == share_version + 1) is admitted only from a V36 or later
+// parent (the ratchet stepping back: V35 after V36). Below V36 the reference
+// (p2poolBCH@154df0b47 data.py:497-510) admits only a share of the parent's
+// type or of the type it succeeds; V34 after V35 "can't follow".
+inline bool downgrade_admitted(int64_t parent_version, int64_t share_version)
+{
+    return parent_version == share_version + 1 && parent_version >= 36;
+}
+
 } // namespace bch

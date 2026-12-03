@@ -1956,9 +1956,10 @@ bool share_check(const ShareT& share,
                     if (version_switch_underweight(new_ver_weight, total_weight))
                         throw std::invalid_argument("switch without enough hash power upgraded");
                 }
-                else if (parent_version == share_ver + 1)
+                else if (downgrade_admitted(parent_version, share_ver))
                 {
-                    // Downgrade by one (AutoRatchet deactivation: V35 may follow V36)
+                    // Downgrade by one from V36 or later (AutoRatchet
+                    // deactivation: V35 may follow V36); version_switch_gate.hpp.
                 }
                 else
                 {

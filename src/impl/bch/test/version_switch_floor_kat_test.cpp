@@ -95,6 +95,16 @@ int main()
     // oracle. Parity pin only; hardening is the v37 tracker #906.
     check(admitted(uint288(0), uint288(0)), "empty window (T=0) -> ADMIT (oracle parity, #906 = v37)");
 
+    // -- Downgrade by one with history: only from a V36 or later parent
+    // (p2poolBCH@154df0b47 data.py:497-510: below V36 only the same type or
+    // its successor may follow).
+    check( bch::downgrade_admitted(36, 35), "V35 after V36 -> ADMIT");
+    check( bch::downgrade_admitted(37, 36), "V36 after V37 -> ADMIT");
+    check(!bch::downgrade_admitted(35, 34), "V34 after V35 -> REJECT");
+    check(!bch::downgrade_admitted(34, 33), "V33 after V34 -> REJECT");
+    check(!bch::downgrade_admitted(36, 34), "V34 after V36 (two down) -> not a downgrade by one");
+    check(!bch::downgrade_admitted(35, 35), "same version -> not a downgrade");
+
     std::cout << (failures ? "[FAIL] " : "[OK] ")
               << "bch version-switch floor KAT, " << failures << " failure(s)\n";
     return failures ? 1 : 0;
