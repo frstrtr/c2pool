@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026, The c2pool developers (frstrtr/c2pool)
+// This file is part of c2pool and is distributed under the terms of the GNU
+// Affero General Public License, version 3 or (at your option) any later
+// version. See COPYING in the repository root.
+// ---------------------------------------------------------------------------
+// src/c2pool/v37/xmr/pathb/pathb_serve_pass.hpp
+// The template, list and lane-gate steps of one serve-loop pass, in order:
+//   due  serve_due (pathb_serve_decision.hpp); the refresh clock reset on an
+//        attempt or a check
+//   3a   an attempt: make_template (no carried list); a status other than Ok
+//        and NoTemplate (or no source snapshot) clears the job source here,
+//        before the drain
+//   3a'  the lane state updated once from this pass's HOLD / FORK-FUSE
+//   drain  the --mine hits queued so far: dropped when the gate this pass
+//        computes is closed (lane_gate_preview, the held template read after
+//        3a), else submitted
+//   3b   serve_tick_subject: one node-lock hold on the subject's tip:
+//        the best tip: the list tick (carried_step, one build); else the list
+//        voided, no build. After the hold (no job-source call under the node
+//        lock): the made template set with the tick's list, or the held one
+//        re-issued under a new id when the list changed, then the new-template
+//        notify; a made template off the best tip is dropped and the next pass
+//        attempts
+//   4    apply_lane_gate (the ops' apply_gate); the preview against its
+//        return: a mismatch on a pass that dropped its template is counted
+//        apart (drop_mismatch), any other is counted as a gate mismatch
+// The --mine job push and the hits found after the drain (step 5) follow the
+// pass in the caller. One build per pass at most; none on a pass that clears,
+// drops or is neither an attempt nor a check.
+//
+// Ops (members or callables of that name):
+//   reset_clock(ServeDue)                   the refresh clock taken (an
+//                                           attempt: also the source's epoch)
+//   make_template(JobNetwork&) -> PathbTemplate   3a; its network values
+//   clear()                                 the job source withdrawn
+//   lane_update(), lane_suspended() -> bool the lane state
+//   listener_suspended() -> bool            the listener's gate before step 4
+//   view_best() -> Hash32                   the pass's node view's best tip
+//   has_template() -> bool, current() -> std::optional<PathbTemplate>
+//   drain(bool closed)                      the --mine hits queued
+//   tick(tip, h) -> PathbNode::CarriedStep  one node-lock hold
+//   set_template(t, net) -> id, reissue(set) -> id, notify()
+//   apply_gate() -> bool                    true: closed
+//
+// Header-only.
+// ---------------------------------------------------------------------------
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_decision.hpp"
+
+namespace c2pool::xmr::pathb {
+
+// Kept across passes.
+struct ServePassState {
+    bool redo = false;                       // the last pass dropped the template it made
+    PassTemplate last = PassTemplate::None;  // the outcome of the last pass whose make_template ran (sticky); nothing
+                                             // reads it (the drain's gate reads this pass's outcome); kept for mutation
+                                             // tests
+    std::uint64_t gate_mismatch = 0;         // preview != gate on a pass that dropped no template
+    std::uint64_t drop_mismatch = 0;         // preview != gate on a pass that dropped its template
+    std::uint64_t drops = 0;                 // templates dropped (their tip not the best tip at the tick)
+    std::uint64_t voids = 0;                 // lists voided at the tick (drops included)
+    std::uint64_t reissues = 0;              // held templates re-issued
+};
+
+struct ServePassOut {
+    ServeDue due = ServeDue::None;
+    PassTemplate tmpl = PassTemplate::None;
+    TickSubject subject = TickSubject::None;
+    TickAction action = TickAction::None;
+    bool changed = false;         // the tick's list changed
+    bool preview_closed = false;  // the drain's gate
+    bool gate_closed = false;     // apply_gate's return
+    bool mismatch = false;
+    std::uint32_t tid = 0;        // the template id set or re-issued (0: none)
+};
+
+// The caller's ops as callables (the serve loop's; a KAT may pass its own type).
+struct ServePassOps {
+    std::function<void(ServeDue)> reset_clock;
+    std::function<PathbTemplate(JobNetwork&)> make_template;
+    std::function<void()> clear;
+    std::function<void()> lane_update;
+    std::function<bool()> lane_suspended;
+    std::function<bool()> listener_suspended;
+    std::function<Hash32()> view_best;
+    std::function<bool()> has_template;
+    std::function<std::optional<PathbTemplate>()> current;
+    std::function<void(bool)> drain;
+    std::function<PathbNode::CarriedStep(const Hash32&, std::uint64_t)> tick;
+    std::function<std::uint32_t(const PathbTemplate&, const JobNetwork&)> set_template;
+    std::function<std::uint32_t(const std::shared_ptr<const CarriedSet>&)> reissue;
+    std::function<void()> notify;
+    std::function<bool()> apply_gate;
+};
+
+template <class Ops>
+ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
+    ServePassOut out;
+    in.redo = st.redo;
+    st.redo = false;
+    const ServeDueOut d1 = serve_due(in);
+    out.due = d1.due;
+    if (d1.reset_clock) ops.reset_clock(d1.due);
+
+    // 3a: the template without the list; the clearing statuses clear the job source before the drain
+    std::optional<PathbTemplate> made;
+    JobNetwork net;
+    if (d1.due == ServeDue::Attempt) {
+        made = ops.make_template(net);
+        out.tmpl = made->status == TemplateStatus::Ok           ? PassTemplate::Ok
+                   : made->status == TemplateStatus::NoTemplate ? PassTemplate::NoTemplate
+                                                                : PassTemplate::Cleared;
+        st.last = out.tmpl;
+        if (out.tmpl == PassTemplate::Cleared) ops.clear();
+    }
+
+    // 3a': the lane state, once per pass
+    ops.lane_update();
+    const bool suspended = ops.lane_suspended();
+
+    // the drain, under the gate this pass computes (the held template read after 3a)
+    const Hash32 best = ops.view_best();
+    out.preview_closed = lane_gate_preview(suspended, ops.listener_suspended(), [&] {
+        return lane_fresh_preview(out.tmpl, out.tmpl == PassTemplate::Ok && made->tip == best, [&] {
+            const std::optional<PathbTemplate> c = ops.current();
+            return c && c->tip == best;
+        });
+    });
+    ops.drain(out.preview_closed);
+
+    // 3b: one node-lock hold on the subject's tip; the job source after the hold
+    out.subject = serve_tick_subject(d1.due, out.tmpl, ops.has_template());
+    std::optional<PathbTemplate> cur;
+    if (out.subject == TickSubject::Kept) {
+        cur = ops.current();
+        if (!cur) out.subject = TickSubject::None;
+    }
+    if (out.subject != TickSubject::None) {
+        const PathbTemplate& s = out.subject == TickSubject::Fresh ? *made : *cur;
+        const PathbNode::CarriedStep step = ops.tick(s.tip, s.h);
+        out.changed = step.changed;
+        out.action = serve_tick_action(out.subject, step.tip_is_best, step.changed);
+        switch (out.action) {
+            case TickAction::SetTemplate:
+                made->carried = step.set;
+                out.tid = ops.set_template(*made, net);
+                ops.notify();
+                break;
+            case TickAction::Reissue:
+                out.tid = ops.reissue(step.set);
+                ++st.reissues;
+                if (out.tid != 0) ops.notify();
+                break;
+            case TickAction::VoidDrop:
+                st.redo = true;
+                ++st.drops;
+                ++st.voids;
+                break;
+            case TickAction::Void:
+                ++st.voids;
+                break;
+            case TickAction::None:
+            case TickAction::Nothing:
+                break;
+        }
+    }
+
+    // 4: the lane gate; the preview against it
+    out.gate_closed = ops.apply_gate();
+    if (out.gate_closed != out.preview_closed) {
+        out.mismatch = true;
+        if (out.action == TickAction::VoidDrop)
+            ++st.drop_mismatch;
+        else
+            ++st.gate_mismatch;
+    }
+    return out;
+}
+
+}  // namespace c2pool::xmr::pathb

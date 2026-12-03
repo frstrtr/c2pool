@@ -68,6 +68,7 @@ class HeaderChain;
 }  // namespace c2pool::dgb
 namespace dgb::coin {
 class Mempool;
+struct u256;
 }  // namespace dgb::coin
 namespace c2pool::merged {
 class MergedMiningManager;
@@ -252,6 +253,20 @@ public:
         const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
         const core::stratum::JobSnapshot* job) override;
 
+    /// The merged (DOGE) check of an accepted submission the stratum session
+    /// does not hand to mining_submit (not a pool share, not a block) and
+    /// whose difficulty is at or above merged_check_difficulty(): the merged
+    /// manager's check_difficulty() while it has a chain, else 0.
+    /// check_merged_submission builds the submission's header, coinbase and
+    /// scrypt as mining_submit does and runs mining_submit's merged submit
+    /// only: no share is minted and no DGB block is sent.
+    double merged_check_difficulty() const override;
+    void check_merged_submission(
+        const std::string& username,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
+        const core::stratum::JobSnapshot* job) override;
+
     /// Per-coin PoW-hash difficulty for a pseudoshare. DGB-Scrypt =
     /// scrypt_1024_1_1_256 over the reconstructed 80-byte header. Stage
     /// 4b/4c implements the assembly + scrypt call; the 4a skeleton
@@ -389,8 +404,9 @@ public:
     /// dashd_fallback closure (#726). Returns nullopt when the seam is unbound,
     /// no digibyted creds are armed, or the RPC call fails -- both fields then
     /// stay a truthful ABSENCE exactly as before (never a fabricated tip/bits).
-    /// Consumed ONLY when the embedded chain has no tip; a real embedded tip
-    /// always wins (single truthful source, never a prevhash/bits height split).
+    /// Consumed ONLY when the embedded chain serves no tip (none, behind, or one
+    /// appended unchecked: HeaderChain::template_tip_hash); a verified embedded
+    /// tip always wins (single truthful source, never a prevhash/bits height split).
     struct GbtTip {
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
@@ -626,7 +642,7 @@ private:
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;
     mutable std::optional<TemplateSummary> summary_;   // under summary_mutex_
-    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT
+    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT, 3 unverified tip
     mutable std::mutex          tip_clock_mutex_;
     std::function<int64_t()>    tip_clock_;      // under tip_clock_mutex_
     int64_t tip_age() const;   // seconds since the chain's median time past
@@ -658,6 +674,15 @@ private:
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
 
+    /// The merged submit of one submission (mining_submit and
+    /// check_merged_submission): its 80-byte header, its coinbase, the job's
+    /// merkle branches (the coinbase is leaf 0) and its scrypt PoW hash, to
+    /// the manager's try_submit_merged_blocks. No manager or no chain: nothing.
+    void check_merged_mining(const std::vector<uint8_t>& header,
+                             const std::vector<uint8_t>& coinbase,
+                             const std::vector<std::string>& merkle_branches,
+                             const dgb::coin::u256& pow_hash);
+
     // External-daemon GBT tip fallback (set_gbt_tip_fn). Empty until bound in
     // main_dgb; while empty the embedded-empty-chain path is byte-identical to
     // the prior truthful-absence. A short TTL cache bounds how often the blocking
@@ -680,7 +705,8 @@ private:
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
-    // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
+    // get_current_gbt_prevhash() ONLY when the embedded chain serves no tip
+    // (embedded_chain_serves(): no verified tip, or behind).
     std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)

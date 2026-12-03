@@ -688,7 +688,7 @@ Effects effects(World& s, std::uint32_t nonce) {
     e.tip_header_requests = st.tip_header_requests.load() - thr;
     e.bucket_requests = st.bucket_requests.load() - brq;
     e.ctx_asked = st.ctx_asked.load() - cta;
-    const pb::PathbTemplate t = X.make_template(s.h.now);
+    const pb::PathbTemplate t = listed(X, X.make_template(s.h.now));
     e.tst = t.status;
     e.job_ok = X.make_job(t, s.h.session(11, nonce + 20)).has_value();
     return e;
@@ -816,7 +816,7 @@ void section_p() {
 
     // P5: a new P_r; X's job
     s.h.tick_monero();
-    const pb::PathbTemplate t5 = X.make_template(s.h.now);
+    const pb::PathbTemplate t5 = listed(X, X.make_template(s.h.now));
     const bool j5 = X.make_job(t5, s.h.session(11, 905)).has_value();
     s.mark();
     std::printf("COUNT P5 X's best pos %llu; refs held under another identity %zu; c placed %d, parked by cause%s; X's "
@@ -856,7 +856,7 @@ void section_o() {
     s.mark();
     const std::optional<pb::Hash32> after = held_identity(X, s.H);
     s.h.tick_monero();
-    const pb::PathbTemplate t = X.make_template(s.h.now);
+    const pb::PathbTemplate t = listed(X, X.make_template(s.h.now));
     const bool j = X.make_job(t, s.h.session(11, 907)).has_value();
     std::printf("COUNT O rewritten frame: frame check %d, decode %d, own id = sa1 %d, fee_rate_bp %u, identity-bound %d; replies "
                 "rewritten %llu, body sets taken +%llu, strikes +%llu, bans +%llu; H held as %s before, %s after; refs held "
@@ -1290,7 +1290,7 @@ JoinOut join_case(Rewrite rw, std::size_t target, bool owner_fee) {
     o.row = r1.admit.row;
     o.missing = r1.admit.missing;
     o.placed = h[k.j].tree().find(c1) != nullptr;
-    const pb::PathbTemplate t = h[k.j].make_template(h.now);
+    const pb::PathbTemplate t = listed(h[k.j], h[k.j].make_template(h.now));
     o.tst = t.status;
     o.job_ok = h[k.j].make_job(t, h.session(11, 5)).has_value();
     return o;

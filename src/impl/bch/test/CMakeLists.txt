@@ -60,6 +60,9 @@ if(BUILD_TESTING)
     # Header rules on the anchored root + the stored-chain check (store kept
     # only when it is this chain's; otherwise moved aside as .bad-<time>).
     target_sources(bch_asert_kat_test PRIVATE header_store_kat_test.cpp)
+    # Header target range, per-header work and stored-chain re-verification
+    # (genesis-rooted mainnet and regtest params).
+    target_sources(bch_asert_kat_test PRIVATE header_work_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
@@ -373,8 +376,14 @@ if(BUILD_TESTING)
         stratum_merkle_branch_test.cpp
         template_topology_spend_test.cpp
         work_source_authorize_refusal_test.cpp
+        stratum_ibd_gate_test.cpp
+        share_payout_kat_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # stratum_ibd_gate_test.cpp (no jobs during header IBD) checks that the
+    # pool entrypoint turns the hold on.
+    target_compile_definitions(bch_g2_block_assembly_roundtrip_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     target_link_libraries(bch_g2_block_assembly_roundtrip_test PRIVATE
         core pool sharechain
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage c2pool_difficulty
