@@ -36,6 +36,15 @@ struct Msg {
     std::vector<std::uint8_t> frame;
 };
 
+// A template as the serve pass sets it: an Ok template gets the carried list of the tick at its tip (carried_step:
+// on the best tip one build; off it the list is voided and the template has none, so make_job gives no job).
+inline pb::PathbTemplate listed(pb::PathbNode& n, pb::PathbTemplate t) {
+    if (t.status != pb::TemplateStatus::Ok) return t;
+    const pb::PathbNode::CarriedStep st = n.carried_step(t.tip, t.h);
+    if (st.tip_is_best) t.carried = st.set;
+    return t;
+}
+
 struct Harness {
     const KatNet& net;
     std::uint64_t mon_tip = kPoolH + 1;   // the follower's main-chain tip height
@@ -196,7 +205,7 @@ struct Harness {
     }
 
     std::optional<pb::PathbJob> job(std::size_t i, std::size_t payee, std::uint32_t en = 0) {
-        const pb::PathbTemplate t = nodes[i]->make_template(now);
+        const pb::PathbTemplate t = listed(*nodes[i], nodes[i]->make_template(now));
         if (t.status != pb::TemplateStatus::Ok) return std::nullopt;
         return nodes[i]->make_job(t, session(payee, en));
     }
