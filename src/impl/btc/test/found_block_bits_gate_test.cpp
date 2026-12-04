@@ -10,7 +10,7 @@
 // parent the header chain cannot answer for, or no header chain at all:
 // nothing is rebuilt, relayed or recorded. Both fire points go through
 // ShareTracker::fire_block_found_checked: the verify path (attempt_verify ->
-// check_verified_block_solution) and the startup scan (scan_chain_for_blocks).
+// check_verified_block_solution) and the chain scan (scan_chain_for_blocks).
 // The rebuilt block is checked once more before either sink
 // (make_won_block_relay_check -> coin::won_block_relay_check).
 //
@@ -302,9 +302,9 @@ TEST(BtcFoundBlock, EveryFirePointGoesThroughTheCheck)
            "one call in fire_block_found_checked";
 }
 
-// ── the startup scan path (scan_chain_for_blocks) ──────────────────────────
+// ── the chain scan path (scan_chain_for_blocks) ────────────────────────────
 
-TEST(BtcFoundBlock, StartupScanRelaysOnlyAtTheNetworksBits)
+TEST(BtcFoundBlock, ChainScanRelaysOnlyAtTheNetworksBits)
 {
     btc::ShareTracker t;
     std::vector<OracleCall> calls;
@@ -438,7 +438,7 @@ struct MainnetChain {
 
 } // namespace
 
-TEST(BtcFoundBlock, HeaderChainAnswersOnlyForAKnownRecentBestChainParent)
+TEST(BtcFoundBlock, HeaderChainAnswersOnlyForAKnownRecentParent)
 {
     MainnetChain m;
     ASSERT_TRUE(m.rule_agrees) << "validate_difficulty and expected_bits_after disagree";
@@ -507,6 +507,37 @@ TEST(BtcFoundBlock, HeaderChainAnswersForARecentSideBranchParent)
     }
     EXPECT_TRUE(m.chain.expected_bits_after(side, time_at(tip)).has_value());
     EXPECT_FALSE(m.chain.expected_bits_after(side, time_at(tip), 6).has_value());
+}
+
+// A side branch that reaches above the tip with less work: its blocks above the
+// tip have no answer at any depth.
+TEST(BtcFoundBlock, HeaderChainHasNoAnswerForAParentAboveTheTip)
+{
+    MainnetChain m;
+    ASSERT_TRUE(m.rule_agrees);
+    const uint32_t boundary = kInterval * (kK + 1);
+    const uint32_t tip = boundary + 3;
+    const uint256 best = m.chain.tip()->block_hash;
+    uint256 side = m.at(kSeedH);
+    uint32_t bits = 0x207fffff;
+    for (uint32_t h = kSeedH + 1; h <= tip + 1; ++h) {
+        const uint32_t time = kT0 + 600 * (h - kSeedH) + 3;
+        if (h == boundary) {
+            const auto want = m.chain.expected_bits_after(side, time);
+            ASSERT_TRUE(want.has_value());
+            bits = *want;
+        }
+        const auto hdr = solved_header(side, time, bits);
+        ASSERT_TRUE(m.chain.add_header(hdr)) << h;
+        side = btc::coin::block_hash(hdr);
+        if (h == tip) {
+            EXPECT_TRUE(m.chain.expected_bits_after(side, time).has_value());
+        }
+    }
+    ASSERT_EQ(m.chain.tip()->block_hash, best);
+    const int64_t next = kT0 + 600 * (tip + 2 - kSeedH);
+    EXPECT_FALSE(m.chain.expected_bits_after(side, next).has_value());
+    EXPECT_FALSE(m.chain.median_time_past_of(side).has_value());
 }
 
 TEST(BtcFoundBlock, TheOracleIsTheHeaderChainsBoundedAnswer)
@@ -626,6 +657,40 @@ TEST(BtcFoundBlock, RebuiltBlockIsCheckedBeforeRelay)
         if (!std::isspace(static_cast<unsigned char>(c))) wrap += c;
     EXPECT_EQ(wrap, "reconstruct=btc::coin::with_relay_check(std::move(reconstruct),"
                     "btc::make_won_block_relay_check(p2p_node_raw->tracker()))");
+}
+
+// A block on the former tip, after an equal-work sibling took its place: the
+// share fires the hook, and the rebuilt block reaches both sinks and the record.
+TEST(BtcFoundBlock, BlockOnAnEqualWorkSiblingOfTheTipIsRelayedAndRecorded)
+{
+    MainnetChain m;
+    ASSERT_TRUE(m.rule_agrees);
+    const uint32_t tip = kInterval * (kK + 1) + 3;
+    const uint32_t next_time = kT0 + 600 * (tip - kSeedH + 1);
+    const auto sibling = solved_header(m.at(tip - 1), next_time - 599, m.boundary_bits);
+    ASSERT_TRUE(m.chain.add_header(sibling));
+    ASSERT_EQ(m.chain.tip()->block_hash, btc::coin::block_hash(sibling));
+
+    auto block = header_bytes(solved_header(m.at(tip), next_time, m.boundary_bits));
+    const uint256 share_hash = hash80(block);
+    block.push_back(0x01);
+    btc::ShareTracker t;
+    btc::bind_found_block_oracle(t, m.chain);
+    btc::coin::WonBlockReconstructor rebuild =
+        [block](const uint256&) -> std::optional<std::pair<std::vector<unsigned char>, std::string>> {
+            return std::make_pair(block, std::string("00"));
+        };
+    int relayed = 0, submitted = 0, recorded = 0;
+    t.set_on_block_found(btc::coin::make_on_block_found(
+        btc::coin::with_relay_check(std::move(rebuild), btc::make_won_block_relay_check(t)),
+        [&relayed](const std::vector<unsigned char>&) { ++relayed; return true; },
+        [&submitted](const std::string&) { ++submitted; return true; },
+        [&recorded](const uint256&, const std::vector<unsigned char>&, const std::string&) { ++recorded; }));
+    add_share(t, share_hash, uint256(), m.at(tip), m.boundary_bits, next_time);
+    EXPECT_TRUE(t.check_verified_block_solution(share_hash, share_hash));
+    EXPECT_EQ(relayed, 1);
+    EXPECT_EQ(submitted, 1);
+    EXPECT_EQ(recorded, 1);
 }
 
 // ── the production relay check, on a real header chain ─────────────────────
@@ -854,7 +919,7 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
 // (scan_chain_for_blocks). The hook is the production shape: the real
 // dispatcher over the relay check main_btc binds. The share stays in the chain
 // with its block-solution flag either way; a share after the median is relayed.
-TEST(BtcFoundBlock, PeerAndStartupScanBlocksNotAfterTheMedianTimePastAreNotRelayed)
+TEST(BtcFoundBlock, PeerAndChainScanBlocksNotAfterTheMedianTimePastAreNotRelayed)
 {
     const uint32_t tip = kInterval * (kK + 1) - 2;
     MainnetChain m(easy_mainnet(), 0x207fffff, tip);
@@ -908,7 +973,7 @@ TEST(BtcFoundBlock, PeerAndStartupScanBlocksNotAfterTheMedianTimePastAreNotRelay
     EXPECT_EQ(peer.relayed, 1);
     EXPECT_EQ(peer.submitted, 1);
 
-    // Stored shares re-fired by the startup scan.
+    // Stored shares re-fired by the chain scan.
     Wired scan;
     wire(scan);
     add_share(scan.t, old_block, uint256(), m.at(tip), 0x207fffff, static_cast<uint32_t>(mtp));

@@ -1070,12 +1070,14 @@ private:
     /// The stored header `hash` when a block on it may still count as recent:
     /// it is on the best chain at most `max_depth` blocks below the tip, or on
     /// a side branch that leaves the best chain at such a block (an equal-work
-    /// sibling of the tip is one). Caller holds the mutex.
+    /// sibling of the tip is one). Never a block above the tip. Reads at most
+    /// max_depth + 2 headers. Caller holds the mutex.
     std::optional<IndexEntry> recent_parent_internal(const uint256& hash, uint32_t max_depth) const {
         const auto e = lookup_header_internal(hash);
+        if (!e || e->height > m_tip_height) return std::nullopt;
         uint256 at = hash;
         for (auto cur = e; cur; cur = lookup_header_internal(at)) {
-            if (cur->height < m_tip_height && m_tip_height - cur->height > max_depth) return std::nullopt;
+            if (m_tip_height - cur->height > max_depth) return std::nullopt;
             const auto best = m_height_index.find(cur->height);
             if (best != m_height_index.end() && best->second == at) return e;
             at = cur->header.m_previous_block;

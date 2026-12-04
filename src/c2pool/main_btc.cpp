@@ -2820,7 +2820,8 @@ int main(int argc, char* argv[])
     // the connect-authoritative dual path — closing the silent won-block DROP.
     //
     // THREADING: m_on_block_found fires on the COMPUTE thread (think()'s single
-    // m_think_pool thread) while it holds m_tracker_mutex EXCLUSIVELY, so the
+    // m_think_pool thread), or on the io thread for an own share, while that
+    // thread holds m_tracker_mutex EXCLUSIVELY, so the
     // field/gentx providers read tracker().chain DIRECTLY and must NOT take
     // read_tracker() (self-deadlock). The two network sinks (NodeP2P relay,
     // NodeRPC submitblock) are single-thread-confined to the io_context, so each
