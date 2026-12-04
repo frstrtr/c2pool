@@ -16,18 +16,28 @@
 //
 // These cases use REAL types, not mocks. They drive the real
 // ltc::NodeImpl::handle_version with a peer built from a real accepted TCP
-// socket bound to 127.0.0.2. That address is loopback to the OS, so it binds
-// without privilege, but it is not the 127.0.0.1 that canonical exempts.
+// socket bound to 127.0.0.x. That is loopback to the OS, so it binds without
+// privilege.
 //
-//   SelfNonceBansTheHost                   FAILS without the fix
-//   RepeatSelfConnectionEscalatesQuadratically   FAILS without the fix
-//   HourlyForgivenessLowersTheNextBan      FAILS without the fix
-//   LoopbackSelfConnectionIsNeverBanned    passes both: the canonical exemption
-//   ForeignNonceIsNotBanned                passes both: only the self arm bans
+// Every loopback address is exempt, by address type (127.0.0.0/8, ::1,
+// v4-mapped), not only the 127.0.0.1 that canonical exempts. So the ban rules
+// are driven on TEST-NET-1 hosts: directly through ban_self_connection, and
+// from the handshake through Probe's route_to seam, which records each call
+// handle_version makes and bans 192.0.2.7 in its place. The score map holds
+// at most MAX_BANSCORES hosts. Expired host bans are pruned with the
+// forgiveness pass, so the host ban map holds only bans inside their window.
+//
+//   SelfNonceHandshakeIsRefusedAndBansTheHost   the handshake's call, end to end
+//   SelfNonceBansTheHost / RepeatSelfConnectionEscalatesQuadratically /
+//   HourlyForgivenessLowersTheNextBan      the ban rule: 3600 * score^2, hourly forgiveness
+//   LoopbackSelfConnectionIsNeverBanned    every loopback form
+//   BanScoresAreBounded / ExpiredHostBansArePruned
+//   ForeignNonceIsNotBanned                only the self arm bans
 //
 // FOLDED into the EXISTING allowlisted share_test target (#769 trap).
 
 #include <gtest/gtest.h>
+#include <boost/log/core.hpp>
 
 #include <impl/ltc/node.hpp>
 #include <impl/ltc/messages.hpp>
@@ -108,6 +118,30 @@ public:
                               + std::chrono::seconds(1));
     }
 
+    // The seam: every call handle_version makes is recorded, and with
+    // route_to set it bans that non-loopback host instead (every address a
+    // test can bind is loopback, which is never banned).
+    std::vector<NetService> self_ban_calls;
+    std::optional<std::string> route_to;
+    void ban_self_connection(const NetService& addr) override
+    {
+        self_ban_calls.push_back(addr);
+        ltc::NodeImpl::ban_self_connection(route_to ? NetService{*route_to, addr.port()} : addr);
+    }
+
+    static constexpr size_t kMaxBanscores = ltc::NodeImpl::MAX_BANSCORES;
+    size_t banscore_count() const { return this->m_banscores.size(); }
+    int banscore(const std::string& host) const
+    {
+        auto it = this->m_banscores.find(host);
+        return it == this->m_banscores.end() ? 0 : it->second;
+    }
+    void set_ip_ban(const std::string& ip, std::chrono::steady_clock::time_point until)
+    {
+        this->m_ip_ban_list[ip] = until;
+    }
+    bool has_ip_ban_entry(const std::string& ip) const { return this->m_ip_ban_list.contains(ip); }
+
     // Seconds until the host-level ban on `ip` expires, or 0 if none.
     long long ban_seconds_left(const std::string& ip) const
     {
@@ -184,25 +218,43 @@ private:
 
 } // namespace
 
-TEST_F(LtcSelfConnectionBan, SelfNonceBansTheHost)
+// The ban rules are driven on TEST-NET-1 hosts (192.0.2.0/24): every address
+// a test can bind is loopback, and loopback is never banned
+// (LoopbackSelfConnectionIsNeverBanned). The handshake's own call reaches a
+// TEST-NET host through Probe's route_to seam.
+const NetService kTestNetHost{std::string("192.0.2.7"), ltc::PoolConfig::P2P_PORT};
+
+TEST_F(LtcSelfConnectionBan, SelfNonceHandshakeIsRefusedAndBansTheHost)
 {
     Probe node;
     node.set_nonce(kOurNonce);
+    node.route_to = "192.0.2.7";
 
     std::string ip;
     auto verdict = handshake(node, "127.0.0.2", kOurNonce, &ip);
     ASSERT_EQ(ip, "127.0.0.2");
-
     EXPECT_FALSE(verdict.has_value()) << "a self-connection must still be refused";
+    ASSERT_EQ(node.self_ban_calls.size(), 1u) << "handle_version calls ban_self_connection once";
+    EXPECT_EQ(node.self_ban_calls[0].address(), "127.0.0.2") << "with the peer's own address";
+
+    const auto left = node.ban_seconds_left("192.0.2.7");
+    EXPECT_GE(left, 3600 - kSlack) << "first offence through the handshake: 3600 * 1^2";
+    EXPECT_LE(left, 3600 + kSlack);
+}
+
+TEST_F(LtcSelfConnectionBan, SelfNonceBansTheHost)
+{
+    Probe node;
+    node.ban_self_connection(kTestNetHost);
 
     // Host-level, as canonical: the dial loop and the acceptor both consult
     // is_banned(), and the redial targets the same host on any port.
-    EXPECT_TRUE(node.is_banned(NetService{std::string("127.0.0.2"), ltc::PoolConfig::P2P_PORT}))
+    EXPECT_TRUE(node.is_banned(kTestNetHost))
         << "canonical p2p.py:160-161 -> badPeerHappened bans the self host";
-    EXPECT_TRUE(node.is_banned(NetService{std::string("127.0.0.2"), 40123}))
+    EXPECT_TRUE(node.is_banned(NetService{std::string("192.0.2.7"), 40123}))
         << "the ban is per host, not per host:port";
 
-    const auto left = node.ban_seconds_left("127.0.0.2");
+    const auto left = node.ban_seconds_left("192.0.2.7");
     EXPECT_GE(left, 3600 - kSlack) << "first offence: 3600 * 1^2";
     EXPECT_LE(left, 3600 + kSlack);
 }
@@ -210,39 +262,36 @@ TEST_F(LtcSelfConnectionBan, SelfNonceBansTheHost)
 TEST_F(LtcSelfConnectionBan, RepeatSelfConnectionEscalatesQuadratically)
 {
     Probe node;
-    node.set_nonce(kOurNonce);
-
-    handshake(node, "127.0.0.2", kOurNonce);
-    handshake(node, "127.0.0.2", kOurNonce);
 
     // A real self-dial trips BOTH ends (outbound and inbound) of the same
     // connection, so canonical reaches score 2 on the first dial. The KAT pins
     // the per-offence rule, 3600 * n^2, not the per-dial count.
-    const auto left = node.ban_seconds_left("127.0.0.2");
+    node.ban_self_connection(kTestNetHost);
+    node.ban_self_connection(kTestNetHost);
+    const auto left = node.ban_seconds_left("192.0.2.7");
     EXPECT_GE(left, 4 * 3600 - kSlack) << "second offence: 3600 * 2^2";
     EXPECT_LE(left, 4 * 3600 + kSlack);
 
-    handshake(node, "127.0.0.2", kOurNonce);
-    EXPECT_GE(node.ban_seconds_left("127.0.0.2"), 9 * 3600 - kSlack)
+    node.ban_self_connection(kTestNetHost);
+    EXPECT_GE(node.ban_seconds_left("192.0.2.7"), 9 * 3600 - kSlack)
         << "third offence: 3600 * 3^2";
 }
 
 TEST_F(LtcSelfConnectionBan, HourlyForgivenessLowersTheNextBan)
 {
     Probe node;
-    node.set_nonce(kOurNonce);
 
     // Score 2 (a real self-dial trips both ends of the connection).
-    handshake(node, "127.0.0.2", kOurNonce);
-    handshake(node, "127.0.0.2", kOurNonce);
+    node.ban_self_connection(kTestNetHost);
+    node.ban_self_connection(kTestNetHost);
 
     // Two hourly passes take the score 2 -> 1 -> 0, and canonical drops the
     // host. The next offence starts over at score 1, so it is a 1 h ban, not
     // the 9 h that score 3 would give.
     node.advance_hours(2);
-    handshake(node, "127.0.0.2", kOurNonce);
+    node.ban_self_connection(kTestNetHost);
 
-    const auto left = node.ban_seconds_left("127.0.0.2");
+    const auto left = node.ban_seconds_left("192.0.2.7");
     EXPECT_GE(left, 3600 - kSlack)
         << "p2pool-merged-v36 p2p.py:787-791 forgives one point per hour";
     EXPECT_LE(left, 3600 + kSlack)
@@ -254,14 +303,69 @@ TEST_F(LtcSelfConnectionBan, LoopbackSelfConnectionIsNeverBanned)
     Probe node;
     node.set_nonce(kOurNonce);
 
-    std::string ip;
-    auto verdict = handshake(node, "127.0.0.1", kOurNonce, &ip);
-    ASSERT_EQ(ip, "127.0.0.1");
+    // End to end, on 127.0.0.1 and on another 127.0.0.0/8 address: the call
+    // is made, and bans nothing.
+    for (const char* bind : {"127.0.0.1", "127.0.0.2"}) {
+        SCOPED_TRACE(bind);
+        std::string ip;
+        node.self_ban_calls.clear();
+        auto verdict = handshake(node, bind, kOurNonce, &ip);
+        ASSERT_EQ(ip, bind);
+        EXPECT_FALSE(verdict.has_value());
+        EXPECT_EQ(node.self_ban_calls.size(), 1u);
+        EXPECT_FALSE(node.is_banned(NetService{std::string(bind), ltc::PoolConfig::P2P_PORT}))
+            << "loopback is never banned (canonical p2p.py:99 exempts localhost)";
+        EXPECT_EQ(node.ban_seconds_left(bind), 0);
+    }
+    // Every loopback form, by address type: the whole of 127.0.0.0/8, ::1 and
+    // a v4-mapped 127.x address.
+    for (const char* host : {"127.255.255.254", "::1", "::ffff:127.0.0.9"}) {
+        SCOPED_TRACE(host);
+        node.ban_self_connection(NetService{std::string(host), ltc::PoolConfig::P2P_PORT});
+        EXPECT_EQ(node.ban_seconds_left(host), 0);
+        EXPECT_EQ(node.banscore(host), 0);
+    }
+    EXPECT_EQ(node.banscore_count(), 0u);
+}
 
-    EXPECT_FALSE(verdict.has_value());
-    EXPECT_FALSE(node.is_banned(NetService{std::string("127.0.0.1"), ltc::PoolConfig::P2P_PORT}))
-        << "canonical p2p.py:99 never bans localhost";
-    EXPECT_EQ(node.ban_seconds_left("127.0.0.1"), 0);
+// The score map is bounded: a new host past MAX_BANSCORES evicts the lowest
+// score first, so a host scored twice survives a flood of one-time hosts.
+TEST_F(LtcSelfConnectionBan, BanScoresAreBounded)
+{
+    const bool was = boost::log::core::get()->get_logging_enabled();
+    boost::log::core::get()->set_logging_enabled(false);   // one warning per host
+    Probe node;
+    node.ban_self_connection(kTestNetHost);
+    node.ban_self_connection(kTestNetHost);   // score 2
+    const size_t cap = Probe::kMaxBanscores;
+    for (size_t i = 0; i < cap + 10; ++i) {
+        const std::string host = "10." + std::to_string((i >> 16) & 0xff) + "." + std::to_string((i >> 8) & 0xff)
+                               + "." + std::to_string(i & 0xff);
+        node.ban_self_connection(NetService{host, ltc::PoolConfig::P2P_PORT});
+    }
+    boost::log::core::get()->set_logging_enabled(was);
+    EXPECT_EQ(node.banscore_count(), cap);
+    EXPECT_EQ(node.banscore("192.0.2.7"), 2) << "the highest score is kept";
+}
+
+// Expired host bans leave the map (is_banned only compares the expiry). The
+// prune runs with the forgiveness pass: every think cycle, and before a new
+// offence is scored, which is the path driven here.
+TEST_F(LtcSelfConnectionBan, ExpiredHostBansArePruned)
+{
+    Probe node;
+    const auto now = std::chrono::steady_clock::now();
+    node.set_ip_ban("192.0.2.8", now - std::chrono::seconds(1));
+    node.set_ip_ban("192.0.2.9", now + std::chrono::seconds(3600));
+    node.ban_self_connection(kTestNetHost);
+    EXPECT_FALSE(node.has_ip_ban_entry("192.0.2.8")) << "expired: pruned";
+    EXPECT_TRUE(node.has_ip_ban_entry("192.0.2.9")) << "inside its window: kept";
+    EXPECT_TRUE(node.has_ip_ban_entry("192.0.2.7"));
+
+    // The think cycle's call: the same pass.
+    node.set_ip_ban("192.0.2.10", now - std::chrono::seconds(1));
+    node.advance_hours(0);
+    EXPECT_FALSE(node.has_ip_ban_entry("192.0.2.10"));
 }
 
 TEST_F(LtcSelfConnectionBan, ForeignNonceIsNotBanned)
@@ -279,12 +383,16 @@ TEST_F(LtcSelfConnectionBan, ForeignNonceIsNotBanned)
     // The accessor is the unguarded one tracked in #925 and is shared core, so
     // it is out of scope here. This case covers the self-check arm only, not
     // the post-insert handshake.
+    // route_to: a self-ban would land on the non-loopback 192.0.2.7, so the
+    // checks below fail if the foreign nonce were taken for ours.
+    node.route_to = "192.0.2.7";
     static_assert(ltc::PoolConfig::MINIMUM_PROTOCOL_VERSION > 0);
     EXPECT_THROW(handshake(node, "127.0.0.2", kOtherNonce, nullptr,
                            ltc::PoolConfig::MINIMUM_PROTOCOL_VERSION - 1),
                  std::runtime_error)
         << "an old foreign peer is refused pre-insert, not treated as self";
 
-    EXPECT_FALSE(node.is_banned(NetService{std::string("127.0.0.2"), ltc::PoolConfig::P2P_PORT}));
-    EXPECT_EQ(node.ban_seconds_left("127.0.0.2"), 0);
+    EXPECT_TRUE(node.self_ban_calls.empty());
+    EXPECT_FALSE(node.is_banned(kTestNetHost));
+    EXPECT_EQ(node.ban_seconds_left("192.0.2.7"), 0);
 }

@@ -17,6 +17,7 @@
 
 #include <core/coin_params.hpp>
 #include <core/tx_advertiser.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
@@ -215,6 +216,58 @@ inline bool pre_3601_share_past_flag_day(ShareType& share)
             && obj->m_timestamp >= PoolConfig::v3601_activation_time();
     });
     return r;
+}
+
+// Subversion capability token: "this node keeps a live link on a duplicate
+// nonce". Appended to the version subversion at send time.
+inline constexpr const char* DUPKEEP_TOKEN = "dupkeep:1/";
+
+// A peer whose subversion does not start with one of c2pool's own prefixes
+// ("c2pool/" since ed60f524a, "/c2pool:" before) is python p2pool: on a
+// duplicate nonce it keeps the first connection (p2p.py "Detected duplicate
+// connection") and has no DUPKEEP_TOKEN. A python fork that merely mentions
+// c2pool in its version is still python.
+inline bool python_subversion(const std::string& subver)
+{
+    return subver.rfind("c2pool/", 0) != 0 && subver.rfind("/c2pool:", 0) != 0;
+}
+
+// The endpoint (IP of `conn`, `port`) typed by its address family, so an IPv6
+// peer is an IPv6 NetService.
+inline NetService listen_endpoint(const NetService& conn, uint16_t port)
+{
+    boost::system::error_code ec;
+    const auto ip = boost::asio::ip::make_address(conn.address(), ec);
+    if (ec) return NetService(conn.address(), port);
+    return NetService(ip, port);
+}
+
+// Same IP (v4-mapped collapsed, any spelling) and same port; a name that does
+// not parse as an IP compares as text.
+inline bool same_endpoint(const NetService& a, const NetService& b)
+{
+    if (a.port() != b.port()) return false;
+    boost::system::error_code ea, eb;
+    auto ia = boost::asio::ip::make_address(a.address(), ea);
+    auto ib = boost::asio::ip::make_address(b.address(), eb);
+    if (ea || eb) return a.address() == b.address();
+    auto norm = [](boost::asio::ip::address x) {
+        if (x.is_v6() && x.to_v6().is_v4_mapped())
+            return boost::asio::ip::address(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, x.to_v6()));
+        return x;
+    };
+    return norm(ia) == norm(ib);
+}
+
+// A loopback host: 127.0.0.0/8, ::1, or a v4-mapped 127.0.0.0/8 address.
+inline bool loopback_host(const std::string& host)
+{
+    boost::system::error_code ec;
+    auto ip = boost::asio::ip::make_address(host, ec);
+    if (ec) return false;
+    if (ip.is_v6() && ip.to_v6().is_v4_mapped())
+        ip = boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, ip.to_v6());
+    return ip.is_loopback();
 }
 
 class NodeImpl : public pool::SharechainNode<ltc::Config, ltc::ShareChain, ltc::Peer>
@@ -711,7 +764,12 @@ public:
     std::optional<pool::PeerConnectionType> handle_version(std::unique_ptr<RawMessage> rmsg, peer_ptr peer) override;
 
     /// Ban the host behind a self-connection, as canonical does (#1716 part B).
-    void ban_self_connection(const NetService& addr);
+    // Virtual: the self-connection KAT routes the handshake's call to a
+    // non-loopback test host (every address a test can bind is loopback).
+    virtual void ban_self_connection(const NetService& addr);
+    /// Drop the expired entries of m_ban_list and m_ip_ban_list (is_banned only
+    /// compares the expiry, so an expired entry would stay in the map for good).
+    void prune_expired_bans(std::chrono::steady_clock::time_point now);
     /// One canonical hourly pass over m_banscores (p2pool-merged-v36 p2p.py:787).
     void forgive_transgressions();
     /// Apply every forgiveness pass due by `now` since the node started.
@@ -1294,6 +1352,8 @@ protected:
     // Per-host self-connection offence count (canonical Node.banscores). In
     // memory only, as canonical. Touched on the IO thread only.
     std::map<std::string, int> m_banscores;
+    // Bound on m_banscores: a new host past it evicts the lowest score first.
+    static constexpr size_t MAX_BANSCORES = 4096;
     // Hourly forgiveness clock (canonical forgiveness_task, p2p.py:783-784).
     static constexpr std::chrono::seconds FORGIVENESS_INTERVAL{3600};
     std::chrono::steady_clock::time_point m_forgiveness_epoch = std::chrono::steady_clock::now();
@@ -1461,6 +1521,31 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    time_t m_connect_interval = 30;            // seconds between dial-maintenance ticks
+    // True when a handshaken peer listens on `addr` (Peer::m_listen_addr): we
+    // are already linked to that node, in either direction.
+    bool linked_to_listen_addr(const NetService& addr) const;
+    // True when a connection we hold was dialed as `addr` (Peer::m_dialed) or
+    // reached under it (Peer::m_aliases). A HOST:PORT name is held under the
+    // endpoint it resolved to, and a peer may be known under a second address,
+    // so m_connections alone does not show it.
+    bool linked_by_dial_target(const NetService& addr) const;
+    static constexpr size_t MAX_PEER_ALIASES = 8;
+    // Called for each dial try_connect_peers makes (a KAT counts them).
+    virtual void on_dial_attempt(const NetService& /*addr*/) {}
+    // true: advertise DUPKEEP_TOKEN and keep a live link on a duplicate nonce.
+    // false: accept the newest connection, as earlier versions do (a switch
+    // for mixed-version tests and a kill switch).
+    bool m_dupkeep_enabled = true;
+    // A duplicate-nonce old link is stale once quiet this long: the same
+    // silence after which the peer timeout reaps it (DUP_STALE_AFTER).
+    std::chrono::seconds dup_stale_after() const { return std::chrono::seconds(PEER_TIMEOUT_TIME); }
+    uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
+    // Addresses we dialed that led back to this node (as configured and as
+    // resolved): never dialed again. Bounded (oldest-first eviction is not
+    // needed: a node has a handful of its own addresses).
+    static constexpr size_t MAX_SELF_ADDRS = 64;
+    std::set<NetService> m_self_addrs;
 
     // Peer banning: maps address → ban expiry time
 

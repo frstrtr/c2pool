@@ -54,6 +54,18 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // The port a c2pool peer listens on (it sends its own addrme right after
+    // the handshake): with its IP, where the dialer would reach it
+    // (try_connect_peers skips that address). Only the FIRST addrme is the
+    // peer's own; a later one is a forwarded advertisement of another node. A
+    // python peer's first addrme is not reliably its own, and port 0 says
+    // nothing: neither is taken.
+    if (!peer->m_python && !peer->m_addrme_seen && msg->m_port != 0)
+    {
+        peer->m_listen_addr = listen_endpoint(peer->addr(), msg->m_port);
+        peer->m_addrme_seen = true;
+    }
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))
