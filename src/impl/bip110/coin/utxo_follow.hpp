@@ -28,6 +28,10 @@
 //   - A re-anchor keeps the kept bodies at or above the anchor floor; an
 //     active one anchors the emptied view at once, else the tip's body is
 //     fetched.
+//   - An active-chain body the view will not connect (at or below its height,
+//     a stale anchor, a kept one dropped past kKeptMax or below the anchor
+//     floor) goes to the host's `skipped` (the mempool drops its
+//     transactions, which are confirmed).
 //   - Catch-up step (the pool driver, every kCoinPoolPollSec, once header sync
 //     is caught up):
 //       * an empty view: the tip's body is fetched, to anchor the view;
@@ -183,6 +187,11 @@ struct UtxoFollowHost {
     /// After kept bodies were connected (optional): the UTXO-based mempool
     /// passes.
     std::function<void()>                                   after_kept;
+    /// A body of the active chain the view will not connect (optional): one
+    /// at or below the view's height, a stale anchor, or a kept one dropped
+    /// (the oldest past kKeptMax, or below the anchor floor at a re-anchor).
+    /// Its transactions are confirmed: the mempool's cleanup.
+    std::function<void(const BlockType&)>                   skipped;
     /// A connect made the view fresh (optional): the work bump.
     std::function<void()>                                   on_fresh;
     /// Roll the view back to its fork with the active chain; true if done.
@@ -230,8 +239,12 @@ public:
     bool on_body(const BlockType& block)
     {
         const Tried r = try_connect(block, /*log_skip=*/true);
-        if (!r.connected && !m_suspended && r.known && keep_worthy(r))
-            m_kept.keep(block);
+        if (!r.connected && !m_suspended && r.known && keep_worthy(r)) {
+            if (auto dropped = m_kept.keep(block))
+                skip_if_active(*dropped);
+        } else if (!r.connected && r.known && r.active) {
+            skipped(block);
+        }
         connect_kept();
         return r.connected;
     }
@@ -466,6 +479,21 @@ private:
         return at && *at == best;
     }
 
+    void skipped(const BlockType& block) const
+    {
+        if (m_host.skipped)
+            m_host.skipped(block);
+    }
+
+    /// A dropped kept body: skipped() if it is on the active chain.
+    void skip_if_active(const BlockType& block) const
+    {
+        const uint256 id = block_hash(block);
+        const auto h = m_host.height_of ? m_host.height_of(id) : std::nullopt;
+        if (h && on_active(id, *h))
+            skipped(block);
+    }
+
     static bool keep_worthy(const Tried& r)
     {
         switch (r.gate) {
@@ -594,7 +622,7 @@ private:
         m_kept.retain([this, floor](const BlockType& b) {
             const auto h = m_host.height_of ? m_host.height_of(block_hash(b)) : std::nullopt;
             return h && *h >= floor;
-        });
+        }, [this](const BlockType& b) { skip_if_active(b); });
         m_asked.clear();
         reset_stuck();
         connect_kept();
