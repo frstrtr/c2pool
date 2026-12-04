@@ -15,7 +15,7 @@
 //   [G] a v2 header's proof of work is its BLAKE2b hash (the fork gate and
 //       the committed height first);
 //   [H] genesis roots carry their headers; the --fork-checkpoint root 961640
-//       and the required 963648 are the fork's own blocks (its headers' bytes);
+//       and the required 961641, 963648 are the fork's own blocks (its headers' bytes);
 //   [I] a root with its header is rule-checked;
 //   [J] a checkpoint height requires its block;
 //   [K] [L] a store under an older rules version is cleared; a placeholder
@@ -454,19 +454,28 @@ void fork_checkpoint_is_on_the_fork_chain()
     BTCChainParams::use_fork_checkpoint(p);
     const auto& cp = *p.fast_start_checkpoint;
     const auto h640 = fork_header(kFork961640);
-    uint256 last_sha256d;   // Knots chainparams.cpp:227, 961639
+    uint256 last_sha256d;   // Knots chainparams.cpp:226, 961639
     last_sha256d.SetHex("00000000000000000001bbc439e13f749dca850d32c7a2834165338713027e65");
     CHECK(h640.m_previous_block == last_sha256d, "[H] the fork's 961640 is on the Knots checkpoint 961639");
     CHECK(cp.height == 961640 && cp.hash == block_hash(h640), "[H] --fork-checkpoint: the root is the fork's 961640");
     const auto h648 = fork_header(kFork963648);
-    CHECK(p.checkpoints.size() == 1 && p.checkpoints[0].first == 963648 && p.checkpoints[0].second == block_hash(h648),
-          "[H] ... the fork's 963648 is required");
+    CHECK(p.checkpoints.size() == 2 && p.checkpoints[0].first == 961641
+              && p.checkpoints[0].second == block_hash(fork_header(kFork961641)) && p.checkpoints[1].first == 963648
+              && p.checkpoints[1].second == block_hash(h648),
+          "[H] ... the fork's 961641 and 963648 are required");
 
     HeaderChain chain(p);
     chain.init();
     CHECK(chain.height() == cp.height && chain.tip()->block_hash == cp.hash, "[H] ... the chain starts at its root");
     CHECK(chain.add_headers({fork_header(kFork961641), fork_header(kFork961642)}) == 2 && chain.height() == 961642,
           "[H] the headers a fork peer sends after the root extend the chain");
+
+    {
+        HeaderChain rooted(easy_params(2016, 100));
+        rooted.init();
+        CHECK(!rooted.add_header(*BTCChainParams::regtest().fast_start_checkpoint->header) && rooted.height() == 100,
+              "[H] a chain with a tip does not take the genesis header");
+    }
 
     // The retarget at 965664, from the fork's own window 963648..965663.
     const auto first = h648, last = fork_header(kFork965663), next = fork_header(kFork965664);
@@ -583,6 +592,13 @@ void store_rules_and_root_upgrade()
         HeaderChain chain(at_108, dir);
         chain.init();
         CHECK(chain.height() == 109, "[K] a store that holds the checkpoint is kept");
+    }
+    {
+        auto required = at_108;
+        required.checkpoints = {{109u, other_root}};
+        HeaderChain chain(required, dir);
+        chain.init();
+        CHECK(chain.height() == 108, "[K] a store that holds another block at a required height is cleared");
     }
     std::filesystem::remove_all(dir);
     {

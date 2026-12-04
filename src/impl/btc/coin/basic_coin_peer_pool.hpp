@@ -918,9 +918,13 @@ private:
             LOG_INFO << m_tag << " coin peer pool: no header progress for " << quiet
                      << "s (chain_height=" << h << ", caught_up=" << cu << ", live="
                      << live.size() << ")";
-            if (!cu && !m_advanced_since_start)
+            // At most one line in 10 minutes.
+            if (!cu && !m_advanced_since_start && !live.empty()
+                && (m_last_stuck_log == Clock::time_point{} || secs(t - m_last_stuck_log) >= 600)) {
+                m_last_stuck_log = t;
                 LOG_WARNING << m_tag << " coin peer pool: no header progress since start (chain_height="
-                            << h << ", live=" << live.size() << "): no peer extends the chain";
+                            << h << "): none of " << live.size() << " peer(s) extends the chain";
+            }
             m_last_progress = t;   // grace window
             if (Slot* victim = failover_victim(t, live)) {
                 const std::string key = victim->key;
@@ -1605,6 +1609,7 @@ private:
     Clock::time_point  m_last_progress{};
     Clock::time_point  m_last_getheaders{};
     Clock::time_point  m_last_unconnected_log{};
+    Clock::time_point  m_last_stuck_log{};
     bool               m_advanced_since_start{false};
     uint256            m_last_announced;
     std::map<uint256, Body>    m_bodies;

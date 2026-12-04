@@ -200,19 +200,20 @@ struct BTCChainParams {
 
     /// --fork-checkpoint: follow the fork without a full genesis IBD. The
     /// chain is rooted at 961640, the first BLAKE2b block (Knots
-    /// chainparams.cpp:228, checkpointData). The root is a placeholder, its
-    /// hash only: the retarget at 963648 reads block 961632, below it. So the
-    /// chain must hold the fork's own block at 963648, whose hash commits
-    /// every header from the root up to it and the retargeted nBits. Pre-root
+    /// chainparams.cpp:227, checkpointData). The root is a placeholder, its
+    /// hash only, so the nBits rule cannot read it or the blocks below it: the
+    /// chain must hold the fork's own blocks at 961641 (the first header on
+    /// the root) and 963648 (its retarget reads block 961632). Pre-root
     /// history is implicitly trusted.
     static void use_fork_checkpoint(BTCChainParams& p) {
         Checkpoint cp;
         cp.height = 961640;
         cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
         p.fast_start_checkpoint = cp;
-        uint256 first_retarget;
+        uint256 first, first_retarget;
+        first.SetHex("0000000000000010ef13157db08c138ea82aa1ac0ec360bdb9f101ce3ed7f7b6");
         first_retarget.SetHex("000000000000004033e654c51d046a440d29f32129f6f909c0075b15991b66a9");
-        p.checkpoints = {{963648u, first_retarget}};
+        p.checkpoints = {{961641u, first}, {963648u, first_retarget}};
     }
 
     /// A genesis header (version 1, no parent).
@@ -849,6 +850,9 @@ private:
                             << " expected=" << m_params.genesis_hash.GetHex().substr(0, 16);
                 return false; // wrong genesis
             }
+            // The genesis header is accepted only while the chain has no tip.
+            if (!m_tip.IsNull())
+                return false;
 
             IndexEntry entry;
             entry.header = header;
@@ -1058,23 +1062,34 @@ private:
         return clear_store("under older header rules") && m_db->put("rules", want);
     }
 
-    /// A store whose chain starts at a checkpoint root holds the fast-start
-    /// checkpoint, else its chain has another root: every key is removed and
-    /// the chain syncs again from the checkpoint. Kept as they are: an empty
-    /// store, a chain from genesis, a store without a height index (migrated
-    /// on load), and any store when the checkpoint is the genesis block. false
-    /// when the store could not be cleared. Caller: init(), before any
-    /// concurrent access.
+    /// With a fast-start checkpoint above genesis, the stored chain holds the
+    /// checkpoint and the required blocks (params.checkpoints), else every key
+    /// is removed and the chain syncs again from the checkpoint. A chain from
+    /// genesis need not hold the checkpoint yet; a store without a height
+    /// index (migrated on load) is kept. false when the store could not be
+    /// read or cleared. Caller: init(), before any concurrent access.
     bool ensure_store_root() {
         const auto& cp = m_params.fast_start_checkpoint;
         std::vector<uint8_t> v;
-        if (!cp || cp->height == 0 || !m_db->get("tip", v) || m_db->get(make_height_key(0), v)
-            || m_db->list_keys("i", 1).empty())
+        bool tip = false, genesis = false;
+        if (!cp || cp->height == 0)
             return true;
-        if (m_db->get(make_height_key(cp->height), v) && v.size() == 32
-            && std::equal(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(cp->hash.data())))
+        if (!m_db->lookup("tip", v, tip) || !m_db->lookup(make_height_key(0), v, genesis))
+            return false;
+        if (!tip || m_db->list_keys("i", 1).empty())
             return true;
-        return clear_store("under another root");
+        auto blocks = m_params.checkpoints;
+        blocks.emplace_back(cp->height, cp->hash);
+        for (const auto& [height, hash] : blocks) {
+            bool found = false;
+            if (!m_db->lookup(make_height_key(height), v, found))
+                return false;
+            if (!found && (genesis || height != cp->height))
+                continue;   // not reached yet
+            if (!found || v.size() != 32 || !std::equal(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(hash.data())))
+                return clear_store("under another root");
+        }
+        return true;
     }
 
     /// Removes every key (scanned with for_each_prefix, removed in synced
