@@ -735,11 +735,10 @@ TEST(BtcFoundBlock, TheProductionRelayCheckUsesTheNetworksBits)
     EXPECT_EQ(check(share_hash, block), "");
 
     int relayed = 0, submitted = 0;
+    const std::optional<std::pair<std::vector<unsigned char>, std::string>> won(
+        std::in_place, block, "00");
     auto dispatch = [&](const std::function<std::string(const uint256&, const std::vector<unsigned char>&)>& c) {
-        btc::coin::WonBlockReconstructor rebuild =
-            [block](const uint256&) -> std::optional<std::pair<std::vector<unsigned char>, std::string>> {
-                return std::make_pair(block, std::string("00"));
-            };
+        btc::coin::WonBlockReconstructor rebuild = [won](const uint256&) { return won; };
         auto on_found = btc::coin::make_on_block_found(
             btc::coin::with_relay_check(std::move(rebuild), c),
             [&relayed](const std::vector<unsigned char>&) { ++relayed; return true; },
