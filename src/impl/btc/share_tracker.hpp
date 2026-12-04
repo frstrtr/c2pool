@@ -2324,18 +2324,30 @@ public:
         std::map<std::vector<unsigned char>, double> result;
         uint64_t sum = 0;
 
+        // The weights are keyed by the shares' address strings
+        // (get_share_weight_key); this map is per script: each string's amount
+        // goes to the script the reference pays it, and the donation
+        // address's (and any unpayable string's) stays in the donation.
+        const auto v35_net = v35_address_net(PoolConfig::is_testnet);
+        const auto donation_key = v35_weight_key(v35_pool_donation_address());
         if (!total_weight.IsNull())
         {
-            for (const auto& [script, weight] : weights)
+            for (const auto& [key, weight] : weights)
             {
                 // V35: 99.5% to PPLNS — subsidy * 199 * weight / (200 * total_weight)
                 // Reference: data.py line 924
                 uint64_t amount = (uint288(subsidy) * uint288(199) * weight / (uint288(200) * total_weight)).GetLow64();
-                if (amount > 0)
-                {
-                    result[script] = static_cast<double>(amount);
-                    sum += amount;
+                if (amount == 0 || key == donation_key)
+                    continue;
+                std::vector<unsigned char> script = key;
+                if (is_v35_weight_key(key)) {
+                    auto s = v35_address_to_script(v35_key_address(key), v35_net);
+                    if (!s)
+                        continue;
+                    script = std::move(*s);
                 }
+                result[script] += static_cast<double>(amount);
+                sum += amount;
             }
         }
 
@@ -3250,7 +3262,8 @@ private:
                     auto att = chain::target_to_average_attempts(target);
                     delta.total_weight = att * 65535;
                     delta.total_donation_weight = att * static_cast<uint32_t>(obj->m_donation);
-                    auto addr_bytes = get_share_script(obj);
+                    // V34/V35 keys: the address string (data.py:673).
+                    auto addr_bytes = get_share_weight_key(obj);
                     delta.weights[addr_bytes] = att * static_cast<uint32_t>(65535 - obj->m_donation);
                 });
                 return delta;
