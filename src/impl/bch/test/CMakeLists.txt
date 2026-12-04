@@ -357,6 +357,9 @@ if(BUILD_TESTING)
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
+    # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
+    # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 
@@ -377,6 +380,7 @@ if(BUILD_TESTING)
         template_topology_spend_test.cpp
         work_source_authorize_refusal_test.cpp
         stratum_ibd_gate_test.cpp
+        share_payout_kat_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     # stratum_ibd_gate_test.cpp (no jobs during header IBD) checks that the

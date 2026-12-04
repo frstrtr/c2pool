@@ -42,7 +42,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
     # against the direct computation (forests, the chain_len cap, the job
     # producer's sessions, threads). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp)
+    # remembered_txs_cap_test.cpp: per-peer remembered-tx byte cap (LTC #1586 port). Same folding rule.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -354,16 +355,17 @@ if (BUILD_TESTING AND GTest_FOUND)
     # stratum_best_share_test.cpp / stratum_job_rig_test.cpp: the stratum jobs
     # build on the node's best share (locked cell, one best-change hook) and a
     # miner is never served the stub coinbase (real core::StratumServer rig).
+    # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
                    main_dgb_wiring_test.cpp dormant_chain_revive_test.cpp mint_retry_test.cpp
-                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp
+                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp share_version_set_test.cpp
                    v35_share_info_test.cpp oracle_vectors_test.cpp start_difficulty_test.cpp
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp)
+                   gbt_poller_test.cpp merged_pseudoshare_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

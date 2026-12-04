@@ -260,6 +260,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # nor aborts the others; the chain merkle tree height is capped. Same
     # folding rule.
     #
+    # merged_coinbase_verification_test.cpp: a share's merged coinbase is
+    # rebuilt from the merged PPLNS weights at its previous share: the split
+    # equals the p2pool oracle's on ported vectors, on-chain COMBINED-donation
+    # coinbases re-serialize to their txids, the minted coinbase is the SINGLE
+    # form the check rebuilds, other coinbases do not pass, the unmarked
+    # commitment shape, the header chain id, the merged_payout_hash claim and
+    # the log-only mode. Reads share_check.hpp and main_ltc.cpp through
+    # C2POOL_IMPL_DIR. Same folding rule.
+    #
     # merged_donation_kat_test.cpp: the aux coinbase's donation output pays the
     # single P2PKH key (c2pool/merged/merged_donation.hpp), the LTC providers
     # give the split that script, an old combined P2SH entry is folded into the
@@ -498,6 +507,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # embedded template's m_hashes folds back to the txid merkle root
     # [coinbase, tx1..txN], N = 0..9 and 33. Same folding rule.
     #
+    # ltc_stratum_job_header_test.cpp: an LTC stratum job is one template
+    # unit: MiningInterface sets WorkSnapshot::has_header with the header of
+    # the template its coinbase was built from (none from a template without
+    # a non-zero parent, non-zero bits and a height), and under the LTC
+    # default config (require_job_snapshot) a job without one is not served
+    # and a served job carries the snapshot's header, through a real
+    # core::StratumServer on 127.0.0.1. Same folding rule.
+    #
     # clean_drop_tails_test.cpp: clean_tracker's drop-tails step with a
     # per-pass head-height cache (clean_drop_tails.hpp, X1 A3): master's loop
     # verbatim against it over random forests, the safety net, the REAL
@@ -585,6 +602,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
+        ltc_stratum_job_header_test.cpp
         ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
         ltc_utxo_full_rerun_test.cpp
@@ -597,6 +615,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_script_verify_test.cpp
         relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
+        merged_coinbase_verification_test.cpp
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
@@ -627,6 +646,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         self_connection_ban_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
+        share_address_all_upper_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp

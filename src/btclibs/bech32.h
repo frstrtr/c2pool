@@ -111,8 +111,26 @@ inline std::string encode_segwit(const std::string&          hrp,
     return result;
 }
 
+/// The lower-case form of an all-upper-case string (at least one upper-case
+/// letter and no lower-case letter); any other string unchanged. BIP173: an
+/// all-upper-case bech32 string reads as its lower-case form.
+inline std::string fold_all_upper(const std::string& s)
+{
+    bool upper = false;
+    for (char c : s) {
+        if (c >= 'a' && c <= 'z') return s;
+        if (c >= 'A' && c <= 'Z') upper = true;
+    }
+    if (!upper) return s;
+    std::string out = s;
+    for (auto& c : out)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
 /// Decode a segwit native address.
-/// @param hrp    Expected human-readable part (e.g. "ltc", "tltc", "bc", "tb")
+/// @param hrp    Expected human-readable part (e.g. "ltc", "tltc", "bc", "tb");
+///               for an all-upper-case address it is compared lower-cased
 /// @param addr   Bech32-encoded address
 /// @param witver [out] Witness version (0 for P2WPKH / P2WSH)
 /// @param prog   [out] Witness program bytes
@@ -138,7 +156,10 @@ inline bool decode_segwit(const std::string& hrp,
         return false;
 
     std::string got_hrp = lower.substr(0, sep);
-    if (got_hrp != hrp) return false;
+    // An all-upper-case address reads as its lower-case form (BIP173), its
+    // expected hrp included. Any other address keeps the exact compare.
+    const bool all_upper = fold_all_upper(addr) != addr;
+    if (got_hrp != (all_upper ? fold_all_upper(hrp) : hrp)) return false;
 
     // Decode data characters to 5-bit values
     std::vector<uint8_t> data;

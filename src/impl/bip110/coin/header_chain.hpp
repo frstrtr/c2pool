@@ -533,8 +533,9 @@ public:
             entry.status = HEADER_VALID_CHAIN;
             // Minimal header — we don't have the actual header data, but we
             // have the hash. Peers will send headers AFTER this point. The
-            // null prev_block doubles as the "trusted root" marker for the
-            // chain walk in get_header_by_height_internal().
+            // null prev_block (and no nBits) marks it as the checkpoint root:
+            // validate_difficulty accepts a header whose nBits rule reads it
+            // (is_seeded_root), on this root's branch only.
             entry.header.m_previous_block.SetNull();
 
             put_header_internal(cp.hash, entry);
@@ -621,10 +622,8 @@ public:
     }
 
     /// Set the estimated network tip height (from peer's version message).
-    /// Used to skip scrypt PoW validation for old headers during initial sync.
-    /// Headers below (tip - SCRYPT_VALIDATION_DEPTH) are validated structurally
-    /// only (prev_hash linkage + difficulty retarget), making bulk sync ~100x faster.
-    /// Set the estimated network tip height (from peer's version message).
+    /// It paces add_headers' sub-batches and feeds the sync-progress log; it
+    /// changes no validation.
     void set_peer_tip_height(uint32_t height) { m_peer_tip_height.store(height); }
 
     /// Estimated network tip height from the peer version handshake; 0 before
@@ -660,12 +659,10 @@ public:
     /// Add a batch of headers (from a `headers` P2P message).
     /// Returns the number of new headers accepted.
     /// Processes in sub-batches to avoid holding the mutex for the entire batch.
-    /// With fast-sync (scrypt skipped for old headers), structural validation
-    /// is microseconds per header, so large batches are fine.  Near the tip
-    /// (scrypt active), each header takes ~20ms, so we use smaller batches.
+    /// The reported peer tip only paces this (larger sub-batches and shorter
+    /// yields far below it); every header is fully validated either way.
     int add_headers(const std::vector<BlockHeaderType>& headers) {
         uint32_t peer_tip = m_peer_tip_height.load(std::memory_order_relaxed);
-        // Large batches during fast-sync (no scrypt), small near tip (scrypt active)
         size_t BATCH_SIZE = (peer_tip > 0 && m_tip_height + 2100 < peer_tip) ? 500 : 50;
         int accepted = 0;
         PendingTipChange last_ptc;
@@ -685,7 +682,7 @@ public:
             // Yield between batches so ioc-thread callers (get_height,
             // is_synced, get_tip) can acquire the mutex.
             if (offset + BATCH_SIZE < headers.size()) {
-                // Short yield during fast-sync (structural only), longer near tip (scrypt)
+                // Short yield far below the peer tip, longer near it.
                 auto ms = (BATCH_SIZE >= 500) ? 1 : 10;
                 std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
@@ -813,8 +810,8 @@ private:
 
         // ── BIP-110 fork version/height gate (UNCONDITIONAL, before PoW) ─────────
         // This is what makes the node FOLLOW the BLAKE2b chain instead of the
-        // higher-work canonical SHA256d chain. It must run on every header, never
-        // behind the bulk-sync structural-skip below.
+        // higher-work canonical SHA256d chain. It runs on every header, before
+        // the proof of work below.
         //   • height >= blake2b_height  ⇒ header MUST be v2 (bit31 set); a SHA256d
         //     header past the fork is foreign PoW → reject (bad-version-blake2b,
         //     Knots validation.cpp:4777-4784).
@@ -843,29 +840,16 @@ private:
             }
         }
 
-        // Validate PoW — skip expensive scrypt for old headers during initial sync.
-        // Headers below (peer_tip - SCRYPT_VALIDATION_DEPTH) are validated
-        // structurally only (prev_hash + difficulty retarget).  This makes bulk
-        // sync ~100x faster: 170k headers × 0.01ms vs 170k × 20ms.
-        // The depth threshold (2100) covers: 1 difficulty retarget interval (2016)
-        // + margin for block_rel_height scoring (~72 blocks).
-        static constexpr uint32_t SCRYPT_VALIDATION_DEPTH = 2100;
-        uint32_t peer_tip = m_peer_tip_height.load(std::memory_order_relaxed);
-        bool need_scrypt = (peer_tip == 0) // unknown tip → validate everything
-                        || (new_height + SCRYPT_VALIDATION_DEPTH >= peer_tip);
-        uint256 pow_hash;
-        if (need_scrypt) {
-            pow_hash = scrypt_hash(header);
-            if (!check_pow(pow_hash, header.m_bits, m_params.pow_limit)) {
-                LOG_WARNING << "[EMB-BTC] PoW FAIL at height=" << new_height
-                            << " hash=" << bhash.GetHex().substr(0, 16)
-                            << " scrypt=" << pow_hash.GetHex().substr(0, 16)
-                            << " bits=0x" << std::hex << header.m_bits << std::dec;
-                return false;
-            }
-        } else {
-            // Structural-only: trust PoW, store zero hash (not needed for old blocks)
-            pow_hash = block_hash(header); // SHA256d, not scrypt — cheap placeholder
+        // Proof of work: every header's hash (the block hash: SHA256d before
+        // the fork, BLAKE2b from it) meets its own nBits, and that target is
+        // in range (not negative, not zero, not above the pow limit). Checked
+        // for every header: the hash is already computed, so there is nothing
+        // to save by skipping it.
+        if (!check_pow(bhash, header.m_bits, m_params.pow_limit)) {
+            LOG_WARNING << "[EMB-BIP110] PoW FAIL at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " bits=0x" << std::hex << header.m_bits << std::dec;
+            return false;
         }
 
         // Validate difficulty
@@ -884,7 +868,6 @@ private:
         entry.height = new_height;
         entry.chain_work = prev.chain_work + get_block_proof(header.m_bits);
         entry.status = HEADER_VALID_CHAIN;
-        (void)pow_hash; // PoW already checked above; not stored on BTC since == block_hash
 
         put_header_internal(bhash, entry);
 
@@ -941,40 +924,85 @@ private:
     }
 
     /// Validate that the header's nBits matches the expected difficulty.
+    /// The ancestors the rule reads (the retarget window's first block, the
+    /// last block not at the minimum difficulty) come from the header's own
+    /// branch, by parent links, not from the best chain's height index: a
+    /// header on a side branch is judged on its own ancestors.
+    /// A chain seeded at a checkpoint (init's fast-start checkpoint, or
+    /// set_dynamic_checkpoint) stores that root without its header fields: a
+    /// header whose rule needs the root's fields, or an ancestor below it, is
+    /// accepted when its branch reaches that root (only those roots are
+    /// stored without a parent above height 0, or without nBits). Any other
+    /// missing ancestor rejects the header.
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) {
-        int64_t interval = m_params.difficulty_adjustment_interval();
-        if (new_height < 2) return true; // genesis + first block
+        if (new_height < 1) return true;   // genesis
 
-        // After a fast-start checkpoint, skip difficulty validation until we have
-        // enough headers for the retarget lookback (interval = 2016).
-        // Without this, get_ancestor() fails because the checkpoint doesn't have
-        // the previous 2016 headers needed for difficulty calculation.
-        if (m_params.fast_start_checkpoint.has_value()) {
-            uint32_t cp_h = m_params.fast_start_checkpoint->height;
-            if (new_height > cp_h && new_height < cp_h + static_cast<uint32_t>(interval) + 10)
-                return true; // trust difficulty within first retarget window after checkpoint
-        }
-        // Also skip when we have a dynamic checkpoint (no fast_start_checkpoint set
-        // but chain started at a non-zero height). Use m_height_index (authoritative
-        // best-chain length) since m_headers is a bounded LRU after Phase 1C.
-        if (m_height_index.size() < static_cast<size_t>(interval + 10))
-            return true;
-
-        // Get tip (the block we're building on)
         auto prev_opt = lookup_header_internal(header.m_previous_block);
         if (!prev_opt) return false;
         const auto& tip = *prev_opt;
+        if (is_seeded_root(tip))
+            return true;    // the first header on a checkpoint: its nBits rule reads the root
 
-        auto get_ancestor = [this](uint32_t h) -> std::optional<IndexEntry> {
-            return this->get_header_by_height_internal(h);
-        };
-
+        BranchWalker walker(*this, tip);
         uint32_t expected_bits = get_next_work_required(
-            get_ancestor, tip.height, tip.header.m_bits, tip.header.m_timestamp,
-            header.m_timestamp, m_params);
-
+            [&walker](uint32_t h) { return walker.at(h); }, tip.height, tip.header.m_bits,
+            tip.header.m_timestamp, header.m_timestamp, m_params);
+        if (walker.reached_root())
+            return true;    // the rule reads at or below this branch's checkpoint root
+        if (walker.missing())
+            return false;   // an ancestor the rule needs is not stored
         return header.m_bits == expected_bits;
     }
+
+    /// A checkpoint root as init / set_dynamic_checkpoint store it: no parent
+    /// and no header fields (a stored header has nBits, the pow check refuses
+    /// a zero target).
+    static bool is_seeded_root(const IndexEntry& e) {
+        return e.header.m_previous_block.IsNull() && e.header.m_bits == 0;
+    }
+
+    /// The ancestors of one header by height, walking parent links down from
+    /// it (get_next_work_required asks heights that never increase: the
+    /// retarget window's first block once, or the min-difficulty run
+    /// downward, so a whole validation walks each parent at most once).
+    /// Remembers whether a walk stopped at a checkpoint root (an entry stored
+    /// without a parent above the height asked, or a seeded root asked for
+    /// itself) or at a parent that is not stored.
+    class BranchWalker {
+    public:
+        BranchWalker(const HeaderChain& chain, IndexEntry from) : m_chain(chain), m_cur(std::move(from)) {}
+        std::optional<IndexEntry> at(uint32_t h) {
+            if (h > m_cur.height)
+                return std::nullopt;   // above the walk (never asked by the rule)
+            while (m_cur.height > h) {
+                if (m_cur.header.m_previous_block.IsNull()) {
+                    // A stored entry with no parent above height h: only a
+                    // seeded checkpoint root (add_header_internal stores a
+                    // header only on a stored parent, or the genesis at 0).
+                    m_reached_root = true;
+                    return std::nullopt;
+                }
+                auto parent = m_chain.lookup_header_internal(m_cur.header.m_previous_block);
+                if (!parent || parent->height + 1 != m_cur.height) {
+                    m_missing = true;
+                    return std::nullopt;
+                }
+                m_cur = std::move(*parent);
+            }
+            if (is_seeded_root(m_cur)) {
+                m_reached_root = true;
+                return std::nullopt;
+            }
+            return m_cur;
+        }
+        bool reached_root() const { return m_reached_root; }
+        bool missing() const { return m_missing; }
+    private:
+        const HeaderChain& m_chain;
+        IndexEntry m_cur;
+        bool m_reached_root{false};
+        bool m_missing{false};
+    };
 
     /// Internal get_header_by_height (caller holds mutex).
     std::optional<IndexEntry> get_header_by_height_internal(uint32_t h) const {
@@ -1335,8 +1363,8 @@ private:
     uint32_t   m_tip_height{0};
     uint256    m_best_work;
 
-    // Peer-reported tip height for fast-sync scrypt skip.
-    // Set from version message; headers below (tip - 2100) skip scrypt PoW.
+    // Peer-reported tip height (version message): paces add_headers'
+    // sub-batches and the sync-progress log. No validation reads it.
     std::atomic<uint32_t> m_peer_tip_height{0};
 
     std::unique_ptr<core::LevelDBStore> m_db;

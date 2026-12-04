@@ -20,7 +20,8 @@
 // set_fetch_filter, connect, chain_label, is_handshake_complete, peer_subver,
 // peer_start_height, send_getheaders, submit_block_raw, request_full_block and
 // request_tx(txid) (and request_tx(std::vector<uint256>) if it has one: one
-// getdata for request_txs); the sink's new_headers / new_block / new_tx /
+// getdata for request_txs), peer_wtxidrelay / request_wtx / peer_has_witness
+// where it has them; the sink's new_headers / new_block / new_tx /
 // full_block events.
 
 #include "basic_coin_peer_pool.hpp"
@@ -37,6 +38,13 @@
 #include <boost/asio.hpp>
 
 namespace btc::coin {
+
+/// Whether a coin P2P driver negotiates BIP 339 itself: it defines
+/// wtxidrelay_negotiated() (both sides sent wtxidrelay before verack). A
+/// driver that only records the peer's wtxidrelay does not, and its pooled
+/// connection is never a wtxidrelay one.
+template <typename Driver>
+inline constexpr bool pool_driver_negotiates_wtxidrelay = requires(const Driver& d) { d.wtxidrelay_negotiated(); };
 
 template <typename Coin, typename ConfigT, template <typename> class DriverT, typename Sink>
 class BasicNodeP2PPoolPeer final : public PoolPeer {
@@ -110,6 +118,32 @@ public:
 
     void request_block(const uint256& hash) override { m_node->request_full_block(hash); }
     void request_tx(const uint256& txid) override { m_node->request_tx(txid); }
+    /// BIP 339 where the driver negotiates it (wtxidrelay_negotiated /
+    /// request_wtx); else the PoolPeer defaults (never wtxidrelay, so never
+    /// asked by wtxid and no announcement of it noted).
+    bool wtxidrelay() const override
+    {
+        if constexpr (pool_driver_negotiates_wtxidrelay<Driver>)
+            return m_node->wtxidrelay_negotiated();
+        else
+            return false;
+    }
+    void request_wtxs(const std::vector<uint256>& wtxids) override
+    {
+        if constexpr (requires(Driver& d, const std::vector<uint256>& v) { d.request_wtx(v); })
+            m_node->request_wtx(wtxids);
+        else
+            PoolPeer::request_wtxs(wtxids);
+    }
+    /// NODE_WITNESS where the driver knows it (peer_has_witness); else the
+    /// PoolPeer default (yes).
+    bool witness() const override
+    {
+        if constexpr (requires(const Driver& d) { d.peer_has_witness(); })
+            return m_node->peer_has_witness();
+        else
+            return true;
+    }
 
     /// One getdata for all of them where the driver takes a list
     /// (request_tx(std::vector<uint256>)); else one request_tx each.
