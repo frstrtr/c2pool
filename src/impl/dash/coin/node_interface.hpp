@@ -178,6 +178,7 @@ struct Node
         uint256                                       cycle_hash;
         std::array<uint8_t, 96>                       sig{};
         uint256                                       inv_hash;    // SerializeHash(payload), diag only
+        std::string                                   peer;        // the peer that delivered it ("" = unknown)
     };
     Event<IsdLockEvent> new_isdlock;
 
