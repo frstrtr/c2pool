@@ -499,8 +499,9 @@ TEST(BtcFoundBlock, HeaderChainAnswersForARecentSideBranchParent)
     // A branch from tip - 7 up to tip - 1: one block below the tip, no answer.
     uint256 side = m.at(tip - 7);
     for (uint32_t h = tip - 6; h < tip; ++h) {
-        const uint32_t bits = h < boundary ? kChainBits : *m.chain.expected_bits_after(side, time_at(h) + 2);
-        const auto hdr = solved_header(side, time_at(h) + 2, bits);
+        const auto bits = m.chain.expected_bits_after(side, time_at(h) + 2);
+        ASSERT_TRUE(bits.has_value()) << h;
+        const auto hdr = solved_header(side, time_at(h) + 2, *bits);
         ASSERT_TRUE(m.chain.add_header(hdr)) << h;
         side = btc::coin::block_hash(hdr);
     }
