@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <ctime>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
@@ -385,6 +386,27 @@ void v2_header_is_proof_checked_on_blake2b()
     CHECK(chain.height() == 3, "[G] at the fork height");
 }
 
+// Synced while the tip is at most 24 h older than the clock; a tip timed
+// ahead of the clock counts as synced.
+void tip_age_synced_rule()
+{
+    const int64_t now = 1700000000;
+    CHECK(HeaderChain::tip_age_synced(now, now + 15), "[H] a tip 15 s ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60), "[H] a tip 2 h ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now), "[H] a tip 0 s old is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60), "[H] a tip 24 h old is synced");
+    CHECK(!HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1), "[H] a tip 24 h + 1 s old is not");
+
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[H] init");
+    const auto wall = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, wall - 25 * 60 * 60);
+    CHECK(!chain.is_synced(), "[H] the chain with a tip 25 h old is not synced");
+    CHECK(chain.add_header(b.extend(wall + 15)), "[H] a header 15 s ahead of the clock is admitted");
+    CHECK(chain.is_synced(), "[H] the chain with a tip 15 s ahead of the clock is synced");
+}
+
 } // namespace
 
 int run_header_chain_checks_kat()
@@ -399,5 +421,6 @@ int run_header_chain_checks_kat()
     retarget_window_below_a_checkpoint_root();
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
+    tip_age_synced_rule();
     return g_fail;
 }
