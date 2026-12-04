@@ -556,6 +556,30 @@ void retarget_replay_971712()
 
 // The minimum-difficulty rule reads the new header's block time: nTime
 // tip + 600, flags 4, offset 1000 (block time tip + 1600 > tip + 2 * 600).
+// time-too-new compares the block time (Knots validation.cpp:4739), on a
+// fixed clock t0: a v2 header whose flags set bit 4 is judged at nTime +
+// time_offset (mod 2^32).
+void time_too_new_reads_block_time()
+{
+    auto p = easy_params(2016);
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const int64_t t0 = 1700000000;
+    chain.set_clock([t0] { return t0; });
+    const uint32_t now = static_cast<uint32_t>(t0);
+    const auto h1 = make_v2_header(chain.tip()->block_hash, now - 600, kWindowBits, 1, 0x81);
+    CHECK(chain.add_header(h1), "[BT] time-too-new: height 1 admitted");
+    const uint256 prev = block_hash(h1);
+    CHECK(!chain.add_header(make_v2_header(prev, now + 7000, kWindowBits, 2, 0x82, 4, 1000)),
+          "[BT] time-too-new: nTime now + 7000, flags 4, offset 1000 (block time now + 8000): refused");
+    CHECK(chain.add_header(make_v2_header(prev, now + 7000, kWindowBits, 2, 0x83, 0, 1000)),
+          "[BT] time-too-new: nTime now + 7000, flags 0, offset 1000 (block time now + 7000): admitted");
+    CHECK(chain.add_header(make_v2_header(prev, now + 9000, kWindowBits, 2, 0x84, 4, 0u - 3600u)),
+          "[BT] time-too-new: nTime now + 9000, flags 4, offset 2^32 - 3600 (block time now + 5400): admitted");
+}
+
 void min_difficulty_reads_block_time()
 {
     auto p = easy_params(2016);
@@ -675,6 +699,7 @@ int run_header_chain_checks_kat()
     explorer_time_is_block_time();
     branch_times_read_block_time();
     min_difficulty_reads_block_time();
+    time_too_new_reads_block_time();
     block_json_time_is_block_time();
     return g_fail;
 }

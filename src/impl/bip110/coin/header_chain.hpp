@@ -875,14 +875,17 @@ private:
             return false;
         }
 
-        // time-too-new (Bitcoin Core ContextualCheckBlockHeader): nTime at
-        // most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock. Refused with
-        // nothing recorded: the same header is taken once the clock reaches it.
+        // time-too-new (Bitcoin Core ContextualCheckBlockHeader; Knots
+        // validation.cpp:4739 compares the block time, block.hpp block_time):
+        // the block time at most MAX_FUTURE_BLOCK_TIME (7200 s) after the
+        // clock. Refused with nothing recorded: the same header is taken once
+        // the clock reaches it.
         const int64_t now = now_internal();
-        if (static_cast<int64_t>(header.m_timestamp) > now + MAX_FUTURE_BLOCK_TIME) {
+        const int64_t time = static_cast<int64_t>(block_time(header));
+        if (time > now + MAX_FUTURE_BLOCK_TIME) {
             LOG_WARNING << "[EMB-BIP110] time-too-new at height=" << new_height
                         << " hash=" << bhash.GetHex().substr(0, 16)
-                        << " time=" << header.m_timestamp << " now=" << now;
+                        << " time=" << time << " now=" << now;
             return false;
         }
 
