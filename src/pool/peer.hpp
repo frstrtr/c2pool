@@ -26,6 +26,10 @@ protected:
 public:
     std::unique_ptr<core::Timer> m_timeout;
 
+    // The link's first addrme was taken as its node's own listen address
+    // (pool/peer_link_rule.hpp on_addrme).
+    bool m_advertised = false;
+
     // template <typename... Args>
     // Peer(std::shared_ptr<Socket> socket, Args... args) : m_socket(socket), Data(args...) {}
 
@@ -72,6 +76,13 @@ public:
     {
         set_type(type);
         m_timeout->restart(new_timeout_time); // change timeout, example: 10s -> 100s
+    }
+
+    // The address this link was dialed as: a HOST:PORT name for a name dial
+    // (core/factory.hpp set_dial_target), else the socket's endpoint.
+    NetService dialed() const
+    {
+        return m_socket->dial_target().value_or(m_socket->get_addr());
     }
 
     NetService addr() const

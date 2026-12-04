@@ -19,9 +19,10 @@
 /// (a share redistributed in "donate" mode, a miner paying the old donation
 /// address) is paid to the single key, not as a miner output.
 ///
-/// Node-local: c2pool nodes do not re-derive each other's aux coinbases (ltc
-/// and btc verify_merged_coinbase_commitment, merged_payout_hash carries the
-/// weights only). The parent-chain share donation is
+/// Consensus for LTC shares: LTC peers rebuild the aux coinbase with this
+/// script and the fold (src/impl/ltc/share_check.hpp
+/// verify_merged_coinbase_commitment), so a change here splits the share
+/// chain. The parent-chain share donation is
 /// core::donation::get_donation_script() and is untouched by this script.
 
 #include <core/donation.hpp>

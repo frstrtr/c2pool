@@ -62,6 +62,7 @@
 #include "../stratum/coinbase_slot_guard.hpp"
 #include "../stratum/work_source.hpp"
 
+#include <core/address_utils.hpp>
 #include <core/stratum_types.hpp>
 
 namespace {
@@ -394,10 +395,15 @@ struct WorkSourceRig {
     }
 };
 
+// Every job core builds carries the payout it committed to (JobEntry); the
+// share arm mints for it. Empty: a job that committed to no payout.
 core::stratum::JobSnapshot make_submit_job(uint32_t share_bits,
-                                           const std::string& block_nbits)
+                                           const std::string& block_nbits,
+                                           std::vector<unsigned char> payout_script)
 {
     core::stratum::JobSnapshot j;
+    j.has_payout   = true;
+    j.payout_script = std::move(payout_script);
     j.coinb1       = "01000000";            // minimal well-formed coinbase head
     j.coinb2       = "00000000";            // minimal coinbase tail
     j.gbt_prevhash = std::string(64, '0');  // 32-byte prevhash, BE display hex
@@ -422,6 +428,8 @@ core::stratum::JobSnapshot make_submit_job(uint32_t share_bits,
 constexpr const char* kBchMainnetPayoutAddr =
     "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
 
+std::vector<unsigned char> payout_of(const char* addr) { return core::address_to_script(addr); }
+
 void test_won_block_also_writes_share()
 {
     WorkSourceRig rig;
@@ -443,7 +451,8 @@ void test_won_block_also_writes_share()
             return uint256(uint64_t(0xb10c5));
         });
 
-    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff",
+                               payout_of(kBchMainnetPayoutAddr));
     auto result = ws->mining_submit(
         kBchMainnetPayoutAddr, "job-won-share", "00000000", "00000000",
         "60000000", "00000000", "rid", /*merged_addresses=*/{}, &job);
@@ -467,7 +476,8 @@ void test_won_block_survives_throwing_share_write()
             throw std::runtime_error("share write blew up");
         });
 
-    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff",
+                               payout_of(kBchMainnetPayoutAddr));
     auto result = ws->mining_submit(
         kBchMainnetPayoutAddr, "job-won-throw", "00000000", "00000000",
         "60000000", "00000000", "rid", /*merged_addresses=*/{}, &job);
@@ -491,7 +501,8 @@ void test_plain_share_still_writes_and_does_not_broadcast()
         });
 
     // block target 1 -> no digest is a block; share target maximal -> accepted.
-    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001");
+    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001",
+                               payout_of(kBchMainnetPayoutAddr));
     auto result = ws->mining_submit(
         kBchMainnetPayoutAddr, "job-share", "00000000", "00000000",
         "60000000", "00000000", "rid", /*merged_addresses=*/{}, &job);
@@ -501,14 +512,14 @@ void test_plain_share_still_writes_and_does_not_broadcast()
     CHECK(!rig.submit_called);
 }
 
-// #961 B4 lock -- a WON BLOCK whose username does NOT decode to a BCH payout
-// script on the active network is still dispatched (the subsidy is never held
-// hostage to a bad payout string), but NO share is written: building it anyway
-// would default the finder pubkey_hash to all-zero -- an unspendable coinbase
-// output that PPLNS then credits every block against, burning the reward. The
-// block/share seams are independent, and the burn guard sits ONLY on the share
-// arm. Uses a testnet cashaddr prefix (undecodable on this mainnet rig) as the
-// undecodable username -- the exact accept-and-burn input B4 now refuses.
+// #961 B4 lock -- a WON BLOCK whose job committed to NO payout (an empty
+// script) is still dispatched (the subsidy is never held hostage to a bad
+// payout), but NO share is written: building it anyway would default the
+// finder pubkey_hash to all-zero -- an unspendable coinbase output that PPLNS
+// then credits every block against, burning the reward. The block/share seams
+// are independent, and the burn guard sits ONLY on the share arm. The login is
+// a testnet cashaddr prefix (undecodable on this mainnet rig); the share arm
+// reads the job's payout, not the login.
 void test_won_block_undecodable_username_refuses_share()
 {
     WorkSourceRig rig;
@@ -524,7 +535,8 @@ void test_won_block_undecodable_username_refuses_share()
             return uint256(uint64_t(0xdeadbeef));
         });
 
-    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    auto job = make_submit_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff",
+                               /*payout_script=*/{});
     auto result = ws->mining_submit(
         "bchtest.worker1", "job-won-nopayout", "00000000", "00000000",
         "60000000", "00000000", "rid", /*merged_addresses=*/{}, &job);
@@ -545,6 +557,9 @@ int run_ctor_real_block_checks();
 // v35 login refusal KAT (work_source_authorize_refusal_test.cpp, same target).
 // Runs last: it registers the CashAddr decoder for the whole process.
 int run_work_source_authorize_refusal_checks();
+// stratum_ibd_gate_test.cpp: no jobs during header IBD, jobs at sync.
+int run_stratum_ibd_gate_checks();
+int run_share_payout_checks();   // share_payout_kat_test.cpp
 
 int main()
 {
@@ -567,6 +582,8 @@ int main()
 
     // v35 shares carry only a legacy address: refuse logins that have none.
     failures += run_work_source_authorize_refusal_checks();
+    failures += run_stratum_ibd_gate_checks();
+    failures += run_share_payout_checks();
 
     if (failures) {
         std::cerr << failures << " CHECK(s) failed\n";

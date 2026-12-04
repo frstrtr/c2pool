@@ -7,6 +7,7 @@
 
 #include <pool/peer.hpp>
 #include <pool/protocol.hpp>
+#include <pool/peer_link_rule.hpp>
 #include <core/common.hpp>
 #include <core/factory.hpp>
 #include <core/socket.hpp>

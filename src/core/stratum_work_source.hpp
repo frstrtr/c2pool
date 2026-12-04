@@ -303,6 +303,21 @@ public:
         uint32_t /*version*/, const std::string& /*prevhash_hex*/,
         const std::string& /*nbits_hex*/,
         const std::vector<std::string>& /*merkle_branches*/) {}
+
+    /// Merged mining for an accepted submission that is not handed to
+    /// mining_submit (not a pool share, not a block). The stratum session
+    /// hands one whose difficulty is at or above merged_check_difficulty()
+    /// to check_merged_submission, whether or not it met the pool share
+    /// target: an aux block must not be lost while the share bits are not
+    /// known yet (pool_share_bits() == 0) or when the pool target is harder
+    /// than an aux target. check_merged_submission runs the merged check
+    /// only; it makes no share. Defaults: no merged chain (0), nothing.
+    virtual double merged_check_difficulty() const { return 0.0; }
+    virtual void check_merged_submission(
+        const std::string& /*username*/,
+        const std::string& /*extranonce1*/, const std::string& /*extranonce2*/,
+        const std::string& /*ntime*/, const std::string& /*nonce*/,
+        const JobSnapshot* /*job*/) {}
 };
 
 }  // namespace core::stratum
