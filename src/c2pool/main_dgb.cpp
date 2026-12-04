@@ -57,6 +57,7 @@
 #include <impl/dgb/coin/won_block_dispatch.hpp>
 #include <impl/dgb/coin/stratum_won_block.hpp>     // send_stratum_won_block — P2P relay and submitblock at once
 #include <impl/dgb/coin/reconstruct_closure.hpp>  // make_reconstruct_closure_from_template (#280)
+#include <impl/dgb/coin/parent_rules.hpp>          // the found-block hook behind the network's rules
 #include <impl/dgb/coin/template_capture.hpp>      // TemplateCapture per-job retain (#300/#271)
 #include <impl/dgb/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#299)
 #include <impl/dgb/coin/won_block_finalize.hpp>   // finalize_won_block_pow -- forced-won PoW grind JOINT (#82 gate)
@@ -1169,6 +1170,19 @@ int run_node(const core::CoinParams& params, bool testnet,
             bcast_telem->p2p_dispatches.fetch_add(1, std::memory_order_relaxed);
             dgb_on_block_found(share_hash);
         };
+    // Mainnet: only a share whose header the network can accept after its
+    // parent (parent_rules.hpp; the V4 bits are ported for mainnet). The header
+    // ingest below publishes the rules.
+    auto parent_rules = std::make_shared<dgb::coin::ParentRules>();
+    if (dgb_net == c2pool::dgb::DgbNetwork::MAINNET)
+        p2p_node.tracker().m_on_block_found = dgb::coin::check_found_block(
+            std::move(p2p_node.tracker().m_on_block_found), parent_rules,
+            [&reconstruct_tracker](const uint256& h) -> std::optional<dgb::coin::SmallBlockHeaderType> {
+                std::optional<dgb::coin::SmallBlockHeaderType> header;
+                if (reconstruct_tracker.chain.contains(h))
+                    reconstruct_tracker.chain.get_share(h).invoke([&](auto* obj) { header = obj->m_min_header; });
+                return header;
+            });
 
     // ── #82 dual-path won-block CLOSER: miner-facing Stratum standup ───────
     //
@@ -1238,7 +1252,10 @@ int run_node(const core::CoinParams& params, bool testnet,
         *last_header_request = now;
         coin_p2p->send_getheaders(70019, c2pool::dgb::getheaders_locator(header_chain, dgb_genesis, header_fork.get()), uint256::ZERO);
     };
-    header_opts.on_tip = [header_tip_pub](uint32_t h) { header_tip_pub->store(h); };
+    header_opts.on_tip = [header_tip_pub, parent_rules, header_fork, &header_chain](uint32_t h) {
+        header_tip_pub->store(h);
+        parent_rules->publish(header_chain, *header_fork);
+    };
     // A coin peer misbehaving on headers (header_ingest.hpp: DigiByte Core's
     // Misbehaving, 100 to disconnect): the standalone header source drops it
     // and dials the next (set below, posted: not inside the peer's own
@@ -2065,7 +2082,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc, &template_capture](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -2086,7 +2103,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, in,
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, in,
                                 hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
@@ -2102,6 +2119,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // Our own block: the found-block hook always dispatches it
+                    // (parent_rules.hpp).
+                    if (!share_hash.IsNull() && in.won_block)
+                        parent_rules->note_own(share_hash);
                     // A share that is a block: its body (the job's
                     // transactions) for the won-block rebuild, whose header
                     // hash is the share's only with these. Recorded before
