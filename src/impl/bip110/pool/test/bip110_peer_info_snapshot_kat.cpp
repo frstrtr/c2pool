@@ -178,6 +178,7 @@ nlohmann::json find_entry(const nlohmann::json& arr, const std::string& address)
 int run_bip110_remembered_txs_cap_checks();
 // The #925 (b) listen-port guard KAT (bip110_listen_port_guard_kat.cpp) too.
 int run_bip110_listen_port_guard_checks();
+int run_bip110_one_link_per_peer_checks();   // bip110_one_link_per_peer_kat.cpp
 
 int main()
 {
@@ -278,6 +279,7 @@ int main()
 
     g_fail += run_bip110_remembered_txs_cap_checks();
     g_fail += run_bip110_listen_port_guard_checks();
+    g_fail += run_bip110_one_link_per_peer_checks();
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
                                  "sharechain peers; empty only when genuinely none.\n");

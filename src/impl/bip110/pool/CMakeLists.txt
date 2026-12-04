@@ -536,11 +536,13 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_peer_info_snapshot_kat.cpp
     test/bip110_remembered_txs_cap_kat.cpp
     test/bip110_listen_port_guard_kat.cpp
+    test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
-target_compile_definitions(bip110_peer_info_snapshot_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_compile_definitions(bip110_peer_info_snapshot_kat PRIVATE __C2POOL_COIN_BIP110__=1
+    BIP110_POOL_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/node.cpp")
 target_link_libraries(bip110_peer_info_snapshot_kat
     bip110_coin
     c2pool_payout

@@ -106,6 +106,16 @@ std::function<uint256()> Bip110WorkSource::get_best_share_hash_fn() const
 Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
 {
     NextWork w;
+    // No work while the header chain is syncing: a job built now would sit
+    // on a stale tip.
+    if (header_sync_gate_) {
+        const bool gated = !header_sync_gate_();
+        if (header_sync_gated_.exchange(gated) != gated)
+            LOG_INFO << "[EMB-BIP110] work " << (gated ? "held: the header chain is syncing"
+                                                       : "resumed: the header chain is synced")
+                     << " (height=" << chain_.height() << ")";
+        if (gated) return w;
+    }
     auto tip = chain_.tip();
     if (!tip) return w;
     const auto& params = chain_.params();
@@ -117,7 +127,7 @@ Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
         return chain_.get_header_by_height(h);
     };
     uint32_t nb = bip110::coin::get_next_work_required(
-        get_anc, tip->height, tip->header.m_bits, tip->header.m_timestamp, w.curtime, params);
+        get_anc, tip->height, tip->header.m_bits, bip110::coin::block_time(tip->header), w.curtime, params);
     if (nb == 0) nb = (tip->header.m_bits != 0) ? tip->header.m_bits : params.pow_limit.GetCompact();
     w.nbits = nb;
 

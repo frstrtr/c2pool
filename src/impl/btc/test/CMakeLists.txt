@@ -53,6 +53,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         rpc_send_deadline_test.cpp
         seed_bootstrapper_test.cpp
         self_connection_ban_test.cpp
+        one_link_per_peer_test.cpp
         serve_from_storage_test.cpp
         share_remove_owns_data_test.cpp
         share_test.cpp
@@ -73,6 +74,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         check_transaction_test.cpp
         template_sigops_test.cpp
         coinbase_budget_test.cpp
+        v35_address_test.cpp
         version_follow_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
@@ -86,6 +88,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(btc_share_test PRIVATE
+        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the
     # --import-found-blocks argv pass and the import over a real in-memory

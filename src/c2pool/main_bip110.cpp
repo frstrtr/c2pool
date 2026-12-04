@@ -127,7 +127,8 @@ void print_banner(const char* argv0)
         "  --run                embedded daemonless SPV header-follower\n"
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
-        "  --fork-checkpoint    seed the Knots 961640 checkpoint for a fast proof\n"
+        "  --fork-checkpoint    root the chain at 961632 (with its header) and require the\n"
+        "                       Knots 961640 checkpoint, for a fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
         "                       \"/\", JSON /node_info for health probes)\n"
         "  --analytics-id ID    Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
@@ -264,16 +265,16 @@ int run_embedded(bool coin_p2p_discover,
 
     auto chain_params = bip110::coin::BTCChainParams::mainnet();
     if (fork_checkpoint) {
-        // Seed the Knots consensus checkpoint at the first BLAKE2b block so the
-        // node follows the fork from 961640 without a full genesis IBD. All
-        // pre-fork (SHA256d) history is implicitly trusted; the fork gate then
-        // requires every subsequent header to be v2 BLAKE2b.
-        bip110::coin::BTCChainParams::Checkpoint cp;
-        cp.height = bip110::BLAKE2B_HEIGHT;  // 961640
-        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-        chain_params.fast_start_checkpoint = cp;
-        LOG_INFO << "[EMB-BIP110] fork checkpoint seeded: height=" << cp.height
-                 << " hash=" << cp.hash.GetHex();
+        // Follow the fork without a full genesis IBD (BTCChainParams::
+        // use_fork_checkpoint): rooted at 961632 with its header, the Knots
+        // checkpoint 961640 required; a store kept under another root is
+        // cleared once and syncs again.
+        bip110::coin::BTCChainParams::use_fork_checkpoint(chain_params);
+        const auto& cp = *chain_params.fast_start_checkpoint;
+        LOG_INFO << "[EMB-BIP110] fork checkpoint: root height=" << cp.height
+                 << " hash=" << cp.hash.GetHex() << " (with its header); required "
+                 << chain_params.checkpoints.front().first << "="
+                 << chain_params.checkpoints.front().second.GetHex();
     }
 
     const std::string db_path = std::string(getenv("HOME") ? getenv("HOME") : ".")
@@ -1037,7 +1038,15 @@ int run_embedded(bool coin_p2p_discover,
         return bip110::coin::block_hash(hdr);
     };
 
-    auto hdr_caught_up = std::make_shared<bool>(false);
+    // Header sync caught up: the last headers batch was short (the peer had
+    // no more). Read by the work gate from the stratum side, so atomic.
+    auto hdr_caught_up = std::make_shared<std::atomic<bool>>(false);
+    // No work until the header chain is synced: caught up, and its tip at or
+    // above the UTXO view's height (after the header store was cleared the
+    // headers resync from the root, and a job on that stale tip is not work).
+    work_source->set_header_sync_gate([hdr_caught_up, &utxo_follower]() {
+        return hdr_caught_up->load() && (!utxo_follower || utxo_follower->headers_reached_view());
+    });
 
     // ── M3 UTXO maintenance: connect every full block into the own-UTXO view ──
     // The p2p_node auto-requests every inv'd block via getdata(MSG_WITNESS_BLOCK),
@@ -1164,6 +1173,15 @@ int run_embedded(bool coin_p2p_discover,
             if (coin_pool)
                 coin_pool->fetch_bodies(ids);
         };
+        // The best height the pooled peers reported (their version height):
+        // the below-the-view deadline counts only while it is below the view.
+        fh.peer_best_height = [&coin_pool]() -> uint32_t {
+            uint32_t best = 0;
+            if (coin_pool)
+                for (const auto& r : coin_pool->rows())
+                    best = std::max(best, r.start_height);
+            return best;
+        };
         utxo_follower = std::make_shared<bip110::coin::UtxoFollower>(std::move(fh));
     }
     auto utxo_connect_block = [utxo_follower](const bip110::coin::BlockType& block) {
@@ -1275,7 +1293,11 @@ int run_embedded(bool coin_p2p_discover,
                      << " v2=" << (lh.is_v2() ? 1 : 0)
                      << " committed_height=" << lh.m_height;
             if (headers.size() >= 2000) {
-                *hdr_caught_up = false;
+                // More follow only if this batch extended the chain to its
+                // last header (a full batch that added nothing does not hold
+                // work again: the work gate reads this flag).
+                if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash)))
+                    *hdr_caught_up = false;
                 coin_node.send_getheaders(70016, {last_hash}, uint256::ZERO);
             } else {
                 *hdr_caught_up = true;
@@ -1532,7 +1554,7 @@ int run_embedded(bool coin_p2p_discover,
             auto tip = header_chain.tip();
             return tip ? tip->block_hash : uint256();
         };
-        ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };
+        ph.caught_up = [hdr_caught_up]() { return hdr_caught_up->load(); };
         ph.on_empty_headers = [hdr_caught_up]() {
             if (!*hdr_caught_up)
                 LOG_INFO << "[EMB-BIP110] Header sync caught up (a fork peer has no headers"

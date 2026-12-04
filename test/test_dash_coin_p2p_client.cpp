@@ -58,6 +58,7 @@
 #include <boost/asio.hpp>
 
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -969,6 +970,73 @@ TEST(DashCoinP2PHeadOfLine, untagged_front_keeps_roundrobin_and_no_hol_machinery
     // It WAS re-requested (round-robin rotation), proving the difference is the
     // targeting policy — not whether a re-request occurs at all.
     EXPECT_GE(rig.client.body_rerequests_total(), 1u);
+}
+
+// ── Locked-tx lane: the tx of a verified lock we hold without it ────────────
+//
+// The maintainer hands the client a txid (request_locked_tx) when a verified
+// lock's tx is neither pooled nor in a block on record. The pool tick sends
+// ONE getdata(MSG_TX) to the peer that delivered the lock, retries another
+// peer after the retry interval, and only while the tx pull is armed.
+
+inline std::vector<std::pair<uint32_t, uint256>> getdata_items(const RawMessage& m)
+{
+    PackStream ps = m.m_data;
+    auto sp = ps.get_span();
+    const auto* p = reinterpret_cast<const unsigned char*>(sp.data());
+    std::vector<std::pair<uint32_t, uint256>> out;
+    if (sp.size() < 1) return out;
+    const size_t n = p[0];   // small counts only (CompactSize < 0xfd)
+    for (size_t i = 0; i < n && 1 + (i + 1) * 36 <= sp.size(); ++i) {
+        const unsigned char* q = p + 1 + i * 36;
+        const uint32_t type = q[0] | (q[1] << 8) | (q[2] << 16) | (static_cast<uint32_t>(q[3]) << 24);
+        uint256 h;
+        std::memcpy(h.data(), q + 4, 32);
+        out.emplace_back(type, h);
+    }
+    return out;
+}
+
+TEST(DashCoinP2PIngest, locked_tx_is_asked_of_the_delivering_peer_then_another)
+{
+    ClientRig rig;
+    rig.use_fake_clock();
+    std::vector<std::pair<std::string, uint256>> asked;   // (peer, txid) of getdata(MSG_TX)
+    rig.client.set_write_tap_for_test([&](const std::string& k, const RawMessage& m) {
+        if (m.m_command != "getdata") return;
+        for (const auto& [type, h] : getdata_items(m))
+            if (type == 1) asked.emplace_back(k, h);
+    });
+    hol_add_handshaked_peer(rig, "10.0.0.1", 9999, 1, 3000000);
+    hol_add_handshaked_peer(rig, "10.0.0.2", 9999, 1, 3000000);
+    const std::string A = "10.0.0.1:9999", B = "10.0.0.2:9999";
+    const uint256 t = uint256(0x7A7Aull);
+
+    EXPECT_FALSE(rig.client.request_locked_tx(t, B)) << "tx pull off: nothing is queued";
+    rig.client.set_tx_pull(true);
+    EXPECT_TRUE(rig.client.request_locked_tx(t, B));
+    EXPECT_FALSE(rig.client.request_locked_tx(t, A)) << "already wanted";
+
+    rig.client.tick_for_test();
+    ASSERT_EQ(asked.size(), 1u);
+    EXPECT_EQ(asked[0].first, B) << "the peer that delivered the lock first";
+    EXPECT_EQ(asked[0].second, t);
+    rig.fake_now += 10;
+    rig.client.tick_for_test();
+    EXPECT_EQ(asked.size(), 1u) << "one ask at a time";
+    rig.fake_now += 20;
+    rig.client.tick_for_test();
+    ASSERT_EQ(asked.size(), 2u);
+    EXPECT_EQ(asked[1].first, A) << "the retry goes to a peer not asked yet";
+    EXPECT_EQ(rig.client.locked_tx_getdata_count(), 2u);
+
+    // A queued txid the lock no longer wants (the tx arrived) is dropped.
+    const uint256 t2 = uint256(0x7B7Bull);
+    rig.client.set_locked_tx_wanted_fn([&](const uint256& x) { return x != t2; });
+    EXPECT_TRUE(rig.client.request_locked_tx(t2, A));
+    rig.client.tick_for_test();
+    EXPECT_EQ(asked.size(), 2u);
+    EXPECT_FALSE(rig.client.locked_tx_requester().wanted(t2));
 }
 
 } // namespace
