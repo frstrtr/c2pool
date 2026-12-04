@@ -722,13 +722,14 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// A header may be at most MAX_FUTURE_BLOCK_TIME (2 h) ahead of the clock.
+    /// MAX_FUTURE_BLOCK_TIME: 7200 s (2 h).
     static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
 
-    /// The tip-age part of IsInitialBlockDownload, with tips beyond
-    /// MAX_FUTURE_BLOCK_TIME not synced: synced while
-    /// tip_time <= now + MAX_FUTURE_BLOCK_TIME and
-    /// now - tip_time <= DEFAULT_MAX_TIP_AGE (24 h), the age signed.
+    /// The tip-age part of IsInitialBlockDownload (is_synced has no latch and
+    /// no minimum-chain-work check): synced while now - tip_time <=
+    /// DEFAULT_MAX_TIP_AGE (24 h), the age signed. A tip more than
+    /// MAX_FUTURE_BLOCK_TIME (7200 s) after the local clock is not synced
+    /// (Core refuses such a header against its adjusted time).
     static bool tip_age_synced(int64_t now, uint32_t tip_time)
     {
         const int64_t t = static_cast<int64_t>(tip_time);

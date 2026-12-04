@@ -387,7 +387,8 @@ void v2_header_is_proof_checked_on_blake2b()
 }
 
 // Synced while the tip is at most 24 h older than the clock and at most 2 h
-// (MAX_FUTURE_BLOCK_TIME) ahead of it.
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
 void tip_age_synced_rule()
 {
     const int64_t now = 1700000000;
@@ -409,6 +410,8 @@ void tip_age_synced_rule()
     CHECK(!chain.is_synced(), "[TA] the chain with a tip 25 h old is not synced");
     CHECK(chain.add_header(b.extend(wall + 15)), "[TA] a header 15 s ahead of the clock is admitted");
     CHECK(chain.is_synced(), "[TA] the chain with a tip 15 s ahead of the clock is synced");
+    CHECK(chain.add_header(b.extend(wall + 7185)), "[TA] a header 7185 s ahead of the clock is admitted");
+    CHECK(chain.is_synced(), "[TA] the chain with a tip 7185 s ahead of the clock is synced");
 
     HeaderChain far(p);
     CHECK(far.init(), "[TA] init");

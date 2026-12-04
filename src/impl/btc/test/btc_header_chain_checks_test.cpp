@@ -385,7 +385,8 @@ TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
 
 // ── The tip age ────────────────────────────────────────────────────────────
 // Synced while the tip is at most 24 h older than the clock and at most 2 h
-// (MAX_FUTURE_BLOCK_TIME) ahead of it.
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
 TEST(BtcHeaderChainChecks, TipAgeSyncedRule)
 {
     const int64_t now = 1700000000;
@@ -410,6 +411,8 @@ TEST(BtcHeaderChainChecks, TipAheadOfTheClockIsSynced)
     EXPECT_FALSE(chain.is_synced()) << "a tip 25 h old";
     ASSERT_TRUE(chain.add_header(b.extend(now + 15)));
     EXPECT_TRUE(chain.is_synced()) << "a tip 15 s ahead of the clock";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 7185)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 7185 s ahead of the clock";
 }
 
 TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
