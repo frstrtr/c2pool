@@ -365,7 +365,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp merged_pseudoshare_test.cpp coin_dial_in_flight_test.cpp)
+                   gbt_poller_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp coin_dial_in_flight_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
