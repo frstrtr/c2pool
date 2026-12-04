@@ -1717,8 +1717,9 @@ void NodeImpl::load_persisted_shares()
 
                 // p2pool known_verified: pre-populate verified tracker without re-verification.
                 // Not verified again, so its block flag comes from its PoW hash and header
-                // bits here, with no found-block event (the block was recorded when the
-                // share was first verified; the found-block store survives the restart).
+                // bits here, with no found-block event (a block the tracker relayed was
+                // recorded when the share was first verified; the found-block store
+                // survives the restart).
                 if (meta.is_verified) {
                     if (auto* idx = m_tracker.chain.get_index(share.hash()))
                         share.ACTION({ core::restore_block_flag(*idx, *obj, idx->pow_hash); });

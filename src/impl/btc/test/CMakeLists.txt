@@ -24,6 +24,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
+        found_block_bits_gate_test.cpp
         found_block_ledger_test.cpp
         found_block_verify_test.cpp
         g01_share_format_parity_test.cpp
@@ -90,6 +91,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(btc_share_test PRIVATE
         BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
+    # found_block_bits_gate_test.cpp: its wiring checks read the shipped main_btc.cpp.
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the
     # --import-found-blocks argv pass and the import over a real in-memory
     # btc::coin::HeaderChain (impl/btc/found_block_ledger.hpp), plus a
