@@ -418,7 +418,9 @@ void block_time_values()
 }
 
 // Interval 4, the fork at 1 (every header v2); the window of height 8 is
-// heights 4..7. Times (t0 = 1700000000): 1..7 at t0 + 600 * (h - 1).
+// heights 4..7. Times (t0 = 1700000000): 1..7 at t0 + 600 * (h - 1). nBits
+// 1f01ffff: the target times the longest span (9600 s) stays below 2^256.
+constexpr uint32_t kWindowBits = 0x1f01ffffu;
 struct FlaggedWindow {
     uint8_t flags4, flags7;
     uint32_t offset4, offset7;
@@ -439,7 +441,7 @@ void retarget_reads_block_time(const FlaggedWindow& w)
     for (uint32_t h = 1; h <= 7; ++h) {
         const uint8_t flags = h == 4 ? w.flags4 : h == 7 ? w.flags7 : 0;
         const uint32_t off = h == 4 ? w.offset4 : h == 7 ? w.offset7 : 0;
-        const auto hdr = make_v2_header(prev, t0 + 600 * (h - 1), kStartBits, h, static_cast<uint8_t>(h), flags, off);
+        const auto hdr = make_v2_header(prev, t0 + 600 * (h - 1), kWindowBits, h, static_cast<uint8_t>(h), flags, off);
         ok = chain.add_header(hdr) && ok;
         prev = block_hash(hdr);
     }
@@ -550,9 +552,9 @@ int run_header_chain_checks_kat()
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
     block_time_values();
-    retarget_reads_block_time({0, 4, 0, 4000, 0x20013555u, 0x1f5fffffu,
+    retarget_reads_block_time({0, 4, 0, 4000, 0x1f04d552u, 0x1f017fffu,
                                "[BT] window 4..7, the LAST header flags 4, offset 4000: span 5800 s vs 1800 s"});
-    retarget_reads_block_time({4, 0, 1000, 0, 0x1f2aaaaau, 0x1f5fffffu,
+    retarget_reads_block_time({4, 0, 1000, 0, 0x1f00aaaau, 0x1f017fffu,
                                "[BT] window 4..7, the FIRST header flags 4, offset 1000: span 800 s vs 1800 s"});
     retarget_replay_971712();
     tip_age_reads_block_time();
