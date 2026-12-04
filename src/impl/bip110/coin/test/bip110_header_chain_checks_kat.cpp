@@ -13,7 +13,13 @@
 //   [E] a retarget window that starts below a checkpoint root;
 //   [F] the minimum-difficulty walk reads the header's own branch;
 //   [G] a v2 header's proof of work is its BLAKE2b hash (the fork gate and
-//       the committed height first).
+//       the committed height first);
+//   [H] checkpoint roots carry their headers (genesis, and --fork-checkpoint's
+//       961632 root, with the Knots 961640 checkpoint required);
+//   [I] a root with its header is rule-checked;
+//   [J] a checkpoint height requires its block;
+//   [K] [L] a store under an older rules version is cleared; a placeholder
+//       root takes its pinned header in place.
 // Synthetic v1 (SHA256d) chains on easy-target params (small retarget
 // interval), mined in the test. Rides bip110_explorer_getblock_kat.
 
@@ -389,6 +395,136 @@ void v2_header_is_proof_checked_on_blake2b()
     CHECK(chain.height() == 3, "[G] at the fork height");
 }
 
+void checkpoint_roots_carry_their_headers()
+{
+    bool genesis_ok = true;
+    for (const auto& p : {BTCChainParams::mainnet(), BTCChainParams::testnet(), BTCChainParams::testnet4(),
+                          BTCChainParams::regtest()})
+        genesis_ok &= p.fast_start_checkpoint && p.fast_start_checkpoint->header
+                      && block_hash(*p.fast_start_checkpoint->header) == p.genesis_hash;
+    CHECK(genesis_ok, "[H] every network's genesis root carries its own header");
+
+    auto p = BTCChainParams::mainnet();
+    BTCChainParams::use_fork_checkpoint(p);
+    const auto& cp = *p.fast_start_checkpoint;
+    CHECK(cp.height == 961632 && cp.header && block_hash(*cp.header) == cp.hash,
+          "[H] --fork-checkpoint: the 961632 root's pinned header hashes to its hash");
+    CHECK(cp.header && !cp.header->is_v2() && cp.header->m_bits == 0x1702353du,
+          "[H] ... a pre-fork (SHA256d) retarget block");
+    uint256 knots;
+    knots.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
+    CHECK(p.checkpoints.size() == 1 && p.checkpoints[0].first == 961640 && p.checkpoints[0].second == knots,
+          "[H] ... the Knots checkpoint 961640 is required");
+    CHECK(p.store_rules_version == 1, "[H] ... an older store is cleared once");
+    HeaderChain chain(p);
+    chain.init();
+    CHECK(chain.height() == 961632 && chain.tip()->header.m_bits == 0x1702353du,
+          "[H] ... the chain starts at 961632 with its fields");
+}
+
+void root_with_its_header_is_rule_checked()
+{
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    auto p = easy_params(4);
+    p.fast_start_checkpoint = BTCChainParams::Checkpoint{0, block_hash(root), root};
+    HeaderChain chain(p);
+    chain.init();
+    CHECK(!chain.add_header(make_header(block_hash(root), t0 + 600, kEasyBits)),
+          "[I] the header on a root with its header repeats the root's nBits");
+    Branch b{{entry_of(root, 0)}, &p};
+    bool ok = true;
+    for (uint32_t h = 1; h <= 3; ++h) ok &= chain.add_header(b.extend(t0 + 300 * h));
+    const uint32_t t4 = t0 + 1200;
+    const uint32_t want = b.next_bits(t4);
+    CHECK(ok && want != kStartBits, "[I] heights 1..3, then a retarget at 4");
+    CHECK(!chain.add_header(make_header(b.entries.back().block_hash, t4, kStartBits, true, 9)),
+          "[I] the retarget at 4 reads the root's time");
+    CHECK(chain.add_header(b.extend(t4)), "[I] ... with the right nBits it is admitted");
+}
+
+void pinned_header_must_hash_to_its_checkpoint()
+{
+    // A checkpoint header that does not hash to the pinned hash is not
+    // adopted: the root is a placeholder (its readers accepted, as before).
+    const uint32_t t0 = 1700000000;
+    auto p = easy_params(4);
+    p.fast_start_checkpoint->header = make_header(uint256(), t0, kStartBits);   // pinned hash: root_hash()
+    HeaderChain chain(p);
+    chain.init();
+    CHECK(chain.tip() && chain.tip()->block_hash == root_hash() && chain.tip()->header.m_bits == 0,
+          "[I] a pinned header that does not hash to the checkpoint is not adopted");
+    CHECK(chain.add_header(make_header(root_hash(), t0, kEasyBits)), "[I] ... the root stays a placeholder");
+}
+
+void checkpoint_height_requires_its_block()
+{
+    const uint32_t t0 = 1700000000;
+    auto p = easy_params(2016);
+    HeaderChain probe(p);
+    probe.init();
+    Branch b = start_branch(probe, p, t0);
+    const auto two = b.extend(t0 + 600, 1);
+    p.checkpoints = {{2u, block_hash(two)}};
+    HeaderChain chain(p);
+    chain.init();
+    chain.add_header(b.entries[0].header);
+    CHECK(!chain.add_header(make_header(b.entries[0].block_hash, t0 + 600, kEasyBits, true, 2)),
+          "[J] another block at a checkpoint height is refused");
+    CHECK(chain.add_header(two), "[J] the checkpoint's block is admitted");
+}
+
+void store_rules_and_root_upgrade()
+{
+    auto p = easy_params(2016);
+    const auto dir = (std::filesystem::temp_directory_path() /
+                      ("bip110_rules_store_" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(p, dir);
+        chain.init();
+        Branch b = start_branch(chain, p, 1700000000);
+        chain.add_header(b.extend(1700000600));
+    }
+    p.store_rules_version = 1;
+    {
+        HeaderChain chain(p, dir);
+        chain.init();
+        CHECK(chain.height() == 0, "[K] a store without the rules version is cleared");
+        start_branch(chain, p, 1700000000);
+    }
+    {
+        HeaderChain chain(p, dir);
+        chain.init();
+        CHECK(chain.height() == 1, "[K] a store with it keeps its headers");
+    }
+    std::filesystem::remove_all(dir);
+
+    // A store seeded at a placeholder root takes the root's header when it is pinned.
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    auto with_header = easy_params(2016);
+    with_header.fast_start_checkpoint = BTCChainParams::Checkpoint{0, block_hash(root), root};
+    auto placeholder = with_header;
+    placeholder.fast_start_checkpoint->header.reset();
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(placeholder, dir);
+        chain.init();
+        CHECK(chain.add_header(make_header(block_hash(root), t0 + 600, kEasyBits, true, 1)),
+              "[L] on a placeholder root its readers are accepted");
+    }
+    {
+        HeaderChain chain(with_header, dir);
+        chain.init();
+        CHECK(!chain.add_header(make_header(block_hash(root), t0 + 600, kEasyBits, true, 2)),
+              "[L] with the header pinned, the stored root has its nBits");
+        CHECK(chain.add_header(make_header(block_hash(root), t0 + 600, kStartBits, true, 3)),
+              "[L] ... and a header repeating them is admitted");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // ── block time ────────────────────────────────────────────────────────────
 // The block time of a v2 header whose flags set UseTimeOffset (4) is nTime on
 // the wire plus m_time_offset, modulo 2^32 (Knots primitives/block.h:124);
@@ -593,6 +729,11 @@ int run_header_chain_checks_kat()
     retarget_window_below_a_checkpoint_root();
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
+    checkpoint_roots_carry_their_headers();
+    root_with_its_header_is_rule_checked();
+    pinned_header_must_hash_to_its_checkpoint();
+    checkpoint_height_requires_its_block();
+    store_rules_and_root_upgrade();
     block_time_values();
     retarget_reads_block_time({0, 4, 0, 4000, 0x1f04d552u, 0x1f017fffu,
                                "[BT] window 4..7, the LAST header flags 4, offset 4000: span 5800 s vs 1800 s"});
