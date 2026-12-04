@@ -35,6 +35,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         idle_progress_gate_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
+        listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
         merged_backend_test.cpp
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
