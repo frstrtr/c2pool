@@ -186,6 +186,14 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // Derived directly from a smoothed hashrate, so it cannot oscillate. DASH-only;
     // other coins keep the legacy ratio path (use_hashrate_vardiff=false).
     config_.use_hashrate_vardiff = true;
+    // A session whose miner names no difficulty starts at 1, not at the
+    // 0.0005 floor: firmware that reads mining.set_difficulty as an integer
+    // reads 0.0005 as 0, never submits a share, and vardiff, which moves only
+    // on shares, never raises it. 1 is on the hashrate vardiff's power-of-two
+    // grid, and the bounds stay [min_difficulty, max_difficulty], so a slow
+    // rig still goes below 1 after its shares. --stratum-start-difficulty
+    // overrides it (set_start_difficulty).
+    config_.start_difficulty = 1.0;
     // ── Zombie-session leak fix (production): OPT DASH IN to the live-session
     // hygiene knobs (default-off in StratumConfig so other coins are unchanged).
     // A NAT-dropped rig's TCP session is never FIN/RST'd, so socket_.is_open()
@@ -218,6 +226,7 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     LOG_INFO << "[DASH-STRATUM] DASHWorkSource constructed"
              << " (min_diff=" << config_.min_difficulty
              << " max_diff=" << config_.max_difficulty
+             << " start_diff=" << config_.start_difficulty
              << " target_time=" << config_.target_time
              << "s vardiff=" << (config_.vardiff_enabled ? "on" : "off")
              << " dashd_fallback=" << (dashd_fallback_ ? "wired" : "UNSET")
