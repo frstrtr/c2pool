@@ -25,6 +25,17 @@
 /// (the template guard G4 and the emit gate). Positions are indexed by block,
 /// so a ChainLock or a chain switch touches only the blocks it concerns.
 ///
+/// A lock may be EXCLUSION-ONLY: its outpoint claims stay (owner() answers
+/// for them) but its txid is not locked (is_locked() is false, so it gives no
+/// mining-hold short-circuit). The relay-lane store marks a lock so when its
+/// signing quorum is not held (Mempool::keep_unverifiable_islock); such locks
+/// are ordered by when they were marked, for the sub-cap and the expiry.
+///
+/// An outpoint may be CONTESTED: besides its owner, other locks claim it
+/// (co-claims, in their input sets too). The mark stays until the last lock
+/// claiming the outpoint leaves; when the owner leaves first, a co-claimant
+/// takes the index entry.
+///
 /// Not thread-safe: the Mempool calls it under its own mutex.
 
 #include <core/uint256.hpp>
@@ -114,8 +125,30 @@ public:
         bool    conflict{false};
     };
 
+    /// An exclusion-only lock and when it was marked (seconds).
+    struct ExclusionOnly {
+        uint256 txid;
+        int64_t marked_at{0};
+    };
+
     // ── reads ───────────────────────────────────────────────────────────
     bool has(const uint256& txid) const { return m_locks.count(txid) > 0; }
+    /// The store locks `txid` (Dash Core IsLocked): held and not exclusion-only.
+    bool is_locked(const uint256& txid) const
+    {
+        return m_locks.count(txid) > 0 && m_excl_marked.count(txid) == 0;
+    }
+    bool   exclusion_only(const uint256& txid) const { return m_excl_marked.count(txid) > 0; }
+    size_t exclusion_only_count()              const { return m_excl_marked.size(); }
+    /// Outpoints the exclusion-only locks claim, in all.
+    size_t exclusion_only_outpoints()          const { return m_excl_inputs; }
+    /// The exclusion-only lock marked first (ties by adoption order).
+    std::optional<ExclusionOnly> oldest_exclusion_only() const
+    {
+        if (m_excl_order.empty()) return std::nullopt;
+        const ExclKey& k = *m_excl_order.begin();
+        return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
+    }
     const Lock* find(const uint256& txid) const
     {
         const auto it = m_locks.find(txid);
@@ -125,6 +158,19 @@ public:
     {
         const auto it = m_by_outpoint.find(op);
         return it == m_by_outpoint.end() ? nullptr : &it->second;
+    }
+    bool   contested(const Outpoint& op) const { return m_contested.count(op) > 0; }
+    size_t contested_count()             const { return m_contested.size(); }
+    /// The locks claiming `op`: its owner, then its co-claimants.
+    std::vector<uint256> claimants(const Outpoint& op) const
+    {
+        std::vector<uint256> out;
+        const auto it = m_by_outpoint.find(op);
+        if (it == m_by_outpoint.end()) return out;
+        out.push_back(it->second);
+        if (const auto cit = m_contested.find(op); cit != m_contested.end())
+            out.insert(out.end(), cit->second.begin(), cit->second.end());
+        return out;
     }
     bool   empty()                     const { return m_locks.empty(); }
     size_t lock_count()                const { return m_locks.size(); }
@@ -150,6 +196,8 @@ public:
     /// Point `op` at the held lock `txid`. A lock `op` pointed at before loses
     /// it from its input set. Returns that previous lock (nullopt: none, or
     /// `txid` itself).
+    /// On a contested `op`, `txid` becomes the owner and every other claim
+    /// stays (nullopt).
     std::optional<uint256> claim(const uint256& txid, const Outpoint& op)
     {
         auto lit = m_locks.find(txid);
@@ -158,20 +206,44 @@ public:
         auto [it, inserted] = m_by_outpoint.try_emplace(op, txid);
         if (!inserted) {
             if (it->second == txid) return std::nullopt;
-            prev = it->second;
-            drop_input(*prev, op);
+            if (const auto cit = m_contested.find(op); cit != m_contested.end()) {
+                cit->second.erase(txid);
+                cit->second.insert(it->second);
+            } else {
+                prev = it->second;
+                drop_input(*prev, op);
+            }
             it->second = txid;
         }
-        if (lit->second.inputs.insert(op).second) m_bytes += kInputBytes;
+        add_input(txid, lit->second, op);
         return prev;
     }
 
-    /// Drop `op`'s index entry when it points at `txid`.
+    /// Lock `txid` claims `op` beside its owner (another lock): `op` is
+    /// contested from now on. False when `txid` is not held or `op` has no
+    /// owner other than `txid`.
+    bool co_claim(const uint256& txid, const Outpoint& op)
+    {
+        auto lit = m_locks.find(txid);
+        const auto it = m_by_outpoint.find(op);
+        if (lit == m_locks.end() || it == m_by_outpoint.end() || it->second == txid) return false;
+        m_contested[op].insert(txid);
+        add_input(txid, lit->second, op);
+        return true;
+    }
+
+    /// Drop `op`'s contested mark once no co-claimant is left (a verified
+    /// lock took the outpoint over).
+    void settle(const Outpoint& op)
+    {
+        const auto cit = m_contested.find(op);
+        if (cit != m_contested.end() && cit->second.empty()) m_contested.erase(cit);
+    }
+
+    /// Drop `txid`'s claim on `op` (owner or co-claim).
     bool release(const Outpoint& op, const uint256& txid)
     {
-        const auto it = m_by_outpoint.find(op);
-        if (it == m_by_outpoint.end() || it->second != txid) return false;
-        m_by_outpoint.erase(it);
+        if (!unclaim(op, txid)) return false;
         drop_input(txid, op);
         return true;
     }
@@ -185,15 +257,36 @@ public:
         Lock& l = it->second;
         for (const auto& op : l.inputs) {
             ++m_input_steps;
-            const auto oit = m_by_outpoint.find(op);
-            if (oit != m_by_outpoint.end() && oit->second == txid) m_by_outpoint.erase(oit);
+            unclaim(op, txid);
         }
         m_bytes -= std::min(m_bytes, kLockBytes + l.inputs.size() * kInputBytes);
         if (l.mined) unindex_block(*l.mined, txid);
         if (l.conflict && (!l.mined || *l.conflict != *l.mined)) unindex_block(*l.conflict, txid);
+        unmark_exclusion_only(txid, l);
         unorder(txid, l);
         m_locks.erase(it);
         return true;
+    }
+
+    /// Make the held lock `txid` exclusion-only, marked at `at` (seconds): its
+    /// claims stay, is_locked() turns false. Returns true when newly marked (a
+    /// lock marked already keeps its first mark).
+    bool set_exclusion_only(const uint256& txid, int64_t at)
+    {
+        const auto lit = m_locks.find(txid);
+        if (lit == m_locks.end()) return false;
+        if (!m_excl_marked.emplace(txid, at).second) return false;
+        m_excl_order.emplace(at, lit->second.seq, txid);
+        m_excl_inputs += lit->second.inputs.size();
+        return true;
+    }
+
+    /// Lock `txid` again (a verified copy of an exclusion-only lock).
+    bool clear_exclusion_only(const uint256& txid)
+    {
+        const auto lit = m_locks.find(txid);
+        if (lit == m_locks.end()) return false;
+        return unmark_exclusion_only(txid, lit->second);
     }
 
     /// The lock a byte or count bound evicts first: among the locks awaiting a
@@ -274,7 +367,8 @@ public:
         std::set<uint256> seen;
         for (auto it = m_by_outpoint.lower_bound(Outpoint{parent, 0});
              it != m_by_outpoint.end() && it->first.first == parent; ++it)
-            if (seen.insert(it->second).second) out.push_back(it->second);
+            for (const auto& c : claimants(it->first))
+                if (seen.insert(c).second) out.push_back(c);
         return out;
     }
 
@@ -285,11 +379,16 @@ public:
         m_by_block.clear();
         m_awaiting.clear();
         m_unconfirmed.clear();
+        m_excl_marked.clear();
+        m_excl_order.clear();
+        m_excl_inputs = 0;
+        m_contested.clear();
         m_bytes = 0;
     }
 
 private:
     using AwaitKey = std::tuple<uint32_t, uint64_t, uint256>;   // (position height, seq, txid)
+    using ExclKey  = std::tuple<int64_t, uint64_t, uint256>;    // (marked at, seq, txid)
 
     /// Remove `op` from lock `txid`'s input set: O(log n).
     void drop_input(const uint256& txid, const Outpoint& op)
@@ -297,7 +396,48 @@ private:
         auto lit = m_locks.find(txid);
         if (lit == m_locks.end()) return;
         ++m_input_steps;
-        if (lit->second.inputs.erase(op) > 0) m_bytes -= std::min(m_bytes, kInputBytes);
+        if (lit->second.inputs.erase(op) > 0) {
+            m_bytes -= std::min(m_bytes, kInputBytes);
+            if (m_excl_marked.count(txid) && m_excl_inputs > 0) --m_excl_inputs;
+        }
+    }
+
+    void add_input(const uint256& txid, Lock& l, const Outpoint& op)
+    {
+        if (!l.inputs.insert(op).second) return;
+        m_bytes += kInputBytes;
+        if (m_excl_marked.count(txid)) ++m_excl_inputs;
+    }
+
+    /// Remove `txid`'s claim on `op` from the indexes (not its input set). An
+    /// owner leaving hands the entry to a co-claimant; the contested mark goes
+    /// with the last claim.
+    bool unclaim(const Outpoint& op, const uint256& txid)
+    {
+        const auto it = m_by_outpoint.find(op);
+        if (it == m_by_outpoint.end()) return false;
+        const auto cit = m_contested.find(op);
+        if (it->second != txid) {
+            return cit != m_contested.end() && cit->second.erase(txid) > 0;
+        }
+        if (cit != m_contested.end() && !cit->second.empty()) {
+            it->second = *cit->second.begin();
+            cit->second.erase(cit->second.begin());
+            return true;
+        }
+        m_by_outpoint.erase(it);
+        if (cit != m_contested.end()) m_contested.erase(cit);
+        return true;
+    }
+
+    bool unmark_exclusion_only(const uint256& txid, const Lock& l)
+    {
+        const auto it = m_excl_marked.find(txid);
+        if (it == m_excl_marked.end()) return false;
+        m_excl_order.erase(ExclKey{it->second, l.seq, txid});
+        m_excl_inputs -= std::min(m_excl_inputs, l.inputs.size());
+        m_excl_marked.erase(it);
+        return true;
     }
 
     void set_pos(const uint256& txid, const ChainPos& at, bool mined)
@@ -341,9 +481,27 @@ private:
     std::map<BlockKey, std::set<uint256>>   m_by_block;
     std::set<AwaitKey>                      m_awaiting;      // has a position
     std::set<std::pair<uint64_t, uint256>>  m_unconfirmed;   // (seq, txid): no position
+    std::map<uint256, int64_t>              m_excl_marked;   // exclusion-only locks: txid -> marked at
+    std::set<ExclKey>                       m_excl_order;    // the same, oldest mark first
+    size_t                                  m_excl_inputs{0};
+    std::map<Outpoint, std::set<uint256>>   m_contested;     // contested outpoint -> co-claimants
     uint64_t                                m_next_seq{0};
     uint64_t                                m_input_steps{0};
     size_t                                  m_bytes{0};
 };
+
+/// The G4 template guard for one input: whether a tx `txid` spending `op`
+/// stays out of templates. A VERIFIED lock on `op` decides alone: its tx
+/// stays eligible and every other spender is refused, whatever the
+/// unverified claims on `op` are. Otherwise a contested outpoint refuses every
+/// spender, and an unverified owner refuses the other txids.
+inline bool islock_g4_refuses(const IslockStore& verified, const IslockStore& relay,
+                              const IslockStore::Outpoint& op, const uint256& txid)
+{
+    if (const uint256* v = verified.owner(op)) return *v != txid;
+    if (relay.contested(op)) return true;
+    const uint256* r = relay.owner(op);
+    return r != nullptr && *r != txid;
+}
 
 } // namespace dash::coin
