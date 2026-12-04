@@ -47,8 +47,11 @@
 #include <impl/ltc/coin/script_flags.hpp>
 #include <impl/ltc/coin/template_builder.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -165,13 +168,29 @@ struct Rig {
     }
 };
 
+/// How long a check waits at the gate, and a test for a check to enter it.
+constexpr std::chrono::seconds GATE_DEADLINE{30};
+
 /// A script check that waits at a gate: each call enters, then returns only
-/// once the test opened the gate for it (calls in order).
+/// once the test opened the gate for it (calls in order). Every wait has a
+/// deadline, so a test whose count of checks is off fails by name instead of
+/// hanging:
+///   - wait_entered fails the test at GATE_DEADLINE and opens the gate;
+///   - a check that waits out GATE_DEADLINE opens the gate for all, and the
+///     Gate fails the test when it goes (after the pool, so the worker is
+///     joined by then).
 struct Gate {
     std::mutex mu;
     std::condition_variable cv;
     int entered = 0;
     int opened = 0;
+    bool timed_out = false;   // a check waited out GATE_DEADLINE
+    ~Gate()
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_FALSE(timed_out) << "a script check waited " << GATE_DEADLINE.count()
+                                << " s at the gate: the test opened it for fewer checks than ran";
+    }
     Mempool::ScriptVerifyFn fn()
     {
         return [this](std::span<const uint8_t> b, const std::vector<core::coin::SpentOutput>& s, uint32_t f) {
@@ -180,7 +199,11 @@ struct Gate {
                 std::unique_lock<std::mutex> lock(mu);
                 me = ++entered;
                 cv.notify_all();
-                cv.wait(lock, [&] { return opened >= me; });
+                if (!cv.wait_for(lock, GATE_DEADLINE, [&] { return opened >= me; })) {
+                    timed_out = true;
+                    opened = std::numeric_limits<int>::max();
+                    cv.notify_all();
+                }
             }
             return core::coin::verify_tx_scripts(b, s, f);
         };
@@ -188,14 +211,28 @@ struct Gate {
     void wait_entered(int n)
     {
         std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] { return entered >= n; });
+        if (!cv.wait_for(lock, GATE_DEADLINE, [&] { return entered >= n; })) {
+            ADD_FAILURE() << "check " << n << " did not reach the gate within " << GATE_DEADLINE.count()
+                          << " s (" << entered << " did)";
+            opened = std::numeric_limits<int>::max();
+            cv.notify_all();
+        }
     }
     void open(int n)
     {
         std::lock_guard<std::mutex> lock(mu);
-        opened = n;
+        opened = std::max(opened, n);
         cv.notify_all();
     }
+    void open_all() { open(std::numeric_limits<int>::max()); }
+};
+
+/// Declared after the pool, so it goes first: the gate opens for every check
+/// before the pool's destructor joins its worker, also when an ASSERT returns
+/// from the test early.
+struct OpenGateAtExit {
+    Gate& gate;
+    ~OpenGateAtExit() { gate.open_all(); }
 };
 
 } // namespace
@@ -560,6 +597,7 @@ TEST(MempoolScriptVerify, AResultForAnEntryNoLongerThereIsNotApplied)
 {
     Gate gate;
     Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
     const auto a = r.spend_of(Kind::p2pkh, 1, 0xa0);
     ASSERT_FALSE(r.pool.admit(a, &r.view, "peer-a"));
     gate.wait_entered(1);                       // checking the first entry
@@ -597,6 +635,7 @@ TEST(MempoolScriptVerify, APoolDestroyedWithChecksPendingAppliesNone)
     std::vector<std::string> dropped;
     core::coin::UTXOViewCache view(nullptr);
     auto pool = std::make_unique<Mempool>(core::coin::LTC_LIMITS);
+    OpenGateAtExit open_at_exit{gate};
     pool->set_utxo(&view);
     pool->set_tip_height(LTC_TIP);
     pool->set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); }, gate.fn());
@@ -639,6 +678,7 @@ TEST(MempoolScriptVerify, TheCheckQueueIsBounded)
 {
     Gate gate;
     Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
     auto op_true_spend = [&](uint16_t n) {
         const uint256 f = coin_txid(static_cast<uint8_t>(0xc0 + (n >> 8)), static_cast<uint8_t>(n & 0xff));
         core::coin::Coin c;
@@ -859,6 +899,7 @@ TEST(MempoolScriptVerify, TheCheckQueueIsBoundedPerSenderAndInBytes)
 {
     Gate gate;
     Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
     uint8_t tag = 0;
     auto op_true_spend = [&]() {
         const uint256 f = coin_txid(0xe5, ++tag);
@@ -912,6 +953,7 @@ TEST(MempoolScriptVerify, TheLiveLocalDaemonIsBoundedByTheTotalsOnly)
 {
     Gate gate;
     Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
     uint8_t tag = 0;
     auto op_true_spend = [&]() {
         const uint256 f = coin_txid(0xe9, ++tag);
@@ -944,6 +986,7 @@ TEST(MempoolScriptVerify, ACheckQueuedLaterNamesItsSender)
 {
     Gate gate;
     Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
     r.pool.set_script_job_limits(100, 1, 1'000'000);
     const uint256 f = coin_txid(0xeb, 0);
     sf::SpendSpec s;
@@ -1006,6 +1049,7 @@ TEST(MempoolScriptVerify, AnOrphanMeetingTheQueueBoundStaysAnOrphan)
     ASSERT_TRUE(t.cache->set_sync_state(st));
     Gate gate;
     Mempool pool(core::coin::LTC_LIMITS);
+    OpenGateAtExit open_at_exit{gate};
     pool.set_utxo(t.cache.get());
     pool.set_tip_height(LTC_TIP);
     pool.set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); }, gate.fn());
@@ -1045,6 +1089,7 @@ TEST(MempoolScriptVerify, AReParkedOrphanKeepsItsRelayRecord)
     ASSERT_TRUE(t.cache->set_sync_state(st));
     Gate gate;
     Mempool pool(core::coin::LTC_LIMITS);
+    OpenGateAtExit open_at_exit{gate};
     pool.set_utxo(t.cache.get());
     pool.set_tip_height(LTC_TIP);
     pool.set_script_flags([](uint32_t h) { return ltc::coin::ltc_script_flags(h); }, gate.fn());
