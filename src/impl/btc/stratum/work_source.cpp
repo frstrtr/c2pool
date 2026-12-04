@@ -21,6 +21,7 @@
 #include <impl/btc/coin/header_chain.hpp>
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
+#include <impl/btc/v35_address.hpp>             // v35_share_address_for_script (the V35 login refusal)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
 #include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
 #include <core/coin/sigop_cost.hpp>
@@ -31,11 +32,13 @@
 #include <core/pack.hpp>                     // PackStream (frozen merged coinbase serialization)
 
 #include <core/address_utils.hpp>               // address_to_script (for share write path)
+#include <core/donation.hpp>                    // DONATION_SCRIPT (a V35 job's donation)
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/target_utils.hpp>                // chain::target_to_difficulty
 #include <btclibs/util/strencodings.h>          // HexStr, ParseHex
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -610,11 +613,13 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
 
     // Snapshot callbacks under the lock (invoke them unlocked).
     PplnsFn pplns_fn;
+    V35OutputsFn v35_outputs_fn;
     RefHashFn ref_hash_fn;
     std::vector<unsigned char> donation_script;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         pplns_fn        = pplns_fn_;
+        v35_outputs_fn  = v35_outputs_fn_;
         ref_hash_fn     = ref_hash_fn_;
         donation_script = donation_script_;
     }
@@ -668,59 +673,6 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         scriptsig.insert(scriptsig.end(), POOL_TAG.begin(), POOL_TAG.end());
     }
 
-    // ── PPLNS payouts ──
-    std::map<std::vector<unsigned char>, double> payouts;
-    if (pplns_fn) {
-        uint256 block_target;
-        if (block_bits != 0) block_target.SetCompact(block_bits);
-        try {
-            payouts = pplns_fn(prev_share_hash, block_target, coinbasevalue, donation_script);
-        } catch (const std::exception& e) {
-            LOG_WARNING << "[BTC-STRATUM] pplns_fn threw: " << e.what()
-                        << " — falling back to single-output coinbase";
-            payouts.clear();
-        }
-    }
-
-    // Drop any empty-script entries from the PPLNS map BEFORE applying the
-    // finder fee. Empty payout_script means the share's miner had an
-    // unrecognized/unsupported address (e.g. bech32 P2WSH that the stratum
-    // address validator couldn't decode). Their sats would otherwise become
-    // an unspendable 0-script output in the coinbase. Drop them — the value
-    // flows back to the donation residual via the post-PPLNS rebalance below.
-    {
-        size_t dropped_n = 0;
-        uint64_t dropped_value = 0;
-        for (auto it = payouts.begin(); it != payouts.end(); ) {
-            if (it->first.empty()) {
-                dropped_n++;
-                dropped_value += static_cast<uint64_t>(it->second);
-                it = payouts.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        if (dropped_n > 0) {
-            LOG_INFO << "[BTC-STRATUM] PPLNS: dropped " << dropped_n
-                     << " empty-script entries (" << dropped_value
-                     << " sats reabsorbed to donation)";
-            // Reabsorb the dropped value into donation so total payouts == subsidy.
-            if (!donation_script.empty())
-                payouts[donation_script] += static_cast<double>(dropped_value);
-        }
-    }
-
-    // v35 finder fee (verify-exact): 0.5% of the coinbase value is added to the
-    // share-finder's output UNCONDITIONALLY. This mirrors the verify side
-    // (share_check.hpp generate_share_transaction: amounts[finder] += subsidy/200)
-    // and the p2pool reference (data.py generate_transaction). The donation output
-    // is recomputed as the residual (subsidy − sum(payouts)) AFTER this add — the
-    // same way verify derives it — rather than being min-capped against the
-    // donation entry. The old min-cap tied the finder fee to the donation entry
-    // being present and could diverge from verify by up to the cap. Integer floor
-    // division (subsidy//200), no float on the money path; the moved value is an
-    // exact integer satoshi count (<= 2^53, exact in double).
-    //
     // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that
     // receives this share's finder fee (and, via the committed share, its future
     // PPLNS weight). effective_payout_script substitutes the node owner's script
@@ -733,6 +685,78 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     const std::vector<unsigned char> eff_script =
         effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
 
+    // ── V35 author: the exact outputs the verifier rebuilds for the share
+    // (address-string keys, the finder keyed by the string the mint writes).
+    std::optional<V35JobOutputs> v35_out;
+    if (v35_outputs_fn && !eff_script.empty()) {
+        uint256 block_target;
+        if (block_bits != 0) block_target.SetCompact(block_bits);
+        try {
+            v35_out = v35_outputs_fn(prev_share_hash, block_target, coinbasevalue, eff_script);
+        } catch (const std::exception& e) {
+            // A V35 share whose outputs cannot be built gets no job: any other
+            // coinbase is not the one the verifier rebuilds for it.
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = std::string("no V35 payouts: ") + e.what();
+            return held;
+        }
+        if (v35_out)
+            donation_script = v35_out->donation_script;
+    }
+
+    // ── PPLNS payouts ──
+    std::map<std::vector<unsigned char>, double> payouts;
+    if (pplns_fn && !v35_out) {
+        uint256 block_target;
+        if (block_bits != 0) block_target.SetCompact(block_bits);
+        try {
+            payouts = pplns_fn(prev_share_hash, block_target, coinbasevalue, donation_script);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BTC-STRATUM] pplns_fn threw: " << e.what()
+                        << " — falling back to single-output coinbase";
+            payouts.clear();
+        }
+        // The PPLNS map path found the share V35 (its donation script is the
+        // V35 one): the share version changed after the V35 outputs were
+        // asked for. A share minted on this job would not verify: no job.
+        if (v35_outputs_fn && !eff_script.empty()) {
+            std::vector<unsigned char> now_donation;
+            {
+                std::lock_guard<std::mutex> lk(callback_mutex_);
+                now_donation = donation_script_;
+            }
+            if (std::equal(now_donation.begin(), now_donation.end(),
+                           core::donation::DONATION_SCRIPT.begin(), core::donation::DONATION_SCRIPT.end())) {
+                core::stratum::CoinbaseResult held;
+                held.held = true;
+                held.held_reason = "the share version changed while the job was built";
+                return held;
+            }
+        }
+    }
+
+    // No coinbase output ever has an empty script: a PPLNS map with an
+    // empty-script entry gets no job (the verify side refuses such a gentx,
+    // build_payout_outputs_excluding_donation).
+    for (const auto& [script, amount] : payouts)
+        if (script.empty()) {
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "a payout output has an empty script";
+            return held;
+        }
+
+    // v35 finder fee (verify-exact): 0.5% of the coinbase value is added to the
+    // share-finder's output UNCONDITIONALLY. This mirrors the verify side
+    // (share_check.hpp generate_share_transaction: amounts[finder] += subsidy/200)
+    // and the p2pool reference (data.py generate_transaction). The donation output
+    // is recomputed as the residual (subsidy − sum(payouts)) AFTER this add — the
+    // same way verify derives it — rather than being min-capped against the
+    // donation entry. The old min-cap tied the finder fee to the donation entry
+    // being present and could diverge from verify by up to the cap. Integer floor
+    // division (subsidy//200), no float on the money path; the moved value is an
+    // exact integer satoshi count (<= 2^53, exact in double).
     if (!payouts.empty() && coinbasevalue > 0 && !eff_script.empty()) {
         payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
     }
@@ -783,6 +807,10 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         uint64_t paid = 0;
         for (const auto& [script, amount] : outputs) paid += amount;
         donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
+    }
+    if (v35_out) {
+        outputs = std::move(v35_out->payouts);
+        donation_amount = v35_out->donation_amount;
     }
 
     // ── Freeze the segwit inputs to the ref_hash BEFORE computing it ──
@@ -1569,6 +1597,41 @@ void BTCWorkSource::set_pplns_fn(PplnsFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
     pplns_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_v35_outputs_fn(V35OutputsFn fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    v35_outputs_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_author_version_fn(std::function<int64_t()> fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    author_version_fn_ = std::move(fn);
+}
+
+std::string BTCWorkSource::authorize_refusal(const std::string& username) const
+{
+    std::function<int64_t()> author_version_fn;
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        author_version_fn = author_version_fn_;
+    }
+    if (!author_version_fn || username.empty() || author_version_fn() >= 36)
+        return {};
+    // The login's own-coin payout script, as its jobs pay it; other logins
+    // (another chain's address, an invalid one) are decided elsewhere.
+    std::vector<unsigned char> script;
+    if (core::classify_address_for_coin(username, btc::address_acceptance(is_testnet_, is_regtest_), script)
+            != core::AddressCoinMatch::Own
+        || script.empty())
+        return {};
+    if (!btc::v35_share_address_for_script(script, btc::v35_address_net(is_testnet_)).empty())
+        return {};
+    return "this chain mints V35 shares, which carry only a base58 P2PKH or P2SH address or a "
+           "bech32 v0 address (P2WPKH, or P2WSH whose program starts and ends with a byte of "
+           "0x10 or above); this payout address has no such form";
 }
 
 void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)

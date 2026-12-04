@@ -532,6 +532,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # Core v27.2 interpreter vendored in btclibs_script, directly and through
     # core::coin::verify_tx_scripts. Same folding rule.
     #
+    # mempool_script_verify_test.cpp (+ script_spend_fixtures.cpp, spends
+    # signed by libsecp256k1 in a btclibs-only TU): the LTC/DOGE pool's
+    # script checks on its own worker (prevouts from the view or an in-pool
+    # parent, the next block's flags, a template takes a tx only once its
+    # scripts passed), the punish split (P2SH-only re-check), refusals kept
+    # by wtxid until the tip changes, Core's weight and sigop bounds per
+    # chain, results for entries no longer there, a pool destroyed with
+    # checks pending, the bounded queue, the required-and-unset pool, and
+    # main_ltc's wiring of both pools. Same folding rule.
+    #
     # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
     # verify_input_script driven with spends signed here by libsecp256k1
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
@@ -602,6 +612,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp
+        mempool_script_verify_test.cpp
         relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
         merged_coinbase_verification_test.cpp
@@ -629,6 +640,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
+        script_spend_fixtures.cpp
         script_vectors_test.cpp
         script_verify_api_test.cpp
         self_connection_ban_test.cpp

@@ -10,9 +10,10 @@
 //   - each chain's MAX_MONEY at its boundary (Litecoin 84,000,000 COIN,
 //     Dogecoin 10,000,000,000 COIN);
 //   - a zero-value output (an OP_RETURN 0) is admitted;
-//   - the size bound is the size without witness: 1,000,000 bytes is
-//     admitted, 1,000,001 refused (oversize), and a Litecoin segwit tx of
-//     1,000,000 bytes without its witness and more with it is admitted.
+//   - the size bound is the size without witness: 1,000,000 bytes passes
+//     it, 1,000,001 is refused (oversize), and a Litecoin segwit tx of
+//     1,000,000 bytes without its witness and more with it passes it (each
+//     then meets Core's weight bound, tx_size: mempool_script_verify_test).
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
 
@@ -152,8 +153,9 @@ TEST(MempoolCheckTransaction, AZeroValueOutputIsAdmitted)
 }
 
 // The size bound is MAX_TX_BASE_SIZE (1,000,000 bytes) of the tx without its
-// witness: at it a tx is admitted, one byte above it is refused, and a
-// Litecoin segwit tx at it is admitted whatever its witness adds.
+// witness: at it a tx passes CheckTransaction, one byte above it is refused,
+// and a Litecoin segwit tx at it passes whatever its witness adds. A tx that
+// passes then meets Core's weight bound (MAX_STANDARD_TX_WEIGHT): tx_size.
 TEST(MempoolCheckTransaction, TheSizeBoundIsWithoutTheWitness)
 {
     auto sized = [](size_t base, uint8_t tag) {
@@ -170,7 +172,7 @@ TEST(MempoolCheckTransaction, TheSizeBoundIsWithoutTheWitness)
     };
     const auto at = sized(1'000'000, 1);
     ASSERT_EQ(pack(TX_NO_WITNESS(at)).size(), 1'000'000u);
-    EXPECT_EQ(code(at), "admitted");
+    EXPECT_EQ(code(at), "tx_size") << "past CheckTransaction";
     const auto above = sized(1'000'001, 2);
     ASSERT_EQ(pack(TX_NO_WITNESS(above)).size(), 1'000'001u);
     EXPECT_EQ(code(above), "oversize");
@@ -181,5 +183,5 @@ TEST(MempoolCheckTransaction, TheSizeBoundIsWithoutTheWitness)
     ASSERT_TRUE(segwit.HasWitness());
     ASSERT_EQ(pack(TX_NO_WITNESS(segwit)).size(), 1'000'000u);
     ASSERT_GT(pack(TX_WTXID(segwit)).size(), 1'000'000u);
-    EXPECT_EQ(code(segwit), "admitted") << "sized with its witness";
+    EXPECT_EQ(code(segwit), "tx_size") << "sized without its witness: past CheckTransaction";
 }
