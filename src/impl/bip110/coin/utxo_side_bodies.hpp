@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <deque>
+#include <optional>
 #include <iterator>
 #include <utility>
 
@@ -28,18 +29,22 @@ public:
     explicit SideBodies(size_t max = 8) : m_max(max) {}
 
     /// Keep `block`, newest last; a block already kept is not kept twice; at
-    /// the bound the oldest is dropped.
-    void keep(const BlockType& block)
+    /// the bound the oldest is dropped and returned.
+    std::optional<BlockType> keep(const BlockType& block)
     {
         const uint256 id = block_hash(block);
         for (const auto& kept : m_bodies)
             if (kept.first == id)
-                return;
+                return std::nullopt;
         if (m_max == 0)
-            return;
-        if (m_bodies.size() >= m_max)
+            return std::nullopt;
+        std::optional<BlockType> dropped;
+        if (m_bodies.size() >= m_max) {
+            dropped = std::move(m_bodies.front().second);
             m_bodies.pop_front();
+        }
         m_bodies.emplace_back(id, block);
+        return dropped;
     }
 
     /// Offer the kept bodies to `try_connect` (bool(const BlockType&): true if
@@ -66,12 +71,24 @@ public:
     size_t size() const { return m_bodies.size(); }
     void clear() { m_bodies.clear(); }
 
-    /// Keep only the bodies for which `keep` (bool(const BlockType&)) holds.
+    /// Keep only the bodies for which `keep` (bool(const BlockType&)) holds;
+    /// `on_drop` (void(const BlockType&)) is told of each one dropped.
+    template <typename Keep, typename OnDrop>
+    void retain(const Keep& keep, const OnDrop& on_drop)
+    {
+        for (auto it = m_bodies.begin(); it != m_bodies.end();) {
+            if (keep(it->second)) {
+                ++it;
+            } else {
+                on_drop(it->second);
+                it = m_bodies.erase(it);
+            }
+        }
+    }
     template <typename Keep>
     void retain(const Keep& keep)
     {
-        for (auto it = m_bodies.begin(); it != m_bodies.end();)
-            it = keep(it->second) ? std::next(it) : m_bodies.erase(it);
+        retain(keep, [](const BlockType&) {});
     }
     bool holds(const uint256& id) const
     {

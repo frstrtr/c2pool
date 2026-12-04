@@ -639,6 +639,8 @@ public:
 
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -705,6 +707,10 @@ public:
     // takes the base route, which renders the code and lands in error() above.
     void error(const boost::system::error_code& ec, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -1461,6 +1467,7 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
 
     // Peer banning: maps address → ban expiry time
 
