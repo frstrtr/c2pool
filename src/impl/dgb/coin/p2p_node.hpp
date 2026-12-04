@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include <boost/asio.hpp>
 
@@ -44,6 +45,18 @@ namespace p2p
 {
 
 std::string parse_net_error(const boost::system::error_code& ec);
+
+// Whether a message is the current connection's: core::Socket hands every
+// message it reads with a reference to its own address member, so `from`
+// is the reading socket's identity, and `current` the current connection's
+// (Connection::socket_addr; null when none). Only then is it handled. A
+// message whose socket read completed before its connection was dropped,
+// delivered after, is not -- even when the next connection is to the same
+// IP:port (a different socket).
+inline bool from_current_peer(const NetService* current, const NetService& from)
+{
+    return current != nullptr && current == &from;
+}
 
 //-core::ICommmunicator:
 // void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) = 0;
@@ -76,6 +89,8 @@ private:
     std::unique_ptr<core::Timer> m_timeout_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    uint64_t m_connection_generation = 0;
+    uint64_t m_stale_messages = 0;   // messages from a connection no longer current, dropped
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
@@ -146,10 +161,19 @@ public:
         });
     }
 
+    /// No more reconnecting to the current target (a peer dropped for
+    /// misbehaving); the next connect() sets a new one.
+    void stop_reconnect() { m_reconnect_enabled = false; }
+
+    /// The current connection's generation (incremented at each connect):
+    /// what the header ingest scores a peer by.
+    uint64_t connection_generation() const { return m_connection_generation; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
         m_peer = std::make_unique<Connection>(m_context, socket);
+        ++m_connection_generation;   // a new connection: its messages are its own
         m_handshake_complete = false;
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
 
@@ -246,6 +270,13 @@ public:
 
     void handle(std::unique_ptr<RawMessage> rmsg, const NetService& service) override
     {
+        // A message read on a connection already dropped (its socket's read
+        // completed before the close, delivered after) is not the current
+        // peer's: dropped, never charged to or acted on for the next peer.
+        if (!from_current_peer(m_peer ? m_peer->socket_addr() : nullptr, service)) {
+            ++m_stale_messages;
+            return;
+        }
         on_activity();
 
         p2p::Handler::result_t result;

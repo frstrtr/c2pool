@@ -115,6 +115,19 @@ struct HeaderSample {
     bool     verified   = false;
 };
 
+// Why a header was refused (DigiByte Core's BlockValidationResult reasons
+// the header checks give; the ingest maps them to a peer's misbehaviour).
+enum class HeaderRefusal {
+    NONE,
+    BAD_VERSION_OR_ALGO,    // bad-version, bad-algo, unknown algo bits
+    BAD_TARGET,             // nBits zero, negative, overflowing or above powLimit
+    BAD_POW,                // the PoW digest above the target
+    TIME_TOO_OLD,           // nTime at or below the median of the 11 before it
+    BAD_DIFFBITS,           // nBits not the V4 next bits
+    TIME_TOO_NEW,           // nTime more than 2 hours ahead of the clock
+    FORK_BELOW_CHECKPOINT,  // a fork from below the trusted checkpoint
+};
+
 // Outcome of validating + ingesting one header.
 enum class IngestResult {
     VALIDATED_SCRYPT,       // Scrypt header, PoW-validated, work credited
@@ -505,9 +518,12 @@ public:
     IngestResult validate_and_append(const HeaderSample& h)
     {
         const uint32_t height = next_block_height();
+        m_last_refusal = HeaderRefusal::NONE;
         const HeaderDisposition d = disposition(h.n_version, height);
-        if (d == HeaderDisposition::REJECT)
+        if (d == HeaderDisposition::REJECT) {
+            m_last_refusal = HeaderRefusal::BAD_VERSION_OR_ALGO;
             return IngestResult::REJECTED;
+        }
         if (d == HeaderDisposition::ACCEPT_BY_CONTINUITY) {
             // Scrypt-only policy: extends the header chain, work-neutral
             // (NO m_cumulative_work change), unchecked.
@@ -521,8 +537,10 @@ public:
         // (make_header_sample: dgb_pow's hash of the header). pow_hash == 0
         // is the standalone proxy for "not evaluated here" and meets any
         // target, so chain-helper tests stay unconstrained.
-        if (!pow_ok(h, height))
+        if (!pow_ok(h, height)) {
+            m_last_refusal = target_ok(h) ? HeaderRefusal::BAD_POW : HeaderRefusal::BAD_TARGET;
             return IngestResult::REJECTED;
+        }
 
         // MTP monotonicity (ContextualCheckBlockHeader "time-too-old"): the
         // header's nTime must be STRICTLY GREATER than the median of the tip
@@ -534,8 +552,10 @@ public:
         // ancestors' median (Core's includes genesis), and a block may be
         // older than its parent. A rejection never mutates the chain (checked
         // before push_back).
-        if ((m_base_height == 0 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past())
+        if (time_too_old(h)) {
+            m_last_refusal = HeaderRefusal::TIME_TOO_OLD;
             return IngestResult::REJECTED;
+        }
 
         // ContextualCheckBlockHeader "bad-diffbits": once the V4 window below
         // the header is full, its nBits are the MultiShield V4 next bits for
@@ -544,8 +564,10 @@ public:
         if (m_policy.v4_bits && all_algos_at(height)) {
             const auto expected = next_bits(::dgb::coin::dgb_block_algo(h.n_version));
             if (expected) {
-                if (*expected != h.n_bits)
+                if (*expected != h.n_bits) {
+                    m_last_refusal = HeaderRefusal::BAD_DIFFBITS;
                     return IngestResult::REJECTED;
+                }
             } else {
                 ++m_bits_unchecked;
             }
@@ -624,11 +646,58 @@ public:
         const HeaderDisposition d = disposition(h.n_version, height);
         if (d != HeaderDisposition::VALIDATE_SCRYPT && d != HeaderDisposition::VALIDATE_ALGO)
             return false;
-        if (h.target.is_zero() || compact_negative_or_overflow(h.n_bits))
-            return false;
-        if (!m_ds_params.pow_limit.is_zero() && h.target > m_ds_params.pow_limit)
+        if (!target_ok(h))
             return false;
         return !(h.pow_hash > h.target);
+    }
+
+    /// CheckProofOfWork's range check: a target neither zero, negative nor
+    /// overflowing, at most pow_limit (when set).
+    bool target_ok(const HeaderSample& h) const
+    {
+        if (h.target.is_zero() || compact_negative_or_overflow(h.n_bits))
+            return false;
+        return m_ds_params.pow_limit.is_zero() || !(h.target > m_ds_params.pow_limit);
+    }
+
+    /// time-too-old for a header on the tip (the MTP rule of
+    /// validate_and_append).
+    bool time_too_old(const HeaderSample& h) const
+    {
+        return (m_base_height == 0 || m_chain.size() >= MEDIAN_TIME_SPAN) && h.n_time <= median_time_past();
+    }
+
+    /// The refusal of the last validate_and_append (NONE when it took the
+    /// header).
+    HeaderRefusal last_refusal() const { return m_last_refusal; }
+
+    /// The checks that need no PoW digest, for a header at `height`
+    /// (`on_tip`: on the tip, height == next_block_height(), so the median
+    /// time and the V4 next bits are known): time-too-new, bad-version and
+    /// bad-algo, the target's range; on the tip also time-too-old and
+    /// bad-diffbits. What validate_and_append would refuse it for before
+    /// the digest, or NONE. A continuity header (Scrypt-only rules) passes.
+    HeaderRefusal cheap_refusal(const HeaderSample& h, uint32_t height, bool on_tip) const
+    {
+        if (time_too_new(h))
+            return HeaderRefusal::TIME_TOO_NEW;
+        const HeaderDisposition d = disposition(h.n_version, height);
+        if (d == HeaderDisposition::REJECT)
+            return HeaderRefusal::BAD_VERSION_OR_ALGO;
+        if (d == HeaderDisposition::ACCEPT_BY_CONTINUITY)
+            return HeaderRefusal::NONE;
+        if (!target_ok(h))
+            return HeaderRefusal::BAD_TARGET;
+        if (!on_tip || height != next_block_height())
+            return HeaderRefusal::NONE;
+        if (time_too_old(h))
+            return HeaderRefusal::TIME_TOO_OLD;
+        if (m_policy.v4_bits && all_algos_at(height)) {
+            const auto expected = next_bits(::dgb::coin::dgb_block_algo(h.n_version));
+            if (expected && *expected != h.n_bits)
+                return HeaderRefusal::BAD_DIFFBITS;
+        }
+        return HeaderRefusal::NONE;
     }
 
     /// The MultiShield V4 next bits for `algo` after the tip (none while the
@@ -646,18 +715,64 @@ public:
     }
 
     /// The V4 params for this chain's window: an algo absent from it gets
-    /// InitialDifficulty only when no block of it can sit below the window
-    /// (ODO: the window reaches back to the Odo activation; the others: the
-    /// window holds genesis); else PowLimit once the window is
-    /// kMultiShieldEasedDepth deep, none before.
+    /// InitialDifficulty only when no block of it can sit below the window:
+    /// the chain's history (from its first header) reaches back to where the
+    /// algo began (ODO: the Odo activation; the others: genesis, or block 1,
+    /// the ingest's genesis sync: only genesis, a Scrypt block, sits below
+    /// that) and no header of it has left the window since. Else PowLimit
+    /// once the window is kMultiShieldEasedDepth deep, none before. Trimming
+    /// the window front does not turn a never-mined algo's absence unknown.
     MultiShieldV4Params v4_params() const
     {
         MultiShieldV4Params p;
-        p.odo_absent_known = m_base_height <= m_policy.all_algos_from_height;
-        // From genesis, or from block 1 (the ingest's genesis sync): only a
-        // Scrypt block (genesis) can sit below a base-1 window.
-        p.absent_known = m_base_height <= 1;
+        p.absent_known_mask = 0;
+        const uint32_t start = m_first_height.value_or(m_base_height);
+        for (int k = 0; k < 8; ++k) {
+            const bool from_start =
+                k == static_cast<int>(DgbAlgo::ODO) ? start <= m_policy.all_algos_from_height : start <= 1;
+            if (from_start && ((m_algos_trimmed >> k) & 1u) == 0)
+                p.absent_known_mask |= 1u << k;
+        }
         return p;
+    }
+
+    /// The contextual checks of a header on top of the header at
+    /// `parent_index` followed by `before` (a fork's earlier headers, oldest
+    /// first), as validate_and_append would run them there: time-too-old
+    /// over that context's median time, and bad-diffbits against its V4 next
+    /// bits for the header's algo. NONE for a continuity header (Scrypt-only
+    /// rules) or an unretained parent.
+    HeaderRefusal context_refusal(std::size_t parent_index, const std::vector<HeaderSample>& before,
+                                  const HeaderSample& h) const
+    {
+        if (parent_index >= m_chain.size())
+            return HeaderRefusal::NONE;
+        const uint32_t height = static_cast<uint32_t>(m_base_height + parent_index + 1 + before.size());
+        if (disposition(h.n_version, height) == HeaderDisposition::ACCEPT_BY_CONTINUITY)
+            return HeaderRefusal::NONE;
+        const std::size_t depth = parent_index + 1 + before.size();
+        const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {
+            const HeaderSample& s =
+                k < before.size() ? before[before.size() - 1 - k] : m_chain[parent_index - (k - before.size())];
+            return MsHeader{ s.n_version, s.n_bits, s.n_time };
+        };
+        if (m_base_height == 0 || depth >= MEDIAN_TIME_SPAN) {
+            const std::size_t n = std::min(depth, MEDIAN_TIME_SPAN);
+            std::vector<int64_t> times;
+            times.reserve(n);
+            for (std::size_t k = 0; k < n; ++k)
+                times.push_back(at(k).n_time);
+            std::sort(times.begin(), times.end());
+            if (h.n_time <= times[times.size() / 2])
+                return HeaderRefusal::TIME_TOO_OLD;
+        }
+        if (m_policy.v4_bits && all_algos_at(height)) {
+            const auto expected =
+                multishield_v4_next_bits(at, depth, v4_params(), ::dgb::coin::dgb_block_algo(h.n_version));
+            if (expected && *expected != h.n_bits)
+                return HeaderRefusal::BAD_DIFFBITS;
+        }
+        return HeaderRefusal::NONE;
     }
 
     /// The work a header passing pow_ok would be credited with on top of the
@@ -1060,6 +1175,9 @@ private:
     uint32_t                  m_base_height = 0;   // abs height of m_chain[0]
     std::optional<uint32_t>   m_trusted_height;    // the last trusted header's height (seed_trusted)
     std::function<int64_t()>  m_now;               // time-too-new's clock (none: unchecked)
+    HeaderRefusal             m_last_refusal = HeaderRefusal::NONE;   // validate_and_append's last
+    std::optional<uint32_t>   m_first_height;      // m_base_height at the first header (history start)
+    uint32_t                  m_algos_trimmed = 0; // algos (bit: DgbAlgo value) with a header trimmed off the front
     std::size_t               m_retarget_window = 0; // Scrypt window depth
     // Bounded rolling window, oldest .. newest (front == m_base_height). A
     // std::deque gives O(1) pop_front() for eviction (trim_to_window); every
@@ -1077,6 +1195,8 @@ private:
 
     void push_header(const HeaderSample& h, const u256& credit, bool verified)
     {
+        if (!m_first_height)
+            m_first_height = m_base_height;   // where the chain's history starts
         const uint64_t seq = m_front_seq + m_chain.size();
         const u256 before = m_chain_work.empty() ? m_work_floor : m_chain_work.back();
         m_chain.push_back(h);
@@ -1099,6 +1219,8 @@ private:
     }
     void pop_front_header()
     {
+        if (const int k = static_cast<int>(::dgb::coin::dgb_block_algo(m_chain.front().n_version)); k >= 0 && k < 32)
+            m_algos_trimmed |= 1u << k;   // a block of it is below the window now
         unindex(m_chain.front(), m_front_seq);
         m_chain.pop_front();
         m_work_floor = m_chain_work.front();
