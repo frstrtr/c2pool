@@ -3718,9 +3718,9 @@ int main(int argc, char* argv[])
         // PRODUCER. The reconstructed parent block bytes carry the 80-byte header
         // first; the block IDENTITY hash is SHA256d(header) -- the same key the
         // embedded HeaderChain and bitcoind getblockheader answer on.
-        // This runs for every verified share of any member that meets the
-        // block target, one learned long after its block was found included:
-        // the row takes the block's own nTime, nBits, BIP34 height and
+        // This runs for a verified share of any member whose block the tracker
+        // relays (ShareTracker::fire_block_found_checked), one learned some
+        // blocks after its block was found included: the row takes the block's own nTime, nBits, BIP34 height and
         // coinbase value (btc::dashboard::row_from_won_block), not the clock,
         // the tip or the template at record time. What the block does not
         // say falls back: a coinbase without a BIP34 push takes the header

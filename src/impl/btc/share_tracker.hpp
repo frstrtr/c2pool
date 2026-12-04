@@ -359,7 +359,8 @@ public:
 // chain computes them (m_expected_block_bits).
 
 /// The deepest parent (blocks below our header-chain tip) a found block is
-/// checked for.
+/// checked for; for a parent on a side branch, the block where that branch
+/// leaves the best chain.
 inline constexpr uint32_t FOUND_BLOCK_MAX_PARENT_DEPTH = 6;
 
 /// The verdict on a block-solving share's header bits:
@@ -367,8 +368,8 @@ inline constexpr uint32_t FOUND_BLOCK_MAX_PARENT_DEPTH = 6;
 ///  - Mismatch: other bits than the network's for its parent; not relayed,
 ///    not recorded.
 ///  - UnknownParent: the header chain has no answer for the parent (unknown,
-///    off its best chain, deeper than FOUND_BLOCK_MAX_PARENT_DEPTH, or a header
-///    chain that is not ready); not relayed or recorded by this hook.
+///    deeper than FOUND_BLOCK_MAX_PARENT_DEPTH, or a header chain that is not
+///    ready); not relayed or recorded by this hook.
 ///  - NoOracle: no header chain is bound; as UnknownParent.
 enum class FoundBlockBits { Match, Mismatch, UnknownParent, NoOracle };
 
@@ -502,7 +503,7 @@ public:
             LOG_WARNING << "[BLOCK-FOUND] share " << share_hash.GetHex().substr(0, 16)
                         << " meets its header target, but the expected bits after block "
                         << prev_block.GetHex().substr(0, 16)
-                        << " are unknown here (not within the last "
+                        << " are unknown here (not at or near the last "
                         << FOUND_BLOCK_MAX_PARENT_DEPTH
                         << " blocks of our best header chain, or the header chain is not"
                            " ready), so its bits " << found_block_hex32(header_bits)

@@ -459,9 +459,8 @@ TEST(BtcFoundBlock, HeaderChainAnswersOnlyForAKnownRecentBestChainParent)
     EXPECT_TRUE(m.chain.expected_bits_after(m.at(tip - 6), next, 6).has_value());
     EXPECT_FALSE(m.chain.expected_bits_after(m.at(tip - 7), next, 6).has_value());
     EXPECT_TRUE(m.chain.expected_bits_after(m.at(tip - 7), next).has_value());
-    // Unknown, off the best chain, the seed: no answer.
+    // Unknown, the seed: no answer.
     EXPECT_FALSE(m.chain.expected_bits_after(kUnknownParent, next).has_value());
-    EXPECT_FALSE(m.chain.expected_bits_after(m.fork, next).has_value());
     EXPECT_FALSE(m.chain.expected_bits_after(m.at(kSeedH), next).has_value());
     // A period whose first block is below the seed: the block before the first
     // retarget boundary has no answer, the blocks around it do.
@@ -469,6 +468,44 @@ TEST(BtcFoundBlock, HeaderChainAnswersOnlyForAKnownRecentBestChainParent)
     EXPECT_TRUE(m.chain.expected_bits_after(m.at(first - 2), next).has_value());
     EXPECT_FALSE(m.chain.expected_bits_after(m.at(first - 1), next).has_value());
     EXPECT_TRUE(m.chain.expected_bits_after(m.at(first), next).has_value());
+}
+
+// A parent on a side branch has an answer when its branch leaves the best chain
+// at most the depth limit below the tip: the tip's equal-work sibling does. A
+// branch that leaves lower has none, however close to the tip it reaches.
+TEST(BtcFoundBlock, HeaderChainAnswersForARecentSideBranchParent)
+{
+    MainnetChain m;
+    ASSERT_TRUE(m.rule_agrees);
+    const uint32_t boundary = kInterval * (kK + 1);
+    const uint32_t tip = boundary + 3;
+    auto time_at = [](uint32_t h) { return kT0 + 600 * (h - kSeedH); };
+
+    // `m.fork` is the sibling at tip - 6: its branch leaves the best chain at
+    // tip - 7.
+    EXPECT_EQ(m.chain.expected_bits_after(m.fork, time_at(boundary - 2), 7), std::optional<uint32_t>(kChainBits));
+    EXPECT_FALSE(m.chain.expected_bits_after(m.fork, time_at(boundary - 2), 6).has_value());
+    EXPECT_TRUE(m.chain.median_time_past_of(m.fork, 7).has_value());
+    EXPECT_FALSE(m.chain.median_time_past_of(m.fork, 6).has_value());
+
+    // A sibling of the tip takes the tip's place (equal work); the block that
+    // was the tip still has an answer, for its bits and its median time.
+    const auto sibling = solved_header(m.at(tip - 1), time_at(tip) + 1, m.boundary_bits);
+    ASSERT_TRUE(m.chain.add_header(sibling));
+    ASSERT_EQ(m.chain.tip()->block_hash, btc::coin::block_hash(sibling));
+    EXPECT_EQ(m.chain.expected_bits_after(m.at(tip), time_at(tip + 1), 6), std::optional<uint32_t>(m.boundary_bits));
+    EXPECT_EQ(m.chain.median_time_past_of(m.at(tip), 6), std::optional<int64_t>(time_at(tip - 5)));
+
+    // A branch from tip - 7 up to tip - 1: one block below the tip, no answer.
+    uint256 side = m.at(tip - 7);
+    for (uint32_t h = tip - 6; h < tip; ++h) {
+        const uint32_t bits = h < boundary ? kChainBits : *m.chain.expected_bits_after(side, time_at(h) + 2);
+        const auto hdr = solved_header(side, time_at(h) + 2, bits);
+        ASSERT_TRUE(m.chain.add_header(hdr)) << h;
+        side = btc::coin::block_hash(hdr);
+    }
+    EXPECT_TRUE(m.chain.expected_bits_after(side, time_at(tip)).has_value());
+    EXPECT_FALSE(m.chain.expected_bits_after(side, time_at(tip), 6).has_value());
 }
 
 TEST(BtcFoundBlock, TheOracleIsTheHeaderChainsBoundedAnswer)
@@ -694,10 +731,10 @@ TEST(BtcFoundBlock, RegtestAnswersPowLimit)
 
 // ── the median-time-past rule on the relay of a rebuilt block ──────────────
 
-// median_time_past_of is Core's GetMedianTimePast for any best-chain parent:
-// the median of the parent's and its 10 ancestors' timestamps. Unknown, off
-// the best chain, deeper than max_depth, or a window reaching the checkpoint
-// seed (no header, no time): no answer.
+// median_time_past_of is Core's GetMedianTimePast for a recent parent: the
+// median of the parent's and its 10 ancestors' timestamps. Unknown, deeper than
+// max_depth, or a window reaching the checkpoint seed (no header, no time): no
+// answer.
 TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
 {
     MainnetChain m;
@@ -712,7 +749,6 @@ TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
     EXPECT_EQ(m.chain.median_time_past_of(m.at(kSeedH + 11)), std::optional<int64_t>(time_at(kSeedH + 6)));
     EXPECT_FALSE(m.chain.median_time_past_of(m.at(kSeedH + 10)).has_value());
     EXPECT_FALSE(m.chain.median_time_past_of(kUnknownParent).has_value());
-    EXPECT_FALSE(m.chain.median_time_past_of(m.fork).has_value());
 
     // Out-of-order times: the last 11 headers carry
     // T + {0, 30, 15, 60, 45, 90, 75, 120, 105, 150, 135} (each still after
@@ -739,8 +775,8 @@ TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
 }
 
 // A rebuilt block is relayed only when its header time is after the median
-// time past of its parent; at or before it (or with that median unknown) it
-// reaches neither sink. The share is not judged by the time: the gate fires
+// time past of its parent; at or before it, it reaches neither sink. With that
+// median unknown it is relayed. The share is not judged by the time: the gate fires
 // for it and its block-solution flag is set.
 TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
 {
@@ -813,7 +849,7 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
 // A block-solving share whose header time is at or before its parent's median
 // time past is not relayed on either path that fires the hook: a peer's share
 // through the verify path (check_verified_block_solution, as attempt_verify
-// calls it), and a stored share the startup scan re-fires
+// calls it), and a stored share a chain scan re-fires
 // (scan_chain_for_blocks). The hook is the production shape: the real
 // dispatcher over the relay check main_btc binds. The share stays in the chain
 // with its block-solution flag either way; a share after the median is relayed.

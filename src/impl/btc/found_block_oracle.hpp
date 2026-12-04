@@ -45,9 +45,9 @@ inline void bind_found_block_oracle(ShareTracker& tracker, const coin::HeaderCha
 }
 
 // The relay check main_btc wraps its won-block reconstructor with
-// (coin::with_relay_check). It runs on the compute thread inside the
-// found-block hook, under the tracker lock held there, and reads
-// tracker.chain directly. Returns "" when the rebuilt block may be relayed.
+// (coin::with_relay_check). It runs inside the found-block hook, on the
+// compute thread or, for an own share, the io thread, under the tracker lock
+// held there, and reads tracker.chain directly. Returns "" when the rebuilt block may be relayed.
 inline std::function<std::string(const uint256&, const std::vector<unsigned char>&)>
 make_won_block_relay_check(ShareTracker& tracker)
 {

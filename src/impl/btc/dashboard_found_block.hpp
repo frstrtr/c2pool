@@ -4,10 +4,10 @@
 // dashboard_found_block.hpp -- the BTC /recent_blocks row of a won block,
 // from the block itself.
 //
-// The won-block reporter (main_btc.cpp) runs for every verified share of any
-// pool member that meets the block target, a share learned long after its
-// block was found included. Its row takes every block fact from the
-// reconstructed block it is handed:
+// The won-block reporter (main_btc.cpp) runs for a verified share of any pool
+// member whose block the tracker relays (fire_block_found_checked), a share
+// learned some blocks after its block was found included. Its row takes every
+// block fact from the reconstructed block it is handed:
 //
 //   ts                  the header's nTime;
 //   network_difficulty  the header's nBits;

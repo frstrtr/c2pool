@@ -605,18 +605,15 @@ public:
     /// The median time past of `prev_hash` (Bitcoin Core GetMedianTimePast: the
     /// median of the timestamps of that block and its 10 ancestors). A block
     /// on top of it must carry a later time (ContextualCheckBlockHeader,
-    /// "time-too-old"). nullopt when `prev_hash` is unknown, off the best
-    /// chain or more than `max_depth` blocks below our tip, or when one of
-    /// those 11 headers is not held (a checkpoint seed has no header).
+    /// "time-too-old"). nullopt when `prev_hash` is not a recent parent
+    /// (recent_parent_internal), or when one of those 11 headers is not held
+    /// (a checkpoint seed has no header).
     std::optional<int64_t> median_time_past_of(
         const uint256& prev_hash,
         uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto e = lookup_header_internal(prev_hash);
+        auto e = recent_parent_internal(prev_hash, max_depth);
         if (!e) return std::nullopt;
-        auto at = m_height_index.find(e->height);
-        if (at == m_height_index.end() || at->second != prev_hash) return std::nullopt;
-        if (m_tip_height < e->height || m_tip_height - e->height > max_depth) return std::nullopt;
         std::vector<int64_t> times;
         times.reserve(MEDIAN_TIME_SPAN);
         for (;;) {
@@ -632,18 +629,14 @@ public:
 
     /// The nBits a block on top of `prev_hash` must carry at `block_time`: the
     /// rule validate_difficulty applies (get_next_work_required), for any
-    /// `prev_hash` on the best chain at most `max_depth` blocks below the tip.
-    /// nullopt when `prev_hash` is unknown, off the best chain or deeper, or
+    /// recent parent (recent_parent_internal). nullopt for any other block, or
     /// when the rule reads a block this chain holds no header for.
     std::optional<uint32_t> expected_bits_after(
         const uint256& prev_hash, int64_t block_time,
         uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        const auto prev = lookup_header_internal(prev_hash);
+        const auto prev = recent_parent_internal(prev_hash, max_depth);
         if (!prev || is_seeded_root(*prev)) return std::nullopt;
-        const auto at = m_height_index.find(prev->height);
-        if (at == m_height_index.end() || at->second != prev_hash) return std::nullopt;
-        if (m_tip_height < prev->height || m_tip_height - prev->height > max_depth) return std::nullopt;
         if (block_time < 0 || block_time > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
             return std::nullopt;
         BranchWalker walker(*this, *prev);
@@ -1073,6 +1066,22 @@ private:
         bool m_reached_root{false};
         bool m_missing{false};
     };
+
+    /// The stored header `hash` when a block on it may still count as recent:
+    /// it is on the best chain at most `max_depth` blocks below the tip, or on
+    /// a side branch that leaves the best chain at such a block (an equal-work
+    /// sibling of the tip is one). Caller holds the mutex.
+    std::optional<IndexEntry> recent_parent_internal(const uint256& hash, uint32_t max_depth) const {
+        const auto e = lookup_header_internal(hash);
+        uint256 at = hash;
+        for (auto cur = e; cur; cur = lookup_header_internal(at)) {
+            if (cur->height < m_tip_height && m_tip_height - cur->height > max_depth) return std::nullopt;
+            const auto best = m_height_index.find(cur->height);
+            if (best != m_height_index.end() && best->second == at) return e;
+            at = cur->header.m_previous_block;
+        }
+        return std::nullopt;
+    }
 
     /// Internal get_header_by_height (caller holds mutex).
     std::optional<IndexEntry> get_header_by_height_internal(uint32_t h) const {
