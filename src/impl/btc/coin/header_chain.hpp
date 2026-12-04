@@ -620,7 +620,7 @@ public:
         std::vector<int64_t> times;
         times.reserve(MEDIAN_TIME_SPAN);
         for (;;) {
-            if (e->header.m_bits == 0) return std::nullopt;   // checkpoint seed: no header
+            if (is_seeded_root(*e)) return std::nullopt;   // no header fields
             times.push_back(static_cast<int64_t>(e->header.m_timestamp));
             if (times.size() == MEDIAN_TIME_SPAN || e->height == 0) break;
             e = lookup_header_internal(e->header.m_previous_block);
@@ -646,18 +646,11 @@ public:
         if (m_tip_height < prev->height || m_tip_height - prev->height > max_depth) return std::nullopt;
         if (block_time < 0 || block_time > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
             return std::nullopt;
-        bool missing = false;
+        BranchWalker walker(*this, *prev);
         const uint32_t bits = get_next_work_required(
-            [&](uint32_t h) -> std::optional<IndexEntry> {
-                auto e = get_header_by_height_internal(h);
-                if (!e || is_seeded_root(*e)) {
-                    missing = true;
-                    return std::nullopt;
-                }
-                return e;
-            },
-            prev->height, prev->header.m_bits, prev->header.m_timestamp, static_cast<uint32_t>(block_time), m_params);
-        if (missing) return std::nullopt;
+            [&walker](uint32_t h) { return walker.at(h); }, prev->height, prev->header.m_bits,
+            prev->header.m_timestamp, static_cast<uint32_t>(block_time), m_params);
+        if (walker.reached_root() || walker.missing()) return std::nullopt;
         return bits;
     }
 
