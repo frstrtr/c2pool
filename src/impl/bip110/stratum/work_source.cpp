@@ -9,6 +9,10 @@
 #include "../pool/share_types.hpp"        // F1b: SegwitDataDefault none-sentinel wtxid root
 #include "../coin/mempool.hpp"            // M3 tx-serving
 #include "../coin/block_assembler.hpp"    // M3 ancestor-package tx selection
+#include "../coin/template_filter.hpp"    // final / eligible template candidates
+#include "../coin/template_finality.hpp"  // final in the block the template builds
+
+#include <memory>
 #include "serve_xcheck.hpp"               // GAP5 independent fee re-derivation
 #include "../params.hpp"                  // RDTS_MAX_BLOCK_WEIGHT / SIGOPS_COST
 #include "../pow.hpp"
@@ -212,7 +216,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 core::coin::Coin c;
                 if (!uv->get_coin(op, c)) return false;
                 if (!core::coin::money_range(c.value, lim)) return false;
-                return tiph == 0 || c.is_mature(tiph, lim);
+                return tiph == 0 || c.is_mature(tiph + 1, lim);   // spend height: the next block
             };
             view.script_of = [uv](const uint256& h, uint32_t i)
                 -> std::optional<std::vector<unsigned char>> {
@@ -223,9 +227,41 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 return c.scriptPubKey.m_data;
             };
 
+            // Only transactions eligible (set_tx_eligibility: the announce
+            // quorum on the stored copy's wtxid) are candidates; a dropped one
+            // leaves pool_txids too, so its in-pool children are excluded
+            // before the assembler builds any ancestor closure.
+            const bip110::coin::TemplateFilterResult fr =
+                bip110::coin::filter_template_candidates(priced, pool_txids, tx_eligible_);
+            // Only transactions final in the block this template builds
+            // (height w.height; IsFinalTx at the tip's median time past,
+            // BIP113; BIP68 relative lock-times, a coin at its height in the
+            // view) are candidates. The times are the branch's, walked back
+            // from w.prev; a tip whose median time past that branch cannot
+            // give (a header missing, or a null header such as a checkpoint
+            // root) leaves none.
+            std::optional<core::coin::LockTimeCutoff> cutoff;
+            if (const auto tip_e = chain_.get_header(w.prev)) {
+                auto branch = std::make_shared<bip110::coin::BranchTimes<bip110::coin::IndexEntry>>(
+                    w.prev, tip_e->height, [this](const uint256& h) { return chain_.get_header(h); });
+                cutoff = bip110::coin::template_lock_cutoff(
+                    tip_e->height, [branch](uint32_t h) { return (*branch)(h); });
+            }
+            const bip110::coin::TemplateFilterResult ff = bip110::coin::filter_final_candidates(
+                priced, pool_txids, cutoff,
+                [uv](const uint256& h, uint32_t i) -> std::optional<uint32_t> {
+                    if (!uv) return std::nullopt;
+                    core::coin::Coin c;
+                    if (!uv->get_coin(core::coin::Outpoint(h, i), c)) return std::nullopt;
+                    return c.height;
+                });
+
             auto asm_res = bip110::coin::assemble_block_txs(priced, pool_txids, cap, view);
             sel_txs   = std::move(asm_res.txs);
             fee_total = asm_res.total_fee;
+            // The filtered-out candidates are named with the assembler's own.
+            asm_res.excluded.insert(asm_res.excluded.begin(), ff.excluded.begin(), ff.excluded.end());
+            asm_res.excluded.insert(asm_res.excluded.begin(), fr.excluded.begin(), fr.excluded.end());
 
             // GAP6 — good-citizen naming: fee-unknown (unpriceable) entries are
             // filtered by snapshot_priced() before the assembler, so they never
@@ -650,7 +686,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         if (ok) {
             core::coin::UTXOViewCache* uv = mempool_ ? mempool_->utxo() : nullptr;
             const core::coin::ChainLimits lim =
-                mempool_ ? mempool_->limits() : core::coin::LTC_LIMITS;
+                mempool_ ? mempool_->limits() : bip110::coin::BIP110_LIMITS;
             auto utxo_get = [uv](const core::coin::Outpoint& op, core::coin::Coin& c) -> bool {
                 return uv && uv->get_coin(op, c);
             };
@@ -785,6 +821,16 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         // ref_hash_fn serializes. NOT the 0xff None-sentinel.
     }
     return out;
+}
+
+std::vector<uint256> Bip110WorkSource::frozen_txids(const std::string& coinb1_hex) const
+{
+    const auto c1 = from_hex(coinb1_hex);
+    if (c1.size() < 36) return {};
+    const std::string key = to_hex(parse_h2_from_wire_coinb1(c1));
+    std::lock_guard<std::mutex> lk(freeze_mutex_);
+    const auto it = freeze_map_.find(key);
+    return it == freeze_map_.end() ? std::vector<uint256>{} : it->second.other_txids;
 }
 
 bool Bip110WorkSource::recompute_pow(

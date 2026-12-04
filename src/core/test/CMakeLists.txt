@@ -1,4 +1,9 @@
 if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
+    # netgroup_test.cpp: core::netgroup (core/netgroup.hpp), the outbound
+    # peer-diversity group (Bitcoin Core GetGroup: IPv4 /16, IPv6 /32, a
+    # non-routable address its own group) the BTC and BIP110 pools read. Header-only
+    # over core, FOLDED into the EXISTING core_test target.
+    #
     # known_txs_eviction_test.cpp: recency-preserving bounded eviction of the
     # node-level known-tx relay cache (core/known_txs_eviction.hpp), the shared
     # helper that replaces the wholesale m_known_txs.clear() in all four of the
@@ -104,6 +109,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # one KAT covers every coin lane, so it is FOLDED into the EXISTING
     # allowlisted core_test target -- never a new add_executable (the #769
     # "Not Run" trap).
+    # bech32_all_upper_login_test.cpp: an all-upper-case bech32 address reads
+    # as its lower-case form (BIP173) in bech32::decode_segwit and the core
+    # address readers, and a mining.authorize with one pays its script. Mixed
+    # case unchanged. FOLDED into the EXISTING core_test target.
     # author_fee_test.cpp: the W-MONEY SSOT KAT for the built-in author/dev
     # donation default (core/author_fee.hpp) — pins the 0.1% default and its
     # perfect_round -> u16 66 conversion that every coin lane commits. Same
@@ -140,6 +149,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the daemon but still reaches the merged-mining check; a template failing
     # the shape check is refused at ingress with HOLD semantics. Same
     # fold-into-core_test reasoning as every TU here (ltc_coin already linked).
+    # check_transaction_test.cpp: core::coin::check_transaction, Core's
+    # CheckTransaction rules in Core's order and names, and each chain's
+    # MAX_MONEY at its boundary. Same fold-into-core_test reasoning.
     # tx_announce_quorum_test.cpp: core::coin::TxAnnounceQuorum, which relayed
     # txids a template may carry by who announced them (the protected peer
     # alone, or peers in 2 distinct netgroups: IPv4 /16, IPv6 /32), bounded
@@ -286,6 +298,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # sigop_cost_test.cpp: core/coin/sigop_cost.hpp on the scriptSig shapes
     # Core's GetSigOpCount(scriptSig) / CountWitnessSigOps read (the last
     # push of a push-only scriptSig; 0 when it does not parse). Same folding.
+    # package_limits_test.cpp: core/coin/package_limits.hpp, Core's mempool
+    # package limits over a toy pool in any arrival order (BIP110's admission
+    # KAT set), the walk bound under a pool's resource limits, NO_LIMITS.
+    # Same folding.
     # stratum_refusal_log_test.cpp: the rate limit on the stratum server's
     # "connection refused" WARN lines (core/stratum_refusal_log.hpp, header
     # only): first refusal at once, then one summary per window. Same folding.
@@ -322,6 +338,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # merged and block checks share one hash, and the blocks submitted are
     # the same with and without it (MiningInterface::header_scrypt_count).
     # Same fold-into-core_test reasoning as every TU here.
+    # stratum_merged_pseudoshare_test.cpp: an accepted submission at or above
+    # the easiest aux target that is not a pool share (share bits not known
+    # yet, or a pool target harder than the aux one) reaches the work
+    # source's merged check (IWorkSource::check_merged_submission), through a
+    # real StratumServer on loopback; pool shares and blocks still go to
+    # mining_submit only. Same fold-into-core_test reasoning as every TU here.
     # address_encoder_test.cpp: a registered display encoder that returns ""
     # leaves every built-in address form byte-identical (BTC / LTC). Same
     # fold-into-core_test reasoning as every TU here.
@@ -346,6 +368,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         accepted_payout_script_test.cpp
         address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
+        stratum_merged_pseudoshare_test.cpp
         stratum_job_branches_test.cpp
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
@@ -354,6 +377,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
+        bech32_all_upper_login_test.cpp
         analytics_tag_test.cpp
         author_fee_test.cpp
         block_body_summary_test.cpp
@@ -385,10 +409,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         sharechain_unverify_test.cpp
         listener_family_test.cpp
         merged_aux_target_le_test.cpp
+        netgroup_test.cpp
         muhash_chacha20_test.cpp
         netaddress_resolution_test.cpp
         p2p_message_stats_test.cpp
         pack_test.cpp
+        package_limits_test.cpp
         packet_test.cpp
         payout_manager_rules_test.cpp
         pool_luck_test.cpp
@@ -410,6 +436,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         template_txs_check_test.cpp
         tx_advertiser_test.cpp
         tx_announce_quorum_test.cpp
+        check_transaction_test.cpp
         utxo_set_hash_test.cpp
         utxo_stats_test.cpp
         utxo_snapshot_test.cpp

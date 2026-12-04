@@ -35,12 +35,20 @@
 //                     (undecodable: STRIKE; above the buffer: DROP)
 //   make_template     E2: hold, FORK-FUSE, catch-up P_r, the window at A_t, the
 //                     reward inputs at P_r, the selection with the real coinbase
-//                     size; R = Monero's reward for a child of P_r
-//   make_job          E3: side_data_v3, the carried list (the honest default,
-//                     the canonical order, the deep-tip boundary and the
-//                     closure), the canonical miner tx, the tree root
+//                     size; R = Monero's reward for a child of P_r (no list)
+//   carried_tick      E3: one carried-list build at (tip, h_c) (the honest
+//                     default, the canonical order, the deep-tip boundary and
+//                     the closure), compared with the current list by (tip,
+//                     ids); a change makes it current with the next seq; a
+//                     lower h_c than the last tick's, or carried_void(), leaves
+//                     no list current (the seq moves on); carried_step: the
+//                     tick at the best tip only, else the void
+//   make_job          E3: side_data_v3, the template's carried list (copied,
+//                     with its seq; no build), the canonical miner tx, the tree
+//                     root
 //   on_own_share      E5: the node's own receipt with its own hash: a carrier
-//                     on the best tip, else pending
+//                     on the best tip when its job's list is the current one
+//                     (its seq), else pending
 //   hold_state        E13
 //   tick              the abandon timers
 //   poison            a store write failure (3.3): the latch first in every
@@ -293,6 +301,18 @@ enum class TemplateStatus : std::uint8_t {
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
 };
 
+// One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
+// ruled order, their ids, the receipts root over them (none: no job), and the list's sequence number (the node's
+// carried_seq at the tick that made it current).
+struct CarriedSet {
+    Hash32 tip{};
+    std::uint64_t h_c = 0;
+    std::vector<ReceiptBodyV3> bodies;
+    std::vector<Hash32> ids;
+    std::optional<Hash32> receipts_root;
+    std::uint64_t seq = 0;
+};
+
 struct PathbTemplate {
     TemplateStatus status = TemplateStatus::NoTemplate;
     Hash32 tip{};
@@ -311,6 +331,7 @@ struct PathbTemplate {
     std::vector<TemplateTx> txs;
     TipWindow window;
     Hash32 fetch{};                // Defer: what to fetch
+    std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
 };
 
 // A stratum session (or the in-process miner's): its payee and stated vote.
@@ -328,6 +349,7 @@ struct PathbJob {
     Hash32 tip{};
     MinerTx miner_tx;
     BallotChoice ballot;
+    std::uint64_t carried_seq = 0;       // the seq of its template's list
 };
 
 // ---------------------------------------------------------------------------
@@ -600,6 +622,19 @@ public:
     // The re-pended receipts still pending (at most the pending cap): each leaves at its placement, its seal, its
     // eviction or an adoption (the joiner path).
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
+    // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq): each went
+    // in as a receipt (own). Of those admitted pending, each is watched until it leaves the pending set: placed on the
+    // best chain live or dead, its origin bin sealed while pending, or evicted (P-09); an adoption ends the watch
+    // (logs only).
+    struct DemotedCounts {
+        std::uint64_t own = 0;
+        std::uint64_t live = 0;
+        std::uint64_t dead = 0;
+        std::uint64_t sealed = 0;
+        std::uint64_t evicted = 0;
+    };
+    const DemotedCounts& demoted_counts() const noexcept { return demoted_; }
+    std::size_t demoted_watch_size() const noexcept { return demoted_watch_.size(); }
     // The admitted receipt bodies by (tip, P_r) while their origin bin is open at the best tip: the keys held, the keys
     // that saw two distinct R, the least and greatest R seen; the carried bodies whose payee is not their carrier's
     // payee, counted at the carrier's first placement (logs only; none noted while the state rests on claims).
@@ -682,6 +717,59 @@ public:
     }
     // open_state() evaluations since start.
     std::uint64_t open_state_calls() const noexcept { return open_state_calls_; }
+    // The carried lists built since start (E3: one per carried_build call), the receipts keyed for them (one tiebreak
+    // per eligible receipt per build), and the walked ids copied out of the walks of carried_build and omissions_of
+    // (0: those two walks read the verdict only).
+    struct CarriedStats {
+        std::uint64_t builds = 0;
+        std::uint64_t keyed = 0;
+        std::uint64_t walked_copied = 0;
+    };
+    const CarriedStats& carried_stats() const noexcept { return carried_stats_; }
+
+    // ---- E3: the current carried list (the serve pass's tick, under the node lock) ----
+    // carried_tick: one build at (tip, h_c). An h_c below the last tick's leaves no list current first (the void).
+    // changed: no list current, or its tip or its ids (in order) differ; then the set built is current with the next
+    // seq. Not changed: the current set itself (the same object, the same seq).
+    struct CarriedTick {
+        std::shared_ptr<const CarriedSet> set;
+        bool changed = false;
+    };
+    CarriedTick carried_tick(const Hash32& tip, std::uint64_t h_c) {
+        std::shared_ptr<CarriedSet> s = carried_build(tip, h_c);
+        if (carried_cur_ && h_c < carried_h_) carried_void();
+        carried_h_ = h_c;
+        const bool changed = !carried_cur_ || carried_cur_->tip != tip || carried_cur_->ids != s->ids;
+        if (!changed) return CarriedTick{carried_cur_, false};
+        s->seq = ++carried_seq_;
+        carried_cur_ = std::move(s);
+        return CarriedTick{carried_cur_, true};
+    }
+    // No list current: every issued job's seq is behind (its own shares go in as receipts) until the next tick.
+    void carried_void() {
+        carried_cur_.reset();
+        ++carried_seq_;
+    }
+    // The tick of one serve pass (one node-lock hold): at `tip` only when it is the best tip; else the void, no build.
+    struct CarriedStep {
+        bool tip_is_best = false;
+        bool changed = false;
+        std::shared_ptr<const CarriedSet> set;
+    };
+    CarriedStep carried_step(const Hash32& tip, std::uint64_t h_c) {
+        CarriedStep st;
+        st.tip_is_best = tip == tree_->best().id;
+        if (!st.tip_is_best) {
+            carried_void();
+            return st;
+        }
+        CarriedTick t = carried_tick(tip, h_c);
+        st.changed = t.changed;
+        st.set = std::move(t.set);
+        return st;
+    }
+    std::uint64_t carried_seq() const noexcept { return carried_seq_; }
+    const std::shared_ptr<const CarriedSet>& carried_current() const noexcept { return carried_cur_; }
     // The open state and the liveness line of the daemon's status line, computed once per status period: a call
     // less than period_s after the last computation returns the kept values (period_s 0: no status line, none).
     struct StatusSample {
@@ -1460,8 +1548,11 @@ public:
     }
 
     // ---- the job (E3) ----
+    // The list is the template's (its tick's set, at t.tip): copied with its seq, never built here. No set, or a set
+    // at another tip: no job.
     std::optional<PathbJob> make_job(const PathbTemplate& t, const PathbSession& s) {
         if (t.status != TemplateStatus::Ok) return std::nullopt;
+        if (!t.carried || t.carried->tip != t.tip) return std::nullopt;
         const CarrierNode* tip = tree_->find(t.tip);
         if (tip == nullptr) return std::nullopt;
         PathbJob job;
@@ -1485,12 +1576,10 @@ public:
         r.side.payee = key_ref_identity(s.payee);
         r.side.t_origin = t.d;
         r.side.tip = t.tip;
-        job.carried = carried_list(t.x, t.h);
-        std::vector<Hash32> ids;
-        for (const ReceiptBodyV3& c : job.carried) ids.push_back(receipt_id(c));
-        const std::optional<Hash32> rr = tree_->next_receipts_root(t.tip, ids);
-        if (!rr) return std::nullopt;
-        r.side.receipts_root = *rr;
+        job.carried = t.carried->bodies;
+        job.carried_seq = t.carried->seq;
+        if (!t.carried->receipts_root) return std::nullopt;
+        r.side.receipts_root = *t.carried->receipts_root;
         r.side.window_root = t.window.window_root;
         r.side.mmr_root = t.window.mmr_root;
         r.side.fee_rate_bp = cfg_.owner_fee_bp;
@@ -1529,7 +1618,8 @@ public:
         } own_pow_reset{own_pow_};  // on every exit, a RandomxFailure among them
         NodeEventResult out;
         const CarrierNode* tip = tree_->find(job.tip);
-        if (tip != nullptr && job.tip == tree_->best().id && job.h >= tip->H) {
+        const bool on_best = tip != nullptr && job.tip == tree_->best().id && job.h >= tip->H;
+        if (on_best && job.carried_seq == carried_seq_) {
             CarrierBodyV3 c;
             c.own = r;
             c.carried = job.carried;
@@ -1544,6 +1634,10 @@ public:
             std::vector<std::uint8_t> body;
             encode_receipt_body_v3(r, body);
             out = on_receipt_body(kOwnPeer, body);
+            if (on_best) {  // the job's list is not the current one: a receipt (watched while pending)
+                ++demoted_.own;
+                if (out.action == NodeAction::Pending) demoted_watch_.insert(own_id);
+            }
         }
         return out;
     }
@@ -2638,9 +2732,11 @@ private:
         return out;
     }
 
-    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) the phase-1 start of a restart
-    // replay (the first position above the tree's root with H(x) > H(q0 - 1) - F - Fresh, q0 = max(base_pos + 1,
-    // L - J + 1)), P-04 = max(the backfill formula, J).
+    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) = one position below the first
+    // position x with H(x) >= f(L) - Fresh, f(L) the P-37 floor at the anchor (max(b0, H(anchor - J - J_0) -
+    // 2 x (F + Fresh) + 1)), the anchor base_pos + 1 (the lowest best tip a switch of this session reaches), x searched
+    // in [the first record above genesis, q0 - 1], q0 = max(base_pos + 1, L - J + 1) (the store head's base);
+    // P-04 = max(the backfill formula, J).
     std::uint64_t own_body_horizon() const {
         const std::uint64_t tip = store_->tip_pos();
         const std::uint64_t J = store_->journal_depth();
@@ -2650,9 +2746,14 @@ private:
         const LaneView v = store_->view_at(store_->best_tip());
         const std::uint64_t lo = std::max(tree_->genesis().pos + 1, store_->first_record_pos());
         if (!v.ok() || q0 == 0 || q0 - 1 > tip || q0 - 1 < lo) return std::min(back, q0 > 0 ? q0 - 1 : 0);
-        const std::uint64_t span = cfg_.p.open_bins + cfg_.p.fresh_max;
-        const std::uint64_t hq = v.record(q0 - 1);
-        const std::uint64_t floor_h = hq > span ? hq - span : 0;
+        const std::uint64_t anchor = store_->base_pos() + 1;
+        const std::uint64_t j0 = admit_j0(cfg_.p);
+        const std::uint64_t dj = J > UINT64_MAX - j0 ? UINT64_MAX : J + j0;
+        const std::uint64_t at = anchor > dj ? anchor - dj : 0;
+        const std::uint64_t ha = v.record(std::max(at, lo));
+        const std::uint64_t span2 = 2 * (cfg_.p.open_bins + cfg_.p.fresh_max);
+        const std::uint64_t f = std::max(store_->b0(), (ha > span2 ? ha - span2 : 0) + 1);
+        const std::uint64_t floor_h = f > cfg_.p.fresh_max + 1 ? f - cfg_.p.fresh_max - 1 : 0;
         // H is monotone along the chain: the first x in [lo, q0 - 1] with H(x) > floor_h
         std::uint64_t a = lo, b = q0 - 1;
         while (a < b) {
@@ -2662,7 +2763,7 @@ private:
             else
                 a = m + 1;
         }
-        return std::min(a, back);
+        return std::min(a > 0 ? a - 1 : 0, back);
     }
 
     static ServeResult token(ServeResult r, FrameToken t) {
@@ -3102,6 +3203,8 @@ private:
         own_prefix_.clear();
         pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap);
         repend_watch_.clear();  // the re-pended receipts left with the pending set
+        demoted_watch_.clear();
+        carried_void();         // the current list was built on the replaced state
         amounts_.clear();
         deferred_ = DeferredCarriers(cfg_.waiting_cap ? cfg_.waiting_cap : waiting_cap_default());
         parent_asked_.clear();
@@ -3239,32 +3342,56 @@ private:
     }
 
     // ---- E3: the carried list ----
-    // Every pending receipt a carrier at x may carry: its origin bin open on the
-    // best chain at x - 1, h(r) <= h(c) + Fresh, not placed on the best chain,
-    // and its tip's branch judged by the S3b-4a walk (the ruling-40 boundary
+    // Every pending receipt a carrier on `tip` may carry: its origin bin open on
+    // the chain at tip, h(r) <= h(c) + Fresh, not placed on that chain, and its
+    // tip's branch judged by the S3b-4a walk from tip (the ruling-40 boundary
     // and the closure leave it out); the first R_MAX in the canonical order.
-    std::vector<ReceiptBodyV3> carried_list(std::uint64_t x, std::uint64_t h_c) {
-        std::vector<ReceiptBodyV3> out;
-        const CarrierNode& best = tree_->best();
-        const LaneView bv = store_->view_at(best.id);
-        if (!bv.ok()) return out;
-        const std::uint64_t H_parent = bv.record(bv.pos());
-        const AdmitEnv e = env();
-        const OwnChain chain(e, best.id);
-        ClosureWalk walk(e, chain);
-        std::vector<std::pair<CarriedKey, const PendingReceipt*>> ok;
-        for (const PendingReceipt* r : pending_.all()) {
-            if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
-            if (bv.placed_open(r->id)) continue;
-            const WalkResult w = walk.walk_tip(r->body.side.tip);
-            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
-            ok.emplace_back(CarriedKey{r->h, r->id}, r);
+    // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
+    // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
+    // relation is a strict total order and the m selected, in order, are the first m of a full sort.
+    // The set: the bodies, their ids and receipts_root = next_receipts_root(tip, ids) (a view at tip that is not ok:
+    // the empty list).
+    std::shared_ptr<CarriedSet> carried_build(const Hash32& tip, std::uint64_t h_c) {
+        std::shared_ptr<CarriedSet> out = std::make_shared<CarriedSet>();
+        out->tip = tip;
+        out->h_c = h_c;
+        ++carried_stats_.builds;
+        const LaneView bv = store_->view_at(tip);
+        if (bv.ok()) {
+            const std::uint64_t H_parent = bv.record(bv.pos());
+            const AdmitEnv e = env();
+            const OwnChain chain(e, tip);
+            ClosureWalk walk(e, chain);
+            struct Keyed {
+                std::uint64_t bin = 0;  // h(r)
+                Hash32 tb{};            // carried_tiebreak(id, tip)
+                const PendingReceipt* r = nullptr;
+            };
+            std::vector<Keyed> ok;
+            for (const PendingReceipt* r : pending_.all()) {
+                if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
+                if (bv.placed_open(r->id)) continue;
+                const WalkResult w = walk.walk_tip(r->body.side.tip, false);
+                carried_stats_.walked_copied += w.walked.size();
+                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+                ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r});
+            }
+            const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
+            std::partial_sort(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(m), ok.end(),
+                              [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; });
+            out->bodies.reserve(m);
+            for (std::size_t i = 0; i < m; ++i) out->bodies.push_back(ok[i].r->body);
         }
-        std::sort(ok.begin(), ok.end(),
-                  [&](const auto& a, const auto& b) { return carried_key_less(a.first, b.first, best.id); });
-        for (std::size_t i = 0; i < ok.size() && out.size() < cfg_.p.r_max; ++i) out.push_back(ok[i].second->body);
-        (void)x;
+        out->ids.reserve(out->bodies.size());
+        for (const ReceiptBodyV3& c : out->bodies) out->ids.push_back(receipt_id(c));
+        out->receipts_root = tree_->next_receipts_root(tip, out->ids);
         return out;
+    }
+
+    // The carried-list tiebreak of one eligible receipt (one per receipt per build).
+    Hash32 key_tiebreak(const Hash32& id, const Hash32& parent_id) {
+        ++carried_stats_.keyed;
+        return carried_tiebreak(id, parent_id);
     }
 
     // ---- E8: one receipt body ----
@@ -3596,6 +3723,13 @@ private:
                 if (placed) count_carry_bins(v, r, wt->second);
                 repend_watch_.erase(wt);
             }
+            if (const auto dw = gone ? demoted_watch_.find(r.id) : demoted_watch_.end(); dw != demoted_watch_.end()) {
+                if (placed)
+                    ++(placed_live(v, r) ? demoted_.live : demoted_.dead);
+                else
+                    ++demoted_.sealed;
+                demoted_watch_.erase(dw);
+            }
             return gone;
         });
         for (auto it = repend_watch_.begin(); it != repend_watch_.end();) {  // evicted from the pending set meanwhile
@@ -3605,6 +3739,14 @@ private:
             }
             ++switches_.evicted;
             it = repend_watch_.erase(it);
+        }
+        for (auto it = demoted_watch_.begin(); it != demoted_watch_.end();) {  // evicted from the pending set meanwhile
+            if (pending_.holds(*it)) {
+                ++it;
+                continue;
+            }
+            ++demoted_.evicted;
+            it = demoted_watch_.erase(it);
         }
         for (auto it = amounts_.begin(); it != amounts_.end();)  // the keys whose origin bin sealed at the best tip
             it = open_at(H, it->second.bin, cfg_.p.open_bins) ? std::next(it) : amounts_.erase(it);
@@ -3628,6 +3770,13 @@ private:
         switches_.carry_bins_max = std::max(switches_.carry_bins_max, bins);
     }
 
+    // A pending receipt placed on the best chain: its placement's #17 at placement (live); a placement not found: dead.
+    static bool placed_live(const LaneView& v, const PendingReceipt& r) {
+        for (const Placement* e : v.entries(r.h, v.pos()))
+            if (e->id == r.id) return e->live;
+        return false;
+    }
+
     // Each watched own carrier: orphaned when the best chain no longer holds it at its position; confirmed (no longer
     // watched) once it is below the journal base.
     void watch_own_carriers() {
@@ -3646,7 +3795,7 @@ private:
     }
 
     // The receipts this node holds pending that a carrier with room for more (fewer than R_MAX carried) did not carry
-    // although the honest carried list at its parent holds them (E3, carried_list's predicate at the carrier's parent):
+    // although the honest carried list at its parent holds them (E3, carried_build's predicate at the carrier's parent):
     // the origin bin open there, h(r) <= h(c) + Fresh, not placed on the parent's chain, the tip's branch passing the
     // S3b-4a walk from it (on the chain, or placed within J_0); never a receipt whose tip is the carrier's parent: it
     // competes for the carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also
@@ -3678,7 +3827,8 @@ private:
                 chain.emplace(e, parent);
                 walk.emplace(e, *chain);
             }
-            const WalkResult w = walk->walk_tip(p->body.side.tip);
+            const WalkResult w = walk->walk_tip(p->body.side.tip, false);
+            carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
             known.push_back(p->id);
         }
@@ -4034,6 +4184,11 @@ private:
     std::vector<Hash32> repended_out_;  // re-pended by a switch, not yet taken for the relay (take_repended)
     std::map<Hash32, std::uint64_t> repend_watch_;  // re-pended by a switch and still pending (at most the pending cap)
                                                     // -> the record at the new tip at that switch
+    std::set<Hash32> demoted_watch_;  // own receipts of a job whose list was not current, still pending
+    DemotedCounts demoted_;
+    std::shared_ptr<const CarriedSet> carried_cur_;  // the current carried list (none: void)
+    std::uint64_t carried_seq_ = 0;                  // the seq of the current list; moved on by each change and void
+    std::uint64_t carried_h_ = 0;                    // h_c of the last tick
     struct AmountKey {
         std::uint64_t bin = 0;  // the origin bin
         std::uint64_t first = 0;
@@ -4047,6 +4202,7 @@ private:
     std::uint64_t own_orphaned_ = 0;
     WindowFlagCounts win_flags_;
     mutable std::uint64_t open_state_calls_ = 0;
+    CarriedStats carried_stats_;
     StatusSample sample_;                    // the status line's open state and liveness (status_sample)
     std::optional<std::uint64_t> sample_s_;  // when they were computed
     std::map<std::uint64_t, U128> jbelow_;      // a joined node: the bound work its prunes moved below the floor

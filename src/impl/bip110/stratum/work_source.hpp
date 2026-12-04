@@ -174,6 +174,10 @@ public:
     nlohmann::json                       get_current_work_template() const override;
     std::vector<std::string>             get_stratum_merkle_branches() const override { return {}; }
     std::pair<std::string, std::string>  get_coinbase_parts() const override { return {"", ""}; }
+    /// The txids of the transactions (after the coinbase) of the job whose
+    /// coinb1 is `coinb1_hex`; empty when unknown. Read-only (diagnostics,
+    /// KATs).
+    std::vector<uint256> frozen_txids(const std::string& coinb1_hex) const;
     core::stratum::CoinbaseResult        build_connection_coinbase(
         const uint256& prev_share_hash,
         const std::string& extranonce1_hex,
@@ -245,6 +249,11 @@ public:
     void set_mempool(bip110::coin::Mempool* mp, bool serve, std::function<bool()> ready_fn)
     { mempool_ = mp; serve_txs_ = serve; utxo_ready_fn_ = std::move(ready_fn); }
 
+    /// Which mempool transactions a template may carry, asked by the stored
+    /// copy's wtxid (main_bip110: the announce quorum); unset, none. An
+    /// ineligible entry leaves the candidates with its in-pool children.
+    void set_tx_eligibility(std::function<bool(const uint256&)> f) { tx_eligible_ = std::move(f); }
+
     // Lock-safe copy of the per-connection worker registry for the shared
     // dashboard (set_stratum_workers_fn / set_stratum_hashrate_fn on the web
     // MiningInterface). The stratum sessions register/update here (workers_) but
@@ -304,6 +313,7 @@ private:
     bip110::coin::Mempool*       mempool_{nullptr};
     bool                         serve_txs_{false};
     std::function<bool()>        utxo_ready_fn_;
+    std::function<bool(const uint256&)> tx_eligible_;  // see set_tx_eligibility
 
     mutable std::mutex           workers_mutex_;
     std::map<std::string, core::stratum::WorkerInfo> workers_;

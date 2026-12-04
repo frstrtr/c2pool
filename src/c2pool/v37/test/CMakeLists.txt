@@ -342,7 +342,7 @@ if (BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/src/impl/xmr/stratum/xmr_stratum.cpp)
     target_compile_features(v37_xmr_stratum_resume_kat PRIVATE cxx_std_20)
     target_include_directories(v37_xmr_stratum_resume_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_coin Threads::Threads)
+    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_pathb xmr_coin Threads::Threads)
     add_test(NAME v37_xmr_stratum_resume_kat COMMAND v37_xmr_stratum_resume_kat)
     # v37_xmr_stratum_dos_kat (NET-DOS, stratum): the listener's DoS policy over
     # loopback from 127.0.0.x source addresses -- the minimum requested

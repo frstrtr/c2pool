@@ -302,16 +302,52 @@ TEST(DashStableUnlockRelay, InstanceKeyedPeerIsNotPushedAShareListingAnUnlockByT
     EXPECT_FALSE(payload_contains(*shares, h_unlock))
         << "a share listing a version 2 unlock by its txid was pushed to a non-c2pool peer";
 
+    // #950 standing set: both txs are in the current template, so the ordinary
+    // tx reaches this peer in the standing remember_tx (register_template_txs)
+    // and stays remembered; send_shares opens no remember/forget bracket for it.
     const Frame* remember = find_frame(frames, "remember_tx");
     ASSERT_NE(remember, nullptr) << "control: the ordinary tx is remembered first";
     EXPECT_TRUE(payload_contains(*remember, tx_bytes(plain)));
-    EXPECT_FALSE(payload_contains(*remember, tx_bytes(unlock)));
+    for (const Frame& f : frames) {
+        if (f.command == "remember_tx")
+            EXPECT_FALSE(payload_contains(f, tx_bytes(unlock)))
+                << "a version 2 unlock body was remembered to a non-c2pool peer";
+        if (f.command == "forget_tx")
+            EXPECT_FALSE(payload_contains(f, h_unlock))
+                << "no forget_tx entry for a tx this peer was not sent";
+    }
+    EXPECT_EQ(find_frame(frames, "forget_tx"), nullptr)
+        << "the ordinary tx is standing, so it is not forgotten after the send";
+}
 
+TEST(DashStableUnlockRelay, InstanceKeyedPeerIsNotForgottenAnUnlockItWasNeverSent)
+{
+    // The standing set's leaver forget_tx (template transition) must name only
+    // ids this peer was sent: a non-c2pool peer never got the unlock body, so
+    // forgetting its stable txid would name an id it never stored.
+    const RealBlock& b = block_1599900();
+    const size_t iu = first_index(b, true), it = first_index(b, false);
+    ASSERT_NE(iu, 0u);
+    ASSERT_NE(it, 0u);
+    const auto& unlock = b.block.m_txs[iu];
+    const auto& plain  = b.block.m_txs[it];
+    const uint256 h_unlock = b.txids[iu], h_plain = b.txids[it];
+
+    RelayRig rig(0x2c2c'0a6e'7000'000aull, "17.0-kat");
+    rig.node->register_template_txs(
+        {dash::coin::Transaction(unlock), dash::coin::Transaction(plain)}, {h_unlock, h_plain});
+    rig.node->register_template_txs({}, {});  // the next template holds neither
+
+    const auto frames = rig.frames();
+    const Frame* remember = find_frame(frames, "remember_tx");
+    ASSERT_NE(remember, nullptr) << "control: the ordinary tx was made standing";
+    EXPECT_TRUE(payload_contains(*remember, tx_bytes(plain)));
+    EXPECT_FALSE(payload_contains(*remember, tx_bytes(unlock)));
     const Frame* forget = find_frame(frames, "forget_tx");
-    ASSERT_NE(forget, nullptr) << "control: the ordinary tx is forgotten after";
+    ASSERT_NE(forget, nullptr) << "control: the ordinary tx left the template and is forgotten";
     EXPECT_TRUE(payload_contains(*forget, h_plain));
     EXPECT_FALSE(payload_contains(*forget, h_unlock))
-        << "no forget_tx entry for a tx this peer was not sent";
+        << "forget_tx named a stable unlock txid this peer was never sent";
 }
 
 TEST(DashStableUnlockRelay, InstanceKeyedPeerGetsNothingWhenEveryShareListsAnUnlock)
@@ -360,12 +396,14 @@ TEST(DashStableUnlockRelay, C2poolPeerIsPushedTheUnlockShare)
     ASSERT_NE(shares, nullptr);
     EXPECT_TRUE(payload_contains(*shares, h_unlock));
     EXPECT_TRUE(payload_contains(*shares, h_plain));
+    // #950 standing set: a c2pool peer keys by txid, so both template txs are
+    // made standing (unlock included) and no send_shares bracket is needed.
     const Frame* remember = find_frame(frames, "remember_tx");
     ASSERT_NE(remember, nullptr);
     EXPECT_TRUE(payload_contains(*remember, tx_bytes(unlock)));
-    const Frame* forget = find_frame(frames, "forget_tx");
-    ASSERT_NE(forget, nullptr);
-    EXPECT_TRUE(payload_contains(*forget, h_unlock));
+    EXPECT_TRUE(payload_contains(*remember, tx_bytes(plain)));
+    EXPECT_EQ(find_frame(frames, "forget_tx"), nullptr)
+        << "standing txs are not forgotten after the send";
 }
 
 TEST(DashStableUnlockRelay, InstanceKeyedPeerIsPushedAnUnlockListedByInstanceHash)

@@ -489,14 +489,17 @@ public:
     ClosureWalk(const AdmitEnv& env, const OwnChain& own) : env_(env), own_(own), closure_(true) {}
 
     // The walk of a carried receipt's tip t.
-    // claim_based, walked and refuted_sets accumulate over the frame's tips.
-    WalkResult walk_tip(const Hash32& t) {
+    // claim_based, walked and refuted_sets accumulate over the frame's tips. with_sets false: walked, refuted_sets
+    // and tokens are left empty (the walk and its verdict are the same).
+    WalkResult walk_tip(const Hash32& t, bool with_sets = true) {
         WalkResult out;
         const Res r = resolve_id(t);
         out.claim_based = claim_;
-        out.walked.assign(walked_.begin(), walked_.end());
-        out.refuted_sets = refuted_;
-        out.tokens = tokens_;
+        if (with_sets) {
+            out.walked.assign(walked_.begin(), walked_.end());
+            out.refuted_sets = refuted_;
+            out.tokens = tokens_;
+        }
         switch (r.kind) {
             case Kind::Pass:
                 out.f = r.st->f;
@@ -1172,6 +1175,12 @@ inline AdmitResult window_defer(const AdmitEnv& env, const TipWindow& tw, const 
         case WindowDefer::Inconsistent: return defer(Missing::MissingBlock, row, idx, tw.missing_id);
         case WindowDefer::MissingWeights: return defer(Missing::MissingWeights, row, idx, tw.missing_id);
         case WindowDefer::MissingBucket: {
+            if (tw.pending && !env.store.adopt_bound()) {
+                // a pending bin of a store without an adopt bound: no served bucket fills it (no fetch, no re-run)
+                AdmitResult r = defer(Missing::MissingEntries, row, idx);
+                r.fetch_bin = tw.missing_bin;
+                return r;
+            }
             // FC_GETBUCKETS at a bound carrier on the best chain above the bin's seal
             AdmitResult r = defer(Missing::MissingBucket, row, idx, env.store.best_tip());
             r.fetch_bin = tw.missing_bin;

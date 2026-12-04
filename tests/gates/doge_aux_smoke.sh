@@ -37,7 +37,7 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=ON
 fi
-cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j"$(nproc)"
+cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j"${GATE_BUILD_JOBS:-$(nproc)}"
 
 # 2. Run from build/ (false-green trap: wrong CWD prints "No tests were found!!!"
 #    and EXITS 0).

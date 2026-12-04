@@ -747,6 +747,11 @@ void jobs_wait_for_login()
 
 } // namespace pa
 
+// (20) relayed transactions in the template (bip110_relay_template_kat.cpp).
+int run_relay_template_kat();
+// (21) finality in the template's block (bip110_template_finality_kat.cpp).
+int run_template_finality_kat();
+
 int main() {
     using namespace bip110::coin;
     std::printf("bip110_m3_serving_kat — daemonless tx-serving reward-safety\n");
@@ -873,7 +878,7 @@ int main() {
         ConfirmedInputView real_view;
         real_view.is_confirmed_mature = [&utxo](const uint256& h, uint32_t i) -> bool {
             core::coin::Outpoint o(h, i); core::coin::Coin c;
-            return utxo.get_coin(o, c) && c.is_mature(1000, core::coin::LTC_LIMITS);
+            return utxo.get_coin(o, c) && c.is_mature(1001, bip110::coin::BIP110_LIMITS);
         };
         real_view.script_of = [&utxo](const uint256& h, uint32_t i)
             -> std::optional<std::vector<unsigned char>> {
@@ -1121,14 +1126,14 @@ int main() {
             return std::vector<unsigned char>(p, p + packed.size());
         };
         std::vector<std::vector<unsigned char>> body = { ser(P), ser(K) };
-        auto resum = bip110::stratum::xcheck_resum_fees(body, utxo_get, core::coin::LTC_LIMITS);
+        auto resum = bip110::stratum::xcheck_resum_fees(body, utxo_get, bip110::coin::BIP110_LIMITS);
         const uint64_t honest = 50000 + 30000;
         expect("xcheck re-sum resolves the honest fee (80000)", resum.has_value() && *resum == honest);
         expect("tampered fee_total (honest+1000) MISMATCHES the re-sum", !(resum && *resum == honest + 1000));
 
         // Unresolvable: child alone, parent neither decoded-earlier nor in view.
         std::vector<std::vector<unsigned char>> orphan = { ser(K) };
-        auto ru = bip110::stratum::xcheck_resum_fees(orphan, utxo_get, core::coin::LTC_LIMITS);
+        auto ru = bip110::stratum::xcheck_resum_fees(orphan, utxo_get, bip110::coin::BIP110_LIMITS);
         expect("orphan child ⇒ re-sum unresolvable (nullopt)", !ru.has_value());
     }
 
@@ -1283,53 +1288,53 @@ int main() {
     {
         std::string why;
         const uint256 op1h = h_of(0x51);
-        const int64_t maxm = core::coin::LTC_LIMITS.max_money;
+        const int64_t maxm = bip110::coin::BIP110_LIMITS.max_money;
 
         // A. WITHIN-TX DUP INPUT (CVE-2018-17144). PRE-FIX the pricer double-
         //    counts the coin ⇒ FABRICATED fee 2*100000-150000 = 50000.
         auto dup = mk_tx_multi({{op1h, 0}, {op1h, 0}}, {150000});
         expect("A dup-input REJECT bad-txns-inputs-duplicate",
-               !check_transaction(dup, core::coin::LTC_LIMITS, why) && why == "bad-txns-inputs-duplicate");
+               !check_transaction(dup, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-inputs-duplicate");
         // B. EMPTY VOUT. PRE-FIX priced fee = whole input (100000).
         auto evout = mk_tx_multi({{op1h, 0}}, {});
         expect("B empty-vout REJECT bad-txns-vout-empty",
-               !check_transaction(evout, core::coin::LTC_LIMITS, why) && why == "bad-txns-vout-empty");
+               !check_transaction(evout, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-vout-empty");
         // C. EMPTY VIN.
         auto evin = mk_tx_multi({}, {1000});
         expect("C empty-vin REJECT bad-txns-vin-empty",
-               !check_transaction(evin, core::coin::LTC_LIMITS, why) && why == "bad-txns-vin-empty");
+               !check_transaction(evin, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-vin-empty");
         // D. NEGATIVE OUTPUT — single, and hidden inside a netting {+X,-X} pair
         //    (per-output check precedes summation, so a negative cannot hide).
         auto negv = mk_tx_multi({{op1h, 0}}, {-1});
         expect("D negative-output REJECT bad-txns-vout-negative",
-               !check_transaction(negv, core::coin::LTC_LIMITS, why) && why == "bad-txns-vout-negative");
+               !check_transaction(negv, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-vout-negative");
         auto netv = mk_tx_multi({{op1h, 0}}, {100000, -100000});
         expect("D netting {+X,-X} STILL REJECT bad-txns-vout-negative",
-               !check_transaction(netv, core::coin::LTC_LIMITS, why) && why == "bad-txns-vout-negative");
+               !check_transaction(netv, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-vout-negative");
         // E. OVERFLOW — single > MAX_MONEY, and two below-cap summing above.
         auto over1 = mk_tx_multi({{op1h, 0}}, {maxm + 1});
         expect("E single>MAX_MONEY REJECT bad-txns-vout-toolarge",
-               !check_transaction(over1, core::coin::LTC_LIMITS, why) && why == "bad-txns-vout-toolarge");
+               !check_transaction(over1, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-vout-toolarge");
         auto over2 = mk_tx_multi({{op1h, 0}}, {maxm - 10, 100});
         expect("E sum>MAX_MONEY REJECT bad-txns-txouttotal-toolarge",
-               !check_transaction(over2, core::coin::LTC_LIMITS, why) && why == "bad-txns-txouttotal-toolarge");
+               !check_transaction(over2, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-txouttotal-toolarge");
         // F. COINBASE-IN-MEMPOOL + prevout-null in a non-coinbase.
         auto cb = mk_tx_multi({{uint256::ZERO, 0xffffffff}}, {5000000000LL});
         cb.vin[0].scriptSig.m_data = std::vector<unsigned char>(10, 0x00);  // 2..100 bytes
         expect("F coinbase-in-mempool REJECT coinbase",
-               !check_transaction(cb, core::coin::LTC_LIMITS, why) && why == "coinbase");
+               !check_transaction(cb, bip110::coin::BIP110_LIMITS, why) && why == "coinbase");
         auto pnull = mk_tx_multi({{op1h, 0}, {uint256::ZERO, 0xffffffff}}, {1000});
         expect("F prevout-null (2-vin non-coinbase) REJECT bad-txns-prevout-null",
-               !check_transaction(pnull, core::coin::LTC_LIMITS, why) && why == "bad-txns-prevout-null");
+               !check_transaction(pnull, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-prevout-null");
         // G. OVERSIZE — base_size*4 > RDTS 800000 (base > 200000 bytes).
         auto big = mk_tx_multi({{op1h, 0}}, {1000});
         big.vin[0].scriptSig.m_data = std::vector<unsigned char>(250000, 0x00);
         expect("G oversize REJECT bad-txns-oversize",
-               !check_transaction(big, core::coin::LTC_LIMITS, why) && why == "bad-txns-oversize");
+               !check_transaction(big, bip110::coin::BIP110_LIMITS, why) && why == "bad-txns-oversize");
         // Sanity: an honest 1-in/1-out spend PASSES.
         auto honest = mk_tx_multi({{op1h, 0}}, {90000});
         expect("honest 1-in/1-out spend PASSES check_transaction",
-               check_transaction(honest, core::coin::LTC_LIMITS, why));
+               check_transaction(honest, bip110::coin::BIP110_LIMITS, why));
     }
 
     // ── (15b) PRODUCTION-PATH PROBE re-run (the exact shape Fable used) ───────
@@ -1418,20 +1423,20 @@ int main() {
         // (i) within-tx dup — caught by the template-wide seen-outpoint set.
         auto dupb = mk_tx_multi({{fund, 0}, {fund, 0}}, {150000});
         expect("xcheck within-tx-dup body ⇒ nullopt",
-               !bip110::stratum::xcheck_resum_fees({ ser(dupb) }, utxo_get, core::coin::LTC_LIMITS).has_value());
+               !bip110::stratum::xcheck_resum_fees({ ser(dupb) }, utxo_get, bip110::coin::BIP110_LIMITS).has_value());
         // (ii) two txs spending the same outpoint — across-tx double-spend.
         auto s1 = mk_tx_multi({{fund, 0}}, {150000});
         auto s2 = mk_tx_multi({{fund, 0}}, {140000});
         expect("xcheck across-tx double-spend body ⇒ nullopt",
-               !bip110::stratum::xcheck_resum_fees({ ser(s1), ser(s2) }, utxo_get, core::coin::LTC_LIMITS).has_value());
+               !bip110::stratum::xcheck_resum_fees({ ser(s1), ser(s2) }, utxo_get, bip110::coin::BIP110_LIMITS).has_value());
         // (iii) empty-vout — structural floor (pre-fix priced fee=value_in, PASSED).
         auto eb = mk_tx_multi({{fund, 0}}, {});
         expect("xcheck empty-vout body ⇒ nullopt",
-               !bip110::stratum::xcheck_resum_fees({ ser(eb) }, utxo_get, core::coin::LTC_LIMITS).has_value());
+               !bip110::stratum::xcheck_resum_fees({ ser(eb) }, utxo_get, bip110::coin::BIP110_LIMITS).has_value());
         // Control: two DISTINCT-outpoint honest txs re-sum fine (50000+20000).
         auto h1 = mk_tx_multi({{fund, 0}},  {150000});
         auto h2 = mk_tx_multi({{fund2, 0}}, {180000});
-        auto rok = bip110::stratum::xcheck_resum_fees({ ser(h1), ser(h2) }, utxo_get, core::coin::LTC_LIMITS);
+        auto rok = bip110::stratum::xcheck_resum_fees({ ser(h1), ser(h2) }, utxo_get, bip110::coin::BIP110_LIMITS);
         expect("xcheck honest distinct-outpoint pair re-sums (70000)", rok.has_value() && *rok == 70000);
     }
 
@@ -1472,6 +1477,12 @@ int main() {
 
     // ── (19) sharechain jobs wait for the login; a share carries its job's payout
     pa::jobs_wait_for_login();
+
+    // ── (20) relayed transactions in the template (bip110_relay_template_kat.cpp)
+    g_fail += run_relay_template_kat();
+
+    // ── (21) finality in the template's block (bip110_template_finality_kat.cpp)
+    g_fail += run_template_finality_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

@@ -1025,6 +1025,36 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
+    // Per-peer remembered-tx cap, send side: the remember_tx below stays under
+    // the receiver's MAX_REMEMBERED_TXS_SIZE (100 + packed size per tx). Shares
+    // past the longest prefix that fits stay unsent this round.
+    {
+        const std::size_t fits = btc::remember_cap_prefix(
+            per_share_refs, btc::Peer::MAX_REMEMBERED_TXS_SIZE,
+            [&](const uint256& th) {
+                return !peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th);
+            },
+            [&](const uint256& th) -> std::int64_t {
+                auto it = m_known_txs.find(th);
+                if (it == m_known_txs.end())
+                    return 0;
+                return btc::Peer::remembered_tx_charge(static_cast<std::int64_t>(
+                    pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            });
+        if (fits < shares.size())
+        {
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << ": their txs would reach the peer's remembered-tx cap ("
+                        << btc::Peer::MAX_REMEMBERED_TXS_SIZE << " bytes)";
+            shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());
+            per_share_refs.erase(per_share_refs.begin() + static_cast<std::ptrdiff_t>(fits),
+                                 per_share_refs.end());
+            if (shares.empty())
+                return {};
+        }
+    }
+
     // Collect transactions the peer doesn't know about, over the surviving
     // (backable) shares only.
     std::set<uint256> needed_txs;
@@ -1602,6 +1632,15 @@ void NodeImpl::load_persisted_shares()
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
+            // V34/V35: a share whose address the reference cannot pay is
+            // invalid (share_init_verify rejects it on receipt); one stored
+            // before that check is not loaded.
+            bool address_payable = true;
+            share.ACTION({ address_payable = share_address_payable(*obj); });
+            if (!address_payable) {
+                ++skipped_load;
+                continue;
+            }
             if (!m_chain->contains(share.hash()))
             {
                 m_tracker.add(share);

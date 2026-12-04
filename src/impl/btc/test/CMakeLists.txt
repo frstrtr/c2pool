@@ -13,6 +13,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         block_broadcast_guard_test.cpp
         broadcast_gate_test.cpp
         broadcast_lock_discipline_test.cpp
+        btc_header_chain_checks_test.cpp
         cmpct_bitcoind_vector_test.cpp
         coin_peer_manager_test.cpp
         coin_peer_pool_p2p_test.cpp
@@ -45,6 +46,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
         relay_quorum_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reorg_supersede_test.cpp
         rpc_conf_test.cpp
         rpc_send_deadline_test.cpp
@@ -70,6 +72,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         check_transaction_test.cpp
         template_sigops_test.cpp
         coinbase_budget_test.cpp
+        v35_address_test.cpp
+        version_follow_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
         template_finality_test.cpp
