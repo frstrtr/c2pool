@@ -100,6 +100,7 @@
 #include <impl/dash/coin/compact_block_receive.hpp>      // #968a: BIP152 cmpctblock/blocktxn receive state machine
 #include <impl/dash/coin/compact_negotiation.hpp>        // #968a slice 2: BIP152 sendcmpct negotiation
 #include <impl/dash/coin/proactive_rotation_policy.hpp>  // PR-3: LOW-RATE proactive rotation decision helpers (pure, shared with the KAT)
+#include <impl/dash/coin/locked_tx_request.hpp>  // asks peers for the tx of a verified lock we hold without it
 
 #include <algorithm>
 #include <array>
@@ -998,6 +999,44 @@ private:
             peer->write(getdata_msg);
         }
     }
+
+    /// Locked-tx lane (locked_tx_request.hpp), one pass per pool tick: the
+    /// getdata(MSG_TX) for the txs of verified locks we hold without the tx.
+    /// Rides the tx-pull lane's rules: strict tip-body priority (nothing goes
+    /// out while a tracked body is outstanding) and only while the tx pull is
+    /// armed; the tx comes back through the `tx` handler into normal
+    /// admission. Its own bounds (per peer, in total, retry interval, max
+    /// attempts) keep it off the general tx budget.
+    void service_locked_tx_requests(int64_t now)
+    {
+        if (m_locked_tx_req.tracked() == 0) return;
+        if (!m_tx_pull_enabled) return;
+        if (!m_pending_bodies.empty()) return;   // tip body still wins
+        std::vector<std::string> peers;
+        peers.reserve(m_pool.size());
+        for (const auto& up : m_pool)
+            if (up->handshake.complete() && up->disconnect_reason.empty())
+                peers.push_back(up->key);
+        const auto before = m_locked_tx_req.counters().gave_up;
+        for (const auto& a : m_locked_tx_req.tick(now, peers, m_locked_tx_wanted)) {
+            PeerSession* peer = find_peer(a.peer);
+            if (peer == nullptr) {
+                m_locked_tx_req.on_peer_gone(a.peer);
+                continue;
+            }
+            ++m_locked_tx_getdata;
+            auto getdata_msg = message_getdata::make_raw(
+                {inventory_type(inventory_type::tx, a.txid)});
+            peer->write(getdata_msg);
+        }
+        if (const auto n = m_locked_tx_req.counters().gave_up - before)
+            LOG_INFO << "[" << m_chain_label << "] locked tx: no peer delivered " << n
+                     << " tx(s) after " << m_locked_tx_req.limits().max_attempts
+                     << " asks each; no longer asking (the locks stay held)";
+    }
+    LockedTxRequester                   m_locked_tx_req;
+    std::function<bool(const uint256&)> m_locked_tx_wanted;
+    uint64_t                            m_locked_tx_getdata{0};
 
     // ── MEMPOOL INGEST (phase 1): the MSG_TX pull ────────────────────────
     // The whole reason every embedded template is EMPTY. inv_type_is_pulled()
@@ -2246,6 +2285,28 @@ public:
         if (!on) m_tx_pull_inflight.clear();
     }
     bool tx_pull_enabled() const { return m_tx_pull_enabled; }
+
+    /// Ask peers for the tx of a VERIFIED lock we hold without it (the
+    /// maintainer's on_locked_tx_missing sink). `source`: the peer that
+    /// delivered the lock, asked first ("" = unknown). Queued only; the
+    /// getdata goes out on the pool tick, and only while the tx pull is
+    /// armed. False when it is already wanted, was given up on lately (unless
+    /// `after_clear`: its lock's confirming block left the active chain), or
+    /// the tx pull is off.
+    bool request_locked_tx(const uint256& txid, const std::string& source,
+                           bool after_clear = false)
+    {
+        if (!m_tx_pull_enabled) return false;
+        return m_locked_tx_req.want(txid, source, now_sec(), after_clear);
+    }
+    /// Whether a queued locked tx is still wanted when its ask is due (the
+    /// tx arrived or was mined meanwhile => dropped). Unset: always.
+    void set_locked_tx_wanted_fn(std::function<bool(const uint256&)> fn)
+    {
+        m_locked_tx_wanted = std::move(fn);
+    }
+    const LockedTxRequester& locked_tx_requester() const { return m_locked_tx_req; }
+    uint64_t locked_tx_getdata_count() const { return m_locked_tx_getdata; }
 
     /// Arm the BLS-verified isdlock lane (new_isdlock → maintainer BLS gate →
     /// G4 conflict-tx-lock adoption). OFF by default: an explicit operator
@@ -4158,6 +4219,7 @@ private:
 
         m_retired_pings_sent += p->liveness.pings_sent();
         m_retired_pongs_matched += p->liveness.pongs_matched();
+        m_locked_tx_req.on_peer_gone(key);
 
         if (m_active == p) m_active = nullptr;
         if (was_primary) m_primary = nullptr;
@@ -4694,6 +4756,7 @@ private:
 
         service_pending_bodies(now);
         drain_tx_retry_busy(now);
+        service_locked_tx_requests(now);
         prune_stale_dials(now);
         // dashd acquisition parity: while behind on archival coverage, dial
         // more and rotate the frozen full pool's worst non-server out for a
@@ -5312,6 +5375,7 @@ private:
         m_tx_pull_inflight.erase(dash_txid(msg->m_tx));
         if (is_asset_unlock_with_stable_txid(msg->m_tx))
             m_tx_pull_inflight.erase(dash_instance_hash(msg->m_tx));
+        m_locked_tx_req.on_tx(dash_txid(msg->m_tx));
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
@@ -5583,6 +5647,7 @@ private:
             auto ps = ::pack(*msg);
             ev.inv_hash = ::Hash(ps.get_span());
         }
+        ev.peer = m_active ? m_active->key : std::string{};
         LOG_INFO << "[" << m_chain_label << "] isdlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": txid=" << msg->m_txid.GetHex().substr(0, 16)
@@ -5984,6 +6049,12 @@ private:
                 // next_bulk_peer() converges away from non-servers of deep
                 // history onto archival peers that actually deliver.
                 note_bulk_nonserver(p->key);
+            }
+            else if (inv.base_type() == inventory_type::tx)
+            {
+                // A locked tx we asked this peer for: that ask is over; the
+                // next one goes to another peer after the retry interval.
+                m_locked_tx_req.on_notfound(p->key, inv.m_hash);
             }
             else if (inv.base_type() == inventory_type::govobject ||
                      inv.base_type() == inventory_type::govobjectvote)
