@@ -129,6 +129,21 @@ FoundBlockReporter make_found_block_report(
     };
 }
 
+// The report hook of a dispatched won block; a throw in it stays here.
+inline void report_won_block(const FoundBlockReporter& on_found, const uint256& share_hash,
+                             const std::vector<unsigned char>& block_bytes, const std::string& block_hex)
+{
+    if (!on_found)
+        return;
+    try {
+        on_found(share_hash, block_bytes, block_hex);
+    } catch (const std::exception& e) {
+        LOG_ERROR << "[EMB-DGB] won-block report threw: " << e.what();
+    } catch (...) {
+        LOG_ERROR << "[EMB-DGB] won-block report threw (non-std)";
+    }
+}
+
 // Build the m_on_block_found handler. The run-loop assigns the returned closure
 // to tracker.m_on_block_found; `p2p_relay` may be empty (no embedded sink yet)
 // and `seam` may be null / RPC-less -- broadcast_won_block guards each leg.
@@ -142,10 +157,11 @@ make_on_block_found(WonBlockReconstructor reconstruct,
                     FoundBlockReporter on_found = {},
                     RpcExecutor post_rpc = {})
 {
-    return [reconstruct = std::move(reconstruct),
-            p2p_relay = std::move(p2p_relay),
-            seam, on_found = std::move(on_found),
-            post_rpc = std::move(post_rpc)](const uint256& share_hash)
+    std::function<void(const uint256&)> handler =
+        [reconstruct = std::move(reconstruct),
+         p2p_relay = std::move(p2p_relay),
+         seam, on_found = std::move(on_found),
+         post_rpc = std::move(post_rpc)](const uint256& share_hash)
     {
         if (!reconstruct) {
             LOG_ERROR << "[EMB-DGB] won-block " << share_hash.GetHex().substr(0, 16)
@@ -173,17 +189,10 @@ make_on_block_found(WonBlockReconstructor reconstruct,
         // submitblock job was handed to post_rpc: a hook made by
         // make_found_block_report takes the height and time now and hands
         // its record (the lookup that asks digibyted) to that thread, after
-        // the submit. A throw stays here.
-        if (on_found) {
-            try {
-                on_found(share_hash, blk->first, blk->second);
-            } catch (const std::exception& e) {
-                LOG_ERROR << "[EMB-DGB] won-block report threw: " << e.what();
-            } catch (...) {
-                LOG_ERROR << "[EMB-DGB] won-block report threw (non-std)";
-            }
-        }
+        // the submit.
+        report_won_block(on_found, share_hash, blk->first, blk->second);
     };
+    return handler;
 }
 
 } // namespace coin
