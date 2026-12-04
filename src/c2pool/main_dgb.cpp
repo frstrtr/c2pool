@@ -3230,6 +3230,9 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    // The owner drops the coin P2P driver: stopped first, so a connect still
+    // pending (it pins the driver) is closed unused, never adopted.
+    if (coin_p2p) coin_p2p->stop();
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);
