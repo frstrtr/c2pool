@@ -181,3 +181,41 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
 }
+
+// A coin peer misbehaving on headers: the ingest's state and callback bound;
+// the standalone source penalises it, disconnects it off the peer's own
+// handler (posted) and dials the next; a new dial starts its score again.
+TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto state = s.find("header_opts.state = header_state;");
+    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving, header_state]");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(state, std::string::npos);
+    ASSERT_NE(cb, std::string::npos);
+    EXPECT_LT(state, ingest);
+    EXPECT_LT(cb, ingest);
+    const auto set = s.find("*coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,");
+    ASSERT_NE(set, std::string::npos) << "the standalone source keeps a misbehaving peer";
+    const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
+    for (const char* line : {"boost::asio::post(ioc,", "coin_peer_mgr->notify_misbehaving(peer);",
+                             "coin_p2p->disconnect();", "dial_standalone_peer();",
+                             "if (peer != *standalone_current)", "coin_p2p->stop_reconnect();",
+                             "if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {"})
+        EXPECT_NE(body.find(line), std::string::npos) << line;
+    EXPECT_LT(body.find("coin_p2p->stop_reconnect();"), body.find("coin_p2p->disconnect();"))
+        << "the dropped peer's reconnect dials it again";
+    EXPECT_NE(s.find("header_state->new_peer();   // kept: its headers are read again"), std::string::npos)
+        << "a --coin-daemon peer's headers stay ignored after a misbehaviour";
+    // A peer's score is per connection (the coin node's generation), not
+    // started at the dial.
+    const auto gen = s.find("header_opts.connection_generation = [&coin_p2p]() -> uint64_t {");
+    ASSERT_NE(gen, std::string::npos);
+    EXPECT_LT(gen, ingest);
+    EXPECT_NE(s.find("return coin_p2p ? coin_p2p->connection_generation() : 0;", gen), std::string::npos);
+    const auto dial = s.find("auto dial_standalone_peer =");
+    ASSERT_NE(dial, std::string::npos);
+    EXPECT_EQ(s.substr(dial, s.find("};", dial) - dial).find("new_peer()"), std::string::npos)
+        << "the score starts at the dial";
+}

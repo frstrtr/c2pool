@@ -162,12 +162,30 @@ void NodeImpl::send_ping(peer_ptr peer)
 void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
 {
     auto addr = socket->get_addr();
-    bool is_outbound = m_pending_outbound.erase(addr) > 0;
+    // Our dial is pending under the address it was made for: for a HOST:PORT
+    // name that is the name (the socket's dial target, core/factory.hpp), not
+    // the endpoint it landed on. Only that entry is this link's: an entry
+    // under the endpoint belongs to another dial to it, still in flight.
+    const NetService dialed = socket->dial_target().value_or(addr);
+    bool is_outbound = m_pending_outbound.erase(dialed) > 0;
 
     // Reject banned peers
     if (is_banned(addr))
     {
+        // A name we dialed that landed on a banned endpoint takes its ban.
+        if (is_outbound)
+            ban_name_with(dialed, addr);
         LOG_INFO << "[Pool] Rejecting connection from banned peer " << addr.to_string();
+        socket->close();
+        return;
+    }
+
+    // Our dial that landed on an endpoint which already has a link keeps that
+    // link (pool/peer_link_rule.hpp landed_on_live_link).
+    if (is_outbound && ::pool::link::landed_on_live_link(m_link_records, m_connections, m_peers, addr, dialed))
+    {
+        LOG_INFO << "[Pool] Dial " << dialed.to_string() << " landed on " << addr.to_string()
+                 << ", which already has a link: closed";
         socket->close();
         return;
     }
@@ -232,6 +250,12 @@ void NodeImpl::error(const boost::system::error_code& ec, const NetService& serv
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
 {
+    // One-link records (pool/peer_link_rule.hpp): an early end of our dial,
+    // or a python link that ended unanswered.
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
+    ::pool::link::on_link_error(m_link_records, m_connections, m_peers, m_outbound_addrs, service,
+                                err, std::time(nullptr));
+
     // A peer-initiated drop right after we pushed OUR OWN shares may be the
     // canonical bad-share abort. Only that case holds those shares off
     // RE-broadcast, for a TTL. Nothing here ever affects serving them.
@@ -250,7 +274,8 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Clean outbound tracking before base removes the peer
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
     publish_peer_info_snapshot();   // IO thread: refresh after peer removal
 
@@ -270,18 +295,40 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
         }
     }
 
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     base_t::error(err, service, where);
+}
+
+// A dial that ended without a socket never reaches connected(), error() or
+// close_connection(). Its address (the HOST:PORT name for a name dial) leaves
+// m_pending_outbound here, and backs off as an early end does (30 s doubling
+// to 30 min, 120 s at most for a bootstrap / --sharechain-addnode address), so
+// the dial loop dials it again once that runs out, an addnode peer that was
+// down at start included. m_outbound_addrs is cleared only when no connection
+// to the address is live. IO thread, as error().
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    m_link_records.early_end(addr, std::time(nullptr));
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound = !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_DEBUG_POOL << "[Pool] Outbound dial to " << addr.to_string()
+                       << " failed; it is dialed again once its backoff runs out";
 }
 
 void NodeImpl::close_connection(const NetService& service)
 {
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
     // Every caller of close_connection is a close WE decided on (ban,
     // duplicate/self swap, misfit or pre-3601 sender, remembered-tx cap, admin
     // drop). The peer rejected nothing, so nothing we pushed it is marked.
     // (dba0be63d marked here too.)
     m_own_share_rejects.forget_peer(service);
 
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
 
     // Drop stale nonce->peer entries for this endpoint (parity with error()).
@@ -312,6 +359,7 @@ void NodeImpl::close_connection(const NetService& service)
     }
 
     base_t::close_connection(service);
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     publish_peer_info_snapshot();   // IO thread: refresh after close
 }
 
@@ -327,7 +375,7 @@ void NodeImpl::send_version(peer_ptr peer)
 {
     auto rmsg = ltc::message_version::make_raw(
         m_tracker.m_params->advertised_protocol_version,  // advertise our V36 capability, NOT the accept-floor (handle_version:328 keeps floor)
-        1,                                    // services
+        ::pool::link::OUR_SERVICES,         // services: c2pool + one-link rule (pool/peer_link_rule.hpp)
         addr_t{1, peer->addr()},              // addr_to (the remote)
         addr_t{1, NetService{"0.0.0.0", m_tracker.m_params->p2p_port}}, // addr_from (us)
         m_nonce,
@@ -365,6 +413,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         {
                 LOG_WARNING << "[Pool] was connected to self";
                 ban_self_connection(peer->addr());
+                // A name we dialed resolves to this node: it is held with the host.
+                ::pool::link::ban_self_name(*this, peer);
                 return std::nullopt;
         }
 
@@ -391,30 +441,19 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
-        // Duplicate-nonce policy: REPLACE-OLD (accept-then-drop busy-loop fix).
-        // A peer redialing with the same (per-process) nonce is signalling its
-        // previous connection is gone from its side. The existing m_peers entry is
-        // very likely a half-dead connection we have not yet timed out (up to
-        // PEER_TIMEOUT_TIME away). Silently dropping the NEW dial — the pre-fix
-        // behaviour — wastes the accepted socket and forces the peer into a ~3s
-        // redial busy-loop, starving it of the bulk chain download it is asking
-        // for. Instead close the stale connection and accept the newest one, so a
-        // behind/fresh peer is actually served. Logged at INFO with the reason.
-        if (auto dup = m_peers.find(msg->m_nonce); dup != m_peers.end())
-        {
-                NetService old_addr = dup->second ? dup->second->addr() : NetService{};
-                LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
-                         << msg->m_addr_from.m_endpoint.to_string()
-                         << " (nonce match): closing previous " << old_addr.to_string()
-                         << ", accepting new " << peer->addr().to_string();
-                m_peers.erase(dup);
-                m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
-                if (old_addr != peer->addr())
-                        close_connection(old_addr);
-        }
+        // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
+        // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
+        // the rule keeps the link dialed by the lower nonce (the new one when both
+        // links run the same way); a c2pool peer without it keeps the new one.
+        if (::pool::link::refuse_duplicate(m_link_records, m_peers, m_outbound_addrs, peer,
+                                           m_nonce, msg->m_nonce, msg->m_services,
+                                           [this](const NetService& a) { close_connection(a); }))
+            return std::nullopt;
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
+        ::pool::link::on_handshake(m_link_records, m_outbound_addrs, peer, peer->m_nonce);
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
         // A new peer has been asked for none of the parents we are missing.
@@ -2705,6 +2744,9 @@ void NodeImpl::start_outbound_connections()
             // Skip if already connected, already dialing, or banned
             if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
                 continue;
+            // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
+            if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
+                continue;
             // A peer refused as too old for share version 3601: not redialed
             // for an hour (it is not banned).
             if (auto old = m_pre_3601_until.find(ap.addr);
@@ -3885,6 +3927,7 @@ nlohmann::json NodeImpl::admin_dial_peer(const std::string& host, uint16_t port)
     if (host.empty() || port == 0)
         return {{"ok", false}, {"error", "host and port required"}};
     NetService addr(host, port);
+    m_link_records.pin(addr);   // an operator's peer: backoff cap 120 s
     if (m_connections.contains(addr))
         return {{"ok", true}, {"action", "dial"}, {"target", addr.to_string()},
                 {"note", "already connected"}};

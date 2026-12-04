@@ -3663,6 +3663,30 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         std::shared_ptr<dash::coin::UtxoScanSource> source;
         ~UtxoScanDetach() { source->detach(); }
     } utxo_scan_detach{utxo_scan_source};
+    // /local_stats "islock": the InstantSend lock stores' counts, one read
+    // under the pool lock. The web thread reaches the pool through `src`,
+    // which the guard clears (under src->mu) before node_coin_state goes.
+    struct IslockStatsSource {
+        std::mutex mu;
+        dash::coin::Mempool* mempool{nullptr};
+    };
+    auto islock_stats_src = std::make_shared<IslockStatsSource>();
+    islock_stats_src->mempool = &node_coin_state.mempool();
+    struct IslockStatsDetach {
+        std::shared_ptr<IslockStatsSource> src;
+        ~IslockStatsDetach() { std::lock_guard<std::mutex> lk(src->mu); src->mempool = nullptr; }
+    } islock_stats_detach{islock_stats_src};
+    if (web_server) {
+        auto* mi = web_server->get_mining_interface();
+        mi->set_coin_metrics_fn([prev = mi->coin_metrics_fn(), src = islock_stats_src]() {
+            nlohmann::json out = prev ? prev() : nlohmann::json::object();
+            if (!out.is_object()) out = nlohmann::json::object();
+            std::lock_guard<std::mutex> lk(src->mu);
+            if (src->mempool)
+                out["islock"] = dash::coin::islock_stats_json(src->mempool->islock_stats());
+            return out;
+        });
+    }
     if (web_server) {
         web_server->get_mining_interface()->set_utxo_scan_fn(
             [source = utxo_scan_source](const std::string& query, const std::atomic<bool>& cancel) {
@@ -3726,6 +3750,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         cmpct_mempool_binding;
     if (coin_p2p)
         cmpct_mempool_binding.bind(coin_p2p, node_coin_state.mempool());
+    // Locked-tx lane: when a queued ask for the tx of a verified lock comes
+    // due, the client checks the lock still wants it (the tx is neither in
+    // the pool nor in a block on record). Same teardown discipline as the
+    // binding above: declared after node_coin_state, destroyed before it.
+    dash::coin::LockedTxWantedBinding<dash::coin::p2p::CoinClient<dash::Config>>
+        locked_tx_wanted_binding;
+    if (coin_p2p)
+        locked_tx_wanted_binding.bind(coin_p2p,
+            [&mp = node_coin_state.mempool()](const uint256& txid) {
+                return mp.locked_tx_missing(txid);
+            });
     // #107 PHASE 2 (--embedded-accrue-asset-locks): DEFAULT OFF. When ON the
     // embedded CbTx creditPoolBalance accrues the pending type-8 asset-lock term
     // dashd commits, so the gbt-xcheck-modulo-special-explained swap stops
@@ -8230,28 +8265,32 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // quorums come from the same qrinfo/mnlistdiff-sourced active set
         // (#1077 put rotated type-5 entries there); each quorumHash is a block
         // hash, so the header chain supplies base heights, and the isdlock's
-        // cycleHash resolves the cycle base the same way. Fail-closed at every
-        // step — unknown/over-tip cycleHash, unselectable quorum index,
-        // missing pubkey, BLS fail => drop, no ban, no state change.
+        // cycleHash resolves the cycle base the same way. Only a signature
+        // that verifies adopts a lock; the refusals are told apart
+        // (classify_islock): a failed Dash Core pre-signature check (unknown
+        // cycleHash, cycle not on a dkgInterval boundary, TriviallyValid) is
+        // Invalid, a failed signature against a quorum we hold is
+        // BadSignature (both revoked), and a lock that passes the checks with
+        // no quorum we hold selectable is QuorumNotHeld (its relay-lane
+        // outpoint exclusion is kept). No ban either way.
         maintainer->set_islock_verify_fn(
             [st = &node_coin_state, hc = header_chain.get(),
              net = (testnet ? dash::coin::LlmqNetwork::Testnet
                             : dash::coin::LlmqNetwork::Mainnet)](
                 const std::vector<std::pair<uint256, uint32_t>>& inputs,
                 const uint256& txid, const uint256& cycle_hash,
-                const std::array<uint8_t, 96>& sig) -> bool {
+                const std::array<uint8_t, 96>& sig) -> dash::coin::islock::IslockVerifyResult {
                 const auto* p = dash::coin::islock::islock_params(net);
-                if (p == nullptr) return false;
+                if (p == nullptr) return dash::coin::islock::IslockVerifyResult::Invalid;
 
-                // The cycle base must be a block WE hold, at or below our own
-                // header tip — a peer replaying junk cycle hashes gets a cheap
-                // refusal before any BLS work (mirrors the clsig over-tip
-                // guard; dashd's LookupBlockIndex(cycleHash) refusal is the
-                // same shape, net_instantsend.cpp:106-110).
-                auto cyc = hc->get_header(cycle_hash);
-                if (!cyc) return false;
+                // The cycle base must be a block our header chain holds
+                // (Dash Core LookupBlockIndex(cycleHash), net_instantsend.cpp:
+                // 74-87@v24.0.5); an unknown one is refused before any
+                // candidate is collected or any BLS work is done.
+                std::optional<uint32_t> cycle_height;
+                if (auto cyc = hc->get_header(cycle_hash)) cycle_height = cyc->height;
                 auto tip = hc->tip();
-                if (!tip || cyc->height > tip->height) return false;
+                const uint32_t tip_height = tip ? tip->height : 0;
 
                 // Collect the ROTATED type-5 quorums of a set, each with the
                 // height of its base block (rotated invariant: baseHeight ==
@@ -8278,22 +8317,47 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // cycle, and for a few blocks after a rotation the network
                 // still signs with the previous cycle, which Dash Core accepts
                 // (net_instantsend.cpp:136-145) but our active set has dropped.
-                const auto pass = dash::coin::islock::verify_islock_two_pass(
-                    *p, collect(st->qmgr().active_entries()),
-                    [&] { return collect(st->qmgr().retired_entries()); }, tip->height,
-                    cyc->height, inputs, txid,
+                const auto out = dash::coin::islock::classify_islock(
+                    *p, [&] { return collect(st->qmgr().active_entries()); },
+                    [&] { return collect(st->qmgr().retired_entries()); }, tip_height,
+                    cycle_height, inputs, txid,
                     [&sig](const auto& pubkey, const uint256& sign_hash) {
                         return dash::coin::vendor::verify_chainlock_sig(pubkey, sign_hash, sig);
                     });
-                if (pass == dash::coin::islock::IslockVerifyPass::Previous) {
+                if (out.pass == dash::coin::islock::IslockVerifyPass::Previous) {
                     static std::atomic<uint64_t> previous_cycle_passes{0};
                     const uint64_t n = ++previous_cycle_passes;
                     if (n == 1 || n % 100 == 0)
                         LOG_INFO << "[ISLOCK] verified against a RETAINED (recently"
                                     " rotated-out) quorum: " << n << " so far";
                 }
-                return pass != dash::coin::islock::IslockVerifyPass::None;
+                return out.result;
             });
+
+        // Lock lifetime (Dash Core v24.0.5): verified locks stay until the
+        // block that confirmed their tx is ChainLocked. The per-network
+        // keep-lock depth and DIP0008 height pick the rule when ChainLocks
+        // are off; spork 19 comes from the coin-P2P SporkState (assume-active
+        // mainnet seed, refined by verified spork messages; no coin-P2P =>
+        // enabled, the seed's answer). A verified lock whose tx we do not hold
+        // asks peers for it through the client's bounded locked-tx lane, the
+        // delivering peer first; posted to the io thread the client lives on.
+        maintainer->set_islock_lifetime_params(dash::coin::islock_lifetime_params(testnet));
+        if (coin_p2p) {
+            std::weak_ptr<dash::coin::p2p::CoinClient<dash::Config>> wcp = coin_p2p;
+            maintainer->set_chainlocks_enabled_fn([wcp]() {
+                const auto cp = wcp.lock();
+                if (!cp) return true;
+                return cp->spork_state().is_active(dash::coin::SPORK_19_CHAINLOCKS_ENABLED,
+                                                   static_cast<int64_t>(std::time(nullptr)));
+            });
+            maintainer->set_on_locked_tx_missing(
+                [wcp, &ioc](const uint256& txid, const std::string& peer, bool after_clear) {
+                    io::post(ioc, [wcp, txid, peer, after_clear]() {
+                        if (const auto cp = wcp.lock()) cp->request_locked_tx(txid, peer, after_clear);
+                    });
+                });
+        }
 
         // W5-B DSTX verifier: BLS-verify the mixing masternode's OPERATOR
         // signature over SerializeHash(tx‖protxHash‖sigTime) against the
@@ -8374,7 +8438,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             coin_state.new_isdlock.subscribe(
                 [m = maintainer.get()]
                 (const dash::interfaces::Node::IsdLockEvent& e) {
-                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig);
+                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer);
                 }));
 
         // Bridge: new_headers -> HeaderChain::add_headers (X11 PoW + DGW

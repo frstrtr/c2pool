@@ -37,6 +37,9 @@ env:
 jobs:
   g1-byte-parity-kat:
     name: DASH gate G1 — byte-parity KAT
+    # Skipped on the merge queue's merge_group run (called from ci-required.yml);
+    # the skip reports success under the required "caller / job" context.
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6

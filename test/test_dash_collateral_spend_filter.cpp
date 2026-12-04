@@ -530,7 +530,13 @@ TEST(DashBodyTopology, EmitGateRefusesABodyTxThatConflictsWithAVerifiedIslock) {
     EXPECT_TRUE(st.embedded_template_emit_ok(body({}), &why))
         << why.cause << " " << why.value;
 
+    // A second verified lock on fp:0, for `a`, is refused (the lock held
+    // stays until a ChainLock decides): the body is still refused.
+    EXPECT_TRUE(st.mempool().add_verified_islock(dash::coin::dash_txid(a), lock_fp).refused);
+    EXPECT_FALSE(st.embedded_template_emit_ok(body({&a}), &why));
+
     // A verified lock on `a` itself is not a conflict.
+    st.mempool().clear();
     st.mempool().add_verified_islock(dash::coin::dash_txid(a), lock_fp);
     EXPECT_TRUE(st.embedded_template_emit_ok(body({&a}), &why))
         << why.cause << " " << why.value;

@@ -1837,7 +1837,19 @@ MiningInterface::build_job_coinbase(
     if (tmpl.contains("bits"))
         bits = static_cast<uint32_t>(std::stoul(
             tmpl["bits"].get<std::string>(), nullptr, 16));
-    uint32_t timestamp = tmpl.value("curtime", uint32_t(0));
+    // The template's curtime: an integer above zero, else 0 (none). The
+    // ref_hash timestamp and the job header's curtime are this one value.
+    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
+        const auto it = tmpl.find("curtime");
+        if (it == tmpl.end())
+            return 0;
+        if (it->is_number_unsigned())
+            return static_cast<uint32_t>(it->get<uint64_t>());
+        if (it->is_number_integer() && it->get<int64_t>() > 0)
+            return static_cast<uint32_t>(it->get<int64_t>());
+        return 0;
+    }();
+    uint32_t timestamp = tmpl_curtime;
 
     std::vector<uint256> branches_u256;
     branches_u256.reserve(ws.merkle_branches.size());
@@ -1981,6 +1993,36 @@ MiningInterface::build_job_coinbase(
     // The generation's shared tx hex: every job of every session built on
     // this template points at the same vector.
     snap.tx_data = ws.tx_data;
+    // The header this coinbase belongs to, from the same frozen template
+    // (tmpl is ws.tmpl, the one the coinbase's height and the ref_hash's bits
+    // and timestamp were read from; WorkSnapshot::has_header: the session
+    // issues them as one job). Only a template naming a non-zero parent,
+    // non-zero bits and a height; else none, and a job under
+    // require_job_snapshot is held. A field of another type reads as absent.
+    {
+        const auto str = [&tmpl](const char* key) {
+            const auto it = tmpl.find(key);
+            return it != tmpl.end() && it->is_string() ? it->get<std::string>() : std::string();
+        };
+        const std::string prev_hex = str("previousblockhash");
+        const std::string bits_hex = str("bits");
+        const auto height_it = tmpl.find("height");
+        const auto version_it = tmpl.find("version");
+        const bool prev_ok = !prev_hex.empty() && prev_hex.find_first_not_of('0') != std::string::npos;
+        const bool bits_ok = !bits_hex.empty() && bits_hex.find_first_not_of('0') != std::string::npos;
+        const bool height_ok = height_it != tmpl.end() && height_it->is_number_integer()
+                               && height_it->get<int64_t>() > 0;
+        if (prev_ok && bits_ok && height_ok) {
+            snap.has_header = true;
+            snap.gbt_prevhash = prev_hex;
+            snap.header_version = version_it != tmpl.end() && version_it->is_number_integer()
+                                      ? static_cast<uint32_t>(version_it->get<int64_t>())
+                                      : 0x20000000u;
+            snap.block_nbits_hex = bits_hex;
+            snap.curtime = tmpl_curtime;
+            snap.height = static_cast<uint32_t>(height_it->get<int64_t>());
+        }
+    }
     return {std::move(cb1), std::move(cb2), std::move(snap)};
 }
 
@@ -14004,6 +14046,50 @@ nlohmann::json MiningInterface::mining_authorize(const std::string& username, co
     return true;
 }
 
+namespace {
+// The primary address of a stratum login: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME].
+std::string stratum_primary_address(const std::string& username)
+{
+    std::string primary_addr = username;
+    auto dot_pos = primary_addr.rfind('.');
+    if (dot_pos != std::string::npos && dot_pos > 20)
+        primary_addr = primary_addr.substr(0, dot_pos);
+    auto comma_pos = primary_addr.find(',');
+    if (comma_pos != std::string::npos)
+        primary_addr = primary_addr.substr(0, comma_pos);
+    return primary_addr;
+}
+} // namespace
+
+std::string MiningInterface::submit_miner(const std::string& username) const
+{
+    if (m_solo_mode)
+        return m_solo_address.empty() ? username : m_solo_address;
+    return stratum_primary_address(username);
+}
+
+double MiningInterface::merged_check_difficulty() const
+{
+    return m_mm_manager ? m_mm_manager->check_difficulty() : 0.0;
+}
+
+void MiningInterface::check_merged_submission(const std::string& username,
+                                              const std::string& extranonce1,
+                                              const std::string& extranonce2,
+                                              const std::string& ntime,
+                                              const std::string& nonce,
+                                              const JobSnapshot* job)
+{
+    if (!m_mm_manager || extranonce1.empty()) return;
+    const std::string header_hex = derive_block_header_hex(extranonce1, extranonce2, ntime, nonce, job);
+    if (header_hex.empty()) return;
+    const auto header_bytes = ParseHex(header_hex);
+    const core::stratum::SharePow header_pow =
+        submission_pow(header_bytes, job ? &job->gate_pow : nullptr);
+    check_merged_mining(header_hex, extranonce1, extranonce2, job,
+                        submit_miner(username), uint256(), {}, &header_pow);
+}
+
 nlohmann::json MiningInterface::mining_submit(const std::string& username, const std::string& job_id, const std::string& extranonce1, const std::string& extranonce2, const std::string& ntime, const std::string& nonce, const std::string& request_id,
     const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const JobSnapshot* job)
@@ -14046,7 +14132,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
         LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
-        std::string payout_address = m_solo_address.empty() ? username : m_solo_address;
+        std::string payout_address = submit_miner(username);
         
         // Calculate payout allocation if we have a payout manager
         if (m_payout_manager_ptr) {
@@ -14163,15 +14249,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
         // Extract primary address from multiaddress username format.
         // Format: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME]
-        std::string primary_addr = username;
-        {
-            auto dot_pos = primary_addr.rfind('.');
-            if (dot_pos != std::string::npos && dot_pos > 20)
-                primary_addr = primary_addr.substr(0, dot_pos);
-            auto comma_pos = primary_addr.find(',');
-            if (comma_pos != std::string::npos)
-                primary_addr = primary_addr.substr(0, comma_pos);
-        }
+        std::string primary_addr = submit_miner(username);
         // The share's payout and merged addresses. A stratum job carries the
         // ones its ref_hash committed to (decide_job_payout, at job time: the
         // node fee draw and the redistribution of an empty login happen there,
