@@ -117,7 +117,7 @@ Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
         return chain_.get_header_by_height(h);
     };
     uint32_t nb = bip110::coin::get_next_work_required(
-        get_anc, tip->height, tip->header.m_bits, tip->header.m_timestamp, w.curtime, params);
+        get_anc, tip->height, tip->header.m_bits, bip110::coin::block_time(tip->header), w.curtime, params);
     if (nb == 0) nb = (tip->header.m_bits != 0) ? tip->header.m_bits : params.pow_limit.GetCompact();
     w.nbits = nb;
 

@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <string>
 
 #include <core/uint256.hpp>
 #include <impl/bch/version_switch_gate.hpp>
@@ -94,6 +95,48 @@ int main()
     // -- C-empty: T == 0 evaluates 0 < 0 == false -> ADMITTED, same as the
     // oracle. Parity pin only; hardening is the v37 tracker #906.
     check(admitted(uint288(0), uint288(0)), "empty window (T=0) -> ADMIT (oracle parity, #906 = v37)");
+
+    // -- Which version may follow which (version_switch_gate.hpp), every
+    // (parent, share) pair of {17, 32, 33, 34, 35, 36}. Rows: parent; columns:
+    // share. P = ok, M = needs 60% of the window, R = can't follow,
+    // H = switch without enough history.
+    {
+        const int64_t versions[6] = {17, 32, 33, 34, 35, 36};
+        const char* const with_history[6] = {
+            "PRRRMR",   // 17
+            "RPRRMR",   // 32
+            "RRPRMR",   // 33
+            "RRRPMR",   // 34
+            "RRRRPM",   // 35
+            "RRRRPP",   // 36
+        };
+        const char* const without_history[6] = {
+            "PPPPHP",   // 17
+            "PPPPHP",   // 32
+            "PPPPHP",   // 33
+            "PPPPHP",   // 34
+            "PPPPPH",   // 35
+            "PPPPPP",   // 36
+        };
+        auto code = [](bch::VersionFollow f) {
+            switch (f) {
+            case bch::VersionFollow::Ok:            return 'P';
+            case bch::VersionFollow::NeedsMajority: return 'M';
+            case bch::VersionFollow::Refused:       return 'R';
+            case bch::VersionFollow::NoHistory:     return 'H';
+            }
+            return '?';
+        };
+        for (int a = 0; a < 6; ++a) {
+            for (int b = 0; b < 6; ++b) {
+                const std::string pair = "V" + std::to_string(versions[b]) + " after V" + std::to_string(versions[a]);
+                const std::string h = pair + " with history -> " + with_history[a][b];
+                const std::string n = pair + " without history -> " + without_history[a][b];
+                check(code(bch::version_follow(versions[a], versions[b], true)) == with_history[a][b], h.c_str());
+                check(code(bch::version_follow(versions[a], versions[b], false)) == without_history[a][b], n.c_str());
+            }
+        }
+    }
 
     std::cout << (failures ? "[FAIL] " : "[OK] ")
               << "bch version-switch floor KAT, " << failures << " failure(s)\n";

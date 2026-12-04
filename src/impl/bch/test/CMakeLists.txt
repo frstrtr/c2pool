@@ -357,6 +357,9 @@ if(BUILD_TESTING)
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
+    # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
+    # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 
