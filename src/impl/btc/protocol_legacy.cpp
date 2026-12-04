@@ -52,6 +52,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. Canonical p2p.py:281 compares `host == '127.0.0.1'`, and
     // so does the Actual generation (protocol_actual.cpp:57). Legacy shipped
