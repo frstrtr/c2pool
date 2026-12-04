@@ -535,6 +535,7 @@ add_test(NAME bip110_persistence_roundtrip_kat COMMAND bip110_persistence_roundt
 add_executable(bip110_peer_info_snapshot_kat
     test/bip110_peer_info_snapshot_kat.cpp
     test/bip110_remembered_txs_cap_kat.cpp
+    test/bip110_listen_port_guard_kat.cpp
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
