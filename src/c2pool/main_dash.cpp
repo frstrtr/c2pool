@@ -335,6 +335,13 @@ bool g_deferred_mint = dash::mint::kDeferredMintDefault;
 // runs that exercise the eviction tiers and the safety brake on real traffic.
 uint64_t g_frozen_job_cap_mb = 0;
 
+// --stratum-start-difficulty N (settings key stratum.start_difficulty): the
+// first difficulty of a session whose miner names none
+// (StratumConfig::start_difficulty). Unset: the DASH work source's 1. Same
+// file-scope posture as g_frozen_job_cap_mb: written while parsing argv,
+// read once at wiring.
+std::optional<double> g_stratum_start_difficulty;
+
 // --regtest: DASH rides the testnet identity for it (testnet = true), and this
 // remembers that it is regtest, for what differs: the work source's superblock
 // cycle (10, not testnet's 24), which the store brake's skip rule reads.
@@ -651,6 +658,7 @@ void print_banner(const char* argv0)
         << "           [--analytics-id ID]\n"
         << "           [--stratum-http[=true|false|auto]]\n"
         << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
+        << "           [--stratum-start-difficulty N]\n"
         << "           [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "           [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "           [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
@@ -864,6 +872,15 @@ void print_banner(const char* argv0)
         << "        stratum port at once from one address, one /64 for IPv6, at\n"
         << "        most N; others are answered 503 (default 6; 0 = no limit below\n"
         << "        --stratum-http-budget).\n"
+        << "        --stratum-start-difficulty N: the first mining.set_difficulty of a\n"
+        << "        session whose miner names no difficulty (no password d=N, no\n"
+        << "        login +N, no mining.suggest_difficulty). Default 1: firmware that\n"
+        << "        reads set_difficulty as an integer reads a smaller value as 0 and\n"
+        << "        never submits. 1 or more is rounded down to a power of two; 0\n"
+        << "        starts at the vardiff floor (0.0005). Vardiff then moves it after\n"
+        << "        shares, below it too. A very slow miner without a hint waits for\n"
+        << "        its first share at this difficulty: the password d=N (or the\n"
+        << "        login suffix +N, which also fixes it) sets a lower start.\n"
         << "        --stratum-tls [HOST:]PORT opens a second stratum listener that\n"
         << "        speaks TLS (stratum+ssl://), so miners can verify the pool's\n"
         << "        certificate; PORT alone binds the --stratum host. Same sessions,\n"
@@ -4686,6 +4703,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // --regtest rides the testnet flag; the work source still needs to know
     // (its superblock cycle is regtest's 10, read by the store brake).
     work_source->set_regtest(g_regtest);
+    if (g_stratum_start_difficulty) {
+        work_source->set_start_difficulty(*g_stratum_start_difficulty);
+        std::cout << "[run] stratum start difficulty " << *g_stratum_start_difficulty
+                  << " (--stratum-start-difficulty)\n";
+    }
     // Gate-lift (v0.2.4): allow the daemonless embedded arm on mainnet when the
     // operator opts in via --embedded-mainnet. The CbTx is proven byte-identical
     // to real dashd (both merkle roots reproduced from the mnlistdiff wire); the
@@ -13766,6 +13788,16 @@ int main(int argc, char** argv)
                 return 2;
             }
         }
+        // --stratum-start-difficulty N: StratumConfig::start_difficulty.
+        else if (std::strcmp(argv[i], "--stratum-start-difficulty") == 0 && i + 1 < argc) {
+            double v = 0.0;
+            if (!core::stratum::parse_start_difficulty(argv[++i], v)) {
+                std::cout << "c2pool-dash: bad value: --stratum-start-difficulty " << argv[i]
+                          << " (expected a number of 0 or more)\n";
+                return 2;
+            }
+            g_stratum_start_difficulty = v;
+        }
         // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
         // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
         // every flag and setting is read (check_stratum_tls_settings).
@@ -13897,6 +13929,13 @@ int main(int argc, char** argv)
         if (rc.file_set("stratum.http_per_ip"))   // --stratum-http-per-ip
             core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
                                                    core::stratum_http_limits_setting().per_ip);
+        if (rc.file_set("stratum.start_difficulty")) {   // --stratum-start-difficulty
+            double v = 0.0;
+            if (core::stratum::parse_start_difficulty(rc.get_string("stratum.start_difficulty").value_or(""), v))
+                g_stratum_start_difficulty = v;
+            else
+                LOG_WARNING << "settings: stratum.start_difficulty is not a number of 0 or more: ignored";
+        }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);
