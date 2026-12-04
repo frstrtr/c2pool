@@ -81,6 +81,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the advertised listen address is this node.
+    if (peer->m_other_version.has_value())
+        m_link_records.record(NetService{peer->addr().address(), msg->m_port}, peer->m_nonce);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The BCH canonical, p2poolBCH p2p.py:267 (@6603b79),
     // compares `host == 127.0.0.1`, and so does the Actual generation

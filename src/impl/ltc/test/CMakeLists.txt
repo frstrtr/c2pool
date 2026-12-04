@@ -622,6 +622,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_vectors_test.cpp
         script_verify_api_test.cpp
         self_connection_ban_test.cpp
+        one_link_per_peer_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
@@ -657,6 +658,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
+        LTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
         LTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp"
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."   # #1129 5-lane structural guard
         C2POOL_SCRIPT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")  # script_vectors_test.cpp

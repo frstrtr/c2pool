@@ -91,6 +91,10 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // One-link records: the advertised listen address is this node.
+    if (peer->m_other_version.has_value())
+        m_link_records.record(NetService{peer->addr().address(), msg->m_port}, peer->m_nonce);
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))
