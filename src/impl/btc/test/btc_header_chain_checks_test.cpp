@@ -543,8 +543,11 @@ TEST(BtcHeaderChainChecks, TimeTooOldReadsTheHeadersOwnBranch)
         ASSERT_TRUE(chain.add_header(a.extend(kT0 + 600 * k, 1)));
     for (uint32_t k = 13; k <= 23; ++k)
         ASSERT_TRUE(chain.add_header(side.extend(kT0 + 600 * k + 100000, 2)));
-    ASSERT_EQ(chain.tip()->block_hash, a.entries.back().block_hash) << "the first branch stays the tip";
-    // Median time past: kT0 + 10800 on the first branch, kT0 + 110800 on the other.
+    ASSERT_EQ(chain.height(), 23u);
+    ASSERT_TRUE(chain.has_header(a.entries.back().block_hash) && chain.has_header(side.entries.back().block_hash))
+        << "both branches stored, one of them the tip";
+    // Median time past: kT0 + 10800 on the first branch, kT0 + 110800 on the
+    // other; whichever is the tip, each header is read against its own.
     const uint32_t t = kT0 + 600 * 18 + 1;
     EXPECT_TRUE(chain.add_header(make_header(a.entries.back().block_hash, t, a.next_bits(t), true, 3)))
         << "above the median time past of its own branch";
@@ -573,6 +576,36 @@ TEST(BtcHeaderChainChecks, TimeTooOldReadsAncestorsFromTheStore)
         EXPECT_FALSE(chain.add_header(make_header(parent, m, b.next_bits(m)))) << "at the median time past";
         EXPECT_TRUE(chain.add_header(make_header(parent, m + 1, b.next_bits(m + 1)))) << "1 s above it";
         EXPECT_EQ(chain.height(), 13u);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldMissingWindowAncestorRefuses)
+{
+    // Height 13's window is heights 2..12; with height 5's stored entry
+    // removed the window cannot be read and the header is refused.
+    const auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_hdr_mtp_gap");
+    std::filesystem::remove_all(dir);
+    Branch b = [&] {
+        HeaderChain chain(p, dir);
+        EXPECT_TRUE(chain.init());
+        return window_chain(chain, p);
+    }();
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        ASSERT_TRUE(st.open());
+        ASSERT_TRUE(st.remove(header_key(b.entries[5 - 1].block_hash)));
+    }
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        ASSERT_EQ(chain.height(), 12u);
+        const uint32_t t = kT0 + 600 * 13;
+        EXPECT_FALSE(chain.add_header(make_header(b.entries.back().block_hash, t, b.next_bits(t))))
+            << "height 5 missing";
+        EXPECT_EQ(chain.height(), 12u);
     }
     std::filesystem::remove_all(dir);
 }

@@ -794,7 +794,7 @@ private:
 
         // time-too-old (Bitcoin Core ContextualCheckBlockHeader): nTime above
         // the parent's median time past. Within 11 headers above a checkpoint
-        // root the check is not applied.
+        // root (or genesis) the check is not applied.
         {
             int64_t mtp = 0;
             const MtpWindow w = median_time_past_internal(prev, mtp);
@@ -882,17 +882,6 @@ private:
         return true;
     }
 
-    /// Validate that the header's nBits matches the expected difficulty.
-    /// The ancestors the rule reads (the retarget window's first block, the
-    /// last block not at the minimum difficulty) come from the header's own
-    /// branch, by parent links, not from the best chain's height index: a
-    /// header on a side branch is judged on its own ancestors.
-    /// A chain seeded at a checkpoint (init's fast-start checkpoint, or
-    /// set_dynamic_checkpoint) stores that root without its header fields: a
-    /// header whose rule needs the root's fields, or an ancestor below it, is
-    /// accepted when its branch reaches that root (only those roots are
-    /// stored without a parent above height 0, or without nBits). Any other
-    /// missing ancestor rejects the header.
     /// MEDIAN_TIME_SPAN: the parent and its 10 ancestors.
     static constexpr int MEDIAN_TIME_SPAN = 11;
 
@@ -922,6 +911,17 @@ private:
         return MtpWindow::Full;
     }
 
+    /// Validate that the header's nBits matches the expected difficulty.
+    /// The ancestors the rule reads (the retarget window's first block, the
+    /// last block not at the minimum difficulty) come from the header's own
+    /// branch, by parent links, not from the best chain's height index: a
+    /// header on a side branch is judged on its own ancestors.
+    /// A chain seeded at a checkpoint (init's fast-start checkpoint, or
+    /// set_dynamic_checkpoint) stores that root without its header fields: a
+    /// header whose rule needs the root's fields, or an ancestor below it, is
+    /// accepted when its branch reaches that root (only those roots are
+    /// stored without a parent above height 0, or without nBits). Any other
+    /// missing ancestor rejects the header.
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) {
         if (new_height < 1) return true;   // genesis
 
