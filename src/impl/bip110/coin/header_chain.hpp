@@ -23,6 +23,7 @@
 
 // (LTC's btclibs/crypto/scrypt.h removed — BTC PoW is SHA256d via core/hash.hpp)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <list>
@@ -198,30 +199,20 @@ struct BTCChainParams {
     uint32_t store_rules_version{0};
 
     /// --fork-checkpoint: follow the fork without a full genesis IBD. The
-    /// chain is rooted at block 961632 with its own header (a pre-fork SHA256d
-    /// block, the first of the retarget window that the first post-fork
-    /// retarget at 963648 reads), so the nBits rule reads real fields from the
-    /// root on: 961633..961639, the fork block 961640 (the one-off <<22
-    /// reset), and every later header. The Knots consensus checkpoint at
-    /// 961640 is required. Pre-root history is implicitly trusted. A store
-    /// kept under another root is cleared once and syncs again from 961632.
+    /// chain is rooted at 961640, the first BLAKE2b block (Knots
+    /// chainparams.cpp:228, checkpointData). The root is a placeholder, its
+    /// hash only: the retarget at 963648 reads block 961632, below it. So the
+    /// chain must hold the fork's own block at 963648, whose hash commits
+    /// every header from the root up to it and the retargeted nBits. Pre-root
+    /// history is implicitly trusted.
     static void use_fork_checkpoint(BTCChainParams& p) {
         Checkpoint cp;
-        cp.height = 961632;
-        cp.hash.SetHex("00000000000000000000d1e01392faa65ceeaed307f0a3159144b84146ff24ba");
-        BlockHeaderType root;
-        root.m_version = 0x20006000;
-        root.m_previous_block.SetHex("00000000000000000000807f9dc917442a67910426d79ebb2f8aa2149327ce8a");
-        root.m_merkle_root.SetHex("31c3f314d52668baf0a27b574d4d5178e3f8bb969f2332e323995107bb8e963a");
-        root.m_timestamp = 1786217755;
-        root.m_bits = 0x1702353d;
-        root.m_nonce = 2512715130u;
-        cp.header = root;
+        cp.height = 961640;
+        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
         p.fast_start_checkpoint = cp;
-        uint256 fork_block;
-        fork_block.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-        p.checkpoints = {{961640u, fork_block}};
-        p.store_rules_version = 1;
+        uint256 first_retarget;
+        first_retarget.SetHex("000000000000004033e654c51d046a440d29f32129f6f909c0075b15991b66a9");
+        p.checkpoints = {{963648u, first_retarget}};
     }
 
     /// A genesis header (version 1, no parent).
@@ -577,7 +568,8 @@ public:
                 return false;
             }
             LOG_INFO << "[EMB-BTC] HeaderChain LevelDB opened at " << m_db_path;
-            if (m_params.store_rules_version != 0 && !ensure_store_rules_version()) {
+            if ((m_params.store_rules_version != 0 && !ensure_store_rules_version())
+                || !ensure_store_root()) {
                 LOG_ERROR << "[EMB-BIP110] the header store at " << m_db_path
                           << " could not be checked or cleared -- continuing in-memory: headers will"
                           << " not persist, and the node syncs them again on its next start";
@@ -1054,9 +1046,8 @@ private:
     }
 
     /// The store's "rules" key holds params.store_rules_version, else every
-    /// key is removed (scanned with for_each_prefix, removed in synced
-    /// batches) and the key written. false when the store cannot be read,
-    /// cleared or written. Caller: init(), before any concurrent access.
+    /// key is removed and the key written. false when the store cannot be
+    /// read, cleared or written. Caller: init(), before any concurrent access.
     bool ensure_store_rules_version() {
         const uint32_t v = m_params.store_rules_version;
         const std::vector<uint8_t> want{static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
@@ -1064,6 +1055,31 @@ private:
         std::vector<uint8_t> have;
         if (m_db->get("rules", have) && have == want)
             return true;
+        return clear_store("under older header rules") && m_db->put("rules", want);
+    }
+
+    /// A store whose chain starts at a checkpoint root holds the fast-start
+    /// checkpoint, else its chain has another root: every key is removed and
+    /// the chain syncs again from the checkpoint. Kept as they are: an empty
+    /// store, a chain from genesis, a store without a height index (migrated
+    /// on load), and any store when the checkpoint is the genesis block. false
+    /// when the store could not be cleared. Caller: init(), before any
+    /// concurrent access.
+    bool ensure_store_root() {
+        const auto& cp = m_params.fast_start_checkpoint;
+        std::vector<uint8_t> v;
+        if (!cp || cp->height == 0 || !m_db->get("tip", v) || m_db->get(make_height_key(0), v)
+            || m_db->list_keys("i", 1).empty())
+            return true;
+        if (m_db->get(make_height_key(cp->height), v) && v.size() == 32
+            && std::equal(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(cp->hash.data())))
+            return true;
+        return clear_store("under another root");
+    }
+
+    /// Removes every key (scanned with for_each_prefix, removed in synced
+    /// batches). false when the store cannot be read or cleared.
+    bool clear_store(const char* why) {
         std::vector<std::string> keys;
         if (!m_db->for_each_prefix("", [&keys](const std::string& k, const std::vector<uint8_t>&) {
                 keys.push_back(k);
@@ -1079,9 +1095,9 @@ private:
                 return false;
         }
         if (!keys.empty())
-            LOG_WARNING << "[EMB-BIP110] cleared " << keys.size() << " keys stored under older header rules;"
+            LOG_WARNING << "[EMB-BIP110] cleared " << keys.size() << " keys stored " << why << ";"
                         << " the chain syncs again";
-        return m_db->put("rules", want);
+        return true;
     }
 
     /// A checkpoint root as init / set_dynamic_checkpoint store it: no parent

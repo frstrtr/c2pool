@@ -872,6 +872,7 @@ private:
         if (advanced) {
             m_last_height = h;
             m_last_progress = t;
+            m_advanced_since_start = true;
         }
         auto live = live_slots();
         const int64_t quiet = secs(t - m_last_progress);
@@ -917,6 +918,9 @@ private:
             LOG_INFO << m_tag << " coin peer pool: no header progress for " << quiet
                      << "s (chain_height=" << h << ", caught_up=" << cu << ", live="
                      << live.size() << ")";
+            if (!cu && !m_advanced_since_start)
+                LOG_WARNING << m_tag << " coin peer pool: no header progress since start (chain_height="
+                            << h << ", live=" << live.size() << "): no peer extends the chain";
             m_last_progress = t;   // grace window
             if (Slot* victim = failover_victim(t, live)) {
                 const std::string key = victim->key;
@@ -1058,6 +1062,15 @@ private:
         const auto verdict = pool_headers_verdict(hdrs.size(), connects, last_known);
         switch (verdict) {
         case PoolHeadersVerdict::Ignore:
+            // A batch that does not connect: the peer's chain holds none of
+            // the hashes asked from (at most one line a minute).
+            if (!connects && (m_last_unconnected_log == Clock::time_point{}
+                              || secs(now() - m_last_unconnected_log) >= 60)) {
+                m_last_unconnected_log = now();
+                LOG_WARNING << m_tag << " coin peer pool: ignored " << hdrs.size() << " headers from " << key
+                            << ": the parent " << prev.GetHex() << " is not in the chain (chain_height="
+                            << height() << ")";
+            }
             return;
         case PoolHeadersVerdict::AskSender:
             announce(*s, last);
@@ -1591,6 +1604,8 @@ private:
     Clock::time_point  m_last_bad_log{};
     Clock::time_point  m_last_progress{};
     Clock::time_point  m_last_getheaders{};
+    Clock::time_point  m_last_unconnected_log{};
+    bool               m_advanced_since_start{false};
     uint256            m_last_announced;
     std::map<uint256, Body>    m_bodies;
     std::map<uint256, Held>    m_held;
