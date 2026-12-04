@@ -18,6 +18,8 @@
 // interval), mined in the test. Rides bip110_explorer_getblock_kat.
 
 #include <impl/bip110/coin/header_chain.hpp>
+#include <impl/bip110/coin/explorer_getblock.hpp>
+#include <impl/bip110/coin/template_finality.hpp>
 
 #include <core/hash.hpp>
 #include <core/leveldb_store.hpp>
@@ -28,6 +30,7 @@
 #include <cstdint>
 #include <ctime>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -323,7 +326,8 @@ void minimum_difficulty_walk_on_the_side_branch()
 // A v2 header (bit31; the BLAKE2b identity and proof of work) at `height` on
 // `prev`, its nonce searched until its BLAKE2b hash meets `bits` and, so the
 // check is seen to read BLAKE2b, its SHA256d misses them.
-BlockHeaderType make_v2_header(const uint256& prev, uint32_t time, uint32_t bits, uint32_t height, uint8_t salt)
+BlockHeaderType make_v2_header(const uint256& prev, uint32_t time, uint32_t bits, uint32_t height, uint8_t salt,
+                               uint8_t flags = 0, uint32_t time_offset = 3)
 {
     BlockHeaderType h;
     h.m_version = static_cast<int32_t>(0x80000000u | 0x20000000u);
@@ -334,9 +338,9 @@ BlockHeaderType make_v2_header(const uint256& prev, uint32_t time, uint32_t bits
     h.m_nonce2 = 7;
     h.m_nonce3 = 9;
     h.m_extranonce.fill(salt);
-    h.m_time_offset = 3;
+    h.m_time_offset = time_offset;
     h.m_txcount = 1;
-    h.m_flags = 0;
+    h.m_flags = flags;
     h.m_clear_bits = 0;
     h.m_xor_key.fill(0x00);
     h.m_height = static_cast<int32_t>(height);
@@ -421,6 +425,196 @@ void tip_age_synced_rule()
     CHECK(!far.is_synced(), "[TA] the chain with a tip 3 h ahead of the clock is not synced");
 }
 
+// ── block time ────────────────────────────────────────────────────────────
+// The block time of a v2 header whose flags set UseTimeOffset (4) is nTime on
+// the wire plus m_time_offset, modulo 2^32 (Knots primitives/block.h:124);
+// otherwise nTime. The retarget, the tip age and the explorer read it.
+
+BlockHeaderType v2_fields(uint32_t time, uint8_t flags, uint32_t offset)
+{
+    BlockHeaderType h;
+    h.m_version = static_cast<int32_t>(0x80000000u | 0x20000000u);
+    h.m_timestamp = time;
+    h.m_flags = flags;
+    h.m_time_offset = offset;
+    return h;
+}
+
+void block_time_values()
+{
+    CHECK(block_time(v2_fields(1800000000u, 0, 5)) == 1800000000u, "[BT] flags 0, offset 5: nTime");
+    CHECK(block_time(v2_fields(1800000000u, 4, 5)) == 1800000005u, "[BT] flags 4, offset 5: nTime + 5");
+    CHECK(block_time(v2_fields(1800000000u, 6, 5)) == 1800000005u, "[BT] flags 6 (bit 4 set), offset 5: nTime + 5");
+    CHECK(block_time(v2_fields(1800000000u, 3, 5)) == 1800000000u, "[BT] flags 3 (bit 4 clear), offset 5: nTime");
+    CHECK(block_time(v2_fields(0xffffff00u, 4, 0x200u)) == 0x00000100u,
+          "[BT] wrap: nTime 0xffffff00 + offset 0x200 = 0x00000100 (mod 2^32)");
+    BlockHeaderType v1 = v2_fields(1800000000u, 4, 5);
+    v1.m_version = 0x20000000;
+    CHECK(block_time(v1) == 1800000000u, "[BT] a v1 header: nTime");
+}
+
+// Interval 4, the fork at 1 (every header v2); the window of height 8 is
+// heights 4..7. Times (t0 = 1700000000): 1..7 at t0 + 600 * (h - 1). nBits
+// 1f01ffff: the target times the longest span (9600 s) stays below 2^256.
+constexpr uint32_t kWindowBits = 0x1f01ffffu;
+struct FlaggedWindow {
+    uint8_t flags4, flags7;
+    uint32_t offset4, offset7;
+    uint32_t knots_bits, ntime_bits;
+    const char* what;
+};
+
+void retarget_reads_block_time(const FlaggedWindow& w)
+{
+    auto p = easy_params(4);
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    uint256 prev = chain.tip()->block_hash;
+    bool ok = true;
+    for (uint32_t h = 1; h <= 7; ++h) {
+        const uint8_t flags = h == 4 ? w.flags4 : h == 7 ? w.flags7 : 0;
+        const uint32_t off = h == 4 ? w.offset4 : h == 7 ? w.offset7 : 0;
+        const auto hdr = make_v2_header(prev, t0 + 600 * (h - 1), kWindowBits, h, static_cast<uint8_t>(h), flags, off);
+        ok = chain.add_header(hdr) && ok;
+        prev = block_hash(hdr);
+    }
+    std::printf("     %s\n", w.what);
+    CHECK(ok && chain.height() == 7, "[BT] heights 1..7 admitted");
+    const uint32_t t8 = t0 + 20000;
+    CHECK(!chain.add_header(make_v2_header(prev, t8, w.ntime_bits, 8, 0x51)),
+          "[BT] height 8 with the nBits of the nTime window: refused");
+    CHECK(chain.add_header(make_v2_header(prev, t8, w.knots_bits, 8, 0x52)) && chain.height() == 8,
+          "[BT] height 8 with the nBits of the block-time window (Knots pow.cpp:67,84): admitted");
+}
+
+// The window of height 971712 on the chain: 969696..971711 (970503 inside,
+// flags 4, offset 1); mainnet parameters.
+void retarget_replay_971712()
+{
+    const auto p = BTCChainParams::mainnet();
+    auto entry = [](uint32_t height, int32_t version, uint32_t time, uint8_t flags, uint32_t offset, uint32_t bits) {
+        IndexEntry e;
+        e.height = height;
+        e.header.m_version = version;
+        e.header.m_timestamp = time;
+        e.header.m_flags = flags;
+        e.header.m_time_offset = offset;
+        e.header.m_bits = bits;
+        return e;
+    };
+    const IndexEntry first = entry(969696, static_cast<int32_t>(0xa0000010u), 1788831998u, 0, 0, 0x1903c2d4u);
+    const IndexEntry inside = entry(970503, static_cast<int32_t>(0xa0000000u), 1789027898u, 4, 1, 0x1903c2d4u);
+    const IndexEntry last = entry(971711, static_cast<int32_t>(0xa0000000u), 1789236217u, 0, 0, 0x1903c2d4u);
+    CHECK(block_time(inside.header) == 1789027899u, "[BT] 970503: nTime 1789027898, flags 4, offset 1: block time 1789027899");
+    auto anc = [&](uint32_t h) -> std::optional<IndexEntry> {
+        if (h == first.height) return first;
+        if (h == inside.height) return inside;
+        if (h == last.height) return last;
+        return std::nullopt;
+    };
+    const uint32_t bits = get_next_work_required(anc, last.height, last.header.m_bits, block_time(last.header),
+                                                 1789236249u, p);
+    CHECK(bits == 0x190141c0u, "[BT] 971712: nBits 190141c0 from the window 969696..971711");
+}
+
+// The minimum-difficulty rule reads the new header's block time: nTime
+// tip + 600, flags 4, offset 1000 (block time tip + 1600 > tip + 2 * 600).
+void min_difficulty_reads_block_time()
+{
+    auto p = easy_params(2016);
+    p.allow_min_difficulty = true;
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    const auto h1 = make_v2_header(chain.tip()->block_hash, t0, kWindowBits, 1, 0x71);
+    CHECK(chain.add_header(h1), "[BT] min-difficulty: height 1 admitted");
+    const uint256 prev = block_hash(h1);
+    CHECK(!chain.add_header(make_v2_header(prev, t0 + 600, kWindowBits, 2, 0x72, 4, 1000)),
+          "[BT] min-difficulty: nTime tip + 600, flags 4, offset 1000, the tip's nBits 1f01ffff: refused");
+    CHECK(chain.add_header(make_v2_header(prev, t0 + 600, 0x207fffffu, 2, 0x73, 4, 1000)) && chain.height() == 2,
+          "[BT] min-difficulty: block time tip + 1600 > tip + 1200, the pow-limit nBits 207fffff: admitted");
+}
+
+// A tip whose nTime is 25 h old and whose block time is 23 h old.
+void tip_age_reads_block_time()
+{
+    auto p = easy_params(2016);
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    const uint32_t wire = static_cast<uint32_t>(std::time(nullptr)) - 25 * 3600;
+    for (const uint8_t flags : {uint8_t{4}, uint8_t{0}}) {
+        HeaderChain chain(p);
+        chain.init();
+        const auto hdr = make_v2_header(chain.tip()->block_hash, wire, kStartBits, 1, 0x61, flags, 7200);
+        const bool added = chain.add_header(hdr);
+        if (flags == 4)
+            CHECK(added && chain.is_synced(), "[BT] tip nTime 25 h old, flags 4, offset 7200 (block time 23 h old): synced");
+        else
+            CHECK(added && !chain.is_synced(), "[BT] tip nTime 25 h old, flags 0, offset 7200: not synced");
+    }
+}
+
+// The full block JSON reads the block time.
+void block_json_time_is_block_time()
+{
+    BlockType b;
+    static_cast<BlockHeaderType&>(b) = v2_fields(1800000000u, 4, 5);
+    b.m_bits = 0x1d00ffff;
+    const ExplorerChainParams cp{"bc", 0x00, 0x05, "main"};
+    const auto j = block_to_explorer_json(b, 970000, uint256(), cp);
+    CHECK(j.value("time", uint32_t{0}) == 1800000005u && j.value("time_offset", uint32_t{0}) == 5u
+              && j.value("header_flags", uint32_t{0}) == 4u,
+          "[BT] block JSON: time 1800000005, time_offset 5, header_flags 4");
+}
+
+// The template's finality walk reads the block time.
+void branch_times_read_block_time()
+{
+    uint256 tip;
+    tip.SetHex("00000000000000000000000000000000000000000000000000000000000000b7");
+    IndexEntry e;
+    e.header = v2_fields(1800000000u, 4, 9);
+    e.height = 0;
+    BranchTimes<IndexEntry> times(tip, 0, [&](const uint256& h) -> std::optional<IndexEntry> {
+        if (h == tip) return e;
+        return std::nullopt;
+    });
+    const auto t = times(0);
+    CHECK(t && *t == 1800000009, "[BT] finality walk: nTime 1800000000, flags 4, offset 9: 1800000009");
+    IndexEntry z;
+    z.header = v2_fields(0, 4, 1800000000u);
+    z.height = 0;
+    BranchTimes<IndexEntry> ztimes(tip, 0, [&](const uint256& h) -> std::optional<IndexEntry> {
+        if (h == tip) return z;
+        return std::nullopt;
+    });
+    const auto zt = ztimes(0);
+    CHECK(zt && *zt == 1800000000, "[BT] finality walk: nTime 0, flags 4, offset 1800000000: 1800000000, not a null header");
+}
+
+void explorer_time_is_block_time()
+{
+    IndexEntry e;
+    e.header = v2_fields(1800000000u, 4, 5);
+    e.height = 970000;
+    uint256 pow_limit;
+    pow_limit.SetHex("00000000ffff0000000000000000000000000000000000000000000000000000");
+    const auto j = explorer_header_partial(e, 970000, std::nullopt, pow_limit);
+    CHECK(j.value("time", uint32_t{0}) == 1800000005u, "[BT] explorer time: the block time (Knots rpc/blockchain.cpp:196)");
+    CHECK(j.value("time_offset", uint32_t{0}) == 5u && j.value("header_flags", uint32_t{0}) == 4u,
+          "[BT] explorer time_offset and header_flags of a v2 header (rpc/blockchain.cpp:216-217)");
+    IndexEntry v1 = e;
+    v1.header.m_version = 0x20000000;
+    const auto j1 = explorer_header_partial(v1, 970000, std::nullopt, pow_limit);
+    CHECK(j1.value("time", uint32_t{0}) == 1800000000u && !j1.contains("time_offset"),
+          "[BT] explorer, a v1 header: time nTime, no time_offset");
+}
+
 } // namespace
 
 int run_header_chain_checks_kat()
@@ -436,5 +630,16 @@ int run_header_chain_checks_kat()
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
     tip_age_synced_rule();
+    block_time_values();
+    retarget_reads_block_time({0, 4, 0, 4000, 0x1f04d552u, 0x1f017fffu,
+                               "[BT] window 4..7, the LAST header flags 4, offset 4000: span 5800 s vs 1800 s"});
+    retarget_reads_block_time({4, 0, 1000, 0, 0x1f00aaaau, 0x1f017fffu,
+                               "[BT] window 4..7, the FIRST header flags 4, offset 1000: span 800 s vs 1800 s"});
+    retarget_replay_971712();
+    tip_age_reads_block_time();
+    explorer_time_is_block_time();
+    branch_times_read_block_time();
+    min_difficulty_reads_block_time();
+    block_json_time_is_block_time();
     return g_fail;
 }
