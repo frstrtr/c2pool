@@ -420,9 +420,44 @@ TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
     const auto p = easy_params(2016);
     HeaderChain chain(p);
     ASSERT_TRUE(chain.init());
-    const auto now = static_cast<uint32_t>(std::time(nullptr));
-    Branch b = start_branch(chain, p, now - 60);
+    int64_t clock = 1700000000;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(clock - 60));
     EXPECT_TRUE(chain.is_synced()) << "a tip 60 s old";
-    ASSERT_TRUE(chain.add_header(b.extend(now + 3 * 60 * 60)));
-    EXPECT_FALSE(chain.is_synced()) << "a tip 3 h ahead of the clock";
+    ASSERT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(clock + 3600))));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 1 h ahead of the clock";
+    clock -= 2 * 3600;
+    EXPECT_FALSE(chain.is_synced()) << "the same tip, 3 h ahead of the clock";
+}
+
+// ── time-too-new ───────────────────────────────────────────────────────────
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+TEST(BtcHeaderChainChecks, TimeTooNewRule)
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        ASSERT_TRUE(chain.init());
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        EXPECT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200)))) << "7200 s ahead";
+    }
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    EXPECT_FALSE(chain.add_header(far)) << "7201 s ahead";
+    EXPECT_EQ(chain.height(), height);
+    EXPECT_EQ(chain.tip()->block_hash, tip);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(far))) << "nothing recorded";
+    clock += 1;
+    EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
+    EXPECT_EQ(chain.height(), height + 1);
 }

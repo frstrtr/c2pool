@@ -683,6 +683,13 @@ public:
                now - t <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
     }
 
+    /// The clock add_header (time-too-new) and is_synced read, in seconds
+    /// since the epoch; the system clock unless set.
+    void set_clock(std::function<int64_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = std::move(now);
+    }
+
     /// Whether the chain is synced: tip_age_synced() against the wall clock.
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
@@ -693,7 +700,7 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t now = now_internal();
         const int64_t age = now - static_cast<int64_t>(tip_opt->header.m_timestamp);
         const bool synced = tip_age_synced(now, tip_opt->header.m_timestamp);
         // Log state changes (throttled via static)
@@ -770,6 +777,16 @@ private:
             LOG_WARNING << "[EMB-BTC] PoW FAIL at height=" << new_height
                         << " hash=" << bhash.GetHex().substr(0, 16)
                         << " bits=0x" << std::hex << header.m_bits << std::dec;
+            return false;
+        }
+
+        // time-too-new (Bitcoin Core ContextualCheckBlockHeader): nTime at
+        // most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock. Refused with
+        // nothing recorded: the same header is taken once the clock reaches it.
+        if (static_cast<int64_t>(header.m_timestamp) > now_internal() + MAX_FUTURE_BLOCK_TIME) {
+            LOG_WARNING << "[EMB-BTC] time-too-new at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " time=" << header.m_timestamp << " now=" << now_internal();
             return false;
         }
 
@@ -1264,6 +1281,11 @@ private:
     std::string    m_db_path;
 
     mutable std::mutex m_mutex;
+
+    std::function<int64_t()> m_now;   // set_clock; empty: the system clock
+    int64_t now_internal() const {
+        return m_now ? m_now() : static_cast<int64_t>(std::time(nullptr));
+    }
 
     // Phase 1C: bounded LRU cache for IndexEntry. The full m_height_index is
     // kept in RAM (~46 MB for the BTC mainnet tip), but m_headers is a
