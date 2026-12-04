@@ -99,6 +99,15 @@ struct Uint256Hasher {
 
 // ─── PoW / identity hashes ───────────────────────────────────────────────────
 
+/// Block version bit Namecoin sets on a header that carries an AuxPoW
+/// (namecoin-core CPureBlockHeader::VERSION_AUXPOW).
+inline constexpr int32_t VERSION_AUXPOW = 1 << 8;
+
+/// Whether `header`'s version carries the AuxPoW flag.
+inline bool has_auxpow_flag(const BlockHeaderType& header) {
+    return (static_cast<int32_t>(header.m_version) & VERSION_AUXPOW) != 0;
+}
+
 /// Compute SHA256d hash of the plain NMC block header (block identification).
 /// Namecoin uses SHA256d for both identity and (own-chain) proof-of-work, so
 /// — as on BTC — the identity hash and the own-PoW hash are the same value.
@@ -550,7 +559,14 @@ struct AuxPow {
         bool parent_pow_ok = false;
         if (has_parent_header() && aux_bits != 0) {
             uint256 parent_powhash = pow_hash(parent_header);
-            uint256 aux_target     = chain::bits_to_target(aux_bits);
+            // The claimed target must be a target: not negative, not zero, no
+            // overflow. Its upper bound (the chain's pow limit) is the header
+            // chain's check (derive_target), made before this proof is checked.
+            bool negative = false, overflow = false;
+            uint256 aux_target;
+            aux_target.SetCompact(aux_bits, &negative, &overflow);
+            if (negative || overflow || aux_target.IsNull())
+                return CheckResult::INVALID;
             // Valid PoW means hash <= target, i.e. NOT (hash > target) — same
             // ordering convention as the btc work_source block/share gate.
             if (parent_powhash > aux_target)
@@ -590,7 +606,16 @@ struct NMCChainParams {
     int64_t target_timespan{MAINNET_TARGET_TIMESPAN};
     int64_t target_spacing{MAINNET_TARGET_SPACING};
     bool    allow_min_difficulty{false};
+    // consensus.nMinDifficultySince (namecoin-core kernel/chainparams.cpp):
+    // the minimum-difficulty rule applies only to blocks timed after it
+    // (testnet 1394838000, regtest 0).
+    int64_t min_difficulty_since{0};
     bool    no_retargeting{false};
+
+    /// namecoin-core Consensus::Params::AllowMinDifficultyBlocks.
+    bool allow_min_difficulty_at(int64_t block_time) const {
+        return allow_min_difficulty && block_time > min_difficulty_since;
+    }
     uint256 pow_limit;
     uint256 genesis_hash;
     // P2P network magic (Namecoin Core pchMessageStart). The 4-byte frame
@@ -686,6 +711,7 @@ struct NMCChainParams {
         p.target_timespan = TESTNET_TARGET_TIMESPAN;
         p.target_spacing  = TESTNET_TARGET_SPACING;
         p.allow_min_difficulty = TESTNET_ALLOW_MIN_DIFF;
+        p.min_difficulty_since = 1394838000;   // CTestNetParams nMinDifficultySince (15 Mar 2014)
         p.no_retargeting = false;
         // Namecoin testnet powLimit = 2^228-1, PINNED from namecoin-core
         // src/kernel/chainparams.cpp:314 (CTestNetParams consensus.powLimit).
@@ -912,6 +938,18 @@ inline uint256 get_block_proof(uint32_t bits) {
     return (~target / (target + uint256::ONE)) + uint256::ONE;
 }
 
+/// The target `bits` claims, when it is in range: not negative, not zero, no
+/// overflow, not above `pow_limit` (namecoin-core pow.cpp DeriveTarget). Every
+/// header's nBits is checked with it before its proof of work or its work.
+inline std::optional<uint256> derive_target(uint32_t bits, const uint256& pow_limit) {
+    bool negative, overflow;
+    uint256 target;
+    target.SetCompact(bits, &negative, &overflow);
+    if (negative || target.IsNull() || overflow || target > pow_limit)
+        return std::nullopt;
+    return target;
+}
+
 // NMC Difficulty Retarget
 // Mirror of btc::coin::calculate_next_work_required / get_next_work_required
 // (src/impl/btc/coin/header_chain.hpp). Namecoin is a SHA256d Bitcoin fork and
@@ -984,7 +1022,11 @@ inline uint32_t get_next_work_required(
 
     // Only change once per difficulty adjustment interval.
     if (new_height % interval != 0) {
-        if (params.allow_min_difficulty) {
+        if (params.allow_min_difficulty_at(new_time)) {
+            // namecoin-core keeps old namecoind's unsigned time comparison: a
+            // block timed before its parent is also a minimum-difficulty block.
+            if (static_cast<int64_t>(new_time) < static_cast<int64_t>(tip_time))
+                return pow_limit_bits;
             // Testnet special rule: if >2x target spacing since last block,
             // allow a min-difficulty block.
             if (static_cast<int64_t>(new_time) > static_cast<int64_t>(tip_time) + params.target_spacing * 2)
@@ -1007,10 +1049,17 @@ inline uint32_t get_next_work_required(
     if (params.no_retargeting)
         return tip_bits;
 
-    // Bitcoin (and Namecoin) always go back `interval - 1` blocks (= 2015 for
-    // the 2016-block retarget window). The Litecoin "Art Forz" off-by-one is
-    // not part of Namecoin's history.
+    // The retarget window's first block: `interval - 1` blocks back (2015,
+    // as Bitcoin), and `interval` blocks back (2016) once the tip is at or
+    // after the auxpow start height (namecoin-core pow.cpp GetNextWorkRequired:
+    // nAuxpowStartHeight, past the first interval).
     int64_t blocks_to_go_back = interval - 1;
+    if (params.auxpow_activation_height >= 0
+        && static_cast<int64_t>(tip_height) >= params.auxpow_activation_height
+        && static_cast<int64_t>(tip_height) + 1 > interval)
+        blocks_to_go_back = interval;
+    if (blocks_to_go_back > static_cast<int64_t>(tip_height))
+        return tip_bits;   // a chain rooted above its genesis: no window below the root
 
     uint32_t first_height = static_cast<uint32_t>(tip_height - blocks_to_go_back);
     auto first_entry = get_ancestor(first_height);
@@ -1064,9 +1113,35 @@ public:
             return true;
         }
         LOG_INFO << "[EMB-NMC] HeaderChain LevelDB opened at " << m_db_path;
+        if (!ensure_rules_version()) {
+            LOG_ERROR << "[EMB-NMC] the header store at " << m_db_path
+                      << " could not be checked or cleared -- continuing in-memory: NMC headers"
+                      << " will not persist, and the node syncs them again on its next start";
+            m_db.reset();
+            return true;
+        }
         load_from_db();
+        if (!chain_links_to_root()) {
+            LOG_WARNING << "[EMB-NMC] the stored chain has a gap between its tip and its root";
+            m_index.clear();
+            m_tip.SetNull();
+            m_tip_height = 0;
+            m_best_work.SetNull();
+            m_best_chain.clear();
+            m_fallback_valid = false;
+            if (!reset_store("with a gap in the stored chain")) {
+                LOG_ERROR << "[EMB-NMC] continuing in-memory: NMC headers will not persist,"
+                          << " and the node syncs them again on its next start";
+                m_db.reset();
+            }
+        }
         return true;
     }
+
+    /// The header rules a store's headers were admitted under. A store that
+    /// does not carry this version (written before these rules) is cleared,
+    /// and the chain syncs again under them.
+    static constexpr uint8_t HEADER_RULES_VERSION = 1;
 
     /// Current chain tip (best header); std::nullopt on an empty chain.
     std::optional<IndexEntry> tip() const {
@@ -1115,21 +1190,54 @@ public:
     /// locator stays correct across reorgs without a separate height index.
     /// Returns hashes tip..root: dense near the tip, doubling the stride after
     /// the first 10 entries, with the chain root always anchoring the list.
+    /// The best chain's hashes by height are kept between calls
+    /// (m_best_chain), so a call walks only the headers connected since the
+    /// last one, down to where they meet it (a reorg's fork point), not the
+    /// whole history: during the NMC IBD it is asked once per 2000-header
+    /// batch, and the full walk is ~850k lookups under m_mutex.
     std::vector<uint256> get_locator() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<uint256> locator;
         if (m_tip.IsNull()) return locator;
 
+        // A tip and index size whose walk found a dangling link: the fallback
+        // locator computed for them, not another full walk per call.
+        const bool dangling = m_fallback_valid && m_fallback_tip == m_tip
+                           && m_fallback_size == m_index.size();
+        if (!dangling && refresh_best_chain_locked()) {
+            int64_t step = 1;
+            for (int64_t h = static_cast<int64_t>(m_best_chain.size()) - 1; h >= 0; h -= step) {
+                locator.push_back(m_best_chain[static_cast<size_t>(h)]);
+                if (locator.size() > 10)
+                    step *= 2;
+            }
+            if (locator.back() != m_best_chain.front())
+                locator.push_back(m_best_chain.front());
+            return locator;
+        }
+        if (dangling)
+            return m_fallback_locator;
+
+        // A dangling parent link (not produced by connect_locked; a damaged
+        // store could): the full walk, stopping cleanly at the gap, kept until
+        // the tip or the index changes.
+        if (!m_dangling_logged) {
+            m_dangling_logged = true;
+            LOG_WARNING << "[EMB-NMC] get_locator: the tip's ancestry has a dangling parent link;"
+                        << " the locator stops at the gap";
+        }
         // Materialise the tip's ancestry (tip..root) via parent links.
         std::vector<uint256> ancestry;
         uint256 cursor = m_tip;
         while (true) {
+            ++m_locator_steps;
             auto it = m_index.find(cursor);
             if (it == m_index.end()) break;        // dangling link -- stop cleanly
             ancestry.push_back(cursor);
             if (it->second.height == 0) break;     // reached chain root
             cursor = it->second.header.m_previous_block;
         }
+        if (ancestry.empty()) return locator;
 
         // BIP 31-style exponential backoff over the ancestry.
         int64_t step = 1;
@@ -1141,6 +1249,10 @@ public:
         // Guarantee the chain root anchors the locator.
         if (locator.back() != ancestry.back())
             locator.push_back(ancestry.back());
+        m_fallback_valid = true;
+        m_fallback_tip = m_tip;
+        m_fallback_size = m_index.size();
+        m_fallback_locator = locator;
         return locator;
     }
 
@@ -1213,6 +1325,26 @@ public:
     /// blob -- so it survives a reopen. The rejection half still runs first:
     /// nothing unproven (or premature, or orphan) gets in.
     bool add_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
+        // Answered before the proof is checked, as connect_locked would answer
+        // them, so they cost a lookup, not a verify: a header already stored
+        // (a batch a second peer re-sends), a header without the AuxPoW
+        // version flag, an orphan, and a header whose nBits is out of range or
+        // is not the required difficulty.
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_index.find(block_hash(header)) != m_index.end())
+                return false;
+            if (!has_auxpow_flag(header))
+                return false;   // a proof on a header without the AuxPoW flag
+            if (!derive_target(header.m_bits, m_params.pow_limit))
+                return false;
+            if (!m_index.empty()) {
+                auto pit = m_index.find(header.m_previous_block);
+                if (pit == m_index.end() || !nbits_rule_ok_locked(header, pit->second))
+                    return false;
+            }
+        }
+        m_auxpow_checks.fetch_add(1, std::memory_order_relaxed);
         if (verify_auxpow_header(header, auxpow) != AuxPow::CheckResult::VALID) {
             LOG_WARNING << "[EMB-NMC] reject auxpow header "
                         << block_hash(header).ToString()
@@ -1303,6 +1435,7 @@ private:
 
         int32_t height;
         uint256 parent_work;
+        const IndexEntry* parent = nullptr;
         if (m_index.empty()) {
             height = 0;                         // chain-root seed (checkpoint anchor)
             parent_work.SetNull();
@@ -1314,6 +1447,7 @@ private:
                             << header.m_previous_block.ToString() << " (orphan)";
                 return false;                   // no orphan headers
             }
+            parent      = &pit->second;
             height      = static_cast<int32_t>(pit->second.height) + 1;
             parent_work = pit->second.chain_work;
         }
@@ -1339,21 +1473,47 @@ private:
                 return false;                   // activation unpinned: refuse to build
         }
 
-        // D1 (issue #980): a PLAIN header (no AuxPoW) at/after activation must
-        // demonstrate its OWN proof-of-work — Namecoin still allows non-merge-mined
-        // blocks post-activation, and connect_locked does no other PoW validation,
-        // so without this a peer could feed unbacked plain post-activation headers.
-        // AuxPoW headers are already gated by check_proof (verify_auxpow_header)
-        // BEFORE connect. Plain headers below activation keep the pre-D1 behaviour
-        // (own-PoW not enforced here) so the synthetic sub-activation storage KATs,
-        // which seed placeholder-bits headers, stay valid.
-        if (!has_auxpow && m_params.is_auxpow_active(height)) {
-            if (pow_hash(header) > chain::bits_to_target(header.m_bits)) {
-                LOG_WARNING << "[EMB-NMC] reject plain header " << bh.ToString()
-                            << ": own PoW does not clear target (height "
+        // The AuxPoW flag and the proof go together (namecoin-core
+        // CheckProofOfWork): a flagged header without a proof, or a proof on
+        // an unflagged header, is refused.
+        if (has_auxpow_flag(header) != has_auxpow) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << (has_auxpow ? ": AuxPoW on a header without the AuxPoW version flag"
+                                       : ": no AuxPoW on a header with the AuxPoW version flag")
+                        << " (height " << height << ")";
+            return false;
+        }
+
+        // nBits, on every header: a target in range (namecoin-core DeriveTarget).
+        const auto target = derive_target(header.m_bits, m_params.pow_limit);
+        if (!target) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << ": nBits 0x" << std::hex << header.m_bits << std::dec
+                        << " out of range (height " << height << ")";
+            return false;
+        }
+        // A plain header's own proof of work, at every height (an AuxPoW
+        // header's parent proof of work is checked against the same target by
+        // check_proof before connect: add_auxpow_header).
+        if (!has_auxpow && pow_hash(header) > *target) {
+            LOG_WARNING << "[EMB-NMC] reject plain header " << bh.ToString()
+                        << ": own PoW does not clear target (height "
+                        << height << ")";
+            return false;
+        }
+        // nBits is what namecoin-core's GetNextWorkRequired asks of the
+        // header on its own branch ("bad-diffbits").
+        bool missing_ancestor = false;
+        if (parent && !nbits_rule_ok_locked(header, *parent, &missing_ancestor)) {
+            if (missing_ancestor)
+                LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                            << ": an ancestor its nBits rule reads is not stored (height "
                             << height << ")";
-                return false;
-            }
+            else
+                LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                            << ": nBits 0x" << std::hex << header.m_bits << std::dec
+                            << " is not the required difficulty (height " << height << ")";
+            return false;
         }
 
         IndexEntry e;
@@ -1459,6 +1619,72 @@ private:
                       << bh.ToString().substr(0, 16);
     }
 
+    // The store's "rules" key: HEADER_RULES_VERSION, else every key is
+    // removed (the headers were admitted under older rules) and the key set.
+    // false: the store could not be read or cleared (the caller then runs
+    // in memory, without loading it). Caller is init(), before any
+    // concurrent access.
+    bool ensure_rules_version() {
+        if (!m_db || !m_db->is_open()) return true;
+        std::vector<uint8_t> v;
+        if (m_db->get("rules", v) && v.size() == 1 && v[0] == HEADER_RULES_VERSION)
+            return true;
+        return reset_store("stored under older header rules");
+    }
+
+    // Every key of the store removed (scanned with for_each_prefix, which
+    // reports a read error, then removed in synced batches), then the
+    // "rules" key written. false on a read error or a failed write.
+    bool reset_store(const char* why) {
+        std::vector<std::string> keys;
+        const bool read_ok = m_db->for_each_prefix(
+            "", [&keys](const std::string& k, const std::vector<uint8_t>&) {
+                keys.push_back(k);
+                return true;
+            });
+        if (!read_ok) {
+            LOG_ERROR << "[EMB-NMC] reading the header store to clear it (" << why << ") FAILED";
+            return false;
+        }
+        constexpr size_t kBatch = 10000;
+        for (size_t i = 0; i < keys.size(); i += kBatch) {
+            auto batch = m_db->create_batch();
+            for (size_t j = i; j < keys.size() && j < i + kBatch; ++j)
+                batch.remove(keys[j]);
+            if (!batch.commit_sync()) {
+                LOG_ERROR << "[EMB-NMC] clearing the header store (" << why << ") FAILED";
+                return false;
+            }
+        }
+        if (!keys.empty())
+            LOG_WARNING << "[EMB-NMC] cleared " << keys.size() << " keys " << why
+                        << "; the chain syncs again";
+        if (!m_db->put("rules", std::vector<uint8_t>{HEADER_RULES_VERSION})) {
+            LOG_ERROR << "[EMB-NMC] writing the header store's rules key FAILED";
+            return false;
+        }
+        return true;
+    }
+
+    // The loaded best chain is whole: every header from the tip down to the
+    // root (height 0) is stored, each one height above its parent. A header
+    // that failed to persist, or a corrupt entry skipped on load, leaves a gap
+    // the nBits rule would meet at the first retarget whose window spans it.
+    // Caller is init(), before any concurrent access.
+    bool chain_links_to_root() const {
+        if (m_index.empty()) return true;
+        if (m_tip.IsNull()) return false;            // headers without a tip
+        auto it = m_index.find(m_tip);
+        while (it != m_index.end()) {
+            if (it->second.height == 0) return true;
+            auto parent = m_index.find(it->second.header.m_previous_block);
+            if (parent == m_index.end() || parent->second.height + 1 != it->second.height)
+                return false;
+            it = parent;
+        }
+        return false;
+    }
+
     // P1f: restore m_index / m_tip / m_tip_height / m_best_work from LevelDB.
     // Schema (NMC has no height-index, so NO "i" key):
     //   "h" + block_hash(32 raw bytes) -> serialized IndexEntryDiskV1
@@ -1513,6 +1739,94 @@ private:
                  << " tip=" << (m_tip.IsNull() ? "(null)" : m_tip.ToString().substr(0, 16))
                  << " height=" << m_tip_height;
     }
+
+    // The nBits rule for `header` on `parent`: get_next_work_required over the
+    // ancestors of the header's own branch, by parent links (not the best
+    // chain). Caller holds m_mutex. An ancestor the rule needs that is not
+    // stored fails the header.
+    bool nbits_rule_ok_locked(const BlockHeaderType& header, const IndexEntry& parent,
+                              bool* missing_ancestor = nullptr) const {
+        bool missing = false;
+        const IndexEntry* cur = &parent;
+        auto ancestor = [&](uint32_t h) -> std::optional<IndexEntry> {
+            if (h > cur->height) {   // heights asked never increase
+                missing = true;
+                return std::nullopt;
+            }
+            while (cur->height > h) {
+                auto it = m_index.find(cur->header.m_previous_block);
+                if (it == m_index.end() || it->second.height + 1 != cur->height) {
+                    missing = true;
+                    return std::nullopt;
+                }
+                cur = &it->second;
+            }
+            return *cur;
+        };
+        const uint32_t expected = get_next_work_required(
+            ancestor, parent.height, parent.header.m_bits, parent.header.m_timestamp,
+            header.m_timestamp, m_params);
+        if (missing_ancestor) *missing_ancestor = missing;
+        return !missing && header.m_bits == expected;
+    }
+
+    // get_locator's cache: m_best_chain[h] is the best chain's hash at height
+    // h, root..tip. Brought up to m_tip by walking down from it until a
+    // height whose cached hash is the one walked (the old tip, or a reorg's
+    // fork point), then replacing the cache above that height. Caller holds
+    // m_mutex. false (cache cleared) on a dangling parent link.
+    bool refresh_best_chain_locked() const {
+        if (!m_best_chain.empty() && m_best_chain.back() == m_tip)
+            return true;
+        std::vector<uint256> segment;   // tip downward
+        uint256 cursor = m_tip;
+        while (true) {
+            ++m_locator_steps;
+            auto it = m_index.find(cursor);
+            if (it == m_index.end()) {
+                m_best_chain.clear();
+                return false;
+            }
+            const size_t h = it->second.height;
+            if (h < m_best_chain.size() && m_best_chain[h] == cursor) {
+                m_best_chain.resize(h + 1);
+                break;
+            }
+            segment.push_back(cursor);
+            if (h == 0) {
+                m_best_chain.clear();
+                break;
+            }
+            cursor = it->second.header.m_previous_block;
+        }
+        m_best_chain.insert(m_best_chain.end(), segment.rbegin(), segment.rend());
+        return true;
+    }
+
+public:
+    /// AuxPoW proofs checked by add_auxpow_header (a header already stored
+    /// is answered before its proof is checked and is not counted).
+    uint64_t auxpow_checks() const { return m_auxpow_checks.load(std::memory_order_relaxed); }
+    /// Index lookups get_locator has made walking parent links (KAT: a call
+    /// whose tip has not changed makes none).
+    uint64_t locator_walk_steps() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_locator_steps;
+    }
+
+private:
+    std::atomic<uint64_t> m_auxpow_checks{0};
+    // get_locator's cache (refresh_best_chain_locked), under m_mutex. Filled
+    // on the first get_locator call only (the embedded NMC sync's): 32 bytes
+    // a header, ~27 MB at 850k; a binary that never asks NMC peers for
+    // headers allocates none of it.
+    mutable std::vector<uint256> m_best_chain;
+    mutable uint64_t m_locator_steps{0};          // index lookups by get_locator (KAT)
+    mutable bool m_fallback_valid{false};         // a dangling walk's locator, for:
+    mutable uint256 m_fallback_tip;               //   this tip
+    mutable size_t m_fallback_size{0};            //   and this index size
+    mutable std::vector<uint256> m_fallback_locator;
+    mutable bool m_dangling_logged{false};
 
     NMCChainParams m_params;
     std::string    m_db_path;

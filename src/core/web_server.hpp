@@ -936,6 +936,20 @@ public:
     void set_pool_payout_address(const std::string& address);
     void set_pool_fee_percent(double fee_percent);
 
+    // /local_stats pool-stats-site fields (p2pool forks' network_height,
+    // payment_scheme, last_block_found, miner_count, min_payout_threshold).
+    // The payout scheme this node runs: "PPLNS" (default), "SOLO" when all
+    // of the coinbase goes to one address. The smallest payout the coinbase
+    // carries, in the coin's base unit (CoinParams::dust_threshold); unset:
+    // min_payout_threshold is null.
+    void set_payment_scheme(std::string scheme) {
+        std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
+        m_payment_scheme = std::move(scheme);
+    }
+    void set_min_payout_threshold_sat(uint64_t sat) {
+        m_min_payout_threshold_sat.store(static_cast<int64_t>(sat), std::memory_order_relaxed);
+    }
+
     // V36-compatible probabilistic node fee: at share creation time,
     // with probability fee%, the share's payout address is replaced with
     // the node operator's address.  This flows through PPLNS naturally.
@@ -2204,6 +2218,11 @@ private:
     void note_template_tx_refusal(const std::string& code, uint32_t height, size_t index,
                                   const std::string& txid, const std::string& detail, bool held);
 
+    // The miner mining_submit names for a login in the node's mode (solo: the
+    // solo address, else the login; pool: the login's primary address); the
+    // merged check of either submit path records it on a found aux block.
+    std::string submit_miner(const std::string& username) const;
+
     // Try submitting to merged-mined aux chains if their target is met.
     // Needs only the 80-byte parent header (first 160 hex chars of header_hex),
     // the coinbase parts and the merkle branches — never the block body.
@@ -2603,6 +2622,11 @@ private:
     // Pool fee percent (set via set_pool_fee_percent)
     double m_pool_fee_percent{0.0};
 
+    // set_payment_scheme / set_min_payout_threshold_sat (-1: unset).
+    mutable std::mutex m_local_stats_meta_mutex;
+    std::string m_payment_scheme{"PPLNS"};
+    std::atomic<int64_t> m_min_payout_threshold_sat{-1};
+
     // V36 probabilistic node fee
     double m_node_fee_percent{0.0};
     std::vector<unsigned char> m_node_fee_script;   // node operator scriptPubKey
@@ -2941,6 +2965,16 @@ public:
         uint32_t version, const std::string& prevhash_hex,
         const std::string& nbits_hex,
         const std::vector<std::string>& merkle_branches) override;
+    /// IWorkSource overrides: the easiest aux target's difficulty (the merged
+    /// manager's check_difficulty(); 0 without one), and the merged check of
+    /// a submission the stratum session does not hand to mining_submit: the
+    /// header the job and the submission make, its scrypt (the gate's digest
+    /// when it is of these bytes), check_merged_mining. No share is made.
+    double merged_check_difficulty() const override;
+    void check_merged_submission(const std::string& username,
+                                 const std::string& extranonce1, const std::string& extranonce2,
+                                 const std::string& ntime, const std::string& nonce,
+                                 const JobSnapshot* job) override;
     // This binary fed the Best Share primary legs from its share tracker hook
     // before sidecar v3 (bip110; DASH is detected from its blockchain): a
     // v1/v2 primary all-time leg is a share target and is dropped at load.

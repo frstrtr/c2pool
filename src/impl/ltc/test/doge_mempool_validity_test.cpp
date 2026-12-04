@@ -19,6 +19,14 @@
 // ---------------------------------------------------------------------------
 #include "doge_utxo_lane_harness.hpp"
 
+#include <impl/doge/coin/body_gate.hpp>
+#include <impl/ltc/coin/compact_blocks.hpp>
+
+#include <cctype>
+#include <fstream>
+#include <set>
+#include <sstream>
+
 namespace {
 
 constexpr uint32_t TIP = 5'000'001;
@@ -190,4 +198,296 @@ TEST(DogeMempool, PartialViewAdmitsUnpricedAsBefore)
     EXPECT_TRUE(pool.contains(txid_of(tx)));
     EXPECT_FALSE(pool.get_entry(txid_of(tx))->fee_known);
     EXPECT_EQ(pool.orphan_count(), 0u);
+}
+
+// Dogecoin has no segwit (dogecoind ContextualCheckBlock: unexpected-witness).
+// The DOGE pool refuses a tx with witness data from any peer
+// (unexpected_witness), and a selection never carries one: the other txs
+// still go in. Litecoin's pool takes witness data.
+TEST(DogeMempool, AWitnessTxNeverReachesADogeTemplate)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x91, 1), 0), b(hash_tag(0x91, 2), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    view.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+
+    auto plain = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x92);
+    auto witnessed = spend(b.txid, b.index, DOGE_SUBSIDY - 200000000, 0x93);
+    witnessed.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_TRUE(witnessed.HasWitness());
+
+    EXPECT_FALSE(pool.admit(plain, &view).has_value());
+    const auto r = pool.admit(witnessed, &view);
+    ASSERT_TRUE(r.has_value()) << "a DOGE tx with witness data was admitted";
+    EXPECT_STREQ(Mempool::reject_code_name(r->code), "unexpected_witness");
+
+    // Past admission anyway: the selection bars it, the plain tx still goes in.
+    pool.add_tx_unchecked(witnessed, &view);
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    ASSERT_EQ(t["transactions"].size(), 1u);
+    EXPECT_EQ(t["transactions"][0]["txid"].get<std::string>(), txid_of(plain).GetHex());
+
+    // Litecoin's pool: witness data is fine.
+    core::coin::UTXOViewCache lview(nullptr);
+    lview.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool ltc_pool(core::coin::LTC_LIMITS);
+    ltc_pool.set_utxo(&lview);
+    ltc_pool.set_tip_height(TIP);
+    EXPECT_FALSE(ltc_pool.admit(witnessed, &lview).has_value());
+}
+
+// The DOGE TemplateBuilder never packs a selection holding a tx with witness
+// data (here from a pool on Litecoin's rules, which takes it): the template
+// is coinbase only, its value the subsidy.
+TEST(DogeMempool, TheTemplateBuilderPacksNoSelectionHoldingWitnessData)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x99, 1), 0), b(hash_tag(0x99, 2), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    view.add_coin(b, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::LTC_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    const auto plain = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x9a);
+    auto witnessed = spend(b.txid, b.index, DOGE_SUBSIDY - 200000000, 0x9b);
+    witnessed.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_FALSE(pool.admit(plain, &view).has_value());
+    ASSERT_FALSE(pool.admit(witnessed, &view).has_value());
+    ASSERT_EQ(pool.get_sorted_txs_with_fees(WEIGHT).first.size(), 2u) << "the selection holds both";
+
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    EXPECT_EQ(t["transactions"].size(), 0u) << "a selection holding witness data was packed";
+    EXPECT_EQ(t["coinbasevalue"].get<int64_t>(), tip.subsidy());
+}
+
+// A received DOGE body passes doge::coin::body_matches_header before the
+// lanes or the pool's cleanup use it: the coinbase first and only, the
+// Merkle root over its txids the header's and not mutated, no witness data.
+TEST(DogeMempool, TheBodyGateTakesOnlyWhatTheHeaderCommitsTo)
+{
+    const Outpoint a(hash_tag(0x95, 1), 0), b(hash_tag(0x95, 2), 0);
+    const auto x = spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x96);
+    const auto y = spend(b.txid, b.index, DOGE_SUBSIDY - 100000000, 0x97);
+    auto with_root = [](std::vector<MutableTransaction> txs) {
+        BlockType blk;
+        blk.m_txs = std::move(txs);
+        blk.m_merkle_root = ltc::coin::ComputeTxMerkleRoot(blk.m_txs);
+        return blk;
+    };
+
+    const BlockType real = with_root({coinbase(TIP + 1, 0x98), x, y});
+    EXPECT_TRUE(doge::coin::body_matches_header(real));
+
+    BlockType other = real;                      // the same header, another tx list
+    other.m_txs = {coinbase(TIP + 1, 0x98), y, x};
+    EXPECT_FALSE(doge::coin::body_matches_header(other));
+
+    BlockType witnessed = real;                  // the same txids, witness data added
+    witnessed.m_txs[1].vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    ASSERT_EQ(ltc::coin::ComputeTxMerkleRoot(witnessed.m_txs), real.m_merkle_root);
+    EXPECT_FALSE(doge::coin::body_matches_header(witnessed));
+
+    BlockType duplicated = real;                 // [cb, x, y] as [cb, x, y, y]: the same root
+    duplicated.m_txs.push_back(y);
+    ASSERT_EQ(ltc::coin::ComputeTxMerkleRoot(duplicated.m_txs), real.m_merkle_root);
+    EXPECT_FALSE(doge::coin::body_matches_header(duplicated));
+
+    EXPECT_FALSE(doge::coin::body_matches_header(with_root({x, y}))) << "no coinbase";
+    EXPECT_FALSE(doge::coin::body_matches_header(with_root({coinbase(TIP + 1, 0x98), coinbase(TIP + 1, 0x99)})))
+        << "a second coinbase";
+    EXPECT_FALSE(doge::coin::body_matches_header(BlockType{})) << "no txs";
+}
+
+// The DOGE full-block handler's first statement after the block hash is the
+// gate, at the lambda's top level, returning when the body fails it.
+TEST(DogeMempool, TheDogeHandlerGatesTheBodyFirst)
+{
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto h = src.find("broadcaster->set_on_full_block(");
+    ASSERT_NE(h, std::string::npos);
+    const std::string hash_line = "auto block_hash = Hash(packed_hdr.get_span());";
+    const auto bh = src.find(hash_line, h);
+    ASSERT_NE(bh, std::string::npos);
+    // The code after it, comment lines and blank space skipped.
+    size_t at = bh + hash_line.size();
+    for (;;) {
+        while (at < src.size() && std::isspace(static_cast<unsigned char>(src[at])))
+            ++at;
+        if (src.compare(at, 2, "//") != 0)
+            break;
+        at = src.find('\n', at);
+        ASSERT_NE(at, std::string::npos);
+    }
+    const std::string gate = "if (!doge::coin::body_matches_header(block)) {";
+    ASSERT_EQ(src.compare(at, gate.size(), gate), 0)
+        << "the statement after the block hash is not the gate: " << src.substr(at, 80);
+    // Its block ends with return.
+    size_t i = at + gate.size(), depth = 1;
+    const size_t open = i;
+    for (; i < src.size() && depth > 0; ++i) {
+        if (src[i] == '{') ++depth;
+        if (src[i] == '}') --depth;
+    }
+    ASSERT_EQ(depth, 0u);
+    std::string body = src.substr(open, i - 1 - open);
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back())))
+        body.pop_back();
+    EXPECT_TRUE(body.size() >= 7 && body.compare(body.size() - 7, 7, "return;") == 0)
+        << "the gate does not return: " << body;
+}
+
+// What a received body does to the pool outside the ordered pipeline
+// (doge::coin::pool_pass_for_body): only a body on the active chain cleans
+// it, and only the tip's moves its tip height. The handler's two such paths
+// use it.
+TEST(DogeMempool, OnlyABodyOnTheActiveChainCleansThePool)
+{
+    using doge::coin::pool_pass_for_body;
+    const uint256 b = hash_tag(0x9c, 1), other = hash_tag(0x9c, 2);
+    auto pass = [&](const uint256& active, uint32_t height, uint32_t chain_height, bool connected) {
+        const auto p = pool_pass_for_body(b, height, active, chain_height, connected);
+        return std::make_pair(p.clean, p.set_tip);
+    };
+    using P = std::pair<bool, bool>;
+    EXPECT_EQ(pass(b, 100, 100, true), P(true, true)) << "the tip, connected";
+    EXPECT_EQ(pass(b, 100, 100, false), P(true, true)) << "the tip";
+    EXPECT_EQ(pass(b, 99, 100, false), P(true, false)) << "one below the tip";
+    EXPECT_EQ(pass(b, 98, 100, false), P(false, false)) << "two below the tip, connected nothing";
+    EXPECT_EQ(pass(b, 90, 100, true), P(true, false)) << "deep, connected";
+    EXPECT_EQ(pass(other, 100, 100, true), P(false, false)) << "a sibling of the tip";
+    EXPECT_EQ(pass(uint256(), 101, 100, false), P(false, false)) << "a header the chain does not hold";
+    EXPECT_EQ(pass(b, 0, 100, true), P(false, false)) << "no height";
+
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    size_t uses = 0;
+    for (size_t at = src.find("doge::coin::pool_pass_for_body("); at != std::string::npos;
+         at = src.find("doge::coin::pool_pass_for_body(", at + 1))
+        ++uses;
+    EXPECT_EQ(uses, 2u) << "the full lane's and the accrual lane's non-pipeline passes";
+    // Their arguments: the active chain's hash at the body's height (never
+    // the body's own hash), and whether the body connected (never a literal).
+    auto flat = [](std::string t) {
+        std::string out;
+        for (char c : t)
+            if (!std::isspace(static_cast<unsigned char>(c)))
+                out += c;
+        return out;
+    };
+    const std::string all = flat(src);
+    EXPECT_NE(all.find(flat("doge::coin::pool_pass_for_body(block_hash, height, doge::coin::active_hash_at(chain, height),"
+                            " chain ? chain->height() : 0, fed.fed == doge::coin::UtxoLane::Fed::Connected);")),
+              std::string::npos) << "the full lane's call";
+    EXPECT_NE(all.find(flat("doge::coin::pool_pass_for_body(block_hash, height, doge::coin::active_hash_at(chain, height),"
+                            " chain ? chain->height() : 0, !doge_lane || connected_now);")),
+              std::string::npos) << "the accrual lane's call";
+    EXPECT_EQ(src.find("clean_before_header"), std::string::npos);
+}
+
+// A DOGE template takes only txs final in its block (IsFinalTx at its height
+// and its parent's median time past), whatever the pool holds; admission
+// refuses a tx not final in the block after the tip once the cutoff is set
+// (doge::coin::set_lock_time_cutoff, at start and on every tip change).
+TEST(DogeMempool, ATemplateTakesOnlyTxsFinalInItsBlock)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    const int64_t mtp = doge::coin::TemplateBuilder::median_time_past(tip.chain, *tip.chain.tip());
+    ASSERT_GE(mtp, 500'000'000) << "a time-based lock below";
+    const uint32_t next = TIP + 1;
+    core::coin::UTXOViewCache view(nullptr);
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    auto locked = [&](uint8_t tag, uint32_t locktime) {
+        const Outpoint op(hash_tag(0x9d, tag), 0);
+        view.add_coin(op, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+        auto tx = spend(op.txid, op.index, DOGE_SUBSIDY - 100000000, tag);
+        tx.locktime = locktime;
+        tx.vin[0].sequence = 0xfffffffe;
+        EXPECT_FALSE(pool.admit(tx, &view).has_value()) << "no cutoff yet: admitted";
+        return tx;
+    };
+    const auto h_late = locked(1, next);                         // final from next + 1
+    const auto h_ok = locked(2, next - 1);
+    const auto t_late = locked(3, static_cast<uint32_t>(mtp));   // final once the MTP passes it
+    const auto t_ok = locked(4, static_cast<uint32_t>(mtp - 1));
+
+    tip.clean(pool);
+    const auto t = tip.build(pool);
+    std::set<std::string> got;
+    for (const auto& e : t["transactions"])
+        got.insert(e["txid"].get<std::string>());
+    EXPECT_EQ(got, (std::set<std::string>{txid_of(h_ok).GetHex(), txid_of(t_ok).GetHex()}))
+        << "a tx not final in the template's block was taken, or a final one left out";
+    (void)h_late;
+    (void)t_late;
+
+    doge::coin::set_lock_time_cutoff(pool, tip.chain, tip.hash());
+    EXPECT_EQ(pool.lock_time_cutoff().height, next);
+    EXPECT_EQ(pool.lock_time_cutoff().mtp, mtp);
+    auto admit = [&](uint8_t tag, uint32_t locktime) {
+        const Outpoint op(hash_tag(0x9e, tag), 0);
+        view.add_coin(op, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+        auto tx = spend(op.txid, op.index, DOGE_SUBSIDY - 100000000, tag);
+        tx.locktime = locktime;
+        tx.vin[0].sequence = 0xfffffffe;
+        const auto r = pool.admit(tx, &view);
+        return r ? std::string(Mempool::reject_code_name(r->code)) : std::string("admitted");
+    };
+    EXPECT_EQ(admit(5, next), "non_final");
+    EXPECT_EQ(admit(6, next - 1), "admitted");
+    EXPECT_EQ(admit(7, static_cast<uint32_t>(mtp)), "non_final");
+    EXPECT_EQ(admit(8, static_cast<uint32_t>(mtp - 1)), "admitted");
+
+    // main_ltc sets it at start and on every DOGE tip change.
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    size_t uses = 0;
+    for (size_t at = src.find("doge::coin::set_lock_time_cutoff("); at != std::string::npos;
+         at = src.find("doge::coin::set_lock_time_cutoff(", at + 1))
+        ++uses;
+    EXPECT_EQ(uses, 2u);
+    const auto tip_handler = src.find("doge_chain->set_on_tip_changed(");
+    const auto in_handler = src.find("doge::coin::set_lock_time_cutoff(*pool, *chain, new_tip);", tip_handler);
+    EXPECT_NE(in_handler, std::string::npos) << "not on the DOGE tip change";
+}
+
+// /local_stats doge_mempool: every template built on the pool is counted,
+// the degraded ones by their code.
+TEST(DogeMempool, TemplatesAndTheirDegradedCodesAreCounted)
+{
+    DogeTip tip(DogeTip::header_at(TIP), TIP);
+    core::coin::UTXOViewCache view(nullptr);
+    const Outpoint a(hash_tag(0x9f, 1), 0);
+    view.add_coin(a, coin_of(DOGE_SUBSIDY, TIP - 300, false));
+    Mempool pool(core::coin::DOGE_LIMITS);
+    pool.set_utxo(&view);
+    pool.set_tip_height(TIP);
+    ASSERT_FALSE(pool.admit(spend(a.txid, a.index, DOGE_SUBSIDY - 100000000, 0x9f), &view).has_value());
+
+    auto t = tip.build(pool);                          // the tip's body has not cleaned the pool
+    EXPECT_EQ(t.value("degraded", std::string()), "mempool-not-cleaned-for-tip");
+    tip.clean(pool);
+    t = tip.build(pool);
+    EXPECT_FALSE(t.contains("degraded"));
+    const auto st = pool.reject_stats_json();
+    EXPECT_EQ(st["templates_built"].get<uint64_t>(), 2u);
+    EXPECT_EQ(st["template_degraded"], (nlohmann::json{{"mempool-not-cleaned-for-tip", 1}}));
 }

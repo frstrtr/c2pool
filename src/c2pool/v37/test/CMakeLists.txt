@@ -342,7 +342,7 @@ if (BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/src/impl/xmr/stratum/xmr_stratum.cpp)
     target_compile_features(v37_xmr_stratum_resume_kat PRIVATE cxx_std_20)
     target_include_directories(v37_xmr_stratum_resume_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_coin Threads::Threads)
+    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_pathb xmr_coin Threads::Threads)
     add_test(NAME v37_xmr_stratum_resume_kat COMMAND v37_xmr_stratum_resume_kat)
     # v37_xmr_stratum_dos_kat (NET-DOS, stratum): the listener's DoS policy over
     # loopback from 127.0.0.x source addresses -- the minimum requested
@@ -422,6 +422,8 @@ if (BUILD_TESTING)
         target_compile_definitions(v37_xmr_o2_randomx_kat PRIVATE V37_XMR_O2_WITH_RANDOMX)
         target_link_libraries(v37_xmr_o2_randomx_kat PRIVATE xmr_coin randomx Threads::Threads)
         add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat)
+        # Suite D's wall figures and its key bound are taken with no other test running.
+        set_tests_properties(v37_xmr_o2_randomx_kat PROPERTIES RUN_SERIAL TRUE)
         # v37_xmr_rx_seed_switch_kat (RX-SEED-SWITCH): the light verifier and the
         # stratum share check across an UN-ANNOUNCED RandomX seed switch (no
         # next_seed_hash, the native template path): every hash equals a fresh
