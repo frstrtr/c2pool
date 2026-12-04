@@ -536,6 +536,28 @@ public:
     /// BCHN MTP window (GetMedianTimePast).
     static constexpr int MEDIAN_TIME_SPAN = 11;
 
+    /// How many heights below the tip a found block's parent may be.
+    static constexpr uint32_t FOUND_BLOCK_PARENT_DEPTH = 6;
+
+    /// Why the network would refuse `header` as a block on its parent, or ""
+    /// when it would accept it: the parent is held here, at most
+    /// FOUND_BLOCK_PARENT_DEPTH below the tip; the header meets its bits, they
+    /// are the ASERT bits after the parent, and its time is after the parent's
+    /// median time past. The chain is not changed.
+    std::string found_block_refusal(const BlockHeaderType& header) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto prev = lookup_header_internal(header.m_previous_block);
+        if (!prev || prev->height + FOUND_BLOCK_PARENT_DEPTH < m_tip_height)
+            return "its parent is not one of the newest headers here";
+        if (!check_pow(block_hash(header), header.m_bits, m_params.pow_limit))
+            return "its hash does not meet its bits";
+        if (!validate_difficulty(header, prev->height + 1))
+            return "its bits are not the network's after its parent";
+        if (static_cast<int64_t>(header.m_timestamp) <= median_time_past_internal(*prev))
+            return "its time is not after its parent's median time past";
+        return {};
+    }
+
     /// Median time past of the block `hash` (see median_time_past_internal).
     int64_t median_time_past(const uint256& hash) const {
         std::lock_guard<std::mutex> lock(m_mutex);

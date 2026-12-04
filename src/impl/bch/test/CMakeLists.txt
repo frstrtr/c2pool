@@ -63,6 +63,9 @@ if(BUILD_TESTING)
     # Header target range, per-header work and stored-chain re-verification
     # (genesis-rooted mainnet and regtest params).
     target_sources(bch_asert_kat_test PRIVATE header_work_kat_test.cpp)
+    # A share's block is broadcast only when the network can accept it after
+    # its parent (found_block_sink.hpp).
+    target_sources(bch_asert_kat_test PRIVATE found_block_sink_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
