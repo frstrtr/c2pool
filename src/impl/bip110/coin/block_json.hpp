@@ -178,7 +178,7 @@ inline nlohmann::json block_to_explorer_json(
     j["merkleroot"] = block.m_merkle_root.GetHex();
     j["time"] = block_time(block);
     if (block.is_v2()) {
-        // Knots rpc/blockchain.cpp:211-216: the v2 fields of a header.
+        // Knots rpc/blockchain.cpp:216-217: the v2 fields of a header.
         j["time_offset"] = block.m_time_offset;
         j["header_flags"] = block.m_flags;
     }

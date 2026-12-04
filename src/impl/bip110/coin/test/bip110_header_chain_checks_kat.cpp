@@ -484,6 +484,26 @@ void retarget_replay_971712()
     CHECK(bits == 0x190141c0u, "[BT] 971712: nBits 190141c0 from the window 969696..971711");
 }
 
+// The minimum-difficulty rule reads the new header's block time: nTime
+// tip + 600, flags 4, offset 1000 (block time tip + 1600 > tip + 2 * 600).
+void min_difficulty_reads_block_time()
+{
+    auto p = easy_params(2016);
+    p.allow_min_difficulty = true;
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const uint32_t t0 = 1700000000;
+    const auto h1 = make_v2_header(chain.tip()->block_hash, t0, kWindowBits, 1, 0x71);
+    CHECK(chain.add_header(h1), "[BT] min-difficulty: height 1 admitted");
+    const uint256 prev = block_hash(h1);
+    CHECK(!chain.add_header(make_v2_header(prev, t0 + 600, kWindowBits, 2, 0x72, 4, 1000)),
+          "[BT] min-difficulty: nTime tip + 600, flags 4, offset 1000, the tip's nBits 1f01ffff: refused");
+    CHECK(chain.add_header(make_v2_header(prev, t0 + 600, 0x207fffffu, 2, 0x73, 4, 1000)) && chain.height() == 2,
+          "[BT] min-difficulty: block time tip + 1600 > tip + 1200, the pow-limit nBits 207fffff: admitted");
+}
+
 // A tip whose nTime is 25 h old and whose block time is 23 h old.
 void tip_age_reads_block_time()
 {
@@ -503,6 +523,19 @@ void tip_age_reads_block_time()
     }
 }
 
+// The full block JSON reads the block time.
+void block_json_time_is_block_time()
+{
+    BlockType b;
+    static_cast<BlockHeaderType&>(b) = v2_fields(1800000000u, 4, 5);
+    b.m_bits = 0x1d00ffff;
+    const ExplorerChainParams cp{"bc", 0x00, 0x05, "main"};
+    const auto j = block_to_explorer_json(b, 970000, uint256(), cp);
+    CHECK(j.value("time", uint32_t{0}) == 1800000005u && j.value("time_offset", uint32_t{0}) == 5u
+              && j.value("header_flags", uint32_t{0}) == 4u,
+          "[BT] block JSON: time 1800000005, time_offset 5, header_flags 4");
+}
+
 // The template's finality walk reads the block time.
 void branch_times_read_block_time()
 {
@@ -517,6 +550,15 @@ void branch_times_read_block_time()
     });
     const auto t = times(0);
     CHECK(t && *t == 1800000009, "[BT] finality walk: nTime 1800000000, flags 4, offset 9: 1800000009");
+    IndexEntry z;
+    z.header = v2_fields(0, 4, 1800000000u);
+    z.height = 0;
+    BranchTimes<IndexEntry> ztimes(tip, 0, [&](const uint256& h) -> std::optional<IndexEntry> {
+        if (h == tip) return z;
+        return std::nullopt;
+    });
+    const auto zt = ztimes(0);
+    CHECK(zt && *zt == 1800000000, "[BT] finality walk: nTime 0, flags 4, offset 1800000000: 1800000000, not a null header");
 }
 
 void explorer_time_is_block_time()
@@ -529,7 +571,7 @@ void explorer_time_is_block_time()
     const auto j = explorer_header_partial(e, 970000, std::nullopt, pow_limit);
     CHECK(j.value("time", uint32_t{0}) == 1800000005u, "[BT] explorer time: the block time (Knots rpc/blockchain.cpp:196)");
     CHECK(j.value("time_offset", uint32_t{0}) == 5u && j.value("header_flags", uint32_t{0}) == 4u,
-          "[BT] explorer time_offset and header_flags of a v2 header (rpc/blockchain.cpp:211-216)");
+          "[BT] explorer time_offset and header_flags of a v2 header (rpc/blockchain.cpp:216-217)");
     IndexEntry v1 = e;
     v1.header.m_version = 0x20000000;
     const auto j1 = explorer_header_partial(v1, 970000, std::nullopt, pow_limit);
@@ -560,5 +602,7 @@ int run_header_chain_checks_kat()
     tip_age_reads_block_time();
     explorer_time_is_block_time();
     branch_times_read_block_time();
+    min_difficulty_reads_block_time();
+    block_json_time_is_block_time();
     return g_fail;
 }
