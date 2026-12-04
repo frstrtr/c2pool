@@ -29,6 +29,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         g01_share_format_parity_test.cpp
         g0_share_wire_parity_test.cpp
         genesis_check_test.cpp
+        genesis_header_test.cpp
         gentx_coinbase_test.cpp
         gentx_unpack_test.cpp
         header_source_step_test.cpp

@@ -769,6 +769,9 @@ private:
                             << " expected=" << m_params.genesis_hash.GetHex().substr(0, 16);
                 return false; // wrong genesis
             }
+            // The genesis header is accepted only while the chain has no tip.
+            if (!m_tip.IsNull())
+                return false;
 
             IndexEntry entry;
             entry.header = header;
