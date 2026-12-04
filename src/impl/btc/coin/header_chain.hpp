@@ -29,6 +29,7 @@
 #include <optional>
 #include <thread>
 #include <functional>
+#include <algorithm>
 #include <iomanip>
 #include <string>
 #include <unordered_map>
@@ -791,6 +792,25 @@ private:
             return false;
         }
 
+        // time-too-old (Bitcoin Core ContextualCheckBlockHeader): nTime above
+        // the parent's median time past. Within 11 headers above a checkpoint
+        // root the check is not applied.
+        {
+            int64_t mtp = 0;
+            const MtpWindow w = median_time_past_internal(prev, mtp);
+            if (w == MtpWindow::Missing) {
+                LOG_WARNING << "[EMB-BTC] time-too-old: an ancestor of the window is not stored, height="
+                            << new_height << " hash=" << bhash.GetHex().substr(0, 16);
+                return false;
+            }
+            if (w == MtpWindow::Full && static_cast<int64_t>(header.m_timestamp) <= mtp) {
+                LOG_WARNING << "[EMB-BTC] time-too-old at height=" << new_height
+                            << " hash=" << bhash.GetHex().substr(0, 16)
+                            << " time=" << header.m_timestamp << " mtp=" << mtp;
+                return false;
+            }
+        }
+
         // Validate difficulty
         if (!validate_difficulty(header, new_height)) {
             LOG_WARNING << "[EMB-BTC] Difficulty FAIL at height=" << new_height
@@ -873,6 +893,35 @@ private:
     /// accepted when its branch reaches that root (only those roots are
     /// stored without a parent above height 0, or without nBits). Any other
     /// missing ancestor rejects the header.
+    /// MEDIAN_TIME_SPAN: the parent and its 10 ancestors.
+    static constexpr int MEDIAN_TIME_SPAN = 11;
+
+    /// The parent's median time past (Bitcoin Core GetMedianTimePast): the
+    /// median of the times of `parent` and its 10 ancestors, read by parent
+    /// links. Root: an entry of the window has no parent (a checkpoint root,
+    /// with or without header fields, or genesis), so within 11 headers above
+    /// it the check is not applied. Missing: an ancestor is not stored.
+    enum class MtpWindow { Full, Root, Missing };
+    MtpWindow median_time_past_internal(const IndexEntry& parent, int64_t& mtp) const {
+        int64_t times[MEDIAN_TIME_SPAN];
+        int n = 0;
+        IndexEntry cur = parent;
+        for (;;) {
+            if (cur.header.m_previous_block.IsNull())
+                return MtpWindow::Root;
+            times[n++] = static_cast<int64_t>(cur.header.m_timestamp);
+            if (n == MEDIAN_TIME_SPAN)
+                break;
+            auto p = lookup_header_internal(cur.header.m_previous_block);
+            if (!p)
+                return MtpWindow::Missing;
+            cur = std::move(*p);
+        }
+        std::sort(times, times + n);
+        mtp = times[n / 2];
+        return MtpWindow::Full;
+    }
+
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) {
         if (new_height < 1) return true;   // genesis
 

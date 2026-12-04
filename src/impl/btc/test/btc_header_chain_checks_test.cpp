@@ -461,3 +461,118 @@ TEST(BtcHeaderChainChecks, TimeTooNewRule)
     EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
     EXPECT_EQ(chain.height(), height + 1);
 }
+
+// ── time-too-old ───────────────────────────────────────────────────────────
+// A header's nTime is above its parent's median time past: the median of the
+// times of the parent and its 10 ancestors, read by parent links. Within 11
+// headers above a checkpoint root the check is not applied.
+namespace {
+constexpr uint32_t kT0 = 1700000000;
+
+// Heights 1..10 at kT0 + 6000 * k on `b`, then height 11 at kT0 + 60: the
+// last height within 11 above the root. Height 12's window (heights 1..11)
+// has the median kT0 + 30000.
+void near_root_chain(HeaderChain& chain, Branch& b, const char* what)
+{
+    for (uint32_t k = b.entries.back().height + 1; k <= 10; ++k)
+        ASSERT_TRUE(chain.add_header(b.extend(kT0 + 6000 * k))) << what << " height " << k;
+    EXPECT_TRUE(chain.add_header(b.extend(kT0 + 60)))
+        << what << ": height 11, below the median of the times above the root, is admitted";
+    EXPECT_EQ(chain.height(), 11u) << what;
+}
+
+// Heights 1..12 at kT0 + 600 * k: height 13's window (heights 2..12) has the
+// median kT0 + 4200.
+Branch window_chain(HeaderChain& chain, const BTCChainParams& p)
+{
+    Branch b = start_branch(chain, p, kT0 + 600);
+    for (uint32_t k = 2; k <= 12; ++k)
+        EXPECT_TRUE(chain.add_header(b.extend(kT0 + 600 * k)));
+    return b;
+}
+} // namespace
+
+TEST(BtcHeaderChainChecks, TimeTooOldRule)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kT0 + 6000);
+    near_root_chain(chain, b, "checkpoint root");
+    const uint256 parent = b.entries.back().block_hash;
+    const uint32_t m = kT0 + 30000;
+    const auto at_m = make_header(parent, m, b.next_bits(m));
+    EXPECT_FALSE(chain.add_header(at_m)) << "height 12 at the median time past";
+    EXPECT_EQ(chain.height(), 11u);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(at_m))) << "nothing recorded";
+    EXPECT_TRUE(chain.add_header(make_header(parent, m + 1, b.next_bits(m + 1)))) << "1 s above it";
+    EXPECT_EQ(chain.height(), 12u);
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldNearARootWithHeaderFields)
+{
+    // A root stored with its header fields (genesis) is a root as well.
+    auto p = easy_params(2016);
+    p.fast_start_checkpoint.reset();
+    const auto g = make_header(uint256(), kT0, kEasyBits);
+    p.genesis_hash = btc::coin::block_hash(g);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_TRUE(chain.add_header(g));
+    IndexEntry e0;
+    e0.header = g;
+    e0.block_hash = p.genesis_hash;
+    e0.height = 0;
+    Branch b{{e0}, &p};
+    near_root_chain(chain, b, "genesis");
+    const uint256 parent = b.entries.back().block_hash;
+    EXPECT_FALSE(chain.add_header(make_header(parent, kT0 + 30000, b.next_bits(kT0 + 30000))))
+        << "height 12 at the median time past";
+    EXPECT_TRUE(chain.add_header(make_header(parent, kT0 + 30001, b.next_bits(kT0 + 30001))))
+        << "1 s above it";
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldReadsTheHeadersOwnBranch)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch a = window_chain(chain, p);
+    Branch side = a;
+    for (uint32_t k = 13; k <= 23; ++k)
+        ASSERT_TRUE(chain.add_header(a.extend(kT0 + 600 * k, 1)));
+    for (uint32_t k = 13; k <= 23; ++k)
+        ASSERT_TRUE(chain.add_header(side.extend(kT0 + 600 * k + 100000, 2)));
+    ASSERT_EQ(chain.tip()->block_hash, a.entries.back().block_hash) << "the first branch stays the tip";
+    // Median time past: kT0 + 10800 on the first branch, kT0 + 110800 on the other.
+    const uint32_t t = kT0 + 600 * 18 + 1;
+    EXPECT_TRUE(chain.add_header(make_header(a.entries.back().block_hash, t, a.next_bits(t), true, 3)))
+        << "above the median time past of its own branch";
+    EXPECT_FALSE(chain.add_header(make_header(side.entries.back().block_hash, t, side.next_bits(t), true, 4)))
+        << "below the median time past of its own branch";
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldReadsAncestorsFromTheStore)
+{
+    // The window's ancestors are on disk, not in the cache: a chain stored,
+    // closed and opened again.
+    const auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_hdr_mtp");
+    std::filesystem::remove_all(dir);
+    Branch b = [&] {
+        HeaderChain chain(p, dir);
+        EXPECT_TRUE(chain.init());
+        return window_chain(chain, p);
+    }();
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        ASSERT_EQ(chain.height(), 12u);
+        const uint256 parent = b.entries.back().block_hash;
+        const uint32_t m = kT0 + 4200;
+        EXPECT_FALSE(chain.add_header(make_header(parent, m, b.next_bits(m)))) << "at the median time past";
+        EXPECT_TRUE(chain.add_header(make_header(parent, m + 1, b.next_bits(m + 1)))) << "1 s above it";
+        EXPECT_EQ(chain.height(), 13u);
+    }
+    std::filesystem::remove_all(dir);
+}
