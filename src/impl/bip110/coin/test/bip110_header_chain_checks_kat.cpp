@@ -391,20 +391,20 @@ void v2_header_is_proof_checked_on_blake2b()
 void tip_age_synced_rule()
 {
     const int64_t now = 1700000000;
-    CHECK(HeaderChain::tip_age_synced(now, now + 15), "[H] a tip 15 s ahead is synced");
-    CHECK(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60), "[H] a tip 2 h ahead is synced");
-    CHECK(HeaderChain::tip_age_synced(now, now), "[H] a tip 0 s old is synced");
-    CHECK(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60), "[H] a tip 24 h old is synced");
-    CHECK(!HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1), "[H] a tip 24 h + 1 s old is not");
+    CHECK(HeaderChain::tip_age_synced(now, now + 15), "[TA] a tip 15 s ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60), "[TA] a tip 2 h ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now), "[TA] a tip 0 s old is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60), "[TA] a tip 24 h old is synced");
+    CHECK(!HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1), "[TA] a tip 24 h + 1 s old is not");
 
     const auto p = easy_params(2016);
     HeaderChain chain(p);
-    CHECK(chain.init(), "[H] init");
+    CHECK(chain.init(), "[TA] init");
     const auto wall = static_cast<uint32_t>(std::time(nullptr));
     Branch b = start_branch(chain, p, wall - 25 * 60 * 60);
-    CHECK(!chain.is_synced(), "[H] the chain with a tip 25 h old is not synced");
-    CHECK(chain.add_header(b.extend(wall + 15)), "[H] a header 15 s ahead of the clock is admitted");
-    CHECK(chain.is_synced(), "[H] the chain with a tip 15 s ahead of the clock is synced");
+    CHECK(!chain.is_synced(), "[TA] the chain with a tip 25 h old is not synced");
+    CHECK(chain.add_header(b.extend(wall + 15)), "[TA] a header 15 s ahead of the clock is admitted");
+    CHECK(chain.is_synced(), "[TA] the chain with a tip 15 s ahead of the clock is synced");
 }
 
 } // namespace
