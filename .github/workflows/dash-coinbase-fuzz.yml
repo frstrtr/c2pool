@@ -5,16 +5,17 @@ name: dash-coinbase-fuzz
 # both v36 coinbase builders) against the Lean oracle of
 # proto/lean/dash-coinbase, built from its locked closed part only.
 #
-# Pull requests and pushes: a fixed iteration cap and a timeout. Nightly: a
-# longer campaign. The path filter is exactly the two proto directories, this
-# workflow, the compiled sources (compiled-sources.txt) and the c2pool headers
-# the fuzzer reads (tested-headers.txt). The first step checks the filter
-# against the lists; after configure, a second step checks the lists against
-# the compiler. Fork pull requests run on GitHub-hosted runners only, never on
+# Pull requests run once they carry the serial-queue label; pushes to master
+# run capped (a fixed iteration cap and a timeout). The path filter is exactly
+# the two proto directories, this workflow, the compiled sources
+# (compiled-sources.txt) and the c2pool headers the fuzzer reads
+# (tested-headers.txt). The first step checks the filter against the lists;
+# after configure, a second step checks the lists against the compiler. Fork pull requests run on GitHub-hosted runners only, never on
 # the self-hosted fleet.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'proto/lean/dash-coinbase/**'
       - 'proto/lean/dash-coinbase-fuzz/**'
@@ -282,8 +283,6 @@ on:
       - 'src/impl/dash/coin/vendor/cbtx.hpp'
       - 'src/impl/dash/coin/vendor/mnhftx.hpp'
       - 'src/impl/dash/coin/versionbits.hpp'
-  schedule:
-    - cron: '23 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -296,12 +295,12 @@ concurrency:
 jobs:
   fuzz:
     name: Dash coinbase differential fuzz
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue')) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ github.event_name == 'schedule' && 150 || 45 }}
+    timeout-minutes: 45
     env:
-      # Pull requests and pushes: 100,000 inputs. Nightly: 12 workers x 100,000.
+      # Pull requests and pushes: 100,000 inputs.
       FUZZ_RUNS: '100000'
-      FUZZ_JOBS: ${{ github.event_name == 'schedule' && '12' || '1' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -328,20 +327,57 @@ jobs:
         if: runner.environment != 'github-hosted'
         run: |
           missing=""
-          for t in clang clang++ cmake conan gcc-13 g++-13; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          printf 'int LLVMFuzzerTestOneInput(const unsigned char*, unsigned long){return 0;}\n' > "$RUNNER_TEMP/probe.cpp"
+          for t in clang clang++ cmake conan gcc-13 g++-13 zstd; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          printf 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char*, unsigned long){return 0;}\n' > "$RUNNER_TEMP/probe.cpp"
           clang++ -fsanitize=fuzzer "$RUNNER_TEMP/probe.cpp" -o "$RUNNER_TEMP/probe" 2>/dev/null || missing="$missing libclang-rt(fuzzer)"
           if [ -n "$missing" ]; then
             echo "this runner lacks:$missing (installing them is a host change, not done here)" >&2
             exit 1
           fi
 
-      - name: Lean toolchain (the project's own pin)
+      - name: Lean toolchain (pinned release archives)
+        # elan v4.5.0:  https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+        #               sha256 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+        # Lean v4.36.0: https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+        #               sha256 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+        # Each archive is checked against its sha256 before it is unpacked; a mismatch stops the job.
+        # Nothing else is downloaded: the toolchain is placed where elan looks for leanprover/lean4:v4.36.0
+        # (the project's lean-toolchain), and the step checks that lake resolves to it.
+        env:
+          ELAN_URL: https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+          LEAN_URL: https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+          LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+          LEAN_TOOLCHAIN_DIR: leanprover--lean4---v4.36.0
+          LEAN_ARCHIVE_ROOT: lean-4.36.0-linux
         run: |
+          if ! command -v zstd >/dev/null; then
+            echo "zstd missing" >&2
+            exit 1
+          fi
+          if [ "$(cat proto/lean/dash-coinbase/lean-toolchain)" != "$LEAN_TOOLCHAIN" ]; then
+            echo "proto/lean/dash-coinbase/lean-toolchain is not $LEAN_TOOLCHAIN: update the pinned archive" >&2
+            exit 1
+          fi
+          dl="$RUNNER_TEMP/lean-dl"
+          rm -rf "$dl" && mkdir -p "$dl"
+          curl -sSfL "$ELAN_URL" -o "$dl/elan.tar.gz"
+          echo "$ELAN_SHA256  $dl/elan.tar.gz" | sha256sum -c -
+          curl -sSfL "$LEAN_URL" -o "$dl/lean.tar.zst"
+          echo "$LEAN_SHA256  $dl/lean.tar.zst" | sha256sum -c -
           export ELAN_HOME="$RUNNER_TEMP/elan"
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --no-modify-path --default-toolchain none
-          "$ELAN_HOME/bin/elan" toolchain install "$(cat proto/lean/dash-coinbase/lean-toolchain)"
+          rm -rf "$ELAN_HOME"
+          tar -xzf "$dl/elan.tar.gz" -C "$dl"
+          "$dl/elan-init" -y --no-modify-path --default-toolchain none
+          mkdir -p "$ELAN_HOME/toolchains"
+          tar --zstd -xf "$dl/lean.tar.zst" -C "$dl"
+          mv "$dl/$LEAN_ARCHIVE_ROOT" "$ELAN_HOME/toolchains/$LEAN_TOOLCHAIN_DIR"
+          prefix="$(cd proto/lean/dash-coinbase && "$ELAN_HOME/bin/lake" env lean --print-prefix)"
+          if [ "$prefix" != "$ELAN_HOME/toolchains/$LEAN_TOOLCHAIN_DIR" ]; then
+            echo "lake resolved '$prefix', not the pinned toolchain" >&2
+            exit 1
+          fi
           echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
           echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
 
@@ -384,10 +420,8 @@ jobs:
           # Seed from the committed corpus; the fuzzer writes only into the build copy.
           cp proto/lean/dash-coinbase-fuzz/corpus/* build-dash-fuzz/corpus/
           export FV_FUZZ_ARTIFACT_DIR="$PWD/build-dash-fuzz/artifacts"
-          par=""
-          if [ "$FUZZ_JOBS" -gt 1 ]; then par="-jobs=$FUZZ_JOBS -workers=$FUZZ_JOBS"; fi
           build-dash-fuzz/diff_dash_coinbase -runs="$FUZZ_RUNS" -max_len=8192 -len_control=0 \
-            -print_final_stats=1 $par -artifact_prefix="$FV_FUZZ_ARTIFACT_DIR/" build-dash-fuzz/corpus
+            -print_final_stats=1 -artifact_prefix="$FV_FUZZ_ARTIFACT_DIR/" build-dash-fuzz/corpus
 
       - name: Upload reproducers
         if: failure()
