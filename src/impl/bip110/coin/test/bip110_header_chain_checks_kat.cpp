@@ -457,6 +457,22 @@ void time_too_new_rule()
     clock += 1;
     CHECK(chain.add_header(far), "[TN] the same header is admitted once the clock is 1 s later");
     CHECK(chain.height() == height + 1, "[TN] ... on the tip");
+
+    // The batch path (the headers message path): refused twice on the same
+    // clock with nothing recorded, then the same header (same hash) is the tip.
+    HeaderChain batch(p);
+    CHECK(batch.init(), "[TN] init");
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = block_hash(later);
+    CHECK(batch.add_headers({later}) == 0, "[TN] batch: refused");
+    CHECK(batch.add_headers({later}) == 0, "[TN] batch: refused again on the same clock");
+    CHECK(!batch.has_header(later_hash), "[TN] batch: nothing recorded");
+    bclock += 1;
+    CHECK(batch.add_headers({later}) == 1 && batch.tip() && batch.tip()->block_hash == later_hash,
+          "[TN] batch: the same header (same hash) is the tip once the clock is 1 s later");
 }
 
 // ── block time ────────────────────────────────────────────────────────────

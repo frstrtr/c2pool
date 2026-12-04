@@ -781,8 +781,12 @@ private:
         }
 
         // time-too-new (Bitcoin Core ContextualCheckBlockHeader): nTime at
-        // most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock. Refused with
-        // nothing recorded: the same header is taken once the clock reaches it.
+        // most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock. The refusal is
+        // temporary: nothing is recorded (no index entry, no failed mark) and
+        // no peer is charged, so the same header is taken once the clock
+        // reaches it. Matches the reference implementation (Knots
+        // validation.cpp:4920-4922 returns before AddToBlockIndex at :4968;
+        // net_processing.cpp:1857-1858, BLOCK_TIME_FUTURE: no punishment).
         const int64_t now = now_internal();
         if (static_cast<int64_t>(header.m_timestamp) > now + MAX_FUTURE_BLOCK_TIME) {
             LOG_WARNING << "[EMB-BTC] time-too-new at height=" << new_height
