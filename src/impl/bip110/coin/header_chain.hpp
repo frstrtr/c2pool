@@ -520,7 +520,7 @@ inline uint32_t get_next_work_required_base(
     if (!first_entry)
         return tip_bits; // shouldn't happen for a connected chain
 
-    int64_t first_time = first_entry->header.m_timestamp;
+    int64_t first_time = block_time(first_entry->header);
 
     return calculate_next_work_required(tip_bits, tip_time, first_time, params);
 }
@@ -813,7 +813,7 @@ public:
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
         auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - tip_opt->header.m_timestamp;
+        uint32_t age = now - block_time(tip_opt->header);
         bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
@@ -1036,7 +1036,7 @@ private:
         BranchWalker walker(*this, tip);
         uint32_t expected_bits = get_next_work_required(
             [&walker](uint32_t h) { return walker.at(h); }, tip.height, tip.header.m_bits,
-            tip.header.m_timestamp, header.m_timestamp, m_params);
+            block_time(tip.header), block_time(header), m_params);
         if (walker.reached_root())
             return true;    // the rule reads at or below this branch's checkpoint root
         if (walker.missing())

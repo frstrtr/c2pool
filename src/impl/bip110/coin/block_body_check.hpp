@@ -93,14 +93,10 @@ inline bool txcount_matches(const BlockType& block)
 /// blocks), as far as `lookup` (std::optional<BlockHeaderType>(const uint256&))
 /// holds them; nullopt if it does not hold `prev`.
 ///
-/// The time of a block is its m_timestamp (nTime), not m_timestamp +
-/// m_time_offset: nTime is the field committed in the header's h1 hash the
-/// way Bitcoin's is, and the one the header chain's retarget reads
-/// (header_chain.hpp); m_time_offset is miner work space folded only into the
-/// last BLAKE2b stage (pow.hpp; the stratum work shape rolls it, R3), and no
-/// source the lane holds adds it to the block time. The two differ only for a
-/// block whose miner rolled m_time_offset, and the RDTS expiry this feeds is
-/// 2027-09-01: confirm against the Knots source before then.
+/// The time of a block is its block_time (block.hpp): m_timestamp plus
+/// m_time_offset when a v2 header's flags set UseTimeOffset (Knots
+/// primitives/block.h:124; chain.h:252-265 GetMedianTimePast reads
+/// GetBlockTime, block.h:58-61).
 template <typename Lookup>
 inline std::optional<uint32_t> parent_median_time_past(const uint256& prev, const Lookup& lookup)
 {
@@ -110,7 +106,7 @@ inline std::optional<uint32_t> parent_median_time_past(const uint256& prev, cons
         const auto header = lookup(h);
         if (!header)
             break;
-        times.push_back(header->m_timestamp);
+        times.push_back(block_time(*header));
         if (header->m_previous_block.IsNull())
             break;
         h = header->m_previous_block;

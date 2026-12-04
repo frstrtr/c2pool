@@ -194,6 +194,12 @@ target_link_libraries(c2pool-ltc
 )
 target_link_libraries(c2pool-ltc c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool-ltc core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# core_script_verify: the LTC and DOGE pools check the scripts of the txs
+# they admit (Mempool::set_script_flags with core::coin::verify_tx_scripts).
+target_link_libraries(c2pool-ltc core_script_verify)
+# c2pool and c2pool_enhanced build main_ltc.cpp too.
+target_link_libraries(c2pool core_script_verify)
+target_link_libraries(c2pool_enhanced core_script_verify)
 
 # c2pool-btc: BTC SPV embedded p2pool — Phase B0 scaffold (stub entry).
 # Library `btc` is a clone of `ltc` with namespace renamed and CMake targets

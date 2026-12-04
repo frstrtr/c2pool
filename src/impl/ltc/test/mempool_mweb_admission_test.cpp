@@ -303,6 +303,21 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
         MutableTransaction sum = pay(0x23, core::coin::LTC_LIMITS.max_money);
         sum.vout.push_back(sum.vout[0]);
         EXPECT_EQ(code_of(sum), "txouttotal_toolarge");
+        // Core's weight bound: 400,004 (100,001 bytes, no witness).
+        MutableTransaction heavy = pay(0x2a, 1000);
+        heavy.vout[0].scriptPubKey.m_data.assign(1000, 0x6a);
+        for (int round = 0; round < 3; ++round) {
+            uint32_t b = 0, w = 0, wt = 0;
+            compute_tx_weight(heavy, b, w, wt);
+            auto& spk = heavy.vout[0].scriptPubKey.m_data;
+            spk.resize(static_cast<size_t>(static_cast<int64_t>(spk.size()) + (100'001 - static_cast<int64_t>(b))), 0x6a);
+        }
+        {
+            uint32_t b = 0, w = 0, wt = 0;
+            compute_tx_weight(heavy, b, w, wt);
+            ASSERT_EQ(wt, 400'004u);
+        }
+        EXPECT_EQ(code_of(heavy), "tx_size");
         MutableTransaction dup = pay(0x24, 1000);
         dup.vin.push_back(dup.vin[0]);
         EXPECT_EQ(code_of(dup), "inputs_duplicate");
@@ -332,12 +347,18 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
     EXPECT_EQ(st.mweb_txs_seen.load(), 3u);
     EXPECT_EQ(st.mweb_fee_skipped_sat.load(), 0u);
     // unexpected_witness: an LTC pool takes witness data (a DOGE pool
-    // refuses it: doge_mempool_validity_test.cpp).
+    // refuses it: doge_mempool_validity_test.cpp). The sigop bound, the
+    // recent refusals and the script checks need a view and script checks
+    // on: mempool_script_verify_test.cpp.
     for (int c = 0; c < Code::count; ++c) {
         const auto code = static_cast<Code>(c);
         const uint64_t want = (code == Code::mweb_pegin || code == Code::mweb_pegout
                                || code == Code::hogex || code == Code::vin_empty
-                               || code == Code::unexpected_witness) ? 0u : 1u;
+                               || code == Code::unexpected_witness
+                               || code == Code::too_many_sigops || code == Code::recent_reject
+                               || code == Code::verify_backlog
+                               || code == Code::mandatory_script_verify_flag_failed
+                               || code == Code::non_mandatory_script_verify_flag_failed) ? 0u : 1u;
         EXPECT_EQ(st.by_code[c].load(), want) << Mempool::reject_code_name(code);
     }
 
