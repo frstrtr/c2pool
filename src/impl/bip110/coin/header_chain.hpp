@@ -878,8 +878,12 @@ private:
         // time-too-new (Bitcoin Core ContextualCheckBlockHeader; Knots
         // validation.cpp:4739 compares the block time, block.hpp block_time):
         // the block time at most MAX_FUTURE_BLOCK_TIME (7200 s) after the
-        // clock. Refused with nothing recorded: the same header is taken once
-        // the clock reaches it.
+        // clock. The refusal is temporary: nothing is recorded (no index
+        // entry, no failed mark) and no peer is charged, so the same header is
+        // taken once the clock reaches it. Matches the reference
+        // implementation (Knots validation.cpp:4920-4922 returns before
+        // AddToBlockIndex at :4968; net_processing.cpp:1857-1858,
+        // BLOCK_TIME_FUTURE: no punishment).
         const int64_t now = now_internal();
         const int64_t time = static_cast<int64_t>(block_time(header));
         if (time > now + MAX_FUTURE_BLOCK_TIME) {

@@ -460,6 +460,24 @@ TEST(BtcHeaderChainChecks, TimeTooNewRule)
     clock += 1;
     EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
     EXPECT_EQ(chain.height(), height + 1);
+
+    // The refusal is temporary on the batch path (the headers message path)
+    // too: refused twice on the same clock with nothing recorded, then the
+    // same header (same hash) is admitted as the tip once the clock moves on.
+    HeaderChain batch(p);
+    ASSERT_TRUE(batch.init());
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = btc::coin::block_hash(later);
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused on the batch path";
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused again on the same clock";
+    EXPECT_FALSE(batch.has_header(later_hash)) << "nothing recorded";
+    bclock += 1;
+    EXPECT_EQ(batch.add_headers({later}), 1) << "the same header once the clock is 1 s later";
+    ASSERT_TRUE(batch.tip().has_value());
+    EXPECT_EQ(batch.tip()->block_hash, later_hash) << "... as the tip";
 }
 
 // ── time-too-old ───────────────────────────────────────────────────────────
