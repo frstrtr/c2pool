@@ -10808,7 +10808,8 @@ int main(int argc, char* argv[]) {
             // Match p2pool's implicit sync gate: block startup until the
             // parent chain is ready.  p2pool blocks on getblocktemplate()
             // which fails until the daemon is synced.  We block on
-            // HeaderChain::is_synced() (tip within 2 hours of wall clock).
+            // HeaderChain::is_synced() (a tip at most 86400 s behind the wall
+            // clock and at most 7200 s ahead of it).
             //
             // During this loop ioc runs — P2P header sync proceeds — but
             // Stratum is NOT open yet, so miners see "connection refused".
@@ -10818,7 +10819,7 @@ int main(int argc, char* argv[]) {
                 LOG_INFO << "[EMB-LTC] Waiting for header sync + UTXO maturity before starting Stratum...";
                 auto sync_log_timer = std::chrono::steady_clock::now();
                 // Gate on EmbeddedCoinNode::is_synced() which checks BOTH:
-                //   1. HeaderChain tip within 2 hours (Bitcoin Core IsInitialBlockDownload)
+                //   1. HeaderChain::is_synced (the tip-age part of Litecoin Core's IsInitialBlockDownload)
                 //   2. UTXO blocks_connected >= COINBASE_MATURITY (100 for LTC)
                 while (!embedded_node->is_synced() && !g_shutdown_requested) {
                     ioc.restart();

@@ -178,6 +178,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mining gate closed until the set is built from genesis, a body spending
     # a coin the set does not hold refused. Same folding rule.
     #
+    # tip_age_synced_test.cpp: the LTC and DOGE header chains' tip-age rule
+    # (is_synced), the tip-age part of Core's IsInitialBlockDownload: synced
+    # unless the tip is more than 86400 s behind the clock or more than
+    # 7200 s ahead of it; the DOGE merged-mining backend serves work on a tip
+    # up to 7200 s ahead. Same folding rule.
+    #
     # doge_utxo_full_wiring_test.cpp: the rules main_ltc's DOGE handlers apply
     # through doge::coin::UtxoFullState (every copy of a deep body placed, the
     # pool's tip never 0, start live only near the tip, the swap on every
@@ -651,6 +657,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
         version_switch_floor_test.cpp
