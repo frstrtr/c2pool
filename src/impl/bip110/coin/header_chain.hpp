@@ -722,14 +722,18 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// Synced while the tip is at most DEFAULT_MAX_TIP_AGE (24 h) older than
-    /// `now`; a tip timed ahead of `now` counts as synced. The age is signed:
-    /// age = now - tip_time, synced = age <= DEFAULT_MAX_TIP_AGE
-    /// (Bitcoin Core IsInitialBlockDownload).
+    /// A header may be at most MAX_FUTURE_BLOCK_TIME (2 h) ahead of the clock.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// The tip-age part of IsInitialBlockDownload, with tips beyond
+    /// MAX_FUTURE_BLOCK_TIME not synced: synced while
+    /// tip_time <= now + MAX_FUTURE_BLOCK_TIME and
+    /// now - tip_time <= DEFAULT_MAX_TIP_AGE (24 h), the age signed.
     static bool tip_age_synced(int64_t now, uint32_t tip_time)
     {
-        const int64_t age = now - static_cast<int64_t>(tip_time);
-        return age <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+        const int64_t t = static_cast<int64_t>(tip_time);
+        return t <= now + MAX_FUTURE_BLOCK_TIME &&
+               now - t <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
     }
 
     /// Whether the chain is synced: tip_age_synced() against the wall clock.

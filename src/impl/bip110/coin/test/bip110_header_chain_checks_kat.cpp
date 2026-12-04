@@ -386,13 +386,17 @@ void v2_header_is_proof_checked_on_blake2b()
     CHECK(chain.height() == 3, "[G] at the fork height");
 }
 
-// Synced while the tip is at most 24 h older than the clock; a tip timed
-// ahead of the clock counts as synced.
+// Synced while the tip is at most 24 h older than the clock and at most 2 h
+// (MAX_FUTURE_BLOCK_TIME) ahead of it.
 void tip_age_synced_rule()
 {
     const int64_t now = 1700000000;
+    CHECK(HeaderChain::MAX_FUTURE_BLOCK_TIME == 7200, "[TA] MAX_FUTURE_BLOCK_TIME is 7200 s");
     CHECK(HeaderChain::tip_age_synced(now, now + 15), "[TA] a tip 15 s ahead is synced");
     CHECK(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60), "[TA] a tip 2 h ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now + 7200), "[TA] a tip 7200 s ahead is synced");
+    CHECK(!HeaderChain::tip_age_synced(now, now + 7201), "[TA] a tip 7201 s ahead is not");
+    CHECK(!HeaderChain::tip_age_synced(now, now + 3 * 24 * 60 * 60), "[TA] a tip 3 days ahead is not");
     CHECK(HeaderChain::tip_age_synced(now, now), "[TA] a tip 0 s old is synced");
     CHECK(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60), "[TA] a tip 24 h old is synced");
     CHECK(!HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1), "[TA] a tip 24 h + 1 s old is not");
@@ -405,6 +409,13 @@ void tip_age_synced_rule()
     CHECK(!chain.is_synced(), "[TA] the chain with a tip 25 h old is not synced");
     CHECK(chain.add_header(b.extend(wall + 15)), "[TA] a header 15 s ahead of the clock is admitted");
     CHECK(chain.is_synced(), "[TA] the chain with a tip 15 s ahead of the clock is synced");
+
+    HeaderChain far(p);
+    CHECK(far.init(), "[TA] init");
+    Branch fb = start_branch(far, p, wall - 60);
+    CHECK(far.is_synced(), "[TA] the chain with a tip 60 s old is synced");
+    CHECK(far.add_header(fb.extend(wall + 3 * 60 * 60)), "[TA] a header 3 h ahead of the clock is admitted");
+    CHECK(!far.is_synced(), "[TA] the chain with a tip 3 h ahead of the clock is not synced");
 }
 
 } // namespace
