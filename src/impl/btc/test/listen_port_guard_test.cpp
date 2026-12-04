@@ -99,7 +99,7 @@ struct Frame
     std::vector<std::byte> payload;
 };
 
-// Split the byte stream into [prefix 4][command 12][length 4][checksum 4]
+// Parse the byte stream as [prefix 4][command 12][length 4][checksum 4]
 // [payload] frames (core/packet.hpp from_message).
 std::vector<Frame> parse_frames(const std::vector<std::byte>& buf)
 {
