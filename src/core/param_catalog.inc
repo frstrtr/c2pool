@@ -259,6 +259,9 @@ C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", 
 C2P_PARAM("coin_p2p.peers", CoinP2P, INT64, RESTART, C_DASH, LIT, "8", NONE, "coin-P2P pool peer count (cap 16)")
   C2P_ALIAS("coin_p2p.peers", BIN_DASH, "--coin-p2p-peers", VALUE)
 
+C2P_PARAM("coin_p2p.tip_body_fanout", CoinP2P, INT64, RESTART, C_DASH, LIT, "3", NONE, "new tip body also requested from up to N peers besides the announcer; first complete body is used (0 = off, max 8)")
+  C2P_ALIAS("coin_p2p.tip_body_fanout", BIN_DASH, "--coin-p2p-tip-body-fanout", VALUE)
+
 C2P_PARAM("coin_p2p.zmq_hashblock", CoinP2P, STRING, RESTART, C_DASH, LIT, "", NONE, "opt-in dashd ZMQ hashblock endpoint")
   C2P_ALIAS("coin_p2p.zmq_hashblock", BIN_DASH, "--coin-zmq-hashblock", VALUE)
 
