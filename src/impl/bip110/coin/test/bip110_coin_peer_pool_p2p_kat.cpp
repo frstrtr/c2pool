@@ -559,7 +559,7 @@ int run_coin_peer_pool_p2p_kat()
                   && has(src, "return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);"),
               "[F] the pool's diversity wiring: one exempt peer per --peer entry, same group when short, deep candidates");
         // Headers, caught-up, events.
-        CHECK(has(src, "ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };"),
+        CHECK(has(src, "ph.caught_up = [hdr_caught_up]() { return hdr_caught_up->load(); };"),
               "[F] the pool reads the caught-up flag");
         const auto empty = src.find("ph.on_empty_headers = [hdr_caught_up]");
         CHECK(near_after(src, empty, "*hdr_caught_up = true;", 400),
@@ -605,7 +605,9 @@ int run_coin_peer_pool_p2p_kat()
         for (size_t at = src.find("coin_pool->rows()"); at != std::string::npos;
              at = src.find("coin_pool->rows()", at + 1))
             ++rows;
-        CHECK(rows == 2 && has(src, "coin_pool ? coin_pool->live_count() : 0"),
+        // Two for the dashboard, one for the UTXO follower's best peer height.
+        CHECK(rows == 3 && has(src, "coin_pool ? coin_pool->live_count() : 0")
+                  && has(src, "for (const auto& r : coin_pool->rows())"),
               "[F] the dashboard lists and counts the pooled peers");
     }
 

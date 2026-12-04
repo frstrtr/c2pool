@@ -426,3 +426,147 @@ TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
     ASSERT_TRUE(chain.add_header(b.extend(now + 3 * 60 * 60)));
     EXPECT_FALSE(chain.is_synced()) << "a tip 3 h ahead of the clock";
 }
+
+TEST(BtcHeaderChainChecks, GenesisRootsCarryTheirHeaders)
+{
+    // Every network's fast-start root is its genesis block with its own header
+    // (Bitcoin Core chainparams), which hashes to the pinned genesis hash.
+    for (const auto& p : {BTCChainParams::mainnet(), BTCChainParams::testnet(), BTCChainParams::testnet4(),
+                          BTCChainParams::regtest()}) {
+        ASSERT_TRUE(p.fast_start_checkpoint.has_value());
+        ASSERT_TRUE(p.fast_start_checkpoint->header.has_value());
+        EXPECT_EQ(btc::coin::block_hash(*p.fast_start_checkpoint->header), p.genesis_hash);
+        EXPECT_EQ(p.fast_start_checkpoint->hash, p.genesis_hash);
+    }
+    HeaderChain chain(BTCChainParams::regtest());
+    ASSERT_TRUE(chain.init());
+    const auto root = chain.tip();
+    ASSERT_TRUE(root.has_value());
+    EXPECT_EQ(root->header.m_bits, 0x207fffffu);
+    EXPECT_EQ(root->header.m_timestamp, 1296688602u);
+}
+
+namespace {
+// Easy params rooted at a mined header of ours, carried by the checkpoint.
+BTCChainParams params_rooted_at(const BlockHeaderType& root, int64_t interval)
+{
+    auto p = easy_params(interval);
+    p.fast_start_checkpoint = BTCChainParams::Checkpoint{0, btc::coin::block_hash(root), root};
+    return p;
+}
+} // namespace
+
+TEST(BtcHeaderChainChecks, RootWithItsHeaderIsRuleChecked)
+{
+    // A root with its header: the header on it repeats the root's nBits, and
+    // the retarget whose window starts at the root reads the root's time.
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    const auto p = params_rooted_at(root, 4);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_EQ(chain.tip()->header.m_bits, kStartBits);
+    EXPECT_FALSE(chain.add_header(make_header(btc::coin::block_hash(root), t0 + 600, kEasyBits)))
+        << "the header on the root repeats its nBits";
+    IndexEntry r;
+    r.header = root;
+    r.block_hash = btc::coin::block_hash(root);
+    r.height = 0;
+    Branch b{{r}, &p};
+    for (uint32_t h = 1; h <= 3; ++h)
+        ASSERT_TRUE(chain.add_header(b.extend(t0 + 300 * h))) << h;
+    const uint32_t t4 = t0 + 1200;
+    const uint32_t want = b.next_bits(t4);
+    ASSERT_NE(want, kStartBits) << "a short window retargets";
+    EXPECT_FALSE(chain.add_header(make_header(b.entries.back().block_hash, t4, kStartBits, true, 9)))
+        << "the retarget at 4 reads the root's time";
+    EXPECT_TRUE(chain.add_header(b.extend(t4)));
+}
+
+TEST(BtcHeaderChainChecks, PinnedHeaderMustHashToItsCheckpoint)
+{
+    // A checkpoint header that does not hash to the pinned hash is not
+    // adopted: the root is a placeholder (its readers accepted, as before).
+    const uint32_t t0 = 1700000000;
+    const auto other = make_header(uint256(), t0, kStartBits);
+    auto p = easy_params(4);
+    p.fast_start_checkpoint->header = other;   // pinned hash is root_hash()
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    EXPECT_EQ(chain.tip()->block_hash, root_hash());
+    EXPECT_EQ(chain.tip()->header.m_bits, 0u) << "no fields adopted";
+    EXPECT_TRUE(chain.add_header(make_header(root_hash(), t0, kEasyBits)));
+}
+
+TEST(BtcHeaderChainChecks, StoredPlaceholderRootTakesItsHeader)
+{
+    // A store seeded before the root's header was pinned: on open with the
+    // header pinned, the stored root takes its fields, and the rule reads them.
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    const auto with_header = params_rooted_at(root, 2016);
+    auto placeholder = with_header;
+    placeholder.fast_start_checkpoint->header.reset();
+    const auto dir = temp_dir("btc_root_upgrade");
+    std::filesystem::remove_all(dir);
+    const uint256 rh = btc::coin::block_hash(root);
+    {
+        HeaderChain chain(placeholder, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.tip()->header.m_bits, 0u);
+        EXPECT_TRUE(chain.add_header(make_header(rh, t0 + 600, kEasyBits, true, 1)))
+            << "on a placeholder root its readers are accepted";
+    }
+    {
+        HeaderChain chain(with_header, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_FALSE(chain.add_header(make_header(rh, t0 + 600, kEasyBits, true, 2)))
+            << "the stored root now has its nBits";
+        EXPECT_TRUE(chain.add_header(make_header(rh, t0 + 600, kStartBits, true, 3)));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(BtcHeaderChainChecks, CheckpointHeightRequiresItsBlock)
+{
+    const uint32_t t0 = 1700000000;
+    auto p = easy_params(2016);
+    HeaderChain probe(p);
+    ASSERT_TRUE(probe.init());
+    Branch b = start_branch(probe, p, t0);           // height 1 on the root
+    const auto two = b.extend(t0 + 600, 1);          // the required block at 2
+    p.checkpoints = {{2u, btc::coin::block_hash(two)}};
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_TRUE(chain.add_header(b.entries[0].header));
+    EXPECT_FALSE(chain.add_header(make_header(b.entries[0].block_hash, t0 + 600, kEasyBits, true, 2)))
+        << "another block at the checkpoint height";
+    EXPECT_TRUE(chain.add_header(two));
+}
+
+TEST(BtcHeaderChainChecks, StoreRulesVersionClearsAnOldStore)
+{
+    auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_rules_store");
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        Branch b = start_branch(chain, p, 1700000000);
+        ASSERT_TRUE(chain.add_header(b.extend(1700000600)));
+        ASSERT_EQ(chain.height(), 2u);
+    }
+    p.store_rules_version = 1;
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.height(), 0u) << "the old store is cleared: the root again";
+        start_branch(chain, p, 1700000000);
+    }
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.height(), 1u) << "a store under the version keeps its headers";
+    }
+    std::filesystem::remove_all(dir);
+}
