@@ -14,8 +14,8 @@
 //   [F] the minimum-difficulty walk reads the header's own branch;
 //   [G] a v2 header's proof of work is its BLAKE2b hash (the fork gate and
 //       the committed height first);
-//   [H] checkpoint roots carry their headers (genesis, and --fork-checkpoint's
-//       961632 root, with the Knots 961640 checkpoint required);
+//   [H] genesis roots carry their headers; the --fork-checkpoint root 961640
+//       and the required 961641, 963648 are the fork's own blocks (its headers' bytes);
 //   [I] a root with its header is rule-checked;
 //   [J] a checkpoint height requires its block;
 //   [K] [L] a store under an older rules version is cleared; a placeholder
@@ -395,6 +395,49 @@ void v2_header_is_proof_checked_on_blake2b()
     CHECK(chain.height() == 3, "[G] at the fork height");
 }
 
+// Headers of the fork chain, as a fork peer sends them (164 bytes, v2).
+const char* const kFork961640 =
+    "000000a0657e02138733654183a2c7320d85ca9d743fe139c4bb01000000000000000000c137a8515a0f6b3aaf6049cc7611"
+    "787c022ad523d51094be0a0363d0dc0bc7684dca936a4f8d001a5671798c84daeb494dca936a00000000b1ccf00d03000000"
+    "00000000000000001e0300000000000000000000000000000000000068ac0e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+const char* const kFork961641 =
+    "000000a0eb8ef1961354c8a8e794a4e5464fe13b2959f47296f6e5c150000000000000006639b797171dbe9c48f7d32714d7"
+    "a3c7d850bfee30772864e4214ed9d80282fea5ce936a4f8d001a7c31a7570cb5e64aa5ce936a00000000b1ccf00d02000000"
+    "0000000000000000120200000000000000000000000000000000000069ac0e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+const char* const kFork961642 =
+    "000000a0b6f7d73ece01f1b9bd60c30eaca12aa88e138cb07d1513ef1000000000000000436e2b1c96830528d1628746b9f3"
+    "81e8af54387737bed44c0689721bbb3fe133a7cf936a4f8d001a710a300fb9b74033a7cf936a00000000b1ccf00d03000000"
+    "00000000000000001b030000000000000000000000000000000000006aac0e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+const char* const kFork963648 =
+    "000000a0178fd589342b5e3f310dfbb3f9ebfbdf396f43e7e40bdb710d00000000000000ef036240aa70de401d6bd4cdd079"
+    "93466bfe9fb62a6fd4df9b7794468c41ef4f60fe966ab5f0001a1ce2067c26cce64960fe966a00000000b14cf00d02000000"
+    "0000000000000000ca0300000000000000000000000000000000000040b40e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+const char* const kFork965663 =
+    "000000a03fd397d0f308f1f62b44dd4700220a5974b925164bb891703e00000000000000a8ff65e8a1421ba6087e858e7e10"
+    "b02266d87508e76af203148304105348fba6ebf4976ab5f0001af6f0d37aa625c795ebf4976a00000000b10cf00d02000000"
+    "000000000000000009000000000000000000000000000000000000001fbc0e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+const char* const kFork965664 =
+    "000000a0e03b82d5b7bb66d7ebf6aa00b338039f7428d132150ac26e43000000000000009c4b74eaa9ea72648e2aa7120e10"
+    "aab5056e562ffdf12d595e625366e463367cf9f4976a402d3c19dfc250aef7328b1ff9f4976a00000000b14cf00d01000000"
+    "00000000000000000b0000000000000000000000000000000000000020bc0e00000000000000000000000000000000000000"
+    "0000000000000000000000000000";
+
+BlockHeaderType fork_header(const char* hex)
+{
+    std::vector<uint8_t> raw;
+    for (const char* c = hex; c[0] && c[1]; c += 2)
+        raw.push_back(static_cast<uint8_t>(std::stoul(std::string(c, 2), nullptr, 16)));
+    PackStream ps(raw);
+    BlockHeaderType h;
+    ps >> h;
+    return h;
+}
+
 void checkpoint_roots_carry_their_headers()
 {
     bool genesis_ok = true;
@@ -403,23 +446,48 @@ void checkpoint_roots_carry_their_headers()
         genesis_ok &= p.fast_start_checkpoint && p.fast_start_checkpoint->header
                       && block_hash(*p.fast_start_checkpoint->header) == p.genesis_hash;
     CHECK(genesis_ok, "[H] every network's genesis root carries its own header");
+}
 
+void fork_checkpoint_is_on_the_fork_chain()
+{
     auto p = BTCChainParams::mainnet();
     BTCChainParams::use_fork_checkpoint(p);
     const auto& cp = *p.fast_start_checkpoint;
-    CHECK(cp.height == 961632 && cp.header && block_hash(*cp.header) == cp.hash,
-          "[H] --fork-checkpoint: the 961632 root's pinned header hashes to its hash");
-    CHECK(cp.header && !cp.header->is_v2() && cp.header->m_bits == 0x1702353du,
-          "[H] ... a pre-fork (SHA256d) retarget block");
-    uint256 knots;
-    knots.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-    CHECK(p.checkpoints.size() == 1 && p.checkpoints[0].first == 961640 && p.checkpoints[0].second == knots,
-          "[H] ... the Knots checkpoint 961640 is required");
-    CHECK(p.store_rules_version == 1, "[H] ... an older store is cleared once");
+    const auto h640 = fork_header(kFork961640);
+    uint256 last_sha256d;   // Knots chainparams.cpp:226, 961639
+    last_sha256d.SetHex("00000000000000000001bbc439e13f749dca850d32c7a2834165338713027e65");
+    CHECK(h640.m_previous_block == last_sha256d, "[H] the fork's 961640 is on the Knots checkpoint 961639");
+    CHECK(cp.height == 961640 && cp.hash == block_hash(h640), "[H] --fork-checkpoint: the root is the fork's 961640");
+    const auto h648 = fork_header(kFork963648);
+    CHECK(p.checkpoints.size() == 2 && p.checkpoints[0].first == 961641
+              && p.checkpoints[0].second == block_hash(fork_header(kFork961641)) && p.checkpoints[1].first == 963648
+              && p.checkpoints[1].second == block_hash(h648),
+          "[H] ... the fork's 961641 and 963648 are required");
+
     HeaderChain chain(p);
     chain.init();
-    CHECK(chain.height() == 961632 && chain.tip()->header.m_bits == 0x1702353du,
-          "[H] ... the chain starts at 961632 with its fields");
+    CHECK(chain.height() == cp.height && chain.tip()->block_hash == cp.hash, "[H] ... the chain starts at its root");
+    CHECK(chain.add_headers({fork_header(kFork961641), fork_header(kFork961642)}) == 2 && chain.height() == 961642,
+          "[H] the headers a fork peer sends after the root extend the chain");
+
+    {
+        HeaderChain rooted(easy_params(2016, 100));
+        rooted.init();
+        CHECK(!rooted.add_header(*BTCChainParams::regtest().fast_start_checkpoint->header) && rooted.height() == 100,
+              "[H] a chain with a tip does not take the genesis header");
+    }
+
+    // The retarget at 965664, from the fork's own window 963648..965663.
+    const auto first = h648, last = fork_header(kFork965663), next = fork_header(kFork965664);
+    const uint32_t bits = get_next_work_required(
+        [&](uint32_t h) -> std::optional<IndexEntry> {
+            if (h == 963648) return entry_of(first, h);
+            if (h == 965663) return entry_of(last, h);
+            return std::nullopt;
+        },
+        965663, last.m_bits, last.m_timestamp, next.m_timestamp, p);
+    CHECK(first.m_bits == 0x1a00f0b5u && bits == next.m_bits && bits == 0x193c2d40u,
+          "[H] the fork's retarget at 965664 is its header's nBits");
 }
 
 void root_with_its_header_is_rule_checked()
@@ -497,6 +565,69 @@ void store_rules_and_root_upgrade()
         HeaderChain chain(p, dir);
         chain.init();
         CHECK(chain.height() == 1, "[K] a store with it keeps its headers");
+    }
+    std::filesystem::remove_all(dir);
+
+    // A store whose chain has another checkpoint root is cleared; one that
+    // holds the checkpoint, or starts at genesis, is kept.
+    uint256 other_root;
+    other_root.SetHex("0000000000000000000000000000000000000000000000000000000000000a11");
+    auto at_100 = easy_params(2016);
+    at_100.fast_start_checkpoint = BTCChainParams::Checkpoint{100, other_root, std::nullopt};
+    auto at_108 = easy_params(2016);
+    at_108.fast_start_checkpoint = BTCChainParams::Checkpoint{108, root_hash(), std::nullopt};
+    {
+        HeaderChain chain(at_100, dir);
+        chain.init();
+        CHECK(chain.add_header(make_header(other_root, 1700000000, kEasyBits)), "[K] a store rooted at 100");
+    }
+    {
+        HeaderChain chain(at_108, dir);
+        chain.init();
+        CHECK(chain.height() == 108 && chain.tip()->block_hash == root_hash(),
+              "[K] ... opened with the checkpoint at 108 is cleared and starts there");
+        CHECK(chain.add_header(make_header(root_hash(), 1700000000, kEasyBits)), "[K] ... and extends it");
+    }
+    {
+        HeaderChain chain(at_108, dir);
+        chain.init();
+        CHECK(chain.height() == 109, "[K] a store that holds the checkpoint is kept");
+    }
+    {
+        auto required = at_108;
+        required.checkpoints = {{109u, other_root}};
+        HeaderChain chain(required, dir);
+        chain.init();
+        CHECK(chain.height() == 108, "[K] a store that holds another block at a required height is cleared");
+    }
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(easy_params(2016), dir);
+        chain.init();
+        start_branch(chain, p, 1700000000);
+    }
+    {
+        HeaderChain chain(at_108, dir);
+        chain.init();
+        CHECK(chain.height() == 1, "[K] a chain from genesis is kept");
+    }
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(at_100, dir);
+        chain.init();
+        chain.add_header(make_header(other_root, 1700000000, kEasyBits));
+    }
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        st.open();
+        st.put("height", {0, 0, 0, 5});
+        st.put(std::string("i\0\0\0\0", 5), std::vector<uint8_t>(32, 1));
+    }
+    {
+        HeaderChain chain(at_100, dir);
+        chain.init();
+        CHECK(chain.height() == 100, "[K] a store that holds the checkpoint, its tip below it, is cleared");
     }
     std::filesystem::remove_all(dir);
 
@@ -730,6 +861,7 @@ int run_header_chain_checks_kat()
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
     checkpoint_roots_carry_their_headers();
+    fork_checkpoint_is_on_the_fork_chain();
     root_with_its_header_is_rule_checked();
     pinned_header_must_hash_to_its_checkpoint();
     checkpoint_height_requires_its_block();

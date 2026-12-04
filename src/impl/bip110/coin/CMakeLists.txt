@@ -303,8 +303,11 @@ add_test(NAME bip110_explorer_getblock_kat COMMAND bip110_explorer_getblock_kat)
 # FULL getblock, while a SHA256d-keyed resolver (the pre-fix Hash() lookup) stores
 # nothing. Also proves the prune window stays bounded to ~288. Pure store/decode,
 # network-free, reward-safe. Same link closure as the sibling coin KATs.
+# Also runs bip110_genesis_header_kat.cpp: only an empty header store starts
+# from the genesis header.
 add_executable(bip110_explorer_retention_kat
     test/bip110_explorer_retention_kat.cpp
+    test/bip110_genesis_header_kat.cpp
     # The retention KAT drives a REAL v2 post-fork block, whose identity is the
     # BLAKE2b commitment hash — compile the lane-local primitive directly (same
     # pattern as the pool-lane BLAKE2b KATs).
