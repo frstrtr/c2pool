@@ -18,6 +18,7 @@
 #include <core/pack.hpp>
 
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -380,4 +381,29 @@ TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
         << "the main branch's last non-minimum nBits";
     EXPECT_TRUE(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kSideBits, true, 7)))
         << "the side branch's own";
+}
+
+// ── The tip age ────────────────────────────────────────────────────────────
+// Synced while the tip is at most 24 h older than the clock; a tip timed
+// ahead of the clock counts as synced.
+TEST(BtcHeaderChainChecks, TipAgeSyncedRule)
+{
+    const int64_t now = 1700000000;
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 15)) << "15 s ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60)) << "2 h ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now)) << "0 s";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60)) << "24 h old";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1)) << "24 h + 1 s old";
+}
+
+TEST(BtcHeaderChainChecks, TipAheadOfTheClockIsSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, now - 25 * 60 * 60);
+    EXPECT_FALSE(chain.is_synced()) << "a tip 25 h old";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 15)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 15 s ahead of the clock";
 }

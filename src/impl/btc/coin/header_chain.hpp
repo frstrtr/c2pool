@@ -668,7 +668,17 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
+    /// Synced while the tip is at most DEFAULT_MAX_TIP_AGE (24 h) older than
+    /// `now`; a tip timed ahead of `now` counts as synced. The age is signed:
+    /// age = now - tip_time, synced = age <= DEFAULT_MAX_TIP_AGE
+    /// (Bitcoin Core IsInitialBlockDownload).
+    static bool tip_age_synced(int64_t now, uint32_t tip_time)
+    {
+        const int64_t age = now - static_cast<int64_t>(tip_time);
+        return age <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+    }
+
+    /// Whether the chain is synced: tip_age_synced() against the wall clock.
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
     /// p2pool uses the same gate implicitly: getblocktemplate() fails until
@@ -678,9 +688,9 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - tip_opt->header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t age = now - static_cast<int64_t>(tip_opt->header.m_timestamp);
+        const bool synced = tip_age_synced(now, tip_opt->header.m_timestamp);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
