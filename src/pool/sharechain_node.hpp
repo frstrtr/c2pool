@@ -83,6 +83,7 @@ public:
             return;
         auto& ban = m_ban_list[name];
         ban = std::max(ban, until);
+        m_name_ban_ip[name] = endpoint.address();
     }
 
     // ── Whitelist ─────────────────────────────────────────────────────────
@@ -138,6 +139,14 @@ public:
         for (auto it = m_ban_list.begin(); it != m_ban_list.end(); ) {
             if (it->first.address() == ip) { it = m_ban_list.erase(it); ++removed; }
             else ++it;
+        }
+        // The HOST:PORT names that took this IP's ban (ban_name_with) go with it.
+        for (auto it = m_name_ban_ip.begin(); it != m_name_ban_ip.end(); ) {
+            if (it->second == ip) {
+                removed += m_ban_list.erase(it->first);
+                it = m_name_ban_ip.erase(it);
+            } else
+                ++it;
         }
         LOG_INFO << "[Pool] Admin unban: " << ip << " (" << removed << " entries removed)";
         return {{"ok", true}, {"action", "unban"}, {"target", ip},
@@ -292,6 +301,8 @@ protected:
 
     // Peer banning: maps address → ban expiry time
     std::map<NetService, std::chrono::steady_clock::time_point> m_ban_list;
+    // HOST:PORT name -> the IP whose ban it took (ban_name_with), for admin_unban_ip.
+    std::map<NetService, std::string> m_name_ban_ip;
     std::chrono::seconds m_ban_duration{300}; // 5 minutes (configurable)
 
     // IP-only manual bans (admin endpoint). Keyed by IP string so the

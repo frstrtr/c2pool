@@ -242,7 +242,7 @@ void Socket::do_write()
                     abort_connection();
                     return;
                 }
-                m_node->error("Socket::write error: " + ec.message(), get_addr());
+                m_node->error(write_error_text(ec), get_addr());
                 return;
             }
 

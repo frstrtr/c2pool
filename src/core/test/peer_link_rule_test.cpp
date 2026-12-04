@@ -2,8 +2,14 @@
 // FOLDED into the EXISTING allowlisted core_test target.
 
 #include <pool/peer_link_rule.hpp>
+#include <core/socket.hpp>
 
 #include <gtest/gtest.h>
+
+#include <boost/asio/error.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <cstdint>
 #include <map>
@@ -29,6 +35,8 @@ struct FakePeer
     std::optional<uint32_t> m_other_version;
     uint64_t m_other_services = 0;
     std::optional<NetService> m_dial;                  // a HOST:PORT dial target
+    uint64_t m_nonce = 0;
+    bool m_advertised = false;
     const NetService& addr() const { return m_addr; }
     NetService dialed() const { return m_dial.value_or(m_addr); }
 };
@@ -485,4 +493,65 @@ TEST(PoolPeerLinkRule, ADialThatLandsOnALinkBeforeItsHandshakeRecordsNothing)
     EXPECT_TRUE(landed_on_live_link(rec, Conns{{endpoint, peer(endpoint, false, 0)}}, peers, endpoint, name));
     peers[kHigh] = peer(at("10.9.0.2", 5024), true, 3);
     EXPECT_FALSE(dial_held(rec, peers, name, 0));
+}
+
+// Only a link's first addrme is its node's own listen port: a later one may be
+// a relayed loopback peer's (p2p.py:296-298). None before the handshake.
+TEST(PoolPeerLinkRule, OnlyALinksFirstAddrmeIsRecorded)
+{
+    LinkRecords rec;
+    auto p = peer(at("10.9.0.5", 40000), /*handshaked=*/false, 0);
+    p->m_nonce = kHigh;
+    auto live = [](uint64_t n) { return n == kHigh; };
+    on_addrme(rec, p, 5024);
+    EXPECT_FALSE(rec.held(at("10.9.0.5", 5024), 0, live)) << "an addrme before the handshake is recorded";
+    p->m_other_version = 3501;
+    on_addrme(rec, p, 5024);
+    on_addrme(rec, p, 5025);
+    EXPECT_TRUE(rec.held(at("10.9.0.5", 5024), 0, live));
+    EXPECT_FALSE(rec.held(at("10.9.0.5", 5025), 0, live)) << "a relayed addrme is taken as the link's node";
+}
+
+// A write in flight when the kernel times the link out reports it through
+// core::write_error_text, one fixed text on every platform: the link ended
+// unanswered, as for a read. Another write error keeps the system's text.
+TEST(PoolPeerLinkRule, AWriteTimeoutEndsALinkUnanswered)
+{
+    const boost::system::error_code ec = boost::asio::error::timed_out;
+    EXPECT_EQ(core::write_error_text(ec), WRITE_TIMED_OUT_TEXT);
+    const boost::system::error_code pipe = boost::asio::error::broken_pipe;
+    EXPECT_EQ(core::write_error_text(pipe), "Socket::write error: " + pipe.message());
+    EXPECT_TRUE(ended_unanswered(WRITE_TIMED_OUT_TEXT));
+    EXPECT_TRUE(ended_unanswered(TIMED_OUT_TEXT));
+    EXPECT_FALSE(ended_unanswered("Socket::write error: Broken pipe"));
+}
+
+// The self path never bans a name that lands on localhost, in either form a
+// dual-stack listener hands over (::ffff:127.0.0.1 collapses to 127.0.0.1 in
+// NetAddress): the same compare as ban_self_connection and p2p.py:113. A name
+// on any other host is banned.
+TEST(PoolPeerLinkRule, ASelfNameOnLocalhostIsNotBanned)
+{
+    struct FakeNode
+    {
+        std::vector<NetService> banned;
+        void ban_name_with(const NetService& name, const NetService&, std::chrono::seconds)
+        {
+            banned.push_back(name);
+        }
+    };
+    const NetService name{std::string("self.example.test"), 5024};
+    for (const char* host : {"127.0.0.1", "::ffff:127.0.0.1"}) {
+        FakeNode node;
+        auto p = peer(NetService{boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address(host), 5024)},
+                      true, 3);
+        p->m_dial = name;
+        ban_self_name(node, p);
+        EXPECT_TRUE(node.banned.empty()) << host;
+    }
+    FakeNode node;
+    auto p = peer(at("10.9.0.7", 5024), true, 3);
+    p->m_dial = name;
+    ban_self_name(node, p);
+    EXPECT_TRUE(node.banned.size() == 1 && node.banned.front() == name);
 }

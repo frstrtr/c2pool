@@ -26,6 +26,10 @@ protected:
 public:
     std::unique_ptr<core::Timer> m_timeout;
 
+    // The link's first addrme was taken as its node's own listen address
+    // (pool/peer_link_rule.hpp on_addrme).
+    bool m_advertised = false;
+
     // template <typename... Args>
     // Peer(std::shared_ptr<Socket> socket, Args... args) : m_socket(socket), Data(args...) {}
 

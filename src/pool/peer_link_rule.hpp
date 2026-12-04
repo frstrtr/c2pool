@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <optional>
@@ -94,13 +95,17 @@ inline Keep keep(bool old_outbound, bool new_outbound,
 }
 
 // Error texts of a link that ended without an answer from the peer: the
-// kernel's retransmission / user timeout, or our own peer timeout.
-constexpr const char* TIMED_OUT_TEXT    = "Connection timed out";
-constexpr const char* PEER_TIMEOUT_TEXT = "peer timeout!";
+// kernel's retransmission / user timeout, seen by a read (parse_net_error) or
+// by a write in flight (core::write_error_text), or our own peer timeout.
+// Both timeout texts are fixed, not ec.message(), so they match on every
+// platform.
+constexpr const char* TIMED_OUT_TEXT       = "Connection timed out";
+constexpr const char* WRITE_TIMED_OUT_TEXT = "Socket::write error: Connection timed out";
+constexpr const char* PEER_TIMEOUT_TEXT    = "peer timeout!";
 
 inline bool ended_unanswered(const std::string& err)
 {
-    return err == TIMED_OUT_TEXT || err == PEER_TIMEOUT_TEXT;
+    return err == TIMED_OUT_TEXT || err == WRITE_TIMED_OUT_TEXT || err == PEER_TIMEOUT_TEXT;
 }
 
 class LinkRecords
@@ -112,7 +117,7 @@ public:
     static constexpr time_t      PYTHON_HOLD   = 110;   // p2p.py _timeout 100 s + margin
     static constexpr time_t      BACKOFF_FIRST = 30;
     static constexpr time_t      BACKOFF_MAX   = 1800;
-    static constexpr time_t      BACKOFF_MAX_PINNED = 120;   // bootstrap / --sharechain-addnode
+    static constexpr time_t      BACKOFF_MAX_PINNED = 120;   // bootstrap / addnode / operator peers
 
     // A is the address of node `nonce`.
     void record(const NetService& a, uint64_t nonce)
@@ -172,6 +177,15 @@ public:
         m_pinned.insert(addrs.begin(), addrs.end());
     }
 
+    // So does an address the operator dialed by hand (admin dial).
+    void pin(const NetService& a) { m_pinned.insert(a); }
+
+    // And an operator's peer as the node sees it at the time (its whitelist).
+    void cap_operator_peers(std::function<bool(const NetService&)> is_operator_peer)
+    {
+        m_operator_peer = std::move(is_operator_peer);
+    }
+
     // A dial to A is a known duplicate.
     template <typename NonceLive>
     bool held(const NetService& a, time_t now, NonceLive&& nonce_live) const
@@ -192,7 +206,8 @@ public:
             it = m_backoffs.emplace(a, Backoff{0, 0, 0}).first;
         }
         auto& b = it->second;
-        const time_t cap = m_pinned.contains(a) ? BACKOFF_MAX_PINNED : BACKOFF_MAX;
+        const bool pinned = m_pinned.contains(a) || (m_operator_peer && m_operator_peer(a));
+        const time_t cap = pinned ? BACKOFF_MAX_PINNED : BACKOFF_MAX;
         b.step = b.step == 0 ? BACKOFF_FIRST : std::min<time_t>(b.step * 2, cap);
         b.until = now + b.step;
         b.seq = ++m_seq;
@@ -246,7 +261,8 @@ private:
     std::map<NetService, Record>  m_records;
     std::map<NetService, Backoff> m_backoffs;
     std::map<uint64_t, Duplicates>  m_duplicates;
-    std::set<NetService>            m_pinned;      // from config, not capped
+    std::set<NetService>            m_pinned;      // config and admin dials, not capped
+    std::function<bool(const NetService&)> m_operator_peer;
     uint64_t m_seq = 0;
     uint64_t m_duplicates_total = 0;
 };
@@ -269,6 +285,23 @@ void record_link(LinkRecords& rec, const PeerPtr& p, uint64_t nonce)
     rec.record(p->addr(), nonce);
     if (const NetService d = p->dialed(); d != p->addr())
         rec.record(d, nonce);
+}
+
+// addrme on a link. For a node that advertises itself by addrme, the link's
+// first one is its own listen port: p2pool sends it as the handshake completes
+// (p2p.py sendAdvertisement, run at once by run_repeatedly), c2pool from
+// handle_version. A later one may be a relay: a node forwards a loopback
+// peer's addrme as an addrme to a random peer (p2p.py:296-298), and that port
+// belongs to another node. A p2pool node that advertises by addrs
+// (--external-ip) or not at all sends no addrme of its own, so its first one
+// can be such a relay.
+template <typename PeerPtr>
+void on_addrme(LinkRecords& rec, const PeerPtr& peer, uint16_t port)
+{
+    if (!peer->m_other_version.has_value() || peer->m_advertised)
+        return;
+    peer->m_advertised = true;
+    rec.record(NetService{peer->addr().address(), port}, peer->m_nonce);
 }
 
 // handle_version, before the new peer is entered under `peer_nonce`.
@@ -332,6 +365,17 @@ void on_handshake(LinkRecords& rec, const Outbound& outbound, const PeerPtr& pee
     record_link(rec, peer, peer_nonce);
     rec.handshake_ok(peer->addr());
     rec.handshake_ok(peer->dialed());
+}
+
+// handle_version's self path (our own nonce came back): a name we dialed that
+// resolves to this node is banned with its host, for at least SELF_NAME_BAN.
+// Never on 127.0.0.1, which p2pool (p2p.py:113) and ban_self_connection never ban.
+template <typename Node, typename PeerPtr>
+void ban_self_name(Node& node, const PeerPtr& peer)
+{
+    if (peer->addr().address() == "127.0.0.1")
+        return;
+    node.ban_name_with(peer->dialed(), peer->addr(), SELF_NAME_BAN);
 }
 
 // The node's nonce for the live link at `addr`, if it completed a handshake.

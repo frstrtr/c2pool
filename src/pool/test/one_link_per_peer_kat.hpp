@@ -70,8 +70,8 @@ struct StubCommunicator : public core::ICommunicator
     const std::vector<std::byte>& get_prefix() const override { return test_prefix(); }
 };
 
-// Real TCP pair on 127.0.0.2. `ours` goes into the node's core::Socket, so the
-// link's address is the real remote endpoint.
+// Real TCP pair on 127.0.0.2 (or `host`). `ours` goes into the node's
+// core::Socket, so the link's address is the real remote endpoint.
 struct SocketPair
 {
     boost::asio::io_context ioc;
@@ -79,10 +79,10 @@ struct SocketPair
     std::unique_ptr<tcp::socket> theirs;
     std::unique_ptr<tcp::socket> ours;
 
-    SocketPair()
+    explicit SocketPair(const std::string& host = "127.0.0.2")
     {
         acceptor = std::make_unique<tcp::acceptor>(
-            ioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.2"), 0));
+            ioc, tcp::endpoint(boost::asio::ip::make_address(host), 0));
         acceptor->listen();
         ours = std::make_unique<tcp::socket>(ioc);
         ours->connect(acceptor->local_endpoint());
@@ -175,6 +175,12 @@ public:
 
     void set_nonce(uint64_t n) { this->m_nonce = n; }
     void expect_dial(const NetService& a) { this->m_pending_outbound.insert(a); }
+    // As load_whitelist_from_disk / admin_whitelist_add file an entry.
+    void whitelist(const NetService& a)
+    {
+        this->m_whitelist_ips.insert(a.address());
+        this->m_whitelist_hosts.insert(a);
+    }
     bool is_pending(const NetService& a) const { return this->m_pending_outbound.contains(a); }
     bool is_outbound(const NetService& a) const { return this->m_outbound_addrs.contains(a); }
 
@@ -273,6 +279,9 @@ public:
 
     Probe<T>& node() { return *m_node; }
 
+    // New links come from `host` (127.0.0.2 by default).
+    void set_host(const std::string& host) { m_host = host; }
+
     // A new link through the real connected(); `outbound` makes it our dial.
     // `again` reuses the last pair's acceptor, so the link has the same address.
     // `name`: our dial was made for this HOST:PORT name (the factory's dial
@@ -284,7 +293,7 @@ public:
         if (again)
             m_pairs.back()->reconnect();
         else
-            m_pairs.push_back(std::make_unique<SocketPair>());
+            m_pairs.push_back(std::make_unique<SocketPair>(m_host));
         auto sock = std::make_shared<core::Socket>(
             std::move(m_pairs.back()->ours), outbound ? core::outgoing : core::incoming, &m_stub,
             std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
@@ -345,6 +354,7 @@ public:
 
 private:
     StubCommunicator m_stub;                              // outlives every socket
+    std::string m_host = "127.0.0.2";
     std::vector<std::unique_ptr<SocketPair>> m_pairs;     // outlive the node's io_context
     boost::asio::io_context m_ioc;
     std::unique_ptr<typename T::Config> m_config;
@@ -430,27 +440,32 @@ Report run()
                     at("cross-dial: the second link is kept iff it is the lower nonce's dial" + tag));
         }
 
-    // 5. c2pool with the rule, same direction: the new link stays.
-    {
+    // 5. c2pool with the rule, same direction (the peer dialed us twice, or we
+    //    dialed it twice via two of its addresses): the new link stays.
+    for (bool outbound : {false, true}) {
         Rig<T> rig;
         rig.node().set_nonce(kLow);
-        auto [a, a_ok] = rig.link(kHigh, kRule, /*outbound=*/false);
-        auto [b, b_ok] = rig.link(kHigh, kRule, /*outbound=*/false);
-        r.check(a_ok && b_ok, at("same direction: both links accepted in turn"));
+        const std::string tag = outbound ? " (outbound)" : " (inbound)";
+        auto [a, a_ok] = rig.link(kHigh, kRule, outbound);
+        auto [b, b_ok] = rig.link(kHigh, kRule, outbound);
+        r.check(a_ok && b_ok, at("same direction: both links accepted in turn" + tag));
         r.check(rig.node().link_of(kHigh) == std::optional<NetService>{b->addr()},
-                at("same direction: the new link stays"));
-        r.check(!rig.node().peer_at(a->addr()), at("same direction: the old link is closed"));
+                at("same direction: the new link stays" + tag));
+        r.check(!rig.node().peer_at(a->addr()), at("same direction: the old link is closed" + tag));
     }
 
-    // 6. c2pool without the rule (services 1): the new link stays.
-    {
+    // 6. c2pool without the rule (services 1): the new link stays, in both
+    //    nonce orders (the rule would keep the inbound link when ours is higher).
+    for (bool ours_lower : {true, false}) {
         Rig<T> rig;
-        rig.node().set_nonce(kLow);
-        auto [a, a_ok] = rig.link(kHigh, kLegacy, /*outbound=*/false);
-        auto [b, b_ok] = rig.link(kHigh, kLegacy, /*outbound=*/true);
-        r.check(a_ok && b_ok, at("services=1: both links accepted in turn"));
-        r.check(rig.node().link_of(kHigh) == std::optional<NetService>{b->addr()},
-                at("services=1: the new link stays"));
+        rig.node().set_nonce(ours_lower ? kLow : kHigh);
+        const uint64_t theirs = ours_lower ? kHigh : kLow;
+        const std::string tag = std::string(" (ours_lower=") + (ours_lower ? "1" : "0") + ")";
+        auto [a, a_ok] = rig.link(theirs, kLegacy, /*outbound=*/false);
+        auto [b, b_ok] = rig.link(theirs, kLegacy, /*outbound=*/true);
+        r.check(a_ok && b_ok, at("services=1: both links accepted in turn" + tag));
+        r.check(rig.node().link_of(theirs) == std::optional<NetService>{b->addr()},
+                at("services=1: the new link stays" + tag));
     }
 
     // 7. Python half-dead link: the redial is refused until our peer timeout
@@ -470,7 +485,8 @@ Report run()
 
     // 8. addrme: the advertised address of a held node is not dialed; a python
     //    link that ends unanswered keeps it held for python's own timeout.
-    for (const char* err : {::pool::link::TIMED_OUT_TEXT, ::pool::link::PEER_TIMEOUT_TEXT}) {
+    for (const char* err : {::pool::link::TIMED_OUT_TEXT, ::pool::link::WRITE_TIMED_OUT_TEXT,
+                            ::pool::link::PEER_TIMEOUT_TEXT}) {
         Rig<T> rig;
         rig.node().set_nonce(kLow);
         auto [in, ok] = rig.link(kHigh, kPython, /*outbound=*/false);
@@ -667,6 +683,8 @@ Report run()
         r.check(rig.node().is_banned(name), at("self name: the name is banned"));
         r.check(rig.node().ban_left(name) > ::pool::link::SELF_NAME_BAN.count() - 10,
                 at("self name: held at least as long as python's first self ban"));
+        rig.node().admin_unban_ip(self->addr().address());
+        r.check(!rig.node().is_banned(name), at("self name: unbanning the host lifts the name's ban"));
     }
     {
         Rig<T> rig(/*pin_first=*/true);
@@ -678,6 +696,104 @@ Report run()
         r.check(rig.node().is_banned(name), at("banned endpoint: the name takes the endpoint's ban"));
         const double left = rig.node().ban_left(name);
         r.check(left > 590 && left <= 600, at("banned endpoint: with the endpoint's expiry"));
+        rig.node().admin_unban_ip("127.0.0.2");
+        r.check(!rig.node().is_banned(name), at("banned endpoint: unbanning the IP lifts the name's ban"));
+    }
+
+    // 19. Only a link's first addrme is its node's own: a later one may be a
+    //     relayed loopback peer's (p2p.py:296-298) and is not recorded.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        auto [in, ok] = rig.link(kHigh, kRule, /*outbound=*/false);
+        const uint16_t relayed_port = kAdvertisedPort + 1;
+        const NetService own{in->addr().address(), kAdvertisedPort};
+        const NetService relayed{in->addr().address(), relayed_port};
+        rig.node().addrme(in, kAdvertisedPort);
+        rig.node().addrme(in, relayed_port);
+        r.check(ok && rig.node().dial_held(own), at("addrme: the link's first addrme is held"));
+        r.check(!rig.node().dial_held(relayed), at("addrme: a later (relayed) addrme is not taken as the link's node"));
+    }
+
+    // 20. A name dial and an IP dial to one endpoint are in flight; the name
+    //     lands first and its link ends (an error, or our close). The IP dial
+    //     is still ours: it stays pending and is filed as our dial when it lands.
+    for (bool by_error : {true, false}) {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const std::string tag = by_error ? " (error)" : " (close)";
+        const NetService name{std::string("seed.link-kat.test"), kAdvertisedPort};
+        auto first = rig.open(/*outbound=*/true, /*again=*/false, name, /*ip_dial_too=*/true);
+        const NetService endpoint = first->addr();
+        if (by_error)
+            rig.node().error(std::string("Connection reset by peer"), endpoint);
+        else
+            rig.node().close_connection(endpoint);
+        r.check(rig.node().is_pending(endpoint), at("in-flight IP dial: stays pending after the name's link ends" + tag));
+        // The rig adds no pending entry here: the node's own entry decides.
+        auto second = rig.open(/*outbound=*/false, /*again=*/true);
+        r.check(second->addr() == endpoint && rig.node().is_outbound(endpoint),
+                at("in-flight IP dial: filed as our dial when it lands" + tag));
+        r.check(!rig.node().is_pending(endpoint), at("in-flight IP dial: leaves pending when it lands" + tag));
+    }
+
+    // 21. A dial that ends without a socket (refused, timed out, no route)
+    //     leaves pending through connect_failed, under the address it was made
+    //     for, and backs off as an early end: not dialed again before 30 s,
+    //     dialable after. Another dial in flight stays pending.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService ip{std::string("127.0.0.3"), kAdvertisedPort};
+        const NetService name{std::string("down.link-kat.test"), kAdvertisedPort};
+        rig.node().expect_dial(ip);
+        rig.node().expect_dial(name);
+        const time_t t0 = std::time(nullptr);
+        rig.node().connect_failed(ip);
+        r.check(!rig.node().is_pending(ip) && rig.node().is_pending(name),
+                at("failed dial: the address leaves pending, another dial stays"));
+        r.check(rig.node().dial_held(ip), at("failed dial: not dialed again before its backoff"));
+        r.check(!rig.node().backed_off_at(ip, t0 + ::pool::link::LinkRecords::BACKOFF_FIRST + 2),
+                at("failed dial: dialable once the backoff runs out"));
+        rig.node().connect_failed(ip);
+        r.check(rig.node().backed_off_at(ip, t0 + ::pool::link::LinkRecords::BACKOFF_FIRST + 2),
+                at("failed dial: a second failure doubles the backoff"));
+        rig.node().connect_failed(name);
+        r.check(!rig.node().is_pending(name) && rig.node().backed_off(name),
+                at("failed dial: a name dial leaves pending and backs off under the name"));
+    }
+
+    // 22. A name that resolves to this node on 127.0.0.1 is refused but not
+    //     banned: p2pool (p2p.py:113) and ban_self_connection never ban localhost.
+    {
+        Rig<T> rig;
+        rig.set_host("127.0.0.1");
+        rig.node().set_nonce(kLow);
+        const NetService name{std::string("self.link-kat.test"), kAdvertisedPort};
+        auto self = rig.open(/*outbound=*/true, /*again=*/false, name);
+        r.check(!rig.version(self, kLow, kRule), at("self name on 127.0.0.1: the self-connection is refused"));
+        r.check(!rig.node().is_banned(name), at("self name on 127.0.0.1: the name is not banned"));
+    }
+
+    // 23. An operator's peer backs off as a bootstrap / addnode address does,
+    //     to 120 s at most: an address on its whitelist, and one it dialed by
+    //     admin. Another address climbs past that, to 1800 s.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService white{std::string("127.0.0.5"), kAdvertisedPort};
+        const NetService admin{std::string("127.0.0.6"), kAdvertisedPort};
+        const NetService plain{std::string("127.0.0.7"), kAdvertisedPort};
+        rig.node().whitelist(white);
+        rig.node().admin_dial_peer(admin.address(), admin.port());
+        const time_t t0 = std::time(nullptr);
+        for (int k = 0; k < 8; ++k)
+            for (const auto& a : {white, admin, plain})
+                rig.node().connect_failed(a);
+        const time_t after = t0 + ::pool::link::LinkRecords::BACKOFF_MAX_PINNED + 5;
+        r.check(!rig.node().backed_off_at(white, after), at("operator peer: a whitelisted address backs off 120 s at most"));
+        r.check(!rig.node().backed_off_at(admin, after), at("operator peer: an admin-dialed address backs off 120 s at most"));
+        r.check(rig.node().backed_off_at(plain, after), at("operator peer: another address climbs past 120 s"));
     }
 
     return r;

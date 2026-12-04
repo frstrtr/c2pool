@@ -158,10 +158,9 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
     {
         // A pin whose name resolves to that endpoint is served by the live
         // link, so maintain_pinned_peers does not dial it while the link
-        // lives. If the endpoint already serves another pin, this pin waits
-        // its redial delay.
-        if (pinned && m_pin_live.try_emplace(addr, dialed).first->second != dialed)
-            schedule_pin_redial(dialed, std::chrono::steady_clock::now());
+        // lives, and its delay is reset as for a refused pin dial.
+        if (pinned)
+            serve_pin(dialed, addr);
         LOG_INFO << "[Pool] Dial " << dialed.to_string() << " landed on " << addr.to_string()
                  << ", which already has a link: closed";
         socket->close();
@@ -174,7 +173,7 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
     if (is_outbound)
         m_outbound_addrs.insert(addr);
     if (pinned)
-        m_pin_live[addr] = dialed;
+        map_pin(addr, dialed);
 
     auto peer = m_connections[addr];
     send_version(peer);
@@ -221,12 +220,16 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     }
 
     // Clean outbound tracking before base removes the peer
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
     publish_peer_info_snapshot();   // IO thread: refresh after peer removal
-    // A pinned peer dropped: redial it with back-off (python --p2pool-node).
-    if (auto pin = pin_for(service))
-        schedule_pin_redial(*pin, std::chrono::steady_clock::now());
+    // A pinned peer dropped: redial each pin it served with back-off (python
+    // --p2pool-node), unless another live link of its node still serves it
+    // (serve_pin).
+    for (const auto& pin : pins_for(service))
+        if (!pin_served_by_other(pin, service))
+            schedule_pin_redial(pin, std::chrono::steady_clock::now());
     m_pin_live.erase(service);
 
     // p2pool p2p.py:595: self.get_shares.respond_all(reason)
@@ -266,10 +269,12 @@ void NodeImpl::close_connection(const NetService& service)
         }
     }
 
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
-    if (auto pin = pin_for(service))
-        schedule_pin_redial(*pin, std::chrono::steady_clock::now());
+    for (const auto& pin : pins_for(service))
+        if (!pin_served_by_other(pin, service))
+            schedule_pin_redial(pin, std::chrono::steady_clock::now());
     m_pin_live.erase(service);
 
     // Drop stale nonce->peer entries for this endpoint (parity with error()).
@@ -354,7 +359,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                 LOG_WARNING << "[Pool] was connected to self";
                 ban_self_connection(peer->addr());
                 // A name we dialed resolves to this node: it is held with the host.
-                ban_name_with(peer->dialed(), peer->addr(), ::pool::link::SELF_NAME_BAN);
+                ::pool::link::ban_self_name(*this, peer);
                 return std::nullopt;
         }
 
@@ -376,10 +381,21 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
         // the rule keeps the link dialed by the lower nonce (the new one when both
         // links run the same way); a c2pool peer without it keeps the new one.
+        // A pin's link that gives way to another link of the same node leaves
+        // the pin served by the link that stays, so the pin is connected and
+        // its delay reset while that link lives (serve_pin).
         if (::pool::link::refuse_duplicate(m_link_records, m_peers, m_outbound_addrs, peer,
                                            m_nonce, msg->m_nonce, msg->m_services,
-                                           [this](const NetService& a) { close_connection(a); }))
+                                           [this, &peer](const NetService& a) {
+                                               for (const auto& pin : pins_for(a))
+                                                   serve_pin(pin, peer->addr());
+                                               close_connection(a);
+                                           })) {
+            if (auto kept = m_peers.find(msg->m_nonce); kept != m_peers.end() && kept->second)
+                for (const auto& pin : pins_for(peer->addr()))
+                    serve_pin(pin, kept->second->addr());
             return std::nullopt;
+        }
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
@@ -2709,6 +2725,7 @@ nlohmann::json NodeImpl::admin_dial_peer(const std::string& host, uint16_t port)
     if (host.empty() || port == 0)
         return {{"ok", false}, {"error", "host and port required"}};
     NetService addr(host, port);
+    m_link_records.pin(addr);   // an operator's peer: backoff cap 120 s
     if (m_connections.contains(addr))
         return {{"ok", true}, {"action", "dial"}, {"target", addr.to_string()},
                 {"note", "already connected"}};

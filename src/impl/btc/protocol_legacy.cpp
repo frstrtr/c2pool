@@ -52,9 +52,9 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
-    // One-link records: the advertised listen address is this node.
-    if (peer->m_other_version.has_value())
-        m_link_records.record(NetService{peer->addr().address(), msg->m_port}, peer->m_nonce);
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
 
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. Canonical p2p.py:281 compares `host == '127.0.0.1'`, and

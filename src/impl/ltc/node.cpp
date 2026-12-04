@@ -274,7 +274,8 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Clean outbound tracking before base removes the peer
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
     publish_peer_info_snapshot();   // IO thread: refresh after peer removal
 
@@ -298,6 +299,25 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     base_t::error(err, service, where);
 }
 
+// A dial that ended without a socket never reaches connected(), error() or
+// close_connection(). Its address (the HOST:PORT name for a name dial) leaves
+// m_pending_outbound here, and backs off as an early end does (30 s doubling
+// to 30 min, 120 s at most for a bootstrap / --sharechain-addnode address), so
+// the dial loop dials it again once that runs out, an addnode peer that was
+// down at start included. m_outbound_addrs is cleared only when no connection
+// to the address is live. IO thread, as error().
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    m_link_records.early_end(addr, std::time(nullptr));
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound = !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_DEBUG_POOL << "[Pool] Outbound dial to " << addr.to_string()
+                       << " failed; it is dialed again once its backoff runs out";
+}
+
 void NodeImpl::close_connection(const NetService& service)
 {
     const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
@@ -307,7 +327,8 @@ void NodeImpl::close_connection(const NetService& service)
     // (dba0be63d marked here too.)
     m_own_share_rejects.forget_peer(service);
 
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
 
     // Drop stale nonce->peer entries for this endpoint (parity with error()).
@@ -393,7 +414,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                 LOG_WARNING << "[Pool] was connected to self";
                 ban_self_connection(peer->addr());
                 // A name we dialed resolves to this node: it is held with the host.
-                ban_name_with(peer->dialed(), peer->addr(), ::pool::link::SELF_NAME_BAN);
+                ::pool::link::ban_self_name(*this, peer);
                 return std::nullopt;
         }
 
@@ -3906,6 +3927,7 @@ nlohmann::json NodeImpl::admin_dial_peer(const std::string& host, uint16_t port)
     if (host.empty() || port == 0)
         return {{"ok", false}, {"error", "host and port required"}};
     NetService addr(host, port);
+    m_link_records.pin(addr);   // an operator's peer: backoff cap 120 s
     if (m_connections.contains(addr))
         return {{"ok", true}, {"action", "dial"}, {"target", addr.to_string()},
                 {"note", "already connected"}};
