@@ -678,6 +678,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                                              doge::coin::doge_genesis_header(testnet, false));
 
                 doge_aux_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
+                // Its templates take no tx until script checks are set
+                // (Mempool::set_script_flags, as main_ltc's DOGE pool): set
+                // them where this pool gets a tx feed and a view.
+                doge_aux_pool->require_script_flags();
 
                 // Register the embedded DOGE backend PRIMARY. AuxChainRPC
                 // (dogecoind) is a never-removed FALLBACK only when RPC creds

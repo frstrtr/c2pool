@@ -14,7 +14,9 @@
 #include <impl/ltc/coin/p2p_node.hpp>
 #include <impl/ltc/coin/node_interface.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <memory>
@@ -399,6 +401,55 @@ public:
         }
     }
 
+    /// How long a dropped peer's address is not dialed (Core discourages a
+    /// peer it punished), and how many such addresses are kept (the oldest
+    /// goes first).
+    static constexpr std::chrono::hours DISCOURAGE_FOR{24};
+    static constexpr size_t MAX_DISCOURAGED = 1000;
+
+    /// Drop the peer `key`: it sent a tx whose scripts fail under the
+    /// mandatory flags (Core MaybePunishNodeForTx). Its address is not dialed
+    /// for DISCOURAGE_FOR (every dial goes through connect_peer), and it is
+    /// disconnected if connected. Dropped again, an address goes to the back
+    /// of the eviction order. Never the local daemon's slot; a peer the
+    /// operator named (connect-only) is neither discouraged nor disconnected,
+    /// only logged: Litecoin Core 0.21.4 MaybeDiscourageAndDisconnect
+    /// (net_processing.cpp:4162-4166, a manual peer), Dogecoin Core 1.14.9
+    /// SendRejectsAndCheckIfBanned (net_processing.cpp:2811-2814, an addnode
+    /// peer). Call on the broadcaster's io_context.
+    void drop_peer(const std::string& key)
+    {
+        if (m_local_daemon && m_local_daemon->to_string() == key)
+            return;
+        bool connected = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (manual_peer(key)) {
+                LOG_WARNING << "[" << m_symbol << "] Not dropping manually connected peer " << key
+                            << " (a tx it sent fails under the mandatory script flags)";
+                return;
+            }
+            auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
+            if (!fresh)
+                m_discouraged_order.erase(std::find(m_discouraged_order.begin(), m_discouraged_order.end(), key));
+            m_discouraged_order.push_back(key);
+            while (m_discouraged_order.size() > MAX_DISCOURAGED) {
+                m_discouraged.erase(m_discouraged_order.front());
+                m_discouraged_order.pop_front();
+            }
+            connected = m_peers.count(key) != 0;
+        }
+        if (connected)
+            disconnect_peer(key);
+    }
+
+    /// Whether `key` is not dialed now (drop_peer, within DISCOURAGE_FOR).
+    bool is_discouraged(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return discouraged_locked(key);
+    }
+
     /// The local daemon's slot key ("host:port") while that slot has
     /// completed a handshake (a daemon of this chain answered); nullopt with
     /// no local daemon configured, or before (or after) its handshake.
@@ -636,6 +687,10 @@ private:
         auto addr = endpoint.to_net_service();
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (discouraged_locked(key)) {
+                LOG_DEBUG_COIND << "[" << m_symbol << "] connect_peer: " << key << " is discouraged (drop_peer)";
+                return;
+            }
             if (m_peers.count(key)) {
                 LOG_DEBUG_COIND << "[" << m_symbol << "] connect_peer: already connected to " << key;
                 return;
@@ -858,6 +913,24 @@ private:
     mutable std::mutex m_mutex;
     std::map<std::string, std::shared_ptr<BroadcastPeer>> m_peers;
     bool m_running{true};
+    // Addresses not dialed until their time (drop_peer; m_mutex), oldest first.
+    std::map<std::string, std::chrono::steady_clock::time_point> m_discouraged;
+    std::deque<std::string> m_discouraged_order;
+
+    // A peer the operator named (PeerManagerConfig::connect_only).
+    bool manual_peer(const std::string& key) const
+    {
+        for (const auto& addr : m_peer_manager.config().connect_only)
+            if (auto ep = PeerEndpoint::from(addr); ep && ep->to_string() == key)
+                return true;
+        return false;
+    }
+
+    bool discouraged_locked(const std::string& key) const
+    {
+        auto it = m_discouraged.find(key);
+        return it != m_discouraged.end() && std::chrono::steady_clock::now() < it->second;
+    }
 
     BlockCallback        m_on_new_block;
     TxCallback           m_on_new_tx;
