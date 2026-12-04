@@ -128,6 +128,13 @@ enum class HeaderRefusal {
     FORK_BELOW_CHECKPOINT,  // a fork from below the trusted checkpoint
 };
 
+// What the network asks of a Scrypt block whose parent is `parent` (a block id).
+struct ScryptRules {
+    u256                    parent;
+    std::optional<uint32_t> bits;          // its nBits (MultiShield V4), none while the window below is short
+    std::optional<int64_t>  median_time;   // its time must be later, none while the window below is short
+};
+
 // Outcome of validating + ingesting one header.
 enum class IngestResult {
     VALIDATED_SCRYPT,       // Scrypt header, PoW-validated, work credited
@@ -773,6 +780,32 @@ public:
                 return HeaderRefusal::BAD_DIFFBITS;
         }
         return HeaderRefusal::NONE;
+    }
+
+    /// What the network asks of a Scrypt block on top of the header at
+    /// `parent_index` followed by `before` (a fork's headers, oldest first):
+    /// the rules context_refusal applies there. `parent_index` is in range.
+    ScryptRules scrypt_rules_on(std::size_t parent_index, const std::vector<HeaderSample>& before = {}) const
+    {
+        const std::size_t depth = parent_index + 1 + before.size();
+        const MsAccessor at = [this, parent_index, &before](std::size_t k) -> MsHeader {
+            const HeaderSample& s =
+                k < before.size() ? before[before.size() - 1 - k] : m_chain[parent_index - (k - before.size())];
+            return MsHeader{ s.n_version, s.n_bits, s.n_time };
+        };
+        ScryptRules r;
+        r.parent = before.empty() ? m_chain[parent_index].block_hash : before.back().block_hash;
+        r.bits = multishield_v4_next_bits(at, depth, v4_params(), ::dgb::coin::DgbAlgo::SCRYPT);
+        if (m_base_height == 0 || depth >= MEDIAN_TIME_SPAN) {
+            const std::size_t n = std::min(depth, MEDIAN_TIME_SPAN);
+            std::vector<int64_t> times;
+            times.reserve(n);
+            for (std::size_t k = 0; k < n; ++k)
+                times.push_back(at(k).n_time);
+            std::sort(times.begin(), times.end());
+            r.median_time = times[times.size() / 2];
+        }
+        return r;
     }
 
     /// The work a header passing pow_ok would be credited with on top of the
