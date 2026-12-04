@@ -272,11 +272,12 @@ TEST(C2_LANE_SUITE(DogeUtxoOrder), BodyBeforeHeaderConnectsOnFirstDelivery)
     EXPECT_EQ(l.lane.stats().headers_requested.load(), 1u);
 }
 
-// The header taken from a body moves the tip at once, and the merged-mining
-// poll (another thread) may build the DOGE template on it right then. The
-// txs the block confirmed must already be out of the mempool: the pool is
-// cleaned for the block BEFORE its header goes in.
-TEST(C2_LANE_SUITE(DogeUtxoOrder), BodyBeforeHeaderCleansThePoolFirst)
+// A body whose header the chain does not know yet: the header goes in
+// first, then (the chain holding it on its active chain) the pool is
+// cleaned for it. A template the merged-mining poll builds in between, on
+// the new tip, carries no tx the block confirmed: the pool is not cleaned
+// for that tip yet (Mempool::cleaned_for), so it is coinbase only.
+TEST(C2_LANE_SUITE(DogeUtxoOrder), ABodysHeaderGoesInThenThePoolIsCleaned)
 {
     Lane l;
     // No coinbase maturity: Q spends a coinbase of this 3-block chain, which
@@ -290,16 +291,127 @@ TEST(C2_LANE_SUITE(DogeUtxoOrder), BodyBeforeHeaderCleansThePoolFirst)
     ASSERT_TRUE(pool.add_tx(q_tx, l.t.cache.get()));
     const BlockType a4 = make_block(hash_of(a[2]), 4, 0xd9, {q_tx});   // confirms Q
     l.net.events.clear();
+    nlohmann::json window;
+    l.net.on_header_taken = [&](const BlockType& b) {
+        DogeTip tip(b, 4);                     // a template on the new tip, right then
+        window = tip.build(pool);
+    };
 
     EXPECT_EQ(l.deliver(a4, 4).fed, UtxoLane::Fed::Connected);
-    EXPECT_EQ(l.net.events, (std::vector<std::string>{"clean 4", "header"}));
-    EXPECT_TRUE(l.net.cleaned_when_header_taken) << "Q was in the pool when the tip moved";
+    EXPECT_EQ(l.net.events, (std::vector<std::string>{"header", "clean 4"}));
+    ASSERT_TRUE(window.contains("transactions"));
+    EXPECT_TRUE(window["transactions"].empty()) << "a template between the header and the cleanup carried Q";
+    EXPECT_EQ(window.value("degraded", std::string()), "mempool-not-cleaned-for-tip");
     EXPECT_FALSE(pool.contains(txid_of(q_tx)));
+    EXPECT_TRUE(pool.cleaned_for(hash_of(a4)));
+    EXPECT_EQ(pool.tip_height(), 4u);
 
     // A body whose header the chain already has: nothing extra.
     l.net.events.clear();
     l.deliver(a4, 4);
     EXPECT_TRUE(l.net.events.empty());
+}
+
+// A body under a header the chain refuses (no valid proof of work), a child
+// of the tip naming the pool's txs: the pool keeps them, its tip height
+// stays, and a coinbase spend one block short of maturity at the next block
+// is still not selected.
+TEST(C2_LANE_SUITE(DogeUtxoOrder), ABodyUnderARefusedHeaderChangesNothing)
+{
+    Lane l;
+    Mempool pool(core::coin::ChainLimits{C2_LANE_LIMITS.max_money, 3, 0});   // coinbase maturity 3
+    pool.set_utxo(l.t.cache.get());
+    l.net.pool = &pool;
+    const auto a = make_chain(genesis(0xc1), 1, 3, 0xc1);
+    l.grow(a);
+    pool.set_tip_height(3);
+    // a1's coinbase: mature at the next block (4 - 1 >= 3). a2's: not (4 - 2 < 3).
+    const auto plain = spend(txid_of(a[0].m_txs[0]), 0, DOGE_SUBSIDY - 100000000, 0xc6);
+    ASSERT_FALSE(pool.admit(plain, l.t.cache.get()).has_value());
+    pool.set_tx_fee(txid_of(plain), 100000000);   // the pool prices at the tip's height: premature there
+    const auto early = spend(txid_of(a[1].m_txs[0]), 0, DOGE_SUBSIDY - 100000000, 0xc7);
+    ASSERT_TRUE(pool.add_tx_unchecked(early, l.t.cache.get()));   // past admission
+    pool.set_tx_fee(txid_of(early), 100000000);
+    auto selected = [&](const MutableTransaction& tx) {
+        for (const auto& s : pool.get_sorted_txs_with_fees(4'000'000).first)
+            if (txid_of(s.tx) == txid_of(tx))
+                return true;
+        return false;
+    };
+    ASSERT_TRUE(selected(plain));
+    ASSERT_FALSE(selected(early));
+
+    l.net.refuse_headers = true;
+    l.net.events.clear();
+    const BlockType refused = make_block(hash_of(a[2]), 4, 0xc8, {plain});
+    l.deliver(refused, 4);
+    EXPECT_TRUE(l.net.events.empty()) << "the pool was cleaned for a refused header";
+    EXPECT_EQ(pool.tip_height(), 3u);
+    EXPECT_TRUE(pool.contains(txid_of(plain)));
+    EXPECT_TRUE(selected(plain));
+    EXPECT_FALSE(selected(early)) << "a coinbase spend one block premature was selected";
+}
+
+// A sibling of the tip (its parent is not the tip): the chain takes its
+// header off the active chain, and the pool keeps the txs it names.
+TEST(C2_LANE_SUITE(DogeUtxoOrder), AStaleSiblingBodyRemovesNothing)
+{
+    Lane l;
+    Mempool pool(core::coin::ChainLimits{C2_LANE_LIMITS.max_money, 0, 0});
+    pool.set_utxo(l.t.cache.get());
+    l.net.pool = &pool;
+    const auto a = make_chain(genesis(0xc2), 1, 3, 0xc2);
+    l.grow(a);
+    pool.set_tip_height(3);
+    const auto q_tx = spend(txid_of(a[0].m_txs[0]), 0, DOGE_SUBSIDY - 100000000, 0xca);
+    ASSERT_FALSE(pool.admit(q_tx, l.t.cache.get()).has_value());
+    l.net.events.clear();
+    const BlockType s3 = make_block(hash_of(a[1]), 3, 0xcb, {q_tx});   // a3's sibling
+    l.deliver(s3, 3);
+    EXPECT_EQ(l.net.events, (std::vector<std::string>{"header"})) << "taken off the active chain, no cleanup";
+    EXPECT_TRUE(pool.contains(txid_of(q_tx)));
+    EXPECT_EQ(pool.tip_height(), 3u);
+    EXPECT_FALSE(pool.cleaned_for(hash_of(s3)));
+}
+
+// The sibling's branch becomes the active chain (s3, s4) and its tip's body
+// cleans the pool (s4 names nothing of the pool's), while the set is still
+// on the branch it leaves: a template on s4 carries no tx s3 confirmed (the set is
+// not at s4: coinbase only). Once the set has s3 and s4, a tx s3 confirmed
+// is never selected, even placed in the pool again: its input is spent.
+TEST(C2_LANE_SUITE(DogeUtxoOrder), AReorgOntoASiblingSelectsNothingItConfirmed)
+{
+    Lane l;
+    Mempool pool(core::coin::ChainLimits{C2_LANE_LIMITS.max_money, 0, 0});
+    pool.set_utxo(l.t.cache.get());
+    l.net.pool = &pool;
+    const auto a = make_chain(genesis(0xc3), 1, 3, 0xc3);
+    l.grow(a);
+    pool.set_tip_height(3);
+    const auto q_tx = spend(txid_of(a[0].m_txs[0]), 0, DOGE_SUBSIDY - 100000000, 0xcc);
+    ASSERT_FALSE(pool.admit(q_tx, l.t.cache.get()).has_value());
+    const BlockType s3 = make_block(hash_of(a[1]), 3, 0xcd, {q_tx});   // confirms Q, off the active chain
+    const BlockType s4 = make_block(hash_of(s3), 4, 0xce);
+    l.deliver(s3, 3);
+    ASSERT_TRUE(pool.contains(txid_of(q_tx)));
+
+    EXPECT_TRUE(l.switch_to({a[0], a[1], s3, s4}, 1)) << "a reorg";
+    DogeTip tip(s4, 4);
+    tip.clean(pool);                                   // s4's body cleaned the pool
+    pool.set_tip_height(4);
+    auto t = tip.build(pool);
+    EXPECT_TRUE(t["transactions"].empty()) << "a template on s4 carried Q before the set reached s4";
+
+    l.deliver(s3, 3);                                  // the active chain's now: it cleans
+    l.deliver(s4, 4);
+    ASSERT_EQ(l.t.cache->get_best_block(), hash_of(s4)) << "the set did not reach s4";
+    EXPECT_FALSE(pool.contains(txid_of(q_tx)));
+    pool.add_tx_unchecked(q_tx, l.t.cache.get());
+    if (!pool.get_entry(txid_of(q_tx))->fee_known)
+        pool.set_tx_fee(txid_of(q_tx), 100000000);
+    t = tip.build(pool);
+    for (const auto& e : t["transactions"])
+        EXPECT_NE(e.value("txid", std::string()), txid_of(q_tx).GetHex()) << "Q, confirmed by s3, was selected";
 }
 
 // A block buffered by a fill that is no longer the best chain's at its

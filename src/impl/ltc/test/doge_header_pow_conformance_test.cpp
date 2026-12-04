@@ -271,7 +271,7 @@ struct DogeNode {
                 return std::nullopt;
             return e->prev_hash;
         };
-        host.clean_before_header = [](const BlockType&, uint32_t) {};
+        host.clean_for_header = [](const BlockType&, uint32_t) {};
         // main_ltc.cpp:7940-7947, verbatim apart from the capture.
         host.add_header = [chain](const BlockType& b) {
             const auto& hdr = static_cast<const BlockHeaderType&>(b);

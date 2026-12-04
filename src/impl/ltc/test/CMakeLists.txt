@@ -225,6 +225,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # payout address (never raw pubkey-hash hex), the share's own hash (never
     # the winner's parent). Field share of LTC 3211872. Same folding rule.
     #
+    # supersede_hint_equivalence_test.cpp (X1 A2): compute_supersede_hint with
+    # its cheap filters first returns the identical hint as the previous order,
+    # on random forests and full-length chains; descends_from equals
+    # is_child_of. Same folding rule: into the existing allowlisted target.
+    #
     # found_block_wiring_test.cpp: source-structural guard that main_ltc.cpp's
     # two LTC record sites use those builders and label the finder this_node.
     # Same folding rule.
@@ -312,6 +317,24 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (core::coin::PeerHeightGate), headers a store holds unverified are
     # verified at load (LTC), and the check's cost per header. Mined test
     # headers: ltc_mined_headers.hpp. Same folding rule.
+    #
+    # mempool_relay_quorum_test.cpp: relay eligibility at template selection
+    # (Mempool::enable_relay_quorum over core::coin::TxAnnounceQuorum): a tx
+    # one peer relayed never reaches the LTC selection or the DOGE template;
+    # the protected peer alone, or 2 network groups, qualify it; a child waits
+    # with its parent; the quorum's records follow every removal path; the
+    # stored copy (by wtxid) is what must qualify. Same folding rule.
+    #
+    # relay_peer_wiring_test.cpp: the peer side of relay eligibility: the tx
+    # handler takes only what it asked for (the local daemon's slot takes
+    # unrequested txs); over loopback sockets, a broadcaster's daemon counts
+    # as protected only once handshaked (version, then verack). Same folding
+    # rule.
+    #
+    # mempool_check_transaction_test.cpp: Core CheckTransaction at LTC and
+    # DOGE admission (core::coin::check_transaction): a tx spending one
+    # outpoint twice is refused and, placed in the pool anyway, never
+    # selected; each chain's MAX_MONEY at its boundary. Same folding rule.
     #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
@@ -429,6 +452,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (P2SH, P2WPKH, P2WSH, P2TR; never P2PKH of a script hash, never the zero
     # key) and the outputs add up to the subsidy. Same folding rule.
     #
+    # fill_budget_kat_test.cpp: G2 fill-budget token bucket (underfill ramp, port
+    # of p2pool-merged-v36 fillbudget.py) -- grant() is a pure read, settle() the
+    # one debit, floor = legacy 50 kB in every state. Same folding rule.
+    #
+    # fill_budget_runtime_kat_test.cpp: G2 runtime owner (EmbeddedCoinNode) --
+    # grant per work event, settle on share FOUND, reset on parent change, ramp
+    # back above the floor; settle key == core ShareCreationParams branch.
+    #
     # head_score_block_solution_test.cpp: think() head selection as in
     # p2pool-merged-v36 (data.py:1690-1696, 2933-2967): a head whose share
     # solved an LTC block is punish -1, one share of work ahead of an
@@ -467,11 +498,35 @@ if (BUILD_TESTING AND GTest_FOUND)
     # embedded template's m_hashes folds back to the txid merkle root
     # [coinbase, tx1..txN], N = 0..9 and 33. Same folding rule.
     #
+    # ltc_stratum_job_header_test.cpp: an LTC stratum job is one template
+    # unit: MiningInterface sets WorkSnapshot::has_header with the header of
+    # the template its coinbase was built from (none from a template without
+    # a non-zero parent, non-zero bits and a height), and under the LTC
+    # default config (require_job_snapshot) a job without one is not served
+    # and a served job carries the snapshot's header, through a real
+    # core::StratumServer on 127.0.0.1. Same folding rule.
+    #
     # clean_drop_tails_test.cpp: clean_tracker's drop-tails step with a
     # per-pass head-height cache (clean_drop_tails.hpp, X1 A3): master's loop
     # verbatim against it over random forests, the safety net, the REAL
     # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
     # recorded store. Same folding rule.
+    #
+    # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
+    # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
+    # activation height against litecoind's GetBlockScriptFlags and dogecoind's
+    # ConnectBlock. Same folding rule.
+    #
+    # script_vectors_test.cpp: Litecoin Core's and Dogecoin Core v1.14.9's own
+    # script_tests / tx_valid / tx_invalid / sighash vectors (vectors/, see
+    # vectors/README.md) plus BIP341's wallet vectors, run through the Bitcoin
+    # Core v27.2 interpreter vendored in btclibs_script, directly and through
+    # core::coin::verify_tx_scripts. Same folding rule.
+    #
+    # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
+    # verify_input_script driven with spends signed here by libsecp256k1
+    # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
+    # Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -509,6 +564,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_lane_test.cpp
         emergency_decay_overflow_test.cpp
         f11_donation_invariance_test.cpp
+        fill_budget_kat_test.cpp
+        fill_budget_runtime_kat_test.cpp
         found_block_peer_txid_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
@@ -526,13 +583,17 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
+        ltc_stratum_job_header_test.cpp
         ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
         ltc_utxo_full_rerun_test.cpp
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp
+        mempool_check_transaction_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
+        mempool_relay_quorum_test.cpp
+        relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp
@@ -557,9 +618,13 @@ if (BUILD_TESTING AND GTest_FOUND)
         redistribute_split_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
+        script_flags_test.cpp
+        script_vectors_test.cpp
+        script_verify_api_test.cpp
         self_connection_ban_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
+        share_address_all_upper_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp
@@ -568,6 +633,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_v3601_rewrap_test.cpp
         sharereq_busy_wait_test.cpp
         solo_payouts_test.cpp
+        supersede_hint_equivalence_test.cpp
         template_gap_gate_test.cpp
         template_hogex_survives_truncation_test.cpp
         template_mweb_ext_merge_test.cpp
@@ -587,11 +653,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_link_libraries(share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)  # OBJECT-lib SCC direct-naming (#22/#39)
     # core_utxo: gettxoutsetinfo (utxo_stats_ltc) for the full LTC view's KAT (#2137 S2).
     target_link_libraries(share_test PRIVATE core_utxo)
+    target_link_libraries(share_test PRIVATE core_script_verify)  # script_*_test.cpp
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
         LTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp"
-        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")   # #1129 5-lane structural guard
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."   # #1129 5-lane structural guard
+        C2POOL_SCRIPT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")  # script_vectors_test.cpp
 
     include(GoogleTest)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})

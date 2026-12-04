@@ -147,8 +147,9 @@ C2P_PARAM("network.testnet", Network, BOOL, MONEY_RESTART, C_DASH|C_LTC|C_BTC|C_
   C2P_ALIAS("network.testnet", BIN_BTC, "--testnet", FLAG)
   C2P_ALIAS("network.testnet", BIN_BCH, "--testnet", FLAG)
 
-C2P_PARAM("network.regtest", Network, BOOL, MONEY_RESTART, C_DASH|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "regtest network identity")
+C2P_PARAM("network.regtest", Network, BOOL, MONEY_RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "regtest network identity")
   C2P_ALIAS("network.regtest", BIN_DASH, "--regtest", FLAG)
+  C2P_ALIAS("network.regtest", BIN_LTC, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_BTC, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_DGB, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_BCH, "--regtest", FLAG)
@@ -682,6 +683,9 @@ C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "non
 
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)
+
+C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
+  C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
 
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)

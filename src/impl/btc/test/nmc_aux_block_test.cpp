@@ -71,7 +71,23 @@ nmc::coin::BlockHeaderType nmc_plain_header(const uint256& prev, int32_t version
     h.m_bits           = kEasyBits;
     h.m_nonce          = nonce;
     h.m_timestamp      = ts;
+    // Its own proof of work meets kEasyBits (the header chain checks it at
+    // every height): about two tries.
+    const uint256 target = chain::bits_to_target(kEasyBits);
+    for (uint32_t n = nonce; n < nonce + 1000u; ++n) {
+        h.m_nonce = n;
+        if (!(nmc::coin::pow_hash(h) > target)) break;
+    }
     return h;
+}
+
+// NMC mainnet params with the pow limit at kEasyBits, so the rig's headers
+// can be mined in the test.
+nmc::coin::NMCChainParams easy_nmc_mainnet()
+{
+    auto p = nmc::coin::NMCChainParams::mainnet();
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    return p;
 }
 
 // The 32-byte root after the merged-mining magic, as Namecoin reads it
@@ -94,7 +110,7 @@ bool committed_root(const std::vector<unsigned char>& script, uint256& root, uin
 // The NMC side: a synced two-header chain on easy bits, its embedded backend
 // (relay captured), and a manager paying one P2PKH script.
 struct NmcRig {
-    nmc::coin::NMCChainParams params = nmc::coin::NMCChainParams::mainnet();
+    nmc::coin::NMCChainParams params = easy_nmc_mainnet();
     nmc::coin::HeaderChain    chain{params};
     nmc::coin::Mempool        pool;
     boost::asio::io_context   ioc;
@@ -216,10 +232,11 @@ bool find_block(NmcRig& nmc, BtcRig& btc, Found& out)
 } // namespace
 
 // The template's version is namecoin-core's (SetBaseVersion(4, nChainId)),
-// whatever the tip's.
+// whatever the tip's. (The rig's tip is a plain header, so its version has
+// no AuxPoW flag.)
 TEST(NmcAuxBlock, TemplateVersionIsBaseFourChainOne)
 {
-    for (int32_t tip_version : {0x00010104, 0x20000000, 1}) {
+    for (int32_t tip_version : {0x00010004, 0x20000000, 1}) {
         SCOPED_TRACE(tip_version);
         NmcRig rig(tip_version);
         const auto work = rig.mm.get_current_work();

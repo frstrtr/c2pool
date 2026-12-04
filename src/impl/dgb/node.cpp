@@ -14,6 +14,7 @@
 #include <impl/dgb/expected_time_to_block.hpp>
 #include <impl/dgb/coin/binomial_conf_interval.hpp>
 #include <impl/dgb/coin/share_tx_relay_refs.hpp>  // SSOT: per-share new-tx-ref probe (#905)
+#include <impl/dgb/stored_share_filter.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -380,10 +381,17 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             }
         }
 
-        // Advertise ourselves to the peer (matching Python p2pool sendAdvertisement)
+        // Advertise ourselves to the peer. Canonical frstrtr/p2pool-dgb-scrypt
+        // (22761e7) p2p.py:112-115 sendAdvertisement: `if
+        // self.node.serverfactory.listen_port is not None`. A node whose
+        // listen() bind failed (main_dgb.cpp logs and carries on, then starts
+        // dialing out) has a closed acceptor, and the bare
+        // core::Server::listen_port() throws bad_descriptor out of this
+        // handler, dropping every peer (#925). No listener means nothing to
+        // advertise: skip the addrme.
+        if (auto our_listen_port = core::Server::listen_port_or_none())
         {
-            auto port = core::Server::listen_port();
-            auto addrme_msg = dgb::message_addrme::make_raw(port);
+            auto addrme_msg = dgb::message_addrme::make_raw(*our_listen_port);
             peer->write(std::move(addrme_msg));
         }
 
@@ -813,6 +821,7 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     }
 
     // Send remember_tx for txs the peer needs
+    std::int64_t remembered_batch_size = 0;
     if (!needed_txs.empty())
     {
         std::vector<uint256> known_hashes;   // hashes in peer's remote set
@@ -844,6 +853,26 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
             LOG_WARNING << "[send_shares] " << missing << " referenced tx(s) not in "
                            "m_known_txs after the completeness gate — peer may drop "
                            "these shares (share/tx hash accounting mismatch?)";
+
+        // Send-side cap, p2pool-dgb-scrypt p2p.py:382-387 (sendShares): the
+        // batch charges the peer remembered_tx_size per tx, and a batch that
+        // takes the peer's remembered total past MAX_REMEMBERED_TXS_SIZE is not
+        // sent, nor are its shares.
+        for (const auto& th : known_hashes)
+            if (auto it = m_known_txs.find(th); it != m_known_txs.end())
+                remembered_batch_size += dgb::remembered_tx_size(it->second);
+        for (const auto& tx : full_txs)
+            remembered_batch_size += dgb::remembered_tx_size(tx);
+        if (!peer->reserve_remote_remembered(remembered_batch_size))
+        {
+            static int cap_log = 0;
+            if (cap_log++ % 20 == 0)
+                LOG_WARNING << "[send_shares] remember_tx batch of " << remembered_batch_size
+                            << " bytes exceeds the peer's remembered_txs cap ("
+                            << dgb::Peer::MAX_REMEMBERED_TXS_SIZE << "); not sending "
+                            << shares.size() << " share(s) to " << peer->addr().to_string();
+            return {};
+        }
 
         if (!known_hashes.empty() || !full_txs.empty())
         {
@@ -877,6 +906,7 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
         std::vector<uint256> forget_vec(needed_txs.begin(), needed_txs.end());
         auto ftx_msg = message_forget_tx::make_raw(forget_vec);
         peer->write(std::move(ftx_msg));
+        peer->release_remote_remembered(remembered_batch_size);   // p2pool-dgb-scrypt p2p.py:396
     }
 
     LOG_INFO << "[Pool] Sent " << shares.size() << " shares (+" << needed_txs.size()
@@ -1370,7 +1400,8 @@ void NodeImpl::load_persisted_shares()
 
     const size_t to_load = total_in_db - skip;
     LOG_INFO << "[Pool] Loading shares from LevelDB: " << to_load << " shares to process...";
-    int loaded = 0, skipped_contains = 0, skipped_load = 0, skipped_small = 0, skipped_v36 = 0;
+    int loaded = 0, skipped_contains = 0, skipped_load = 0, skipped_small = 0;
+    dgb::StoredShareFilter version_filter;   // stored_share_filter.hpp
     std::vector<uint256> verified_hashes; // shares to pre-populate into verified
     for (size_t i = skip; i < total_in_db; ++i)
     {
@@ -1391,13 +1422,10 @@ void NodeImpl::load_persisted_shares()
             // First 8 bytes = version (uint64_t LE), rest = packed share
             uint64_t ver;
             std::memcpy(&ver, data.data(), 8);
-            // While DGB shares are held at V35, a stored V36 share (from a
-            // --v36-ratchet run) is not loaded: the python V35 network cannot
-            // load it, and share_init_verify refuses it from peers too.
-            if (ver >= 36 && !dgb::v36_shares_accepted()) {
-                ++skipped_v36;
+            // A stored share of a version this node does not accept is not
+            // loaded, nor are its descendants (stored_share_filter.hpp).
+            if (version_filter.version_refused(static_cast<int64_t>(ver), hash))
                 continue;
-            }
 
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
@@ -1406,6 +1434,10 @@ void NodeImpl::load_persisted_shares()
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
+            uint256 stored_prev;
+            share.ACTION({ stored_prev = obj->m_prev_hash; });
+            if (version_filter.parent_refused(stored_prev, hash))
+                continue;
             if (!m_chain->contains(share.hash()))
             {
                 m_tracker.add(share);
@@ -1484,7 +1516,7 @@ void NodeImpl::load_persisted_shares()
     LOG_INFO << "[Pool] Loaded " << loaded << " shares from LevelDB storage"
              << " (DB total: " << total_in_db << ", limit: " << keep_per_head
              << ", skipped: load=" << skipped_load << " small=" << skipped_small
-             << " dup=" << skipped_contains << " v36-held=" << skipped_v36 << ")";
+             << " dup=" << skipped_contains << " version=" << version_filter.skipped << ")";
 
     // Prune old shares from LevelDB that we skipped
     if (skip > 0)

@@ -836,29 +836,61 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
             return {};
     }
 
-    // Collect transactions that the peer doesn't know about
-    std::set<uint256> needed_txs;
+    // Each share's new-tx hashes. Route through the accessor instead of probing
+    // obj->m_new_transaction_hashes directly (as this used to). That flat probe
+    // is FALSE for every BCH variant -- v17/v33 nest the list inside m_tx_info,
+    // v34+ carry no list -- so this whole forwarding block was unreachable and
+    // BCH forwarded no tx bytes (#905). new_tx_hashes() returns the nested list
+    // for v17/v33 and nullptr for v34+ (nothing to forward), never a silent skip.
+    std::vector<std::vector<uint256>> per_share_refs;
+    per_share_refs.reserve(shares.size());
     for (auto& share : shares)
     {
+        std::vector<uint256> refs;
         share.invoke([&](auto* obj) {
-            // Route through the accessor instead of probing
-            // obj->m_new_transaction_hashes directly (as this used to). That flat
-            // probe is FALSE for every BCH variant -- v17/v33 nest the list inside
-            // m_tx_info, v34+ carry no list -- so this whole forwarding block was
-            // unreachable and BCH forwarded no tx bytes (#905). new_tx_hashes()
-            // returns the nested list for v17/v33 and nullptr for v34+ (nothing to
-            // forward), never a silent skip.
-            const auto* new_txs = bch::new_tx_hashes(obj);
-            if (!new_txs)
-                return;
-            for (const auto& th : *new_txs)
-            {
-                if (!peer->m_remote_txs.count(th) &&
-                    !peer->m_remembered_txs.count(th))
-                    needed_txs.insert(th);
-            }
+            if (const auto* new_txs = bch::new_tx_hashes(obj))
+                refs.assign(new_txs->begin(), new_txs->end());
         });
+        per_share_refs.push_back(std::move(refs));
     }
+
+    // Per-peer remembered-tx cap, send side: the remember_tx below stays under
+    // the receiver's MAX_REMEMBERED_TXS_SIZE (100 + packed size per tx). Shares
+    // past the longest prefix that fits stay unsent this round.
+    {
+        const std::size_t fits = bch::remember_cap_prefix(
+            per_share_refs, bch::Peer::MAX_REMEMBERED_TXS_SIZE,
+            [&](const uint256& th) {
+                return !peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th);
+            },
+            [&](const uint256& th) -> std::int64_t {
+                auto it = m_known_txs.find(th);
+                if (it == m_known_txs.end())
+                    return 0;
+                return bch::Peer::remembered_tx_charge(static_cast<std::int64_t>(
+                    pack(it->second).size()));
+            });
+        if (fits < shares.size())
+        {
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << ": their txs would reach the peer's remembered-tx cap ("
+                        << bch::Peer::MAX_REMEMBERED_TXS_SIZE << " bytes)";
+            shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());
+            per_share_refs.erase(per_share_refs.begin() + static_cast<std::ptrdiff_t>(fits),
+                                 per_share_refs.end());
+            if (shares.empty())
+                return {};
+        }
+    }
+
+    // Collect transactions that the peer doesn't know about
+    std::set<uint256> needed_txs;
+    for (const auto& refs : per_share_refs)
+        for (const auto& th : refs)
+            if (!peer->m_remote_txs.count(th) &&
+                !peer->m_remembered_txs.count(th))
+                needed_txs.insert(th);
 
     // Send remember_tx for txs the peer needs
     if (!needed_txs.empty())
