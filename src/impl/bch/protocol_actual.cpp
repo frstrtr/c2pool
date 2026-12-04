@@ -299,7 +299,19 @@ void Actual::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            // p2pool parity: charge the packed size and drop the peer over cap.
+            peer->remember_tx(tx_hash, it->second,
+                              static_cast<std::int64_t>(pack(it->second).size()));
+            if (peer->remembered_txs_over_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " exceeded remembered_txs cap ("
+                            << peer->m_remembered_txs_size << " > "
+                            << bch::Peer::MAX_REMEMBERED_TXS_SIZE
+                            << " bytes) — disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -321,7 +333,17 @@ void Actual::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        peer->remember_tx(tx_hash, full_tx, static_cast<std::int64_t>(packed.size()));
+        if (peer->remembered_txs_over_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " exceeded remembered_txs cap ("
+                        << peer->m_remembered_txs_size << " > "
+                        << bch::Peer::MAX_REMEMBERED_TXS_SIZE
+                        << " bytes) — disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
         if (!m_known_txs.contains(tx_hash))
         {
@@ -335,7 +357,7 @@ void Actual::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->forget_tx(tx_hash);
     }
 }
 
