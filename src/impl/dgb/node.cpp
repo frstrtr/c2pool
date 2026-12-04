@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <random>
+#include <utility>
 
 // Static members for DensePPLNSWindow precomputed decay table
 std::vector<uint64_t> dgb::DensePPLNSWindow::s_decay_table;
@@ -170,7 +171,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
@@ -384,6 +389,14 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { m_pending_outbound.insert(a); core::Client::connect(a); }))
+            return std::nullopt;
+
         // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
         // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
         // the rule keeps the link dialed by the lower nonce (the new one when both
@@ -392,6 +405,9 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                                            m_nonce, msg->m_nonce, msg->m_services,
                                            [this](const NetService& a) { close_connection(a); }))
             return std::nullopt;
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;

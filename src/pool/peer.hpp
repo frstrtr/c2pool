@@ -30,6 +30,11 @@ public:
     // (pool/peer_link_rule.hpp on_addrme).
     bool m_advertised = false;
 
+    // Our version is sent once the link is kept (pool/peer_link_rule.hpp).
+    // Nothing goes out before it: p2pool bans an IP whose first message is not
+    // a version.
+    bool m_version_waits = false;
+
     // template <typename... Args>
     // Peer(std::shared_ptr<Socket> socket, Args... args) : m_socket(socket), Data(args...) {}
 
@@ -55,9 +60,12 @@ public:
     /// per-coin protocol files.
     ///
     /// Observe-only: the counter is a relaxed fetch_add and the message is
-    /// forwarded byte-unchanged.
+    /// forwarded byte-unchanged. A message for a link whose version waits is
+    /// dropped (m_version_waits).
     void write(std::unique_ptr<RawMessage> rmsg)
     {
+        if (m_version_waits)
+            return;
         if (rmsg)
         {
             auto& stats = core::obs::p2p_stats();

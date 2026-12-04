@@ -181,6 +181,19 @@ public:
         this->m_whitelist_ips.insert(a.address());
         this->m_whitelist_hosts.insert(a);
     }
+    uint16_t bound_port() const { return this->core::Server::listen_port(); }
+    void dial(const NetService& a)
+    {
+        expect_dial(a);
+        this->core::Client::connect(a);
+    }
+    // The node `nonce` at `ip` has dropped its end of the link it lost. Nothing
+    // changes for a node that lost none.
+    void end_dropped(uint64_t nonce, const std::string& ip = "127.0.0.2")
+    {
+        if (this->m_link_records.dial_instead(nonce, ip))
+            this->m_link_records.inbound_ended(nonce, ip, 0, [](uint64_t) { return false; });
+    }
     bool is_pending(const NetService& a) const { return this->m_pending_outbound.contains(a); }
     bool is_outbound(const NetService& a) const { return this->m_outbound_addrs.contains(a); }
 
@@ -234,6 +247,60 @@ public:
         static_cast<typename T::Proto&>(*this).handle(T::Addrme::make(raw->m_data), p);
     }
 };
+
+// A node on a running io_context that listens on 127.0.0.1, with its own data dir.
+template <typename T>
+class LiveNode
+{
+public:
+    LiveNode(boost::asio::io_context& ioc, uint64_t nonce)
+    {
+        m_prev = core::filesystem::data_dir_override();
+        static int seq = 0;
+        m_dir = std::filesystem::temp_directory_path()
+              / (std::string("c2pool-livelink-") + T::name() + "-" + std::to_string(::getpid())
+                 + "-" + std::to_string(seq++));
+        std::filesystem::remove_all(m_dir);
+        std::filesystem::create_directories(m_dir);
+        core::filesystem::set_data_dir(m_dir);
+        m_config = T::make_config();
+        m_config->pool()->m_prefix = test_prefix();
+        m_node = std::make_unique<Probe<T>>(&ioc, m_config.get());
+        m_node->set_nonce(nonce);
+        if (!m_node->listen_on("127.0.0.1", 0))
+            throw std::runtime_error("the live node could not listen on 127.0.0.1");
+    }
+    ~LiveNode()
+    {
+        m_node.reset();
+        core::filesystem::set_data_dir(m_prev);
+        std::error_code ec;
+        std::filesystem::remove_all(m_dir, ec);
+    }
+    LiveNode(const LiveNode&) = delete;
+    LiveNode& operator=(const LiveNode&) = delete;
+
+    Probe<T>* operator->() const { return m_node.get(); }
+    NetService at() const { return NetService{std::string("127.0.0.1"), m_node->bound_port()}; }
+
+private:
+    std::filesystem::path m_prev;
+    std::filesystem::path m_dir;
+    std::unique_ptr<typename T::Config> m_config;
+    std::unique_ptr<Probe<T>> m_node;
+};
+
+// Runs `ioc` in slices until `done()` holds or 10 s pass.
+template <typename Done>
+bool pump(boost::asio::io_context& ioc, Done&& done)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < end) {
+        ioc.restart();
+        ioc.run_for(std::chrono::milliseconds(20));
+    }
+    return done();
+}
 
 template <typename T>
 class Rig
@@ -794,6 +861,191 @@ Report run()
         r.check(!rig.node().backed_off_at(white, after), at("operator peer: a whitelisted address backs off 120 s at most"));
         r.check(!rig.node().backed_off_at(admin, after), at("operator peer: an admin-dialed address backs off 120 s at most"));
         r.check(rig.node().backed_off_at(plain, after), at("operator peer: another address climbs past 120 s"));
+    }
+
+    // Groups 24-31: the links a node dials to us end unacknowledged.
+    const std::string timed_out = ::pool::link::TIMED_OUT_TEXT;
+    const auto version_sent = [](Rig<T>& rig) { return sent_version_services(rig.last_pair().drain()).has_value(); };
+    // Our dial reached `nonce`, and then a link it dialed ended unacknowledged.
+    // Returns the address our dial reached.
+    const auto reached_then_lost = [&](Rig<T>& rig, uint64_t nonce, uint64_t services) {
+        const NetService target = rig.link(nonce, services, /*outbound=*/true).first->addr();
+        rig.node().close_connection(target);
+        rig.node().error(timed_out, rig.link(nonce, services, /*outbound=*/false).first->addr());
+        return target;
+    };
+
+    // 24. The next link it dials is closed before anything is sent on it, and we
+    //     dial the node. p2pool keeps its end of the lost link and would refuse
+    //     our dial, so we wait for that first. If our dial fails, the link it
+    //     dials after that stays: one take-over per 30 minutes.
+    for (const uint64_t services : {kPython, kLegacy, kRule}) {
+        const std::string tag = " (services " + std::to_string(services) + ")";
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService target = reached_then_lost(rig, kHigh, services);
+        if (services == kPython) {
+            r.check(!rig.link(kHigh, services, /*outbound=*/false).second && !rig.node().is_pending(target),
+                    at("lost links: p2pool still holds its end, so it is not dialed yet" + tag));
+            rig.node().end_dropped(kHigh);
+        }
+        auto next = rig.open(/*outbound=*/false);
+        next->write(T::Addrme::make_raw(kAdvertisedPort));   // a relay to any connection
+        const bool refused = !rig.version(next, kHigh, services);
+        r.check(refused && rig.node().is_pending(target) && !rig.node().link_of(kHigh),
+                at("lost links: the next one is closed and we dial the node" + tag));
+        r.check(rig.last_pair().drain().empty(), at("lost links: nothing was sent on the closed one" + tag));
+        r.check(!rig.link(kHigh, services, /*outbound=*/false).second,
+                at("lost links: closed as well while our dial is on its way" + tag));
+        rig.node().connect_failed(target);
+        auto [after, kept] = rig.link(kHigh, services, /*outbound=*/false);
+        r.check(kept && rig.node().link_of(kHigh) == std::optional<NetService>{after->addr()}
+                    && !rig.node().is_pending(target),
+                at("lost links: our dial failed, so the node keeps its link" + tag));
+        r.check(version_sent(rig), at("lost links: a kept link gets our version first" + tag));
+    }
+
+    // 25. While our own link lives, the node's dials do not replace it, whoever
+    //     has the lower nonce. Once ours ends unacknowledged too, the node's
+    //     links are taken as any other.
+    for (const uint64_t services : {kPython, kLegacy, kRule})
+        for (const auto& [ours, theirs] : {std::pair{kLow, kHigh}, std::pair{kHigh, kLow}}) {
+            const std::string tag = " (services " + std::to_string(services)
+                                  + (ours < theirs ? ", our nonce lower)" : ", our nonce higher)");
+            Rig<T> rig;
+            rig.node().set_nonce(ours);
+            reached_then_lost(rig, theirs, services);
+            auto [mine, mine_ok] = rig.link(theirs, services, /*outbound=*/true);
+            auto in = rig.open(/*outbound=*/false);
+            const bool refused = !rig.version(in, theirs, services);
+            r.check(mine_ok && refused && rig.node().link_of(theirs) == std::optional<NetService>{mine->addr()},
+                    at("lost links: our own link stays against the node's dial" + tag));
+            r.check(rig.last_pair().drain().empty(), at("lost links: nothing was sent on that dial" + tag));
+            rig.node().error(timed_out, mine->addr());
+            auto open_now = rig.open(/*outbound=*/false);
+            r.check(version_sent(rig) && rig.version(open_now, theirs, services),
+                    at("lost links: ours ended too, the node's link is taken" + tag));
+        }
+
+    // 26. A node our dial never reached keeps its link.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        rig.node().error(timed_out, rig.link(kHigh, kPython, /*outbound=*/false).first->addr());
+        auto next = rig.open(/*outbound=*/false);
+        r.check(version_sent(rig) && rig.version(next, kHigh, kPython),
+                at("lost links: a node we never reached keeps its link"));
+    }
+
+    // 27. So does a node that moved to another IP.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        reached_then_lost(rig, kHigh, kRule);
+        rig.set_host("127.0.0.3");
+        auto next = rig.open(/*outbound=*/false);
+        r.check(version_sent(rig) && rig.version(next, kHigh, kRule),
+                at("lost links: a node at another IP keeps its link"));
+    }
+
+    // 28. A dial of ours that was refused as a duplicate reached the node.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        auto [in, in_ok] = rig.link(kHigh, kPython, /*outbound=*/false);
+        auto [out, out_ok] = rig.link(kHigh, kPython, /*outbound=*/true);
+        rig.node().error(timed_out, in->addr());
+        rig.node().end_dropped(kHigh);
+        r.check(in_ok && !out_ok && !rig.link(kHigh, kPython, /*outbound=*/false).second
+                    && rig.node().is_pending(out->addr()),
+                at("lost links: a refused dial of ours counts as reached"));
+    }
+
+    // 29. A restarted node (new nonce, its addrme names the address we reached)
+    //     is dialed too; another node behind the same IP, which advertises that
+    //     address while the first one is linked, is not.
+    for (const bool first_linked : {false, true}) {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        auto [out, out_ok] = rig.link(kHigh, kRule, /*outbound=*/true);
+        const NetService target = out->addr();
+        if (!first_linked)
+            rig.node().close_connection(target);
+        const uint64_t other = kHigh + 1;
+        auto [in, in_ok] = rig.link(other, kRule, /*outbound=*/false);
+        rig.node().addrme(in, target.port());
+        rig.node().error(timed_out, in->addr());
+        const bool kept = rig.link(other, kRule, /*outbound=*/false).second;
+        r.check(out_ok && in_ok && kept == first_linked && rig.node().is_pending(target) == !first_linked,
+                at(std::string("lost links: ") + (first_linked ? "another node at the IP keeps its link" : "a restarted node is dialed")));
+    }
+
+    // 30. Two nodes over TCP. After a link B dialed was lost at A, B's next dial
+    //     ends in one link that A dialed, and so does another dial by B. Both
+    //     ends agree, whoever has the lower nonce.
+    for (const auto& [na, nb] : {std::pair{kLow, kHigh}, std::pair{kHigh, kLow}}) {
+        const std::string tag = na < nb ? " (A lower)" : " (B lower)";
+        boost::asio::io_context ioc;
+        LiveNode<T> a(ioc, na);
+        LiveNode<T> b(ioc, nb);
+        const NetService a_at = a.at(), b_at = b.at();
+        const auto linked = [&] { return a->link_of(nb).has_value() && b->link_of(na).has_value(); };
+        const auto apart = [&] { return !a->link_of(nb) && !b->link_of(na); };
+        a->dial(b_at);
+        r.check(pump(ioc, linked), at("two nodes: A's dial reaches B" + tag));
+        a->close_connection(b_at);
+        r.check(pump(ioc, apart), at("two nodes: that link ends" + tag));
+        b->dial(a_at);
+        r.check(pump(ioc, linked), at("two nodes: B's dial reaches A" + tag));
+        if (const auto lost = a->link_of(nb))
+            a->error(timed_out, *lost);
+        r.check(pump(ioc, apart), at("two nodes: B's link is lost" + tag));
+        for (const std::string round : {"its next dial", "one more dial"}) {
+            b->dial(a_at);
+            const bool settled = pump(ioc, [&] { return linked() && !b->is_pending(a_at) && !b->peer_at(a_at); });
+            r.check(settled && a->link_of(nb) == std::optional<NetService>{b_at},
+                    at("two nodes: B's " + round + " leaves the one link A dialed" + tag));
+        }
+    }
+
+    // 31. Both nodes lost a link the other dialed, and they dial each other at
+    //     the same moment: each may refuse the other's link once. The next dial
+    //     links them, with one link that both ends hold.
+    for (const auto& [na, nb] : {std::pair{kLow, kHigh}, std::pair{kHigh, kLow}}) {
+        const std::string tag = na < nb ? " (A lower)" : " (B lower)";
+        boost::asio::io_context ioc;
+        LiveNode<T> a(ioc, na);
+        LiveNode<T> b(ioc, nb);
+        const NetService a_at = a.at(), b_at = b.at();
+        const auto linked = [&] { return a->link_of(nb).has_value() && b->link_of(na).has_value(); };
+        const auto apart = [&] { return !a->link_of(nb) && !b->link_of(na); };
+        const auto idle = [&] {
+            return !a->is_pending(b_at) && !b->is_pending(a_at) && (linked() || (!a->peer_at(b_at) && !b->peer_at(a_at)));
+        };
+        a->dial(b_at);
+        bool ok = pump(ioc, linked);
+        a->close_connection(b_at);
+        ok = pump(ioc, apart) && ok;
+        b->dial(a_at);
+        ok = pump(ioc, linked) && ok;
+        if (const auto lost = a->link_of(nb))
+            a->error(timed_out, *lost);
+        ok = pump(ioc, apart) && ok;
+        a->dial(b_at);
+        ok = pump(ioc, linked) && ok;
+        if (const auto lost = b->link_of(na))
+            b->error(timed_out, *lost);
+        ok = pump(ioc, apart) && ok;
+        r.check(ok, at("two nodes: each lost a link the other dialed" + tag));
+        a->dial(b_at);
+        b->dial(a_at);
+        ok = pump(ioc, idle);
+        if (!linked())
+            b->dial(a_at);
+        ok = pump(ioc, [&] { return linked() && idle(); }) && ok;
+        // One link: dialed by A (A holds B's listen address) or by B, not both.
+        r.check(ok && (a->link_of(nb) == std::optional<NetService>{b_at}) != (b->link_of(na) == std::optional<NetService>{a_at}),
+                at("two nodes: dials at the same moment end in one link" + tag));
     }
 
     return r;

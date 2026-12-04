@@ -37,6 +37,7 @@ struct FakePeer
     std::optional<NetService> m_dial;                  // a HOST:PORT dial target
     uint64_t m_nonce = 0;
     bool m_advertised = false;
+    bool m_version_waits = false;
     const NetService& addr() const { return m_addr; }
     NetService dialed() const { return m_dial.value_or(m_addr); }
 };
@@ -554,4 +555,197 @@ TEST(PoolPeerLinkRule, ASelfNameOnLocalhostIsNotBanned)
     p->m_dial = name;
     ban_self_name(node, p);
     EXPECT_TRUE(node.banned.size() == 1 && node.banned.front() == name);
+}
+
+// ---- A node whose links to us end unacknowledged ----
+
+namespace {
+const auto kNobody = [](uint64_t) { return false; };
+}
+
+TEST(PoolPeerLinkRule, OnlyAKernelTimeoutCountsAsUnacknowledged)
+{
+    for (const std::string err : {"Connection timed out", "Socket::write error: Connection timed out"})
+        EXPECT_TRUE(ended_unacknowledged(err)) << err;
+    for (const std::string err : {"peer timeout!", "Connection reset by peer", "EOF, socket disconnected"})
+        EXPECT_FALSE(ended_unacknowledged(err)) << err;
+}
+
+TEST(PoolPeerLinkRule, TheLastUnacknowledgedEndDecidesWhoseDialIsUsed)
+{
+    const auto endpoint = at("92.0.0.1", 5024);
+    struct Case { bool outbound; std::string err; bool ours; };
+    for (const auto& c : {Case{false, "Connection timed out", true},
+                          Case{false, "Socket::write error: Connection timed out", true},
+                          Case{false, "peer timeout!", false},
+                          Case{false, "Connection reset by peer", false},
+                          Case{true, "Connection timed out", false}})
+        for (const uint64_t services : {0, 1, 3}) {
+            LinkRecords rec;
+            std::map<uint64_t, FakePtr> peers;
+            std::set<NetService> outbound;
+            rec.reached(endpoint, kHigh);
+            if (c.outbound)
+                rec.inbound_ended(kHigh, "92.0.0.1", 0, kNobody);   // an earlier one
+            const auto a = c.outbound ? endpoint : at("92.0.0.1", 60474);
+            peers[kHigh] = peer(a, true, services);
+            if (c.outbound)
+                outbound.insert(a);
+            on_link_error(rec, Conns{}, peers, outbound, a, c.err, 1000);
+            EXPECT_EQ(rec.dial_instead(kHigh, "92.0.0.1").has_value(), c.ours) << c.err;
+            EXPECT_EQ(rec.version_waits("92.0.0.1"), c.ours) << c.err;
+            // Only p2pool keeps its end of the lost link.
+            const bool python = c.ours && services == 0;
+            EXPECT_EQ(rec.end_held(endpoint, 1000 + LinkRecords::PYTHON_HOLD - 1), python) << c.err;
+            EXPECT_FALSE(rec.end_held(endpoint, 1000 + LinkRecords::PYTHON_HOLD));
+        }
+}
+
+TEST(PoolPeerLinkRule, OnlyANodeOurDialReachedAtItsIpIsDialedInstead)
+{
+    const auto endpoint = at("92.0.0.1", 5024);
+    LinkRecords rec;
+    rec.inbound_ended(kHigh, "92.0.0.1", 0, kNobody);
+    EXPECT_FALSE(rec.dial_instead(kHigh, "92.0.0.1")) << "never reached";
+    EXPECT_FALSE(rec.version_waits("92.0.0.1"));
+    rec.reached(endpoint, kHigh);
+    rec.inbound_ended(kHigh, "92.0.0.9", 0, kNobody);
+    EXPECT_FALSE(rec.dial_instead(kHigh, "92.0.0.9")) << "it moved to another IP";
+    rec.inbound_ended(kHigh, "92.0.0.1", 0, kNobody);
+    EXPECT_EQ(rec.dial_instead(kHigh, "92.0.0.1"), std::optional<NetService>{endpoint});
+    EXPECT_FALSE(rec.dial_instead(kHigh, "92.0.0.9"));
+
+    // After a restart the node has a new nonce: its addrme names the address.
+    // With the old nonce still linked, the address is another node's.
+    for (const bool old_live : {false, true}) {
+        LinkRecords r;
+        r.reached(endpoint, kHigh);
+        r.inbound_ended(kLow, "92.0.0.1", 0, kNobody);
+        EXPECT_FALSE(r.dial_instead(kLow, "92.0.0.1")) << "no addrme from it";
+        r.record(endpoint, kLow);
+        r.inbound_ended(kLow, "92.0.0.1", 0, [&](uint64_t n) { return old_live && n == kHigh; });
+        EXPECT_EQ(r.dial_instead(kLow, "92.0.0.1").has_value(), !old_live);
+    }
+}
+
+namespace {
+
+// A link node kHigh dialed to us, and the dials take_over starts.
+struct TakeOver
+{
+    NetService endpoint = at("92.0.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> busy;
+    FakePtr link = peer(at("92.0.0.1", 60474), true, 3);
+    bool banned = false;
+    int dials = 0;
+
+    explicit TakeOver(time_t held_until = 0)
+    {
+        rec.reached(endpoint, kHigh);
+        rec.inbound_ended(kHigh, "92.0.0.1", held_until, kNobody);
+        link->m_version_waits = true;
+    }
+    bool run(time_t now)
+    {
+        return take_over(rec, peers, link, kHigh, now, [&](const NetService& a) { return busy.contains(a); },
+                         [&](const NetService&) { return !banned; },
+                         [&](const NetService& a) { EXPECT_EQ(a, endpoint); busy.insert(a); ++dials; });
+    }
+};
+
+} // namespace
+
+TEST(PoolPeerLinkRule, ATakeOverIsOncePerIntervalAndWaitsForItsDial)
+{
+    TakeOver t;
+    EXPECT_TRUE(t.run(1000));
+    EXPECT_TRUE(t.run(1000 + LinkRecords::TAKE_OVER_WAIT - 1)) << "our dial is on its way";
+    EXPECT_FALSE(t.run(1000 + LinkRecords::TAKE_OVER_WAIT));
+    t.busy.clear();   // it failed
+    EXPECT_FALSE(t.run(1001)) << "the node keeps its link at once";
+    EXPECT_FALSE(t.run(1000 + LinkRecords::TAKE_OVER_INTERVAL - 1));
+    EXPECT_EQ(t.dials, 1);
+    EXPECT_TRUE(t.run(1000 + LinkRecords::TAKE_OVER_INTERVAL));
+    EXPECT_EQ(t.dials, 2);
+}
+
+TEST(PoolPeerLinkRule, ATakeOverUsesADialAlreadyInFlight)
+{
+    TakeOver t;
+    t.busy.insert(t.endpoint);
+    EXPECT_TRUE(t.run(1000));
+    EXPECT_EQ(t.dials, 0);
+    EXPECT_FALSE(t.run(1000 + LinkRecords::TAKE_OVER_WAIT)) << "it counts as the take-over";
+}
+
+TEST(PoolPeerLinkRule, NoTakeOverOfAKeptOrBannedLink)
+{
+    TakeOver read;
+    read.link->m_version_waits = false;
+    EXPECT_FALSE(read.run(1000)) << "the node has read our version";
+    TakeOver banned;
+    banned.banned = true;
+    EXPECT_FALSE(banned.run(1000));
+    TakeOver linked;   // refuse_duplicate decides: never both links closed
+    linked.peers[kHigh] = peer(at("92.0.0.1", 60480), true, 3);
+    EXPECT_FALSE(linked.run(1000));
+    EXPECT_EQ(read.dials + banned.dials + linked.dials, 0);
+}
+
+// p2pool keeps its end of a lost link for up to 100 s: until then it would
+// refuse our dial, so the node is neither linked nor dialed, and the take-over
+// comes after it.
+TEST(PoolPeerLinkRule, ATakeOverWaitsForTheNodesEndOfTheLostLink)
+{
+    TakeOver t(/*held_until=*/1110);
+    EXPECT_TRUE(t.run(1000));
+    EXPECT_TRUE(t.run(1109));
+    EXPECT_EQ(t.dials, 0);
+    EXPECT_TRUE(t.run(1110));
+    EXPECT_EQ(t.dials, 1);
+}
+
+TEST(PoolPeerLinkRule, ADialRefusedAsADuplicateReachedTheNode)
+{
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> outbound;
+    const auto dial = at("92.0.0.1", 5024);
+    peers[kHigh] = peer(at("92.0.0.1", 60474), true, 0);
+    outbound.insert(dial);
+    ASSERT_TRUE(refuse_duplicate(rec, peers, outbound, peer(dial, true, 0), kLow, kHigh, 0, [](const NetService&) {}));
+    rec.inbound_ended(kHigh, "92.0.0.1", 0, kNobody);
+    EXPECT_EQ(rec.dial_instead(kHigh, "92.0.0.1"), std::optional<NetService>{dial});
+}
+
+// The node dialed us and has not read our version, so it has no duplicate:
+// our own link to it stays, whatever the keep rule says for its kind.
+TEST(PoolPeerLinkRule, ALinkWhoseNodeHasNotReadOurVersionDoesNotReplaceOurs)
+{
+    for (const uint64_t services : {0, 1, 3})
+        for (const bool waits : {true, false}) {
+            LinkRecords rec;
+            std::map<uint64_t, FakePtr> peers;
+            std::set<NetService> outbound;
+            const auto ours = at("92.0.0.1", 5024);
+            peers[kLow] = peer(ours, true, services);
+            outbound.insert(ours);
+            auto in = peer(at("92.0.0.1", 60474), true, services);
+            in->m_version_waits = waits;
+            // Its nonce is lower: the keep rule would take its dial.
+            const bool refused = refuse_duplicate(rec, peers, outbound, in, kHigh, kLow, services, [](const NetService&) {});
+            EXPECT_EQ(refused, waits || services == 0) << services;
+        }
+}
+
+TEST(PoolPeerLinkRule, TheReachedMapIsCapped)
+{
+    LinkRecords rec;
+    for (uint32_t i = 0; i < LinkRecords::MAX_REACHED + 10; ++i)
+        rec.reached(at("92.0.0.1", static_cast<uint16_t>(1000 + i)), i);
+    EXPECT_EQ(rec.reached_count(), LinkRecords::MAX_REACHED);
+    rec.inbound_ended(0, "92.0.0.1", 0, kNobody);
+    EXPECT_FALSE(rec.dial_instead(0, "92.0.0.1")) << "the oldest went";
 }
