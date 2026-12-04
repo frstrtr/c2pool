@@ -52,6 +52,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         rpc_send_deadline_test.cpp
         seed_bootstrapper_test.cpp
         self_connection_ban_test.cpp
+        sharechain_outbound_redial_test.cpp
         serve_from_storage_test.cpp
         share_remove_owns_data_test.cpp
         share_test.cpp
