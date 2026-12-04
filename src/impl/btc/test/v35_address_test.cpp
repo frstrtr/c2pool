@@ -36,6 +36,7 @@
 #include <btclibs/util/strencodings.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -535,13 +536,22 @@ void fill(btc::PaddingBugfixShare* s, uint32_t i)
 std::vector<Out> outputs_of(const std::vector<unsigned char>& tx)
 {
     size_t p = 0;
-    auto le = [&](size_t n) {
-        if (p + n > tx.size())
+    // skip(n) advances past n bytes; le(n) reads a little-endian integer of
+    // at most 8 bytes.
+    auto skip = [&](uint64_t n) {
+        if (n > tx.size() - p)
             throw std::runtime_error("short coinbase");
+        p += static_cast<size_t>(n);
+    };
+    auto le = [&](size_t n) {
+        assert(n <= 8);
+        if (n > 8)
+            throw std::logic_error("le() reads at most 8 bytes");
+        const size_t at = p;
+        skip(n);
         uint64_t v = 0;
         for (size_t i = 0; i < n; ++i)
-            v |= static_cast<uint64_t>(tx[p + i]) << (8 * i);
-        p += n;
+            v |= static_cast<uint64_t>(tx[at + i]) << (8 * i);
         return v;
     };
     auto varint = [&]() -> uint64_t {
@@ -549,24 +559,23 @@ std::vector<Out> outputs_of(const std::vector<unsigned char>& tx)
         if (b < 0xfd) return b;
         return le(b == 0xfd ? 2 : b == 0xfe ? 4 : 8);
     };
-    le(4);
+    skip(4);
     const uint64_t n_in = varint();
     for (uint64_t i = 0; i < n_in; ++i) {
-        le(36);
-        p += varint();
-        le(4);
+        skip(36);
+        skip(varint());
+        skip(4);
     }
     std::vector<Out> outs;
     const uint64_t n_out = varint();
     for (uint64_t i = 0; i < n_out; ++i) {
         const uint64_t value = le(8);
         const uint64_t len = varint();
-        if (p + len > tx.size())
-            throw std::runtime_error("short coinbase");
-        outs.emplace_back(Script(tx.begin() + p, tx.begin() + p + len), value);
-        p += len;
+        const size_t at = p;
+        skip(len);
+        outs.emplace_back(Script(tx.begin() + at, tx.begin() + p), value);
     }
-    le(4);
+    skip(4);
     EXPECT_EQ(p, tx.size());
     return outs;
 }
