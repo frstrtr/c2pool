@@ -905,6 +905,36 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
+    // Per-peer remembered-tx cap, send side: the remember_tx below stays under
+    // the receiver's MAX_REMEMBERED_TXS_SIZE (100 + packed size per tx). Shares
+    // past the longest prefix that fits stay unsent this round.
+    {
+        const std::size_t fits = bip110::pool::remember_cap_prefix(
+            per_share_refs, bip110::pool::Peer::MAX_REMEMBERED_TXS_SIZE,
+            [&](const uint256& th) {
+                return !peer->m_remote_txs.count(th) && !peer->m_remembered_txs.count(th);
+            },
+            [&](const uint256& th) -> std::int64_t {
+                auto it = m_known_txs.find(th);
+                if (it == m_known_txs.end())
+                    return 0;
+                return bip110::pool::Peer::remembered_tx_charge(static_cast<std::int64_t>(
+                    pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            });
+        if (fits < shares.size())
+        {
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << ": their txs would reach the peer's remembered-tx cap ("
+                        << bip110::pool::Peer::MAX_REMEMBERED_TXS_SIZE << " bytes)";
+            shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(fits), shares.end());
+            per_share_refs.erase(per_share_refs.begin() + static_cast<std::ptrdiff_t>(fits),
+                                 per_share_refs.end());
+            if (shares.empty())
+                return {};
+        }
+    }
+
     // Collect transactions the peer doesn't know about, over the surviving
     // (backable) shares only.
     std::set<uint256> needed_txs;

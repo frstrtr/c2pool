@@ -260,6 +260,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # nor aborts the others; the chain merkle tree height is capped. Same
     # folding rule.
     #
+    # merged_coinbase_verification_test.cpp: a share's merged coinbase is
+    # rebuilt from the merged PPLNS weights at its previous share: the split
+    # equals the p2pool oracle's on ported vectors, on-chain COMBINED-donation
+    # coinbases re-serialize to their txids, the minted coinbase is the SINGLE
+    # form the check rebuilds, other coinbases do not pass, the unmarked
+    # commitment shape, the header chain id, the merged_payout_hash claim and
+    # the log-only mode. Reads share_check.hpp and main_ltc.cpp through
+    # C2POOL_IMPL_DIR. Same folding rule.
+    #
     # merged_donation_kat_test.cpp: the aux coinbase's donation output pays the
     # single P2PKH key (c2pool/merged/merged_donation.hpp), the LTC providers
     # give the split that script, an old combined P2SH entry is folded into the
@@ -595,6 +604,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_relay_quorum_test.cpp
         relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
+        merged_coinbase_verification_test.cpp
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
@@ -624,6 +634,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         self_connection_ban_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
+        share_address_all_upper_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp

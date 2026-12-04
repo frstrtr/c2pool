@@ -5504,6 +5504,9 @@ int main(int argc, char* argv[]) {
                 }
                 ltc::PoolConfig::v3601_activation_time_override = static_cast<uint32_t>(*v3601_activation_time);
             }
+            if (ltc::merged_coinbase_check_mode() == ltc::MergedCoinbaseCheckMode::LOG_ONLY)
+                LOG_WARNING << "[Sharechain] merged coinbase rules: LOG-ONLY (C2POOL_MERGED_COINBASE_CHECK=log): "
+                               "a share that does not pass is logged and accepted";
             if (ltc::PoolConfig::v3601_activation_time() == 0xFFFFFFFFu)
                 LOG_INFO << "[Sharechain] share version 3601 flag day: not scheduled";
             else
