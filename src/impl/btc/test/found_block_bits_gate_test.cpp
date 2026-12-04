@@ -347,11 +347,12 @@ TEST(BtcFoundBlock, ChainScanRelaysOnlyAtTheNetworksBits)
 
 namespace {
 
-constexpr uint32_t kInterval = 2016;
+constexpr uint32_t kInterval = 32;                       // retarget period, blocks
+constexpr uint32_t kSpacing  = 8;                        // target spacing, seconds
 constexpr uint32_t kK        = 400;                      // retarget period index
 constexpr uint32_t kSeedH    = kInterval * kK - 10;      // checkpoint height
 constexpr uint32_t kT0       = 1700000000;
-constexpr uint32_t kChainBits = 0x200fffff;
+constexpr uint32_t kChainBits = 0x1f7fffff;
 
 btc::coin::BlockHeaderType make_header(const uint256& prev, uint32_t time, uint32_t bits,
                                        uint32_t nonce = 0)
@@ -366,11 +367,14 @@ btc::coin::BlockHeaderType make_header(const uint256& prev, uint32_t time, uint3
     return hdr;
 }
 
-// Mainnet rules with an easy pow limit, so a test can solve its headers.
+// Mainnet rules with an easy pow limit and a short retarget period, so a test
+// can solve its headers.
 btc::coin::BTCChainParams easy_mainnet()
 {
     auto p = btc::coin::BTCChainParams::mainnet();
     p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.target_spacing = kSpacing;
+    p.target_timespan = kInterval * kSpacing;
     return p;
 }
 
@@ -385,7 +389,7 @@ btc::coin::BlockHeaderType solved_header(const uint256& prev, uint32_t time, uin
 
 // A mainnet header chain from a checkpoint seed at kSeedH through one full
 // retarget period: heights kSeedH+1 .. kInterval*(kK+1) - 1 at kChainBits,
-// 600 s apart, plus the retarget-boundary block at kInterval*(kK+1) carrying
+// kSpacing apart, plus the retarget-boundary block at kInterval*(kK+1) carrying
 // the bits expected_bits_after names for its parent (accepted by
 // validate_difficulty; the same header with other bits is refused). `ids[i]` is
 // the hash at height kSeedH + i.
@@ -408,7 +412,7 @@ struct MainnetChain {
         uint32_t t = kT0;
         const uint32_t boundary = kInterval * (kK + 1);
         for (uint32_t h = kSeedH + 1; h <= last_height; ++h) {
-            t += 600;
+            t += kSpacing;
             uint32_t bits = chain_bits;
             if (h == boundary) {
                 const auto want = chain.expected_bits_after(ids.back(), t);
@@ -446,14 +450,14 @@ TEST(BtcFoundBlock, HeaderChainAnswersOnlyForAKnownRecentParent)
     const uint32_t tip = boundary + 3;
     ASSERT_EQ(m.chain.height(), tip);
 
-    // The retarget boundary: a period of 2015 * 600 s (Core measures 2015
+    // The retarget boundary: a period of 31 * kSpacing (Core measures 31
     // intervals) tightens slightly -- other bits than the period's.
     EXPECT_NE(m.boundary_bits, kChainBits);
     EXPECT_EQ(m.boundary_bits, btc::coin::calculate_next_work_required(
-        kChainBits, kT0 + 600 * (boundary - 1 - kSeedH), kT0 + 600 * (kInterval * kK - kSeedH),
+        kChainBits, kT0 + kSpacing * (boundary - 1 - kSeedH), kT0 + kSpacing * (kInterval * kK - kSeedH),
         easy_mainnet()));
     // A non-boundary height carries its parent's bits.
-    const int64_t next = kT0 + 600 * (tip - kSeedH + 1);
+    const int64_t next = kT0 + kSpacing * (tip - kSeedH + 1);
     EXPECT_EQ(m.chain.expected_bits_after(m.at(tip), next), std::optional<uint32_t>(m.boundary_bits));
     // Depth: the tip is depth 0; tip-6 answers, tip-7 does not (with 6).
     EXPECT_TRUE(m.chain.expected_bits_after(m.at(tip - 6), next, 6).has_value());
@@ -479,7 +483,7 @@ TEST(BtcFoundBlock, HeaderChainAnswersForARecentSideBranchParent)
     ASSERT_TRUE(m.rule_agrees);
     const uint32_t boundary = kInterval * (kK + 1);
     const uint32_t tip = boundary + 3;
-    auto time_at = [](uint32_t h) { return kT0 + 600 * (h - kSeedH); };
+    auto time_at = [](uint32_t h) { return kT0 + kSpacing * (h - kSeedH); };
 
     // `m.fork` is the sibling at tip - 6: its branch leaves the best chain at
     // tip - 7.
@@ -519,9 +523,9 @@ TEST(BtcFoundBlock, HeaderChainHasNoAnswerForAParentAboveTheTip)
     const uint32_t tip = boundary + 3;
     const uint256 best = m.chain.tip()->block_hash;
     uint256 side = m.at(kSeedH);
-    uint32_t bits = 0x207fffff;
+    uint32_t bits = 0x2000ffff;
     for (uint32_t h = kSeedH + 1; h <= tip + 1; ++h) {
-        const uint32_t time = kT0 + 600 * (h - kSeedH) + 3;
+        const uint32_t time = kT0 + kSpacing * (h - kSeedH) + 3;
         if (h == boundary) {
             const auto want = m.chain.expected_bits_after(side, time);
             ASSERT_TRUE(want.has_value());
@@ -535,7 +539,7 @@ TEST(BtcFoundBlock, HeaderChainHasNoAnswerForAParentAboveTheTip)
         }
     }
     ASSERT_EQ(m.chain.tip()->block_hash, best);
-    const int64_t next = kT0 + 600 * (tip + 2 - kSeedH);
+    const int64_t next = kT0 + kSpacing * (tip + 2 - kSeedH);
     EXPECT_FALSE(m.chain.expected_bits_after(side, next).has_value());
     EXPECT_FALSE(m.chain.median_time_past_of(side).has_value());
 }
@@ -545,7 +549,7 @@ TEST(BtcFoundBlock, TheOracleIsTheHeaderChainsBoundedAnswer)
     MainnetChain m;
     ASSERT_TRUE(m.rule_agrees);
     const uint32_t tip = kInterval * (kK + 1) + 3;
-    const int64_t next = kT0 + 600 * (tip - kSeedH + 1);
+    const int64_t next = kT0 + kSpacing * (tip - kSeedH + 1);
 
     btc::ShareTracker t;
     btc::bind_found_block_oracle(t, m.chain);
@@ -666,8 +670,8 @@ TEST(BtcFoundBlock, BlockOnAnEqualWorkSiblingOfTheTipIsRelayedAndRecorded)
     MainnetChain m;
     ASSERT_TRUE(m.rule_agrees);
     const uint32_t tip = kInterval * (kK + 1) + 3;
-    const uint32_t next_time = kT0 + 600 * (tip - kSeedH + 1);
-    const auto sibling = solved_header(m.at(tip - 1), next_time - 599, m.boundary_bits);
+    const uint32_t next_time = kT0 + kSpacing * (tip - kSeedH + 1);
+    const auto sibling = solved_header(m.at(tip - 1), next_time - kSpacing + 1, m.boundary_bits);
     ASSERT_TRUE(m.chain.add_header(sibling));
     ASSERT_EQ(m.chain.tip()->block_hash, btc::coin::block_hash(sibling));
 
@@ -707,7 +711,7 @@ TEST(BtcFoundBlock, TheProductionRelayCheckUsesTheNetworksBits)
     const uint32_t tip = kInterval * (kK + 1) - 2;
     MainnetChain m(easy_mainnet(), 0x207fffff, tip);
     ASSERT_TRUE(m.rule_agrees);
-    const uint32_t next_time = kT0 + 600 * (tip - kSeedH + 1);
+    const uint32_t next_time = kT0 + kSpacing * (tip - kSeedH + 1);
     const auto bits = m.chain.expected_bits_after(m.at(tip), next_time);
     ASSERT_TRUE(bits.has_value());
     EXPECT_EQ(*bits, 0x207fffffu);
@@ -806,8 +810,8 @@ TEST(BtcFoundBlock, HeaderChainMedianTimePastOfAParent)
     MainnetChain m;
     ASSERT_TRUE(m.rule_agrees);
     const uint32_t tip = kInterval * (kK + 1) + 3;
-    auto time_at = [](uint32_t h) { return static_cast<int64_t>(kT0) + 600 * (h - kSeedH); };
-    // 11 timestamps tip-10 .. tip, 600 s apart: the median is the 6th.
+    auto time_at = [](uint32_t h) { return static_cast<int64_t>(kT0) + kSpacing * (h - kSeedH); };
+    // 11 timestamps tip-10 .. tip, kSpacing apart: the median is the 6th.
     EXPECT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(time_at(tip - 5)));
     EXPECT_EQ(m.chain.median_time_past_of(m.at(tip - 6), 6), std::optional<int64_t>(time_at(tip - 11)));
     EXPECT_FALSE(m.chain.median_time_past_of(m.at(tip - 7), 6).has_value());
@@ -870,7 +874,7 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
     const uint32_t tip = kInterval * (kK + 1) - 2;
     MainnetChain m(easy_mainnet(), 0x207fffff, tip);
     ASSERT_TRUE(m.rule_agrees);
-    const int64_t mtp = static_cast<int64_t>(kT0) + 600 * (tip - 5 - kSeedH);
+    const int64_t mtp = static_cast<int64_t>(kT0) + kSpacing * (tip - 5 - kSeedH);
     ASSERT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(mtp));
 
     auto solved_at = [&](uint32_t time) {
@@ -882,7 +886,7 @@ TEST(BtcFoundBlock, RebuiltBlockNotAfterTheMedianTimePastIsNotRelayed)
         block.push_back(0x01);
         return block;
     };
-    for (const int64_t time : {mtp - 600, mtp, mtp + 1}) {
+    for (const int64_t time : {mtp - kSpacing, mtp, mtp + 1}) {
         const auto block = solved_at(static_cast<uint32_t>(time));
         ASSERT_TRUE(hash80(block) <= chain::bits_to_target(0x207fffff));
         const uint256 share_hash = hash80(block);
@@ -924,7 +928,7 @@ TEST(BtcFoundBlock, PeerAndChainScanBlocksNotAfterTheMedianTimePastAreNotRelayed
     const uint32_t tip = kInterval * (kK + 1) - 2;
     MainnetChain m(easy_mainnet(), 0x207fffff, tip);
     ASSERT_TRUE(m.rule_agrees);
-    const int64_t mtp = static_cast<int64_t>(kT0) + 600 * (tip - 5 - kSeedH);
+    const int64_t mtp = static_cast<int64_t>(kT0) + kSpacing * (tip - 5 - kSeedH);
     ASSERT_EQ(m.chain.median_time_past_of(m.at(tip)), std::optional<int64_t>(mtp));
 
     std::map<uint256, std::vector<unsigned char>> blocks;
