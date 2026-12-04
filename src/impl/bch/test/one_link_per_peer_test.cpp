@@ -13,6 +13,7 @@
 #include <pool/node.hpp>
 #include <pool/test/one_link_per_peer_kat.hpp>
 
+#include <chrono>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -39,6 +40,15 @@ struct Link
         c->m_testnet = false;
         c->pool()->m_bootstrap_addrs.clear();
         return c;
+    }
+};
+
+// The pin map (live endpoint -> pin), protected in bch::NodeImpl.
+struct PinPeek : bch::NodeImpl
+{
+    static bool maps(const bch::NodeImpl& n, const NetService& live)
+    {
+        return (n.*(&PinPeek::m_pin_live)).contains(live);
     }
 };
 
@@ -70,6 +80,52 @@ int run_one_link_per_peer_checks()
         }
     } catch (const std::exception& e) {
         std::cerr << "  FAIL: bch: one-link KAT threw: " << e.what() << "\n";
+        ++failures;
+    }
+    // A pin whose name lands on an endpoint we already hold a link on is
+    // served by that link while it lives (maintain_pinned_peers skips it).
+    // When the link ends, the map entry goes and the pin is due again on its
+    // redial clock (1 s x e), not pending and not served.
+    try {
+        using namespace pool::link::kat;
+        Rig<Link> rig;
+        rig.node().set_nonce(kLow);
+        const NetService pin{std::string("seed.link-kat.test"), kAdvertisedPort};
+        rig.node().add_pinned_peer(pin);
+        auto [live, live_ok] = rig.link(kHigh, kRule, /*outbound=*/true);
+        rig.open(/*outbound=*/true, /*again=*/true, pin);
+        if (!live_ok || rig.node().peer_at(live->addr()) != live) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: the live link is not kept\n";
+            ++failures;
+        }
+        if (!rig.node().pin_connected(pin)) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: the pin is not served by the live link\n";
+            ++failures;
+        }
+        if (!PinPeek::maps(rig.node(), live->addr())) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: the endpoint is not mapped to the pin\n";
+            ++failures;
+        }
+        const NetService endpoint = live->addr();
+        rig.node().close_connection(endpoint);
+        const auto now = std::chrono::steady_clock::now();
+        if (rig.node().pin_connected(pin)) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: the pin stays served after the link ends\n";
+            ++failures;
+        }
+        if (PinPeek::maps(rig.node(), endpoint)) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: the map entry outlives the link\n";
+            ++failures;
+        }
+        const double due = rig.node().pin_seconds_until_redial(pin, now);
+        if (rig.node().is_pending(pin) || due <= 0.0
+            || due > bch::NodeImpl::PIN_INITIAL_DELAY_S * bch::NodeImpl::PIN_DELAY_FACTOR + 0.5) {
+            std::cerr << "  FAIL: bch: pin on a live endpoint: after the link ends the pin is not due on its"
+                         " redial clock (due in " << due << " s)\n";
+            ++failures;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "  FAIL: bch: pin KAT threw: " << e.what() << "\n";
         ++failures;
     }
     report(pool::link::kat::check_dial_loop_source("bch", slurp(BCH_NODE_SRC)));

@@ -15,7 +15,8 @@
 // LinkRecords: which addresses are not dialed.
 //   * an address recorded against a nonce that has a live link (a completed
 //     outbound handshake, a refused duplicate, an addrme, an early end next
-//     to an inbound link from the same IP);
+//     to the one inbound link from the same IP). A link dialed as a HOST:PORT
+//     name records both the name and the endpoint;
 //   * an address held after a python link ended unanswered on our side
 //     (python keeps its end until its own 100 s timeout);
 //   * an address backed off after dials that ended before the peer's version.
@@ -25,6 +26,7 @@
 #include <core/netaddress.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -42,6 +44,10 @@ namespace pool::link
 constexpr uint64_t SERVICE_C2POOL    = 1;   // c2pool builds send this bit
 constexpr uint64_t SERVICE_LINK_RULE = 2;   // this rule
 constexpr uint64_t OUR_SERVICES      = SERVICE_C2POOL | SERVICE_LINK_RULE;
+
+// A HOST:PORT name we dialed that turned out to be this node is banned at
+// least this long: python's first self-connection ban (3600 s x banscore^2).
+constexpr std::chrono::seconds SELF_NAME_BAN{3600};
 
 enum class PeerKind { python, c2pool_legacy, c2pool };
 
@@ -256,15 +262,25 @@ inline std::string nonce_hex(uint64_t nonce)
 // Node glue, shared by every coin's NodeImpl. `peers` is the node's
 // nonce -> peer map, `outbound` the set of addresses it dialed.
 
+// The link's endpoint and, for a name dial, its name, both as node `nonce`.
+template <typename PeerPtr>
+void record_link(LinkRecords& rec, const PeerPtr& p, uint64_t nonce)
+{
+    rec.record(p->addr(), nonce);
+    if (const NetService d = p->dialed(); d != p->addr())
+        rec.record(d, nonce);
+}
+
 // handle_version, before the new peer is entered under `peer_nonce`.
 // Returns true when the new link is refused (the caller returns nullopt and
 // the bridge closes it). When the old link loses, it is erased from `peers`
 // and closed through close_link.
-template <typename Peers, typename Outbound, typename CloseFn>
+template <typename Peers, typename Outbound, typename PeerPtr, typename CloseFn>
 bool refuse_duplicate(LinkRecords& rec, Peers& peers, const Outbound& outbound,
-                      const NetService& new_addr, uint64_t our_nonce, uint64_t peer_nonce,
+                      const PeerPtr& new_peer, uint64_t our_nonce, uint64_t peer_nonce,
                       uint64_t peer_services, CloseFn&& close_link)
 {
+    const NetService new_addr = new_peer->addr();
     auto dup = peers.find(peer_nonce);
     if (dup == peers.end())
         return false;
@@ -280,7 +296,7 @@ bool refuse_duplicate(LinkRecords& rec, Peers& peers, const Outbound& outbound,
     const bool first = rec.note_duplicate(peer_nonce);
     if (verdict == Keep::old_link) {
         if (new_out)
-            rec.record(new_addr, peer_nonce);
+            record_link(rec, new_peer, peer_nonce);
         if (first)
             LOG_INFO << "[Pool] Duplicate link to peer " << nonce_hex(peer_nonce) << " (" << kind_name(kind)
                      << "): keeping " << old_addr.to_string() << ", refusing " << new_addr.to_string()
@@ -298,7 +314,7 @@ bool refuse_duplicate(LinkRecords& rec, Peers& peers, const Outbound& outbound,
         LOG_DEBUG_POOL << "[Pool] Duplicate link to peer " << nonce_hex(peer_nonce) << ": keeping "
                        << new_addr.to_string() << ", closing " << old_addr.to_string();
     if (old_out)
-        rec.record(old_addr, peer_nonce);
+        record_link(rec, dup->second, peer_nonce);
     peers.erase(dup);
     close_link(old_addr);
     return false;
@@ -307,14 +323,15 @@ bool refuse_duplicate(LinkRecords& rec, Peers& peers, const Outbound& outbound,
 // handle_version, after the new peer is entered: the node's addresses lose
 // their backoffs; a completed outbound handshake also records the dialed
 // address.
-template <typename Outbound>
-void on_handshake(LinkRecords& rec, const Outbound& outbound, const NetService& addr, uint64_t peer_nonce)
+template <typename Outbound, typename PeerPtr>
+void on_handshake(LinkRecords& rec, const Outbound& outbound, const PeerPtr& peer, uint64_t peer_nonce)
 {
     rec.clear_backoffs(peer_nonce);
-    if (!outbound.contains(addr))
+    if (!outbound.contains(peer->addr()))
         return;
-    rec.record(addr, peer_nonce);
-    rec.handshake_ok(addr);
+    record_link(rec, peer, peer_nonce);
+    rec.handshake_ok(peer->addr());
+    rec.handshake_ok(peer->dialed());
 }
 
 // The node's nonce for the live link at `addr`, if it completed a handshake.
@@ -325,6 +342,23 @@ std::optional<uint64_t> nonce_at(const Peers& peers, const NetService& addr)
         if (p && p->addr() == addr)
             return n;
     return std::nullopt;
+}
+
+// connected(), for our dial: true when it landed on an endpoint that already
+// has a link (a HOST:PORT name that resolves to a node we hold by IP). Links
+// are keyed by endpoint, so registering the new socket would put it in the
+// live link's slot, and the end of either socket would then close both. The
+// caller closes the new socket instead; the name is recorded against the live
+// link's node, so it is not dialed while that node is linked.
+template <typename Connections, typename Peers>
+bool landed_on_live_link(LinkRecords& rec, const Connections& connections, const Peers& peers,
+                         const NetService& addr, const NetService& dialed)
+{
+    if (!connections.contains(addr))
+        return false;
+    if (const auto n = nonce_at(peers, addr); n && dialed != addr)
+        rec.record(dialed, *n);
+    return true;
 }
 
 // error(), before the node's own cleanup of `addr`. The link's peer is found
@@ -348,14 +382,21 @@ void on_link_error(LinkRecords& rec, const Connections& connections, const Peers
     if (!peer->m_other_version.has_value()) {
         if (!was_out)
             return;
-        // Our dial ended before the peer's version: back off, and if a live
-        // inbound link from the same IP exists, this address is that node.
+        // Our dial ended before the peer's version: back off, and if exactly
+        // one live inbound link from the same IP exists, this address is that
+        // node (with two, it could be either).
         rec.early_end(addr, now);
+        if (const NetService d = peer->dialed(); d != addr)
+            rec.early_end(d, now);
+        std::optional<uint64_t> inbound_nonce;
+        int inbound_links = 0;
         for (const auto& [n, p] : peers)
             if (p && p->addr().address() == addr.address() && !outbound.contains(p->addr())) {
-                rec.record(addr, n);
-                break;
+                ++inbound_links;
+                inbound_nonce = n;
             }
+        if (inbound_links == 1)
+            record_link(rec, peer, *inbound_nonce);
         return;
     }
     if (!ended_unanswered(err) || peer_kind(peer->m_other_services) != PeerKind::python)
@@ -364,7 +405,7 @@ void on_link_error(LinkRecords& rec, const Connections& connections, const Peers
     // are not dialed until then.
     if (auto n = nonce_at(peers, addr)) {
         if (was_out)
-            rec.record(addr, *n);
+            record_link(rec, peer, *n);
         rec.hold(*n, now + LinkRecords::PYTHON_HOLD);
     }
 }

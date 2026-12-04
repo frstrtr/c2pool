@@ -63,6 +63,28 @@ public:
         return false;
     }
 
+    /// Our dial for HOST:PORT `name` landed on `endpoint`: the name takes the
+    /// endpoint's ban (its own entry or its IP's, whichever ends later), and
+    /// runs at least `at_least` from now. The dial loop checks the name, so a
+    /// name whose host is banned would otherwise be dialed on every pass.
+    /// Python resolves a name once, so its host ban covers the name.
+    void ban_name_with(const NetService& name, const NetService& endpoint,
+                       std::chrono::seconds at_least = std::chrono::seconds(0))
+    {
+        if (name == endpoint)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        auto until = now + at_least;
+        if (auto it = m_ban_list.find(endpoint); it != m_ban_list.end())
+            until = std::max(until, it->second);
+        if (auto it = m_ip_ban_list.find(endpoint.address()); it != m_ip_ban_list.end())
+            until = std::max(until, it->second);
+        if (until <= now)
+            return;
+        auto& ban = m_ban_list[name];
+        ban = std::max(ban, until);
+    }
+
     // ── Whitelist ─────────────────────────────────────────────────────────
     /// True if addr's IP matches a whitelist entry (IP or host:port).
     bool is_whitelisted(const NetService& addr) const

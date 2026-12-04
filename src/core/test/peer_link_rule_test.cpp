@@ -28,7 +28,9 @@ struct FakePeer
     NetService m_addr;
     std::optional<uint32_t> m_other_version;
     uint64_t m_other_services = 0;
+    std::optional<NetService> m_dial;                  // a HOST:PORT dial target
     const NetService& addr() const { return m_addr; }
+    NetService dialed() const { return m_dial.value_or(m_addr); }
 };
 using FakePtr = std::shared_ptr<FakePeer>;
 using Conns = std::map<NetService, FakePtr>;
@@ -206,7 +208,7 @@ TEST(PoolPeerLinkRule, RefuseDuplicateKeepsThePythonLinkAndRecordsTheRefusedDial
     peers[kHigh] = peer(inbound_addr, true, 0);
     outbound.insert(dial_addr);
     std::vector<NetService> closed;
-    const bool refused = refuse_duplicate(rec, peers, outbound, dial_addr, kLow, kHigh, /*services=*/0,
+    const bool refused = refuse_duplicate(rec, peers, outbound, peer(dial_addr, true, 0), kLow, kHigh, /*services=*/0,
                                           [&](const NetService& a) { closed.push_back(a); });
     EXPECT_TRUE(refused);
     EXPECT_TRUE(closed.empty());
@@ -226,7 +228,7 @@ TEST(PoolPeerLinkRule, RefuseDuplicateClosesTheLosingOldLink)
     outbound.insert(dial_addr);
     std::vector<NetService> closed;
     // Our nonce is lower: our new outbound link wins over the old inbound one.
-    const bool refused = refuse_duplicate(rec, peers, outbound, dial_addr, kLow, kHigh, /*services=*/3,
+    const bool refused = refuse_duplicate(rec, peers, outbound, peer(dial_addr, true, 3), kLow, kHigh, /*services=*/3,
                                           [&](const NetService& a) { closed.push_back(a); });
     EXPECT_FALSE(refused);
     EXPECT_EQ(closed, std::vector<NetService>{inbound_addr});
@@ -241,7 +243,7 @@ TEST(PoolPeerLinkRule, AStaleEntryForTheSameSocketIsDropped)
     const auto a = at("10.0.0.9", 40000);
     peers[kHigh] = peer(a, true, 0);
     bool closed = false;
-    EXPECT_FALSE(refuse_duplicate(rec, peers, outbound, a, kLow, kHigh, 0, [&](const NetService&) { closed = true; }));
+    EXPECT_FALSE(refuse_duplicate(rec, peers, outbound, peer(a, true, 0), kLow, kHigh, 0, [&](const NetService&) { closed = true; }));
     EXPECT_FALSE(closed);
     EXPECT_FALSE(peers.contains(kHigh));
 }
@@ -321,13 +323,13 @@ TEST(PoolPeerLinkRule, OnHandshakeRecordsADialAndClearsItsBackoff)
     const auto a = at("10.0.0.3", 9333);
     rec.early_end(a, 1000);
     outbound.insert(a);
-    on_handshake(rec, outbound, a, kHigh);
+    on_handshake(rec, outbound, peer(a, true, 3), kHigh);
     peers[kHigh] = peer(a, true, 3);
     EXPECT_FALSE(rec.backed_off(a, 1000));
     EXPECT_TRUE(dial_held(rec, peers, a, 1000));
     // An inbound handshake records nothing.
     LinkRecords rec2;
-    on_handshake(rec2, std::set<NetService>{}, at("10.0.0.4", 41000), kHigh);
+    on_handshake(rec2, std::set<NetService>{}, peer(at("10.0.0.4", 41000), true, 3), kHigh);
     EXPECT_EQ(rec2.record_count(), 0u);
 }
 
@@ -364,13 +366,13 @@ TEST(PoolPeerLinkRule, AnyHandshakeOfTheNodeClearsItsAddressesBackoffs)
     const auto a = at("31.0.0.1", 5024);
     rec.record(a, kHigh);
     rec.early_end(a, 1000);
-    on_handshake(rec, std::set<NetService>{}, at("31.0.0.1", 41000), kHigh);   // inbound
+    on_handshake(rec, std::set<NetService>{}, peer(at("31.0.0.1", 41000), true, 0), kHigh);   // inbound
     EXPECT_FALSE(rec.backed_off(a, 1000));
     // Another node's handshake leaves it alone.
     const auto b = at("31.0.0.2", 5024);
     rec.record(b, kLow);
     rec.early_end(b, 1000);
-    on_handshake(rec, std::set<NetService>{}, at("31.0.0.1", 41001), kHigh);
+    on_handshake(rec, std::set<NetService>{}, peer(at("31.0.0.1", 41001), true, 0), kHigh);
     EXPECT_TRUE(rec.backed_off(b, 1000));
 }
 
@@ -387,4 +389,100 @@ TEST(PoolPeerLinkRule, BootstrapAndAddnodeAddressesBackOffTo120sAtMost)
     EXPECT_TRUE(rec.backed_off(pinned, 1000 + LinkRecords::BACKOFF_MAX_PINNED - 1));
     EXPECT_FALSE(rec.backed_off(pinned, 1000 + LinkRecords::BACKOFF_MAX_PINNED));
     EXPECT_TRUE(rec.backed_off(other, 1000 + LinkRecords::BACKOFF_MAX - 1));
+}
+
+// --- dials made by HOST:PORT name --------------------------------------------
+
+namespace {
+FakePtr named(const NetService& endpoint, const NetService& name, bool handshaked, uint64_t services)
+{
+    auto p = peer(endpoint, handshaked, services);
+    p->m_dial = name;
+    return p;
+}
+} // namespace
+
+TEST(PoolPeerLinkRule, ANameDialRecordsTheNameAsWellAsTheEndpoint)
+{
+    const auto name = at("seed.link-kat.test", 5024);
+    const auto endpoint = at("10.9.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> outbound{endpoint};
+    rec.early_end(name, 1000);
+    auto p = named(endpoint, name, true, 3);
+    on_handshake(rec, outbound, p, kHigh);
+    peers[kHigh] = p;
+    EXPECT_TRUE(dial_held(rec, peers, name, 1000)) << "the name is not redialed while the node is linked";
+    EXPECT_TRUE(dial_held(rec, peers, endpoint, 1000));
+    EXPECT_FALSE(rec.backed_off(name, 1000)) << "the handshake clears the name's backoff";
+    peers.clear();
+    after_link_removed(rec, peers, std::optional<uint64_t>{kHigh}, 1000);
+    EXPECT_FALSE(dial_held(rec, peers, name, 1000));
+}
+
+TEST(PoolPeerLinkRule, ARefusedNameDialRecordsTheName)
+{
+    const auto name = at("seed.link-kat.test", 5024);
+    const auto endpoint = at("92.0.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> outbound{endpoint};
+    peers[kHigh] = peer(at("92.0.0.1", 60474), true, 0);
+    EXPECT_TRUE(refuse_duplicate(rec, peers, outbound, named(endpoint, name, true, 0), kLow, kHigh, 0,
+                                 [](const NetService&) {}));
+    EXPECT_TRUE(dial_held(rec, peers, name, 0));
+}
+
+TEST(PoolPeerLinkRule, AnEarlyEndOfANameDialBacksOffTheName)
+{
+    const auto name = at("seed.link-kat.test", 5024);
+    const auto endpoint = at("31.0.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> outbound{endpoint};
+    peers[kHigh] = peer(at("31.0.0.1", 38836), true, 0);
+    auto dialed = named(endpoint, name, false, 0);
+    on_link_error(rec, Conns{{endpoint, dialed}}, peers, outbound, endpoint, "Connection reset by peer", 1000);
+    EXPECT_TRUE(rec.backed_off(name, 1000));
+    EXPECT_TRUE(dial_held(rec, peers, name, 1000 + LinkRecords::BACKOFF_MAX)) << "recorded as the inbound node";
+}
+
+TEST(PoolPeerLinkRule, AnEarlyEndIsNotTiedToAnyNodeWhenTwoInboundLinksShareTheIp)
+{
+    const auto dial_addr = at("31.0.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    std::set<NetService> outbound{dial_addr};
+    peers[kHigh] = peer(at("31.0.0.1", 38836), true, 0);
+    peers[kLow] = peer(at("31.0.0.1", 38837), true, 0);
+    on_link_error(rec, Conns{{dial_addr, peer(dial_addr, false, 0)}}, peers, outbound, dial_addr,
+                  "Connection reset by peer", 1000);
+    EXPECT_TRUE(rec.backed_off(dial_addr, 1000));
+    EXPECT_FALSE(dial_held(rec, peers, dial_addr, 1000 + LinkRecords::BACKOFF_FIRST))
+        << "two nodes behind the IP: the address is neither's";
+}
+
+TEST(PoolPeerLinkRule, ADialThatLandsOnALiveEndpointKeepsTheLiveLinkAndHoldsTheName)
+{
+    const auto name = at("seed.link-kat.test", 5024);
+    const auto endpoint = at("10.9.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    auto live = peer(endpoint, true, 3);
+    peers[kHigh] = live;
+    EXPECT_TRUE(landed_on_live_link(rec, Conns{{endpoint, live}}, peers, endpoint, name));
+    EXPECT_TRUE(dial_held(rec, peers, name, 0)) << "the name is the live link's node";
+    EXPECT_FALSE(landed_on_live_link(rec, Conns{}, peers, endpoint, name)) << "a free endpoint";
+}
+
+TEST(PoolPeerLinkRule, ADialThatLandsOnALinkBeforeItsHandshakeRecordsNothing)
+{
+    const auto name = at("seed.link-kat.test", 5024);
+    const auto endpoint = at("10.9.0.1", 5024);
+    LinkRecords rec;
+    std::map<uint64_t, FakePtr> peers;
+    EXPECT_TRUE(landed_on_live_link(rec, Conns{{endpoint, peer(endpoint, false, 0)}}, peers, endpoint, name));
+    peers[kHigh] = peer(at("10.9.0.2", 5024), true, 3);
+    EXPECT_FALSE(dial_held(rec, peers, name, 0));
 }

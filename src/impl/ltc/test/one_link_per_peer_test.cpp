@@ -62,7 +62,7 @@ TEST(LtcOneLinkPerPeer, NodeLevelRules)
 
 TEST(LtcOneLinkPerPeer, TheDialLoopConsultsTheRule)
 {
-    const auto r = pool::link::kat::check_dial_loop_source("ltc", slurp(LTC_NODE_SRC));
+    const auto r = pool::link::kat::check_dial_loop_source("ltc", slurp(C2POOL_IMPL_DIR "/ltc/node.cpp"));
     for (const auto& f : r.failures)
         ADD_FAILURE() << f;
 }

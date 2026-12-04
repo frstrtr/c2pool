@@ -74,6 +74,13 @@ public:
         m_timeout->restart(new_timeout_time); // change timeout, example: 10s -> 100s
     }
 
+    // The address this link was dialed as: a HOST:PORT name for a name dial
+    // (core/factory.hpp set_dial_target), else the socket's endpoint.
+    NetService dialed() const
+    {
+        return m_socket->dial_target().value_or(m_socket->get_addr());
+    }
+
     NetService addr() const
     {
         return m_socket->get_addr();

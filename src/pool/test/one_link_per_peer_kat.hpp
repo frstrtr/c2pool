@@ -97,6 +97,26 @@ struct SocketPair
         theirs = std::make_unique<tcp::socket>(acceptor->accept());
     }
 
+    // True once the node closed its end of the last connection.
+    bool closed_by_node()
+    {
+        for (int i = 0; i < 50; ++i) {
+            ioc.poll();
+            ioc.restart();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        theirs->non_blocking(true);
+        for (;;) {
+            std::byte chunk[65536];
+            boost::system::error_code ec;
+            theirs->read_some(boost::asio::buffer(chunk), ec);
+            if (ec == boost::asio::error::eof || ec == boost::asio::error::connection_reset)
+                return true;
+            if (ec)
+                return false;   // would_block: still open
+        }
+    }
+
     // Everything the node has written to this link.
     std::vector<std::byte> drain()
     {
@@ -155,6 +175,8 @@ public:
 
     void set_nonce(uint64_t n) { this->m_nonce = n; }
     void expect_dial(const NetService& a) { this->m_pending_outbound.insert(a); }
+    bool is_pending(const NetService& a) const { return this->m_pending_outbound.contains(a); }
+    bool is_outbound(const NetService& a) const { return this->m_outbound_addrs.contains(a); }
 
     peer_ptr peer_at(const NetService& a) const
     {
@@ -189,6 +211,15 @@ public:
     bool backed_off_at(const NetService& a, time_t t) const
     {
         return this->m_link_records.backed_off(a, t);
+    }
+
+    // Seconds left on `a`'s own ban entry (0 when none).
+    double ban_left(const NetService& a) const
+    {
+        auto it = this->m_ban_list.find(a);
+        if (it == this->m_ban_list.end())
+            return 0.0;
+        return std::chrono::duration<double>(it->second - std::chrono::steady_clock::now()).count();
     }
 
     void addrme(peer_ptr p, uint16_t port)
@@ -244,7 +275,11 @@ public:
 
     // A new link through the real connected(); `outbound` makes it our dial.
     // `again` reuses the last pair's acceptor, so the link has the same address.
-    peer_ptr open(bool outbound, bool again = false)
+    // `name`: our dial was made for this HOST:PORT name (the factory's dial
+    // target), and is pending under it. `ip_dial_too`: a dial to the endpoint
+    // itself is in flight as well.
+    peer_ptr open(bool outbound, bool again = false, std::optional<NetService> name = std::nullopt,
+                  bool ip_dial_too = false)
     {
         if (again)
             m_pairs.back()->reconnect();
@@ -255,13 +290,33 @@ public:
             std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
         sock->init();
         const NetService addr = sock->get_addr();
+        if (name)
+            sock->set_dial_target(*name);
         if (outbound)
+            m_node->expect_dial(name.value_or(addr));
+        if (ip_dial_too)
             m_node->expect_dial(addr);
         m_node->connected(sock);
         auto p = m_node->peer_at(addr);
         if (!p)
             throw std::runtime_error("connected() kept no peer for " + addr.to_string());
         return p;
+    }
+
+    // Our dial for HOST:PORT `name` lands on the last pair's endpoint. The node
+    // itself hears the socket's errors, as for a real dial. Returns the socket
+    // weakly: it lives on only if something still holds it.
+    std::weak_ptr<core::Socket> land_on_last(const NetService& name)
+    {
+        m_pairs.back()->reconnect();
+        auto sock = std::make_shared<core::Socket>(
+            std::move(m_pairs.back()->ours), core::outgoing, static_cast<core::ICommunicator*>(m_node.get()),
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        sock->set_dial_target(name);
+        m_node->expect_dial(name);
+        m_node->connected(sock);
+        return sock;
     }
 
     SocketPair& last_pair() { return *m_pairs.back(); }
@@ -528,6 +583,101 @@ Report run()
                 at("pinned: backed off"));
         r.check(!rig.node().backed_off_at(pinned, t0 + ::pool::link::LinkRecords::BACKOFF_MAX_PINNED + 5),
                 at("pinned: the backoff stops at 120 s"));
+    }
+
+    // 15. A dial made for a HOST:PORT name lands on an endpoint: it is filed
+    //     as our dial, the name leaves pending, a cross-dial over it keeps the
+    //     lower nonce's dial, and the name is not dialed while the node is linked.
+    for (bool ours_lower : {true, false}) {
+        Rig<T> rig;
+        const uint64_t ours = ours_lower ? kLow : kHigh;
+        const uint64_t theirs = ours_lower ? kHigh : kLow;
+        rig.node().set_nonce(ours);
+        const NetService name{std::string("seed.link-kat.test"), kAdvertisedPort};
+        const std::string tag = std::string(" (ours_lower=") + (ours_lower ? "1" : "0") + ")";
+        auto [in, in_ok] = rig.link(theirs, kRule, /*outbound=*/false);
+        auto out = rig.open(/*outbound=*/true, /*again=*/false, name);
+        r.check(rig.node().is_outbound(out->addr()), at("name dial: filed as our dial" + tag));
+        r.check(!rig.node().is_pending(name), at("name dial: the name leaves pending" + tag));
+        const bool out_ok = rig.version(out, theirs, kRule);
+        r.check(in_ok && out_ok == ours_lower, at("name dial: kept iff it is the lower nonce's dial" + tag));
+        r.check(rig.node().link_of(theirs)
+                    == std::optional<NetService>{ours_lower ? out->addr() : in->addr()},
+                at("name dial: the lower nonce's dial stays" + tag));
+        r.check(rig.node().dial_held(name), at("name dial: the name is held while the node is linked" + tag));
+    }
+
+    // 16. Our dial made for a HOST:PORT name lands on an endpoint we already
+    //     hold a link on (made by IP): the live link keeps its slot and its
+    //     node, the new socket is closed, and the name is held while the node
+    //     is linked and dialable after its link ends.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService name{std::string("seed.link-kat.test"), kAdvertisedPort};
+        auto [live, live_ok] = rig.link(kHigh, kRule, /*outbound=*/true);
+        const NetService endpoint = live->addr();
+        const auto landed = rig.land_on_last(name);
+        r.check(live_ok, at("name on a live endpoint: the IP link is up"));
+        r.check(rig.node().peer_at(endpoint) == live,
+                at("name on a live endpoint: the endpoint keeps the live link"));
+        r.check(rig.node().link_of(kHigh) == std::optional<NetService>{endpoint},
+                at("name on a live endpoint: the node's link is unchanged"));
+        r.check(rig.last_pair().closed_by_node(), at("name on a live endpoint: the new socket is closed"));
+        // closed_by_node() ran the socket's aborted read: nothing holds it, and
+        // its end reached the node as no error for the endpoint.
+        r.check(landed.expired(), at("name on a live endpoint: the closed socket is released"));
+        r.check(rig.node().peer_at(endpoint) == live && rig.node().link_of(kHigh).has_value(),
+                at("name on a live endpoint: the closed socket's end leaves the live link"));
+        r.check(!rig.node().is_pending(name), at("name on a live endpoint: the name leaves pending"));
+        r.check(rig.node().dial_held(name), at("name on a live endpoint: the name is held while the node is linked"));
+        rig.node().close_connection(endpoint);
+        r.check(!rig.node().dial_held(name), at("name on a live endpoint: the name is dialable after the link ends"));
+    }
+
+    // 17. A name dial and an IP dial to the same endpoint are in flight
+    //     together. The name lands first and is the link; the IP dial is
+    //     still ours when it lands, so it is closed and the link stays.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService name{std::string("seed.link-kat.test"), kAdvertisedPort};
+        auto first = rig.open(/*outbound=*/true, /*again=*/false, name, /*ip_dial_too=*/true);
+        const NetService endpoint = first->addr();
+        r.check(rig.node().is_pending(endpoint), at("name and IP dials: the IP dial stays pending"));
+        const bool ok = rig.version(first, kHigh, kRule);
+        // The rig adds no pending entry here: the node's own entry decides.
+        auto second = rig.open(/*outbound=*/false, /*again=*/true);
+        r.check(ok && second == first && rig.node().peer_at(endpoint) == first,
+                at("name and IP dials: the IP dial that lands on the link does not replace it"));
+        r.check(rig.last_pair().closed_by_node(), at("name and IP dials: the IP dial's socket is closed"));
+        r.check(!rig.node().is_pending(endpoint), at("name and IP dials: the IP dial leaves pending"));
+    }
+
+    // 18. A name that resolves to this node is refused as a self-connection
+    //     and banned at least SELF_NAME_BAN, so the dial loop (is_banned) does
+    //     not dial it again. A name that lands on a banned endpoint takes the
+    //     endpoint's ban.
+    {
+        Rig<T> rig;
+        rig.node().set_nonce(kLow);
+        const NetService name{std::string("self.link-kat.test"), kAdvertisedPort};
+        auto self = rig.open(/*outbound=*/true, /*again=*/false, name);
+        r.check(!rig.version(self, kLow, kRule), at("self name: the self-connection is refused"));
+        r.check(rig.node().is_banned(name), at("self name: the name is banned"));
+        r.check(rig.node().ban_left(name) > ::pool::link::SELF_NAME_BAN.count() - 10,
+                at("self name: held at least as long as python's first self ban"));
+    }
+    {
+        Rig<T> rig(/*pin_first=*/true);
+        rig.node().set_nonce(kLow);
+        const NetService name{std::string("banned.link-kat.test"), kAdvertisedPort};
+        rig.node().admin_ban_ip("127.0.0.2", 600);
+        (void)rig.land_on_last(name);
+        r.check(rig.last_pair().closed_by_node(), at("banned endpoint: the name dial is closed"));
+        r.check(rig.node().is_banned(name), at("banned endpoint: the name takes the endpoint's ban"));
+        const double left = rig.node().ban_left(name);
+        r.check(left > 590 && left <= 600, at("banned endpoint: with the endpoint's expiry"));
     }
 
     return r;
