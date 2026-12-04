@@ -3722,6 +3722,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         cmpct_mempool_binding;
     if (coin_p2p)
         cmpct_mempool_binding.bind(coin_p2p, node_coin_state.mempool());
+    // Locked-tx lane: when a queued ask for the tx of a verified lock comes
+    // due, the client checks the lock still wants it (the tx is neither in
+    // the pool nor in a block on record). Same teardown discipline as the
+    // binding above: declared after node_coin_state, destroyed before it.
+    dash::coin::LockedTxWantedBinding<dash::coin::p2p::CoinClient<dash::Config>>
+        locked_tx_wanted_binding;
+    if (coin_p2p)
+        locked_tx_wanted_binding.bind(coin_p2p,
+            [&mp = node_coin_state.mempool()](const uint256& txid) {
+                return mp.locked_tx_missing(txid);
+            });
     // #107 PHASE 2 (--embedded-accrue-asset-locks): DEFAULT OFF. When ON the
     // embedded CbTx creditPoolBalance accrues the pending type-8 asset-lock term
     // dashd commits, so the gbt-xcheck-modulo-special-explained swap stops
@@ -8280,6 +8291,31 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 return pass != dash::coin::islock::IslockVerifyPass::None;
             });
 
+        // Lock lifetime (Dash Core v24.0.5): verified locks stay until the
+        // block that confirmed their tx is ChainLocked. The per-network
+        // keep-lock depth and DIP0008 height pick the rule when ChainLocks
+        // are off; spork 19 comes from the coin-P2P SporkState (assume-active
+        // mainnet seed, refined by verified spork messages; no coin-P2P =>
+        // enabled, the seed's answer). A verified lock whose tx we do not hold
+        // asks peers for it through the client's bounded locked-tx lane, the
+        // delivering peer first; posted to the io thread the client lives on.
+        maintainer->set_islock_lifetime_params(dash::coin::islock_lifetime_params(testnet));
+        if (coin_p2p) {
+            std::weak_ptr<dash::coin::p2p::CoinClient<dash::Config>> wcp = coin_p2p;
+            maintainer->set_chainlocks_enabled_fn([wcp]() {
+                const auto cp = wcp.lock();
+                if (!cp) return true;
+                return cp->spork_state().is_active(dash::coin::SPORK_19_CHAINLOCKS_ENABLED,
+                                                   static_cast<int64_t>(std::time(nullptr)));
+            });
+            maintainer->set_on_locked_tx_missing(
+                [wcp, &ioc](const uint256& txid, const std::string& peer, bool after_clear) {
+                    io::post(ioc, [wcp, txid, peer, after_clear]() {
+                        if (const auto cp = wcp.lock()) cp->request_locked_tx(txid, peer, after_clear);
+                    });
+                });
+        }
+
         // W5-B DSTX verifier: BLS-verify the mixing masternode's OPERATOR
         // signature over SerializeHash(tx‖protxHash‖sigTime) against the
         // SML's pubKeyOperator(protxHash) — dashd ValidateDSTX
@@ -8359,7 +8395,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             coin_state.new_isdlock.subscribe(
                 [m = maintainer.get()]
                 (const dash::interfaces::Node::IsdLockEvent& e) {
-                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig);
+                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer);
                 }));
 
         // Bridge: new_headers -> HeaderChain::add_headers (X11 PoW + DGW
