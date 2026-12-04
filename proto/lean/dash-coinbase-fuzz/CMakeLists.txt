@@ -122,5 +122,10 @@ foreach(rel IN LISTS dash_listed)
     set_source_files_properties("${abs}" PROPERTIES INCLUDE_DIRECTORIES "${C2POOL_SRC}/impl/dash/crypto/x11")
   endif()
 endforeach()
-target_sources(diff_dash_coinbase PRIVATE ${DASH_COMPILED_SOURCES})
-target_link_libraries(diff_dash_coinbase PRIVATE ${DASH_DEP_TARGETS} pthread)
+# Both executables of add_diff_fuzzer: the verdict binary and its labels-only
+# classify build (diff_dash_coinbase_classify), which run_fuzz.sh uses only in
+# the replay after a campaign.
+foreach(dash_target IN ITEMS diff_dash_coinbase diff_dash_coinbase_classify)
+  target_sources(${dash_target} PRIVATE ${DASH_COMPILED_SOURCES})
+  target_link_libraries(${dash_target} PRIVATE ${DASH_DEP_TARGETS} pthread)
+endforeach()
