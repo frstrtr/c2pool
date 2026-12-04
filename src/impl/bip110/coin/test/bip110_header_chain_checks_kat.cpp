@@ -415,10 +415,44 @@ void tip_age_synced_rule()
 
     HeaderChain far(p);
     CHECK(far.init(), "[TA] init");
-    Branch fb = start_branch(far, p, wall - 60);
+    int64_t clock = 1700000000;
+    far.set_clock([&clock] { return clock; });
+    Branch fb = start_branch(far, p, static_cast<uint32_t>(clock - 60));
     CHECK(far.is_synced(), "[TA] the chain with a tip 60 s old is synced");
-    CHECK(far.add_header(fb.extend(wall + 3 * 60 * 60)), "[TA] a header 3 h ahead of the clock is admitted");
-    CHECK(!far.is_synced(), "[TA] the chain with a tip 3 h ahead of the clock is not synced");
+    CHECK(far.add_header(fb.extend(static_cast<uint32_t>(clock + 3600))), "[TA] a header 1 h ahead of the clock is admitted");
+    CHECK(far.is_synced(), "[TA] the chain with a tip 1 h ahead of the clock is synced");
+    clock -= 2 * 3600;
+    CHECK(!far.is_synced(), "[TA] the same tip, 3 h ahead of the clock, is not synced");
+}
+
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+void time_too_new_rule()
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        CHECK(chain.init(), "[TN] init");
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        CHECK(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200))), "[TN] a header 7200 s ahead is admitted");
+    }
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[TN] init");
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    CHECK(!chain.add_header(far), "[TN] a header 7201 s ahead is refused");
+    CHECK(chain.height() == height && chain.tip()->block_hash == tip, "[TN] ... the tip is unchanged");
+    CHECK(!chain.has_header(block_hash(far)), "[TN] ... and nothing is recorded");
+    clock += 1;
+    CHECK(chain.add_header(far), "[TN] the same header is admitted once the clock is 1 s later");
+    CHECK(chain.height() == height + 1, "[TN] ... on the tip");
 }
 
 } // namespace
@@ -436,5 +470,6 @@ int run_header_chain_checks_kat()
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
     tip_age_synced_rule();
+    time_too_new_rule();
     return g_fail;
 }
