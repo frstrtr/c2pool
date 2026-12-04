@@ -679,6 +679,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                                              doge::coin::doge_genesis_header(testnet, false));
 
                 doge_aux_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
+                // Its templates take no tx until script checks are set
+                // (Mempool::set_script_flags, as main_ltc's DOGE pool): set
+                // them where this pool gets a tx feed and a view.
+                doge_aux_pool->require_script_flags();
 
                 // Register the embedded DOGE backend PRIMARY. AuxChainRPC
                 // (dogecoind) is a never-removed FALLBACK only when RPC creds
@@ -1235,6 +1239,28 @@ int run_node(const core::CoinParams& params, bool testnet,
         coin_p2p->send_getheaders(70019, c2pool::dgb::getheaders_locator(header_chain, dgb_genesis, header_fork.get()), uint256::ZERO);
     };
     header_opts.on_tip = [header_tip_pub](uint32_t h) { header_tip_pub->store(h); };
+    // A coin peer misbehaving on headers (header_ingest.hpp: DigiByte Core's
+    // Misbehaving, 100 to disconnect): the standalone header source drops it
+    // and dials the next (set below, posted: not inside the peer's own
+    // message handler); a --coin-daemon peer (the operator's digibyted) is
+    // kept and logged.
+    auto header_state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    header_opts.state = header_state;
+    // A peer's score is per connection: a message under a new one (the coin
+    // node's generation) starts a new score; one read on a dropped
+    // connection is dropped by the coin node (from_current_peer).
+    header_opts.connection_generation = [&coin_p2p]() -> uint64_t {
+        return coin_p2p ? coin_p2p->connection_generation() : 0;
+    };
+    auto coin_peer_misbehaving = std::make_shared<std::function<void(const std::string&)>>();
+    header_opts.on_misbehaving = [coin_peer_misbehaving, header_state](const std::string& why) {
+        if (*coin_peer_misbehaving) {
+            (*coin_peer_misbehaving)(why);
+        } else {
+            LOG_WARNING << "[DGB-HEADERS] the coin peer misbehaved (" << why << "): kept (--coin-daemon)";
+            header_state->new_peer();   // kept: its headers are read again
+        }
+    };
     auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);
     // Pass the fee-proof UTXO view (nullptr when the lane is disarmed) so a
     // relayed tx is fee-proved at ingest against the SAME view selection uses.
@@ -1533,8 +1559,9 @@ int run_node(const core::CoinParams& params, bool testnet,
         // re-sweep once the banked set is exhausted so a dead first pick — or a
         // peer that later drops — never wedges header sync at genesis.
         auto standalone_tried = std::make_shared<std::set<std::string>>();
+        auto standalone_current = std::make_shared<std::string>();
         auto dial_standalone_peer =
-            [&coin_p2p, &coin_peer_mgr, standalone_tried]() -> bool {
+            [&coin_p2p, &coin_peer_mgr, standalone_tried, standalone_current]() -> bool {
                 if (!coin_peer_mgr) return false;
                 auto cands = coin_peer_mgr->get_peers_to_connect(*standalone_tried);
                 if (cands.empty()) {
@@ -1548,6 +1575,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 }
                 const auto& ep = cands.front();
                 standalone_tried->insert(ep.to_string());
+                *standalone_current = ep.to_string();
                 std::cout << "[DGB] standalone header source: dialing coin peer "
                           << ep.to_string() << " (no external digibyted)"
                           << std::endl;
@@ -1556,6 +1584,36 @@ int run_node(const core::CoinParams& params, bool testnet,
             };
         // Initial dial now so the driver's first tick finds a handshaking peer.
         dial_standalone_peer();
+        // A peer that sent invalid headers: penalised in the peer set (not
+        // dialled again for a day), disconnected and not reconnected to, the
+        // next one dialled. Only while it is still the current peer: a drop
+        // queued for a peer already replaced does not touch the next one.
+        *coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,
+                                  dial_standalone_peer, header_state](const std::string& why) {
+            const std::string peer = *standalone_current;
+            boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, standalone_current,
+                                    dial_standalone_peer, header_state]() {
+                if (peer != *standalone_current)
+                    return;   // already replaced
+                if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {
+                    // The pinned local digibyted is never dropped (Core never
+                    // disconnects a manual peer): kept, logged.
+                    LOG_WARNING << "[DGB-HEADERS] the protected coin peer " << peer << " misbehaved (" << why
+                                << "): kept";
+                    header_state->new_peer();   // kept: its headers are read again
+                    return;
+                }
+                LOG_WARNING << "[DGB-HEADERS] disconnecting coin peer " << peer << ": " << why;
+                if (coin_peer_mgr && !peer.empty())
+                    coin_peer_mgr->notify_misbehaving(peer);
+                if (coin_p2p) {
+                    coin_p2p->stop_reconnect();   // its 30 s reconnect would dial it again
+                    coin_p2p->disconnect();
+                }
+                standalone_current->clear();
+                dial_standalone_peer();
+            });
+        };
 
         // ── Standalone header-sync driver ────────────────────────────────────
         //   (a) kickstart: getheaders(locator=[genesis]) on a fresh handshake so
@@ -3236,6 +3294,9 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    // The owner drops the coin P2P driver: stopped first, so a connect still
+    // pending (it pins the driver) is closed unused, never adopted.
+    if (coin_p2p) coin_p2p->stop();
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);

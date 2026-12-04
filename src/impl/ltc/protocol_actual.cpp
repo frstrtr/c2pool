@@ -54,6 +54,10 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))

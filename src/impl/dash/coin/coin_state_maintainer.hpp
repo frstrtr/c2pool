@@ -1185,27 +1185,46 @@ public:
     /// lagging-but-chain-committed bestCL derived from an observed block's
     /// CCbTx (the pre-existing behaviour) — a refusal costs freshness, an
     /// erroneous acceptance costs a block.
+    ///
+    /// Lock lifetime: a BLS-verified ChainLock above the last one the lock
+    /// stores were pruned at prunes them (prune_locks_at_verified_chainlock),
+    /// also when it is not newer than the coinbase bestCL (a block's CbTx
+    /// committed that height first); the bestCL adoption rule is unchanged.
     void on_new_chainlock(int32_t height, const uint256& block_hash,
                           const std::array<uint8_t, 96>& sig) {
-        if (height <= m_state.best_cl_height()) return;   // never regress
+        const bool adopt = height > m_state.best_cl_height();   // never regress
+        const bool prune = height > 0
+            && (!m_last_verified_cl || static_cast<uint32_t>(height) > m_last_verified_cl->height);
+        if (!adopt && !prune) return;
         if (!m_chainlock_verify) return;                  // no verifier => fail closed
         if (!m_chainlock_verify(height, block_hash, sig)) {
             LOG_WARNING << "[CL] rejected unverified ChainLock height=" << height
                         << " block=" << block_hash.GetHex().substr(0, 16) << "...";
             return;
         }
-        // BlsVerified is the ONLY provenance that lets the consensus-exact gate
-        // commit a ChainLock NEWER than the one block H-1 committed — that is
-        // the case dashcore makes us prove with BLS (specialtxman.cpp:74-88).
-        m_state.set_best_cl(height, sig, ClProvenance::BlsVerified);
-        // S4 read-only mirror (/api/tx-inject/ledger, getblockchaininfo).
-        ::core::obs::best_chainlock().publish(
-            {height, block_hash, "bls-verified", static_cast<int64_t>(std::time(nullptr))});
-        LOG_INFO << "[CL] adopted VERIFIED ChainLock height=" << height
-                 << " block=" << block_hash.GetHex().substr(0, 16) << "...";
+        if (adopt) {
+            // BlsVerified is the ONLY provenance that lets the consensus-exact
+            // gate commit a ChainLock NEWER than the one block H-1 committed —
+            // that is the case dashcore makes us prove with BLS
+            // (specialtxman.cpp:74-88).
+            m_state.set_best_cl(height, sig, ClProvenance::BlsVerified);
+            // S4 read-only mirror (/api/tx-inject/ledger, getblockchaininfo).
+            ::core::obs::best_chainlock().publish(
+                {height, block_hash, "bls-verified", static_cast<int64_t>(std::time(nullptr))});
+            LOG_INFO << "[CL] adopted VERIFIED ChainLock height=" << height
+                     << " block=" << block_hash.GetHex().substr(0, 16) << "...";
+        }
+        // Lock lifetime: the locks confirmed at or below this ChainLock on the
+        // active chain leave the lock stores (Dash Core NotifyChainLock ->
+        // HandleFullyConfirmedBlock, instantsend/net_instantsend.cpp:589-593,
+        // :667+@v24.0.5). Only a BLS-verified ChainLock prunes.
+        if (prune) {
+            m_last_verified_cl = ChainPos{static_cast<uint32_t>(height), block_hash};
+            prune_locks_at_verified_chainlock();
+        }
         // A fresher bestCL* changes the next template's committed CCbTx —
         // re-issue work so the served template carries the new ChainLock.
-        notify_state_dirty();
+        if (adopt) notify_state_dirty();
     }
 
     /// Verifier seam for isdlock adoption (G4 conflict-tx-lock feed):
@@ -1247,9 +1266,21 @@ public:
     /// refresh when the SERVED template spends one of the locked outpoints
     /// (N2: a template built before the lock arrived). Only this verified
     /// lane may drive those two actions.
+    ///
+    /// A second verified lock on a verified-locked outpoint (a different txid)
+    /// is refused as a whole before the verified store or the pool changes
+    /// (Dash Core PreVerifyIsLock, instantsend/instantsend.cpp:97-104@v24.0.5),
+    /// and the relay lane's copy is revoked as for a failed verification. The
+    /// relay lane ran first for the same message, so a pool tx spending one
+    /// of the refused lock's other inputs may already be evicted (relay-lane
+    /// behaviour). A lock adopted for the first time whose tx is neither in
+    /// the pool nor in a block on record asks peers for the tx (the
+    /// on_locked_tx_missing sink), `from_peer` (the peer that delivered the
+    /// lock) first (net_instantsend.cpp:396-399, :429).
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
-                        const std::array<uint8_t, 96>& sig) {
+                        const std::array<uint8_t, 96>& sig,
+                        const std::string& from_peer = {}) {
         if (!m_islock_verify) return;                     // no verifier => fail closed
         if (!m_islock_verify(inputs, txid, cycle_hash, sig)) {
             // The relay lane (on_islock) has already applied this lock,
@@ -1266,11 +1297,56 @@ public:
                         << " g4_restored=" << rv.g4_restored << ")";
             return;
         }
+        const auto add = m_state.mempool().add_verified_islock(txid, inputs);
+        if (add.refused) {
+            const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
+            LOG_WARNING << "[ISLOCK] refused verified isdlock txid="
+                        << txid.GetHex().substr(0, 16) << "...: input "
+                        << add.outpoint.first.GetHex().substr(0, 16) << ":"
+                        << add.outpoint.second << " is already locked to "
+                        << add.held_by.GetHex().substr(0, 16)
+                        << "... (a second lock on a locked outpoint is refused; the"
+                           " lock held stays until a ChainLock decides) -- relay-lane"
+                        << " effects revoked (hold_restored=" << rv.hold_restored
+                        << " g4_cleared=" << rv.g4_cleared
+                        << " g4_restored=" << rv.g4_restored << ")";
+            return;
+        }
         LOG_INFO << "[ISLOCK] adopted VERIFIED isdlock txid="
                  << txid.GetHex().substr(0, 16) << "... inputs="
-                 << inputs.size();
-        m_state.mempool().add_verified_islock(txid, inputs);
+                 << inputs.size()
+                 << (add.tx_missing ? " (tx not held: asking peers)" : "");
         if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
+        if (add.tx_missing && m_on_locked_tx_missing)
+            m_on_locked_tx_missing(txid, from_peer, /*after_clear=*/false);
+    }
+
+    /// Re-request sink: the tx of a VERIFIED lock is neither in the pool nor
+    /// in a block on record (a lock adopted before its tx arrived, or its
+    /// confirming block left the active chain). main_dash points it at the
+    /// coin-P2P client's bounded locked-tx pull (locked_tx_request.hpp);
+    /// `peer` is the peer that delivered the lock ("" = unknown);
+    /// `after_clear`: the lock's confirming block left the active chain (an
+    /// ask given up on earlier may start again). The tx comes back through
+    /// normal admission. Unset (KAT posture): no-op.
+    using LockedTxMissingFn = std::function<void(const uint256& txid, const std::string& peer,
+                                                 bool after_clear)>;
+    void set_on_locked_tx_missing(LockedTxMissingFn fn) {
+        m_on_locked_tx_missing = std::move(fn);
+    }
+
+    /// Whether ChainLocks are enabled (Dash Core spork 19,
+    /// SPORK_19_CHAINLOCKS_ENABLED): main_dash reads the coin-P2P SporkState
+    /// (assume-active mainnet seed, refined by verified spork messages).
+    /// Unset: enabled, the seed's answer. With ChainLocks off, or DIP0008 not
+    /// active, locks are pruned nInstantSendKeepLock blocks after their
+    /// confirmation instead of at a ChainLock.
+    void set_chainlocks_enabled_fn(std::function<bool()> fn) {
+        m_chainlocks_enabled_fn = std::move(fn);
+    }
+    /// Per-network lock lifetime parameters (default: mainnet).
+    void set_islock_lifetime_params(const IslockLifetimeParams& p) {
+        m_islock_lifetime = p;
     }
 
     /// N2 sink: called after every VERIFIED isdlock adoption with the locked
@@ -1358,6 +1434,19 @@ public:
             LOG_INFO << "[EMB-DASH] reorg: forgot the recorded spends of " << n
                      << " block(s) no longer on the active chain"
                         " (external-collateral proof)";
+        // Lock lifetime: a block no longer on the active chain confirms no
+        // lock (Dash Core BlockDisconnected -> RemoveBlockISLocks,
+        // instantsend/net_instantsend.cpp:582-587@v24.0.5). The locks stay;
+        // the new branch's blocks record their positions as they connect.
+        {
+            const auto lp = m_state.mempool().forget_lock_positions_off_chain(
+                m_chain_hash_at_height_fn);
+            if (lp.positions_cleared > 0)
+                LOG_INFO << "[ISLOCK] chain switch: " << lp.positions_cleared
+                         << " verified lock(s) lost their confirming block and stay held; "
+                         << lp.missing.size() << " tx(s) not held, asking peers";
+            report_missing_locked_txs(lp.missing);
+        }
         m_state.sml().mnList.clear();
         m_state.qmgr().clear_for_reorg();   // keeps the isdlock pass-2 retained set
         m_have_mn_sml = false;
@@ -1727,6 +1816,7 @@ private:
                 },
                 Mempool::ChainPos{height, connected_hash});
         }
+        record_lock_positions(block, height, connected_hash);
 
         // E2 (independent credit-pool advance): fold THIS block's own credit-pool
         // accrual so the DIP-0027 balance tracks the tip on every ingested block,
@@ -1842,8 +1932,11 @@ private:
                         << ": " << r.refused
                         << " — dashd rejects it; not serving on it (demote)";
             // Its spends are not chain spends: they must not prove an
-            // external collateral absent.
+            // external collateral absent, nor confirm a lock.
             m_state.mempool().forget_chain_spends_of_block(connected_hash);
+            report_missing_locked_txs(m_state.mempool()
+                .forget_lock_positions_of_block(Mempool::ChainPos{height, connected_hash})
+                .missing);
             demote();
             return r;
         }
@@ -2113,6 +2206,71 @@ public:
         std::function<std::optional<uint256>(uint32_t)> fn) {
         m_chain_hash_at_height_fn = std::move(fn);
     }
+
+private:
+    // ── Lock lifetime (Dash Core v24.0.5) ────────────────────────────────
+    /// A connected block on the active chain records itself on the locks it
+    /// confirms (Dash Core BlockConnected -> WriteBlockISLocks,
+    /// instantsend/net_instantsend.cpp:543-580@v24.0.5). Then: a verified
+    /// ChainLock already at or above it prunes it at once (the ChainLock
+    /// arrived before the body); with ChainLocks off, the locks confirmed
+    /// nInstantSendKeepLock blocks below it leave (UpdatedBlockTip, :520-535).
+    void record_lock_positions(const dash::coin::BlockType& block, uint32_t height,
+                               const uint256& hash) {
+        if (m_chain_hash_at_height_fn) {
+            const auto active = m_chain_hash_at_height_fn(height);
+            if (active && *active != hash) return;   // not the active chain's block
+        }
+        m_state.mempool().record_lock_positions_for_block(block, Mempool::ChainPos{height, hash});
+        if (m_last_verified_cl && height <= m_last_verified_cl->height)
+            prune_locks_at_verified_chainlock();
+        const bool chainlocks_on = !m_chainlocks_enabled_fn || m_chainlocks_enabled_fn();
+        // ChainLocks off (or DIP0008 not active): the locks whose own tx is
+        // confirmed nInstantSendKeepLock deep leave; nothing else (Dash Core
+        // UpdatedBlockTip -> RemoveConfirmedInstantSendLocks).
+        if (const auto ph = islock_prune_height_on_tip(chainlocks_on, height, m_islock_lifetime)) {
+            const auto r = m_state.mempool().prune_confirmed_locks(*ph, m_chain_hash_at_height_fn,
+                                                                   /*conflicts=*/false);
+            log_lock_prune("tip h=" + std::to_string(height) + " (ChainLocks off: keep "
+                               + std::to_string(m_islock_lifetime.keep_lock) + ")",
+                           *ph, r);
+            report_missing_locked_txs(r.missing);
+        }
+    }
+
+    /// The last verified ChainLock, when its block is the active chain's block
+    /// at its height: prune the locks confirmed at or below it.
+    void prune_locks_at_verified_chainlock() {
+        if (!m_last_verified_cl || !m_chain_hash_at_height_fn) return;
+        const auto active = m_chain_hash_at_height_fn(m_last_verified_cl->height);
+        if (!active || *active != m_last_verified_cl->hash) return;   // not our chain
+        const auto r = m_state.mempool().prune_confirmed_locks(m_last_verified_cl->height,
+                                                               m_chain_hash_at_height_fn);
+        log_lock_prune("ChainLock", m_last_verified_cl->height, r);
+        report_missing_locked_txs(r.missing);
+    }
+
+    void log_lock_prune(const std::string& why, uint32_t height, const Mempool::LockPrune& r) {
+        if (r.confirmed + r.conflicting + r.positions_cleared == 0) return;
+        LOG_INFO << "[ISLOCK] " << why << ": " << r.confirmed
+                 << " verified lock(s) confirmed at or below h=" << height << " pruned";
+        if (r.conflicting > 0)
+            LOG_WARNING << "[ISLOCK] " << why << ": " << r.conflicting
+                        << " verified lock(s) removed: another tx spending their input is"
+                           " confirmed at or below h=" << height << " (and " << r.chained
+                        << " lock(s) built on them)";
+        if (r.positions_cleared > 0)
+            LOG_INFO << "[ISLOCK] " << why << ": " << r.positions_cleared
+                     << " verified lock(s) recorded in a block not on the active chain"
+                        " stay held";
+    }
+
+    void report_missing_locked_txs(const std::vector<uint256>& txids) {
+        if (!m_on_locked_tx_missing) return;
+        for (const auto& t : txids) m_on_locked_tx_missing(t, std::string{}, /*after_clear=*/true);
+    }
+
+public:
     size_t   block_buffer_depth()     const { return m_block_buffer.size(); }
     uint64_t block_buffer_evictions() const { return m_block_buffer_evictions; }
     uint32_t block_buffer_lowest_height() const {
@@ -3546,6 +3704,10 @@ private:
     ChainLockVerifyFn     m_chainlock_verify; // unset => live ChainLocks never adopted (fail closed)
     IslockVerifyFn        m_islock_verify;    // unset => isdlocks never adopted (fail closed, G4 stays dormant)
     VerifiedIslockFn      m_on_verified_islock;  // N2: verified adoption -> served-template conflict check
+    LockedTxMissingFn     m_on_locked_tx_missing;  // verified lock, tx not held -> ask peers
+    std::function<bool()> m_chainlocks_enabled_fn;   // spork 19; unset => enabled
+    IslockLifetimeParams  m_islock_lifetime{};       // keep-lock / DIP0008 (default mainnet)
+    std::optional<ChainPos> m_last_verified_cl;      // the last BLS-verified ChainLock adopted
     DstxVerifyFn          m_dstx_verify;      // unset => DSTX-es never admitted (fail closed, W5-B stays dormant)
     // E2: independent DIP-0027 credit-pool accrual, advanced per ingested block
     // (on_block_connected) and re-anchored per accepted mnlistdiff. Verified

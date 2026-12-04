@@ -106,6 +106,16 @@ std::function<uint256()> Bip110WorkSource::get_best_share_hash_fn() const
 Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
 {
     NextWork w;
+    // No work while the header chain is syncing: a job built now would sit
+    // on a stale tip.
+    if (header_sync_gate_) {
+        const bool gated = !header_sync_gate_();
+        if (header_sync_gated_.exchange(gated) != gated)
+            LOG_INFO << "[EMB-BIP110] work " << (gated ? "held: the header chain is syncing"
+                                                       : "resumed: the header chain is synced")
+                     << " (height=" << chain_.height() << ")";
+        if (gated) return w;
+    }
     auto tip = chain_.tip();
     if (!tip) return w;
     const auto& params = chain_.params();
@@ -117,7 +127,7 @@ Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
         return chain_.get_header_by_height(h);
     };
     uint32_t nb = bip110::coin::get_next_work_required(
-        get_anc, tip->height, tip->header.m_bits, tip->header.m_timestamp, w.curtime, params);
+        get_anc, tip->height, tip->header.m_bits, bip110::coin::block_time(tip->header), w.curtime, params);
     if (nb == 0) nb = (tip->header.m_bits != 0) ? tip->header.m_bits : params.pow_limit.GetCompact();
     w.nbits = nb;
 
@@ -216,7 +226,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
                 core::coin::Coin c;
                 if (!uv->get_coin(op, c)) return false;
                 if (!core::coin::money_range(c.value, lim)) return false;
-                return tiph == 0 || c.is_mature(tiph, lim);
+                return tiph == 0 || c.is_mature(tiph + 1, lim);   // spend height: the next block
             };
             view.script_of = [uv](const uint256& h, uint32_t i)
                 -> std::optional<std::vector<unsigned char>> {
@@ -686,7 +696,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         if (ok) {
             core::coin::UTXOViewCache* uv = mempool_ ? mempool_->utxo() : nullptr;
             const core::coin::ChainLimits lim =
-                mempool_ ? mempool_->limits() : core::coin::LTC_LIMITS;
+                mempool_ ? mempool_->limits() : bip110::coin::BIP110_LIMITS;
             auto utxo_get = [uv](const core::coin::Outpoint& op, core::coin::Coin& c) -> bool {
                 return uv && uv->get_coin(op, c);
             };

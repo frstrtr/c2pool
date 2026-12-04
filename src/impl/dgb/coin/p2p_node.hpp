@@ -12,6 +12,7 @@
 //       NetService; the advertised addr_from port is set to 12024 to match.
 // Neither is consensus; both are P2P-layer. run_node passes the real target.
 
+#include <chrono>
 #include "p2p_messages.hpp"
 #include "p2p_connection.hpp"
 #include "node_interface.hpp"
@@ -21,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include <boost/asio.hpp>
 
@@ -44,6 +46,18 @@ namespace p2p
 {
 
 std::string parse_net_error(const boost::system::error_code& ec);
+
+// Whether a message is the current connection's: core::Socket hands every
+// message it reads with a reference to its own address member, so `from`
+// is the reading socket's identity, and `current` the current connection's
+// (Connection::socket_addr; null when none). Only then is it handled. A
+// message whose socket read completed before its connection was dropped,
+// delivered after, is not -- even when the next connection is to the same
+// IP:port (a different socket).
+inline bool from_current_peer(const NetService* current, const NetService& from)
+{
+    return current != nullptr && current == &from;
+}
 
 //-core::ICommmunicator:
 // void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) = 0;
@@ -76,6 +90,25 @@ private:
     std::unique_ptr<core::Timer> m_timeout_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of an older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    std::function<std::chrono::steady_clock::time_point()> m_now = [] { return std::chrono::steady_clock::now(); };
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
+    uint64_t m_connection_generation = 0;
+    uint64_t m_stale_messages = 0;   // messages from a connection no longer current, dropped
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
@@ -129,27 +162,66 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight. After stop(), nothing.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    /// A dial is in flight: started, not yet ended, and younger than
+    /// DIAL_IN_FLIGHT_MAX.
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0 && m_now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+    }
+
+    /// Tests: the reconnect tick (default 30 s), before connect(); the clock
+    /// the in-flight expiry reads.
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    void set_clock(std::function<std::chrono::steady_clock::time_point()> now) { m_now = std::move(now); }
+    bool stopped() const { return m_stopped; }
+
+    /// No more reconnecting to the current target (a peer dropped for
+    /// misbehaving); the next connect() sets a new one.
+    void stop_reconnect() { m_reconnect_enabled = false; }
+
+    /// The current connection's generation (incremented at each connect):
+    /// what the header ingest scores a peer by.
+    uint64_t connection_generation() const { return m_connection_generation; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
+        ++m_connection_generation;   // a new connection: its messages are its own
         m_handshake_complete = false;
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
 
@@ -188,6 +260,14 @@ public:
         stop_timeout_timer();
         m_handshake_complete = false;
         m_peer.reset();
+    }
+
+    // A dial that did not connect (refused, unreachable, resolve failed): it
+    // ends, whether or not the driver was stopped meanwhile, so the next tick
+    // dials again. This driver has no dial-failure hook for its owner.
+    void connect_failed(const NetService& /*addr*/) override
+    {
+        dial_ended();
     }
 
     /// Send a getheaders request to the connected peer.
@@ -246,6 +326,13 @@ public:
 
     void handle(std::unique_ptr<RawMessage> rmsg, const NetService& service) override
     {
+        // A message read on a connection already dropped (its socket's read
+        // completed before the close, delivered after) is not the current
+        // peer's: dropped, never charged to or acted on for the next peer.
+        if (!from_current_peer(m_peer ? m_peer->socket_addr() : nullptr, service)) {
+            ++m_stale_messages;
+            return;
+        }
         on_activity();
 
         p2p::Handler::result_t result;
@@ -490,6 +577,19 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = m_now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()

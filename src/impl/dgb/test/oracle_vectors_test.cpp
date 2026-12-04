@@ -416,7 +416,8 @@ TEST(DgbOracleVectors, MintedChainPassesOwnChecksAndIsDumped)
 // generate_transaction / get_share on a genesis-rooted tracker, every payout
 // case python accepts) must verify here with python's hash; the mutated ones
 // python refuses (a whitespace address, the segwit_data none-value,
-// far_share_hash / absheight / abswork) must be refused here too. Runs only
+// far_share_hash / absheight / abswork, a share sent as type 34) must be
+// refused here too. Runs only
 // with DGB_ORACLE_PY_VECTORS=<file> (python 2.7 + twisted; not in CI).
 TEST(DgbOracleReverse, PythonMintedSharesVerifyHere)
 {
@@ -464,6 +465,7 @@ TEST(DgbOracleReverse, PythonMintedSharesVerifyHere)
             const std::string name = n["name"].get<std::string>();
             const char* want = name.find("address") != std::string::npos ? "address"
                                : name.find("segwit") != std::string::npos ? "segwit_data"
+                               : name.find("obsolete") != std::string::npos ? "obsolete share version"
                                                                           : "share_info invalid";
             if (why.empty()) {
                 ADD_FAILURE() << "negative '" << name << "' before share " << i
