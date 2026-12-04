@@ -612,6 +612,24 @@ void store_rules_and_root_upgrade()
         CHECK(chain.height() == 1, "[K] a chain from genesis is kept");
     }
     std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(at_100, dir);
+        chain.init();
+        chain.add_header(make_header(other_root, 1700000000, kEasyBits));
+    }
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        st.open();
+        st.put("height", {0, 0, 0, 5});
+        st.put(std::string("i\0\0\0\0", 5), std::vector<uint8_t>(32, 1));
+    }
+    {
+        HeaderChain chain(at_100, dir);
+        chain.init();
+        CHECK(chain.height() == 100, "[K] a store that holds the checkpoint, its tip below it, is cleared");
+    }
+    std::filesystem::remove_all(dir);
 
     // A store seeded at a placeholder root takes the root's header when it is pinned.
     const uint32_t t0 = 1700000000;

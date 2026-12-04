@@ -1063,11 +1063,12 @@ private:
     }
 
     /// With a fast-start checkpoint above genesis, the stored chain holds the
-    /// checkpoint and the required blocks (params.checkpoints), else every key
-    /// is removed and the chain syncs again from the checkpoint. A chain from
-    /// genesis need not hold the checkpoint yet; a store without a height
-    /// index (migrated on load) is kept. false when the store could not be
-    /// read or cleared. Caller: init(), before any concurrent access.
+    /// checkpoint and the required blocks (params.checkpoints), and its tip is
+    /// not below the checkpoint; else every key is removed and the chain syncs
+    /// again from the checkpoint. A chain from genesis that has not reached
+    /// the checkpoint and a store without a height index (migrated on load)
+    /// are kept. false when the store could not be read or cleared. Caller:
+    /// init(), before any concurrent access.
     bool ensure_store_root() {
         const auto& cp = m_params.fast_start_checkpoint;
         std::vector<uint8_t> v;
@@ -1078,6 +1079,7 @@ private:
             return false;
         if (!tip || m_db->list_keys("i", 1).empty())
             return true;
+        bool root_held = false;
         auto blocks = m_params.checkpoints;
         blocks.emplace_back(cp->height, cp->hash);
         for (const auto& [height, hash] : blocks) {
@@ -1088,7 +1090,14 @@ private:
                 continue;   // not reached yet
             if (!found || v.size() != 32 || !std::equal(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(hash.data())))
                 return clear_store("under another root");
+            root_held |= height == cp->height;
         }
+        bool found = false;
+        if (root_held && !m_db->lookup("height", v, found))
+            return false;
+        if (found && v.size() == 4
+            && ((uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3]) < cp->height)
+            return clear_store("under another root");
         return true;
     }
 

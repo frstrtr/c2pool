@@ -399,10 +399,8 @@ void AnAnchoredStoreRefusesIt()
     {
         // main_bip110's --fork-checkpoint start on mainnet.
         auto p = BTCChainParams::mainnet();
-        BTCChainParams::Checkpoint cp;
-        cp.height = 961640;
-        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-        p.fast_start_checkpoint = cp;
+        BTCChainParams::use_fork_checkpoint(p);
+        const auto cp = *p.fast_start_checkpoint;
         HeaderChain chain(p);
         GH_CHECK(chain.init());
         GH_CHECK(chain.height() == 961640u);
