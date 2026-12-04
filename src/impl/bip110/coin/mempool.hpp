@@ -87,7 +87,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BIP110_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)
@@ -738,8 +738,9 @@ private:
                     entry.fee = 0; entry.fee_known = false;
                     return false;
                 }
-                // Coinbase/pegout maturity check
-                if (m_tip_height > 0 && !coin.is_mature(m_tip_height, m_limits)) {
+                // Coinbase/pegout maturity at the spend height, the next
+                // block's (Core: nSpendHeight = tip + 1).
+                if (m_tip_height > 0 && !coin.is_mature(m_tip_height + 1, m_limits)) {
                     entry.fee = 0; entry.fee_known = false;
                     return false;  // premature spend
                 }

@@ -136,6 +136,8 @@ int run_relay_eligibility_kat();
 int run_utxo_rollback_kat();
 // The header chain connect rules below the fork (bip110_header_chain_checks_kat.cpp).
 int run_header_chain_checks_kat();
+// What a relayed transaction must meet (bip110_tx_admission_kat.cpp).
+int run_tx_admission_kat();
 
 int main()
 {
@@ -266,6 +268,7 @@ int main()
     g_fail += run_relay_eligibility_kat();
     g_fail += run_utxo_rollback_kat();
     g_fail += run_header_chain_checks_kat();
+    g_fail += run_tx_admission_kat();
 
     if (g_fail == 0) std::printf("\nALL PASS: bip110 explorer retention + full-then-partial getblock"
                                  " + cmpct short ids + coin peer pool\n");
