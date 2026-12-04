@@ -34,9 +34,10 @@
 
 namespace bip110::coin {
 
-/// The nTimes of the branch that ends at `tip` (height `tip_height`), walked
-/// back by previous-block links (`header_of(hash)`: an entry with `header`
-/// and `height`, or nullopt): the nTime at a height of the branch; nullopt
+/// The block times (block.hpp block_time) of the branch that ends at `tip`
+/// (height `tip_height`), walked back by previous-block links
+/// (`header_of(hash)`: an entry with `header` and `height`, or nullopt): the
+/// block time at a height of the branch; nullopt
 /// above the tip, or at and below a header the walk cannot take (not held,
 /// at another height, or a null header: nTime 0, or a null previous-block
 /// link above height 0). Each header is looked up once.
@@ -71,7 +72,7 @@ private:
             m_stopped = true;
             return;
         }
-        m_times.push_back(static_cast<int64_t>(e->header.m_timestamp));
+        m_times.push_back(static_cast<int64_t>(block_time(e->header)));
         if (e->height == 0)
             m_stopped = true;
         else

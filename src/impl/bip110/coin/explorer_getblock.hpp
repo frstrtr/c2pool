@@ -63,7 +63,12 @@ inline nlohmann::json explorer_header_partial(
     r["version"]           = static_cast<int64_t>(e.header.m_version);
     r["previousblockhash"] = e.header.m_previous_block.GetHex();
     r["merkleroot"]        = e.header.m_merkle_root.GetHex();
-    r["time"]              = e.header.m_timestamp;
+    r["time"]              = block_time(e.header);
+    if (e.header.is_v2()) {
+        // Knots rpc/blockchain.cpp:211-216: the v2 fields of a header.
+        r["time_offset"]   = e.header.m_time_offset;
+        r["header_flags"]  = e.header.m_flags;
+    }
     r["bits"]              = detail::bits_to_hex_str(e.header.m_bits);
     r["nonce"]             = e.header.m_nonce;
     r["confirmations"]     = static_cast<int64_t>(tip_height) - static_cast<int64_t>(e.height) + 1;
