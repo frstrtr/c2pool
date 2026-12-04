@@ -41,13 +41,18 @@
 #include <impl/dash/coin/utxo_lane.hpp>
 #include <impl/dash/coin/quorum_manager.hpp>
 #include <impl/dash/coin/vendor/bls_verify.hpp>
+#include <impl/dash/coin/islock_store.hpp>
+#include <impl/dash/coin/locked_tx_request.hpp>
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -987,10 +992,13 @@ TEST(DashIsdlockN2, OnlyTheVerifiedLaneArmsTheBeltAndTheRefreshSink)
     m.on_new_isdlock({{cbid, 1u}}, dash_txid(B), raw256(0x33), sig);
     EXPECT_FALSE(mp.verified_islock_conflict_in(served_b, {dash_txid(B)}).has_value());
 
-    // (5) The outpoint confirmed in a block: the entry is resolved and pruned.
+    // (5) The outpoint confirmed in a block: the entry stays until that block
+    //     is ChainLocked (Dash Core v24.0.5 lock lifetime; see the
+    //     DashIslockLifetime suite below).
     ASSERT_EQ(mp.verified_islock_outpoint_count(), 2u);
     mp.remove_for_block(make_block({make_coinbase({1}, 5), B}, /*salt=*/5));
-    EXPECT_EQ(mp.verified_islock_outpoint_count(), 1u) << "only O:1 was spent";
+    EXPECT_EQ(mp.verified_islock_outpoint_count(), 2u)
+        << "a block connect does not end a lock; its ChainLock does";
     mp.clear();
     EXPECT_EQ(mp.verified_islock_outpoint_count(), 0u);
 }
@@ -1197,6 +1205,1010 @@ TEST(DashIsdlockRevoke, AForgedLockCannotOverwriteAVerifiedOutpoint)
     EXPECT_FALSE(selected_contains(mp, dash_txid(T)))
         << "O's exclusion must point at the verified lock again after the forged one is refused";
     EXPECT_EQ(mp.islock_outpoint_count(), 1u);
+}
+
+// ═══ Lock lifetime — Dash Core v24.0.5 ═══════════════════════════════════════
+//
+// A lock stays until the block that confirmed its tx (or spent one of its
+// inputs with another tx) is ChainLocked (instantsend/net_instantsend.cpp:
+// 520-617, instantsend/instantsend.cpp:97-144, :361-371, :537-563): not ended
+// by a block connect, by its tx leaving the pool, or by a count of newer locks.
+// The rig drives the real paths: the isdlock handler's two lanes (on_islock,
+// then on_new_isdlock), CoinStateMaintainer::on_block_connected plus the UTXO
+// lane's Mempool::remove_for_block for a connected block, the maintainer's
+// chain-switch hook, and on_new_chainlock for a verified ChainLock. `active`
+// is the header chain's height index.
+
+namespace {
+
+struct LifetimeRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    UtxoLane lane;
+    uint256 cbid;
+    std::array<uint8_t, 96> sig{};
+    std::map<uint32_t, uint256> active;
+
+    explicit LifetimeRig(uint32_t salt)
+    {
+        lane.open("");
+        lane.attach(st.mempool());
+        auto cb = make_coinbase({100'000, 90'000, 80'000, 70'000, 60'000, 50'000}, salt);
+        lane.on_block_connected(make_block({cb}, salt), /*height=*/1);
+        cbid = dash_txid(cb);
+        sig.fill(0xab);
+        st.mempool().set_instantsend_mining_hold(false);
+        m.set_require_seeded_mn_set(true);   // no payee fold in these KATs
+        m.set_chain_hash_at_height_fn([this](uint32_t h) -> std::optional<uint256> {
+            const auto it = active.find(h);
+            if (it == active.end()) return std::nullopt;
+            return it->second;
+        });
+        m.set_islock_verify_fn(
+            [](const std::vector<std::pair<uint256, uint32_t>>&, const uint256&,
+               const uint256&, const std::array<uint8_t, 96>&) { return true; });
+        m.set_chainlock_verify_fn(
+            [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+    }
+    // What the isdlock handler does with one lock: relay lane, then BLS lane.
+    void lock(const uint256& txid, const std::vector<std::pair<uint256, uint32_t>>& in)
+    {
+        m.on_islock(txid, in);
+        m.on_new_isdlock(in, txid, raw256(0x33), sig);
+    }
+    // A merkle-bound block at `h` holding `txs` after its own coinbase.
+    dash::coin::BlockType block(uint32_t h, std::vector<MutableTransaction> txs, uint32_t salt)
+    {
+        txs.insert(txs.begin(), make_coinbase({1'000}, 0x6c000000u ^ (h << 8) ^ salt));
+        auto b = make_block(std::move(txs), salt);
+        std::vector<uint256> ids;
+        for (const auto& tx : b.m_txs) ids.push_back(dash_txid(tx));
+        b.m_merkle_root = dash::coin::compute_merkle_root(ids);
+        return b;
+    }
+    static uint256 hash_of(const dash::coin::BlockType& b)
+    {
+        auto packed = ::pack(static_cast<const bitcoin_family::coin::BlockHeaderType&>(b));
+        return dash::crypto::hash_x11(packed.get_span());
+    }
+    // `b` becomes the active chain's block at `h` and connects: the maintainer
+    // leg, then the pool cleanup the UTXO lane runs.
+    void connect(const dash::coin::BlockType& b, uint32_t h)
+    {
+        active[h] = hash_of(b);
+        m.on_block_connected(b, h);
+        st.mempool().remove_for_block(b);
+    }
+    void chainlock(uint32_t h, const uint256& hash)
+    {
+        m.on_new_chainlock(static_cast<int32_t>(h), hash, sig);
+    }
+};
+
+} // namespace
+
+// T12. The block holding a locked tx is disconnected before it is ChainLocked:
+// the lock is still held, so another spend of its input is never selected and
+// the emit gate refuses a body carrying it. When the block is back and
+// ChainLocked, the lock ends.
+TEST(DashIslockLifetime, BlockLeavingTheChainKeepsTheLock)
+{
+    LifetimeRig r(21);
+    Mempool& mp = r.st.mempool();
+    const std::pair<uint256, uint32_t> O{r.cbid, 0u};
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/211);
+    const uint256 a = dash_txid(A);
+    ASSERT_TRUE(mp.add_tx(A));
+    r.lock(a, {O});
+    ASSERT_EQ(mp.verified_islock_outpoint_count(), 1u);
+
+    const auto blk = r.block(2, {A}, /*salt=*/212);
+    r.connect(blk, 2);
+    EXPECT_FALSE(mp.contains(a));
+    EXPECT_EQ(mp.verified_islock_outpoint_count(), 1u)
+        << "a block connect must not end a lock";
+
+    // The other branch holds a different block at h=2.
+    r.active[2] = raw256(0xE2);
+    r.m.on_sml_reorg();
+    EXPECT_EQ(mp.verified_islock_outpoint_count(), 1u)
+        << "the lock outlives its confirming block leaving the chain";
+    EXPECT_TRUE(mp.islock_txid_known(a));
+
+    const auto B = make_spend(r.cbid, 0, 80'000, /*salt=*/213);
+    const uint256 b = dash_txid(B);
+    ASSERT_TRUE(mp.add_tx(B));
+    EXPECT_FALSE(selected_contains(mp, b))
+        << "a tx spending an outpoint locked to another txid entered a template";
+    EXPECT_TRUE(mp.verified_islock_conflict_in(
+                    std::vector<dash::coin::Transaction>{dash::coin::Transaction(B)},
+                    std::vector<uint256>{b}).has_value())
+        << "the emit gate must refuse a body carrying it";
+
+    // The block is back on the active chain and gets a verified ChainLock.
+    r.active[2] = LifetimeRig::hash_of(blk);
+    r.m.on_sml_reorg();
+    r.connect(blk, 2);
+    EXPECT_EQ(mp.verified_islock_outpoint_count(), 1u);
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_EQ(mp.verified_islock_outpoint_count(), 0u)
+        << "a ChainLock on the confirming block ends the lock";
+    EXPECT_EQ(mp.islock_outpoint_count(), 0u);
+    EXPECT_FALSE(mp.islock_txid_known(a));
+}
+
+TEST(DashIslockLifetime, VerifiedLockOutlivesItsConfirmingBlockUntilChainLock)
+{
+    LifetimeRig r(22);
+    Mempool& mp = r.st.mempool();
+    std::vector<MutableTransaction> t;
+    std::vector<uint256> id;
+    for (uint32_t i = 0; i < 4; ++i) {
+        t.push_back(make_spend(r.cbid, i, 50'000 - i, /*salt=*/220 + i));
+        id.push_back(dash_txid(t.back()));
+        r.lock(id.back(), {{r.cbid, i}});
+    }
+    // t[3] in a block at h=2 that then loses h=2 to another block (no chain
+    // switch hook in between), t[0] in that other block, t[1] at h=3, t[2]
+    // never confirmed.
+    const auto x2 = r.block(2, {t[3]}, /*salt=*/225);
+    r.connect(x2, 2);
+    const auto y2 = r.block(2, {t[0]}, /*salt=*/226);
+    r.connect(y2, 2);
+    const auto z3 = r.block(3, {t[1]}, /*salt=*/227);
+    r.connect(z3, 3);
+    ASSERT_TRUE(mp.lock_mined_at(id[3], true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(id[3], true)->hash, LifetimeRig::hash_of(x2));
+    EXPECT_EQ(mp.lock_mined_at(id[0], true)->height, 2u);
+    EXPECT_EQ(mp.verified_locks_awaiting_chainlock(), 3u);
+    for (const auto& x : id) EXPECT_TRUE(mp.verified_islock_held(x));
+
+    r.chainlock(2, LifetimeRig::hash_of(y2));
+    EXPECT_FALSE(mp.verified_islock_held(id[0])) << "confirmed at the ChainLock height";
+    EXPECT_FALSE(mp.islock_txid_known(id[0])) << "the relay-lane copy ends with it";
+    EXPECT_TRUE(mp.verified_islock_held(id[1])) << "confirmed above the ChainLock height";
+    EXPECT_TRUE(mp.verified_islock_held(id[2])) << "never confirmed";
+    EXPECT_TRUE(mp.verified_islock_held(id[3])) << "its block is not on the active chain";
+    EXPECT_FALSE(mp.lock_mined_at(id[3], true).has_value())
+        << "a position naming a block off the active chain is cleared";
+
+    r.chainlock(3, LifetimeRig::hash_of(z3));
+    EXPECT_FALSE(mp.verified_islock_held(id[1]));
+    EXPECT_TRUE(mp.verified_islock_held(id[2]));
+    EXPECT_TRUE(mp.verified_islock_held(id[3]));
+
+    // A ChainLock on a block that is not ours prunes nothing.
+    const auto w4 = r.block(4, {t[2]}, /*salt=*/228);
+    r.connect(w4, 4);
+    r.chainlock(4, raw256(0xC4));
+    EXPECT_TRUE(mp.verified_islock_held(id[2]));
+}
+
+// A ChainLock that arrives before the block body: the lock ends when the body
+// connects.
+TEST(DashIslockLifetime, ChainLockBeforeTheBodyPrunesWhenTheBodyConnects)
+{
+    LifetimeRig r(33);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/331);
+    const uint256 a = dash_txid(A);
+    r.lock(a, {{r.cbid, 0u}});
+    const auto blk = r.block(2, {A}, /*salt=*/332);
+    r.active[2] = LifetimeRig::hash_of(blk);   // header first
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_TRUE(mp.verified_islock_held(a));
+    r.connect(blk, 2);
+    EXPECT_FALSE(mp.verified_islock_held(a));
+}
+
+// A lock adopted after a recorded block already holds its tx takes that block
+// as its position: no peer is asked for the tx, and the ChainLock ends it.
+TEST(DashIslockLifetime, LockAdoptedAfterItsTxWasMinedTakesThatBlock)
+{
+    LifetimeRig r(32);
+    Mempool& mp = r.st.mempool();
+    std::vector<std::pair<uint256, std::string>> asks;
+    r.m.set_on_locked_tx_missing(
+        [&](const uint256& t, const std::string& p, bool) { asks.emplace_back(t, p); });
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/321);
+    const uint256 a = dash_txid(A);
+    const auto blk = r.block(2, {A}, /*salt=*/322);
+    r.connect(blk, 2);
+    r.lock(a, {{r.cbid, 0u}});
+    ASSERT_TRUE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a, true)->hash, LifetimeRig::hash_of(blk));
+    EXPECT_TRUE(asks.empty()) << "a tx in a block on record is not asked for";
+    EXPECT_FALSE(mp.locked_tx_missing(a));
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_FALSE(mp.verified_islock_held(a));
+}
+
+// A ChainLocked block spending a locked input with another tx removes that
+// lock and every lock built on it (Dash Core ConnectBlock ->
+// RemoveConflictingLock -> RemoveChainedInstantSendLocks).
+TEST(DashIslockLifetime, ChainLockedConflictRemovesTheLockAndTheLocksBuiltOnIt)
+{
+    LifetimeRig r(23);
+    Mempool& mp = r.st.mempool();
+    const auto P = make_spend(r.cbid, 0, 90'000, /*salt=*/231);
+    const uint256 p = dash_txid(P);
+    const auto C = make_spend(p, 0, 80'000, /*salt=*/232);       // spends P's output
+    const uint256 c = dash_txid(C);
+    const auto G = make_spend(c, 0, 70'000, /*salt=*/233);       // spends C's output
+    const uint256 g = dash_txid(G);
+    const auto U = make_spend(r.cbid, 1, 80'000, /*salt=*/234);  // unrelated
+    const uint256 u = dash_txid(U);
+    r.lock(p, {{r.cbid, 0u}});
+    r.lock(c, {{p, 0u}});
+    r.lock(g, {{c, 0u}});
+    r.lock(u, {{r.cbid, 1u}});
+
+    const auto X = make_spend(r.cbid, 0, 85'000, /*salt=*/235);  // another spend of P's input
+    const auto blk = r.block(2, {X}, /*salt=*/236);
+    r.connect(blk, 2);
+    for (const auto& t : {p, c, g, u})
+        EXPECT_TRUE(mp.verified_islock_held(t)) << "a block alone decides nothing";
+
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_FALSE(mp.verified_islock_held(p)) << "its input's other spend is ChainLocked";
+    EXPECT_FALSE(mp.verified_islock_held(c)) << "built on the removed lock";
+    EXPECT_FALSE(mp.verified_islock_held(g)) << "built on a removed lock";
+    EXPECT_TRUE(mp.verified_islock_held(u));
+    EXPECT_FALSE(mp.islock_txid_known(p));
+    EXPECT_FALSE(mp.islock_txid_known(c));
+    EXPECT_TRUE(mp.islock_txid_known(u));
+}
+
+// Dash Core NetInstantSend::UpdatedBlockTip: with ChainLocks enabled (spork
+// 19) and DIP0008 active at the tip's parent, a tip prunes nothing; otherwise
+// it prunes the locks confirmed at or below tip - nInstantSendKeepLock.
+TEST(DashIslockLifetime, PruneHeightOnTipFollowsChainLocksAndDip0008)
+{
+    using dash::coin::IslockLifetimeParams;
+    using dash::coin::islock_prune_height_on_tip;
+    using dash::coin::islock_lifetime_params;
+    const IslockLifetimeParams main = islock_lifetime_params(false);
+    const IslockLifetimeParams test = islock_lifetime_params(true);
+    EXPECT_EQ(main.keep_lock, 24u);
+    EXPECT_EQ(main.dip0008_height, 1088640u);
+    EXPECT_EQ(test.keep_lock, 6u);
+    EXPECT_EQ(test.dip0008_height, 78800u);
+
+    struct Row { bool cl; uint32_t tip; IslockLifetimeParams p; std::optional<uint32_t> want; };
+    const Row rows[] = {
+        {true,  2'600'000, main, std::nullopt},           // ChainLocks on, DIP0008 active
+        {false, 2'600'000, main, 2'600'000u - 24},        // ChainLocks off
+        {true,  1'088'641, main, std::nullopt},           // parent exactly at DIP0008
+        {true,  1'088'640, main, 1'088'640u - 24},        // parent below DIP0008
+        {false, 23,        main, std::nullopt},           // tip shallower than keep-lock
+        {false, 24,        main, 0u},                     // GetAncestor(0) = genesis
+        {true,  78'801,    test, std::nullopt},
+        {true,  78'800,    test, 78'800u - 6},
+        {false, 100'000,   test, 100'000u - 6},
+    };
+    for (const auto& row : rows)
+        EXPECT_EQ(islock_prune_height_on_tip(row.cl, row.tip, row.p), row.want)
+            << "cl=" << row.cl << " tip=" << row.tip << " keep=" << row.p.keep_lock;
+}
+
+TEST(DashIslockLifetime, ChainLocksOffPrunesAtKeepLockDepth)
+{
+    LifetimeRig r(24);
+    Mempool& mp = r.st.mempool();
+    bool chainlocks_on = false;
+    r.m.set_chainlocks_enabled_fn([&] { return chainlocks_on; });
+    r.m.set_islock_lifetime_params({/*keep_lock=*/3, /*dip0008_height=*/1});
+
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/241);
+    const uint256 a = dash_txid(A);
+    r.lock(a, {{r.cbid, 0u}});
+    r.connect(r.block(2, {A}, 242), 2);
+    r.connect(r.block(3, {}, 243), 3);
+    r.connect(r.block(4, {}, 244), 4);
+    EXPECT_TRUE(mp.verified_islock_held(a)) << "tip 4 - keep 3 = 1 < 2";
+    r.connect(r.block(5, {}, 245), 5);
+    EXPECT_FALSE(mp.verified_islock_held(a)) << "tip 5 - keep 3 = 2: confirmed deep enough";
+
+    // ChainLocks on with DIP0008 active: a tip prunes nothing.
+    chainlocks_on = true;
+    const auto B = make_spend(r.cbid, 1, 80'000, /*salt=*/246);
+    const uint256 b = dash_txid(B);
+    r.lock(b, {{r.cbid, 1u}});
+    r.connect(r.block(6, {B}, 247), 6);
+    for (uint32_t h = 7; h <= 12; ++h) r.connect(r.block(h, {}, 260 + h), h);
+    EXPECT_TRUE(mp.verified_islock_held(b)) << "with ChainLocks on, only a ChainLock ends a lock";
+
+    // DIP0008 not active at the tip's parent: depth prunes again.
+    r.m.set_islock_lifetime_params({/*keep_lock=*/3, /*dip0008_height=*/100});
+    r.connect(r.block(13, {}, 273), 13);
+    EXPECT_FALSE(mp.verified_islock_held(b));
+}
+
+// With ChainLocks off the depth prune ends only locks whose own tx is that
+// deep (Dash Core RemoveConfirmedInstantSendLocks); a lock whose input another
+// tx spent stays (and still ends at a verified ChainLock on that block).
+TEST(DashIslockLifetime, ChainLocksOffDepthPruneKeepsALockWhoseInputAnotherTxSpent)
+{
+    LifetimeRig r(38);
+    Mempool& mp = r.st.mempool();
+    bool chainlocks_on = false;
+    r.m.set_chainlocks_enabled_fn([&] { return chainlocks_on; });
+    r.m.set_islock_lifetime_params({/*keep_lock=*/3, /*dip0008_height=*/1});
+    const uint256 a = dash_txid(make_spend(r.cbid, 0, 90'000, /*salt=*/381));
+    const auto C = make_spend(a, 0, 80'000, /*salt=*/382);   // built on a's tx
+    const uint256 c = dash_txid(C);
+    r.lock(a, {{r.cbid, 0u}});
+    r.lock(c, {{a, 0u}});
+    const auto X = make_spend(r.cbid, 0, 85'000, /*salt=*/383);   // another spend of a's input
+    const auto x2 = r.block(2, {X}, 384);
+    r.connect(x2, 2);
+    for (uint32_t h = 3; h <= 6; ++h) r.connect(r.block(h, {}, 380 + h), h);
+    EXPECT_TRUE(mp.verified_islock_held(a)) << "the depth prune ended a lock whose own tx is not mined";
+    EXPECT_TRUE(mp.verified_islock_held(c));
+    EXPECT_TRUE(mp.islock_txid_known(a));
+    // A verified ChainLock on that block still removes it and the lock built on it.
+    chainlocks_on = true;
+    r.chainlock(2, LifetimeRig::hash_of(x2));
+    EXPECT_FALSE(mp.verified_islock_held(a));
+    EXPECT_FALSE(mp.verified_islock_held(c));
+}
+
+// The verified store's byte cap is a safety bound only: at the cap the locks
+// awaiting a ChainLock leave first (oldest first), then the oldest
+// unconfirmed ones.
+TEST(DashIslockLifetime, ByteCapEvictsLocksAwaitingAChainLockFirst)
+{
+    LifetimeRig r(25);
+    Mempool& mp = r.st.mempool();
+    using S = dash::coin::IslockStore;
+    mp.set_verified_lock_byte_cap(6 * (S::kLockBytes + S::kInputBytes));
+    std::vector<MutableTransaction> t;
+    std::vector<uint256> id;
+    for (uint32_t i = 0; i < 6; ++i) {
+        t.push_back(make_spend(raw256(static_cast<uint8_t>(0x40 + i)), 0, 1'000, /*salt=*/250 + i));
+        id.push_back(dash_txid(t.back()));
+        r.lock(id.back(), {{raw256(static_cast<uint8_t>(0x40 + i)), 0u}});
+    }
+    // id[0], id[2], id[4] confirmed (awaiting a ChainLock); id[1], id[3], id[5] not.
+    r.connect(r.block(2, {t[0], t[2], t[4]}, 256), 2);
+    ASSERT_EQ(mp.verified_lock_count(), 6u);
+    ASSERT_EQ(mp.verified_locks_awaiting_chainlock(), 3u);
+
+    auto add = [&](uint8_t tag) {
+        const uint256 n = raw256(tag);
+        r.lock(n, {{raw256(static_cast<uint8_t>(tag + 1)), 0u}});
+        return n;
+    };
+    const uint256 n1 = add(0x90);
+    EXPECT_EQ(mp.verified_lock_count(), 6u);
+    EXPECT_FALSE(mp.verified_islock_held(id[0])) << "the oldest lock awaiting a ChainLock leaves first";
+    EXPECT_TRUE(mp.verified_islock_held(id[1]));
+    EXPECT_TRUE(mp.verified_islock_held(n1));
+    add(0x92);
+    add(0x94);
+    EXPECT_FALSE(mp.verified_islock_held(id[2]));
+    EXPECT_FALSE(mp.verified_islock_held(id[4]));
+    EXPECT_EQ(mp.verified_locks_awaiting_chainlock(), 0u);
+    for (size_t i : {1u, 3u, 5u}) EXPECT_TRUE(mp.verified_islock_held(id[i]));
+    add(0x96);
+    EXPECT_FALSE(mp.verified_islock_held(id[1])) << "then the oldest unconfirmed lock";
+    EXPECT_TRUE(mp.verified_islock_held(id[3]));
+    EXPECT_TRUE(mp.verified_islock_held(n1));
+    EXPECT_EQ(mp.verified_lock_count(), 6u);
+    EXPECT_EQ(mp.verified_locks_cap_evicted(), 4u);
+    EXPECT_LE(mp.verified_lock_bytes(), 6 * (S::kLockBytes + S::kInputBytes));
+}
+
+// Dash Core PreVerifyIsLock: a second lock on an input that already has a
+// verified lock is refused as a whole, before anything changes.
+TEST(DashIslockLifetime, ASecondVerifiedLockOnALockedOutpointIsRefusedWithNoEffect)
+{
+    LifetimeRig r(26);
+    Mempool& mp = r.st.mempool();
+    const std::pair<uint256, uint32_t> O{r.cbid, 0u};
+    const std::pair<uint256, uint32_t> O2{r.cbid, 1u};
+    const uint256 a = dash_txid(make_spend(r.cbid, 0, 90'000, /*salt=*/261));
+    r.lock(a, {O});
+    const auto X = make_spend(r.cbid, 1, 80'000, /*salt=*/262);   // spends O2
+    const uint256 x = dash_txid(X);
+    ASSERT_TRUE(mp.add_tx(X));
+    const size_t relay_outpoints = mp.islock_outpoint_count();
+
+    const uint256 b = raw256(0xB0);
+    const auto res = mp.add_verified_islock(b, {O2, O});
+    EXPECT_TRUE(res.refused);
+    EXPECT_EQ(res.outpoint, O);
+    EXPECT_EQ(res.held_by, a);
+    EXPECT_TRUE(mp.contains(x)) << "a refused lock evicted a pool tx";
+    EXPECT_FALSE(mp.islock_txid_known(b)) << "a refused lock wrote the relay-lane store";
+    EXPECT_EQ(mp.islock_outpoint_count(), relay_outpoints);
+    EXPECT_FALSE(mp.verified_islock_held(b));
+    EXPECT_TRUE(selected_contains(mp, x));
+
+    // Through the isdlock handler's two lanes: refused, the relay lane's copy
+    // revoked, and the N2 sink never called.
+    int sink_calls = 0;
+    r.m.set_on_verified_islock(
+        [&](const uint256&, const std::vector<std::pair<uint256, uint32_t>>&) { ++sink_calls; });
+    r.lock(b, {O2, O});
+    EXPECT_EQ(sink_calls, 0);
+    EXPECT_FALSE(mp.verified_islock_held(b));
+    EXPECT_FALSE(mp.islock_txid_known(b));
+    EXPECT_FALSE(mp.contains(x))
+        << "the relay lane runs first for the same message and evicts the spend of"
+           " the refused lock's other input";
+    EXPECT_EQ(mp.islock_outpoint_count(), relay_outpoints)
+        << "the refused lock's relay-lane entries are revoked";
+    EXPECT_TRUE(mp.verified_islock_held(a));
+    const auto Y = make_spend(r.cbid, 0, 70'000, /*salt=*/263);   // another spend of O
+    EXPECT_TRUE(mp.verified_islock_conflict_in(
+                    std::vector<dash::coin::Transaction>{dash::coin::Transaction(Y)},
+                    std::vector<uint256>{dash_txid(Y)}).has_value())
+        << "O stays locked to the first lock";
+
+    // The same lock again is not a second lock.
+    EXPECT_FALSE(mp.add_verified_islock(a, {O}).refused);
+}
+
+// T5. A locked tx leaves the pool: its lock stays, another spend of its input
+// is never selected, and re-asserting the lock evicts that spend.
+TEST(DashIslockLifetime, LockedOutpointStaysExcludedAfterItsTxLeavesThePool)
+{
+    LifetimeRig r(27);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/271);
+    const uint256 a = dash_txid(A);
+    ASSERT_TRUE(mp.add_tx(A));
+    r.lock(a, {{r.cbid, 0u}});
+    mp.remove_tx(a);
+    EXPECT_TRUE(mp.verified_islock_held(a)) << "a lock does not depend on its tx being pooled";
+    const auto B = make_spend(r.cbid, 0, 80'000, /*salt=*/272);
+    const uint256 b = dash_txid(B);
+    ASSERT_TRUE(mp.add_tx(B));
+    EXPECT_FALSE(selected_contains(mp, b));
+    r.lock(a, {{r.cbid, 0u}});
+    EXPECT_FALSE(mp.contains(b)) << "re-asserting the lock evicts the other spend";
+}
+
+// T6. A verified lock for an unconfirmed tx outlives 100,001 newer locks (no
+// count FIFO on the verified store any more).
+TEST(DashIslockLifetime, AnUnconfirmedLockOutlivesAHundredThousandNewerLocks)
+{
+    LifetimeRig r(28);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/281);
+    const uint256 a = dash_txid(A);
+    r.lock(a, {{r.cbid, 0u}});
+    for (uint32_t i = 0; i < 100'001u; ++i) {
+        uint256 t;
+        for (size_t k = 0; k < 4; ++k) t.data()[k] = static_cast<uint8_t>(i >> (8 * k));
+        t.data()[31] = 0x7e;
+        mp.add_verified_islock(t, {{t, 0u}});
+    }
+    EXPECT_EQ(mp.verified_lock_count(), 100'002u);
+    EXPECT_TRUE(mp.verified_islock_held(a));
+    const auto B = make_spend(r.cbid, 0, 80'000, /*salt=*/282);
+    const uint256 b = dash_txid(B);
+    ASSERT_TRUE(mp.add_tx(B));
+    EXPECT_FALSE(selected_contains(mp, b)) << "the lock on B's input rolled out";
+}
+
+// T11 (maintainer). A verified lock whose tx is neither pooled nor in a block
+// on record asks peers for it, the delivering peer first; one whose tx is
+// pooled asks nothing.
+TEST(DashIslockLifetime, VerifiedLockWithoutItsTxAsksTheDeliveringPeerOnce)
+{
+    LifetimeRig r(29);
+    Mempool& mp = r.st.mempool();
+    std::vector<std::pair<uint256, std::string>> asks;
+    r.m.set_on_locked_tx_missing(
+        [&](const uint256& t, const std::string& p, bool) { asks.emplace_back(t, p); });
+    const std::string peer = "198.51.100.7:9999";
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/291);
+    const uint256 a = dash_txid(A);
+    r.m.on_islock(a, {{r.cbid, 0u}});
+    r.m.on_new_isdlock({{r.cbid, 0u}}, a, raw256(0x33), r.sig, peer);
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0].first, a);
+    EXPECT_EQ(asks[0].second, peer);
+    EXPECT_TRUE(mp.locked_tx_missing(a));
+    // The same lock delivered again (another peer): held already, no new ask.
+    r.m.on_islock(a, {{r.cbid, 0u}});
+    r.m.on_new_isdlock({{r.cbid, 0u}}, a, raw256(0x33), r.sig, "198.51.100.8:9999");
+    EXPECT_EQ(asks.size(), 1u) << "a held lock asks for its tx once";
+
+    const auto B = make_spend(r.cbid, 1, 80'000, /*salt=*/292);
+    ASSERT_TRUE(mp.add_tx(B));
+    r.m.on_new_isdlock({{r.cbid, 1u}}, dash_txid(B), raw256(0x33), r.sig, peer);
+    EXPECT_EQ(asks.size(), 1u) << "a pooled tx is not asked for";
+
+    // The tx arrives and passes normal admission: no longer missing.
+    ASSERT_TRUE(mp.add_tx(A));
+    EXPECT_FALSE(mp.locked_tx_missing(a));
+    EXPECT_TRUE(selected_contains(mp, a));
+}
+
+// T11 (scheduler). One ask at a time, the delivering peer first, a peer not
+// asked yet on each retry, retried after the interval, given up after the
+// last attempt (the lock stays), dropped once the tx is held.
+TEST(DashIslockLifetime, LockedTxAskIsRetriedThenGivenUp)
+{
+    using Q = dash::coin::LockedTxRequester;
+    Q q;
+    const uint256 a = raw256(0xA1);
+    const std::vector<std::string> peers{"p1:9999", "p2:9999", "p3:9999"};
+    ASSERT_TRUE(q.want(a, peers[1]));
+    EXPECT_FALSE(q.want(a, peers[0])) << "already wanted";
+
+    auto s = q.tick(1'000, peers);
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].peer, peers[1]) << "the delivering peer first";
+    EXPECT_EQ(s[0].txid, a);
+    EXPECT_TRUE(q.tick(1'001, peers).empty()) << "one ask at a time";
+    EXPECT_TRUE(q.tick(1'029, peers).empty()) << "not before the retry interval";
+    s = q.tick(1'030, peers);
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_NE(s[0].peer, peers[1]) << "a retry goes to a peer not asked yet";
+    const std::string second = s[0].peer;
+    q.on_notfound(second, a);
+    EXPECT_EQ(q.outstanding(), 0u);
+    EXPECT_TRUE(q.tick(1'031, peers).empty()) << "notfound: the next ask still waits the interval";
+    s = q.tick(1'060, peers);
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_NE(s[0].peer, peers[1]);
+    EXPECT_NE(s[0].peer, second);
+    s = q.tick(1'090, peers);
+    ASSERT_EQ(s.size(), 1u) << "fourth attempt";
+    EXPECT_TRUE(q.tick(1'120, peers).empty());
+    EXPECT_EQ(q.tracked(), 0u);
+    EXPECT_EQ(q.counters().gave_up, 1u);
+    EXPECT_EQ(q.counters().asked, 4u);
+
+    // The tx arrives: nothing more is asked.
+    Q q2;
+    q2.want(a, peers[0]);
+    ASSERT_EQ(q2.tick(0, peers).size(), 1u);
+    EXPECT_TRUE(q2.on_tx(a));
+    EXPECT_EQ(q2.outstanding(), 0u);
+    EXPECT_TRUE(q2.tick(100, peers).empty());
+    // A txid no longer wanted when its ask is due is dropped.
+    Q q3;
+    q3.want(a, peers[0]);
+    EXPECT_TRUE(q3.tick(0, peers, [](const uint256&) { return false; }).empty());
+    EXPECT_EQ(q3.tracked(), 0u);
+}
+
+TEST(DashIslockLifetime, LockedTxAsksAreBoundedPerPeerAndInTotal)
+{
+    using Q = dash::coin::LockedTxRequester;
+    Q::Limits lim;
+    lim.total = 40;
+    Q q(lim);
+    auto txid = [](uint32_t i) {
+        uint256 t;
+        for (size_t k = 0; k < 4; ++k) t.data()[k] = static_cast<uint8_t>(i >> (8 * k));
+        t.data()[31] = 0x5d;
+        return t;
+    };
+    for (uint32_t i = 0; i < 30; ++i) q.want(txid(i), "A");
+    auto s = q.tick(0, {"A", "B"});
+    EXPECT_EQ(s.size(), 30u);
+    EXPECT_EQ(q.outstanding_for("A"), 16u) << "at most 16 asks per peer";
+    EXPECT_EQ(q.outstanding_for("B"), 14u);
+    for (uint32_t i = 100; i < 130; ++i) q.want(txid(i), "B");
+    s = q.tick(1, {"A", "B", "C"});
+    EXPECT_EQ(s.size(), 10u);
+    EXPECT_EQ(q.outstanding(), 40u) << "at most `total` asks in all";
+    for (const char* p : {"A", "B", "C"}) EXPECT_LE(q.outstanding_for(p), 16u) << p;
+    q.on_peer_gone("A");
+    EXPECT_EQ(q.outstanding_for("A"), 0u);
+    EXPECT_EQ(q.outstanding(), 24u);
+
+    Q::Limits small;
+    small.max_tracked = 3;
+    Q q2(small);
+    for (uint32_t i = 0; i < 5; ++i) q2.want(txid(200 + i), "");
+    EXPECT_EQ(q2.tracked(), 3u) << "the oldest leave first";
+    EXPECT_FALSE(q2.wanted(txid(200)));
+    EXPECT_TRUE(q2.wanted(txid(204)));
+}
+
+// The confirming block leaves the active chain: its position is cleared, the
+// lock stays, and a tx no longer held is asked for. The new branch's block
+// holding the tx records the position again.
+TEST(DashIslockLifetime, BlockLeavingTheChainClearsItsPositionAndAsksForTheTx)
+{
+    LifetimeRig r(30);
+    Mempool& mp = r.st.mempool();
+    std::vector<std::pair<uint256, std::string>> asks;
+    r.m.set_on_locked_tx_missing(
+        [&](const uint256& t, const std::string& p, bool) { asks.emplace_back(t, p); });
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/301);
+    const uint256 a = dash_txid(A);
+    ASSERT_TRUE(mp.add_tx(A));
+    r.lock(a, {{r.cbid, 0u}});
+    EXPECT_TRUE(asks.empty());
+    const auto blk = r.block(2, {A}, /*salt=*/302);
+    r.connect(blk, 2);
+    ASSERT_TRUE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_FALSE(mp.locked_tx_missing(a));
+
+    r.active[2] = raw256(0xE3);
+    r.m.on_sml_reorg();
+    EXPECT_FALSE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_FALSE(mp.lock_mined_at(a, false).has_value()) << "the relay-lane copy too";
+    EXPECT_TRUE(mp.verified_islock_held(a));
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0].first, a);
+    EXPECT_TRUE(mp.locked_tx_missing(a));
+
+    const auto blk2 = r.block(2, {A}, /*salt=*/303);
+    r.connect(blk2, 2);
+    ASSERT_TRUE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a, true)->hash, LifetimeRig::hash_of(blk2));
+    EXPECT_FALSE(mp.locked_tx_missing(a));
+    EXPECT_EQ(asks.size(), 1u);
+}
+
+// The relay-lane (unverified) store follows the same lifetime: a block
+// connect does not end its entries; a ChainLock on that block does.
+TEST(DashIslockLifetime, RelayLaneLocksFollowTheSameLifetime)
+{
+    LifetimeRig r(31);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/311);
+    const uint256 a = dash_txid(A);
+    ASSERT_TRUE(mp.add_tx(A));
+    r.m.on_islock(a, {{r.cbid, 0u}});
+    const auto blk = r.block(2, {A}, /*salt=*/312);
+    r.connect(blk, 2);
+    EXPECT_TRUE(mp.islock_txid_known(a)) << "a block connect ended a relay-lane lock";
+    EXPECT_EQ(mp.islock_outpoint_count(), 1u);
+    ASSERT_TRUE(mp.lock_mined_at(a, false).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a, false)->height, 2u);
+    const auto B = make_spend(r.cbid, 0, 80'000, /*salt=*/313);
+    ASSERT_TRUE(mp.add_tx(B));
+    EXPECT_FALSE(selected_contains(mp, dash_txid(B)));
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_FALSE(mp.islock_txid_known(a));
+    EXPECT_EQ(mp.islock_outpoint_count(), 0u);
+}
+
+// ── Cost of a wide lock ───────────────────────────────────────────────────────
+// A lock with MAX_ISDLOCK_INPUTS inputs: removal of a lock input is O(log n)
+// and a revoke is one pass. Pinned by IslockStore::input_steps (input-set
+// elements visited by removals: at most one per input per path), plus a wall
+// bound relative to the same lock's relay-lane add (generous, host-neutral).
+
+namespace {
+
+std::vector<std::pair<uint256, uint32_t>> wide_inputs(uint8_t tag, size_t n)
+{
+    std::vector<std::pair<uint256, uint32_t>> v;
+    v.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        uint256 h;
+        for (size_t k = 0; k < 4; ++k) h.data()[k] = static_cast<uint8_t>(i >> (8 * k));
+        h.data()[30] = tag;
+        h.data()[31] = 0xd5;
+        v.emplace_back(h, static_cast<uint32_t>(i & 3));
+    }
+    return v;
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+constexpr size_t kWideInputs = dash::coin::p2p::MAX_ISDLOCK_INPUTS;
+// A path may cost this many times the same lock's relay-lane add, plus slack.
+constexpr double kWideRatio = 20.0;
+constexpr double kWideSlackMs = 100.0;
+
+} // namespace
+
+// The relay lane applies a lock the BLS lane then refuses: the revoke is one
+// pass over the lock.
+TEST(DashIslockLifetime, AWideLockIsRevokedInOnePass)
+{
+    RevokeRig r(91);
+    Mempool& mp = r.st.mempool();
+    r.verifier(false);
+    const auto in = wide_inputs(0x01, kWideInputs);
+    const uint256 t = raw256(0xD1);
+    auto t0 = std::chrono::steady_clock::now();
+    r.m.on_islock(t, in);
+    const double add_ms = ms_since(t0);
+    ASSERT_EQ(mp.islock_outpoint_count(), kWideInputs);
+    const uint64_t steps0 = mp.lock_store_input_steps();
+    t0 = std::chrono::steady_clock::now();
+    r.m.on_new_isdlock(in, t, raw256(0x33), r.sig);
+    const double revoke_ms = ms_since(t0);
+    const uint64_t steps = mp.lock_store_input_steps() - steps0;
+    EXPECT_EQ(mp.islock_outpoint_count(), 0u);
+    EXPECT_FALSE(mp.islock_txid_known(t));
+    EXPECT_LE(steps, 2 * kWideInputs) << "input removal must cost O(1) visits per input";
+    EXPECT_LE(revoke_ms, kWideRatio * add_ms + kWideSlackMs)
+        << "add " << add_ms << " ms, revoke " << revoke_ms << " ms";
+}
+
+// A second relay-lane lock names the same inputs and takes them over.
+TEST(DashIslockLifetime, AWideLockTakeoverRemovesEachInputOnce)
+{
+    RevokeRig r(92);
+    Mempool& mp = r.st.mempool();
+    const auto in = wide_inputs(0x02, kWideInputs);
+    auto t0 = std::chrono::steady_clock::now();
+    r.m.on_islock(raw256(0xD2), in);
+    const double add_ms = ms_since(t0);
+    const uint64_t steps0 = mp.lock_store_input_steps();
+    t0 = std::chrono::steady_clock::now();
+    r.m.on_islock(raw256(0xD3), in);
+    const double takeover_ms = ms_since(t0);
+    const uint64_t steps = mp.lock_store_input_steps() - steps0;
+    EXPECT_EQ(mp.islock_outpoint_count(), kWideInputs);
+    EXPECT_LE(steps, 2 * kWideInputs) << "input removal must cost O(1) visits per input";
+    EXPECT_LE(takeover_ms, kWideRatio * add_ms + kWideSlackMs)
+        << "add " << add_ms << " ms, takeover " << takeover_ms << " ms";
+}
+
+// An unverified copy naming a VERIFIED txid with MAX_ISDLOCK_INPUTS inputs:
+// its revoke takes the per-input path (the verified lock stays), each input
+// removed once.
+TEST(DashIslockLifetime, AWideCopyOfAVerifiedTxidIsRevokedPerInputOnce)
+{
+    RevokeRig r(95);
+    Mempool& mp = r.st.mempool();
+    const uint256 t = raw256(0xD5);
+    r.verifier(true);
+    r.deliver(t, {{raw256(0x70), 1u}});
+    ASSERT_TRUE(mp.verified_islock_held(t));
+    r.verifier(false);
+    const auto in = wide_inputs(0x05, kWideInputs);
+    auto t0 = std::chrono::steady_clock::now();
+    r.m.on_islock(t, in);
+    const double add_ms = ms_since(t0);
+    const uint64_t steps0 = mp.lock_store_input_steps();
+    t0 = std::chrono::steady_clock::now();
+    r.m.on_new_isdlock(in, t, raw256(0x33), r.sig);
+    const double revoke_ms = ms_since(t0);
+    const uint64_t steps = mp.lock_store_input_steps() - steps0;
+    EXPECT_EQ(mp.islock_outpoint_count(), 1u) << "only the verified lock's outpoint stays";
+    EXPECT_TRUE(mp.verified_islock_held(t));
+    EXPECT_TRUE(mp.islock_txid_known(t));
+    EXPECT_LE(steps, 2 * kWideInputs) << "input removal must cost O(1) visits per input";
+    EXPECT_LE(revoke_ms, kWideRatio * add_ms + kWideSlackMs)
+        << "add " << add_ms << " ms, revoke " << revoke_ms << " ms";
+}
+
+// A fresh wide lock while the recent-spend record holds 100 blocks: an input
+// no recorded block spent costs one lookup.
+TEST(DashIslockLifetime, AWideLockWithAFullSpendRecordStaysCheap)
+{
+    RevokeRig base(93);
+    const auto in = wide_inputs(0x03, kWideInputs);
+    auto t0 = std::chrono::steady_clock::now();
+    base.m.on_islock(raw256(0xD4), in);
+    const double base_ms = ms_since(t0);
+
+    RevokeRig r(94);
+    r.m.set_require_seeded_mn_set(true);
+    for (uint32_t h = 2; h < 102; ++h) {
+        MutableTransaction tx;
+        tx.version = 1;
+        tx.type = 0;
+        tx.locktime = 0x7a000000u ^ h;
+        for (uint32_t i = 0; i < 1999; ++i) {
+            uint256 p;
+            for (size_t k = 0; k < 4; ++k) p.data()[k] = static_cast<uint8_t>((h * 2000u + i) >> (8 * k));
+            p.data()[31] = 0x9c;
+            tx.vin.push_back(make_input(p, i & 7));
+        }
+        tx.vout.push_back(make_output(1));
+        auto blk = make_block({make_coinbase({1'000}, 0x77000000u ^ h), tx}, 0x5000u + h);
+        std::vector<uint256> ids;
+        for (const auto& x : blk.m_txs) ids.push_back(dash_txid(x));
+        blk.m_merkle_root = dash::coin::compute_merkle_root(ids);
+        r.m.on_block_connected(blk, h);
+    }
+    ASSERT_EQ(r.st.mempool().recent_chain_spend_blocks(), 100u);
+    t0 = std::chrono::steady_clock::now();
+    r.m.on_islock(raw256(0xD4), in);
+    const double ring_ms = ms_since(t0);
+    EXPECT_LE(ring_ms, kWideRatio * base_ms + kWideSlackMs)
+        << "empty record " << base_ms << " ms, full record " << ring_ms << " ms";
+}
+
+// A fork body holding a locked tx connects while another block holds its
+// height; the chain then switches onto it. The lock takes that block (now on
+// the active chain) as its position, and its ChainLock ends the lock.
+TEST(DashIslockLifetime, ABodyThatBecomesActiveAfterASwitchConfirmsItsLocks)
+{
+    LifetimeRig r(34);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/341);
+    const uint256 a = dash_txid(A);
+    r.lock(a, {{r.cbid, 0u}});
+    const auto y2 = r.block(2, {}, /*salt=*/342);
+    r.connect(y2, 2);
+    const auto x2 = r.block(2, {A}, /*salt=*/343);
+    r.m.on_block_connected(x2, 2);            // arrives while y2 holds h=2
+    mp.remove_for_block(x2);
+    EXPECT_FALSE(mp.lock_mined_at(a, true).has_value()) << "not the active chain's block yet";
+
+    r.active[2] = LifetimeRig::hash_of(x2);   // the chain switches onto x2
+    r.m.on_sml_reorg();
+    ASSERT_TRUE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a, true)->hash, LifetimeRig::hash_of(x2));
+    ASSERT_TRUE(mp.lock_mined_at(a, false).has_value()) << "the relay-lane copy too";
+    EXPECT_TRUE(mp.verified_islock_held(a));
+    r.chainlock(2, LifetimeRig::hash_of(x2));
+    EXPECT_FALSE(mp.verified_islock_held(a));
+}
+
+// A lock adopted when the newest recorded block holding its tx is a fork
+// body: a ChainLock clears that position and the lock takes the on-chain block
+// holding its tx; it ends only with that block's ChainLock.
+TEST(DashIslockLifetime, APositionNamingAForkBodyMovesToTheOnChainBlock)
+{
+    LifetimeRig r(35);
+    Mempool& mp = r.st.mempool();
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/351);
+    const uint256 a = dash_txid(A);
+    const auto y2 = r.block(2, {A}, /*salt=*/352);
+    r.connect(y2, 2);
+    const auto x2 = r.block(2, {A}, /*salt=*/353);   // a fork body holding A too
+    r.m.on_block_connected(x2, 2);
+    r.lock(a, {{r.cbid, 0u}});
+    ASSERT_TRUE(mp.lock_mined_at(a, true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a, true)->hash, LifetimeRig::hash_of(x2)) << "the newest recorded block";
+    r.active[1] = raw256(0x01);
+    r.chainlock(1, raw256(0x01));
+    EXPECT_TRUE(mp.verified_islock_held(a)) << "a ChainLock below its block prunes nothing";
+    EXPECT_EQ(mp.lock_mined_at(a, true)->hash, LifetimeRig::hash_of(x2));
+    const auto z3 = r.block(3, {}, /*salt=*/354);
+    r.connect(z3, 3);
+    r.chainlock(3, LifetimeRig::hash_of(z3));
+    EXPECT_FALSE(mp.verified_islock_held(a))
+        << "the fork body's position cleared, y2 (on chain, h=2) taken, ChainLocked at 3";
+}
+
+// A verified clsig at a height a block's CbTx committed first (the coinbase
+// bestCL is already there) still prunes the locks confirmed at or below it.
+TEST(DashIslockLifetime, AVerifiedClsigAtACbTxCommittedHeightPrunes)
+{
+    LifetimeRig r(36);
+    Mempool& mp = r.st.mempool();
+    int verified = 0;
+    r.m.set_chainlock_verify_fn([&](int32_t, const uint256&, const std::array<uint8_t, 96>&) {
+        ++verified;
+        return true;
+    });
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/361);
+    const uint256 a = dash_txid(A);
+    r.lock(a, {{r.cbid, 0u}});
+    const auto blk = r.block(2, {A}, /*salt=*/362);
+    r.connect(blk, 2);
+    std::array<uint8_t, 96> s{};
+    r.st.set_best_cl(2, s, dash::coin::ClProvenance::ChainCommitted);   // a CbTx committed h=2
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_EQ(verified, 1);
+    EXPECT_FALSE(mp.verified_islock_held(a));
+    EXPECT_EQ(r.st.best_cl_height(), 2) << "the coinbase bestCL rule is unchanged";
+    // Not above the last ChainLock pruned at: not even verified.
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    EXPECT_EQ(verified, 1);
+    // Refused by the verifier: prunes nothing.
+    const auto B = make_spend(r.cbid, 1, 80'000, /*salt=*/363);
+    const uint256 b = dash_txid(B);
+    r.lock(b, {{r.cbid, 1u}});
+    const auto blk3 = r.block(3, {B}, /*salt=*/364);
+    r.connect(blk3, 3);
+    r.m.set_chainlock_verify_fn([](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return false; });
+    r.chainlock(3, LifetimeRig::hash_of(blk3));
+    EXPECT_TRUE(mp.verified_islock_held(b));
+}
+
+// At the byte cap the locks awaiting a ChainLock leave deepest first (lowest
+// position height), whatever their adoption order; unconfirmed ones after.
+TEST(DashIslockLifetime, ByteCapEvictsTheDeepestConfirmedLockFirst)
+{
+    LifetimeRig r(37);
+    Mempool& mp = r.st.mempool();
+    using S = dash::coin::IslockStore;
+    mp.set_verified_lock_byte_cap(4 * (S::kLockBytes + S::kInputBytes));
+    // u0 unconfirmed (oldest), m5 confirmed at h=5 (adopted second), m3
+    // confirmed at h=3 (adopted third), u1 unconfirmed.
+    auto make = [&](uint32_t vout, uint32_t salt) {
+        const auto tx = make_spend(r.cbid, vout, 40'000, salt);
+        r.lock(dash_txid(tx), {{r.cbid, vout}});
+        return tx;
+    };
+    const auto U0 = make(0, 371);
+    const auto M5 = make(1, 372);
+    const auto M3 = make(2, 373);
+    const auto U1 = make(3, 374);
+    r.connect(r.block(2, {}, 375), 2);
+    r.connect(r.block(3, {M3}, 376), 3);
+    r.connect(r.block(4, {}, 377), 4);
+    r.connect(r.block(5, {M5}, 378), 5);
+    ASSERT_EQ(mp.verified_lock_count(), 4u);
+    ASSERT_EQ(mp.verified_locks_awaiting_chainlock(), 2u);
+
+    r.lock(raw256(0xE1), {{raw256(0xE2), 0u}});
+    EXPECT_FALSE(mp.verified_islock_held(dash_txid(M3))) << "the deepest confirmed lock first";
+    EXPECT_TRUE(mp.verified_islock_held(dash_txid(M5)));
+    r.lock(raw256(0xE3), {{raw256(0xE4), 0u}});
+    EXPECT_FALSE(mp.verified_islock_held(dash_txid(M5)));
+    EXPECT_TRUE(mp.verified_islock_held(dash_txid(U0))) << "confirmed locks before unconfirmed ones";
+    r.lock(raw256(0xE5), {{raw256(0xE6), 0u}});
+    EXPECT_FALSE(mp.verified_islock_held(dash_txid(U0))) << "then the oldest unconfirmed lock";
+    EXPECT_TRUE(mp.verified_islock_held(dash_txid(U1)));
+    EXPECT_EQ(mp.verified_locks_cap_evicted(), 3u);
+}
+
+// A tx given up on is not asked for again when its lock comes back, for a
+// while; a position clear (its confirming block left the chain) asks again.
+TEST(DashIslockLifetime, AGivenUpLockedTxIsNotAskedForAgainSoon)
+{
+    using Q = dash::coin::LockedTxRequester;
+    Q q;
+    const uint256 a = raw256(0xA7);
+    const std::vector<std::string> peers{"p1:9999"};
+    ASSERT_TRUE(q.want(a, peers[0], 1'000));
+    for (int64_t now = 1'000; now <= 1'120; now += 30) q.tick(now, peers);
+    ASSERT_EQ(q.counters().gave_up, 1u);
+    EXPECT_FALSE(q.want(a, peers[0], 1'200)) << "given up on lately";
+    EXPECT_EQ(q.counters().held_back, 1u);
+    EXPECT_TRUE(q.want(a, "", 1'210, /*after_clear=*/true)) << "its confirming block left the chain";
+    Q q2;
+    q2.want(a, peers[0], 0);
+    for (int64_t now = 0; now <= 120; now += 30) q2.tick(now, peers);
+    ASSERT_EQ(q2.gave_up_remembered(), 1u);
+    EXPECT_TRUE(q2.want(a, peers[0], 120 + q2.limits().gave_up_secs)) << "after gave_up_secs";
+}
+
+// The store on its own: index, positions, eviction order, children.
+TEST(DashIslockLifetime, LockStoreKeepsItsIndexesConsistent)
+{
+    using S = dash::coin::IslockStore;
+    using dash::coin::ChainPos;
+    S s;
+    const uint256 t1 = raw256(0x11), t2 = raw256(0x22), t3 = raw256(0x33);
+    const S::Outpoint o1{raw256(0x01), 0}, o2{raw256(0x02), 1}, c1{t1, 0};
+    EXPECT_TRUE(s.add(t1));
+    EXPECT_FALSE(s.add(t1));
+    s.claim(t1, o1);
+    s.claim(t1, o2);
+    EXPECT_EQ(s.bytes(), S::kLockBytes + 2 * S::kInputBytes);
+    s.add(t2);
+    EXPECT_EQ(s.claim(t2, o2), std::optional<uint256>(t1)) << "an overwrite names the previous lock";
+    EXPECT_EQ(s.find(t1)->inputs.size(), 1u);
+    s.add(t3);
+    s.claim(t3, c1);                                    // spends t1's output
+    EXPECT_EQ(s.children_of(t1), std::vector<uint256>{t3});
+    const ChainPos p5{5, raw256(0x55)}, p6{6, raw256(0x66)};
+    s.set_mined(t1, p5);
+    s.set_conflict(t2, p5);
+    s.set_mined(t3, p6);
+    EXPECT_EQ(s.blocks(5u).size(), 1u);
+    EXPECT_EQ(s.blocks().size(), 2u);
+    EXPECT_EQ(s.at_block({5, raw256(0x55)}).size(), 2u);
+    EXPECT_EQ(s.awaiting_chainlock_count(), 3u);
+    EXPECT_EQ(s.eviction_candidate(uint256{}), std::optional<uint256>(t1));
+    EXPECT_EQ(s.clear_block({5, raw256(0x55)}), std::vector<uint256>{t1});
+    EXPECT_EQ(s.awaiting_chainlock_count(), 1u);
+    EXPECT_EQ(s.eviction_candidate(uint256{}), std::optional<uint256>(t3)) << "awaiting first";
+    EXPECT_TRUE(s.erase(t1));
+    EXPECT_EQ(s.owner(o1), nullptr);
+    EXPECT_NE(s.owner(o2), nullptr);
+    EXPECT_EQ(s.blocks().size(), 1u);
+    EXPECT_TRUE(s.erase(t3));
+    EXPECT_TRUE(s.blocks().empty());
+    EXPECT_TRUE(s.erase(t2));
+    EXPECT_EQ(s.bytes(), 0u);
+    EXPECT_EQ(s.outpoint_count(), 0u);
 }
 
 // ═══ 4. FAIL-CLOSED — real BLS (gated on the dashbls backend) ════════════════
