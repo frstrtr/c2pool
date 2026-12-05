@@ -47,8 +47,12 @@
 //              prune and a restart (K_BLO, K_BWORK): the same profile, the same
 //              verdict on a candidate bound from below the prune root;
 //   bwkeep     two joined nodes on one chain with different
-//              --pathb-body-keep, pruned and restarted: the same profile and
-//              the same verdict;
+//              --pathb-body-keep (6,000 and 10), pruned at different roots and
+//              restarted: the same profile and the same verdict;
+//   ebjoined   a joined node restarted from its unpruned store (the P-37
+//              floor at or below its adopt bound): a receipt whose tip lies
+//              below the restart root carried on the best tip is placed as
+//              at the session's node, the same lane digest;
 //   youngr     a young joined node and its restart (a plain full node): the
 //              same carrier, corrupted carrier and HELLO give the same
 //              verdicts, tokens and bans; the session's candidate attempt
@@ -1320,7 +1324,7 @@ void follow(Harness& h, std::size_t j, std::size_t s, const KatNode& a) {
 
 void bwjoin() {
     const auto t0 = std::chrono::steady_clock::now();
-    JoinNet net(900);
+    JoinNet net(1000);
     const std::uint64_t L = 6000;
     KatNode a(net, kJ);
     grow(a, L);
@@ -1352,8 +1356,8 @@ void bwjoin() {
           "bwjoin: an unpruned joined store restarted counts from x1 + 1 (" + std::to_string(x1 + 1) + "), the profile of its "
           "session (lowest height " + std::to_string(q1 && q1->lowest() ? *q1->lowest() : 0) + ", x0 - 1 at "
                   + std::to_string(h_pos(x0 - 1)) + ")");
-    // follow the chain, prune above x1 + 1, restart
-    grow(a, 1800);
+    // follow the chain to 10,000, prune above x1 + 1, restart
+    grow(a, 4000);
     follow(h, j, jd.s, a);
     const pb::PathbNode::PruneReport pr = h[j].prune(h.now);
     const auto pj = h[j].bound_work_a();
@@ -1381,7 +1385,7 @@ void bwjoin() {
 
 void bwkeep() {
     const auto t0 = std::chrono::steady_clock::now();
-    JoinNet net(900);
+    JoinNet net(1000);
     const std::uint64_t L = 6000;
     KatNode a(net, kJ);
     grow(a, L);
@@ -1389,7 +1393,8 @@ void bwkeep() {
     const std::size_t s = h.nodes.size();
     h.nodes.push_back(server_from(h, a, kJ, s));
     const auto keep = [](std::uint64_t n) { return [n](pb::PathbNodeConfig& c) { c.body_keep = n; }; };
-    const std::function<void(pb::PathbNodeConfig&)> k1 = nullptr, k2 = keep(10);
+    // at the tip 10,000: --pathb-body-keep 6,000 roots the tree at 4,001, 10 at the own body horizon above it
+    const std::function<void(pb::PathbNodeConfig&)> k1 = keep(6000), k2 = keep(10);
     std::vector<std::size_t> js;
     std::vector<MemoryKv*> kvs;
     for (const auto& k : {k1, k2}) {
@@ -1404,7 +1409,7 @@ void bwkeep() {
         kvs.push_back(h.kvs.back().get());
     }
     const std::uint64_t x1a = h[js[0]].joined()->x1, x1b = h[js[1]].joined()->x1;
-    grow(a, 1800);
+    grow(a, 4000);
     std::vector<std::uint64_t> roots;
     std::vector<std::shared_ptr<const pb::BoundWork>> session, after;
     std::vector<std::size_t> rs;
@@ -1439,6 +1444,57 @@ void bwkeep() {
           std::string("bwkeep: rule (4) on a candidate bound from below the higher root: the same verdict (") + (v0 ? "yes" : "no")
                   + " / " + (v1 ? "yes" : "no") + ", in the session " + (vs ? "yes" : "no") + ")");
     std::printf("  bwkeep: %.1f s\n", secs_since(t0));
+}
+
+
+// ---------------------------------------------------------------------------
+// ebjoined (a restarted joined node and the restart's P-37 floor): a node joined at 6,000 (J_0) follows the chain to
+// 7,000 and restarts from its unpruned store (the floor at or below its adopt bound: no completeness fault below x0);
+// a carrier on the best tip carrying a receipt whose tip t lies on the best chain below the restart root R = L - J,
+// H(t) = H(L) - 97 < H(R), h(r) = h(t) + 2 open at L (window(t) reads bins placed at positions the adoption batch
+// wrote): the restarted node places it as the session's node (no BAN at row 26), the same lane digest.
+void ebjoined() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    KatNode a(net, kJ);
+    grow(a, 6000);
+    Harness h(net);
+    const Joined jd = join_at(h, net, a, kJ);
+    check(jd.ok, "ebjoined: joined at 6,000");
+    if (!jd.ok) return;
+    const std::size_t j = jd.jn.j;
+    MemoryKv& kv = *h.kvs.back();
+    grow(a, 1000);
+    follow(h, j, jd.s, a);
+    const std::uint64_t L = a.store.tip_pos(), R = L - kJ;
+    pb::StoreFault f = pb::StoreFault::None;
+    const std::size_t r = restarted(h, net, kv, nullptr, f);
+    const pb::JoinedState& js = *h[j].joined();
+    std::printf("  ebjoined: x0 %llu x1 %llu L %llu R %llu; restart fault %d, entry_floor b0 + %llu, adopt bound b0 + %llu\n",
+                (unsigned long long)js.x0, (unsigned long long)js.x1, (unsigned long long)L, (unsigned long long)R,
+                static_cast<int>(f), (unsigned long long)(r == SIZE_MAX ? 0 : h[r].store().entry_floor() - kLaneB0),
+                (unsigned long long)(h[j].store().adopt_bound().value_or(kLaneB0) - kLaneB0));
+    check(r != SIZE_MAX && h[r].lane_digest() == h[j].lane_digest(),
+          "ebjoined: the unpruned joined store restarted at " + std::to_string(L) + " loads, live-equal");
+    if (r == SIZE_MAX) return;
+    const std::uint64_t HL = a.tree.best().H;
+    std::uint64_t tpos = 1;
+    while (a.node(at_pos(a, tpos)).H + 97 < HL) ++tpos;
+    const pb::Hash32 tid = at_pos(a, tpos);
+    const pb::ReceiptBodyV3 rr = body_on(a, tid, a.node(tid).h + 2, 1, 990001);
+    const pb::CarrierBodyV3 c = carrier_on(a, a.tree.best().id, h_pos(L + 1), {rr}, 2, 990002);
+    h.mon_tip = std::max<std::uint64_t>(h.mon_tip, h_pos(L + 1) + 1);
+    const std::vector<std::uint8_t> frame = *pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max);
+    const pb::NodeEventResult ej = h[j].on_carrier(jd.s, frame);
+    const pb::NodeEventResult er = h[r].on_carrier(jd.s, frame);
+    h.q.clear();
+    check(tpos < R && a.node(tid).H < a.node(at_pos(a, R)).H && ej.action == pb::NodeAction::Placed
+                  && er.action == pb::NodeAction::Placed && er.admit.verdict == ej.admit.verdict
+                  && h[r].lane_digest() == h[j].lane_digest(),
+          "ebjoined: a receipt on t at " + std::to_string(tpos) + " (below R, H(t) < H(R)) carried on the best tip: placed "
+          "at the restarted node as at the session's node (" + desc(er.admit) + " / " + desc(ej.admit) + "), the same lane "
+          "digest");
+    std::printf("  ebjoined: %.1f s\n", secs_since(t0));
 }
 
 
@@ -1772,7 +1828,7 @@ void bwyoung() {
         return;
     }
     MemoryKv& kv = *h.kvs.back();
-    grow(a, 1800);
+    grow(a, 5400);  // the tip 6,000: the own body horizon above position 1
     follow(h, jn.j, s, a);
     const pb::PathbNode::PruneReport pr = h[jn.j].prune(h.now);
     const auto pj = h[jn.j].bound_work_a();
@@ -1863,7 +1919,7 @@ void youngr() {
 // bwrr: a joined node restarted, then following its chain and pruning as a restarted node (K_BWORK from x1 + 1),
 // restarted again: the same profile both times.
 void bwrr() {
-    JoinNet net(900);
+    JoinNet net(1000);
     const std::uint64_t L = 6000;
     KatNode a(net, kJ);
     grow(a, L);
@@ -1886,7 +1942,7 @@ void bwrr() {
         check(false, "bwrr: the first restart");
         return;
     }
-    grow(a, 1800);
+    grow(a, 4000);
     follow(h, r1, s, a);
     const pb::PathbNode::PruneReport pr = h[r1].prune(h.now);
     const auto p1 = h[r1].bound_work_a();
@@ -2055,7 +2111,7 @@ void prunedj() {
     MemoryKv& kv = *h.kvs.back();
     const std::uint64_t x0 = h[j].joined()->x0;
     const std::optional<std::uint64_t> ab_session = h[j].store().adopt_bound();
-    grow(a, 1800);
+    grow(a, 3000);  // the tip 9,000: the own body horizon above x0
     follow(h, j, s, a);
     const pb::PathbNode::PruneReport pr = h[j].prune(h.now);
     MemoryKv kvq = kv, kvp = kv;
@@ -3288,6 +3344,7 @@ int main(int argc, char** argv) {
                                 {"below", below, 59},
                                 {"bwjoin", bwjoin, 45},
                                 {"bwkeep", bwkeep, 60},
+                                {"ebjoined", ebjoined, 45},
                                 {"bwyoung", bwyoung, 13},
                                 {"youngr", youngr, 3},
                                 {"bwrr", bwrr, 39},

@@ -60,6 +60,12 @@ if(BUILD_TESTING)
     # Header rules on the anchored root + the stored-chain check (store kept
     # only when it is this chain's; otherwise moved aside as .bad-<time>).
     target_sources(bch_asert_kat_test PRIVATE header_store_kat_test.cpp)
+    # Header target range, per-header work and stored-chain re-verification
+    # (genesis-rooted mainnet and regtest params).
+    target_sources(bch_asert_kat_test PRIVATE header_work_kat_test.cpp)
+    # A share's block is broadcast only when the network can accept it after
+    # its parent (found_block_sink.hpp).
+    target_sources(bch_asert_kat_test PRIVATE found_block_sink_kat_test.cpp)
     # The sharechain explorer / share page / stats views (bch::dashboard,
     # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
     # target CI already builds and runs covers them.
@@ -332,6 +338,13 @@ if(BUILD_TESTING)
     # listen(); it needs the two config TUs the dialer KAT already adds below.
     # Invoked from main() via run_listen_port_guard_checks(); no new executable.
     target_sources(bch_embedded_block_broadcast_test PRIVATE listen_port_guard_test.cpp)
+    # One link per peer node (one_link_per_peer_test.cpp) rides the same EXISTING
+    # allowlisted target: it drives the real bch::Node (node.cpp +
+    # protocol_legacy.cpp, already compiled here). Invoked from main() via
+    # run_one_link_per_peer_checks(); no new executable.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE one_link_per_peer_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
     # v35 CashAddr gentx fix KATs ride the same EXISTING allowlisted target (no
     # new executable, no build.yml change):
     #   v35_address_kat_test.cpp  address -> script vectors from the python rule,
@@ -360,6 +373,9 @@ if(BUILD_TESTING)
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
+    # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
+    # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 
@@ -379,8 +395,14 @@ if(BUILD_TESTING)
         stratum_merkle_branch_test.cpp
         template_topology_spend_test.cpp
         work_source_authorize_refusal_test.cpp
+        stratum_ibd_gate_test.cpp
+        share_payout_kat_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # stratum_ibd_gate_test.cpp (no jobs during header IBD) checks that the
+    # pool entrypoint turns the hold on.
+    target_compile_definitions(bch_g2_block_assembly_roundtrip_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     target_link_libraries(bch_g2_block_assembly_roundtrip_test PRIVATE
         core pool sharechain
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage c2pool_difficulty

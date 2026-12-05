@@ -81,6 +81,8 @@ int run_pool_dialer_redial_checks();
 // #925 part (b): skip addrme when the listener is not bound (listen_port_guard_test.cpp).
 int run_listen_port_guard_checks();
 int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
+int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
+int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -195,6 +197,12 @@ int main() {
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
     failures += run_dashboard_feeds_checks();
+
+    // Per-peer remembered-tx cap: both handlers and the send side.
+    failures += run_remembered_txs_cap_checks();
+
+    // One link per peer node: keep rule, dial records, unanswered-end hold.
+    failures += run_one_link_per_peer_checks();
 
     // #925 part (b): a failed listen() must not drop every handshake.
     failures += run_listen_port_guard_checks();

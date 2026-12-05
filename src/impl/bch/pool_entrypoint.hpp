@@ -276,6 +276,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         });
 
     work_source->set_regtest(is_regtest);  // #961: --regtest legacy-address set
+    // No jobs while the embedded header chain is still in IBD (regtest's tip
+    // is old by design, so it is served as before).
+    work_source->set_hold_during_header_ibd(!is_regtest);
 
     // #961 cross-lane (B4): register BCH's native CashAddr decoder into the
     // generic core address hook so core::address_to_script() (and therefore the

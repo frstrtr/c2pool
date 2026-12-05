@@ -9,6 +9,10 @@
 // (the default: LTC, DASH, BTC, BIP110; BCH returns none for an empty login,
 // bch work_source_authorize_refusal_test) keeps today's outcome.
 // Through a real core::StratumServer on 127.0.0.1.
+//
+// The same door refuses a payout whose private key is public
+// (core/known_key_payout.hpp) on every lane setup, and mining.set_merged_addresses
+// refuses such an address (StratumKnownKeyPayout below).
 // ---------------------------------------------------------------------------
 
 #include <core/stratum_server.hpp>
@@ -36,6 +40,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -186,6 +191,40 @@ nlohmann::json authorize(const std::shared_ptr<LoginSource>& ws, const std::stri
     return out;
 }
 
+// mining.authorize with `login`, then `req` (id 3) on the same connection;
+// {authorize response, req response}.
+std::pair<nlohmann::json, nlohmann::json> authorize_then(const std::shared_ptr<LoginSource>& ws,
+                                                         const std::string& login, nlohmann::json req)
+{
+    boost::asio::io_context ioc;
+    auto guard = boost::asio::make_work_guard(ioc);
+    const uint16_t port = free_port_login();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    EXPECT_TRUE(srv->start());
+    std::thread io([&] { ioc.run(); });
+    std::pair<nlohmann::json, nlohmann::json> out;
+    {
+        LoginClient c(port);
+        EXPECT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        EXPECT_TRUE(c.wait(1).has_value());
+        c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login, "x"}}});
+        if (auto r = c.wait(2))
+            out.first = *r;
+        req["id"] = 3;
+        c.send(req);
+        if (auto r = c.wait(3))
+            out.second = *r;
+    }
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    guard.reset();
+    ioc.stop();
+    io.join();
+    return out;
+}
+
 bool authorized(const nlohmann::json& r)
 {
     return r.contains("result") && r["result"].is_boolean() && r["result"].get<bool>();
@@ -238,4 +277,68 @@ TEST(StratumEmptyLogin, WorkSourceCanRefuseAnEmptyLogin)
     bitcoin_like_acceptance(ok->cfg);
     ok->refusal = ws->refusal;
     EXPECT_TRUE(authorized(authorize(ok, "1BoatSLRHtKNngkdXEeobR76b53LETtpyT")));
+}
+
+// ── A payout whose private key is public (core/known_key_payout.hpp) ─────────
+
+bool refused_as_known_key(const nlohmann::json& r)
+{
+    return r.contains("result") && r["result"].is_boolean() && !r["result"].get<bool>() &&
+           r.contains("error") && r["error"].is_array() && r["error"].size() >= 2 &&
+           r["error"][0] == 24 &&
+           r["error"][1].get<std::string>().find("publicly known private key") != std::string::npos;
+}
+
+// Refused at mining.authorize on every lane setup: with and without a published
+// acceptance set (legacy accept-any lanes too), with and without redistribution
+// of unusable logins (LTC redistributes; that must not turn it into a payout).
+TEST(StratumKnownKeyPayout, RefusedAtTheDoorOnEveryLaneSetup)
+{
+    for (bool acceptance : {true, false})
+        for (bool redistribute : {false, true}) {
+            SCOPED_TRACE(std::string("acceptance=") + (acceptance ? "1" : "0") +
+                         " redistribute=" + (redistribute ? "1" : "0"));
+            for (const char* login : {"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                                      "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4.rig0",
+                                      "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+                                      "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm",
+                                      "3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN",
+                                      "1111111111111111111114oLvT2"}) {
+                auto ws = std::make_shared<LoginSource>();
+                if (acceptance)
+                    bitcoin_like_acceptance(ws->cfg);
+                ws->cfg.redistribute_unusable_logins = redistribute;
+                const auto r = authorize(ws, login);
+                ASSERT_FALSE(r.is_null()) << "no reply to mining.authorize for " << login;
+                EXPECT_TRUE(refused_as_known_key(r)) << login << ": " << r.dump();
+            }
+            // A normal address on the same setup is authorized.
+            auto ok = std::make_shared<LoginSource>();
+            if (acceptance)
+                bitcoin_like_acceptance(ok->cfg);
+            ok->cfg.redistribute_unusable_logins = redistribute;
+            EXPECT_TRUE(authorized(authorize(ok, "1BoatSLRHtKNngkdXEeobR76b53LETtpyT")));
+        }
+}
+
+// mining.set_merged_addresses refuses a known-key address; a normal one is not refused.
+TEST(StratumKnownKeyPayout, SetMergedAddressesRefusesAKnownKey)
+{
+    auto ws = std::make_shared<LoginSource>();
+    bitcoin_like_acceptance(ws->cfg);
+    nlohmann::json bad = {{"method", "mining.set_merged_addresses"}};
+    bad["params"] = nlohmann::json::array({nlohmann::json::object({{"98", "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"}})});
+    const auto [auth, r] = authorize_then(ws, "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", bad);
+    EXPECT_TRUE(authorized(auth)) << auth.dump();
+    ASSERT_FALSE(r.is_null()) << "no reply to mining.set_merged_addresses";
+    EXPECT_TRUE(refused_as_known_key(r)) << r.dump();
+
+    auto ws2 = std::make_shared<LoginSource>();
+    bitcoin_like_acceptance(ws2->cfg);
+    nlohmann::json good = {{"method", "mining.set_merged_addresses"}};
+    good["params"] = nlohmann::json::array({nlohmann::json::object({{"98", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"}})});
+    const auto [auth2, r2] = authorize_then(ws2, "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", good);
+    EXPECT_TRUE(authorized(auth2)) << auth2.dump();
+    ASSERT_FALSE(r2.is_null()) << "no reply to mining.set_merged_addresses";
+    EXPECT_FALSE(refused_as_known_key(r2)) << r2.dump();
 }

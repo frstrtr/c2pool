@@ -33,6 +33,14 @@
 //       the next one each call, all of them in one request (one getdata);
 //       slot_keys lists dialing and connected slots.
 //   [J] a transaction is fetched once by txid and passed on once.
+//   [J2] only a transaction asked of the connection is passed on: an
+//        unsolicited one, or one asked of another peer, is dropped; a
+//        caller's fetch (request_txs) is recorded as asked.
+//   [J3] the relay sink hears a wtxidrelay peer's announcement and an asked
+//        delivery only from a peer that advertises NODE_WITNESS (the other's
+//        delivery is still passed on); a caller's fetch of a transaction
+//        asked before renews its ask: the bound drops its older record, not
+//        the transaction, which goes with its newest.
 //   [K] the UTXO view's follower (UtxoFollower) over the real pool: a reorg
 //       onto a branch whose block was received while it competed (the kept
 //       body connects after the rollback, then the branch's next block).
@@ -89,6 +97,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -219,6 +228,8 @@ struct Harness {
     std::vector<uint256> late_connects;
     int forwarded_txs = 0;
     int announced = 0;
+    std::vector<std::pair<uint256, std::string>> tx_announced;   // the relay sink
+    std::vector<std::pair<std::string, uint256>> tx_from;
     // Replaces the UTXO-connect model of on_body_in_order (optional), and
     // the body consumer's best height.
     std::function<void(const BlockType&)> connect_override;
@@ -258,6 +269,8 @@ struct FakePeer : PoolPeer {
     std::string key;
     PoolPeerHooks hooks;
     bool hs{false};
+    bool wtxid_relay{false};
+    bool wit{true};
     std::vector<std::vector<uint256>> getheaders;
     std::vector<std::vector<unsigned char>> relayed;
     std::vector<uint256> requested;
@@ -271,6 +284,8 @@ struct FakePeer : PoolPeer {
     ~FakePeer() override { registry->erase(key); }
 
     bool handshaked() const override { return hs; }
+    bool wtxidrelay() const override { return wtxid_relay; }
+    bool witness() const override { return wit; }
     std::string subver() const override { return "/Satoshi:29.4.1/Knots:20260508/"; }
     uint32_t start_height() const override { return 970000; }
     void send_getheaders(const std::vector<uint256>& locator, const uint256&) override
@@ -310,7 +325,7 @@ Harness::Harness(size_t n_candidates)
     tip_hash = root;
     chain.emplace(root, height);
     for (size_t i = 0; i < n_candidates; ++i)
-        candidates.emplace_back("45.2." + std::to_string(i) + ".9", 8333);
+        candidates.emplace_back("45." + std::to_string(10 + i) + ".2.9", 8333);
     CoinPeerPoolHost h;
     h.dial = [this](const NetService& a, PoolPeerHooks hk) -> std::unique_ptr<PoolPeer> {
         return std::make_unique<FakePeer>(&peers, a.to_string(), std::move(hk));
@@ -326,6 +341,8 @@ Harness::Harness(size_t n_candidates)
         }
         return out;
     };
+    // The candidates (45.<10 + i>.2.9) are each in a /16 of their own; the
+    // pool groups them with core::netgroup.
     h.connected = [this](const std::string& k) { ++connected_reports[k]; };
     h.disconnected = [this](const std::string& k) { reported_disconnected.insert(k); };
     h.dial_failed = [this](const std::string& k) { reported_failed.insert(k); };
@@ -357,6 +374,10 @@ Harness::Harness(size_t n_candidates)
     };
     h.on_block_announced = [this](const uint256&) { ++announced; };
     h.on_tx = [this](const Transaction&) { ++forwarded_txs; };
+    h.on_tx_announced = [this](const uint256& id, const std::string& k) { tx_announced.emplace_back(id, k); };
+    h.on_tx_from = [this](const std::string& k, const Transaction& tx) {
+        tx_from.emplace_back(k, Bip110PoolCoin::wtxid(tx));
+    };
     h.on_full_block = [this](const BlockType& b) { forwarded_blocks.push_back(block_hash(b)); };
     h.on_body_in_order = [this](const BlockType& b) {
         const uint256 id = block_hash(b);
@@ -371,7 +392,8 @@ Harness::Harness(size_t n_candidates)
     };
     h.after_late_connect = [this](const BlockType& b) { late_connects.push_back(block_hash(b)); };
     h.now = [this]() { return t; };
-    pool = std::make_unique<CoinPeerPool>(std::move(h), kCoinPoolTargetPeers, "[EMB-BIP110]");
+    // The harness runs 8 slots of 20 candidates (production: kCoinPoolTargetPeers).
+    pool = std::make_unique<CoinPeerPool>(std::move(h), /*target=*/8, "[EMB-BIP110]");
 }
 
 void handshake(Harness& hx, size_t n)
@@ -606,6 +628,17 @@ int run_coin_peer_pool_kat()
                   && (order == std::vector<std::string>{"203.0.113.7:8333", "192.0.2.20:8333",
                                                         "192.0.2.21:8333", "198.51.100.2:9333"}),
               "[C] its addresses keep its place among the explicit peers, each once");
+        // One exempt peer per --peer entry (Core addnode): an IP literal, and a
+        // host name's first resolved address only.
+        std::vector<NetService> entries = {NetService("203.0.113.7", 8333), NetService("seed.example.org", 8333)};
+        auto exempt = exempt_peers(entries);
+        add_resolved_peers(entries, NetService("seed.example.org", 8333),
+                           {NetService("192.0.2.30", 8333), NetService("192.0.2.31", 8333)}, &exempt);
+        auto at = [](const char* host) { return *PeerEndpoint::from(host, 8333); };
+        CHECK(exempt.size() == 2 && is_exempt_peer(exempt, at("203.0.113.7"))
+                  && is_exempt_peer(exempt, at("192.0.2.30")) && !is_exempt_peer(exempt, at("192.0.2.31"))
+                  && entries.size() == 4,
+              "[C] one exempt peer per --peer entry: an IP literal, a host name's first address");
         CHECK(peer_resolve_backoff_sec(0) == 30 && peer_resolve_backoff_sec(1) == 60
                   && peer_resolve_backoff_sec(5) == 960 && peer_resolve_backoff_sec(6) == 1800
                   && peer_resolve_backoff_sec(40) == 1800,
@@ -831,6 +864,112 @@ int run_coin_peer_pool_kat()
         live[0]->hooks.tx(tx);
         live[1]->hooks.tx(tx);
         CHECK(hx.forwarded_txs == 1, "[J] the transaction is passed on once");
+    }
+
+    // ── [J2] only a transaction asked of the connection is passed on ──────────
+    {
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 2);
+        auto live = handshaked_peers(hx);
+        // Never announced, never asked for: dropped.
+        const auto [t1, id1] = make_tx(81);
+        live[0]->hooks.tx(t1);
+        CHECK(hx.forwarded_txs == 0, "[J2] an unsolicited transaction is not passed on");
+        // Asked of peer 0; peer 1 sends it first: dropped; peer 0's copy passes.
+        const auto [t2, id2] = make_tx(82);
+        CHECK(live[0]->hooks.fetch(id2, false), "[J2] the announcer fetches it");
+        live[1]->hooks.tx(t2);
+        CHECK(hx.forwarded_txs == 0, "[J2] a copy from a peer it was not asked of is not passed on");
+        live[0]->hooks.tx(t2);
+        CHECK(hx.forwarded_txs == 1, "[J2] the copy from the peer it was asked of is passed on");
+        // A caller's fetch (request_txs): the asked peer's answer passes, the
+        // other peer's copy does not.
+        const auto [t3, id3] = make_tx(83);
+        CHECK(hx.pool->request_txs({id3}) == 1, "[J2] the caller's fetch asks one peer");
+        FakePeer* asked = nullptr;
+        FakePeer* other = nullptr;
+        for (auto* p : live) {
+            bool has = false;
+            for (const auto& b : p->tx_batches)
+                for (const auto& h : b) has = has || h == id3;
+            (has ? asked : other) = p;
+        }
+        CHECK(asked && other, "[J2] one peer was asked, one was not");
+        if (asked && other) {
+            other->hooks.tx(t3);
+            CHECK(hx.forwarded_txs == 1, "[J2] the unasked peer's copy of a fetched transaction is not passed on");
+            asked->hooks.tx(t3);
+            CHECK(hx.forwarded_txs == 2, "[J2] the asked peer's answer to a caller's fetch is passed on");
+        }
+    }
+
+    // ── [J3] the relay sink and NODE_WITNESS; a renewed ask and the bound ──────
+    {
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 2);
+        auto live = handshaked_peers(hx);
+        FakePeer* w = live[0];   // NODE_WITNESS
+        FakePeer* n = live[1];   // no NODE_WITNESS
+        w->wtxid_relay = true;
+        n->wtxid_relay = true;
+        n->wit = false;
+        const auto [t4, id4] = make_tx(84);
+        const auto [t5, id5] = make_tx(85);
+        CHECK(w->hooks.fetch(id4, false) && n->hooks.fetch(id5, false), "[J3] each peer fetches the one it announced");
+        w->hooks.tx(t4);
+        n->hooks.tx(t5);
+        CHECK(hx.forwarded_txs == 2, "[J3] both deliveries are passed on");
+        CHECK(hx.tx_announced == (std::vector<std::pair<uint256, std::string>>{{id4, w->key}}),
+              "[J3] only the NODE_WITNESS peer's announcement reaches the relay sink");
+        CHECK(hx.tx_from == (std::vector<std::pair<std::string, uint256>>{{w->key, id4}}),
+              "[J3] only the NODE_WITNESS peer's delivery reaches the relay sink");
+    }
+    {
+        // A caller's fetch renews the ask; the bound drops the older record.
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 1);
+        auto live = handshaked_peers(hx);
+        const auto [t6, id6] = make_tx(86);
+        CHECK(live[0]->hooks.fetch(id6, false), "[J3] fetched (its first record)");
+        hx.advance(1);
+        CHECK(hx.pool->request_txs({id6}) == 1, "[J3] a caller's fetch asks for it again (a newer record)");
+        auto filler = [](uint32_t i) {
+            uint256 h;
+            std::memcpy(h.begin(), &i, sizeof(i));
+            h.data()[31] = 0xee;
+            return h;
+        };
+        for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i)
+            live[0]->hooks.fetch(filler(i), false);
+        CHECK(hx.pool->tracked_txs() == btc::coin::kCoinPoolSeenTxMax,
+              "[J3] the bound dropped its older record, not the transaction");
+        live[0]->hooks.fetch(filler(0xfffffff0u), false);
+        CHECK(hx.pool->tracked_txs() == btc::coin::kCoinPoolSeenTxMax,
+              "[J3] its newest record goes next, with the transaction");
+        live[0]->hooks.tx(t6);
+        CHECK(hx.forwarded_txs == 0, "[J3] dropped with its newest record: no longer asked, not passed on");
+    }
+    {
+        // The same, delivered before the bound reaches its newest record.
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 1);
+        auto live = handshaked_peers(hx);
+        const auto [t7, id7] = make_tx(87);
+        CHECK(live[0]->hooks.fetch(id7, false), "[J3] fetched");
+        hx.advance(1);
+        hx.pool->request_txs({id7});
+        for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i) {
+            uint256 h;
+            std::memcpy(h.begin(), &i, sizeof(i));
+            h.data()[31] = 0xef;
+            live[0]->hooks.fetch(h, false);
+        }
+        live[0]->hooks.tx(t7);
+        CHECK(hx.forwarded_txs == 1, "[J3] a renewed ask whose older record the bound dropped is still passed on");
     }
 
     // ── [K] a reorg onto a branch received while it competed ──────────────────
