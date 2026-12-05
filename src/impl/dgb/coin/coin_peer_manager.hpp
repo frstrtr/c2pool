@@ -171,6 +171,17 @@ struct DgbPeerInfo
         backoff_sec = std::min(backoff_sec * 2, is_protected ? 600 : 3600);
     }
 
+    // A peer that sent invalid headers (DigiByte Core Misbehaving at the
+    // discouragement threshold): ranked last and not dialled again for a
+    // day (Core discourages it until restart).
+    void record_misbehaving()
+    {
+        ++attempt_count;
+        last_attempt = std::chrono::steady_clock::now();
+        score -= 100;
+        backoff_sec = is_protected ? 600 : 86400;
+    }
+
     bool can_retry() const
     {
         if (is_protected) return true;
@@ -525,6 +536,27 @@ public:
             // re-drawing the dead target (mirrors dashd Attempt()).
             m_addrman.attempt(peer->address);
         }
+    }
+
+    /// Whether `key` is the protected peer (the local digibyted, pinned):
+    /// never dropped.
+    bool is_protected(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        return it != m_peers.end() && it->second.is_protected;
+    }
+
+    /// Notify that a peer sent invalid headers (the header ingest's
+    /// misbehaviour threshold): DgbPeerInfo::record_misbehaving. An unknown
+    /// key is a silent no-op.
+    void notify_misbehaving(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_live_connections.erase(key);
+        auto it = m_peers.find(key);
+        if (it != m_peers.end())
+            it->second.record_misbehaving();
     }
 
     /// Record broadcast success for a peer.

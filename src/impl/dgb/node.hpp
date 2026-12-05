@@ -223,6 +223,8 @@ public:
 
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -266,6 +268,10 @@ public:
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -684,6 +690,15 @@ protected:
     // so we track which req_ids belong to which peer for cancel-on-disconnect.
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
 
+    // Download requests abandoned because the tracker was busy when their
+    // stops were built (download_shares).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
+
+    // The head advertised_best_share() last read under the tracker lock; what
+    // it advertises while the tracker is busy.
+    std::mutex m_last_advertised_mtx;
+    uint256 m_last_advertised;
+
     // Track recently-broadcast share hashes + timestamp so we can detect
     // rapid disconnections (peer rejected our share → PoW invalid loop).
     struct BroadcastRecord {
@@ -703,6 +718,7 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
 
     // Peer banning: maps address → ban expiry time
 

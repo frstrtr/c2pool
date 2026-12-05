@@ -492,6 +492,12 @@ TEST_F(FlagDay, AuxCommitmentIsEnforcedFor3601SharesOnly)
 
     // A V36 share with the same multi-chain defect: counted, not rejected
     // (with the chain depth the check needs; without it nothing is checked).
+    // The merged coinbase rules are log-only from here: these fixtures
+    // commit no PPLNS coinbase (merged_coinbase_verification_test.cpp).
+    struct CoinbaseRulesLogOnly {
+        CoinbaseRulesLogOnly() { ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::LOG_ONLY); }
+        ~CoinbaseRulesLogOnly() { ltc::set_merged_coinbase_check_mode(ltc::MergedCoinbaseCheckMode::ENFORCE); }
+    } coinbase_rules_log_only;
     ltc::ShareTracker deep;
     const uint256 tip = build_chain<ltc::MergedMiningShare>(deep, 0x4000, 410, kT - 1000);
     auto& st = c2pool::merged::merged_rule_stats();
