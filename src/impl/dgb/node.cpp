@@ -1658,7 +1658,7 @@ void NodeImpl::start_outbound_connections()
             if (m_connections.contains(addr) || m_pending_outbound.contains(addr) || is_banned(addr))
                 continue;
             // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
-            if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
+            if (::pool::link::dial_held(m_link_records, m_peers, addr, std::time(nullptr)))
                 continue;
 
             LOG_INFO << "[Pool] Dialing outbound peer " << addr.to_string();
