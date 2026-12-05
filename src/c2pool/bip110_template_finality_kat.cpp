@@ -239,8 +239,12 @@ int run_template_finality_kat()
     db.open();
     core::coin::UTXOViewCache utxo(&db);
     BTCChainParams params = BTCChainParams::regtest();
+    // A root without its header (a placeholder, nTime 0): a window that
+    // takes it in gives no median time past.
+    params.fast_start_checkpoint->header.reset();
     HeaderChain chain(params);
-    expect("[21] header chain init (a null root at height 0)", chain.init() && static_cast<bool>(chain.tip()));
+    expect("[21] header chain init (a null root at height 0)",
+           chain.init() && static_cast<bool>(chain.tip()) && chain.tip()->header.m_timestamp == 0);
     Mempool pool;
     pool.set_utxo(&utxo);
     for (uint32_t k = 10; k <= 17; ++k)
@@ -287,6 +291,32 @@ int run_template_finality_kat()
     expect("[21] work source: nLockTime at the median time past, not selected", !sel.count(compute_txid(time_no)));
     expect("[21] work source: BIP68 height and time locks 13 does not meet, not selected",
            !sel.count(compute_txid(h68_no)) && !sel.count(compute_txid(t68_no)) && sel.size() == 4);
+
+    // The genesis root with its header (regtest's checkpoint): the window
+    // down to genesis gives the median time past (fewer than 11 blocks only
+    // down to genesis), so a final transaction is selected at once.
+    {
+        BTCChainParams seeded_params = BTCChainParams::regtest();
+        HeaderChain seeded(seeded_params);
+        expect("[21] header chain init (the genesis root with its header)",
+               seeded.init() && static_cast<bool>(seeded.tip()) && seeded.tip()->height == 0
+                   && seeded.tip()->header.m_timestamp != 0);
+        auto ws2 = std::make_shared<bip110::stratum::Bip110WorkSource>(
+            seeded, /*is_testnet=*/false, [](const std::vector<unsigned char>&, uint32_t) { return false; });
+        ws2->set_regtest(true);
+        ws2->set_share_target(0x207fffff, 0x207fffff);
+        ws2->set_donation_script(bip110::pool::PoolConfig::get_donation_script(36));
+        ws2->set_mempool(&pool, /*serve=*/true, [] { return true; });
+        ws2->set_tx_eligibility([](const uint256&) { return true; });
+        const auto ids = ws2->frozen_txids(ws2->build_connection_coinbase(uint256::ZERO, "00000000", payout, {}).coinb1);
+        const std::set<uint256> at_genesis(ids.begin(), ids.end());
+        std::printf("      genesis root: %zu transaction(s) of %zu pooled\n", at_genesis.size(), pool.size());
+        expect("[21] work source on the genesis root with its header: a final transaction selected",
+               at_genesis.count(compute_txid(ok)));
+        expect("[21] work source on the genesis root with its header: nLockTime at the height or the time, not selected",
+               !at_genesis.count(compute_txid(locked)) && !at_genesis.count(compute_txid(child))
+                   && !at_genesis.count(compute_txid(time_ok)) && !at_genesis.count(compute_txid(time_no)));
+    }
 
     db.close();
     std::string rm = "rm -rf " + path;

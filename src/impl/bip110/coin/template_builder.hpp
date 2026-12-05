@@ -275,7 +275,7 @@ public:
             get_ancestor,
             tip.height,
             tip.header.m_bits,
-            tip.header.m_timestamp,
+            block_time(tip.header),
             now_ts,
             chain.params());
         // After a checkpoint, the chain may lack enough headers for difficulty
@@ -330,7 +330,7 @@ public:
         data["sigoplimit"]        = 80000;
         data["sizelimit"]         = 4'000'000;
         data["weightlimit"]       = 4'000'000;
-        data["mintime"]           = static_cast<int64_t>(tip.header.m_timestamp + 1);
+        data["mintime"]           = static_cast<int64_t>(block_time(tip.header)) + 1;
 
         LOG_INFO << "[EMB-BTC] TemplateBuilder: height=" << next_h
                  << " version=0x" << std::hex << block_version << std::dec
@@ -339,7 +339,7 @@ public:
                  << " subsidy=" << subsidy << " fees=" << total_fees
                  << " coinbasevalue=" << coinbasevalue << " sat"
                  << " txs=" << data["transactions"].size()
-                 << " tip_ts=" << tip.header.m_timestamp
+                 << " tip_ts=" << block_time(tip.header)
                  << " now=" << now_ts
                  << " synced=" << chain.is_synced();
         auto t1 = std::chrono::steady_clock::now();

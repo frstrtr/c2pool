@@ -1347,12 +1347,21 @@ StratumSession::StratumSession(tcp::socket socket, std::shared_ptr<IWorkSource> 
     }
 
     // Apply stratum tuning from MiningInterface config (populated from CLI/YAML)
-    const auto& cfg = mining_interface_->get_stratum_config();
-    hashrate_tracker_.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
-    hashrate_tracker_.set_target_time_per_mining_share(cfg.target_time);
-    hashrate_tracker_.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
+    configure_session_vardiff(hashrate_tracker_, mining_interface_->get_stratum_config());
+}
+
+void configure_session_vardiff(c2pool::hashrate::HashrateTracker& tracker,
+                               const core::stratum::StratumConfig& cfg)
+{
+    tracker.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
+    tracker.set_target_time_per_mining_share(cfg.target_time);
+    tracker.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
     if (cfg.vardiff_enabled)
-        hashrate_tracker_.enable_vardiff();
+        tracker.enable_vardiff();
+    // After the hashrate vardiff is set: its grid applies to the start. A
+    // hint (mining.suggest_difficulty, "d=N", "+N", the work-source seed)
+    // replaces the start when it arrives.
+    tracker.set_start_difficulty(cfg.start_difficulty);
 }
 
 void StratumSession::start()
@@ -1584,7 +1593,8 @@ void StratumSession::process_message(std::size_t bytes_read)
         send_response(response);
 
         // After subscribe response is sent, follow up with difficulty + work.
-        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up.
+        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up:
+        // at StratumConfig::start_difficulty (0: the vardiff floor).
         // Do NOT floor at pool share_bits — that defeats VARDIFF.
         // A mining.suggest_difficulty received before subscribe is already
         // in the tracker (handle_suggest_difficulty), so the difficulty
@@ -2089,7 +2099,8 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // Seeded start difficulty (IWorkSource::start_difficulty): a login
         // that names no difficulty (no "+N", no password "d=N", no
         // mining.suggest_difficulty) starts where the work source suggests,
-        // on the first authorize only. 0 (the default): unchanged.
+        // on the first authorize only, in place of
+        // StratumConfig::start_difficulty. 0 (the default): unchanged.
         if (mining_interface_ && !start_difficulty_applied_) {
             start_difficulty_applied_ = true;
             if (!fixed_diff && !password_diff_applied_ && !(suggested_difficulty_ > 0.0)) {

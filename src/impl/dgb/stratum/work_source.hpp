@@ -404,8 +404,9 @@ public:
     /// dashd_fallback closure (#726). Returns nullopt when the seam is unbound,
     /// no digibyted creds are armed, or the RPC call fails -- both fields then
     /// stay a truthful ABSENCE exactly as before (never a fabricated tip/bits).
-    /// Consumed ONLY when the embedded chain has no tip; a real embedded tip
-    /// always wins (single truthful source, never a prevhash/bits height split).
+    /// Consumed ONLY when the embedded chain serves no tip (none, behind, or one
+    /// appended unchecked: HeaderChain::template_tip_hash); a verified embedded
+    /// tip always wins (single truthful source, never a prevhash/bits height split).
     struct GbtTip {
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
@@ -510,7 +511,25 @@ public:
     /// When set, build_connection_coinbase() splices the cached 44-byte AuxPoW
     /// commitment into the coinbase scriptSig and mining_submit() relays any aux
     /// (DOGE) block a submitted share solves via try_submit_merged_blocks().
-    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
+    /// Binds the merged submit (MergedSubmitFn) to the manager's
+    /// try_submit_merged_blocks, run while it has chains, the coinbase at
+    /// index 0 of the parent merkle tree; null leaves no merged submit. Set
+    /// before the first submission.
+    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm);
+
+    /// The merged (DOGE) submit mining_submit runs once per accepted
+    /// submission: the parent header (80 bytes) and coinbase as hex, the job's
+    /// merkle branches (hex, internal byte order; the coinbase is leaf 0) and
+    /// the parent's scrypt PoW hash.
+    using MergedSubmitFn = std::function<void(const std::string& parent_header_hex,
+                                              const std::string& parent_coinbase_hex,
+                                              const std::vector<std::string>& parent_merkle_branch,
+                                              const uint256& parent_hash)>;
+    /// Replace the merged submit set_merged_mining_manager binds (a later
+    /// set_merged_mining_manager binds it again). A replacement runs for
+    /// every accepted submission, with or without a manager. Set before the
+    /// first submission.
+    void set_merged_submit_fn_for_test(MergedSubmitFn fn) { merged_submit_fn_ = std::move(fn); }
 
     /// #961: mark this node as running on the DGB regtest network so the payout
     /// money-path validates a miner's address against the REGTEST address set
@@ -641,7 +660,7 @@ private:
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;
     mutable std::optional<TemplateSummary> summary_;   // under summary_mutex_
-    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT
+    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT, 3 unverified tip
     mutable std::mutex          tip_clock_mutex_;
     std::function<int64_t()>    tip_clock_;      // under tip_clock_mutex_
     int64_t tip_age() const;   // seconds since the chain's median time past
@@ -672,11 +691,15 @@ private:
     // submit below are structural no-ops (standalone DGB coinbase, byte-identical
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
+    // The merged submit: bound by set_merged_mining_manager, replaced by
+    // set_merged_submit_fn_for_test. Empty: no merged submit.
+    MergedSubmitFn                       merged_submit_fn_;
 
     /// The merged submit of one submission (mining_submit and
     /// check_merged_submission): its 80-byte header, its coinbase, the job's
     /// merkle branches (the coinbase is leaf 0) and its scrypt PoW hash, to
-    /// the manager's try_submit_merged_blocks. No manager or no chain: nothing.
+    /// merged_submit_fn_ (set_merged_mining_manager binds the manager's
+    /// try_submit_merged_blocks, run while it has chains). Unset: nothing.
     void check_merged_mining(const std::vector<uint8_t>& header,
                              const std::vector<uint8_t>& coinbase,
                              const std::vector<std::string>& merkle_branches,
@@ -704,7 +727,8 @@ private:
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
-    // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
+    // get_current_gbt_prevhash() ONLY when the embedded chain serves no tip
+    // (embedded_chain_serves(): no verified tip, or behind).
     std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)

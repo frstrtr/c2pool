@@ -62,6 +62,57 @@ TEST(HeaderChainValidate, ScryptCreditsWorkContinuityIsNeutral)
     EXPECT_EQ(hc.size(), 2u);                     // but chain extended
 }
 
+// A template builds only on a tip whose own PoW the chain verified: a
+// continuity header (unchecked) on the tip is no template tip; a verified
+// header on top of it is (its proof commits to the chain below); a trusted
+// checkpoint header is verified; undoing a fork restores the check each
+// header had.
+TEST(HeaderChainValidate, AContinuityTipIsNoTemplateTip)
+{
+    HeaderChain hc;
+    hc.set_policy(kScryptOnly);
+    HeaderSample x{SCRYPT, 1000, 100};
+    x.block_hash = dgb::coin::u256(0x1111);
+    ASSERT_EQ(hc.validate_and_append(x), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_TRUE(hc.tip_verified());
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x1111));
+
+    HeaderSample y{SHA256D, 1075, 999999};   // no work behind it
+    y.block_hash = dgb::coin::u256(0x2222);
+    ASSERT_EQ(hc.validate_and_append(y), IngestResult::ACCEPTED_CONTINUITY);
+    ASSERT_TRUE(hc.tip_hash().has_value());
+    EXPECT_EQ(*hc.tip_hash(), dgb::coin::u256(0x2222));
+    EXPECT_FALSE(hc.tip_verified());
+    EXPECT_FALSE(hc.template_tip_hash().has_value()) << "a continuity header became the template tip";
+
+    const auto tail = hc.tail_after(0);
+    hc.truncate_after(0);
+    EXPECT_TRUE(hc.tip_verified());
+    hc.restore_tail(tail);
+    EXPECT_FALSE(hc.tip_verified()) << "a restored continuity header was taken as verified";
+
+    HeaderSample z{SCRYPT, 1150, 100};
+    z.block_hash = dgb::coin::u256(0x3333);
+    ASSERT_EQ(hc.validate_and_append(z), IngestResult::VALIDATED_SCRYPT);
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x3333));
+    // A restored verified header stays verified.
+    const auto verified_tail = hc.tail_after(1);   // Z
+    hc.truncate_after(1);
+    EXPECT_FALSE(hc.tip_verified());
+    hc.restore_tail(verified_tail);
+    EXPECT_TRUE(hc.tip_verified()) << "a restored verified header was taken as unchecked";
+    ASSERT_TRUE(hc.template_tip_hash().has_value());
+    EXPECT_EQ(*hc.template_tip_hash(), dgb::coin::u256(0x3333));
+
+    HeaderChain seeded;
+    HeaderSample t{SCRYPT, 2000, 100};
+    t.block_hash = dgb::coin::u256(0x4444);
+    ASSERT_TRUE(seeded.seed_trusted({t}, 23'000'000));
+    EXPECT_TRUE(seeded.tip_verified()) << "a trusted checkpoint header is no template tip";
+}
+
 TEST(HeaderChainValidate, RejectsUnknownAlgoAndMalformedScrypt)
 {
     HeaderChain hc;
@@ -1361,4 +1412,99 @@ TEST(HeaderChainValidate, TheNbitsCheckStartsAtTheOdoHeight)
     EXPECT_EQ(hc.validate_and_append(scrypt(0x1d00ffffu)), IngestResult::VALIDATED_SCRYPT)
         << "the V4 nBits check below the Odo height";
     EXPECT_EQ(hc.bits_unchecked(), 0u);
+}
+
+// What a refusal is for (HeaderRefusal), and the checks that need no PoW
+// digest (cheap_refusal) giving the same reason validate_and_append would.
+TEST(HeaderChainValidate, ARefusalSaysWhatItIsFor)
+{
+    HeaderChain hc(dgb_live_header_params(false), 0);
+    hc.set_base_height(9'000'000u);   // Scrypt-only rules, BIP heights passed
+    int64_t t = 1'600'000'000;
+    const auto scrypt = [&](uint32_t nbits) {
+        HeaderSample s;
+        s.n_version = SCRYPT;
+        s.n_time = (t += 15);
+        s.n_bits = nbits;
+        s.target = dgb::coin::compact_to_target(nbits);
+        return s;
+    };
+    for (int i = 0; i < 12; ++i)
+        ASSERT_EQ(hc.validate_and_append(scrypt(0x1b0404cbu)), IngestResult::VALIDATED_SCRYPT);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::NONE);
+    const uint32_t h = hc.next_block_height();
+    // Unknown algo bits / an outdated nVersion.
+    auto s = scrypt(0x1b0404cbu);
+    s.n_version = UNKNOWN_ALGO;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    s.n_version = 3;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_VERSION_OR_ALGO);
+    // A target above powLimit.
+    s = scrypt(0x207fffffu);
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::BAD_TARGET);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_TARGET);
+    // A digest above the target: only after the digest.
+    s = scrypt(0x1b0404cbu);
+    s.pow_hash = s.target;
+    s.pow_hash += u256(1);
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::NONE);
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::BAD_POW);
+    // time-too-old: on the tip only.
+    s = scrypt(0x1b0404cbu);
+    s.n_time = 1'600'000'000;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::TIME_TOO_OLD);
+    EXPECT_EQ(hc.cheap_refusal(s, h, false), HeaderRefusal::NONE) << "a fork's median time is its own";
+    EXPECT_EQ(hc.validate_and_append(s), IngestResult::REJECTED);
+    EXPECT_EQ(hc.last_refusal(), HeaderRefusal::TIME_TOO_OLD);
+    // time-too-new.
+    hc.set_clock([] { return int64_t(1'600'000'000); });
+    s = scrypt(0x1b0404cbu);
+    s.n_time = 1'600'007'201;
+    EXPECT_EQ(hc.cheap_refusal(s, h, true), HeaderRefusal::TIME_TOO_NEW);
+    EXPECT_EQ(hc.size(), 12u);
+}
+
+// A never-mined algo's absence stays known when the window front is
+// trimmed: the chain's history still reaches back to its start (here: ODO,
+// none ever, on a chain from genesis whose all-algos rules start at 0):
+// InitialDifficulty, not unknown. An algo whose header left the window:
+// unknown (PowLimit from a window kMultiShieldEasedDepth deep).
+TEST(HeaderChainValidate, ANeverMinedAlgoStaysKnownAbsentAcrossATrim)
+{
+    using dgb::coin::DgbAlgo;
+    HeaderPolicy p = dgb_header_policy(DgbNetwork::MAINNET);
+    p.v4_bits = false;
+    p.all_algos_from_height = 0;
+    p.odo_height = 0;
+    p.algo_swap_change = 0;
+    p.multi_algo_change = 0;
+    const int32_t QUBIT = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_QUBIT;
+    const int32_t ODO = PRIMARY | dgb::coin::DGB_BLOCK_VERSION_ODO;
+    const auto fill = [&](HeaderChain& hc, bool odo_first, std::size_t n) {
+        const int32_t four[] = {SCRYPT, SHA256D, SKEIN, QUBIT};
+        int64_t t = 1'700'000'000;
+        for (std::size_t i = 0; i < n; ++i) {
+            HeaderSample s;
+            s.n_version = odo_first && i == 0 ? ODO : four[i % 4];
+            s.n_time = (t += 15);
+            s.n_bits = 0x1b0404cbu;
+            s.target = dgb::coin::compact_to_target(s.n_bits);
+            ASSERT_NE(hc.validate_and_append(s), IngestResult::REJECTED) << i;
+        }
+    };
+    HeaderChain none;
+    none.set_policy(p);
+    fill(none, false, HeaderChain::HEADER_WINDOW_CAP + 20);
+    ASSERT_GT(none.base_height(), 1u) << "the front was trimmed";
+    EXPECT_EQ(none.next_bits(DgbAlgo::ODO), std::optional<uint32_t>(0x1c00ffffu))
+        << "a never-mined ODO is still InitialDifficulty";
+    HeaderChain once;
+    once.set_policy(p);
+    fill(once, true, HeaderChain::HEADER_WINDOW_CAP + 20);
+    EXPECT_EQ(once.next_bits(DgbAlgo::ODO), std::optional<uint32_t>(0x1e0fffffu))
+        << "an ODO header left the window: Core's V4 eased from it";
 }

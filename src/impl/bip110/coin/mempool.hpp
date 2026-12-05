@@ -87,7 +87,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BIP110_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)
@@ -264,8 +264,19 @@ public:
         m_feerate_index.emplace(it->second.feerate(), txid);
     }
 
-    /// Remove confirmed txs + double-spend conflicts from mempool.
-    /// Called from the full_block callback when a new block arrives via P2P.
+    /// A block connected to the chain at `height` (the UTXO view's connect:
+    /// a body on the active chain, contiguous with the view): the new tip
+    /// height, then its transactions and their conflicts leave the pool. Only
+    /// for a connected block: a block message that did not connect (an
+    /// unsolicited or forged one) removes nothing.
+    void connected_block(const BlockType& block, uint32_t height)
+    {
+        set_tip_height(height);
+        remove_for_block(block);
+    }
+
+    /// Remove confirmed txs + double-spend conflicts from mempool (see
+    /// connected_block).
     ///
     /// Phase 1: remove txs whose txid appears in the block.
     /// Phase 2: remove mempool txs that spend the same outputs as block txs
@@ -738,8 +749,9 @@ private:
                     entry.fee = 0; entry.fee_known = false;
                     return false;
                 }
-                // Coinbase/pegout maturity check
-                if (m_tip_height > 0 && !coin.is_mature(m_tip_height, m_limits)) {
+                // Coinbase/pegout maturity at the spend height, the next
+                // block's (Core: nSpendHeight = tip + 1).
+                if (m_tip_height > 0 && !coin.is_mature(m_tip_height + 1, m_limits)) {
                     entry.fee = 0; entry.fee_known = false;
                     return false;  // premature spend
                 }

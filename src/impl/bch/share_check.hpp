@@ -1903,11 +1903,11 @@ bool share_check(const ShareT& share,
     if (share.m_timestamp > now + 600)
         throw std::invalid_argument("share timestamp is too far in the future");
 
-    // 2. Version switch enforcement — canonical 60% weighted switch rule.
-    // p2pool data.py check() (lines 1396-1414): a version BOUNDARY
-    // (share.version != parent.version) is only valid when, in the sampling
-    // window [CHAIN_LENGTH*9/10, CHAIN_LENGTH] behind the PARENT, the new
-    // version holds >= 60% of the PPLNS-WEIGHTED desired-version counts.
+    // 2. Version switch enforcement — which share version may follow which
+    // (version_switch_gate.hpp). With history, a switch to the parent's
+    // successor is only valid when, in the sampling window [CHAIN_LENGTH*9/10,
+    // CHAIN_LENGTH] behind the PARENT, the new version holds >= 60% of the
+    // PPLNS-WEIGHTED desired-version counts.
     // The weight is target_to_average_attempts per share — get_desired_version_weights,
     // matching canonical get_desired_version_counts (data.py:2651) — NOT a flat count.
     // F10/(b): the prior non-canonical 95%-flat-count should_punish_version
@@ -1926,16 +1926,21 @@ bool share_check(const ShareT& share,
             });
             int64_t share_ver = share.version;
 
+            // Which version may follow which, both history arms:
+            // version_switch_gate.hpp.
             auto prev_height = tracker.chain.get_height(share.m_prev_hash);
-            if (prev_height >= chain_length)
+            switch (version_follow(parent_version, share_ver, prev_height >= chain_length))
             {
-                if (share_ver == parent_version)
+                case VersionFollow::Ok:
+                    break;
+                case VersionFollow::NoHistory:
+                    throw std::invalid_argument("switch without enough history");
+                case VersionFollow::Refused:
+                    throw std::invalid_argument("a V" + std::to_string(share_ver) + " share can't follow a V"
+                        + std::to_string(parent_version) + " share");
+                case VersionFollow::NeedsMajority:
                 {
-                    // same version — always valid (correct when created)
-                }
-                else if (share_ver == parent_version + 1)
-                {
-                    // Upgrade by one version: requires >= 60% weighted support in
+                    // Switch to the parent's successor: requires >= 60% weighted support in
                     // window [CHAIN_LENGTH*9/10, CHAIN_LENGTH] behind the parent.
                     uint32_t window_start = (static_cast<uint32_t>(chain_length) * 9) / 10;
                     uint32_t window_size  = static_cast<uint32_t>(chain_length) / 10;
@@ -1955,21 +1960,8 @@ bool share_check(const ShareT& share,
                     // (floored threshold -- see version_switch_gate.hpp)
                     if (version_switch_underweight(new_ver_weight, total_weight))
                         throw std::invalid_argument("switch without enough hash power upgraded");
+                    break;
                 }
-                else if (parent_version == share_ver + 1)
-                {
-                    // Downgrade by one (AutoRatchet deactivation: V35 may follow V36)
-                }
-                else
-                {
-                    throw std::invalid_argument("invalid version jump from "
-                        + std::to_string(parent_version) + " to " + std::to_string(share_ver));
-                }
-            }
-            else if (share_ver == parent_version + 1)
-            {
-                // Not enough history for an upgrade boundary
-                throw std::invalid_argument("switch without enough history");
             }
         }
     }

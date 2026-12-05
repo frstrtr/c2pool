@@ -109,6 +109,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # one KAT covers every coin lane, so it is FOLDED into the EXISTING
     # allowlisted core_test target -- never a new add_executable (the #769
     # "Not Run" trap).
+    # bech32_all_upper_login_test.cpp: an all-upper-case bech32 address reads
+    # as its lower-case form (BIP173) in bech32::decode_segwit and the core
+    # address readers, and a mining.authorize with one pays its script. Mixed
+    # case unchanged. FOLDED into the EXISTING core_test target.
     # author_fee_test.cpp: the W-MONEY SSOT KAT for the built-in author/dev
     # donation default (core/author_fee.hpp) — pins the 0.1% default and its
     # perfect_round -> u16 66 conversion that every coin lane commits. Same
@@ -362,6 +366,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
+        peer_link_rule_test.cpp
         address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
         stratum_merged_pseudoshare_test.cpp
@@ -373,6 +378,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
+        bech32_all_upper_login_test.cpp
         analytics_tag_test.cpp
         author_fee_test.cpp
         block_body_summary_test.cpp

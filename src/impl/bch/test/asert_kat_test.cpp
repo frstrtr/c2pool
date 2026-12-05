@@ -67,6 +67,7 @@ uint256 target_from_bits(uint32_t bits) {
 int run_seed_time_asert_checks();   // seed_time_asert_kat_test.cpp
 int run_header_store_checks();      // header_store_kat_test.cpp
 int run_header_work_checks();       // header_work_kat_test.cpp
+int run_found_block_sink_checks();  // found_block_sink_kat_test.cpp
 
 int main() {
     using namespace bch::coin;
@@ -149,6 +150,7 @@ int main() {
     failures += run_seed_time_asert_checks();
     failures += run_header_store_checks();
     failures += run_header_work_checks();
+    failures += run_found_block_sink_checks();
 
     if (failures == 0) {
         std::cout << "asert_kat_test: ALL PASS"

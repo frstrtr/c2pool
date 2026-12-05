@@ -31,7 +31,7 @@
 ///
 /// Chain fixture: the seeded in-memory HeaderChain the sibling
 /// nmc_template_builder_test uses (genesis + one child header, tip height 1,
-/// bits 0x1d00ffff → no retarget, no fallback). build_template() is called
+/// bits 0x2000ffff → no retarget, no fallback). build_template() is called
 /// directly (not through EmbeddedCoinNode::getwork()), so the is_synced()
 /// gate does not apply.
 ///
@@ -125,6 +125,13 @@ static BlockHeaderType plain_header(const uint256& prev, uint32_t bits,
     h.m_bits           = bits;
     h.m_nonce          = nonce;
     h.m_timestamp      = ts;
+    // Its own proof of work meets its bits (the header chain checks it at
+    // every height): the nonce is searched from `nonce` up.
+    const uint256 target = chain::bits_to_target(bits);
+    for (uint32_t n = nonce; n < nonce + 50000000u; ++n) {
+        h.m_nonce = n;
+        if (!(nmc::coin::pow_hash(h) > target)) break;
+    }
     return h;
 }
 
@@ -136,12 +143,13 @@ static std::unique_ptr<HeaderChain> make_seeded_chain() {
     NMCChainParams p = NMCChainParams::mainnet();
     p.aux_chain_id = 1;
     p.auxpow_activation_height = 19200;  // TEST-only pin (plain headers admit)
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");   // headers the test mines
     auto chain = std::make_unique<HeaderChain>(p);
     auto now = static_cast<uint32_t>(std::time(nullptr));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1, now - 100);
+    BlockHeaderType g = plain_header(z, 0x2000ffffu, 1, now - 100);
     EXPECT_TRUE(chain->add_header(g));
-    BlockHeaderType c = plain_header(block_hash(g), 0x1d00ffffu, 2, now - 50);
+    BlockHeaderType c = plain_header(block_hash(g), 0x2000ffffu, 2, now - 50);
     EXPECT_TRUE(chain->add_header(c));
     EXPECT_EQ(chain->height(), 1u);
     return chain;

@@ -78,16 +78,21 @@ struct MultiShieldV4Params {
     // when set -- mainnet ODO: ~uint256(0) >> 40, compact 0x1c00ffff
     // (kernel/chainparams.cpp) -- else PowLimit (0x1e0fffff).
     uint32_t odo_initial_bits        = 0x1c00ffffu;
-    // Whether "no block of the algo in the window" means the chain has none,
-    // so Core's InitialDifficulty: absent_known for the algos of every era
-    // (the window holds the chain from genesis), odo_absent_known for ODO
-    // (the window reaches back to the Odo activation). Otherwise the algo's
-    // last block sits below the window and Core's V4 eases from it, 4% a
-    // block, up to PowLimit: PowLimit once the window is at least
-    // kMultiShieldEasedDepth deep, else none (unknown here).
-    bool     absent_known            = true;
-    bool     odo_absent_known        = true;
+    // Per algo (bit k: the algo whose DgbAlgo value is k), whether "no block
+    // of it in the window" means the chain has none, so Core's
+    // InitialDifficulty (the chain's history holds every block of it).
+    // Otherwise the algo's last block sits below the window and Core's V4
+    // eases from it, 4% a block, up to PowLimit: PowLimit once the window is
+    // at least kMultiShieldEasedDepth deep, else none (unknown here).
+    uint32_t absent_known_mask       = 0xffu;
 };
+
+// Whether `params` knows an algo absent from the window has no block at all.
+inline bool multishield_absent_known(const MultiShieldV4Params& params, DgbAlgo algo)
+{
+    const int k = static_cast<int>(algo);
+    return k >= 0 && k < 32 && ((params.absent_known_mask >> k) & 1u) != 0;
+}
 
 // A window depth from which an algo absent from it has Core's V4 next target
 // at PowLimit: the target is eased x104/100 once per block of the absence
@@ -172,8 +177,7 @@ multishield_v4_next_bits(const MsAccessor& at, std::size_t depth,
     // last block may sit below it, and Core's V4 eases from that block --
     // PowLimit once the window is kMultiShieldEasedDepth deep, else unknown.
     if (!prev_k) {
-        const bool known = algo == DgbAlgo::ODO ? params.odo_absent_known : params.absent_known;
-        if (known)
+        if (multishield_absent_known(params, algo))
             return multishield_initial_bits(params, algo);
         if (depth >= kMultiShieldEasedDepth)
             return target_to_compact(params.pow_limit);
