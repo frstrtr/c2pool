@@ -43,7 +43,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # against the direct computation (forests, the chain_len cap, the job
     # producer's sessions, threads). Same folding rule.
     # remembered_txs_cap_test.cpp: per-peer remembered-tx byte cap (LTC #1586 port). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp)
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -365,7 +365,8 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp merged_pseudoshare_test.cpp)
+                   gbt_poller_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp coin_dial_in_flight_test.cpp
+                   found_block_rules_test.cpp hash_link_state_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

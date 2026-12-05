@@ -38,7 +38,7 @@ concurrency:
   # superseded CI Required run from cancelling the live leg; direct triggers
   # keep a stable per-ref group.
   group: btc-standalone-smoke-${{ github.ref }}-${{ github.workflow == 'BTC embedded-standalone daemonless smoke' && 'direct' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
 
 jobs:
   btc-embedded-standalone-smoke:

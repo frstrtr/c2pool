@@ -253,6 +253,10 @@ public:
     /// copy's wtxid (main_bip110: the announce quorum); unset, none. An
     /// ineligible entry leaves the candidates with its in-pool children.
     void set_tx_eligibility(std::function<bool(const uint256&)> f) { tx_eligible_ = std::move(f); }
+    // No work (next_work: not ok, so no job) while this returns false: the
+    // header chain is still syncing (main_bip110: header sync not caught up,
+    // or the header tip below the UTXO view's height). Unset: always ready.
+    void set_header_sync_gate(std::function<bool()> ready) { header_sync_gate_ = std::move(ready); }
 
     // Lock-safe copy of the per-connection worker registry for the shared
     // dashboard (set_stratum_workers_fn / set_stratum_hashrate_fn on the web
@@ -314,6 +318,8 @@ private:
     bool                         serve_txs_{false};
     std::function<bool()>        utxo_ready_fn_;
     std::function<bool(const uint256&)> tx_eligible_;  // see set_tx_eligibility
+    std::function<bool()>        header_sync_gate_;
+    mutable std::atomic<bool>    header_sync_gated_{false};   // the last next_work's gate state (logged on change)
 
     mutable std::mutex           workers_mutex_;
     std::map<std::string, core::stratum::WorkerInfo> workers_;

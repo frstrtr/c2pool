@@ -2162,10 +2162,31 @@ public:
     /// unconfirmed ones. Within that bound it follows the verified store's
     /// lifetime (see "Lock lifetime" below): no entry leaves when its tx is
     /// confirmed, only when that block is ChainLocked.
+    ///
+    /// EXCLUSION-ONLY locks (keep_unverifiable_islock) and CONTESTED
+    /// outpoints:
+    ///   * a relay-lane copy naming an exclusion-only txid changes nothing
+    ///     here; the outpoints such a copy names are claimed when it is kept
+    ///     (keep_unverifiable_islock);
+    ///   * an unverified lock leaves an outpoint an exclusion-only lock of
+    ///     another txid holds, or a contested one, as it is (no claim, no
+    ///     pool eviction). If that lock is kept, keep_unverifiable_islock
+    ///     co-claims the outpoint: it is contested, the G4 guard refuses
+    ///     every spend of it, and the mark goes with the last lock claiming
+    ///     it;
+    ///   * a VERIFIED lock takes an outpoint over: every exclusion-only lock
+    ///     of another txid claiming it leaves whole, and other unverified
+    ///     claims on it are dropped. A verified copy of an exclusion-only txid
+    ///     locks it again and drops the outpoints the verified lock does not
+    ///     name.
     void add_islock_locked(const uint256& locked_txid,
                            const std::vector<std::pair<uint256, uint32_t>>& inputs,
                            bool verified)
     {
+        if (!verified && m_relay_locks.exclusion_only(locked_txid)) {
+            m_last_islock_seen = std::time(nullptr);   // the feed is alive
+            return;
+        }
         // Locked-TXID index — dashd's IsLocked(txid) equivalent for the IS
         // mining-safety hold: a tx WITH a known islock is safe to mine
         // immediately (TestPackageTransactions skips the 10-min hold for it).
@@ -2173,6 +2194,15 @@ public:
                && m_relay_locks.lock_count() >= MAX_ISLOCK_OUTPOINTS)
             if (!evict_relay_lock_locked(locked_txid)) break;
         const bool fresh = m_relay_locks.add(locked_txid);
+        if (verified && m_relay_locks.exclusion_only(locked_txid)) {
+            const std::set<std::pair<uint256, uint32_t>> named(inputs.begin(), inputs.end());
+            std::vector<std::pair<uint256, uint32_t>> stale;
+            if (const IslockStore::Lock* l = m_relay_locks.find(locked_txid))
+                for (const auto& op : l->inputs)
+                    if (!named.count(op)) stale.push_back(op);
+            for (const auto& op : stale) m_relay_locks.release(op, locked_txid);
+            m_relay_locks.clear_exclusion_only(locked_txid);
+        }
         // Feed-liveness tick for the hold's ISLOCK_FEED_FRESH_SECS gate.
         m_last_islock_seen = std::time(nullptr);
         for (const auto& in : inputs) {
@@ -2180,11 +2210,15 @@ public:
                 const uint256* v = m_verified_locks.owner(in);
                 if (v != nullptr && *v != locked_txid)
                     continue;   // a verified lock owns this outpoint
+                const uint256* k = m_relay_locks.owner(in);
+                if (k != nullptr && *k != locked_txid
+                    && (m_relay_locks.contested(in) || m_relay_locks.exclusion_only(*k)))
+                    continue;   // co-claimed when this lock is kept
             }
             while (m_relay_locks.owner(in) == nullptr
                    && m_relay_locks.outpoint_count() >= MAX_ISLOCK_OUTPOINTS)
                 if (!evict_relay_lock_locked(locked_txid)) break;
-            m_relay_locks.claim(locked_txid, in);
+            relay_claim_locked(locked_txid, in, verified);
             // Defence 1: evict a conflicting pool entry right away.
             auto sit = m_spent_outputs.find(in);
             if (sit != m_spent_outputs.end() && sit->second != locked_txid
@@ -2296,19 +2330,32 @@ public:
     ///     lock had overwritten a verified entry (otherwise G4 would stop
     ///     excluding a tx the emit belt still refuses);
     ///   * the feed-liveness tick (m_last_islock_seen) is left alone: a
-    ///     revocation must not make the feed look dark and disarm the hold.
+    ///     revocation must not make the feed look dark and disarm the hold;
+    ///   * an EXCLUSION-ONLY lock on the txid stays as it is: the relay lane
+    ///     changed nothing for this copy (add_islock_locked).
     ///
     /// Not undone: a pool entry add_islock already EVICTED stays evicted (it is
     /// re-relayed or mined elsewhere; the cost is fees, never a block).
+    /// `bad_signature`: the signature failed against a quorum we hold (counted
+    /// for islock_stats).
     IslockRevoke revoke_unverified_islock(const uint256& locked_txid,
-                                          const std::vector<std::pair<uint256, uint32_t>>& inputs)
+                                          const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                          bool bad_signature = false)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (bad_signature) ++m_islock_revoked_bad_signature;
+        return revoke_unverified_islock_locked(locked_txid, inputs);
+    }
+
+    IslockRevoke revoke_unverified_islock_locked(const uint256& locked_txid,
+                                                 const std::vector<std::pair<uint256, uint32_t>>& inputs)
+    {
         IslockRevoke r;
+        const bool kept = m_relay_locks.exclusion_only(locked_txid);
         // No verified lock holds the txid: its relay-lane lock goes as a whole
         // (one pass over its inputs); only verified-owned outpoints are
         // looked at one by one, to point them back at the verified lock.
-        const bool whole = !m_verified_locks.has(locked_txid);
+        const bool whole = !kept && !m_verified_locks.has(locked_txid);
         for (const auto& in : inputs) {
             if (const uint256* v = m_verified_locks.owner(in)) {
                 const uint256 vt = *v;
@@ -2323,11 +2370,12 @@ public:
                         if (mined)    m_relay_locks.set_mined(vt, *mined);
                         if (conflict) m_relay_locks.set_conflict(vt, *conflict);
                     }
-                    m_relay_locks.claim(vt, in);
+                    relay_claim_locked(vt, in, /*verified=*/true);
                     ++r.g4_restored;
                 }
                 continue;
             }
+            if (kept) continue;
             if (whole) {
                 const uint256* cur = m_relay_locks.owner(in);
                 if (cur != nullptr && *cur == locked_txid) ++r.g4_cleared;
@@ -2339,12 +2387,194 @@ public:
         return r;
     }
 
+    // ── Unverifiable locks: the signing quorum is not held ───────────────
+    /// What keep_unverifiable_islock did.
+    struct UnverifiableLockKeep {
+        bool         kept{false};      // the relay-lane lock is exclusion-only now
+        bool         over_cap{false};  // its outpoints exceed MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+        size_t       outpoints{0};     // the outpoints it keeps excluded (over_cap: it would)
+        size_t       released{0};      // exclusion-only locks the expiry or the sub-cap released
+        bool         released_self{false};   // this lock among them
+        IslockRevoke revoked;          // not kept: what was undone instead
+    };
+
+    /// The verifier could select no quorum we hold for this lock, and the
+    /// lock passed every check Dash Core runs before signature work
+    /// (islock_verify.hpp classify_islock: QuorumNotHeld). Such a lock names
+    /// an older cycle, or the previous cycle while our retained set is empty
+    /// (after a restart between rotations); valid locks arrive in both cases.
+    /// Dash Core refuses a block carrying a tx that conflicts with a lock it
+    /// holds (validation.cpp:2828-2846@v24.0.5, conflict-tx-lock), so the
+    /// relay-lane lock is kept EXCLUSION-ONLY:
+    ///   * its outpoint claims stay: the G4 guard keeps every spend of them by
+    ///     another txid out of templates;
+    ///   * its txid is not locked: no mining-hold short-circuit
+    ///     (islock_txid_known is false);
+    ///   * nothing in the verified store: no emit-gate belt, no forced
+    ///     refresh, no request for its tx.
+    /// It leaves as a relay-lane lock does (Lock lifetime below: a verified
+    /// ChainLock on a block of the active chain holding its tx, or spending
+    /// one of its outpoints with another tx; the relay-lane count bound),
+    /// when a verified lock takes its last outpoint, at the sub-cap
+    /// (MAX_UNVERIFIABLE_LOCK_OUTPOINTS, the oldest first), or once kept
+    /// longer than UNVERIFIABLE_LOCK_KEEP_SECS (expire_unverifiable_islocks).
+    /// A verified copy of it later locks it as usual (add_verified_islock).
+    ///
+    /// The lock claims every outpoint it names that the relay lane left alone
+    /// (one another lock holds is co-claimed: contested), and so does a later
+    /// copy naming the same txid with other outpoints, unless a verified lock
+    /// owns the outpoint.
+    ///
+    /// Not kept, and revoked as a refused lock instead: a verified lock holds
+    /// the txid (Dash Core keeps one lock per txid, instantsend/
+    /// instantsend.cpp:93-96@v24.0.5), the relay lane holds no outpoint for
+    /// it, or it would claim more than MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+    /// outpoints (refused before anything is released; an exclusion-only lock
+    /// then keeps what it held).
+    UnverifiableLockKeep keep_unverifiable_islock(const uint256& locked_txid,
+                                                  const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                                  int64_t now = std::time(nullptr))
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        UnverifiableLockKeep r;
+        const IslockStore::Lock* l = m_relay_locks.find(locked_txid);
+        if (m_verified_locks.has(locked_txid) || l == nullptr) {
+            r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            return r;
+        }
+        const bool was_kept = m_relay_locks.exclusion_only(locked_txid);
+        std::vector<std::pair<uint256, uint32_t>> extra;
+        for (const auto& in : inputs) {
+            if (l->inputs.count(in)) continue;
+            const uint256* v = m_verified_locks.owner(in);
+            if (v != nullptr && *v != locked_txid) continue;   // a verified lock owns it
+            extra.push_back(in);
+        }
+        r.outpoints = l->inputs.size() + extra.size();
+        if (r.outpoints > MAX_UNVERIFIABLE_LOCK_OUTPOINTS) {
+            r.over_cap = true;
+            if (was_kept) {
+                r.kept = true;
+                r.outpoints = l->inputs.size();
+            } else {
+                r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            }
+            return r;
+        }
+        for (const auto& in : extra) {
+            if (m_relay_locks.owner(in) != nullptr) {
+                m_relay_locks.co_claim(locked_txid, in);
+                continue;
+            }
+            while (m_relay_locks.outpoint_count() >= MAX_ISLOCK_OUTPOINTS)
+                if (!evict_relay_lock_locked(locked_txid)) break;
+            m_relay_locks.claim(locked_txid, in);
+        }
+        l = m_relay_locks.find(locked_txid);
+        if (l == nullptr || l->inputs.empty()) {
+            r.outpoints = 0;
+            r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            return r;
+        }
+        m_relay_locks.set_exclusion_only(locked_txid, now);
+        r.released = release_unverifiable_locks_locked(now);
+        if (const IslockStore::Lock* k = m_relay_locks.find(locked_txid)) {
+            r.kept = true;
+            r.outpoints = k->inputs.size();
+        } else {
+            r.released_self = true;
+        }
+        return r;
+    }
+
+    /// Release the exclusion-only locks kept longer than
+    /// UNVERIFIABLE_LOCK_KEEP_SECS at `now` (and any over the sub-cap).
+    /// Returns how many left.
+    size_t expire_unverifiable_islocks(int64_t now = std::time(nullptr))
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return release_unverifiable_locks_locked(now);
+    }
+
+    size_t unverifiable_lock_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only_count();
+    }
+    size_t unverifiable_lock_outpoints() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only_outpoints();
+    }
+    /// The relay-lane store keeps `txid` exclusion-only.
+    bool unverifiable_islock_kept(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only(txid);
+    }
+    /// Exclusion-only locks the expiry or the sub-cap released, in all.
+    uint64_t unverifiable_locks_released() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unverifiable_released_expiry + m_unverifiable_released_cap;
+    }
+
+    /// The InstantSend lock stores' counts (/local_stats "islock"), read in
+    /// one go under the pool lock. Releases count exclusion-only locks.
+    struct IslockStats {
+        size_t   verified_held{0};        // verified locks held
+        size_t   unverified_kept{0};      // outpoints exclusion-only locks keep excluded
+        size_t   unverified_locks{0};     // exclusion-only locks
+        size_t   unverified_cap{0};       // MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+        uint64_t released_chainlock{0};   // by a ChainLock (or the keep-lock depth, ChainLocks off)
+        uint64_t released_expiry{0};
+        uint64_t released_cap{0};
+        uint64_t released_relay_bound{0}; // by the relay-lane store's count bound
+        size_t   contested{0};            // contested outpoints
+        uint64_t revoked{0};              // locks revoked: bad signature against a held quorum
+    };
+    IslockStats islock_stats() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        IslockStats s;
+        s.verified_held      = m_verified_locks.lock_count();
+        s.unverified_kept    = m_relay_locks.exclusion_only_outpoints();
+        s.unverified_locks   = m_relay_locks.exclusion_only_count();
+        s.unverified_cap     = MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
+        s.released_chainlock = m_unverifiable_released_chainlock;
+        s.released_expiry    = m_unverifiable_released_expiry;
+        s.released_cap       = m_unverifiable_released_cap;
+        s.released_relay_bound = m_unverifiable_released_relay_bound;
+        s.contested          = m_relay_locks.contested_count();
+        s.revoked            = m_islock_revoked_bad_signature;
+        return s;
+    }
+    /// The txid the G4 guard holds outpoint `op` locked to (the verified
+    /// entry first, then the relay-lane one); nullopt when none.
+    std::optional<uint256> islock_owner(const std::pair<uint256, uint32_t>& op) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (const uint256* v = m_verified_locks.owner(op)) return *v;
+        if (const uint256* t = m_relay_locks.owner(op)) return *t;
+        return std::nullopt;
+    }
+
+    /// Two or more unverified locks claim `op` for different txids, one of
+    /// them exclusion-only (the G4 guard refuses every spend of it unless a
+    /// verified lock owns it).
+    bool islock_contested(const std::pair<uint256, uint32_t>& op) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.contested(op);
+    }
+
     /// Hold short-circuit probe (dashd IsLocked(txid) equivalent) for KATs
-    /// and diagnostics: the relay-lane store holds `txid`.
+    /// and diagnostics: the relay-lane store locks `txid` (an exclusion-only
+    /// lock does not).
     bool islock_txid_known(const uint256& txid) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_relay_locks.has(txid);
+        return m_relay_locks.is_locked(txid);
     }
 
     /// First tx of an already-built body that spends an outpoint a VERIFIED
@@ -2408,12 +2638,9 @@ public:
             const uint256 txid = dash_txid(tx);
             for (IslockStore* s : {&m_relay_locks, &m_verified_locks}) {
                 if (s->has(txid)) s->set_mined(txid, at);
-                for (const auto& vin : tx.vin) {
-                    const uint256* o = s->owner({vin.prevout.hash, vin.prevout.index});
-                    if (o == nullptr || *o == txid) continue;
-                    const uint256 owner = *o;
-                    s->set_conflict(owner, at);
-                }
+                for (const auto& vin : tx.vin)
+                    for (const auto& c : s->claimants({vin.prevout.hash, vin.prevout.index}))
+                        if (c != txid) s->set_conflict(c, at);
             }
         }
     }
@@ -2463,10 +2690,12 @@ public:
         for (const IslockStore* s : {&m_relay_locks, &m_verified_locks})
             for (const auto& b : s->blocks(height))
                 if (on_chain.count(b)) due.insert(b);
+        const size_t kept_before = m_relay_locks.exclusion_only_count();
         for (const auto& b : due) {
             prune_lock_block_locked(m_relay_locks, b, nullptr, conflicts);
             prune_lock_block_locked(m_verified_locks, b, &r, conflicts);
         }
+        m_unverifiable_released_chainlock += kept_before - m_relay_locks.exclusion_only_count();
         // A lock a re-derived position confirmed is no longer missing.
         r.missing.erase(std::remove_if(r.missing.begin(), r.missing.end(),
                                        [this](const uint256& t) {
@@ -3440,7 +3669,7 @@ public:
                 //     always set here, so the same posture holds by
                 //     construction.
                 if (is_hold_active && !e->tx.vin.empty()
-                    && !m_relay_locks.has(e->txid)
+                    && !m_relay_locks.is_locked(e->txid)
                     && !m_verified_locks.has(e->txid)
                     && now_ts - e->time_added < WAIT_FOR_ISLOCK_TIMEOUT_SECS) {
                     ok = false;
@@ -3465,10 +3694,10 @@ public:
                     // G4: islock conflict — the outpoint is locked to a
                     // different txid; packing this tx is conflict-tx-lock.
                     //     A VERIFIED entry outranks the relay-lane one
-                    //     (the emit gate's belt reads the verified map).
-                    const uint256* locked_to = m_verified_locks.owner(opkey);
-                    if (locked_to == nullptr) locked_to = m_relay_locks.owner(opkey);
-                    if (locked_to != nullptr && *locked_to != e->txid) {
+                    //     (the emit gate's belt reads the verified map), and
+                    //     a contested outpoint refuses every spender unless a
+                    //     verified lock owns it (islock_g4_refuses).
+                    if (islock_g4_refuses(m_verified_locks, m_relay_locks, opkey, e->txid)) {
                         ok = false;
                         break;
                     }
@@ -3691,6 +3920,30 @@ private:
     // input): at most this many locks and this many outpoints, evicting in
     // the byte cap's order (add_islock_locked).
     static constexpr size_t MAX_ISLOCK_OUTPOINTS = 100'000;
+public:
+    // Exclusion-only (unverifiable) locks claim at most a quarter of the
+    // relay-lane store's outpoint bound, so three quarters always stay for
+    // the other relay-lane locks; at the sub-cap the oldest exclusion-only
+    // lock leaves first. Mainnet refused about 300 such locks per node after
+    // one rotation (one to a few inputs each), and a ChainLock releases each
+    // within minutes of its tx being mined.
+    static constexpr size_t MAX_UNVERIFIABLE_LOCK_OUTPOINTS = MAX_ISLOCK_OUTPOINTS / 4;
+    // A standard tx has at most MAX_STANDARD_TX_SIZE / 41 = 2,439 inputs
+    // (100,000 bytes, Dash Core policy/policy.h:27@v24.0.5; 41 bytes is the
+    // smallest input: outpoint 36, empty scriptSig 1, sequence 4), so a lock
+    // on a standard tx is never wider than the sub-cap.
+    static constexpr size_t MAX_STANDARD_TX_INPUTS = 100'000 / 41;
+    static_assert(MAX_STANDARD_TX_INPUTS == 2'439);
+    static_assert(MAX_UNVERIFIABLE_LOCK_OUTPOINTS > MAX_STANDARD_TX_INPUTS);
+    // How long an exclusion-only lock may stay: Dash Core's mempool expiry,
+    // DEFAULT_MEMPOOL_EXPIRY_HOURS = 336 (kernel/mempool_options.h:29@v24.0.5,
+    // applied by LimitMempoolSize, validation.cpp:401; DEFAULT_EXPIRY_SECS
+    // here). Dash Core expires a tx whose lock it does not hold after that
+    // long; a tx whose lock it holds is pinned until mined (txmempool.cpp:
+    // 2050-2057), and once mined, the ChainLock on its block releases the
+    // exclusion here first.
+    static constexpr int64_t UNVERIFIABLE_LOCK_KEEP_SECS = 336 * 3600;
+private:
 
     mutable std::mutex                                 m_mutex;
     std::map<uint256, MempoolEntry>                    m_pool;
@@ -3726,6 +3979,11 @@ private:
     size_t                                             m_verified_lock_byte_cap{DEFAULT_VERIFIED_LOCK_BYTES};
     uint64_t                                           m_verified_cap_evicted{0};
     uint64_t                                           m_relay_locks_evicted{0};
+    uint64_t                                           m_unverifiable_released_chainlock{0};
+    uint64_t                                           m_unverifiable_released_expiry{0};
+    uint64_t                                           m_unverifiable_released_cap{0};
+    uint64_t                                           m_unverifiable_released_relay_bound{0};
+    uint64_t                                           m_islock_revoked_bad_signature{0};
     // Cap evictions not yet reported, and when the last WARN line went out.
     size_t                                             m_cap_unlogged_awaiting{0};
     size_t                                             m_cap_unlogged_unconfirmed{0};
@@ -4260,9 +4518,46 @@ private:
     {
         const auto candidate = m_relay_locks.eviction_candidate(keep);
         if (!candidate) return false;
+        if (m_relay_locks.exclusion_only(*candidate)) ++m_unverifiable_released_relay_bound;
         m_relay_locks.erase(*candidate);
         ++m_relay_locks_evicted;
         return true;
+    }
+
+    /// Point `op` at relay-lane lock `txid`. For a VERIFIED lock, every other
+    /// claim on `op` yields first: an exclusion-only lock leaves whole, any
+    /// other claim on a contested `op` is dropped, and the mark goes.
+    void relay_claim_locked(const uint256& txid, const std::pair<uint256, uint32_t>& op,
+                            bool verified)
+    {
+        if (verified) {
+            for (const auto& c : m_relay_locks.claimants(op)) {
+                if (c == txid) continue;
+                if (m_relay_locks.exclusion_only(c)) m_relay_locks.erase(c);
+                else if (m_relay_locks.contested(op)) m_relay_locks.release(op, c);
+            }
+        }
+        m_relay_locks.claim(txid, op);
+        if (verified) m_relay_locks.settle(op);
+    }
+
+    /// Release exclusion-only locks, the oldest first: those kept longer than
+    /// UNVERIFIABLE_LOCK_KEEP_SECS at `now` (strictly older, as Dash Core's
+    /// CTxMemPool::Expire), then any over MAX_UNVERIFIABLE_LOCK_OUTPOINTS.
+    /// No other lock leaves here.
+    size_t release_unverifiable_locks_locked(int64_t now)
+    {
+        size_t n = 0;
+        while (const auto o = m_relay_locks.oldest_exclusion_only()) {
+            const bool expired = o->marked_at < now - UNVERIFIABLE_LOCK_KEEP_SECS;
+            const bool over = m_relay_locks.exclusion_only_outpoints()
+                              > MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
+            if (!expired && !over) break;
+            m_relay_locks.erase(o->txid);
+            ++(expired ? m_unverifiable_released_expiry : m_unverifiable_released_cap);
+            ++n;
+        }
+        return n;
     }
 
     /// Hold the verified store under its byte cap: the locks awaiting a
@@ -4350,13 +4645,12 @@ private:
                     if (l != nullptr && !l->mined) s->set_mined(t, *b.pos);
                 }
                 for (const auto& op : b.spent) {
-                    const uint256* o = s->owner(op);
-                    if (o == nullptr) continue;
-                    const uint256 w = *o;
-                    const IslockStore::Lock* l = s->find(w);
-                    if (l == nullptr || l->awaiting_chainlock()) continue;
-                    if (std::binary_search(b.txids.begin(), b.txids.end(), w)) continue;   // its own spend
-                    s->set_conflict(w, *b.pos);
+                    for (const auto& w : s->claimants(op)) {
+                        const IslockStore::Lock* l = s->find(w);
+                        if (l == nullptr || l->awaiting_chainlock()) continue;
+                        if (std::binary_search(b.txids.begin(), b.txids.end(), w)) continue;   // its own spend
+                        s->set_conflict(w, *b.pos);
+                    }
                 }
             }
         }

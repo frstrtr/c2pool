@@ -7,6 +7,17 @@
 // first authorize, at the work source's difficulty (INTERNAL units, applied as
 // the difficulty hint). The default (0) keeps today's start at the vardiff
 // floor. Through a real core::StratumServer on 127.0.0.1.
+//
+// StratumConfig::start_difficulty: the first difficulty of a session whose
+// miner names none, sent with the subscribe reply (DASH: 1, every other coin
+// 0, the floor). The KATs below, on a DASH-shaped config (multiplier 1,
+// hashrate vardiff) and on the default one:
+//   * a session without a hint is sent the start at subscribe and keeps it
+//     through authorize;
+//   * every hint wins over it: "+N", password "d=N", mining.suggest_difficulty
+//     (before subscribe: the start is never sent), the work-source seed; a
+//     hint below the start takes the session below it;
+//   * start 0 (every coin but DASH) sends the floor, as before.
 // ---------------------------------------------------------------------------
 
 #include <core/stratum_server.hpp>
@@ -28,6 +39,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <future>
 #include <memory>
@@ -76,7 +88,8 @@ struct SeedSource : core::stratum::IWorkSource {
     {
         return nlohmann::json(true);
     }
-    uint32_t get_share_bits() const override { return 0x1d00ffff; }   // pool-share ceiling: difficulty 1
+    uint32_t share_bits = 0x1d00ffff;   // pool-share ceiling: difficulty 1
+    uint32_t get_share_bits() const override { return share_bits; }
     uint32_t get_share_max_bits() const override { return 0x207fffff; }
     double compute_share_difficulty(const std::string&, const std::string&, const std::string&, const std::string&,
                                     const std::string&, const std::string&, uint32_t, const std::string&,
@@ -185,6 +198,83 @@ std::vector<double> session(double seed, const std::string& login, const std::st
     return out;
 }
 
+// What a miner was sent: every mining.set_difficulty (wire) up to the job
+// that follows the subscribe reply, and every one after it through the job
+// that follows authorize.
+struct Sent {
+    std::vector<double> at_subscribe;
+    std::vector<double> after_authorize;
+    bool authorized = false;
+    std::vector<double> all() const
+    {
+        auto v = at_subscribe;
+        v.insert(v.end(), after_authorize.begin(), after_authorize.end());
+        return v;
+    }
+};
+
+struct Login {
+    std::string user;
+    std::string password = "x";
+    double suggest_before_subscribe = 0.0;   // mining.suggest_difficulty (wire); 0: none
+    double seed = 0.0;                       // IWorkSource::start_difficulty
+};
+
+Sent run(const core::stratum::StratumConfig& cfg, uint32_t share_bits, const Login& login)
+{
+    auto ws = std::make_shared<SeedSource>();
+    ws->cfg = cfg;
+    ws->seed = login.seed;
+    ws->share_bits = share_bits;
+    boost::asio::io_context ioc;
+    auto guard = boost::asio::make_work_guard(ioc);
+    const uint16_t port = free_port_seed();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    EXPECT_TRUE(srv->start());
+    std::thread io([&] { ioc.run(); });
+    Sent out;
+    {
+        SeedClient c(port);
+        EXPECT_GE(c.fd, 0);
+        if (login.suggest_before_subscribe > 0.0) {
+            c.send({{"id", 7}, {"method", "mining.suggest_difficulty"}, {"params", {login.suggest_before_subscribe}}});
+            EXPECT_TRUE(c.wait(7).has_value());
+        }
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        EXPECT_TRUE(c.wait(1).has_value());
+        c.wait(-1, 300);
+        out.at_subscribe = c.difficulties;
+        c.send({{"id", 2}, {"method", "mining.authorize"}, {"params", {login.user, login.password}}});
+        const auto r = c.wait(2);
+        out.authorized = r && (*r)["result"].is_boolean() && (*r)["result"].get<bool>();
+        c.wait(-1, 300);
+        out.after_authorize.assign(c.difficulties.begin() + static_cast<std::ptrdiff_t>(out.at_subscribe.size()),
+                                   c.difficulties.end());
+    }
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    guard.reset();
+    ioc.stop();
+    io.join();
+    return out;
+}
+
+// The shape of the DASH work source's config (impl/dash/stratum/work_source.cpp,
+// pinned by test_dash_stratum_work_source): multiplier 1, the hashrate
+// vardiff, start 1.
+core::stratum::StratumConfig dash_shaped()
+{
+    core::stratum::StratumConfig c;
+    c.set_difficulty_multiplier = 1.0;
+    c.target_time = 10.0;
+    c.use_hashrate_vardiff = true;
+    c.start_difficulty = 1.0;
+    return c;
+}
+
+constexpr uint32_t kShareBits65536 = 0x1b00ffff;   // pool-share difficulty 65536
+
 constexpr double kMult = 65536.0;   // StratumConfig::set_difficulty_multiplier default
 const char* kLogin = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
 
@@ -216,4 +306,122 @@ TEST(StratumStartDifficulty, LoginDifficultyKeepsPriority)
     const auto fd = session(0.25, std::string(kLogin) + "+0.5", "x");
     ASSERT_FALSE(fd.empty());
     EXPECT_TRUE(near(fd.back(), 0.5 * kMult)) << fd.back();
+}
+
+// ── StratumConfig::start_difficulty ─────────────────────────────────────────
+
+// Every coin but DASH: the config default is 0, and a session without a hint
+// is sent the vardiff floor at subscribe and after authorize, as before
+// (scrypt multiplier and multiplier 1).
+TEST(StratumConfigStartDifficulty, StartZeroSendsTheFloorAsBefore)
+{
+    EXPECT_EQ(core::stratum::StratumConfig{}.start_difficulty, 0.0);
+
+    const auto scrypt = run(core::stratum::StratumConfig{}, 0x1d00ffff, Login{kLogin});
+    ASSERT_TRUE(scrypt.authorized);
+    ASSERT_FALSE(scrypt.at_subscribe.empty());
+    EXPECT_EQ(scrypt.at_subscribe.front(), 0.0005 * kMult);
+    for (double d : scrypt.all())
+        EXPECT_EQ(d, 0.0005 * kMult);
+
+    core::stratum::StratumConfig sha;
+    sha.set_difficulty_multiplier = 1.0;
+    const auto one = run(sha, kShareBits65536, Login{kLogin});
+    ASSERT_TRUE(one.authorized);
+    ASSERT_FALSE(one.at_subscribe.empty());
+    EXPECT_EQ(one.at_subscribe.front(), 0.0005);
+    for (double d : one.all())
+        EXPECT_EQ(d, 0.0005);
+}
+
+// DASH-shaped config, no hint: the first set_difficulty (with the subscribe
+// reply) is the start, 1, and authorize keeps it: no value below 1 is sent.
+TEST(StratumConfigStartDifficulty, NoHintGetsTheStartAtSubscribeAndAfterAuthorize)
+{
+    const auto s = run(dash_shaped(), kShareBits65536, Login{kLogin});
+    ASSERT_TRUE(s.authorized);
+    ASSERT_FALSE(s.at_subscribe.empty());
+    EXPECT_EQ(s.at_subscribe.front(), 1.0);
+    for (double d : s.all())
+        EXPECT_GE(d, 1.0) << "a session without a hint was sent " << d;
+}
+
+// Every hint wins over the start, as before: "+N", password "d=N",
+// mining.suggest_difficulty (sent before subscribe, so the start is never
+// sent), and the work-source seed. A hint below the start takes the session
+// below it (the way out for a very slow miner).
+TEST(StratumConfigStartDifficulty, HintsWinOverTheStart)
+{
+    const auto cfg = dash_shaped();
+
+    const auto fixed = run(cfg, kShareBits65536, Login{std::string(kLogin) + "+4096"});
+    ASSERT_TRUE(fixed.authorized);
+    ASSERT_FALSE(fixed.after_authorize.empty());
+    EXPECT_EQ(fixed.after_authorize.back(), 4096.0);
+
+    const auto password = run(cfg, kShareBits65536, Login{kLogin, "d=4096"});
+    ASSERT_TRUE(password.authorized);
+    ASSERT_FALSE(password.after_authorize.empty());
+    EXPECT_EQ(password.after_authorize.back(), 4096.0);
+
+    Login suggest{kLogin};
+    suggest.suggest_before_subscribe = 4096.0;
+    const auto suggested = run(cfg, kShareBits65536, suggest);
+    ASSERT_TRUE(suggested.authorized);
+    ASSERT_FALSE(suggested.at_subscribe.empty());
+    EXPECT_EQ(suggested.at_subscribe.front(), 4096.0) << "the start was sent before the suggestion";
+    for (double d : suggested.all())
+        EXPECT_EQ(d, 4096.0);
+
+    Login seeded{kLogin};
+    seeded.seed = 4096.0;   // internal; multiplier 1
+    const auto seed = run(cfg, kShareBits65536, seeded);
+    ASSERT_TRUE(seed.authorized);
+    ASSERT_FALSE(seed.after_authorize.empty());
+    EXPECT_EQ(seed.after_authorize.back(), 4096.0);
+
+    // Below the start: d=0.25 and +0.25 (both on the power-of-two grid).
+    const auto low_password = run(cfg, kShareBits65536, Login{kLogin, "d=0.25"});
+    ASSERT_TRUE(low_password.authorized);
+    ASSERT_FALSE(low_password.after_authorize.empty());
+    EXPECT_EQ(low_password.after_authorize.back(), 0.25);
+    const auto low_fixed = run(cfg, kShareBits65536, Login{std::string(kLogin) + "+0.25"});
+    ASSERT_TRUE(low_fixed.authorized);
+    ASSERT_FALSE(low_fixed.after_authorize.empty());
+    EXPECT_EQ(low_fixed.after_authorize.back(), 0.25);
+}
+
+// The start is bounded like every other value: by [min, max] and by the
+// job's pool-share difficulty (the money guard wins over the start).
+TEST(StratumConfigStartDifficulty, TheStartStaysWithinTheBounds)
+{
+    auto cfg = dash_shaped();
+    cfg.start_difficulty = 1e9;
+    const auto high = run(cfg, kShareBits65536, Login{kLogin});
+    ASSERT_FALSE(high.at_subscribe.empty());
+    EXPECT_EQ(high.at_subscribe.front(), cfg.max_difficulty);
+
+    cfg.start_difficulty = 1.0;
+    const auto bounded = run(cfg, 0x1d01fffe, Login{kLogin});   // pool-share difficulty 0.5
+    ASSERT_TRUE(bounded.authorized);
+    ASSERT_FALSE(bounded.all().empty());
+    EXPECT_EQ(bounded.all().back(), 0.5) << "the pool-share bound must win over the start";
+}
+
+TEST(StratumConfigStartDifficulty, ParsesTheFlagValue)
+{
+    double v = -1.0;
+    EXPECT_TRUE(core::stratum::parse_start_difficulty("1", v));
+    EXPECT_EQ(v, 1.0);
+    EXPECT_TRUE(core::stratum::parse_start_difficulty("0", v));
+    EXPECT_EQ(v, 0.0);
+    EXPECT_TRUE(core::stratum::parse_start_difficulty("0.5", v));
+    EXPECT_EQ(v, 0.5);
+    EXPECT_TRUE(core::stratum::parse_start_difficulty("4096", v));
+    EXPECT_EQ(v, 4096.0);
+    for (const char* bad : {"", "-1", "nan", "inf", "1x", " 1", "1 ", "x"}) {
+        v = 7.0;
+        EXPECT_FALSE(core::stratum::parse_start_difficulty(bad, v)) << '"' << bad << '"';
+        EXPECT_EQ(v, 7.0);
+    }
 }

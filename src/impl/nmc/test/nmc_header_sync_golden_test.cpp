@@ -303,6 +303,58 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     EXPECT_TRUE(rt.is_synced());
 }
 
+// ── The tip-age rule: the tip-age part of Namecoin Core's IsInitialBlockDownload
+// Synced unless the tip's timestamp is more than 86400 s before the clock
+// (the age is signed). A tip dated more than 7200 s after the clock (a header
+// Core refuses as "time-too-new") is not synced; a tip up to 7200 s ahead is.
+TEST(NmcHeaderSyncGolden, TipAgeRuleIsCoresIbdRule) {
+    constexpr int64_t CLOCK = 1'800'000'000;
+    constexpr int64_t DAY = 86'400;
+    EXPECT_TRUE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK + 15)));
+    EXPECT_TRUE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK + 7'200)));
+    EXPECT_FALSE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK + 7'201)));
+    EXPECT_TRUE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK)));
+    EXPECT_TRUE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK - DAY)));
+    EXPECT_FALSE(HeaderChain::synced_at(CLOCK, static_cast<uint32_t>(CLOCK - DAY - 1)));
+    EXPECT_FALSE(HeaderChain::synced_at(CLOCK, 0xffffffffu));
+    EXPECT_FALSE(HeaderChain::synced_at(CLOCK, 0u));
+}
+
+// A regtest chain whose tip is one AuxPoW header timed `time`.
+static void auxpow_tip_at(HeaderChain& rt, uint32_t time) {
+    ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+    const uint32_t aux_bits = 0x207fffffu;   // the regtest pow limit
+    BlockHeaderType h{};
+    h.m_version        = 0x10100;            // auxpow flag set, chain_id 1
+    h.m_previous_block = rt.tip()->block_hash;
+    h.m_timestamp      = time;
+    h.m_bits           = aux_bits;
+    h.m_nonce          = 0;
+    AuxPow ap = complete_proof(block_hash(h), /*parent_own_bits=*/0x1d00ffffu);
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    ASSERT_TRUE(rt.add_auxpow_header(h, ap));
+    ASSERT_EQ(rt.height(), 1u);
+}
+
+TEST(NmcHeaderSyncGolden, IsSyncedOnATipAheadOfTheClock) {
+    const int64_t wall_clock = static_cast<int64_t>(std::time(nullptr));
+    HeaderChain ahead(NMCChainParams::regtest());
+    ASSERT_NO_FATAL_FAILURE(auxpow_tip_at(ahead, static_cast<uint32_t>(wall_clock + 15)));
+    EXPECT_TRUE(ahead.is_synced()) << "a tip 15 s ahead of the clock";
+
+    HeaderChain two_hours(NMCChainParams::regtest());
+    ASSERT_NO_FATAL_FAILURE(auxpow_tip_at(two_hours, static_cast<uint32_t>(wall_clock + 7'200 - 15)));
+    EXPECT_TRUE(two_hours.is_synced()) << "a tip 7185 s ahead of the clock";
+
+    HeaderChain three_hours(NMCChainParams::regtest());
+    ASSERT_NO_FATAL_FAILURE(auxpow_tip_at(three_hours, static_cast<uint32_t>(wall_clock + 3 * 60 * 60)));
+    EXPECT_FALSE(three_hours.is_synced()) << "a tip 3 h ahead of the clock";
+
+    HeaderChain behind(NMCChainParams::regtest());
+    ASSERT_NO_FATAL_FAILURE(auxpow_tip_at(behind, static_cast<uint32_t>(wall_clock - 86'400 - 60)));
+    EXPECT_FALSE(behind.is_synced()) << "a tip 86460 s behind";
+}
+
 
 // ── Header sync over the merged-mining broadcaster (btc.voidbind canary,
 // 2026-11-30: ~5 getheaders a second to 10 peers, ~20 MB/s) ────────────────

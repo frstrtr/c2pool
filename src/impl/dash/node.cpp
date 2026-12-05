@@ -625,14 +625,22 @@ void NodeImpl::apply_min_protocol_ratchet()
     const uint32_t target  = SharechainConfig::NEW_MINIMUM_PROTOCOL_VERSION;  // 3600
     const uint32_t current =
         m_runtime_min_protocol_version.load(std::memory_order_relaxed);
+    // Every return before the #920 origin check below ends a blocked-by=single-origin
+    // episode (m_ratchet_origin_blocked_logged = false), so the line logs again when
+    // the block recurs.
+    //
     // Already ratcheted -> latched, no-op. On the private/isolated DASH v36
     // sharechain the floor is SEEDED at ISOLATED_V36_PROTOCOL_VERSION (3601,
     // node.hpp, share_profile().ratchet_floor_protocol_version), above this
     // target, so this returns on the first call there and never lowers it.
-    if (current >= target)
+    if (current >= target) {
+        m_ratchet_origin_blocked_logged = false;
         return;
-    if (m_best_share_hash.IsNull() || !m_tracker.chain.contains(m_best_share_hash))
+    }
+    if (m_best_share_hash.IsNull() || !m_tracker.chain.contains(m_best_share_hash)) {
+        m_ratchet_origin_blocked_logged = false;
         return;
+    }
 
     // DASH DIVERGENCE FROM dgb (flagged for integrator): dgb keys the ratchet on the
     // best share's static TYPE version (35 -> 36 after the format switch). On the
@@ -656,11 +664,15 @@ void NodeImpl::apply_min_protocol_ratchet()
     // partitioning the pool from every legacy 1700 peer. dgb gets this for free because
     // its target floor is reachable only once the best share TYPE is already 36.
     if (best_desired < static_cast<int64_t>(
-            core::version_gate::V36_ACTIVATION_VERSION))               // < 36
+            core::version_gate::V36_ACTIVATION_VERSION)) {             // < 36
+        m_ratchet_origin_blocked_logged = false;
         return;
+    }
 
-    if (prev_hash.IsNull() || !m_tracker.chain.contains(prev_hash))
+    if (prev_hash.IsNull() || !m_tracker.chain.contains(prev_hash)) {
+        m_ratchet_origin_blocked_logged = false;
         return;
+    }
 
     const int32_t CL = static_cast<int32_t>(SharechainConfig::chain_length());
     const int32_t parent_height = m_tracker.chain.get_height(prev_hash);
@@ -675,11 +687,33 @@ void NodeImpl::apply_min_protocol_ratchet()
     auto weights = dash::version_negotiation::get_desired_version_weights(
         m_tracker.chain, anchor, window_size);
 
+    // #920 distinct-origin precondition: reception origins of the YES-votes over the
+    // SAME shares the weighted tally just summed (one shared walk: same anchor,
+    // min(size, height) clamp and live-share filter).
+    const int distinct_origins = dash::count_distinct_yes_origins(
+        dash::version_negotiation::get_desired_version_origins(
+            m_tracker.chain, anchor, window_size),
+        best_desired);
+
     // apply_min_protocol_ratchet_decision applies the full-window guard (parent_height
-    // >= CHAIN_LENGTH) the pure ratchet omits, then delegates to the floor-divided 95%
-    // work-weighted gate.
+    // >= CHAIN_LENGTH) the pure ratchet omits, then the #920 distinct-origin guard,
+    // then delegates to the floor-divided 95% work-weighted gate.
     const uint32_t lifted = dash::apply_min_protocol_ratchet_decision(
-        parent_height, CL, weights, best_desired, current, target);
+        parent_height, CL, weights, best_desired, current, target, distinct_origins);
+
+    // Name the blocker once per episode: the weight gate alone WOULD lift, but the
+    // supermajority traces to a single origin (#920).
+    const bool origin_blocked = lifted == current && parent_height >= CL
+        && distinct_origins < dash::MIN_DISTINCT_ORIGINS
+        && dash::ratchet_min_protocol_version(weights, best_desired, current, target) != current;
+    if (origin_blocked && !m_ratchet_origin_blocked_logged) {
+        LOG_WARNING << "[min-proto-ratchet] blocked-by=single-origin: >=95% window work"
+                    << " desires v" << best_desired << " but distinct_origins="
+                    << distinct_origins << " (need " << dash::MIN_DISTINCT_ORIGINS
+                    << ") -- floor stays " << current;
+    }
+    m_ratchet_origin_blocked_logged = origin_blocked;
+
     if (lifted != current) {
         // Publish via the ATOMIC only. The IO-thread handshake (handle_version)
         // reads m_runtime_min_protocol_version.load() and composes it with the

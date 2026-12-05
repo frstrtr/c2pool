@@ -254,6 +254,8 @@ public:
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -295,6 +297,10 @@ public:
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -767,6 +773,7 @@ protected:
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
     std::unique_ptr<core::Timer> m_connect_timer;
+    time_t m_connect_interval = 30;   // seconds between dial-maintenance ticks
     // Tick-driven, rate-limited seed-candidate refill hung off the 30s dial
     // loop (see coin/seed_bootstrapper.hpp). Constructed lazily in
     // start_outbound_connections(); seeds only ADD candidates via got_addr,
@@ -786,6 +793,13 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
+    // Called for each dial try_connect_peers makes (a KAT counts them).
+    virtual void on_dial_attempt(const NetService& /*addr*/) {}
+    uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
+    // Addresses we dialed that led back to this node (as configured and as
+    // resolved): never dialed again.
+    std::set<NetService> m_self_addrs;
 
     // Peer banning: maps address → ban expiry time
 

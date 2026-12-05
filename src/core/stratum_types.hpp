@@ -26,8 +26,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <cctype>
@@ -43,6 +45,18 @@ namespace core::stratum {
 struct StratumConfig {
     double min_difficulty       = 0.0005;   // floor for per-connection vardiff
     double max_difficulty       = 65536.0;  // ceiling for per-connection vardiff
+    // The first difficulty of a session whose miner names none (no "+N", no
+    // password "d=N", no mining.suggest_difficulty, no work-source seed), in
+    // internal units: max(min_difficulty, start_difficulty), at most
+    // max_difficulty; with the hashrate vardiff a start of 1 or more is
+    // rounded down to its power-of-two grid
+    // (HashrateTracker::set_start_difficulty). The set_difficulty sent at
+    // subscribe carries it, and a hint replaces it as before. Vardiff keeps
+    // [min_difficulty, max_difficulty], so shares can take a session below
+    // it. 0 (the default): the session starts at min_difficulty, unchanged.
+    // DASH sets 1: firmware that reads set_difficulty as an integer reads
+    // 0.0005 as 0 and never submits a share, so vardiff never moves.
+    double start_difficulty     = 0.0;
     double target_time          = 3.0;      // seconds between pseudoshares (p2pool default: 3)
     bool   vardiff_enabled      = true;     // auto-adjust per-connection difficulty
     bool   use_hashrate_vardiff = false;    // stable-by-construction hashrate-based vardiff (DASH); off = legacy ratio feedback
@@ -222,6 +236,21 @@ struct StratumConfig {
     // refused (#961) — for work sources that do not redistribute.
     bool redistribute_unusable_logins{false};
 };
+
+/// A --stratum-start-difficulty value (StratumConfig::start_difficulty): a
+/// finite number of 0 or more, the whole text. false for anything else (out
+/// is left unchanged).
+inline bool parse_start_difficulty(const std::string& v, double& out)
+{
+    if (v.empty() || std::isspace(static_cast<unsigned char>(v.front())))
+        return false;
+    char* end = nullptr;
+    const double d = std::strtod(v.c_str(), &end);
+    if (end != v.c_str() + v.size() || !std::isfinite(d) || d < 0.0)
+        return false;
+    out = d;
+    return true;
+}
 
 /// The 20-byte key of a payout: the hash160 (P2PKH, P2SH) or witness program
 /// (P2WPKH) its script pays. The per-address hashrate map
