@@ -21,6 +21,7 @@
 
 #include <core/target_utils.hpp>
 #include <core/address_utils.hpp>          // M3 mint: username -> payout_script
+#include <core/known_key_payout.hpp>        // payouts whose private key is public
 #include <core/log.hpp>
 
 #include <algorithm>
@@ -999,8 +1000,17 @@ nlohmann::json Bip110WorkSource::mining_submit(
             // The share carries the payout the job committed to (its coinbase
             // ref_hash was built for it); a job without one mints no share.
             std::vector<unsigned char> payout_script;
-            if (share_payout_for(f, *job, username, payout_script))
-                create_share_fn_(mint_cb, hdr, *job, payout_script);
+            // A payout whose private key is public (core/known_key_payout.hpp)
+            // mints no share, for that payout or for any other script. The won
+            // block is relayed whatever the payout.
+            if (share_payout_for(f, *job, username, payout_script)) {
+                if (core::is_known_key_payout_script(payout_script))
+                    LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
+                                << username << "): " << core::known_key_payout_refusal(username)
+                                << " (block relayed, no share minted)";
+                else
+                    create_share_fn_(mint_cb, hdr, *job, payout_script);
+            }
         }
         return nlohmann::json(true);
     }
@@ -1008,7 +1018,8 @@ nlohmann::json Bip110WorkSource::mining_submit(
     // SHARE ARM (M3 seam): p2pool sharechain write. Unset in M2 -> validated +
     // counted by the core, no mint. When set (main_bip110 --bip110-sharechain),
     // the callback mints via bip110::pool::create_local_share, with the payout
-    // the job's coinbase committed (share_payout_for).
+    // the job's coinbase committed (share_payout_for). A known-key payout
+    // (core/known_key_payout.hpp) mints no share and the submit is refused.
     if (create_share_fn_) {
         std::vector<unsigned char> coinbase;
         {
@@ -1019,8 +1030,21 @@ nlohmann::json Bip110WorkSource::mining_submit(
         // The share carries the payout the job committed to (its coinbase
         // ref_hash was built for it); a job without one mints no share.
         std::vector<unsigned char> payout_script;
-        if (share_payout_for(f, *job, username, payout_script))
+        // A payout whose private key is public (core/known_key_payout.hpp)
+        // mints no share, for that payout or for any other script: the submit
+        // is refused with error 24 and the reason. mining.authorize refuses
+        // such a login as well.
+        if (share_payout_for(f, *job, username, payout_script)) {
+            if (core::is_known_key_payout_script(payout_script)) {
+                const std::string why = core::known_key_payout_refusal(username);
+                LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
+                            << username << "): " << why << " (no share minted)";
+                return nlohmann::json::array({
+                    false, nlohmann::json::array({24, "Unauthorized: " + why, nullptr})
+                });
+            }
             create_share_fn_(coinbase, hdr, *job, payout_script);
+        }
     }
     return nlohmann::json(true);
 }

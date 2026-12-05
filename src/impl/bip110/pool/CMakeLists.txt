@@ -257,8 +257,12 @@ add_test(NAME bip110_pool_hashrate_kat COMMAND bip110_pool_hashrate_kat)
 # mints the extend share, and asserts generate_share_transaction == that coinbase
 # byte-for-byte — i.e. the Cross-check now PASSES and peers ACCEPT the share. Same
 # heavy link closure as the extend_mint_kat. blake2b.c compiled directly.
+# [KK]: this runner also drives the real Bip110WorkSource::mining_submit on a
+# regtest HeaderChain (a known-key payout mints no share on the share arm or the
+# won-block arm); it compiles stratum/work_source.cpp in, as c2pool-bip110 does.
 add_executable(bip110_multiminer_pplns_kat
     test/bip110_multiminer_pplns_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_multiminer_pplns_kat PRIVATE __C2POOL_COIN_BIP110__=1)

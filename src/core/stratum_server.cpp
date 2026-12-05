@@ -6,6 +6,7 @@
 #include "address_utils.hpp"    // address utilities
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
+#include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -1917,6 +1918,30 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         if (!merged_addresses_.empty())
             LOG_INFO << "[Stratum] Merged addresses from login: " << merged_addresses_.size() << " chain(s)";
 
+        // ─── A payout whose private key is public (core/known_key_payout.hpp) ─
+        // Refused on every lane, with or without a published acceptance set
+        // and whatever redistribute_unusable_logins says: the miner is told why
+        // instead of mining to a key anyone can sweep.
+        {
+            std::string known_key;
+            if (core::is_known_key_payout_address(username_)) {
+                known_key = username_;
+            } else {
+                for (const auto& [id, addr] : merged_addresses_)
+                    if (core::is_known_key_payout_address(addr)) { known_key = addr; break; }
+            }
+            if (!known_key.empty()) {
+                const std::string why = core::known_key_payout_refusal(known_key);
+                LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
+                authorized_ = false;
+                nlohmann::json response;
+                response["id"] = request_id;
+                response["result"] = false;
+                response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+                return response;
+            }
+        }
+
         // ─── #961 B1: a foreign-coin payout at the door ──────────────────────
         // If this coin published its OWN acceptance set (StratumConfig.payout_*
         // — the LTC/DOGE merged-mining server does), a username that is neither
@@ -2454,6 +2479,20 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
         response["result"] = false;
         response["error"] = nlohmann::json::array({20, "Expected object param {chain_id: address}", nullptr});
         return response;
+    }
+
+    // A payout whose private key is public (core/known_key_payout.hpp): the
+    // whole request is refused and nothing in it is stored.
+    for (auto& [key, val] : params[0].items()) {
+        if (val.is_string() && core::is_known_key_payout_address(val.get<std::string>())) {
+            const std::string why = core::known_key_payout_refusal(val.get<std::string>());
+            LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
+            nlohmann::json response;
+            response["id"] = request_id;
+            response["result"] = false;
+            response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+            return response;
+        }
     }
 
     for (auto& [key, val] : params[0].items()) {

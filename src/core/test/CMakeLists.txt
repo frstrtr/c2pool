@@ -109,6 +109,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # one KAT covers every coin lane, so it is FOLDED into the EXISTING
     # allowlisted core_test target -- never a new add_executable (the #769
     # "Not Run" trap).
+    # known_key_payout_test.cpp: payouts whose private key is public
+    # (core/known_key_payout.hpp): the list is derived from key 1, and every
+    # entry is refused in every coin's address forms (registry acceptance sets,
+    # BCH CashAddr through the real codec) while a normal address passes. Same
+    # fold-into-core_test reasoning as address_coin_validation_test.cpp.
     # bech32_all_upper_login_test.cpp: an all-upper-case bech32 address reads
     # as its lower-case form (BIP173) in bech32::decode_segwit and the core
     # address readers, and a mining.authorize with one pays its script. Mixed
@@ -378,6 +383,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
+        known_key_payout_test.cpp
         bech32_all_upper_login_test.cpp
         analytics_tag_test.cpp
         author_fee_test.cpp
