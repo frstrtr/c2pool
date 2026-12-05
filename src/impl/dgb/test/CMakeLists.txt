@@ -152,7 +152,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (tx analog of wire_header_ingest). Compiles the tx serialization codec, so
     # it links the full dgb_coin SCC set rather than the scrypt-only guard set.
     # MUST also be in BOTH build.yml --target allowlists (#143 NOT_BUILT trap).
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp)
+    # mempool_body_test.cpp: select_mempool_body (coin/mempool_body.hpp), the
+    # job body from the embedded mempool, over the real Mempool and its
+    # in-memory UTXO view. Folded into this target (no new executable).
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
