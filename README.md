@@ -359,6 +359,8 @@ c2pool is an independent C++ implementation of the P2Pool sharechain concept ori
 
 Development is supported by Anthropic's [Claude for Open Source](https://claude.com/contact-sales/claude-for-oss) program (2026). The design, the consensus rules, and responsibility for every byte shipped remain with the maintainers.
 
+> **LTC + DOGE twin block found by c2pool** (2026-12-03 01:04:24 UTC) LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) — one proof of work, 6.257 LTC + 10,033 DOGE, found by a public c2pool node at 84% of the expected effort (pool at about 187 GH/s). Both blocks are confirmed.
+>
 > **Two Dash blocks in a row from the daemonless pool, a third time** (2026-11-27 11:42:07 and 11:43:12 UTC) — [#2579253](https://blockchair.com/dash/block/2579253) and [#2579254](https://blockchair.com/dash/block/2579254), 65 seconds apart. Both were built from embedded coin-state with no Dash Core node on the serve path, and both are confirmed.
 >
 > **Two Dash blocks in a row from the daemonless pool, again** (2026-11-23 02:37:02 and 02:37:35 UTC) — [#2576844](https://blockchair.com/dash/block/2576844) and [#2576845](https://blockchair.com/dash/block/2576845), 33 seconds apart. Both were built from embedded coin-state with no Dash Core node on the serve path, and both are confirmed.
