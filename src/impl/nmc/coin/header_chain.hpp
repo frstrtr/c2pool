@@ -1392,18 +1392,32 @@ public:
         }
     }
 
+    /// Namecoin Core refuses a header dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after the clock ("time-too-new").
+    /// Reference: namecoin-core/src/chain.h MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// Whether a tip timed `tip_time` is synced at `wall_clock`, the local
+    /// clock: the tip-age part of Namecoin Core's IsInitialBlockDownload. The
+    /// tip is synced unless its timestamp is more than DEFAULT_MAX_TIP_AGE
+    /// (86400 s) before `wall_clock`; the age is signed, so a tip exactly
+    /// 86400 s behind is synced. A tip dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after `wall_clock`, a header Namecoin Core refuses, is not
+    /// synced; a tip up to 7200 s ahead is.
+    static bool synced_at(int64_t wall_clock, uint32_t tip_time) {
+        return int64_t{tip_time} <= wall_clock + MAX_FUTURE_BLOCK_TIME
+            && wall_clock - int64_t{tip_time} <= int64_t{core::coin::DEFAULT_MAX_TIP_AGE};
+    }
+
     /// P1 PC: whether the chain tip is recent enough to be considered synced
-    /// with the network (mirror of btc::coin::HeaderChain::is_synced). Uses the
-    /// shared core::coin::DEFAULT_MAX_TIP_AGE (24h) gate: a chain whose tip is
-    /// older than that is still in IBD. An empty chain is never synced.
+    /// with the network: synced_at(wall clock, tip timestamp). A chain whose
+    /// tip is further behind is still in IBD. An empty chain is never synced.
     bool is_synced() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_tip.IsNull()) return false;
         auto it = m_index.find(m_tip);
         if (it == m_index.end()) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - it->second.header.m_timestamp;
-        return age < core::coin::DEFAULT_MAX_TIP_AGE;
+        return synced_at(static_cast<int64_t>(std::time(nullptr)), it->second.header.m_timestamp);
     }
 
     const NMCChainParams& params() const { return m_params; }
