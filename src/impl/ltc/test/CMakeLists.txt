@@ -19,6 +19,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # line and actually activates. Same folding rule: into the existing
     # allowlisted target.
     #
+    # head_gc_test.cpp: head GC rule v3 (DESIGN-LTC-HEAD-GC.md), a dead head
+    # loses only the top-5 protection; think() marks, clean_tracker() removes,
+    # drop-tails resumes; the GC/control consensus pin. Same folding rule.
+    #
     # head_retention_test.cpp + share_fetch_failover_test.cpp: the two
     # p2pool-merged-v36 kr1z1s convergence hotfixes ported into c2pool LTC — the
     # clean_tracker head-retention predicate (F2 (#23) + #25(B)) and the
@@ -601,6 +605,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
         head_retention_test.cpp
+        head_gc_test.cpp
         head_score_block_solution_test.cpp
         header_pow_always_test.cpp
         hogaddr_spend_guard_test.cpp
