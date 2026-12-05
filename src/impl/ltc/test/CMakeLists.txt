@@ -261,6 +261,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
     #
+    # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
+    # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
+    # get_work), the ledger over a real LTC chain, the job's ref_hash
+    # committing to the byte, and the main_ltc wiring. Same folding rule: into
+    # the existing allowlisted target.
+    #
     # merged_aux_hardening_test.cpp: several aux chains under one parent: each
     # chain's createauxblock address is of its own chain and network; a hung,
     # failing or slow aux daemon drops out of that round's commitment (the
@@ -669,6 +675,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_v3601_rewrap_test.cpp
         sharereq_busy_wait_test.cpp
         solo_payouts_test.cpp
+        stale_report_test.cpp
         supersede_hint_equivalence_test.cpp
         template_gap_gate_test.cpp
         template_hogex_survives_truncation_test.cpp

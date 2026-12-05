@@ -2779,10 +2779,11 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
     snapshot.frozen_ref.share_version = job.share_version;
     snapshot.frozen_ref.desired_version = job.desired_version;
     snapshot.gate_pow = gate_pow;
-    // NOTE: stale_info is NOT propagated here. It must match what ref_hash_fn
-    // used at job creation time (always 0 for now). Changing it at submit
-    // time would break ref_hash consistency. Future: compute stale_info
-    // at ref_hash_fn time and freeze it, matching p2pool's get_work() pattern.
+    // stale_info: the byte ref_hash_fn chose and the ref_hash committed to at
+    // job creation (p2pool get_work), never a value computed at submit time
+    // (that would break ref_hash consistency). The share carries it.
+    snapshot.frozen_ref.stale_info = job.frozen_stale_info;
+    snapshot.stale_info = job.frozen_stale_info;
 
     // ── Pseudoshare acceptance gate (VARDIFF level) ──
     // p2pool accepts ALL submissions meeting effective_target (VARDIFF).
@@ -3663,6 +3664,7 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         je.frozen_witness_root = cbr.snapshot.frozen_ref.frozen_witness_root;
         je.frozen_ref_hash = cbr.snapshot.frozen_ref.ref_hash;
         je.frozen_last_txout_nonce = cbr.snapshot.frozen_ref.last_txout_nonce;
+        je.frozen_stale_info = cbr.snapshot.frozen_ref.stale_info;
         je.share_version = cbr.snapshot.frozen_ref.share_version;
         je.desired_version = cbr.snapshot.frozen_ref.desired_version;
         je.has_frozen = true;
