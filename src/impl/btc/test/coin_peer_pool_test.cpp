@@ -2122,6 +2122,7 @@ TEST(BtcCoinPeerPool, TheHostsBodyFilterCoversEveryBody)
 TEST(BtcCoinPeerPool, EligibleBodiesAreAskedOnlyOfEligiblePeers)
 {
     Harness hx(20, 8);
+    hx.caught_up = true;   // no header-source failover inside the retries below
     hx.pool->tick();
     handshake(hx, 4);
     auto live = handshaked_peers(hx);
