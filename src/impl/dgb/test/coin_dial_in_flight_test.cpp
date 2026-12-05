@@ -17,8 +17,10 @@
 //       tick: it dials again (a completion that never reports does not stop
 //       the redials);
 //   (J) connect() after stop() does nothing;
-//   (K) main_dgb stops its coin driver before it drops it.
-// (D) and (I) count SYN-SENT sockets in /proc/net/tcp: Linux only. Every
+//   (K) main_dgb stops its coin driver before it drops it;
+//   (L) a dial that completes after the driver was moved to another target
+//       is closed unused, and the driver keeps the new target's connection.
+// (D), (I) and (L) count SYN-SENT sockets in /proc/net/tcp: Linux only. Every
 // stop() runs on the driver's io_context thread (on_io), as in the node.
 // ---------------------------------------------------------------------------
 
@@ -373,4 +375,63 @@ TEST(DgbCoinDialInFlight, MainDgbStopsItsCoinDriverBeforeDroppingIt)
     const auto stop = s.find("if (coin_p2p) coin_p2p->stop();", run);
     ASSERT_NE(stop, std::string::npos) << "the coin driver is dropped without stop()";
     EXPECT_LT(stop, s.find("stratum_server.reset();", run));
+}
+
+// (L) The owner moves the driver to another target while the first dial is
+// pending (the standalone failover dials the next coin peer): when the first
+// dial completes late it is closed unused, nothing is sent on it, and it does
+// not replace the new target's connection (the connection generation stays).
+TEST(DgbCoinDialInFlight, ALateCompletionFromAPreviousTargetIsClosedUnused)
+{
+    if (!have_proc_net_tcp()) GTEST_SKIP() << "no /proc/net/tcp";
+    QuietLog quiet;
+    Blackhole bh;   // the previous target: its connect stays pending
+    boost::asio::io_context ioc;
+    boost::asio::io_context pio;
+    tcp::acceptor next(pio, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    const uint16_t next_port = next.local_endpoint().port();
+    TestConfig cfg;
+    dgb::interfaces::Node coin;
+    auto node = make_driver(ioc, cfg, coin);
+    size_t got_prev = 0, got_next = 0;
+    bool eof_prev = false, eof_next = false;
+    bool reached_prev = false, reached_next = false;
+    uint64_t gen_before = 0, gen_after = 0;
+    {
+        IoRunner run(ioc);
+        on_io(ioc, [&] { node->connect(NetService("127.0.0.1", bh.port)); });
+        std::this_thread::sleep_for(300ms);
+        ASSERT_EQ(syn_sent_to(bh.port), 1) << "the previous target is dialing";
+        on_io(ioc, [&] { node->connect(NetService("127.0.0.1", next_port)); });   // moved on
+
+        tcp::socket nx(pio);
+        reached_next = accept_within(next, nx, 3000ms);
+        if (reached_next)
+            got_next = read_until(nx, 1000ms, eof_next);
+        on_io(ioc, [&] { gen_before = node->connection_generation(); });
+
+        // Free the previous target's accept queue: its SYN is retried and completes.
+        boost::system::error_code ec;
+        bh.acc.non_blocking(true, ec);
+        tcp::socket filler_peer(bh.io);
+        bh.acc.accept(filler_peer, ec);
+        const auto end = std::chrono::steady_clock::now() + 10s;
+        tcp::socket late(bh.io);
+        while (!reached_prev && std::chrono::steady_clock::now() < end) {
+            bh.acc.accept(late, ec);
+            if (!ec) reached_prev = true;
+            else std::this_thread::sleep_for(50ms);
+        }
+        if (reached_prev)
+            got_prev = read_until(late, 2000ms, eof_prev);
+        on_io(ioc, [&] { gen_after = node->connection_generation(); });
+        on_io(ioc, [&] { node->stop(); });
+    }
+    ASSERT_TRUE(reached_next) << "the new target was not dialed";
+    ASSERT_TRUE(reached_prev) << "the previous target's pending connect did not complete";
+    EXPECT_GT(got_next, 0u) << "the new target got no version";
+    EXPECT_EQ(got_prev, 0u) << "a version on the previous target's late connection: the driver adopted it";
+    EXPECT_TRUE(eof_prev) << "the previous target's late connection is closed";
+    EXPECT_EQ(gen_after, gen_before) << "the late connection replaced the driver's connection";
+    node.reset();
 }
