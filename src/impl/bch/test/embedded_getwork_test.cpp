@@ -170,6 +170,30 @@ int main() {
         CHECK(n.submit_block_hex("00", /*ignore_failure=*/true) == false);
     }
 
+    // 5) Tip age (is_synced): signed, at most DEFAULT_MAX_TIP_AGE (24 h) old.
+    //    A tip ahead of now is synced; add_header refuses one more than
+    //    MAX_FUTURE_BLOCK_TIME (2 h) ahead, so +2 h is the largest that lands.
+    {
+        const int64_t t0 = 1700000000;
+        const int64_t max_age = static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+        CHECK(max_age == 86400);
+        CHECK(HeaderChain::tip_is_recent(t0, static_cast<uint32_t>(t0 + 15)));
+        CHECK(HeaderChain::tip_is_recent(t0, static_cast<uint32_t>(t0 + HeaderChain::MAX_FUTURE_BLOCK_TIME)));
+        CHECK(HeaderChain::tip_is_recent(t0, static_cast<uint32_t>(t0)));
+        CHECK(HeaderChain::tip_is_recent(t0, static_cast<uint32_t>(t0 - max_age)));
+        CHECK(!HeaderChain::tip_is_recent(t0, static_cast<uint32_t>(t0 - max_age - 1)));
+
+        // The same through a real chain: a tip 15 s and 2 h ahead of now.
+        for (const int64_t ahead : {int64_t{15}, int64_t{HeaderChain::MAX_FUTURE_BLOCK_TIME}}) {
+            HeaderChain future_chain(params);
+            CHECK(future_chain.init());
+            const auto ts = static_cast<uint32_t>(static_cast<int64_t>(now) + ahead);
+            CHECK(future_chain.add_header(make_header(cp_hash, ts)));
+            CHECK(future_chain.height() == H + 1);
+            CHECK(future_chain.is_synced());
+        }
+    }
+
     if (failures == 0) {
         std::cout << "embedded_getwork_test: ALL PASS\n";
         return 0;
