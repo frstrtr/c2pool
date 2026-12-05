@@ -528,6 +528,13 @@ static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& bod
 // islock_checker_ready): the active set holds a full signing set of the
 // InstantSend LLMQ and the header tip is at the best peer height. Read on the
 // io thread, where the quorum set changes.
+// The lock file (islock_persist.hpp): how often the held InstantSend locks are
+// written while the node runs (besides the write at shutdown), and how many
+// read-back locks are verified again per second once the lock checker is
+// ready.
+constexpr int    ISLOCK_SAVE_SEC      = 60;
+constexpr size_t ISLOCK_RESTORE_BATCH = 500;
+
 bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
                           dash::coin::LlmqNetwork net)
 {
@@ -5885,6 +5892,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Phase-1 mempool-ingest telemetry (30s); constructed only under
     // --embedded-mempool-ingest.
     std::unique_ptr<core::Timer>                               mempool_ingest_timer;
+    // The lock file (islock_persist.hpp), under --embedded-ingest-isdlock:
+    // read at start, the read-back locks verified again in batches
+    // (islock_verify_timer), written every ISLOCK_SAVE_SEC and at shutdown
+    // (islock_saver). Null: no lock file.
+    std::unique_ptr<dash::coin::IslockFileSaver>               islock_saver;
+    std::unique_ptr<core::Timer>                               islock_save_timer;
+    std::unique_ptr<core::Timer>                               islock_verify_timer;
     // #129 fresh-path header-sync stall watchdog (coin-p2p arm only).
     // Declared after header_chain/coin_p2p so it unwinds FIRST at return —
     // its callback reads both.
@@ -8863,6 +8877,68 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (!e) return std::nullopt;
                 return e->hash;
             });
+
+        // ── Lock file: the InstantSend locks held before this start ──────
+        // Dash Core keeps its locks in a database on disk (instantsend/db.h:
+        // 32-41, db.cpp:29-32@v24.0.5); the lock stores here are in memory,
+        // so the verified locks and the exclusion-only ones are written to
+        // <net>/dash_islocks.dat every ISLOCK_SAVE_SEC and at shutdown (temp
+        // file, fsync, rename, directory fsync) and read back here, before
+        // the first peer message (CoinStateMaintainer::restore_islocks): the
+        // ones a ChainLock on the active chain ended leave, the rest are held
+        // exclusion-only at once and verified again in batches once the lock
+        // checker is ready (islock_verify_timer). A file that is damaged,
+        // larger than its bound or older than its bound is ignored as a
+        // whole, with one line. Under --embedded-ingest-isdlock only.
+        if (embedded_ingest_isdlock) {
+            const std::string islock_path =
+                (core::filesystem::config_path() / net_subdir / "dash_islocks.dat").string();
+            const auto net = testnet ? dash::coin::LlmqNetwork::Testnet
+                                     : dash::coin::LlmqNetwork::Mainnet;
+            try {
+                const int64_t now = static_cast<int64_t>(std::time(nullptr));
+                const auto rd = dash::coin::read_islock_file(islock_path, now);
+                if (rd.damaged || rd.stale) {
+                    LOG_WARNING << "[ISLOCK] lock file " << islock_path
+                                << " ignored as a whole: " << rd.why;
+                } else if (rd.file) {
+                    const auto r = maintainer->restore_islocks(*rd.file, now);
+                    LOG_INFO << "[ISLOCK] lock file " << islock_path << ": " << r.read
+                             << " lock(s) read; left at or below the saved ChainLock "
+                             << (r.chainlock_height ? std::to_string(*r.chainlock_height)
+                                                    : std::string("(none on the active chain)"))
+                             << ": confirmed=" << r.confirmed << " conflicting=" << r.conflicting
+                             << " chained=" << r.chained << "; past the budget of "
+                             << dash::coin::CoinStateMaintainer::kMaxRestoredLocks << ": "
+                             << r.over_budget << "; held exclusion-only=" << r.held
+                             << " not held=" << r.not_held << " released=" << r.released
+                             << "; positions cleared=" << r.positions_cleared
+                             << "; to verify again: " << maintainer->restored_islocks_pending();
+                }
+            } catch (const std::exception& e) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored: " << e.what();
+            } catch (...) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored";
+            }
+            islock_verify_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_verify_timer->start(1,
+                [m = maintainer.get(), st = &node_coin_state, hc = header_chain.get(), net]() {
+                    if (m->restored_islocks_pending() == 0) return;
+                    m->verify_restored_islocks(ISLOCK_RESTORE_BATCH,
+                                               islock_checker_ready(*st, *hc, net));
+                });
+            islock_saver = std::make_unique<dash::coin::IslockFileSaver>(
+                islock_path, ISLOCK_SAVE_SEC,
+                [m = maintainer.get()]() { return m->islock_file_snapshot(); },
+                [m = maintainer.get()]() { return m->islock_file_writable(); });
+            islock_save_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_save_timer->start(ISLOCK_SAVE_SEC, [s = islock_saver.get()]() {
+                const auto failures = s->failures();
+                s->on_tick(static_cast<int64_t>(std::time(nullptr)));
+                if (s->failures() != failures)
+                    LOG_WARNING << "[ISLOCK] lock file " << s->path() << " not written";
+            });
+        }
 
         // Tip-changed callback: (a) fire Node::new_tip (leg 2 arms tip-readiness
         // -> the maintainer republishes once the MN list is ALSO seeded ->
@@ -12837,6 +12913,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
     if (replay_timer) replay_timer->stop();
     if (replay_lane) replay_lane->flush();
+
+    // The lock file: the locks held now, for the next start (not while the
+    // locks read back at this start wait to be verified again).
+    if (islock_verify_timer) islock_verify_timer->stop();
+    if (islock_save_timer) islock_save_timer->stop();
+    if (islock_saver) {
+        const uint64_t held_back = islock_saver->held_back();
+        if (islock_saver->on_shutdown(static_cast<int64_t>(std::time(nullptr))))
+            LOG_INFO << "[ISLOCK] lock file " << islock_saver->path() << " written: "
+                     << islock_saver->last_count() << " lock(s)";
+        else
+            LOG_WARNING << "[ISLOCK] lock file " << islock_saver->path() << " not written at"
+                           " shutdown (" << (islock_saver->held_back() != held_back
+                               ? "the locks read back at start are not verified again yet"
+                               : "write failed") << ")";
+    }
 
     // PoSe oracle: write the folded state so the next start RESUMES here
     // instead of re-folding from the last periodic snapshot.

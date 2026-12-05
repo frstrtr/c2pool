@@ -142,6 +142,19 @@ public:
         return m_locks.count(txid) > 0 && m_excl_marked.count(txid) == 0;
     }
     bool   exclusion_only(const uint256& txid) const { return m_excl_marked.count(txid) > 0; }
+    /// When the exclusion-only lock `txid` was marked; nullopt when it is not one.
+    std::optional<int64_t> exclusion_marked_at(const uint256& txid) const
+    {
+        const auto it = m_excl_marked.find(txid);
+        if (it == m_excl_marked.end()) return std::nullopt;
+        return it->second;
+    }
+    /// Visit every lock: f(txid, lock).
+    template <typename F>
+    void for_each(F&& f) const
+    {
+        for (const auto& [txid, l] : m_locks) f(txid, l);
+    }
     size_t exclusion_only_count()              const { return m_excl_marked.size(); }
     /// Outpoints the exclusion-only locks claim, in all.
     size_t exclusion_only_outpoints()          const { return m_excl_inputs; }

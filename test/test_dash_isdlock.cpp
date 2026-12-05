@@ -42,6 +42,7 @@
 #include <impl/dash/coin/quorum_manager.hpp>
 #include <impl/dash/coin/vendor/bls_verify.hpp>
 #include <impl/dash/coin/islock_store.hpp>
+#include <impl/dash/coin/islock_persist.hpp>
 #include <impl/dash/coin/locked_tx_request.hpp>
 #include <impl/dash/coin/p2p_client.hpp>
 #include <impl/dash/config.hpp>
@@ -57,10 +58,13 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -3312,6 +3316,632 @@ TEST(DashIslockVerify, CheckerReadyNeedsTheSigningSetAndTheTip)
     EXPECT_FALSE(islock_checker_ready(full, p, 997, 1000)) << "the header tip behind";
     EXPECT_FALSE(islock_checker_ready(full - 1, p, 1000, 1000)) << "not a full signing set";
     EXPECT_FALSE(islock_checker_ready(full, p, 1000, 0)) << "no peer height known";
+}
+
+// ═══ Locks held at start: the lock file ══════════════════════════════════════
+//
+// The held locks are written to the data dir (islock_persist.hpp) and read
+// back at start: the ones a ChainLock on the active chain ended leave; the
+// rest are held exclusion-only at once (restore_islocks) and verified again in
+// batches once the lock checker is ready (verify_restored_islocks); no tx is
+// asked for; a damaged, oversized or old file is ignored as a whole; the file
+// is not written again until the read-back locks are verified or a verified
+// ChainLock came.
+
+namespace {
+
+using dash::coin::IslockFile;
+using dash::coin::IslockRecord;
+using dash::coin::IslockFileSaver;
+using dash::coin::ChainPos;
+using RestoreStats = CoinStateMaintainer::IslockRestore;
+
+IslockRecord lock_record(const uint256& txid, std::vector<std::pair<uint256, uint32_t>> in)
+{
+    IslockRecord r;
+    r.txid = txid;
+    r.inputs = std::move(in);
+    r.cycle_hash = raw256(0x33);
+    r.sig.fill(0xab);
+    return r;
+}
+IslockRecord kept_record(const uint256& txid, std::vector<std::pair<uint256, uint32_t>> in,
+                         int64_t marked_at)
+{
+    IslockRecord r = lock_record(txid, in);
+    r.exclusion_only = true;
+    r.marked_at = marked_at;
+    r.claims = std::move(in);
+    return r;
+}
+
+std::optional<IslockFile> decode_bytes(const std::string& s)
+{
+    return dash::coin::decode_islock_file(
+        std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size()));
+}
+
+/// A lock file around `payload` with a matching length and checksum.
+std::string wrap_payload(const std::string& payload)
+{
+    using namespace dash::coin::islock_file;
+    Writer w;
+    w.bytes(kMagic.data(), kMagic.size());
+    w.u32(kVersion);
+    w.u64(payload.size());
+    w.str() += payload;
+    w.h256(checksum(reinterpret_cast<const unsigned char*>(payload.data()), payload.size()));
+    return w.str();
+}
+
+void write_file(const std::string& path, const std::string& bytes)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << bytes;
+}
+
+std::string read_bytes(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+/// The lifetime rig with the verifier's answer chosen per txid (Verified when
+/// absent), counting the verifier's calls and the asks for a tx (the
+/// locked-tx sink).
+struct VerdictRig : LifetimeRig {
+    std::map<uint256, IslockVerifyResult> verdicts;
+    int verify_calls{0};
+    std::vector<uint256> asks;
+    explicit VerdictRig(uint32_t salt) : LifetimeRig(salt)
+    {
+        m.set_islock_verify_fn(
+            [this](const std::vector<std::pair<uint256, uint32_t>>&, const uint256& txid,
+                   const uint256&, const std::array<uint8_t, 96>&) {
+                ++verify_calls;
+                const auto it = verdicts.find(txid);
+                return it == verdicts.end() ? IslockVerifyResult::Verified : it->second;
+            });
+        m.set_on_locked_tx_missing(
+            [this](const uint256& t, const std::string&, bool) { asks.push_back(t); });
+    }
+    void lock_as(IslockVerifyResult v, const uint256& txid,
+                 const std::vector<std::pair<uint256, uint32_t>>& in)
+    {
+        verdicts[txid] = v;
+        lock(txid, in);
+    }
+    /// Verify every read-back lock again (the checker ready).
+    void verify_all() { while (m.verify_restored_islocks(1000, true) > 0) {} }
+};
+
+} // namespace
+
+TEST(DashIslockPersist, FileRoundTripKeepsEveryField)
+{
+    IslockFile f;
+    f.saved_at = 1'800'000'000;
+    f.chainlock = ChainPos{5, raw256(0xc5)};
+    auto a = lock_record(raw256(0x01), {{raw256(0x11), 3u}, {raw256(0x10), 0u}});
+    a.mined = ChainPos{4, raw256(0xb4)};
+    auto b = kept_record(raw256(0x02), {{raw256(0x12), 1u}}, 1'700'000'123);
+    b.conflict = ChainPos{3, raw256(0xb3)};
+    b.claims.emplace_back(raw256(0x14), 9u);   // a later copy's outpoint
+    auto c = lock_record(raw256(0x03), {{raw256(0x13), 7u}});
+    c.mined = ChainPos{6, raw256(0xb6)};
+    c.conflict = ChainPos{6, raw256(0xb6)};
+    c.sig[95] = 0x01;
+    f.locks = {a, b, c};
+    const auto back = decode_bytes(dash::coin::encode_islock_file(f));
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(back->saved_at, f.saved_at);
+    EXPECT_EQ(back->chainlock, f.chainlock);
+    EXPECT_EQ(back->locks, f.locks);
+
+    const auto empty = decode_bytes(dash::coin::encode_islock_file(IslockFile{}));
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_FALSE(empty->chainlock.has_value());
+    EXPECT_TRUE(empty->locks.empty());
+}
+
+// Every truncation, every one-byte change and a trailing byte refuse the whole
+// file; so does a payload that breaks the layout under a valid checksum, a
+// file over the size bound (not read) and a file saved too long ago. Reading
+// a damaged or missing file restores nothing, and a valid tx is selected as
+// before.
+TEST(DashIslockPersist, ADamagedFileIsIgnoredWhole)
+{
+    using namespace dash::coin::islock_file;
+    const int64_t now = 1'800'000'000;
+    IslockFile f;
+    f.saved_at = now - 60;
+    f.chainlock = ChainPos{9, raw256(0xc9)};
+    auto a = lock_record(raw256(0x21), {{raw256(0x31), 0u}, {raw256(0x32), 1u}});
+    a.mined = ChainPos{8, raw256(0xb8)};
+    f.locks = {a, kept_record(raw256(0x22), {{raw256(0x33), 2u}}, 42)};
+    const std::string good = dash::coin::encode_islock_file(f);
+    ASSERT_TRUE(decode_bytes(good).has_value());
+    for (size_t n = 0; n < good.size(); ++n)
+        EXPECT_FALSE(decode_bytes(good.substr(0, n)).has_value()) << "truncated to " << n;
+    for (size_t i = 0; i < good.size(); ++i) {
+        std::string bad = good;
+        bad[i] = static_cast<char>(bad[i] ^ 0x01);
+        EXPECT_FALSE(decode_bytes(bad).has_value()) << "byte " << i << " changed";
+    }
+    EXPECT_FALSE(decode_bytes(good + std::string(1, '\0')).has_value()) << "a trailing byte";
+
+    // A valid checksum over a payload that breaks the layout.
+    auto lock_bytes = [](const IslockRecord& l, uint32_t n_inputs, uint8_t flags) {
+        Writer w;
+        w.h256(l.txid);
+        w.u8(flags);
+        w.h256(l.cycle_hash);
+        w.bytes(l.sig.data(), l.sig.size());
+        w.u32(n_inputs);
+        for (uint32_t i = 0; i < n_inputs && i < l.inputs.size(); ++i) {
+            w.h256(l.inputs[i].first);
+            w.u32(l.inputs[i].second);
+        }
+        return w.str();
+    };
+    auto payload = [&](uint32_t count, const std::string& locks, const std::string& tail = {}) {
+        Writer w;
+        w.u64(static_cast<uint64_t>(now));
+        w.u8(0);
+        w.u32(count);
+        w.str() += locks;
+        w.str() += tail;
+        return w.str();
+    };
+    const auto one = lock_record(raw256(0x41), {{raw256(0x51), 0u}});
+    ASSERT_TRUE(decode_bytes(wrap_payload(payload(1, lock_bytes(one, 1, 0)))).has_value());
+    const struct { const char* what; std::string bytes; } malformed[] = {
+        {"a lock count past the locks", wrap_payload(payload(2, lock_bytes(one, 1, 0)))},
+        {"no inputs", wrap_payload(payload(1, lock_bytes(one, 0, 0)))},
+        {"an input count past the inputs", wrap_payload(payload(1, lock_bytes(one, 2, 0)))},
+        {"an unknown flag", wrap_payload(payload(1, lock_bytes(one, 1, 8)))},
+        {"a txid twice", wrap_payload(payload(2, lock_bytes(one, 1, 0) + lock_bytes(one, 1, 0)))},
+        {"bytes after the last lock", wrap_payload(payload(1, lock_bytes(one, 1, 0), "x"))},
+        {"an input count past the bound", wrap_payload(payload(1, lock_bytes(one, kMaxInputs + 1, 0)))},
+    };
+    for (const auto& m : malformed)
+        EXPECT_FALSE(decode_bytes(m.bytes).has_value()) << m.what;
+
+    const std::string dir = ::testing::TempDir();
+    const std::string path = dir + "/dash_islocks_damaged.dat";
+    write_file(path, good.substr(0, good.size() - 7));
+    auto rd = dash::coin::read_islock_file(path, now);
+    EXPECT_TRUE(rd.damaged);
+    EXPECT_FALSE(rd.why.empty());
+    EXPECT_FALSE(rd.file.has_value());
+
+    const std::string big = dir + "/dash_islocks_big.dat";
+    write_file(big, good);
+    std::filesystem::resize_file(big, kMaxFileBytes + 1);   // sparse
+    rd = dash::coin::read_islock_file(big, now);
+    EXPECT_TRUE(rd.damaged);
+    EXPECT_EQ(rd.why, "file larger than the bound, not read");
+    std::filesystem::remove(big);
+
+    const std::string old_path = dir + "/dash_islocks_old.dat";
+    IslockFile old = f;
+    old.saved_at = now - kMaxAgeSecs - 1;
+    write_file(old_path, dash::coin::encode_islock_file(old));
+    rd = dash::coin::read_islock_file(old_path, now);
+    EXPECT_TRUE(rd.stale) << "saved longer ago than the bound";
+    EXPECT_FALSE(rd.file.has_value());
+    old.saved_at = now - kMaxAgeSecs;
+    write_file(old_path, dash::coin::encode_islock_file(old));
+    EXPECT_TRUE(dash::coin::read_islock_file(old_path, now).file.has_value()) << "at the bound";
+    old.saved_at = now + 3600;
+    write_file(old_path, dash::coin::encode_islock_file(old));
+    EXPECT_TRUE(dash::coin::read_islock_file(old_path, now).file.has_value())
+        << "a save time ahead of the clock counts as just saved";
+
+    const auto none = dash::coin::read_islock_file(dir + "/dash_islocks_absent.dat", now);
+    EXPECT_TRUE(none.missing);
+    EXPECT_FALSE(none.damaged);
+
+    LifetimeRig r(97);
+    Mempool& mp = r.st.mempool();
+    const auto T = make_spend(r.cbid, 0, 90'000, /*salt=*/971);
+    ASSERT_TRUE(mp.add_tx(T));
+    EXPECT_TRUE(selected_contains(mp, dash_txid(T)));
+    EXPECT_EQ(mp.islock_outpoint_count(), 0u);
+}
+
+// The saved ChainLock on the active chain ends the locks confirmed at or below
+// it, the locks an input of which another tx spends there, and the locks built
+// on those, and becomes the last verified ChainLock; a position naming a block
+// the header chain does not hold there is cleared; a saved ChainLock off the
+// active chain ends nothing.
+TEST(DashIslockPersist, LoadDropsLocksAtOrBelowTheChainLock)
+{
+    for (const bool cl_on_chain : {true, false}) {
+        SCOPED_TRACE(cl_on_chain ? "ChainLock on the active chain" : "ChainLock off the active chain");
+        VerdictRig r(cl_on_chain ? 61 : 62);
+        Mempool& mp = r.st.mempool();
+        r.active = {{2, raw256(0xa2)}, {3, raw256(0xa3)}, {4, raw256(0xa4)}};
+        IslockFile f;
+        f.chainlock = ChainPos{3, cl_on_chain ? raw256(0xa3) : raw256(0xdd)};
+        const uint256 c1 = raw256(0x41), c2 = raw256(0x42), c3 = raw256(0x43), c4 = raw256(0x44),
+                      c5 = raw256(0x45), c6 = raw256(0x46), c7 = raw256(0x47);
+        auto l1 = lock_record(c1, {{r.cbid, 0u}});
+        l1.mined = ChainPos{2, raw256(0xa2)};
+        auto l2 = lock_record(c2, {{r.cbid, 1u}});
+        l2.mined = ChainPos{3, raw256(0xa3)};          // at the ChainLock height
+        auto l3 = lock_record(c3, {{r.cbid, 2u}});
+        l3.mined = ChainPos{4, raw256(0xa4)};          // above it
+        auto l4 = lock_record(c4, {{r.cbid, 3u}});
+        l4.conflict = ChainPos{3, raw256(0xa3)};       // an input spent by another tx there
+        auto l5 = lock_record(c5, {{c4, 0u}});         // built on l4
+        auto l6 = lock_record(c6, {{r.cbid, 4u}});     // unconfirmed
+        auto l7 = lock_record(c7, {{r.cbid, 5u}});
+        l7.mined = ChainPos{2, raw256(0xee)};          // a block not on the active chain
+        f.locks = {l1, l2, l3, l4, l5, l6, l7};
+
+        const RestoreStats res = r.m.restore_islocks(f);
+        EXPECT_EQ(res.read, 7u);
+        EXPECT_EQ(r.verify_calls, 0) << "no signature is checked before the batches";
+        if (cl_on_chain) {
+            ASSERT_TRUE(res.chainlock_height.has_value());
+            EXPECT_EQ(*res.chainlock_height, 3u);
+            EXPECT_EQ(res.confirmed, 2u);
+            EXPECT_EQ(res.conflicting, 1u);
+            EXPECT_EQ(res.chained, 1u);
+            EXPECT_TRUE(res.chainlock_seeded);
+            ASSERT_TRUE(r.m.last_verified_chainlock().has_value());
+            EXPECT_EQ(*r.m.last_verified_chainlock(), *f.chainlock);
+        } else {
+            EXPECT_FALSE(res.chainlock_height.has_value());
+            EXPECT_EQ(res.confirmed + res.conflicting + res.chained, 0u);
+            EXPECT_FALSE(r.m.last_verified_chainlock().has_value());
+        }
+        EXPECT_EQ(res.positions_cleared, 1u) << "l7's block is not on the active chain";
+        r.verify_all();
+        const std::vector<uint256> gone{c1, c2, c4, c5};
+        for (const auto& t : {c1, c2, c3, c4, c5, c6, c7}) {
+            const bool left = cl_on_chain && std::find(gone.begin(), gone.end(), t) != gone.end();
+            EXPECT_EQ(mp.verified_islock_held(t), !left);
+        }
+        ASSERT_TRUE(mp.lock_mined_at(c3, true).has_value());
+        EXPECT_EQ(*mp.lock_mined_at(c3, true), (ChainPos{4, raw256(0xa4)}));
+        EXPECT_FALSE(mp.lock_mined_at(c7, true).has_value());
+        EXPECT_FALSE(mp.lock_mined_at(c6, true).has_value());
+    }
+}
+
+// Every read-back lock goes through the verifier again, whatever it was saved
+// as, and only in the batches: Verified -> the verified store; signing quorum
+// not held -> stays exclusion-only (a saved mark time stays, never later than
+// now, and the expiry runs from it); refused -> its hold leaves, its outpoint
+// is not excluded.
+TEST(DashIslockPersist, LoadVerifiesEveryLockAgain)
+{
+    using R = IslockVerifyResult;
+    VerdictRig r(63);
+    Mempool& mp = r.st.mempool();
+    const int64_t now = 1'800'000'000;
+    const int64_t recent = now - 3600;
+    const int64_t stale = now - Mempool::UNVERIFIABLE_LOCK_KEEP_SECS - 1;
+    struct Row { const char* what; uint256 txid; bool saved_kept; int64_t mark; R verdict; const char* expect; };
+    const Row rows[] = {
+        {"saved verified, verifies",            raw256(0x51), false, 0,          R::Verified,      "verified"},
+        {"saved verified, quorum not held",     raw256(0x52), false, 0,          R::QuorumNotHeld, "kept"},
+        {"saved verified, bad signature",       raw256(0x53), false, 0,          R::BadSignature,  "none"},
+        {"saved verified, invalid",             raw256(0x54), false, 0,          R::Invalid,       "none"},
+        {"saved exclusion-only, verifies",      raw256(0x55), true,  recent,     R::Verified,      "verified"},
+        {"saved exclusion-only, kept, expired", raw256(0x56), true,  stale,      R::QuorumNotHeld, "none"},
+        {"saved exclusion-only, kept",          raw256(0x57), true,  recent,     R::QuorumNotHeld, "kept"},
+        {"saved exclusion-only, marked ahead",  raw256(0x58), true,  now + 7200, R::QuorumNotHeld, "kept"},
+    };
+    IslockFile f;
+    uint32_t vout = 0;
+    for (const Row& row : rows) {
+        f.locks.push_back(row.saved_kept ? kept_record(row.txid, {{raw256(0x5f), vout}}, row.mark)
+                                         : lock_record(row.txid, {{raw256(0x5f), vout}}));
+        ++vout;
+        r.verdicts[row.txid] = row.verdict;
+    }
+    const RestoreStats res = r.m.restore_islocks(f, now);
+    EXPECT_EQ(r.verify_calls, 0);
+    EXPECT_EQ(res.held, 7u);
+    EXPECT_EQ(res.released, 1u) << "a saved mark time past the expiry";
+    EXPECT_EQ(r.m.restored_islocks_pending(), 8u);
+    for (const Row& row : rows)
+        EXPECT_FALSE(mp.verified_islock_held(row.txid)) << row.what << ": not verified before the batches";
+    EXPECT_EQ(r.m.verify_restored_islocks(100, true), 0u);
+    EXPECT_EQ(r.verify_calls, 8) << "every lock is verified again";
+    const RestoreStats& done = r.m.islock_restore_stats();
+    EXPECT_EQ(done.verified, 2u);
+    EXPECT_EQ(done.kept, 3u);
+    EXPECT_EQ(done.refused, 3u) << "two refused by the verifier, one gone with its expiry";
+
+    vout = 0;
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        const std::pair<uint256, uint32_t> O{raw256(0x5f), vout++};
+        const std::string expect = row.expect;
+        EXPECT_EQ(mp.verified_islock_held(row.txid), expect == "verified");
+        EXPECT_EQ(mp.unverifiable_islock_kept(row.txid), expect == "kept");
+        EXPECT_EQ(mp.islock_owner(O),
+                  expect == "none" ? std::nullopt : std::optional<uint256>(row.txid));
+    }
+    EXPECT_TRUE(r.asks.empty()) << "a read-back lock never asks for its tx";
+    for (const auto& s : mp.islock_records()) {
+        if (s.txid == raw256(0x57)) EXPECT_EQ(s.marked_at, recent) << "the saved mark time stays";
+        if (s.txid == raw256(0x58)) EXPECT_EQ(s.marked_at, now) << "never later than now";
+        if (s.txid == raw256(0x52)) EXPECT_EQ(s.marked_at, now) << "marked when it was read back";
+    }
+}
+
+// The file holds the verified locks and the exclusion-only ones with the
+// isdlocks they came from (inputs in the signed order); an exclusion-only one
+// with every outpoint its copies claimed; a lock a ChainLock ended and a
+// refused lock are not in it; the proofs of locks no longer held are dropped
+// once they outnumber the held locks.
+TEST(DashIslockPersist, SnapshotHoldsTheHeldLocksWithTheirIsdlocks)
+{
+    using R = IslockVerifyResult;
+    VerdictRig r(64);
+    Mempool& mp = r.st.mempool();
+    const std::vector<std::pair<uint256, uint32_t>> vin{{r.cbid, 1u}, {r.cbid, 0u}};
+    const uint256 v = raw256(0x61), k = raw256(0x63), x = raw256(0x64);
+    r.lock_as(R::Verified, v, vin);
+    const auto W = make_spend(r.cbid, 2, 50'000, /*salt=*/641);
+    const uint256 wid = dash_txid(W);
+    r.lock_as(R::Verified, wid, {{r.cbid, 2u}});
+    const auto blk = r.block(2, {W}, /*salt=*/642);
+    r.connect(blk, 2);
+    r.lock_as(R::QuorumNotHeld, k, {{r.cbid, 3u}});
+    r.lock_as(R::QuorumNotHeld, k, {{r.cbid, 5u}});   // a later copy naming another outpoint
+    r.lock_as(R::BadSignature, x, {{r.cbid, 4u}});
+    r.chainlock(2, LifetimeRig::hash_of(blk));
+    ASSERT_FALSE(mp.verified_islock_held(wid));
+
+    const auto f = r.m.islock_file_snapshot();
+    ASSERT_TRUE(f.chainlock.has_value());
+    EXPECT_EQ(f.chainlock->height, 2u);
+    ASSERT_EQ(f.locks.size(), 2u);
+    EXPECT_EQ(f.locks[0].txid, v);
+    EXPECT_FALSE(f.locks[0].exclusion_only);
+    EXPECT_EQ(f.locks[0].inputs, vin) << "the inputs in the signed order";
+    EXPECT_EQ(f.locks[0].cycle_hash, raw256(0x33));
+    EXPECT_EQ(f.locks[0].sig, r.sig);
+    EXPECT_EQ(f.locks[1].txid, k);
+    EXPECT_TRUE(f.locks[1].exclusion_only);
+    const std::vector<std::pair<uint256, uint32_t>> union_claims{{r.cbid, 3u}, {r.cbid, 5u}};
+    EXPECT_EQ(f.locks[1].claims, union_claims) << "every outpoint its copies claimed";
+
+    // Proofs of locks no longer held go once they outnumber the held ones.
+    std::vector<MutableTransaction> many;
+    for (uint32_t i = 0; i < 1100; ++i) {
+        many.push_back(make_spend(raw256(0x70), i, 1'000, /*salt=*/6400 + i));
+        r.lock_as(R::Verified, dash_txid(many.back()), {{raw256(0x70), i}});
+    }
+    const auto blk3 = r.block(3, many, /*salt=*/643);
+    r.connect(blk3, 3);
+    r.chainlock(3, LifetimeRig::hash_of(blk3));
+    EXPECT_GE(mp.islock_proof_count(), 1100u);
+    r.lock_as(R::Verified, raw256(0x65), {{r.cbid, 4u}});
+    EXPECT_EQ(mp.islock_proof_count(), 3u) << "v, k and the new lock";
+}
+
+// At most kMaxRestoredLocks locks are read back, the verified ones first and
+// the newest first; the batches verify at most their size each, and nothing
+// while the lock checker is not ready.
+TEST(DashIslockPersist, RestoreIsBoundedAndVerifiesInBatches)
+{
+    const size_t max = CoinStateMaintainer::kMaxRestoredLocks;
+    VerdictRig r(65);
+    Mempool& mp = r.st.mempool();
+    IslockFile f;
+    for (uint32_t i = 0; i < max + 5; ++i)
+        f.locks.push_back(lock_record(dash_txid(make_spend(raw256(0x80), i, 1, 8000 + i)),
+                                      {{raw256(0x80), i}}));
+    f.locks.push_back(kept_record(raw256(0x81), {{raw256(0x82), 0u}}, 1'700'000'000));
+    const RestoreStats res = r.m.restore_islocks(f, 1'800'000'000);
+    EXPECT_EQ(res.over_budget, 6u) << "the five oldest verified ones and the exclusion-only one";
+    EXPECT_EQ(res.held, max);
+    EXPECT_EQ(r.m.restored_islocks_pending(), max);
+    for (uint32_t i = 0; i < 5; ++i)
+        EXPECT_FALSE(mp.islock_owner({raw256(0x80), i}).has_value()) << "an oldest one, past the budget";
+    EXPECT_TRUE(mp.islock_owner({raw256(0x80), 5u}).has_value());
+    EXPECT_FALSE(mp.islock_owner({raw256(0x82), 0u}).has_value());
+
+    EXPECT_EQ(r.m.verify_restored_islocks(500, /*checker_ready=*/false), max);
+    EXPECT_EQ(r.verify_calls, 0) << "nothing before the checker is ready";
+    EXPECT_FALSE(r.m.islock_file_writable());
+    EXPECT_EQ(r.m.verify_restored_islocks(500, true), max - 500);
+    EXPECT_EQ(r.verify_calls, 500);
+    EXPECT_FALSE(r.m.islock_file_writable());
+    r.verify_all();
+    EXPECT_EQ(r.verify_calls, static_cast<int>(max));
+    EXPECT_EQ(r.m.islock_restore_stats().verified, max);
+    EXPECT_TRUE(r.m.islock_file_writable());
+}
+
+// The exclusion-only rules apply to the locks read back: past the sub-cap
+// (MAX_UNVERIFIABLE_LOCK_OUTPOINTS) the oldest held one leaves.
+TEST(DashIslockPersist, RestoreKeepsTheExclusionSubCap)
+{
+    VerdictRig r(66);
+    Mempool& mp = r.st.mempool();
+    const int64_t now = 1'800'000'000;
+    const size_t each = Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS * 2 / 5;   // three exceed the sub-cap
+    IslockFile f;
+    for (uint32_t k = 0; k < 3; ++k) {
+        std::vector<std::pair<uint256, uint32_t>> in;
+        for (uint32_t i = 0; i < each; ++i) in.emplace_back(raw256(0x90 + k), i);
+        f.locks.push_back(kept_record(raw256(0xa0 + k), in, now - 300 + 100 * k));
+    }
+    const RestoreStats res = r.m.restore_islocks(f, now);
+    EXPECT_EQ(res.held, 2u);
+    EXPECT_EQ(res.released, 1u);
+    EXPECT_FALSE(mp.unverifiable_islock_kept(raw256(0xa0))) << "the oldest leaves at the sub-cap";
+    EXPECT_TRUE(mp.unverifiable_islock_kept(raw256(0xa1)));
+    EXPECT_TRUE(mp.unverifiable_islock_kept(raw256(0xa2)));
+    EXPECT_LE(mp.unverifiable_lock_outpoints(), Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS);
+}
+
+// Reading locks back is not a lock feed: the feed-liveness tick stays.
+TEST(DashIslockPersist, RestoreLeavesTheFeedTick)
+{
+    VerdictRig r(67);
+    Mempool& mp = r.st.mempool();
+    mp.set_islock_feed_seen_at(12'345);
+    IslockFile f;
+    f.locks = {lock_record(raw256(0xb1), {{r.cbid, 0u}}),
+               kept_record(raw256(0xb2), {{r.cbid, 1u}}, 1'700'000'000)};
+    r.m.restore_islocks(f, 1'800'000'000);
+    EXPECT_EQ(mp.islock_feed_seen_at(), 12'345);
+    r.verify_all();
+    EXPECT_EQ(mp.islock_feed_seen_at(), 12'345);
+    EXPECT_TRUE(mp.verified_islock_held(raw256(0xb1)));
+}
+
+// A start that read locks back does not write the file until they are
+// verified again or a verified ChainLock came; a start without a file writes
+// at once.
+TEST(DashIslockPersist, ColdStateDoesNotShrinkTheFile)
+{
+    const std::string path = ::testing::TempDir() + "/dash_islocks_cold.dat";
+    IslockFile saved;
+    saved.saved_at = 1'800'000'000;
+    saved.locks = {lock_record(raw256(0xc1), {{raw256(0xc2), 0u}}),
+                   lock_record(raw256(0xc3), {{raw256(0xc4), 0u}})};
+    for (const bool by_chainlock : {false, true}) {
+        SCOPED_TRACE(by_chainlock ? "a verified ChainLock" : "the read-back locks verified");
+        write_file(path, dash::coin::encode_islock_file(saved));
+        const std::string before = read_bytes(path);
+        VerdictRig r(by_chainlock ? 68 : 69);
+        r.m.restore_islocks(saved, saved.saved_at + 10);
+        IslockFileSaver saver(path, 60, [&] { return r.m.islock_file_snapshot(); },
+                              [&] { return r.m.islock_file_writable(); });
+        EXPECT_FALSE(saver.on_tick(saved.saved_at + 20));
+        EXPECT_FALSE(saver.on_shutdown(saved.saved_at + 21));
+        EXPECT_EQ(saver.held_back(), 2u);
+        EXPECT_EQ(read_bytes(path), before) << "the file is left as it was";
+        if (by_chainlock) {
+            const auto b = r.block(2, {}, /*salt=*/690);
+            r.connect(b, 2);
+            r.chainlock(2, LifetimeRig::hash_of(b));
+        } else {
+            r.verify_all();
+        }
+        EXPECT_TRUE(r.m.islock_file_writable());
+        EXPECT_TRUE(saver.on_tick(saved.saved_at + 30));
+        const auto rd = dash::coin::read_islock_file(path, saved.saved_at + 40);
+        ASSERT_TRUE(rd.file.has_value());
+        EXPECT_EQ(rd.file->locks.size(), 2u) << "the locks it read back, saved again";
+    }
+    VerdictRig fresh(70);
+    EXPECT_TRUE(fresh.m.islock_file_writable()) << "no locks read back";
+}
+
+// The writer: every `interval` seconds and at shutdown, with the save time;
+// the temp file is renamed over the target.
+TEST(DashIslockPersist, SaverWritesEveryIntervalAndAtShutdown)
+{
+    const std::string path = ::testing::TempDir() + "/dash_islocks_saver.dat";
+    std::filesystem::remove(path);
+    IslockFile content;
+    content.chainlock = ChainPos{12, raw256(0xcc)};
+    content.locks = {lock_record(raw256(0xd1), {{raw256(0xd2), 1u}})};
+    bool writable = true;
+    IslockFileSaver saver(path, 60, [&] { return content; }, [&] { return writable; });
+    const int64_t t = 1'800'000'000;
+    EXPECT_TRUE(saver.on_tick(t)) << "the first tick writes";
+    EXPECT_FALSE(saver.on_tick(t + 59));
+    EXPECT_TRUE(saver.on_tick(t + 60));
+    EXPECT_EQ(saver.writes(), 2u);
+    EXPECT_FALSE(std::filesystem::exists(path + ".tmp")) << "the temp file is renamed over the target";
+    auto rd = dash::coin::read_islock_file(path, t + 61);
+    ASSERT_TRUE(rd.file.has_value());
+    EXPECT_EQ(rd.file->saved_at, t + 60);
+    EXPECT_EQ(rd.file->locks, content.locks);
+    EXPECT_EQ(rd.file->chainlock, content.chainlock);
+
+    content.locks.push_back(lock_record(raw256(0xd3), {{raw256(0xd4), 2u}}));
+    writable = false;
+    EXPECT_FALSE(saver.on_tick(t + 120));
+    EXPECT_FALSE(saver.on_shutdown(t + 121));
+    writable = true;
+    EXPECT_TRUE(saver.on_shutdown(t + 122)) << "the shutdown write needs no interval";
+    rd = dash::coin::read_islock_file(path, t + 123);
+    ASSERT_TRUE(rd.file.has_value());
+    EXPECT_EQ(rd.file->saved_at, t + 122);
+    EXPECT_EQ(rd.file->locks.size(), 2u);
+}
+
+// A node saves its locks and starts again. Before any peer is heard from, the
+// locks it read back keep another spend of their outpoints, offered after the
+// read-back, out of the template: an unconfirmed verified lock, an
+// exclusion-only lock, and a verified lock whose tx is in a block with no
+// ChainLock (its position comes back with it; once verified again it outlives
+// that block leaving the chain, and the spend offered after that stays out).
+// No tx is asked for, also not when the block leaves.
+TEST(DashIslockRestart, LoadedLocksArmTheOutpointGuardAtStart)
+{
+    using R = IslockVerifyResult;
+    std::string bytes;
+    uint256 a1, a2, x_hash;
+    const uint256 k3 = raw256(0x83);
+    {
+        VerdictRig before(96);
+        const auto A1 = make_spend(before.cbid, 0, 90'000, /*salt=*/961);
+        const auto A2 = make_spend(before.cbid, 1, 80'000, /*salt=*/962);
+        a1 = dash_txid(A1);
+        a2 = dash_txid(A2);
+        before.lock_as(R::Verified, a1, {{before.cbid, 0u}});
+        before.lock_as(R::Verified, a2, {{before.cbid, 1u}});
+        before.lock_as(R::QuorumNotHeld, k3, {{before.cbid, 2u}});
+        const auto X = before.block(2, {A2}, /*salt=*/963);
+        before.connect(X, 2);
+        x_hash = LifetimeRig::hash_of(X);
+        ASSERT_TRUE(before.st.mempool().lock_mined_at(a2, true).has_value());
+        auto f = before.m.islock_file_snapshot();
+        f.saved_at = static_cast<int64_t>(std::time(nullptr));   // the keep marks use the clock
+        bytes = dash::coin::encode_islock_file(f);
+    }
+
+    VerdictRig after(96);   // the same chain: the same coinbase
+    after.verdicts[k3] = R::QuorumNotHeld;
+    after.active[2] = x_hash;
+    Mempool& mp = after.st.mempool();
+    const auto f = decode_bytes(bytes);
+    ASSERT_TRUE(f.has_value());
+    const RestoreStats res = after.m.restore_islocks(*f, f->saved_at + 30);
+    EXPECT_EQ(res.held, 3u);
+
+    // At once, before the read-back locks are verified again.
+    const auto B1 = make_spend(after.cbid, 0, 30'000, /*salt=*/9701);
+    const auto B3 = make_spend(after.cbid, 2, 30'000, /*salt=*/9703);
+    ASSERT_TRUE(mp.add_tx(B1));
+    ASSERT_TRUE(mp.add_tx(B3));
+    for (const auto& b : {dash_txid(B1), dash_txid(B3)}) {
+        EXPECT_TRUE(mp.contains(b));
+        EXPECT_FALSE(selected_contains(mp, b))
+            << "a spend of an outpoint locked to another txid entered a template";
+    }
+
+    after.verify_all();
+    EXPECT_TRUE(mp.verified_islock_held(a1));
+    EXPECT_TRUE(mp.verified_islock_held(a2));
+    EXPECT_TRUE(mp.unverifiable_islock_kept(k3));
+    ASSERT_TRUE(mp.lock_mined_at(a2, true).has_value());
+    EXPECT_EQ(mp.lock_mined_at(a2, true)->hash, x_hash);
+
+    after.active[2] = raw256(0xE2);   // X leaves the active chain
+    after.m.on_sml_reorg();
+    EXPECT_TRUE(mp.verified_islock_held(a2)) << "the lock outlives its block leaving the chain";
+    EXPECT_FALSE(mp.lock_mined_at(a2, true).has_value());
+    const auto B2 = make_spend(after.cbid, 1, 30'000, /*salt=*/9702);
+    ASSERT_TRUE(mp.add_tx(B2));
+    EXPECT_TRUE(mp.contains(dash_txid(B2)));
+    EXPECT_FALSE(selected_contains(mp, dash_txid(B2)))
+        << "a spend of an outpoint locked to another txid entered a template";
+    EXPECT_TRUE(after.asks.empty()) << "a read-back lock never asks for its tx";
 }
 
 // ═══ 4. FAIL-CLOSED — real BLS (gated on the dashbls backend) ════════════════
