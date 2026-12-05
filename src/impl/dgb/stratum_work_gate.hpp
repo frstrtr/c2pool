@@ -8,8 +8,12 @@
 //   - "p2pool is not connected to any peers": no sharechain peer on a PERSIST
 //     network (DGB mainnet; testnet and regtest are not PERSIST);
 //   - "lost contact with digibyted": no servable template for more than
-//     60 s (python: time.time() > last_update + 60, "lost contact with
-//     bitcoind", where last_update is the last successful work fetch).
+//     60 s, or none yet since the start (python: time.time() > last_update +
+//     60, "lost contact with bitcoind", where last_update is the last
+//     successful work fetch, and the node starts only after its first one).
+//     So the gate starts held (work_gate_start) and serves once a template
+//     is first servable: after a restart on a stale header tip, not before
+//     the chain is at its tip.
 //     Contact is a servable template: the embedded chain at its tip (with
 //     its dialled coin peer handshaken, so a dead peer's stale tip does not
 //     count), or a getblocktemplate from digibyted. A firewalled coin peer
@@ -36,12 +40,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace dgb {
 
 inline constexpr int64_t kCoinContactLostSec = 60;         // work.py: time.time() > last_update + 60
+inline constexpr const char* kLostContactReason = "lost contact with digibyted";
 inline constexpr int64_t kDropHeldSessionsAfterSec = 15;
 inline constexpr std::chrono::milliseconds kWorkGateTick{1000};
 
@@ -60,7 +67,7 @@ inline std::string work_gate_reason(const WorkGateInputs& in)
     if (in.require_peers && in.sharechain_peers == 0)
         return "p2pool is not connected to any peers";
     if (in.check_contact && in.coin_contact_age_sec > kCoinContactLostSec)
-        return "lost contact with digibyted";
+        return kLostContactReason;
     if (in.require_peers && in.best_share_null)
         return "p2pool is downloading shares";
     return {};
@@ -104,9 +111,19 @@ struct WorkGateObservation {
 };
 
 struct WorkGateState {
-    int64_t last_contact = 0;       // set to the start time by the caller
+    // The last tick with contact; none before the first (no contact yet
+    // since the start: held).
+    std::optional<int64_t> last_contact;
     WorkGateWatch watch;
 };
+
+/// The gate's state before its first tick: held, no contact yet (python
+/// serves no work before its first successful work fetch).
+template <typename WorkSourceT>
+void work_gate_start(WorkSourceT& ws)
+{
+    ws.set_work_hold(kLostContactReason);
+}
 
 /// Contact with digibyted now: a servable template, and while the embedded
 /// chain serves with a dialled coin peer, that peer handshaken.
@@ -131,7 +148,8 @@ std::string work_gate_tick(WorkGateState& st, const WorkGateObservation& ob, int
     in.require_peers = ob.require_peers;
     in.sharechain_peers = ob.sharechain_peers;
     in.check_contact = true;
-    in.coin_contact_age_sec = now_sec - st.last_contact;
+    in.coin_contact_age_sec =
+        st.last_contact ? now_sec - *st.last_contact : std::numeric_limits<int64_t>::max();
     in.best_share_null = ob.best_share_null;
     const std::string reason = work_gate_reason(in);
     ws.set_work_hold(reason);

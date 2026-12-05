@@ -26,10 +26,10 @@
 //      EmbeddedCoinNode satisfies it.)
 //
 // The header below the ASERT anchor (height 100k << mainnet anchor 661647) keeps
-// build_template on the bits-fallback branch -- no ASERT math, no PoW to mine:
-// set_peer_tip_height() puts the new header in the structural-only sync window so
-// add_header() trusts its PoW, and validate_difficulty() trusts one block built
-// directly on the null-prev fast-start seed.
+// build_template on the bits-fallback branch -- no ASERT math. The header is
+// mined on a test powLimit (every header is PoW-checked), and
+// validate_difficulty() does not check the nBits of the one block built
+// directly on the time-less seed.
 //
 // Build-INERT / source-only (matches the sibling tests): impl_bch stays unregistered
 // in CMake (bch = skip-green; don't race ci-steward). Verified with -fsyntax-only and
@@ -58,9 +58,8 @@ int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { \
     std::cerr << "FAIL: " #cond " @ line " << __LINE__ << "\n"; ++failures; } } while (0)
 
-// A block header building on `prev` with a controllable timestamp. Below the
-// ASERT anchor + inside the structural-only sync window, so neither PoW nor the
-// ASERT retarget is enforced when this is add_header()-ed onto the seed.
+// A block header building on `prev` with a controllable timestamp, mined on
+// the test powLimit. Below the ASERT anchor, so no ASERT retarget applies.
 bch::coin::BlockHeaderType make_header(const uint256& prev, uint32_t ts) {
     bch::coin::BlockHeaderType h;
     h.m_version = 0x20000000;
@@ -68,8 +67,12 @@ bch::coin::BlockHeaderType make_header(const uint256& prev, uint32_t ts) {
     h.m_merkle_root.SetHex(
         "2222222222222222222222222222222222222222222222222222222222222222");
     h.m_timestamp = ts;
-    h.m_bits = 0x1d00ffff;
+    // Minable PoW (regtest powLimit; the params below use it).
+    h.m_bits = 0x207fffff;
     h.m_nonce = 7;
+    while (!bch::coin::check_pow(bch::coin::block_hash(h), h.m_bits,
+                                 bch::coin::bch_pow_limit_regtest()))
+        ++h.m_nonce;
     return h;
 }
 
@@ -108,9 +111,9 @@ int main() {
     // -- 2/3/4) SYNCED happy path + ABLA selection + seam ------------------
     BCHChainParams params = BCHChainParams::mainnet();
     params.fast_start_checkpoint = BCHChainParams::Checkpoint{H, cp_hash};
+    params.pow_limit = bch::coin::bch_pow_limit_regtest();   // minable test PoW
     HeaderChain chain(params);
     CHECK(chain.init());
-    chain.set_peer_tip_height(H + 5000);     // structural-only window: skip PoW
     // One recent header on top of the seed -> tip advances, chain reports synced.
     bch::coin::BlockHeaderType h1 = make_header(cp_hash, now - 60);
     CHECK(chain.add_header(h1));

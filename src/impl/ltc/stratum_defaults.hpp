@@ -46,6 +46,12 @@ inline core::stratum::StratumConfig default_stratum_config()
     // -- stays connected. 1800 s as on BTC / DASH.
     c.session_idle_timeout_sec   = 1800;
     c.max_write_queue_depth      = 256;    // drop a peer that stopped reading
+
+    // A job is one template unit: the header with the coinbase built from
+    // the same template (WorkSnapshot::has_header). A job without one is held
+    // and retried, never assembled from separate fetches or a fallback
+    // coinbase.
+    c.require_job_snapshot = true;
     return c;
 }
 

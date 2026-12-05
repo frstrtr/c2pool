@@ -33,6 +33,7 @@
 #include <impl/dash/coin/arm_resolution.hpp>       // #738 resolve_embedded_arm (run-path arm decision)
 #include <impl/dash/coin/v36_work_policy.hpp>      // resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/coin/mn_state_db.hpp>         // MNState (seed a resolvable MN payee for the #996 fail-closed gate)
+#include <impl/dash/coin/mempool_probe_json.hpp>  // islock_stats_json (/local_stats "islock")
 
 #include <core/stratum_work_source.hpp>
 #include <core/target_utils.hpp>
@@ -390,6 +391,60 @@ TEST(DashStratumWorkSource, TemplateServesFixtureFieldsWithCorrectEncodings)
 
     // The dedicated prevhash getter serves the SAME tip as the template.
     EXPECT_EQ(ws->get_current_gbt_prevhash(), std::string(kPrevHashHex));
+}
+
+// ── /embedded_template superblock field ─────────────────────────────────────
+// The field reports the treasury payees the served coinbase actually pays. It
+// was a hardcoded {active:false, payouts:[]} placeholder, so at mainnet
+// superblock 2558864 the node served all six treasury payees while the field
+// said none.
+
+static std::string fixture_script_payee(unsigned char fill)
+{
+    std::vector<unsigned char> s = {0x76, 0xa9, 0x14};
+    s.insert(s.end(), 20, fill);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return "!" + HexStr(std::span<const unsigned char>(s.data(), s.size()));
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonReportsServedSuperblockPayees)
+{
+    Fixture fx(true);
+    dash::coin::PackedPayment t1, t2;
+    t1.payee = fixture_script_payee(0x33); t1.amount = 6'000'000'000ULL;
+    t2.payee = fixture_script_payee(0x44); t2.amount =   100'000'000ULL;
+    for (const auto& t : {t1, t2}) {
+        fx.fallback_work.m_packed_payments.push_back(t);
+        fx.fallback_work.m_superblock_payments.push_back(t);
+        fx.fallback_work.m_payment_amount += t.amount;
+        fx.fallback_work.m_coinbase_value += t.amount;
+    }
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto j = ws->embedded_template_json();
+    ASSERT_EQ(j.value("state", ""), "ok");
+    const auto& sb = j.at("superblock");
+    EXPECT_TRUE(sb.at("active").get<bool>());
+    ASSERT_EQ(sb.at("payouts").size(), 2u);
+    EXPECT_EQ(sb["payouts"][0].at("payee").get<std::string>(), t1.payee);
+    EXPECT_EQ(sb["payouts"][0].at("amount_duffs").get<uint64_t>(), t1.amount);
+    EXPECT_EQ(sb["payouts"][1].at("payee").get<std::string>(), t2.payee);
+    EXPECT_EQ(sb["payouts"][1].at("amount_duffs").get<uint64_t>(), t2.amount);
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), t1.amount + t2.amount);
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonOrdinaryBlockReportsNoSuperblock)
+{
+    Fixture fx(true);   // masternode payee only -- it must not read as treasury
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto sb = ws->embedded_template_json().at("superblock");
+    EXPECT_FALSE(sb.at("active").get<bool>());
+    EXPECT_TRUE(sb.at("payouts").empty());
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), 0u);
 }
 
 TEST(DashStratumWorkSource, MerkleBranchesFoldToTheBlockMerkleRoot)
@@ -1989,6 +2044,54 @@ TEST(DashDashboardWiring, LocalStatsSumsStratumWorkerHashrate)
     ASSERT_TRUE(stats.contains("warnings"));
     for (const auto& w : stats["warnings"])
         EXPECT_EQ(w.get<std::string>().find("pool is idle"), std::string::npos);
+}
+
+// /local_stats "islock": the InstantSend lock stores' counts, through the coin
+// metrics hook as main_dash wires it (Mempool::islock_stats, one read under
+// the pool lock).
+TEST(DashDashboardWiring, LocalStatsCarriesTheIslockCounts)
+{
+    using dash::coin::Mempool;
+    Mempool mp;
+    auto op = [](uint8_t tag) {
+        uint256 h;
+        h.data()[0] = tag;
+        return std::pair<uint256, uint32_t>{h, 0u};
+    };
+    auto id = [](uint8_t tag) {
+        uint256 h;
+        h.data()[31] = tag;
+        return h;
+    };
+    mp.add_verified_islock(id(1), {op(1)});
+    mp.add_islock(id(2), {op(2), op(3)});
+    ASSERT_TRUE(mp.keep_unverifiable_islock(id(2), {op(2), op(3)}).kept);
+    mp.add_islock(id(4), {op(4)});
+    mp.revoke_unverified_islock(id(4), {op(4)}, /*bad_signature=*/true);
+
+    core::MiningInterface mi(false, nullptr, c2pool::address::Blockchain::DASH);
+    mi.set_coin_metrics_fn([&mp]() {
+        nlohmann::json out = nlohmann::json::object();
+        out["islock"] = dash::coin::islock_stats_json(mp.islock_stats());
+        return out;
+    });
+    const auto stats = mi.rest_local_stats();
+    ASSERT_TRUE(stats.contains("islock"));
+    const auto& is = stats["islock"];
+    for (const char* key : {"verified_held", "unverified_kept", "unverified_locks", "unverified_cap",
+                            "released_chainlock", "released_expiry", "released_cap",
+                            "released_relay_bound", "contested", "revoked"})
+        EXPECT_TRUE(is.contains(key) && is[key].is_number_unsigned()) << key;
+    EXPECT_EQ(is["verified_held"].get<uint64_t>(), 1u);
+    EXPECT_EQ(is["unverified_kept"].get<uint64_t>(), 2u);
+    EXPECT_EQ(is["unverified_locks"].get<uint64_t>(), 1u);
+    EXPECT_EQ(is["unverified_cap"].get<uint64_t>(), Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS);
+    EXPECT_EQ(is["released_chainlock"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_expiry"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_cap"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_relay_bound"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["contested"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["revoked"].get<uint64_t>(), 1u);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

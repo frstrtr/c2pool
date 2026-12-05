@@ -78,6 +78,9 @@ int run_self_connection_ban_checks();
 int run_v35_address_kat_checks();
 int run_v35_gentx_kat_checks();
 int run_pool_dialer_redial_checks();
+int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
+int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
+int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -191,6 +194,13 @@ int main() {
 
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
+    failures += run_dashboard_feeds_checks();
+
+    // Per-peer remembered-tx cap: both handlers and the send side.
+    failures += run_remembered_txs_cap_checks();
+
+    // One link per peer node: keep rule, dial records, unanswered-end hold.
+    failures += run_one_link_per_peer_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

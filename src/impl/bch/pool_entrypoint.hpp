@@ -143,7 +143,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // network-standalone coin-peer discovery arm on the
                              // embedded daemon (independent of any explicit
                              // --peer). Reward-safe (peer discovery + usage only).
-                             bool coin_p2p_discover = false)
+                             bool coin_p2p_discover = false,
+                             // --abla-backfill-kbps: byte cap of the ABLA body
+                             // catch-up between the anchor and the tip (0 = off).
+                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -153,7 +156,23 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     const uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
     // 1+2: embedded daemon up first -- it owns the work source + RPC fallback
     // the pool node consumes, and is the broadcast sink the node wires into.
-    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest);
+    // The embedded chain state lives beside this network's sharechain store:
+    // <data-dir>/bitcoincash[_testnet|_testnet4|_regtest]/embedded_headers and
+    // abla_cursor.json, so a restart resumes instead of syncing again.
+    const std::string chain_state_dir = (core::filesystem::config_path()
+        / (is_regtest ? "bitcoincash_regtest"
+           : config.coin()->m_testnet4 ? "bitcoincash_testnet4"
+           : config.coin()->m_testnet  ? "bitcoincash_testnet"
+                                       : "bitcoincash")).string();
+    {
+        std::error_code mkdir_ec;
+        std::filesystem::create_directories(chain_state_dir, mkdir_ec);   // best effort
+    }
+    LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
+             << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
+             << (abla_backfill_kbps ? "" : ", off") << ")";
+    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest, chain_state_dir);
+    daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
     daemon.run();
@@ -248,6 +267,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         });
 
     work_source->set_regtest(is_regtest);  // #961: --regtest legacy-address set
+    // No jobs while the embedded header chain is still in IBD (regtest's tip
+    // is old by design, so it is served as before).
+    work_source->set_hold_during_header_ibd(!is_regtest);
 
     // #961 cross-lane (B4): register BCH's native CashAddr decoder into the
     // generic core address hook so core::address_to_script() (and therefore the
@@ -256,6 +278,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // payout decoded to EMPTY -> a zero-hash160 (unspendable) coinbase PPLNS burns.
     // Idempotent (once per process).
     coin::cashaddr::register_cashaddr_decoder(is_testnet, is_regtest);
+    // Dashboard addresses render as CashAddr without the prefix (qq../pp..).
+    coin::cashaddr::register_cashaddr_encoder(is_testnet, is_regtest);
     // Publish BCH's REGISTRY-SOURCED own-coin payout-address acceptance (legacy
     // base58; CashAddr is the registered native decoder above) into the
     // StratumConfig the core StratumServer reads, so the SAME decide_payout_
@@ -845,7 +869,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: standup_pool_run binds its own
+        // core::StratumServer on stratum_port (BCHWorkSource, with
+        // --stratum-http / --stratum-tls); a nonzero value here makes
+        // WebServer::start() build a second one on the same port
+        // (start_stratum_server), whose bind fails "Address already in use".
+        // The call stays: the WebServer ctor's default stratum port is
+        // http_port + 10. The dashboard's worker port is set_worker_port
+        // below (as main_dgb, main_bip110 and main_dash).
+        web_server->set_stratum_port(0);
         // Advertise the REAL stratum bind as worker_port (was the LTC-template
         // default 9327). The sharechain listener IS now stood up (step 5b above,
         // core::Server::listen(P2P_PORT)), so advertise the real 9349 p2p_port
@@ -876,15 +908,21 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   /api/node_topology -- BCHN embedded daemon peers + synced height.
         mi->set_node_topology_fn([&daemon]() { return daemon.dashboard_topology(); });
         //   /api/coin_peers -- the CoinAddrMan tried-peer set (good-citizen,
-        //   default-ON feed shaped after the DGB wire). Empty array unless
-        //   --coin-p2p-discover armed the manager; keyed "bch" (the feed key that
-        //   http_fetch_coin_peers and other lanes select on).
+        //   default-ON feed shaped after the DGB wire), keyed "bch" (the feed
+        //   key that http_fetch_coin_peers and other lanes select on). Without
+        //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
+        //   explicit --peer transport's connected peer is listed instead, so the
+        //   feed is not empty while the node is connected to the BCH network.
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();
             if (auto* pm = daemon.peer_manager()) {
                 for (const auto& pe : pm->get_tried_peers(25))
                     bch_arr.push_back(pe.to_string());
+            }
+            if (bch_arr.empty()) {
+                if (const auto peer = daemon.connected_peer())
+                    bch_arr.push_back(peer->to_string());
             }
             r["bch"] = bch_arr;
             return r;

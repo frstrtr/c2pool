@@ -289,6 +289,13 @@ public:
                                std::vector<uint8_t> p2sh_versions,
                                std::vector<std::string> bech32_hrps);
 
+    /// --stratum-start-difficulty N (settings key stratum.start_difficulty):
+    /// StratumConfig::start_difficulty, the first difficulty of a session
+    /// whose miner names none (internal units; on DASH the wire value too).
+    /// The constructor sets 1. Set once at startup, before the server reads
+    /// config_.
+    void set_start_difficulty(double start) { config_.start_difficulty = start; }
+
     // ── IWorkSource: per-connection bookkeeping ──────────────────────────
     void register_stratum_worker(const std::string& session_id,
                                  const core::stratum::WorkerInfo& info) override;
