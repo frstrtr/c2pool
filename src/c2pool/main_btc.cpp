@@ -3029,7 +3029,17 @@ int main(int argc, char* argv[])
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // set_stratum_port(0), not stratum_port: this node binds its OWN
+        // core::StratumServer on stratum_port (above, fed by BTCWorkSource).
+        // A nonzero port here makes WebServer::start() build a second
+        // StratumServer on the same port (start_stratum_server), served by
+        // the MiningInterface instead of BTCWorkSource: its bind fails where
+        // a listening port cannot be shared, and listens beside the first
+        // where SO_REUSEADDR lets it (Windows), taking miners at random. As
+        // bip110/dash/dgb/bch do. The call stays: the WebServer ctor defaults
+        // its stratum port to http_port+10. The worker port /node_info shows
+        // is set_worker_port below.
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
