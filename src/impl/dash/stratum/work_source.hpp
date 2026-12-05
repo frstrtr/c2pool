@@ -847,6 +847,16 @@ public:
     void set_refresh_executor(std::function<void(std::function<void()>)> fn)
     { refresh_executor_ = std::move(fn); }
 
+    /// Diagnostics hook: called once per template tip (previous-block hash)
+    /// at the moment a template on it is first handed to a miner, with the
+    /// template height, that hash and the monotonic ms (diag::steady_now_ms)
+    /// of the serve. main_dash forwards it to the coin-P2P client's
+    /// tip-body latency line. Set once before serving; observation only.
+    using TipTemplateServedFn =
+        std::function<void(uint32_t height, const uint256& prev_hash, int64_t served_ms)>;
+    void set_on_tip_template_served(TipTemplateServedFn fn)
+    { on_tip_template_served_ = std::move(fn); }
+
     /// DEFECT-3 operator surface: WHY the embedded arm is not serving, in the
     /// shape the per-coin /api/node_topology entry publishes (no_work_reason +
     /// its measured value and threshold). Sourced from the SAME DeclineReport
@@ -950,6 +960,9 @@ private:
     /// addition to the serve path and it strictly adds observation — it cannot
     /// change which template is chosen or a single byte of it.
     void note_served_height(uint32_t h) const;
+    /// set_on_tip_template_served: report `wd` when it is the first template
+    /// served on its previous-block hash.
+    void note_tip_template_served(const coin::DashWorkData& wd) const;
 
     // External dependencies (non-owning references) -- see Lifetime note.
     const coin::NodeCoinState&  coin_state_;    ///< embedded work arm (populated -> Embedded)
@@ -1052,6 +1065,11 @@ private:
     // block stays atomic: 0=none 1=rpc 2=peer 3=hdr 4=other (serve_src_name).
     mutable std::atomic<uint32_t> last_served_height_{0};
     mutable std::atomic<int64_t>  last_served_at_ms_{0};
+    // set_on_tip_template_served: the last template tip reported (one call
+    // per tip). Guarded by its own mutex; never held across the callback.
+    TipTemplateServedFn on_tip_template_served_;
+    mutable std::mutex  tip_template_served_mutex_;
+    mutable uint256     tip_template_served_prev_;
     mutable std::atomic<uint32_t> observed_height_{0};
     mutable std::atomic<int64_t>  observed_at_ms_{0};
     mutable std::atomic<int>      observed_src_{0};
