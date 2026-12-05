@@ -546,6 +546,11 @@ struct SubmitRig {
         job.merkle_branches = cbr.snapshot.merkle_branches;
         job.tx_data         = cbr.snapshot.tx_data;
         job.subsidy         = cbr.snapshot.subsidy;
+        // The payout this job's coinbase was built with, frozen with the job
+        // as core::StratumSession does (JobEntry -> JobSnapshot). The share
+        // minted from a submit on it carries exactly this payout.
+        job.has_payout      = true;
+        job.payout_script   = fixture_miner_script();
         prev.SetHex(kPrevHashHex);
     }
 

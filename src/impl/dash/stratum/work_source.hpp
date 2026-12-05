@@ -157,7 +157,21 @@ public:
         uint64_t                   subsidy{0};      ///< coinbasevalue frozen at job time
         uint256                    prev_share_hash; ///< sharechain tip frozen at job time
         std::vector<uint256>       merkle_branches; ///< parsed LE-internal branch hashes
-        std::vector<unsigned char> payout_script;   ///< miner payout script (from username)
+        /// The payout the stratum session froze with the job at notify time
+        /// (JobSnapshot::payout_script): the connection's login payout then,
+        /// before any --fee / --redistribute resolution. Never re-derived
+        /// from the submit's username. Empty for a job built with no login
+        /// payout (sent before mining.authorize, or an empty login).
+        ///
+        /// It is NOT necessarily the identity the job's coinbase and ref
+        /// commit to. A producer job commits the RESOLVED identity
+        /// (resolve_mint_identity: a --fee roll or --redistribute can make it
+        /// the node owner), and the run loop freezes that identity with the
+        /// ref (FrozenMintJob::payout_script_override). A binding MUST key the
+        /// share on the identity frozen with `ref_hash` when it has one; it
+        /// may use this field only when no identity was frozen, and then it
+        /// is the payout the job's coinbase was built for.
+        std::vector<unsigned char> payout_script;
         uint256                    pow_hash;        ///< X11 PoW hash of header_bytes
         // ── slice 3/3 (run-loop mint) additions ──────────────────────────
         /// The PPLNS OP_RETURN commitment of the job's coinbase — recovered
@@ -264,14 +278,16 @@ public:
     /// address() door-reject + no-empty-payout guard LTC runs apply on the DASH
     /// lane — a foreign-unconfigured payout is rejected at the door instead of
     /// redirected. Own-coin addresses stay accepted, byte-identical. Set once at
-    /// startup, before the server reads config_.
-    void set_payout_acceptance(std::vector<uint8_t> p2pkh_versions,
+    /// startup, before the server reads config_. The constructor already
+    /// publishes this network's set when the caller passed none; the share's
+    /// payout is the job's, so this door is where #961 is enforced.
+    /// An all-empty set is REFUSED (logged, the current set kept): with no
+    /// acceptance published the session falls back to the chain-agnostic
+    /// address_to_script, which builds another coin's address into a payout.
+    /// Returns whether the set was applied.
+    bool set_payout_acceptance(std::vector<uint8_t> p2pkh_versions,
                                std::vector<uint8_t> p2sh_versions,
-                               std::vector<std::string> bech32_hrps) {
-        config_.payout_p2pkh_versions = std::move(p2pkh_versions);
-        config_.payout_p2sh_versions  = std::move(p2sh_versions);
-        config_.payout_bech32_hrps    = std::move(bech32_hrps);
-    }
+                               std::vector<std::string> bech32_hrps);
 
     /// --stratum-start-difficulty N (settings key stratum.start_difficulty):
     /// StratumConfig::start_difficulty, the first difficulty of a session

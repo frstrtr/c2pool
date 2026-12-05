@@ -360,7 +360,8 @@ inline std::optional<ProducerJobBuild> build_producer_job(
     out.frozen.stale_info         = dash::StaleInfo::none;
     // Freeze the job's share identity: the mint-time rebuild MUST use the
     // exact identity this gentx committed to (see FrozenMintJob note) — with
-    // --fee substitution the submit-time username script differs from it.
+    // --fee / --redistribute substitution the job's session payout (what the
+    // stratum seam hands as MintShareInputs::payout_script) differs from it.
     out.frozen.payout_script_override = payout_script;
     out.frozen.message_data       = pin.message_data;    // committed in ref_hash (v36)
     // v36: the template's tx bodies (template order, parallel to
