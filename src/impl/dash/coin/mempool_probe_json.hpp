@@ -67,4 +67,21 @@ inline nlohmann::json mempool_probe_json(const uint256& txid, const Mempool::Pro
     return j;
 }
 
+/// /local_stats "islock": the InstantSend lock stores' counts
+/// (Mempool::islock_stats). Releases count exclusion-only locks;
+/// unverified_kept and unverified_cap count outpoints.
+inline nlohmann::json islock_stats_json(const Mempool::IslockStats& s)
+{
+    return {{"verified_held", s.verified_held},
+            {"unverified_kept", s.unverified_kept},
+            {"unverified_locks", s.unverified_locks},
+            {"unverified_cap", s.unverified_cap},
+            {"released_chainlock", s.released_chainlock},
+            {"released_expiry", s.released_expiry},
+            {"released_cap", s.released_cap},
+            {"released_relay_bound", s.released_relay_bound},
+            {"contested", s.contested},
+            {"revoked", s.revoked}};
+}
+
 } // namespace dash::coin

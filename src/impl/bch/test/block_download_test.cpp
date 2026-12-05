@@ -284,6 +284,25 @@ int main()
         assert(w.queued() == 0);
     }
 
+    // ---- only a requested hash is acted on --------------------------------
+    //      A reject (notfound / bad body) for a hash never requested, or only
+    //      queued, leaves the queue, the in-flight set and the tallies alone.
+    {
+        BlockDownloadWindow w(1);
+        w.enqueue(hashes(0, 2));                        // [H0 H1]
+        w.next_requests();                              // H0 in flight, H1 queued
+        const auto before = w.queued_order();
+        assert(w.on_block_rejected(H(7)) == false);     // never requested
+        assert(w.on_block_rejected(H(1)) == false);     // queued, not requested
+        assert(w.queued_order() == before);
+        assert(w.in_flight() == 1 && w.reject_count() == 0 && w.rejects_tracked() == 0);
+        assert(w.on_block_rejected(H(0)) == true);      // requested: acted on
+        assert(w.rejects_tracked() == 1);
+        w.next_requests();
+        assert(w.on_block_received(H(0)));              // a valid body ends the tally
+        assert(w.rejects_tracked() == 0);
+    }
+
     std::cout << "bch block_download window: ALL PASS\n";
     return 0;
 }

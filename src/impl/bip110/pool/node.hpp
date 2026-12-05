@@ -39,37 +39,6 @@ struct ShareReplyData
     std::vector<chain::RawShare> m_raw_items;
 };
 
-// Subversion capability token: "this node keeps a live link on a duplicate
-// nonce". Appended to the version subversion at send time.
-inline constexpr const char* DUPKEEP_TOKEN = "dupkeep:1/";
-
-// The endpoint (IP of `conn`, `port`) typed by its address family, so an IPv6
-// peer is an IPv6 NetService.
-inline NetService listen_endpoint(const NetService& conn, uint16_t port)
-{
-    boost::system::error_code ec;
-    const auto ip = boost::asio::ip::make_address(conn.address(), ec);
-    if (ec) return NetService(conn.address(), port);
-    return NetService(ip, port);
-}
-
-// Same IP (v4-mapped collapsed, any spelling) and same port; a name that does
-// not parse as an IP compares as text.
-inline bool same_endpoint(const NetService& a, const NetService& b)
-{
-    if (a.port() != b.port()) return false;
-    boost::system::error_code ea, eb;
-    auto ia = boost::asio::ip::make_address(a.address(), ea);
-    auto ib = boost::asio::ip::make_address(b.address(), eb);
-    if (ea || eb) return a.address() == b.address();
-    auto norm = [](boost::asio::ip::address x) {
-        if (x.is_v6() && x.to_v6().is_v4_mapped())
-            return boost::asio::ip::address(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, x.to_v6()));
-        return x;
-    };
-    return norm(ia) == norm(ib);
-}
-
 class NodeImpl : public ::pool::SharechainNode<bip110::pool::Config, bip110::pool::ShareChain, bip110::pool::Peer>
 {
 
@@ -285,6 +254,8 @@ public:
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -326,6 +297,10 @@ public:
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -818,22 +793,9 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
-    // True when a handshaken peer listens on `addr` (Peer::m_listen_addr): we
-    // are already linked to that node, in either direction.
-    bool linked_to_listen_addr(const NetService& addr) const;
-    // True when a connection we hold was dialed as `addr` (Peer::m_dialed): a
-    // HOST:PORT name is held under the endpoint it resolved to, so
-    // m_connections alone does not show it.
-    bool linked_by_dial_target(const NetService& addr) const;
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
     // Called for each dial try_connect_peers makes (a KAT counts them).
     virtual void on_dial_attempt(const NetService& /*addr*/) {}
-    // true: advertise DUPKEEP_TOKEN and keep a live link on a duplicate nonce.
-    // false: the accept-newest policy of earlier versions, no token (a switch
-    // for mixed-version tests and a kill switch).
-    bool m_dupkeep_enabled = true;
-    // A duplicate-nonce old link is stale once quiet this long: the same
-    // silence after which the peer timeout reaps it (DUP_STALE_AFTER).
-    std::chrono::seconds dup_stale_after() const { return std::chrono::seconds(PEER_TIMEOUT_TIME); }
     uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
     // Addresses we dialed that led back to this node (as configured and as
     // resolved): never dialed again.
@@ -976,7 +938,6 @@ public:
             return;
         auto peer = NodeImpl::m_connections[service];
         peer->m_timeout->restart();
-        peer->m_last_recv = std::chrono::steady_clock::now();
 
         if (peer->type() == ::pool::PeerConnectionType::unknown)
         {

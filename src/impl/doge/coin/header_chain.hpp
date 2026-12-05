@@ -452,22 +452,41 @@ public:
         return m_headers.count(prev_hash) > 0;
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
-    /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
-    /// Reference: dogecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
+    /// Dogecoin Core refuses a header dated more than 7200 s after its
+    /// adjusted time, the local clock plus the peers' median offset
+    /// ("time-too-new").
+    /// Reference: dogecoin/src/validation.cpp ContextualCheckBlockHeader,
+    /// block.GetBlockTime() > nAdjustedTime + 2 * 60 * 60.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// Whether a tip timed `tip_time` is synced at `wall_clock`, the local
+    /// clock: the tip-age part of Dogecoin Core's IsInitialBlockDownload. The
+    /// tip is synced unless its timestamp is more than DEFAULT_MAX_TIP_AGE
+    /// (86400 s) before `wall_clock`; the age is signed, so a tip exactly
+    /// 86400 s behind is synced. A tip dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after `wall_clock` is not synced (Core refuses such a header
+    /// against its adjusted time); a tip up to 7200 s ahead is.
+    /// Reference: dogecoin/src/validation.cpp IsInitialBlockDownload,
+    /// dogecoin/src/validation.h DEFAULT_MAX_TIP_AGE = 24 * 60 * 60.
+    static bool synced_at(int64_t wall_clock, uint32_t tip_time) {
+        return int64_t{tip_time} <= wall_clock + MAX_FUTURE_BLOCK_TIME
+            && wall_clock - int64_t{tip_time} <= int64_t{core::coin::DEFAULT_MAX_TIP_AGE};
+    }
+
+    /// Whether the chain is synced: synced_at(wall clock, tip timestamp).
     bool is_synced() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_tip.IsNull()) return false;
         auto it = m_headers.find(m_tip);
         if (it == m_headers.end()) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - it->second.header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t wall_clock = static_cast<int64_t>(std::time(nullptr));
+        const uint32_t tip_time = it->second.header.m_timestamp;
+        const bool synced = synced_at(wall_clock, tip_time);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
             LOG_INFO << "[EMB-DOGE] Sync state changed: synced=" << synced
-                     << " tip_age=" << age << "s height=" << m_tip_height;
+                     << " tip_age=" << (wall_clock - int64_t{tip_time}) << "s height=" << m_tip_height;
             s_last_synced = synced;
         }
         return synced;

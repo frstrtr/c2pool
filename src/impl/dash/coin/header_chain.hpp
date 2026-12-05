@@ -601,6 +601,10 @@ public:
         PendingTipChange last_ptc;
         // X11 is fast (~0.1ms per header) so large batches are fine
         static constexpr size_t BATCH_SIZE = 500;
+        // The lock is released between slices. The slice merge below assumes
+        // one writer (the io-thread header feed, live_feed.hpp): an add_header
+        // from another thread between two slices would fire its own callback
+        // from a tip this batch then reports past.
         for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -609,8 +613,21 @@ public:
                     if (add_header_internal(headers[i]))
                         ++accepted;
                 }
-                if (m_pending_tip_change.fired)
-                    last_ptc = m_pending_tip_change;
+                if (m_pending_tip_change.fired) {
+                    // Merge this slice's change into the batch's: first old
+                    // tip kept, newest tip taken, was_reorg recomputed against
+                    // the first old tip on the current height index.
+                    if (!last_ptc.fired) {
+                        last_ptc = m_pending_tip_change;
+                    } else {
+                        last_ptc.step_reorg_seen = last_ptc.step_reorg_seen
+                            || m_pending_tip_change.step_reorg_seen;
+                        last_ptc.new_tip = m_pending_tip_change.new_tip;
+                        last_ptc.new_height = m_pending_tip_change.new_height;
+                        last_ptc.was_reorg = tip_change_is_reorg_locked(
+                            last_ptc.old_tip, last_ptc.old_height);
+                    }
+                }
                 m_pending_tip_change.fired = false;
             }
             if (offset + BATCH_SIZE < headers.size())
@@ -672,6 +689,13 @@ public:
                 }
             }
         }
+        if (last_ptc.fired && last_ptc.step_reorg_seen && !last_ptc.was_reorg)
+            LOG_INFO << "[EMB-DASH] header batch passed through tips that left the"
+                        " final chain; final tip "
+                     << last_ptc.new_tip.GetHex().substr(0, 16) << "@"
+                     << last_ptc.new_height << " still extends the previous tip "
+                     << last_ptc.old_tip.GetHex().substr(0, 16) << "@"
+                     << last_ptc.old_height << ", reported as no reorg";
         if (last_ptc.fired && m_on_tip_changed)
             m_on_tip_changed(last_ptc.old_tip, last_ptc.old_height, last_ptc.new_tip, last_ptc.new_height, last_ptc.was_reorg);
         // CP2 validate: received vs accepted. accepted==0 on a non-empty batch
@@ -963,8 +987,10 @@ private:
     ///
     /// INVARIANT the shortcut relies on: at heights between the anchor and the
     /// tip, m_height_index holds the best chain (rebuild_height_index on every
-    /// non-linear tip change). Anything that moves the tip without rebuilding
+    /// non-linear tip change), and it holds no entry above the tip (a rebuild
+    /// clears the map; a linear extension adds only the new tip's height). Anything that moves the tip without rebuilding
     /// the index (e.g. set_dynamic_checkpoint, not used by Dash) breaks it.
+    /// tip_change_is_reorg_locked relies on the same invariant.
     bool descends_from_anchor_locked(const IndexEntry& e) const
     {
         if (!m_params.fast_start_checkpoint.has_value()) return true;
@@ -1113,15 +1139,27 @@ private:
                              << "@" << new_height;
                 }
             }
+            // While a change is pending (not yet delivered to the consumers),
+            // later tip moves keep its FIRST old tip: the consumers still hold
+            // state up to that tip, so the reported transition is first old
+            // tip -> current tip. was_reorg is then exactly "the current tip
+            // does not descend from the first old tip". A flip and back inside
+            // one batch is not a reorg for them; a flip followed by a linear
+            // extension still is.
+            const bool step_reorg = !linear_extension && old_height > 0;
+            if (!m_pending_tip_change.fired) {
+                m_pending_tip_change.old_tip = old_tip;
+                m_pending_tip_change.old_height = old_height;
+                m_pending_tip_change.step_reorg_seen = step_reorg;
+            } else {
+                m_pending_tip_change.step_reorg_seen =
+                    m_pending_tip_change.step_reorg_seen || step_reorg;
+            }
             m_pending_tip_change.fired = true;
-            // A rebuilt height index with a pre-existing chain (old_height>0)
-            // means the new tip did not linearly extend the old one — a reorg
-            // the SML axis must react to.
-            m_pending_tip_change.was_reorg = !linear_extension && old_height > 0;
-            m_pending_tip_change.old_tip = old_tip;
-            m_pending_tip_change.old_height = old_height;
             m_pending_tip_change.new_tip = bhash;
             m_pending_tip_change.new_height = new_height;
+            m_pending_tip_change.was_reorg = tip_change_is_reorg_locked(
+                m_pending_tip_change.old_tip, m_pending_tip_change.old_height);
         }
 
         return true;
@@ -1234,6 +1272,17 @@ private:
         if (it == m_height_index.end()) return std::nullopt;
         auto hit = m_headers.find(it->second);
         return hit != m_headers.end() ? std::optional{hit->second} : std::nullopt;
+    }
+
+    // True when the current best chain does not run through (old_tip,
+    // old_height): the old tip is not an ancestor of the current tip. A
+    // current tip lower than old_height has no index entry there, which is
+    // "does not descend". old_height == 0 (no previous chain) is never a
+    // reorg. Caller holds m_mutex; the height index is current.
+    bool tip_change_is_reorg_locked(const uint256& old_tip, uint32_t old_height) const {
+        if (old_height == 0) return false;
+        auto it = m_height_index.find(old_height);
+        return it == m_height_index.end() || it->second != old_tip;
     }
 
     void rebuild_height_index(const uint256& new_tip) {
@@ -1374,11 +1423,14 @@ private:
 
     struct PendingTipChange {
         bool fired{false};
-        // was_reorg: the tip advanced onto a branch that does NOT directly
-        // extend the previous tip (the height index had to be rebuilt). The
-        // SML axis consumes this to wipe + cold-resync the incremental SML,
-        // whose applied diffs were relative to the now-orphaned branch.
+        // was_reorg: the new tip does not descend from old_tip, the tip the
+        // consumers last saw (the first old tip of a coalesced change). The
+        // SML axis wipes + cold-resyncs on it; the mined-commitment index and
+        // the live fold run their undo walk.
         bool was_reorg{false};
+        // Trace only: some tip move inside this pending change was a branch
+        // switch, even if the final tip extends the first old tip.
+        bool step_reorg_seen{false};
         uint256 old_tip, new_tip;
         uint32_t old_height{0}, new_height{0};
     };

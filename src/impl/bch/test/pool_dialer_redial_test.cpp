@@ -147,7 +147,7 @@ void ConnectFailedClearsPending()
     node.mark_pending(peer);
     node.mark_outbound(peer);
     node.connect_failed(peer);
-    CHECK(!node.pending(peer), "a failed dial must not stay pending (the next pass redials it)");
+    CHECK(!node.pending(peer), "a failed dial must not stay pending (it is dialed again once its backoff runs out)");
     CHECK(!node.outbound(peer), "no live connection, so it is no longer an outbound peer");
     CHECK(node.pin_seconds_until_redial(peer, clock_t_::now()) < 0, "not a pin");
 }
