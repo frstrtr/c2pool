@@ -49,6 +49,7 @@ struct ConnJobRequest {
     uint32_t block_bits = 0;                    // the job template's bits (the share's header bits)
     uint64_t block_value = 0;                   // the value the job's coinbase claims
     double local_hash_rate = 0.0;               // the login's local rate (attempts/s; 0 unknown)
+    std::optional<double> share_difficulty;     // the login's "/N" (none: no "/N")
     uint32_t now = 0;                           // wall clock (seconds)
     uint16_t donation = 0;                      // share donation (u16, --give-author)
     // The tagged DOGE merged-mining commitment ([0x2c][44 B], empty when merged
@@ -85,10 +86,26 @@ inline uint256 average_attempts_to_target(double avg_attempts)
     return out;
 }
 
-/// The share target a job asks for (python work.py get_work, no "/N"):
-/// 2**256-1, capped at ~1.67% of the pool's shares for this login's rate.
-inline uint256 job_desired_share_target(double local_hash_rate, uint32_t share_period)
+/// The share target a job asks for (python work.py get_work): with a login
+/// "/N", get_user_details' desired_share_target = difficulty_to_target(N) as
+/// it is (get_work's cap sits under `if desired_share_target is None`).
+/// Otherwise 2**256-1, capped at ~1.67% of the pool's shares for this
+/// login's rate. compute_share_target clips either into
+/// [pre_target3//30, pre_target3].
+/// An N python raises on (negative, nan, below ~1.5e-241) sets no target
+/// there either: the cap. A deliberate node-local difference: "/0" and
+/// "/inf" are refused too (the shared core login parser and
+/// chain::difficulty_to_target take only a finite N > 0), so they get the
+/// cap, where python takes difficulty_to_target(0) = 2**256-1 (the pool
+/// target after the clip) and inf -> 0 (pool/30). No consensus effect: a
+/// share carries its bits.
+inline uint256 job_desired_share_target(double local_hash_rate, uint32_t share_period,
+                                        const std::optional<double>& share_difficulty = std::nullopt)
 {
+    if (share_difficulty) {
+        if (const auto t = chain::difficulty_to_target(*share_difficulty))
+            return *t;
+    }
     uint256 desired;
     desired.SetHex(std::string(64, 'f'));
     if (local_hash_rate > 0.0) {
@@ -162,7 +179,8 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     // Before, the BLOCK target was asked for, which clips to pre_target3//30
     // whenever the block is more than 30x harder than the pool target: every
     // share 30x heavier than python's. Node-local: a share carries its bits.
-    const auto desired_target = job_desired_share_target(req.local_hash_rate, PoolConfig::share_period());
+    const auto desired_target =
+        job_desired_share_target(req.local_hash_rate, PoolConfig::share_period(), req.share_difficulty);
     const auto st = tracker.compute_share_target(prev_share_hash, timestamp, desired_target, mint_version);
     const uint32_t max_bits = st.max_bits;
     const uint32_t bits     = st.bits;
@@ -181,9 +199,11 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
             far_share_hash = tracker.chain.get_nth_parent_key(prev_share_hash, 99);
     }
 
-    // merged_payout_hash (V36) over the same block target.
+    // merged_payout_hash (V36) for the block target (the header's bits), as
+    // the verifier computes it (share_check.hpp: bits_to_target of the
+    // share's header bits).
     const uint256 merged_payout_hash =
-        tracker.compute_merged_payout_hash(prev_share_hash, desired_target);
+        tracker.compute_merged_payout_hash(prev_share_hash, chain::bits_to_target(req.block_bits));
 
     // Merged-mining addresses forwarded from the session.
     std::vector<MergedAddressEntry> merged_addresses;
