@@ -2,6 +2,7 @@
 #pragma once
 
 #include <c2pool/merged/aux_p2sh_split.hpp>
+#include <core/merged_chain_addr.hpp>
 #include <c2pool/merged/merged_donation.hpp>
 #include <cstdint>
 
@@ -2611,7 +2612,11 @@ public:
             // 2026-11-29) is the donation's, not spread over the others: it is
             // keyed by the merged donation script itself. A vote-36 share's
             // keeps p2pool's (skipped, pro rata).
-            if (c2pool::merged::is_p2sh_script(key)) {
+            if (c2pool::merged::is_merged_donation_output(key)) {
+                // The donation's own key (a donate pick): the merged
+                // donation, never split half to the owner.
+                key = c2pool::merged::merged_donation_script();
+            } else if (c2pool::merged::is_p2sh_script(key)) {
                 std::vector<unsigned char> tagged = c2pool::merged::p2sh_split_detail::tag();
                 tagged.insert(tagged.end(), key.begin(), key.end());
                 key = std::move(tagged);
@@ -2914,11 +2919,12 @@ public:
                     if (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14) return "P2WPKH-RAW";
                     if (s.size() == 34 && s[0] == 0x00 && s[1] == 0x20) return "P2WSH-RAW";
                     if (s.size() == 34 && s[0] == 0x51 && s[1] == 0x20) return "P2TR-RAW";
+                    if (c2pool::merged::p2sh_split_detail::is_tagged(s)) return "P2SH-V35";
                     return "OTHER";
                 };
                 for (const auto& aux : kAuxPayoutChains) {
                     // What the node's own aux coinbase pays (the payout weights).
-                    if (aux.chain_id != 98)
+                    if (aux.chain_id != core::merged_addr::kDogeChainId)
                         continue;   // DGB merges DOGE only
                     auto aux_result = get_merged_cumulative_weights(
                         prev_share_hash, chain_len, aux_unlimited, aux.chain_id,
