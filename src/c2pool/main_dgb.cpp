@@ -2171,16 +2171,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     // is node-local and consensus-safe. Absent --redistribute the fallback stays
     // unbound and the empty-credential path is byte-identical to prior builds.
     // --redistribute split (the default, #2347): a job with no payout script
-    // (an empty login, the job sent before the login) pays the node owner
-    // with share donation core::kSplitShareDonation (32768/65535: the owner
-    // and the donation half and half), decided when the job is built
-    // (DGBWorkSource::decide_job_payout), so the minted share carries the
-    // payout and donation its coinbase committed to. The owner is
-    // --node-owner-address, an own-network DGB P2PKH/P2SH address; its DOGE
+    // (an empty login, the job sent before the login; a P2WSH/P2TR login is
+    // refused at authorize, never redirected) pays the node owner with share donation core::kSplitShareDonation
+    // (32768/65535: the owner and the donation half and half), decided when
+    // the job is built (DGBWorkSource::decide_job_payout), so the minted
+    // share carries the payout and donation its coinbase committed to. The
+    // owner is --node-owner-address, an own-network DGB P2PKH/P2SH/P2WPKH
+    // address (c2pool-dgb has no other payout-address option); its DOGE
     // half follows its DGB key (a P2SH owner: the explicit owner DOGE
-    // address, else the donation; aux_doge_payout_provider.hpp). None usable:
-    // the owner half cannot be paid; no policy is bound (an empty login is
-    // refused at authorize, as before), said once here.
+    // address, else the donation; aux_doge_payout_provider.hpp). None
+    // usable: the node falls back to the spec's other terms, else pplns, as
+    // LTC and DASH do, said once here.
+    std::string redistributor_spec = dgb::binds_redistributor(redistribute_spec) ? redistribute_spec : std::string();
     if (dgb::spec_names_split(redistribute_spec)) {
         std::vector<unsigned char> owner_script;
         const bool own = !node_owner_address.empty()
@@ -2197,25 +2199,26 @@ int run_node(const core::CoinParams& params, bool testnet,
                       << node_owner_address << "\" and the donation half and half (share donation "
                       << core::kSplitShareDonation << "/65535 instead of --give-author's)" << std::endl;
         } else {
+            redistributor_spec = dgb::spec_without_split(redistribute_spec);
             std::cout << "[DGB] WARNING: --redistribute split: "
                       << (node_owner_address.empty() ? std::string("no --node-owner-address")
                                                      : "--node-owner-address \"" + node_owner_address
                                                            + "\" is not an own-network DGB P2PKH/P2SH/P2WPKH address")
-                      << " -- the owner half cannot be paid; no redistribute policy on this node"
-                         " (an empty login is refused at authorize)" << std::endl;
+                      << " -- the owner half cannot be paid; falling back to \"" << redistributor_spec << "\""
+                      << std::endl;
         }
     }
-    if (dgb::binds_redistributor(redistribute_spec)) {
+    if (!redistributor_spec.empty()) {
         auto redistributor = std::make_shared<dgb::Redistributor>();
-        redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistribute_spec));
-        // "donate" identity: P2SH hash160 == COMBINED_DONATION_SCRIPT[2..22]
-        // (V36 1-of-2 forrestv+maintainer combined donation, byte-identical to
-        // the gentx donation output).
+        redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistributor_spec));
+        // "donate" identity, and the payout of no pick: the donation
+        // python p2pool-dgb pays for the share version at the tip
+        // (dgb::donation_pick_for: V35 the forrestv P2PK DONATION_SCRIPT via
+        // its key's P2PKH address, V36 COMBINED_DONATION_SCRIPT), set by
+        // redistribute_payout_script at each pick.
         {
-            const auto& ds = dgb::PoolConfig::COMBINED_DONATION_SCRIPT;
-            uint160 donation_hash;
-            std::memcpy(donation_hash.data(), ds.data() + 2, 20);
-            redistributor->set_donation_identity(donation_hash, /*P2SH=*/2);
+            const dgb::RedistributeResult d = dgb::donation_pick_for(dgb::DGB_BASE_VERSION);
+            redistributor->set_donation_identity(d.pubkey_hash, d.pubkey_type);
         }
         // "fee" identity: the node operator's payout address -> hash160 + type,
         // classified against DGB's OWN network acceptance (issue #1312: a DGB
@@ -2231,13 +2234,23 @@ int run_node(const core::CoinParams& params, bool testnet,
                       << node_owner_address << "\" -> hash160" << std::endl;
         } else if (!node_owner_address.empty()) {
             std::cout << "[DGB] WARNING: --node-owner-address \"" << node_owner_address
-                      << "\" is not an own-network DGB P2PKH/P2SH address; fee arm "
+                      << "\" is not an own-network DGB P2PKH/P2SH/P2WPKH address; fee arm "
                          "stays null (empty script, no burn)" << std::endl;
         }
-        // The pick walks the PPLNS window (Redistributor::refresh_pplns_cache):
-        // under the tracker read guard, from the submit path (it was an
-        // unguarded read). Busy: no fallback payout this time (the empty
-        // payout's fail-safe: nothing is burned).
+        if (!redistributor->pays_besides_donation())
+            std::cout << "[DGB] WARNING: --redistribute \"" << redistributor_spec
+                      << "\" pays only the donation: its fee terms need a usable --node-owner-address"
+                      << std::endl;
+        else if (!redistributor->has_operator_identity() && redistributor->picks_the_window())
+            std::cout << "[DGB] redistribute \"" << redistributor_spec
+                      << "\" with no node owner: its pplns/boost picks pay the donation until the PPLNS window "
+                         "has shares" << std::endl;
+        // The pick walks the PPLNS window (Redistributor::refresh_pplns_cache)
+        // under the tracker read guard, when a job with no payout is built
+        // (decide_job_payout), on the stratum server's io_context thread (the
+        // Redistributor is not thread-safe). No pick, or a type no share
+        // carries: the donation, as LTC (redistribute_payout_script). Busy:
+        // no payout this time (the job is held; nothing is burned).
         work_source->set_fallback_payout_fn(
             [redistributor, &p2p_node, ws = work_source.get()]()
                 -> std::vector<unsigned char> {
@@ -2246,30 +2259,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                 auto guard = p2p_node.read_tracker();
                 if (!guard)
                     return {};
-                const dgb::RedistributeResult r = redistributor->pick(*guard, best);
-                if (r.pubkey_hash.IsNull())
-                    return {};   // unconfigured identity -> fail-safe (no burn)
-                // Build the scriptPubKey from the RAW 20-byte hash (storage
-                // order). NB: do NOT route through uint160::GetHex() -- it
-                // emits reversed (big-endian) hex, which would stamp a byte-
-                // reversed hash. .data() gives the script-order bytes verbatim.
-                unsigned char hb[20];
-                std::memcpy(hb, r.pubkey_hash.data(), 20);
-                std::vector<unsigned char> script;
-                if (r.pubkey_type == 2) {            // P2SH: a9 14 <hash160> 87
-                    script = {0xa9, 0x14};
-                    script.insert(script.end(), hb, hb + 20);
-                    script.push_back(0x87);
-                } else {                             // P2PKH: 76 a9 14 <hash160> 88 ac
-                    script = {0x76, 0xa9, 0x14};
-                    script.insert(script.end(), hb, hb + 20);
-                    script.push_back(0x88);
-                    script.push_back(0xac);
-                }
-                return script;
+                return dgb::redistribute_payout_script(*redistributor, *guard, best);
             });
-        std::cout << "[DGB] redistribute policy ENABLED: \"" << redistribute_spec
-                  << "\" (node-local payout for unnamed miners; consensus-safe)"
+        std::cout << "[DGB] redistribute policy ENABLED: \"" << redistributor_spec
+                  << "\" (node-local payout for unnamed miners, chosen when the job is built; consensus-safe)"
                   << std::endl;
     }
 
