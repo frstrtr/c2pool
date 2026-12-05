@@ -32,9 +32,9 @@
 //       configured as a name (localhost:port).
 //   (n1) a bootstrap given as a NAME (localhost:port), linked: over 5 dial
 //       cycles it is dialed once, the same live connection throughout; (n3)
-//       when that link drops, the name is redialed exactly once. (n2) a name
-//       that leads to an endpoint already linked by its IP: dialed once, the
-//       IP connection kept.
+//       when that link drops, the name is redialed once or twice, then not
+//       again while linked. (n2) a name that leads to an endpoint already
+//       linked by its IP: dialed once, the IP connection kept.
 //
 // direction: publish derives incoming = (m_outbound_addrs.find(addr) == end),
 // so a peer whose addr is in m_outbound_addrs is OUTBOUND (incoming=false) and
@@ -604,14 +604,22 @@ int main()
         expect_true("[n1] the same live connection throughout (one link)",
                     !first.empty() && held_after == first.begin()->second && nlinks1 == 1);
 
-        // (n3) The link drops (B closes it): A redials the name exactly once.
+        // (n3) The link drops (B closes it): A redials the name. When A dials
+        //      B's IP in the same cycle and that dial wins, the name's dial
+        //      lands on a link with no handshake yet and is dialed once more
+        //      (pool/peer_link_rule.hpp landed_on_live_link). Then no further
+        //      dial of the name while linked.
         on_io(nioc, [&] { B->drop_all(); return 0; });
         std::this_thread::sleep_for(std::chrono::milliseconds(5200));
         const int d3 = on_io(nioc, [&] { return A->dials_to(name); });
         const auto relinked = on_io(nioc, [&] { return A->links().size(); });
-        std::printf("  [info] (n3) dials of the name after the drop: %d; links: %zu\n", d3 - d1, relinked);
-        expect_true("[n3] after the link drops the name is redialed exactly once", d3 - d1 == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));   // 3 more dial cycles
+        const int d4 = on_io(nioc, [&] { return A->dials_to(name); });
+        std::printf("  [info] (n3) dials of the name after the drop: %d, in the 3 cycles after: %d; links: %zu\n",
+                    d3 - d1, d4 - d3, relinked);
+        expect_true("[n3] after the link drops the name is redialed, once or twice", d3 - d1 >= 1 && d3 - d1 <= 2);
         expect_true("[n3] and the link is back", relinked == 1);
+        expect_true("[n3] then the name is not dialed while linked", d4 == d3);
         on_io(nioc, [&] { A->shutdown(); B->shutdown(); return 0; });
         nioc.stop();
         io.join();
