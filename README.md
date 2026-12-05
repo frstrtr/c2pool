@@ -781,9 +781,10 @@ for per-worker hashrate, accepted shares, and connection time.
 ### Stratum difficulty (`+N`, `d=N`, `mining.suggest_difficulty`)
 
 Every connection has its own pseudoshare difficulty (vardiff). It starts at
-the vardiff floor and moves toward one pseudoshare every target time (3 s;
-10 s on `c2pool-dash`). A miner can set it in three ways. They use two
-different units:
+the vardiff floor (0.0005 by default); on `c2pool-dash` it starts at 1
+instead (`--stratum-start-difficulty`), and its floor stays 0.0005. It moves
+toward one pseudoshare every target time (3 s; 10 s on `c2pool-dash`). A
+miner can set it in three ways. They use two different units:
 
 - **Internal units**: the node's difficulty, as python p2pool reads
   `ADDRESS+N`. Logins carried over from p2pool keep their meaning.
@@ -1551,6 +1552,7 @@ dashd-attached default OFF)
 | `--stratum-http[=true\|false\|auto]` | false | Also answer the read-only JSON API on the Stratum port (python p2pool parity); auto = on when `--web-host` is `::`, is `0.0.0.0` with an IPv4 Stratum bind, or is the same non-loopback address as the Stratum bind. |
 | `--stratum-http-budget N` | 16 | HTTP requests in progress on the Stratum port at once, at most N and at most max_stratum_connections - 1; others are answered 503 (0 = every HTTP request on the Stratum port is answered 503). |
 | `--stratum-http-per-ip N` | 6 | HTTP requests in progress on the Stratum port at once from one address, one /64 for IPv6: at most N; others are answered 503 (0 = no limit below `--stratum-http-budget`). |
+| `--stratum-start-difficulty N` | 1 | First `mining.set_difficulty` of a session whose miner names no difficulty (no password `d=N`, no `+N`, no `mining.suggest_difficulty`); firmware that reads it as an integer reads a smaller value as 0 and never submits. 1 or more is rounded down to a power of two; 0 = the vardiff floor (0.0005). Vardiff moves it after shares, below it too. A very slow miner without a hint waits for its first share at this difficulty: the password `d=N` sets a lower start (so does the login suffix `+N`, which also fixes the difficulty). Settings key `stratum.start_difficulty`. |
 | `--stratum-tls [HOST:]PORT` | off | Second Stratum listener speaking TLS (`stratum+ssl://`); PORT alone binds the `--stratum` host; same sessions and limits as the Stratum port (see [Ports](#ports)). Needs the two flags below. |
 | `--stratum-tls-cert FILE` | — | PEM certificate chain (leaf first); re-read with the key when either file changes and on SIGHUP. |
 | `--stratum-tls-key FILE` | — | PEM private key (no passphrase). |
