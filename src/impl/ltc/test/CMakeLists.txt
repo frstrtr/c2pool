@@ -73,6 +73,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify-failed/late-reply share is freed, an adopted one is not. Same
     # folding rule: into the existing allowlisted target.
     #
+    # remembered_txs_cap_test.cpp: the per-peer remembered-tx cap
+    # (25,000,000 bytes, p2pool-merged-v36 p2p.py:40) through the real
+    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary; and
+    # the send side: remember_cap_prefix under 2,500,000 bytes, the sender's
+    # charge against the receiver's, and send_shares sending only that prefix.
+    #
     # per_peer_ingest_test.cpp: #1600 per-peer ingest-budget fairness — one peer
     # cannot exceed its per-peer slice while others still admit, releases
     # decrement the per-peer counters, and the global ceiling is never exceeded.
@@ -643,6 +649,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         pool_rate_head_select_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
