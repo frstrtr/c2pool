@@ -137,6 +137,20 @@ struct BlockHeaderType : SmallBlockHeaderType
 
 };
 
+/// Header flag bit UseTimeOffset (Knots primitives/block.h:19-20).
+static constexpr uint8_t HEADER_FLAG_USE_TIME_OFFSET = 4;
+
+/// The block time (Knots primitives/block.h:124, :58-61): for a v2 header
+/// whose flags set UseTimeOffset, the time on the wire plus m_time_offset,
+/// modulo 2^32; otherwise the time on the wire. m_timestamp is the time on
+/// the wire, the one the header hash commits (Knots primitives/block.cpp:48).
+inline uint32_t block_time(const BlockHeaderType& h)
+{
+    if (h.is_v2() && (h.m_flags & HEADER_FLAG_USE_TIME_OFFSET))
+        return static_cast<uint32_t>(h.m_timestamp + h.m_time_offset);
+    return h.m_timestamp;
+}
+
 struct BlockType : BlockHeaderType
 {
 	std::vector<MutableTransaction> m_txs;

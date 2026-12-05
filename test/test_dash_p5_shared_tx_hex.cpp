@@ -627,11 +627,16 @@ const std::vector<std::string> kGoldenApiProducer = {
     "8c536d15efd59e1fb8300405411d4b4242149a162268bba8fe879ecee9cc234b",
     "6800ab83c9f7612fc0a24110e7c0155abcd5f2ac7ebd9015382fcd191282dbcf",
 };
+// Re-pinned when DASH sessions began to start at StratumConfig::start_difficulty
+// 1: each session's first mining.set_difficulty (with the subscribe reply) is
+// 1.0 where it was 0.0005, and every other line is the pre-P5 bytes. With
+// start 0 the pre-P5 digests (d85bb450..., 88b4d831..., 36f06334...,
+// f770eb8d...) still match.
 const std::vector<std::string> kGoldenWire = {
-    "d85bb4502bde818fb53ec4bd295f0bce53f527d35edca4af29643234b60de49f",
-    "88b4d8314346b3865f23428cf869d516cd19d490672f0c972a71f83507f8a62f",
-    "36f06334b40b009562cfa8c942a7bb00cdd608711eb2b43cf7e47183859f5bb0",
-    "f770eb8d157a5bfbfc60c4f14575fa1a911e928ad2689d59c5c3d857c34836ad",
+    "7fca3b35ce99182305f5b5df791dff5db158c3f99f64bf9455d17ef6e35ab9c7",
+    "fdb6ceacec0d936f639315ded96d18b74b623dfd12adb0c3d3b094ec17ff54d5",
+    "ec98a70d31db03146253aedec1d8923ee08cd4228dd58141522c25e978c1f3ee",
+    "bd00ceb16dee93af7bff277958c1a68400d5b3ae7223cb70df585b1b8bea1f78",
 };
 
 }  // namespace

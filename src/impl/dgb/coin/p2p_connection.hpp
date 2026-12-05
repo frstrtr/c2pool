@@ -84,6 +84,15 @@ public:
         else
             return NetService{};
     }
+
+    /// The socket's own address member (core::Socket::get_addr returns it
+    /// by reference, and hands the same reference with every message it
+    /// reads): this connection's identity, distinct from any other
+    /// connection's even to the same IP:port. Null without a socket.
+    const NetService* socket_addr() const
+    {
+        return m_socket ? &m_socket->get_addr() : nullptr;
+    }
 };
 
 } // namespace p2p
