@@ -366,7 +366,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
                    gbt_poller_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp coin_dial_in_flight_test.cpp
-                   found_block_rules_test.cpp)
+                   found_block_rules_test.cpp hash_link_state_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
