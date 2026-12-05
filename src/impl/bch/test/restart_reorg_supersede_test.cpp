@@ -42,6 +42,7 @@
 #include <core/uint256.hpp>
 #include <impl/bch/share.hpp>
 #include <impl/bch/share_tracker.hpp>
+#include <impl/bch/clean_drop_tails.hpp>
 
 namespace {
 
@@ -307,6 +308,88 @@ void PrioritizeIsNoOpWhenInactive() {
     }
 }
 
+// Drop tails (clean_tracker Step 3) with chain_length 5: threshold 2*5+10 = 20.
+constexpr int32_t kDropCL = 5;
+
+bch::SupersedeHint hint_naming(const uint256& segment, const uint256& head) {
+    bch::SupersedeHint h;
+    h.active = true;
+    h.target_segment_last = segment;
+    h.target_head = head;
+    h.budget = kBudget;
+    return h;
+}
+
+// A 30-share segment whose missing parent is the hint's segment id keeps every
+// share while the hint is active; with the hint off it trims to height 19.
+void DropTailsKeepsTheChallengerSegment() {
+    const uint256 seg = hx("d7a110");
+    {
+        bch::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 21);
+        CHECK(t.chain.get_tails().count(seg) == 1);
+        const auto r = bch::drop_tails(t, hint_naming(seg, tip), kDropCL);
+        CHECK(r.total_dropped == 0);
+        CHECK(r.exempted > 0);
+        CHECK(t.chain.size() == 30);
+        CHECK(t.chain.get_height(tip) == 30);
+    }
+    {
+        bch::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 21);
+        const auto r = bch::drop_tails(t, bch::SupersedeHint{}, kDropCL);
+        CHECK(r.total_dropped == 11);
+        CHECK(r.exempted == 0);
+        CHECK(t.chain.size() == 19);
+        CHECK(t.chain.get_height(tip) == 19);
+    }
+}
+
+// Two segments past the threshold, the hint naming one: that one keeps every
+// share; the other trims exactly as with no hint.
+void DropTailsTrimsTheSiblingAsWithoutHint() {
+    const uint256 seg_a = hx("d7a1a0");
+    const uint256 seg_b = hx("d7a1b0");
+    bch::ShareTracker t;
+    const uint256 tip_a = build_run(t, 30, seg_a, 22);
+    const uint256 tip_b = build_run(t, 26, seg_b, 23);
+    const auto r = bch::drop_tails(t, hint_naming(seg_a, tip_a), kDropCL);
+    CHECK(t.chain.get_height(tip_a) == 30);
+    CHECK(t.chain.get_height(tip_b) == 19);
+    CHECK(r.total_dropped == 7);
+    CHECK(r.exempted > 0);
+
+    bch::ShareTracker u;
+    build_run(u, 26, seg_b, 23);
+    const auto r0 = bch::drop_tails(u, bch::SupersedeHint{}, kDropCL);
+    CHECK(r0.total_dropped == r.total_dropped);
+    CHECK(u.chain.size() == 19);
+}
+
+// A hint that is not active, and an active hint naming a key with no tail,
+// leave drop-tails exactly as with no hint.
+void DropTailsIgnoresAnInactiveOrUnmatchedHint() {
+    const uint256 seg = hx("d7a110");
+    {
+        bch::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 24);
+        bch::SupersedeHint off = hint_naming(seg, tip);
+        off.active = false;
+        const auto r = bch::drop_tails(t, off, kDropCL);
+        CHECK(r.total_dropped == 11);
+        CHECK(r.exempted == 0);
+        CHECK(t.chain.get_height(tip) == 19);
+    }
+    {
+        bch::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 24);
+        const auto r = bch::drop_tails(t, hint_naming(hx("ffff01"), tip), kDropCL);
+        CHECK(r.total_dropped == 11);
+        CHECK(r.exempted == 0);
+        CHECK(t.chain.get_height(tip) == 19);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -319,6 +402,9 @@ int main() {
     BackfillTargetIsTwiceChainLengthPlusTen();
     ChallengerNotStarvedByShorterHigherWorkHead();
     PrioritizeIsNoOpWhenInactive();
+    DropTailsKeepsTheChallengerSegment();
+    DropTailsTrimsTheSiblingAsWithoutHint();
+    DropTailsIgnoresAnInactiveOrUnmatchedHint();
     if (g_failures == 0) {
         std::cout << "bch_restart_reorg_supersede_test: ALL CHECKS PASSED\n";
         return 0;
