@@ -220,8 +220,9 @@ public:
     // sized by that login's local hash rate (set_local_rate_fn).
     // `share_donation`: decide_job_payout's for the job (a split job), the
     // donation its ref_hash commits to; none: the node's own (--give-author).
-    // `desired_share_difficulty` (the login's "/N") is not used yet: the
-    // share target stays the per-login cap.
+    // `desired_share_difficulty` (the login's "/N"): the job asks for
+    // difficulty_to_target(N) in place of the per-login cap, as python's
+    // get_work does, clipped into the chain's band.
     core::stratum::CoinbaseResult        build_connection_coinbase_for(
         const core::stratum::PayoutKey& login_key,
         const uint256& prev_share_hash,
@@ -360,7 +361,8 @@ public:
     /// bits, so the PPLNS walk's block target, p2pool generate_transaction's
     /// block_target) and the value its coinbase may claim.
     /// `local_hash_rate`: the login's local hash rate (attempts/s; 0 unknown),
-    /// which sizes the job's share target.
+    /// which sizes the job's share target; `share_difficulty`: the login's
+    /// "/N", which replaces that cap (none: no "/N").
     struct JobBlock {
         uint32_t height = 0;
         uint32_t bits   = 0;
@@ -378,6 +380,7 @@ public:
                         : std::span<const dgb::coin::JobTx>{};
         }
         double   local_hash_rate = 0.0;
+        std::optional<double> share_difficulty;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
         std::optional<uint16_t> share_donation;
@@ -683,7 +686,8 @@ private:
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-        double local_hash_rate, const std::optional<uint16_t>& share_donation) const;
+        double local_hash_rate, const std::optional<uint16_t>& share_donation,
+        const std::optional<double>& share_difficulty = std::nullopt) const;
 
     // Embedded DGB-as-DOGE-parent merged-mining manager (set_merged_mining_manager).
     // Non-owning; null unless a --merged DOGE spec armed the aux backend in
