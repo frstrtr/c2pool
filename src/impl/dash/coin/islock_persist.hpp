@@ -408,11 +408,17 @@ struct IslockRestorePlan {
     size_t over_budget{0};        // left: past the outpoint budget
 };
 
-/// The outpoints a saved lock claims when it is held: an exclusion-only one
-/// its claims, a verified one its inputs.
+/// The outpoints a saved lock claims when it is held, read back and verified
+/// again with "signing quorum not held": an exclusion-only one its claims, a
+/// verified one its inputs.
+inline const std::vector<std::pair<uint256, uint32_t>>& islock_record_claims(const IslockRecord& l)
+{
+    return l.exclusion_only ? l.claims : l.inputs;
+}
+/// How many of them (the read-back budget counts these).
 inline size_t islock_record_outpoints(const IslockRecord& l)
 {
-    return l.exclusion_only ? l.claims.size() : l.inputs.size();
+    return islock_record_claims(l).size();
 }
 
 /// Of `locks` (in file order: verified ones by adoption, then exclusion-only

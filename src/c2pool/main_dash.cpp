@@ -8894,9 +8894,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // ones a ChainLock on the active chain ended leave, the rest (within
         // an outpoint budget) are held exclusion-only at once and verified
         // again in time-boxed slices once the lock checker is ready, or after
-        // 600 s in any case (islock_verify_timer). A file that is damaged,
-        // larger than its bound or older than its bound is ignored as a
-        // whole, with one line. Under --embedded-ingest-isdlock only.
+        // 600 s on the steady clock in any case (islock_verify_timer). A file
+        // that is damaged, larger than its bound or older than its bound is
+        // ignored as a whole, with one line. Under --embedded-ingest-isdlock
+        // only.
         if (embedded_ingest_isdlock) {
             const std::string islock_path =
                 (core::filesystem::config_path() / net_subdir / "dash_islocks.dat").string();
@@ -8935,7 +8936,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     if (m->restored_islocks_pending() == 0) return;
                     const bool ready = cp != nullptr && islock_checker_ready(*st, *hc, *cp, net);
                     m->verify_restored_islocks(ISLOCK_RESTORE_SLICE_LOCKS, ready,
-                                               static_cast<int64_t>(std::time(nullptr)),
+                                               std::chrono::steady_clock::now(),
                                                std::chrono::milliseconds(ISLOCK_RESTORE_SLICE_MS));
                 });
             // The writer runs on this (io) thread: a snapshot within the

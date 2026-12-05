@@ -1314,7 +1314,8 @@ public:
     /// other half. The writer saves the same selection.
     static constexpr size_t kRestoreOutpointBudget = Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS / 2;
     /// How long the read-back waits for the lock checker before it verifies
-    /// in any case (the same bound as the coin-P2P lock drain's).
+    /// in any case (the same bound as the coin-P2P lock drain's), on the
+    /// steady clock: a step of the wall clock neither cuts nor stretches it.
     static constexpr int64_t kRestoreReadyWaitSecs = 600;
 
     /// What restore_islocks and verify_restored_islocks did.
@@ -1333,6 +1334,7 @@ public:
         size_t refused{0};            // refused by the verifier: its outpoints released
         size_t gone{0};               // not verified: its hold left while it waited (a ChainLock,
                                       // the expiry, the sub-cap), or a live copy took its place
+                                      // (a hold with another mark time or adoption order)
         bool   no_verifier{false};    // nothing read back: no verifier installed
         bool   chainlock_seeded{false};   // the saved ChainLock became the last verified one
         std::optional<uint32_t> chainlock_height;   // the saved ChainLock, on the active chain
@@ -1351,12 +1353,16 @@ public:
     ///     never later than `now`), with its positions: the G4 guard keeps
     ///     another spend of its outpoints out of templates, and it has no
     ///     verified effect yet;
-    ///   * then it waits for verify_restored_islocks. No tx is ever asked for.
+    ///   * then it waits for verify_restored_islocks, which starts its
+    ///     kRestoreReadyWaitSecs at `started` (steady clock). No tx is ever
+    ///     asked for.
     /// The lock file is not written again until that verification has run or
     /// a verified ChainLock came (islock_file_writable; cleared before the
     /// first lock is held). The feed-liveness tick is left as it was. No
     /// verifier: nothing is read back.
-    IslockRestore restore_islocks(const IslockFile& f, int64_t now = std::time(nullptr)) {
+    IslockRestore restore_islocks(const IslockFile& f, int64_t now = std::time(nullptr),
+                                  std::chrono::steady_clock::time_point started =
+                                      std::chrono::steady_clock::now()) {
         IslockRestore r;
         r.read = f.locks.size();
         if (!m_islock_verify) {
@@ -1378,25 +1384,27 @@ public:
             r.chainlock_seeded = true;
         }
         if (!plan.keep.empty()) m_islock_file_writable = false;
-        m_restore_started_at = now;
+        m_restore_started_at = started;
         Mempool& mp = m_state.mempool();
         const time_t feed = mp.islock_feed_seen_at();
         for (auto& l : plan.keep) {
-            const auto& claims = l.exclusion_only ? l.claims : l.inputs;
+            const auto& claims = islock_record_claims(l);
             const int64_t mark = l.exclusion_only ? l.marked_at : now;
             on_islock(l.txid, claims);
             const auto k = mp.keep_unverifiable_islock(l.txid, claims, mark);
             r.released += k.released;
+            std::optional<Mempool::UnverifiableHold> hold;
             if (k.kept) {
                 mp.restore_lock_positions(l.txid, l.mined, l.conflict);
                 mp.remember_islock_proof(l.txid, {l.inputs, l.cycle_hash, l.sig});
+                hold = mp.unverifiable_islock_hold(l.txid);
             }
-            m_restore_queue.push_back(RestoreItem{std::move(l), mark});
+            m_restore_queue.push_back(RestoreItem{std::move(l), mark, hold});
         }
         mp.set_islock_feed_seen_at(feed);
         r.released += mp.expire_unverifiable_islocks(now);
         for (const auto& it : m_restore_queue) {
-            if (mp.unverifiable_islock_kept(it.lock.txid)) ++r.held;
+            if (holds_restored(mp, it)) ++r.held;
             else ++r.not_held;
         }
         m_islock_restore = r;
@@ -1408,23 +1416,27 @@ public:
     /// the live path (the on_new_isdlock decision, without its per-lock log
     /// lines and without any ask for the tx: the lock records it never asks;
     /// with the N2 sink), once `checker_ready` (islock_verify.hpp
-    /// islock_checker_ready) or once kRestoreReadyWaitSecs have passed since
-    /// restore_islocks at `now`:
+    /// islock_checker_ready) or once kRestoreReadyWaitSecs have passed from
+    /// restore_islocks' `started` to `now` (both on the steady clock):
     ///   * a lock whose exclusion-only hold left while it waited (a ChainLock
     ///     pruned it, the expiry or the sub-cap released it, or a live copy
-    ///     took its place) is passed over;
+    ///     took its place) is passed over: the hold must be the one
+    ///     restore_islocks made, with the same mark time and adoption order;
     ///   * Verified: into the verified store, with each saved position the
     ///     header chain still holds;
-    ///   * signing quorum not held: stays exclusion-only;
+    ///   * signing quorum not held: stays exclusion-only, claiming the
+    ///     outpoints the read-back budget counted (islock_record_claims);
     ///   * refused: the outpoints the refused copy names leave its hold (the
     ///     others its copies claimed stay until the hold's mark expires).
     /// Runs on the io thread in slices after start. Returns the locks still
     /// queued; once none is left the lock file may be written again. The
     /// feed-liveness tick is left as it was.
-    size_t verify_restored_islocks(size_t max_n, bool checker_ready, int64_t now,
+    size_t verify_restored_islocks(size_t max_n, bool checker_ready,
+                                   std::chrono::steady_clock::time_point now,
                                    std::chrono::milliseconds budget = std::chrono::milliseconds(100)) {
         if (m_restore_queue.empty() || !m_islock_verify) return m_restore_queue.size();
-        if (!checker_ready && now - m_restore_started_at < kRestoreReadyWaitSecs)
+        if (!checker_ready
+            && now - m_restore_started_at < std::chrono::seconds(kRestoreReadyWaitSecs))
             return m_restore_queue.size();
         Mempool& mp = m_state.mempool();
         const time_t feed = mp.islock_feed_seen_at();
@@ -1434,11 +1446,11 @@ public:
             RestoreItem it = std::move(m_restore_queue.front());
             m_restore_queue.pop_front();
             const IslockRecord& l = it.lock;
-            if (!mp.unverifiable_islock_kept(l.txid)) {
+            if (!holds_restored(mp, it)) {
                 ++m_islock_restore.gone;
                 continue;
             }
-            const RestoreMode mode{it.mark};
+            const RestoreMode mode{it.mark, islock_record_claims(l)};
             switch (adopt_isdlock(l.inputs, l.txid, l.cycle_hash, l.sig, {}, /*ask_for_tx=*/false,
                                   &mode)) {
             case IsdlockAdoption::Verified:
@@ -1495,13 +1507,23 @@ private:
     /// How adopt_isdlock ended.
     enum class IsdlockAdoption : uint8_t { NoVerifier, Verified, Kept, Refused };
     /// A lock read back by verify_restored_islocks: no line per lock; an
-    /// exclusion-only lock is marked at `marked_at`.
-    struct RestoreMode { int64_t marked_at{0}; };
-    /// A read-back lock waiting for verify_restored_islocks.
-    struct RestoreItem {
-        IslockRecord lock;
-        int64_t      mark{0};
+    /// exclusion-only lock is marked at `marked_at` and claims `claims`.
+    struct RestoreMode {
+        int64_t                                          marked_at{0};
+        const std::vector<std::pair<uint256, uint32_t>>& claims;
     };
+    /// A read-back lock waiting for verify_restored_islocks, with the hold
+    /// restore_islocks made for it (nullopt: none was made).
+    struct RestoreItem {
+        IslockRecord                            lock;
+        int64_t                                 mark{0};
+        std::optional<Mempool::UnverifiableHold> hold;
+    };
+    /// The hold restore_islocks made for `it` is still there: the same mark
+    /// time and adoption order (a hold that left and came back is another).
+    static bool holds_restored(const Mempool& mp, const RestoreItem& it) {
+        return it.hold && mp.unverifiable_islock_hold(it.lock.txid) == it.hold;
+    }
 
     /// The on_new_isdlock decision (see there). `restore`: a read-back lock.
     IsdlockAdoption adopt_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
@@ -1513,7 +1535,7 @@ private:
         const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
         if (verdict == IslockVerifyResult::QuorumNotHeld) {
             const auto k = restore
-                ? m_state.mempool().keep_unverifiable_islock(txid, inputs, restore->marked_at)
+                ? m_state.mempool().keep_unverifiable_islock(txid, restore->claims, restore->marked_at)
                 : m_state.mempool().keep_unverifiable_islock(txid, inputs);
             if (k.kept) m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
             if (restore) return k.kept ? IsdlockAdoption::Kept : IsdlockAdoption::Refused;
@@ -1593,7 +1615,7 @@ private:
 
     std::deque<RestoreItem> m_restore_queue;   // read-back locks to verify again
     IslockRestore           m_islock_restore;
-    int64_t                 m_restore_started_at{0};
+    std::chrono::steady_clock::time_point m_restore_started_at{};
     bool                    m_islock_file_writable{true};
 
 public:

@@ -3155,3 +3155,17 @@ TEST(DashCoinP2PLockDrain, median_peer_height_ignores_one_outlying_peer)
     EXPECT_EQ(rig.client.median_peer_start_height(), 1001u);
     EXPECT_EQ(rig.client.best_peer_height(), 999'999u) << "the highest announced";
 }
+
+// A peer announcing start height 0 is left out of the median: in a pool of
+// two it would otherwise be the lower middle one and hold the lock checker
+// shut until the read-back's wait ran out.
+TEST(DashCoinP2PLockDrain, median_peer_height_leaves_out_a_peer_announcing_zero)
+{
+    DrainRig rig;
+    rig.handshake_as(1, kFullBloom, 0);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 0u) << "only a peer announcing 0: none";
+    rig.handshake_as(2, kFullBloom, 1000);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "two peers, one announcing 0";
+    rig.handshake_as(3, kFullBloom, 1002);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "the lower middle of 1000 and 1002";
+}

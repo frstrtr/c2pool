@@ -3336,6 +3336,7 @@ using dash::coin::IslockRecord;
 using dash::coin::IslockFileSaver;
 using dash::coin::ChainPos;
 using RestoreStats = CoinStateMaintainer::IslockRestore;
+using Steady = std::chrono::steady_clock;
 
 IslockRecord lock_record(const uint256& txid, std::vector<std::pair<uint256, uint32_t>> in)
 {
@@ -3415,7 +3416,7 @@ struct VerdictRig : LifetimeRig {
     /// Verify every read-back lock again (the checker ready).
     void verify_all()
     {
-        while (m.verify_restored_islocks(1000, true, std::time(nullptr), std::chrono::hours(1)) > 0) {}
+        while (m.verify_restored_islocks(1000, true, Steady::now(), std::chrono::hours(1)) > 0) {}
     }
 };
 
@@ -3678,7 +3679,7 @@ TEST(DashIslockPersist, LoadVerifiesEveryLockAgain)
     EXPECT_EQ(r.m.restored_islocks_pending(), 8u);
     for (const Row& row : rows)
         EXPECT_FALSE(mp.verified_islock_held(row.txid)) << row.what << ": not verified before the slices";
-    EXPECT_EQ(r.m.verify_restored_islocks(100, true, now, std::chrono::hours(1)), 0u);
+    EXPECT_EQ(r.m.verify_restored_islocks(100, true, Steady::now(), std::chrono::hours(1)), 0u);
     EXPECT_EQ(r.verify_calls, 7) << "every lock still held is verified again";
     const RestoreStats& done = r.m.islock_restore_stats();
     EXPECT_EQ(done.verified, 2u);
@@ -3770,7 +3771,8 @@ TEST(DashIslockPersist, RestoreIsBoundedAndVerifiesInSlices)
         f.locks.push_back(lock_record(dash_txid(make_spend(raw256(0x80), i, 1, 8000 + i)),
                                       {{raw256(0x80), i}}));
     f.locks.push_back(kept_record(raw256(0x81), {{raw256(0x82), 0u}}, now - 60));
-    const RestoreStats res = r.m.restore_islocks(f, now);
+    const Steady::time_point t0 = Steady::now();
+    const RestoreStats res = r.m.restore_islocks(f, now, t0);
     EXPECT_EQ(res.over_budget, 6u) << "the five oldest verified ones and the exclusion-only one";
     EXPECT_EQ(res.held, max);
     EXPECT_EQ(r.m.restored_islocks_pending(), max);
@@ -3779,10 +3781,11 @@ TEST(DashIslockPersist, RestoreIsBoundedAndVerifiesInSlices)
     EXPECT_TRUE(mp.islock_owner({raw256(0x80), 5u}).has_value());
     EXPECT_FALSE(mp.islock_owner({raw256(0x82), 0u}).has_value());
 
-    EXPECT_EQ(r.m.verify_restored_islocks(500, /*checker_ready=*/false, now + 1), max);
+    EXPECT_EQ(r.m.verify_restored_islocks(500, /*checker_ready=*/false, t0 + std::chrono::seconds(1)), max);
     EXPECT_EQ(r.verify_calls, 0) << "nothing before the checker is ready";
     EXPECT_FALSE(r.m.islock_file_writable());
-    EXPECT_EQ(r.m.verify_restored_islocks(500, true, now + 2, std::chrono::hours(1)), max - 500);
+    EXPECT_EQ(r.m.verify_restored_islocks(500, true, t0 + std::chrono::seconds(2), std::chrono::hours(1)),
+              max - 500);
     EXPECT_EQ(r.verify_calls, 500);
     EXPECT_FALSE(r.m.islock_file_writable());
     r.verify_all();
@@ -3829,14 +3832,122 @@ TEST(DashIslockPersist, RestoreVerifiesAfterTheReadyWait)
     VerdictRig r(71);
     IslockFile f;
     f.locks = {lock_record(raw256(0xe1), {{r.cbid, 0u}})};
-    r.m.restore_islocks(f, now);
-    const int64_t wait = CoinStateMaintainer::kRestoreReadyWaitSecs;
-    EXPECT_EQ(r.m.verify_restored_islocks(10, /*checker_ready=*/false, now + wait - 1), 1u);
+    const Steady::time_point t0 = Steady::now();
+    r.m.restore_islocks(f, now, t0);
+    const auto wait = std::chrono::seconds(CoinStateMaintainer::kRestoreReadyWaitSecs);
+    EXPECT_EQ(r.m.verify_restored_islocks(10, /*checker_ready=*/false, t0 + wait - std::chrono::seconds(1)),
+              1u);
     EXPECT_EQ(r.verify_calls, 0);
-    EXPECT_EQ(r.m.verify_restored_islocks(10, false, now + wait), 0u) << "after the wait it runs";
+    EXPECT_EQ(r.m.verify_restored_islocks(10, false, t0 + wait), 0u) << "after the wait it runs";
     EXPECT_EQ(r.verify_calls, 1);
     EXPECT_TRUE(r.st.mempool().verified_islock_held(raw256(0xe1)));
     EXPECT_TRUE(r.m.islock_file_writable());
+}
+
+// The ready wait runs on the steady clock: the read-back started when the wall
+// clock read `now`; a later step of the wall clock (here a day back) neither
+// holds it past kRestoreReadyWaitSecs of steady time nor ends it sooner.
+TEST(DashIslockPersist, ReadyWaitIgnoresAWallClockStep)
+{
+    const int64_t now = 1'800'000'000;
+    VerdictRig r(76);
+    IslockFile f;
+    f.locks = {lock_record(raw256(0xf1), {{r.cbid, 0u}})};
+    const Steady::time_point t0 = Steady::time_point{} + std::chrono::hours(1);
+    r.m.restore_islocks(f, now, t0);
+    const int64_t stepped = now - 86'400;   // the wall clock after the step
+    ASSERT_LT(stepped, now);
+    const auto wait = std::chrono::seconds(CoinStateMaintainer::kRestoreReadyWaitSecs);
+    EXPECT_EQ(r.m.verify_restored_islocks(10, /*checker_ready=*/false, t0 + wait - std::chrono::seconds(1)),
+              1u);
+    EXPECT_EQ(r.verify_calls, 0);
+    EXPECT_EQ(r.m.verify_restored_islocks(10, false, t0 + wait), 0u)
+        << "600 s of steady time after the start, whatever the wall clock reads";
+    EXPECT_EQ(r.verify_calls, 1);
+    EXPECT_TRUE(r.st.mempool().verified_islock_held(raw256(0xf1)));
+}
+
+// A read-back lock verified again with "signing quorum not held" stays held
+// with the outpoints the read-back budget counted (its claims), not with the
+// others its saved isdlock names: the read-back stays within the budget.
+TEST(DashIslockPersist, AKeptReadBackLockStaysWithinTheBudget)
+{
+    const int64_t now = 1'800'000'000;
+    VerdictRig r(77);
+    Mempool& mp = r.st.mempool();
+    const size_t n = 5;
+    const size_t each = CoinStateMaintainer::kRestoreOutpointBudget / n;
+    ASSERT_EQ(n * each, CoinStateMaintainer::kRestoreOutpointBudget);
+    IslockFile f;
+    for (uint32_t k = 0; k < n; ++k) {
+        std::vector<std::pair<uint256, uint32_t>> claims, in;
+        for (uint32_t i = 0; i < each; ++i) claims.emplace_back(raw256(0xc0 + k), i);
+        IslockRecord rec = kept_record(raw256(0xd0 + k), claims, now - 60);
+        in = claims;   // the saved isdlock names each claim and as many more outpoints
+        for (uint32_t i = 0; i < each; ++i) in.emplace_back(raw256(0xc8 + k), i);
+        rec.inputs = in;
+        f.locks.push_back(rec);
+        r.verdicts[rec.txid] = IslockVerifyResult::QuorumNotHeld;
+    }
+    const RestoreStats res = r.m.restore_islocks(f, now);
+    EXPECT_EQ(res.held, n) << "the budget counts the claims";
+    EXPECT_EQ(mp.unverifiable_lock_outpoints(), CoinStateMaintainer::kRestoreOutpointBudget);
+    r.verify_all();
+    EXPECT_EQ(r.m.islock_restore_stats().kept, n);
+    EXPECT_EQ(mp.unverifiable_lock_outpoints(), CoinStateMaintainer::kRestoreOutpointBudget)
+        << "the same outpoints after the verdict";
+    for (uint32_t k = 0; k < n; ++k) {
+        EXPECT_TRUE(mp.unverifiable_islock_kept(raw256(0xd0 + k)));
+        EXPECT_EQ(mp.islock_owner({raw256(0xc0 + k), 0u}), std::optional<uint256>(raw256(0xd0 + k)));
+        EXPECT_FALSE(mp.islock_owner({raw256(0xc8 + k), 0u}).has_value()) << "not a claim: not held";
+    }
+}
+
+// A read-back lock is verified only against the hold restore_islocks made for
+// it. When that hold left and another one of the same txid took its place (a
+// live copy, here also with the signing quorum not held; or one marked in the
+// same second), the read-back lock is passed over: a later refusal of the
+// saved copy leaves the new hold's outpoints alone.
+TEST(DashIslockPersist, ARefusedReadBackLockLeavesALaterHoldOfItsTxid)
+{
+    const int64_t now = std::time(nullptr);   // a live copy is marked on the wall clock
+    VerdictRig r(78);
+    Mempool& mp = r.st.mempool();
+    const uint256 a = raw256(0xf2), b = raw256(0xf3);
+    const std::vector<std::pair<uint256, uint32_t>> a_in{{raw256(0xf4), 0u}, {raw256(0xf4), 1u}};
+    const std::vector<std::pair<uint256, uint32_t>> b_in{{raw256(0xf5), 0u}};
+    IslockFile f;
+    f.locks = {kept_record(a, a_in, now - 60), lock_record(b, b_in)};
+    r.m.restore_islocks(f, now);
+    ASSERT_TRUE(mp.unverifiable_islock_kept(a));
+    ASSERT_TRUE(mp.unverifiable_islock_kept(b));
+    const auto b_hold = mp.unverifiable_islock_hold(b);
+    ASSERT_TRUE(b_hold.has_value());
+    EXPECT_EQ(b_hold->marked_at, now);
+    // Both holds leave at their expiry while the read-back waits.
+    mp.expire_unverifiable_islocks(now + Mempool::UNVERIFIABLE_LOCK_KEEP_SECS + 1);
+    ASSERT_FALSE(mp.unverifiable_islock_kept(a));
+    ASSERT_FALSE(mp.unverifiable_islock_kept(b));
+    // b held again, marked in the same second as the read-back's hold.
+    r.m.on_islock(b, b_in);
+    ASSERT_TRUE(mp.keep_unverifiable_islock(b, b_in, now).kept);
+    ASSERT_EQ(mp.unverifiable_islock_hold(b)->marked_at, now);
+    ASSERT_NE(mp.unverifiable_islock_hold(b), b_hold) << "another adoption order";
+    // A live copy of a, signing quorum not held: a new hold.
+    r.lock_as(IslockVerifyResult::QuorumNotHeld, a, a_in);
+    ASSERT_TRUE(mp.unverifiable_islock_kept(a));
+    ASSERT_TRUE(mp.unverifiable_islock_kept(b));
+    const int calls = r.verify_calls;
+    r.verdicts[a] = IslockVerifyResult::BadSignature;
+    r.verdicts[b] = IslockVerifyResult::BadSignature;
+    r.verify_all();
+    EXPECT_EQ(r.verify_calls, calls) << "neither read-back lock is verified";
+    EXPECT_EQ(r.m.islock_restore_stats().gone, 2u);
+    EXPECT_EQ(r.m.islock_restore_stats().refused, 0u);
+    for (const auto& op : a_in) EXPECT_EQ(mp.islock_owner(op), std::optional<uint256>(a));
+    EXPECT_EQ(mp.islock_owner(b_in[0]), std::optional<uint256>(b));
+    EXPECT_TRUE(mp.unverifiable_islock_kept(a));
+    EXPECT_TRUE(mp.unverifiable_islock_kept(b));
 }
 
 // A slice stops once its time budget is spent (the first lock always runs).
@@ -3854,7 +3965,7 @@ TEST(DashIslockPersist, VerifySlicesAreTimeBoxed)
     IslockFile f;
     for (uint32_t i = 0; i < 10; ++i) f.locks.push_back(lock_record(raw256(0x10 + i), {{raw256(0xe5), i}}));
     r.m.restore_islocks(f, now);
-    const size_t left = r.m.verify_restored_islocks(100, true, now, std::chrono::milliseconds(50));
+    const size_t left = r.m.verify_restored_islocks(100, true, Steady::now(), std::chrono::milliseconds(50));
     EXPECT_GE(calls, 1);
     EXPECT_LE(calls, 4) << "a 50 ms slice of 20 ms checks";
     EXPECT_EQ(left, 10u - static_cast<size_t>(calls));

@@ -2517,6 +2517,24 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_relay_locks.exclusion_only(txid);
     }
+    /// An exclusion-only hold: when it was marked (seconds) and its adoption
+    /// order in the relay-lane store. A hold that left and came back differs
+    /// in one of them (the order always; the mark unless in the same second).
+    struct UnverifiableHold {
+        int64_t  marked_at{0};
+        uint64_t seq{0};
+        bool operator==(const UnverifiableHold&) const = default;
+    };
+    /// The exclusion-only hold of `txid`; nullopt when the relay-lane store
+    /// does not keep it exclusion-only.
+    std::optional<UnverifiableHold> unverifiable_islock_hold(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto at = m_relay_locks.exclusion_marked_at(txid);
+        const IslockStore::Lock* l = m_relay_locks.find(txid);
+        if (!at || l == nullptr) return std::nullopt;
+        return UnverifiableHold{*at, l->seq};
+    }
     /// Exclusion-only locks the expiry or the sub-cap released, in all.
     uint64_t unverifiable_locks_released() const
     {
