@@ -24,6 +24,7 @@
 // desired-version tally in the [9/10 .. 10/10] tail of the CHAIN_LENGTH window; a switch with
 // fewer than CHAIN_LENGTH ancestors is rejected ("without enough history").
 
+#include "auto_ratchet.hpp"  // dash::VoteOrigin (the ratchet's origin window)
 #include "share_chain.hpp"   // dash::ShareChain, dash::DashShare, dash::DashV36Share
 
 #include <core/target_utils.hpp>  // chain::target_to_average_attempts, bits_to_target
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <vector>
 
 namespace dash::version_negotiation
 {
@@ -71,15 +73,17 @@ get_desired_version_counts(ShareChain& chain, const uint256& start_hash, uint64_
     return res;
 }
 
-// WEIGHTED desired-version tally: each share contributes its expected hash
-// count (target_to_average_attempts of its target), matching ShareIndex::work.
-// This is the variant the v36 activation gate consumes — kept separate from the
-// plain count above.
-inline std::map<uint64_t, uint288>
-get_desired_version_weights(ShareChain& chain, const uint256& start_hash, uint64_t dist)
+// The window walk behind the WEIGHTED tally: the min(dist, height(start_hash))
+// shares ending at `start_hash` (inclusive, walking back via prev_hash), live
+// share types only. fn(share, work) runs once per share, in walk order. The
+// weighted tally and the auto-ratchet origin list both read through this walk,
+// so they cover the same shares.
+template <typename Fn>
+inline void
+for_each_weighted_window_share(ShareChain& chain, const uint256& start_hash,
+                               uint64_t dist, Fn&& fn)
 {
-    std::map<uint64_t, uint288> res;
-    if (!chain.contains(start_hash)) return res;
+    if (!chain.contains(start_hash)) return;
     const uint64_t n = std::min<uint64_t>(dist,
         static_cast<uint64_t>(chain.get_height(start_hash)));
     for (auto&& [h, data] : chain.get_chain(start_hash, n)) {
@@ -93,9 +97,35 @@ get_desired_version_weights(ShareChain& chain, const uint256& start_hash, uint64
         data.share.invoke([&](auto* obj) {
             using S = std::remove_pointer_t<decltype(obj)>;
             if constexpr (dash::is_live_share<S>)   // DashShare, DashV36Share
-                res[obj->m_desired_version] += w;
+                fn(*obj, w);
         });
     }
+}
+
+// WEIGHTED desired-version tally: each share contributes its expected hash
+// count (target_to_average_attempts of its target), matching ShareIndex::work.
+// This is the variant the v36 activation gate consumes — kept separate from the
+// plain count above.
+inline std::map<uint64_t, uint288>
+get_desired_version_weights(ShareChain& chain, const uint256& start_hash, uint64_t dist)
+{
+    std::map<uint64_t, uint288> res;
+    for_each_weighted_window_share(chain, start_hash, dist,
+        [&](const auto& share, const uint288& w) { res[share.m_desired_version] += w; });
+    return res;
+}
+
+// The auto-ratchet origin list (#920, auto_ratchet.hpp count_distinct_yes_origins):
+// each share's desired version and reception peer_addr, over exactly the shares
+// get_desired_version_weights tallies for the same (start_hash, dist).
+inline std::vector<VoteOrigin>
+get_desired_version_origins(ShareChain& chain, const uint256& start_hash, uint64_t dist)
+{
+    std::vector<VoteOrigin> res;
+    for_each_weighted_window_share(chain, start_hash, dist,
+        [&](const auto& share, const uint288&) {
+            res.push_back({static_cast<int64_t>(share.m_desired_version), share.peer_addr});
+        });
     return res;
 }
 

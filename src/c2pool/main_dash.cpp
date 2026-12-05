@@ -335,6 +335,13 @@ bool g_deferred_mint = dash::mint::kDeferredMintDefault;
 // runs that exercise the eviction tiers and the safety brake on real traffic.
 uint64_t g_frozen_job_cap_mb = 0;
 
+// --stratum-start-difficulty N (settings key stratum.start_difficulty): the
+// first difficulty of a session whose miner names none
+// (StratumConfig::start_difficulty). Unset: the DASH work source's 1. Same
+// file-scope posture as g_frozen_job_cap_mb: written while parsing argv,
+// read once at wiring.
+std::optional<double> g_stratum_start_difficulty;
+
 // --regtest: DASH rides the testnet identity for it (testnet = true), and this
 // remembers that it is regtest, for what differs: the work source's superblock
 // cycle (10, not testnet's 24), which the store brake's skip rule reads.
@@ -651,6 +658,7 @@ void print_banner(const char* argv0)
         << "           [--analytics-id ID]\n"
         << "           [--stratum-http[=true|false|auto]]\n"
         << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
+        << "           [--stratum-start-difficulty N]\n"
         << "           [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "           [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "           [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
@@ -864,6 +872,15 @@ void print_banner(const char* argv0)
         << "        stratum port at once from one address, one /64 for IPv6, at\n"
         << "        most N; others are answered 503 (default 6; 0 = no limit below\n"
         << "        --stratum-http-budget).\n"
+        << "        --stratum-start-difficulty N: the first mining.set_difficulty of a\n"
+        << "        session whose miner names no difficulty (no password d=N, no\n"
+        << "        login +N, no mining.suggest_difficulty). Default 1: firmware that\n"
+        << "        reads set_difficulty as an integer reads a smaller value as 0 and\n"
+        << "        never submits. 1 or more is rounded down to a power of two; 0\n"
+        << "        starts at the vardiff floor (0.0005). Vardiff then moves it after\n"
+        << "        shares, below it too. A very slow miner without a hint waits for\n"
+        << "        its first share at this difficulty: the password d=N (or the\n"
+        << "        login suffix +N, which also fixes it) sets a lower start.\n"
         << "        --stratum-tls [HOST:]PORT opens a second stratum listener that\n"
         << "        speaks TLS (stratum+ssl://), so miners can verify the pool's\n"
         << "        certificate; PORT alone binds the --stratum host. Same sessions,\n"
@@ -3662,6 +3679,30 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         std::shared_ptr<dash::coin::UtxoScanSource> source;
         ~UtxoScanDetach() { source->detach(); }
     } utxo_scan_detach{utxo_scan_source};
+    // /local_stats "islock": the InstantSend lock stores' counts, one read
+    // under the pool lock. The web thread reaches the pool through `src`,
+    // which the guard clears (under src->mu) before node_coin_state goes.
+    struct IslockStatsSource {
+        std::mutex mu;
+        dash::coin::Mempool* mempool{nullptr};
+    };
+    auto islock_stats_src = std::make_shared<IslockStatsSource>();
+    islock_stats_src->mempool = &node_coin_state.mempool();
+    struct IslockStatsDetach {
+        std::shared_ptr<IslockStatsSource> src;
+        ~IslockStatsDetach() { std::lock_guard<std::mutex> lk(src->mu); src->mempool = nullptr; }
+    } islock_stats_detach{islock_stats_src};
+    if (web_server) {
+        auto* mi = web_server->get_mining_interface();
+        mi->set_coin_metrics_fn([prev = mi->coin_metrics_fn(), src = islock_stats_src]() {
+            nlohmann::json out = prev ? prev() : nlohmann::json::object();
+            if (!out.is_object()) out = nlohmann::json::object();
+            std::lock_guard<std::mutex> lk(src->mu);
+            if (src->mempool)
+                out["islock"] = dash::coin::islock_stats_json(src->mempool->islock_stats());
+            return out;
+        });
+    }
     if (web_server) {
         web_server->get_mining_interface()->set_utxo_scan_fn(
             [source = utxo_scan_source](const std::string& query, const std::atomic<bool>& cancel) {
@@ -4662,6 +4703,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // --regtest rides the testnet flag; the work source still needs to know
     // (its superblock cycle is regtest's 10, read by the store brake).
     work_source->set_regtest(g_regtest);
+    if (g_stratum_start_difficulty) {
+        work_source->set_start_difficulty(*g_stratum_start_difficulty);
+        std::cout << "[run] stratum start difficulty " << *g_stratum_start_difficulty
+                  << " (--stratum-start-difficulty)\n";
+    }
     // Gate-lift (v0.2.4): allow the daemonless embedded arm on mainnet when the
     // operator opts in via --embedded-mainnet. The CbTx is proven byte-identical
     // to real dashd (both merkle roots reproduced from the mnlistdiff wire); the
@@ -8231,28 +8277,32 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // quorums come from the same qrinfo/mnlistdiff-sourced active set
         // (#1077 put rotated type-5 entries there); each quorumHash is a block
         // hash, so the header chain supplies base heights, and the isdlock's
-        // cycleHash resolves the cycle base the same way. Fail-closed at every
-        // step — unknown/over-tip cycleHash, unselectable quorum index,
-        // missing pubkey, BLS fail => drop, no ban, no state change.
+        // cycleHash resolves the cycle base the same way. Only a signature
+        // that verifies adopts a lock; the refusals are told apart
+        // (classify_islock): a failed Dash Core pre-signature check (unknown
+        // cycleHash, cycle not on a dkgInterval boundary, TriviallyValid) is
+        // Invalid, a failed signature against a quorum we hold is
+        // BadSignature (both revoked), and a lock that passes the checks with
+        // no quorum we hold selectable is QuorumNotHeld (its relay-lane
+        // outpoint exclusion is kept). No ban either way.
         maintainer->set_islock_verify_fn(
             [st = &node_coin_state, hc = header_chain.get(),
              net = (testnet ? dash::coin::LlmqNetwork::Testnet
                             : dash::coin::LlmqNetwork::Mainnet)](
                 const std::vector<std::pair<uint256, uint32_t>>& inputs,
                 const uint256& txid, const uint256& cycle_hash,
-                const std::array<uint8_t, 96>& sig) -> bool {
+                const std::array<uint8_t, 96>& sig) -> dash::coin::islock::IslockVerifyResult {
                 const auto* p = dash::coin::islock::islock_params(net);
-                if (p == nullptr) return false;
+                if (p == nullptr) return dash::coin::islock::IslockVerifyResult::Invalid;
 
-                // The cycle base must be a block WE hold, at or below our own
-                // header tip — a peer replaying junk cycle hashes gets a cheap
-                // refusal before any BLS work (mirrors the clsig over-tip
-                // guard; dashd's LookupBlockIndex(cycleHash) refusal is the
-                // same shape, net_instantsend.cpp:106-110).
-                auto cyc = hc->get_header(cycle_hash);
-                if (!cyc) return false;
+                // The cycle base must be a block our header chain holds
+                // (Dash Core LookupBlockIndex(cycleHash), net_instantsend.cpp:
+                // 74-87@v24.0.5); an unknown one is refused before any
+                // candidate is collected or any BLS work is done.
+                std::optional<uint32_t> cycle_height;
+                if (auto cyc = hc->get_header(cycle_hash)) cycle_height = cyc->height;
                 auto tip = hc->tip();
-                if (!tip || cyc->height > tip->height) return false;
+                const uint32_t tip_height = tip ? tip->height : 0;
 
                 // Collect the ROTATED type-5 quorums of a set, each with the
                 // height of its base block (rotated invariant: baseHeight ==
@@ -8279,21 +8329,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // cycle, and for a few blocks after a rotation the network
                 // still signs with the previous cycle, which Dash Core accepts
                 // (net_instantsend.cpp:136-145) but our active set has dropped.
-                const auto pass = dash::coin::islock::verify_islock_two_pass(
-                    *p, collect(st->qmgr().active_entries()),
-                    [&] { return collect(st->qmgr().retired_entries()); }, tip->height,
-                    cyc->height, inputs, txid,
+                const auto out = dash::coin::islock::classify_islock(
+                    *p, [&] { return collect(st->qmgr().active_entries()); },
+                    [&] { return collect(st->qmgr().retired_entries()); }, tip_height,
+                    cycle_height, inputs, txid,
                     [&sig](const auto& pubkey, const uint256& sign_hash) {
                         return dash::coin::vendor::verify_chainlock_sig(pubkey, sign_hash, sig);
                     });
-                if (pass == dash::coin::islock::IslockVerifyPass::Previous) {
+                if (out.pass == dash::coin::islock::IslockVerifyPass::Previous) {
                     static std::atomic<uint64_t> previous_cycle_passes{0};
                     const uint64_t n = ++previous_cycle_passes;
                     if (n == 1 || n % 100 == 0)
                         LOG_INFO << "[ISLOCK] verified against a RETAINED (recently"
                                     " rotated-out) quorum: " << n << " so far";
                 }
-                return pass != dash::coin::islock::IslockVerifyPass::None;
+                return out.result;
             });
 
         // Lock lifetime (Dash Core v24.0.5): verified locks stay until the
@@ -13738,6 +13788,16 @@ int main(int argc, char** argv)
                 return 2;
             }
         }
+        // --stratum-start-difficulty N: StratumConfig::start_difficulty.
+        else if (std::strcmp(argv[i], "--stratum-start-difficulty") == 0 && i + 1 < argc) {
+            double v = 0.0;
+            if (!core::stratum::parse_start_difficulty(argv[++i], v)) {
+                std::cout << "c2pool-dash: bad value: --stratum-start-difficulty " << argv[i]
+                          << " (expected a number of 0 or more)\n";
+                return 2;
+            }
+            g_stratum_start_difficulty = v;
+        }
         // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
         // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
         // every flag and setting is read (check_stratum_tls_settings).
@@ -13869,6 +13929,13 @@ int main(int argc, char** argv)
         if (rc.file_set("stratum.http_per_ip"))   // --stratum-http-per-ip
             core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
                                                    core::stratum_http_limits_setting().per_ip);
+        if (rc.file_set("stratum.start_difficulty")) {   // --stratum-start-difficulty
+            double v = 0.0;
+            if (core::stratum::parse_start_difficulty(rc.get_string("stratum.start_difficulty").value_or(""), v))
+                g_stratum_start_difficulty = v;
+            else
+                LOG_WARNING << "settings: stratum.start_difficulty is not a number of 0 or more: ignored";
+        }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);

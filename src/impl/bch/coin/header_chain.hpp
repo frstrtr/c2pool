@@ -536,6 +536,28 @@ public:
     /// BCHN MTP window (GetMedianTimePast).
     static constexpr int MEDIAN_TIME_SPAN = 11;
 
+    /// How many heights below the tip a found block's parent may be.
+    static constexpr uint32_t FOUND_BLOCK_PARENT_DEPTH = 6;
+
+    /// Why the network would refuse `header` as a block on its parent, or ""
+    /// when it would accept it: the parent is held here, at most
+    /// FOUND_BLOCK_PARENT_DEPTH below the tip; the header meets its bits, they
+    /// are the ASERT bits after the parent, and its time is after the parent's
+    /// median time past. The chain is not changed.
+    std::string found_block_refusal(const BlockHeaderType& header) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto prev = lookup_header_internal(header.m_previous_block);
+        if (!prev || prev->height + FOUND_BLOCK_PARENT_DEPTH < m_tip_height)
+            return "its parent is not one of the newest headers here";
+        if (!check_pow(block_hash(header), header.m_bits, m_params.pow_limit))
+            return "its hash does not meet its bits";
+        if (!validate_difficulty(header, prev->height + 1))
+            return "its bits are not the network's after its parent";
+        if (static_cast<int64_t>(header.m_timestamp) <= median_time_past_internal(*prev))
+            return "its time is not after its parent's median time past";
+        return {};
+    }
+
     /// Median time past of the block `hash` (see median_time_past_internal).
     int64_t median_time_past(const uint256& hash) const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -650,6 +672,14 @@ public:
         return has_header_internal(prev_hash);
     }
 
+    /// A tip is recent when it is at most DEFAULT_MAX_TIP_AGE (24 h) old at
+    /// `now`, signed, so a tip ahead of now is recent.
+    /// add_header refuses a header more than MAX_FUTURE_BLOCK_TIME (2 h) ahead of now.
+    static bool tip_is_recent(int64_t now, uint32_t tip_time) {
+        const int64_t age = now - static_cast<int64_t>(tip_time);
+        return age <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+    }
+
     /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
@@ -660,9 +690,9 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - tip_opt->header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t age = now - static_cast<int64_t>(tip_opt->header.m_timestamp);
+        const bool synced = tip_is_recent(now, tip_opt->header.m_timestamp);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {

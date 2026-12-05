@@ -34,9 +34,13 @@
 #include <impl/dash/version_activation_latch.hpp> // VOTING->ACTIVATED->CONFIRMED state machine
 #include <impl/dash/version_negotiation.hpp>    // 60% weighted successor gate
 
+#include <core/netaddress.hpp>     // NetService (share peer_addr)
+#include <core/target_utils.hpp>   // chain::target_to_average_attempts, bits_to_target
 #include <core/uint256.hpp>  // uint288
 
 #include <algorithm>
+#include <map>
+#include <vector>
 #include <gtest/gtest.h>
 
 namespace {
@@ -53,6 +57,10 @@ uint288 pow2(unsigned k) {
 
 constexpr uint32_t COLD   = 1700;  // DASH oracle dash.py:23 MINIMUM_PROTOCOL_VERSION
 constexpr uint32_t TARGET = 3600;  // v36-successor floor STAND-IN (set at S8 wire-up)
+
+// #920: the pre-#920 cases below pin the WEIGHT math, so they run with the distinct-
+// origin precondition satisfied (self + one peer). The origin cases are at the end.
+constexpr int MULTI = dash::MIN_DISTINCT_ORIGINS;
 
 }  // namespace
 
@@ -134,9 +142,9 @@ TEST(DashAutoRatchet, WeightedDivergesFromPlainCount) {
     const int32_t CL = 100;  // full window present (parent_height >= CL) for both arms
 
     const uint32_t weighted_decision =
-        dash::apply_min_protocol_ratchet_decision(CL, CL, weighted, 36, COLD, TARGET);
+        dash::apply_min_protocol_ratchet_decision(CL, CL, weighted, 36, COLD, TARGET, MULTI);
     const uint32_t flat_decision =
-        dash::apply_min_protocol_ratchet_decision(CL, CL, flat, 36, COLD, TARGET);
+        dash::apply_min_protocol_ratchet_decision(CL, CL, flat, 36, COLD, TARGET, MULTI);
 
     EXPECT_EQ(weighted_decision, TARGET);  // work-weighted -> ratchets
     EXPECT_EQ(flat_decision,     COLD);    // plain-count   -> does NOT ratchet
@@ -154,33 +162,33 @@ constexpr int32_t CL = 100;  // stand-in CHAIN_LENGTH for the window guard
 TEST(DashAutoRatchetWiring, ShortChainNeverLifts) {
     auto w = std::map<uint64_t, uint288>{{36, u(100)}};  // unanimous
     EXPECT_EQ(dash::ratchet_min_protocol_version(w, 36, COLD, TARGET), TARGET);  // pure fn would
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL - 1, CL, w, 36, COLD, TARGET), COLD);
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(0,      CL, w, 36, COLD, TARGET), COLD);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL - 1, CL, w, 36, COLD, TARGET, MULTI), COLD);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(0,      CL, w, 36, COLD, TARGET, MULTI), COLD);
 }
 
 // --- empty window + short chain -> no lift.
 TEST(DashAutoRatchetWiring, ShortChainEmptyWindowNoLift) {
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL - 1, CL, {}, 36, COLD, TARGET), COLD);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL - 1, CL, {}, 36, COLD, TARGET, MULTI), COLD);
 }
 
 // --- FULL WINDOW present (parent_height >= CHAIN_LENGTH) + unanimous -> lift.
 TEST(DashAutoRatchetWiring, FullWindowUnanimousLifts) {
     auto w = std::map<uint64_t, uint288>{{36, u(100)}};
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL,     CL, w, 36, COLD, TARGET), TARGET);
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL * 5, CL, w, 36, COLD, TARGET), TARGET);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL,     CL, w, 36, COLD, TARGET, MULTI), TARGET);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL * 5, CL, w, 36, COLD, TARGET, MULTI), TARGET);
 }
 
 // --- FULL WINDOW present but best < 95% -> stays cold (delegates to pure fn).
 TEST(DashAutoRatchetWiring, FullWindowBelow95StaysCold) {
     auto w = std::map<uint64_t, uint288>{{36, u(94)}, {35, u(6)}};  // sum=100, 94<95
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET), COLD);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, MULTI), COLD);
 }
 
 // --- already at/above target short-circuits regardless of window/height (latch).
 TEST(DashAutoRatchetWiring, AlreadyAtTargetShortCircuits) {
     auto w = std::map<uint64_t, uint288>{{36, u(100)}};
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, TARGET, TARGET), TARGET);
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(0,  CL, w, 36, TARGET, TARGET), TARGET);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, TARGET, TARGET, MULTI), TARGET);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(0,  CL, w, 36, TARGET, TARGET, MULTI), TARGET);
 }
 
 // ============================================================================
@@ -256,7 +264,7 @@ TEST(DashRatchetCrossing, IsolatedFloorAboveTargetLatchedRefuses3600) {
 
     const uint32_t seed = iso.ratchet_floor_protocol_version;
     auto all_v36 = std::map<uint64_t, uint288>{{36, u(100)}};
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v36, 36, seed, TARGET), seed);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v36, 36, seed, TARGET, MULTI), seed);
     EXPECT_EQ(dash::ratchet_min_protocol_version(all_v36, 36, seed, TARGET), seed);
 
     dash::MinProtocolGate gate;  // default operator knob = 1700 cannot lower it
@@ -276,10 +284,10 @@ TEST(DashRatchetCrossing, IsolatedFloorAboveTargetLatchedRefuses3600) {
 TEST(DashRatchetCrossing, GuardPreventsPreCrossingFalseLift) {
     auto all_v16 = std::map<uint64_t, uint288>{{16, u(100)}};  // unanimous pre-crossing
     // Raw decision keyed on the CURRENT vote (16): weights[16]=100% -> WOULD lift.
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v16, 16, COLD, TARGET),
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v16, 16, COLD, TARGET, MULTI),
               TARGET);  // <-- the danger the node's best_desired>=36 guard blocks
     // Keyed on the crossing vote (36): weights[36]=0 -> stays COLD (correct).
-    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v16, 36, COLD, TARGET),
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, all_v16, 36, COLD, TARGET, MULTI),
               COLD);
 }
 
@@ -292,7 +300,7 @@ TEST(DashRatchetCrossing, LatchDrivenByRatchetVerdict) {
     // Crossed window: v36 heavy (work 96), v16 light (work 4) -> 96 >= 100*95//100=95.
     auto crossed = std::map<uint64_t, uint288>{{36, u(96)}, {16, u(4)}};
     const bool crossed_active =
-        dash::apply_min_protocol_ratchet_decision(CL, CL, crossed, 36, COLD, TARGET) == TARGET;
+        dash::apply_min_protocol_ratchet_decision(CL, CL, crossed, 36, COLD, TARGET, MULTI) == TARGET;
     EXPECT_TRUE(crossed_active);  // the ratchet fires -> the latch's "active" input
 
     val::ActivationLatch latch;
@@ -339,4 +347,205 @@ TEST(DashRatchetCrossing, SuccessorGateIsWeightedNotFlatCount) {
     // By flat COUNT it would be 1/10 = 10% -> fail. Proves the weighting.
     auto weights = std::map<uint64_t, uint288>{{36, u(70)}, {16, u(9)}};
     EXPECT_TRUE(vn::successor_switch_allowed(weights, 36));
+}
+
+// ============================================================================
+// #920 DISTINCT-ORIGIN PRECONDITION. A 95% supermajority that traces to ONE origin
+// (self alone, or one relaying peer) must NOT lift the floor; a genuine multi-origin
+// crossing -- including the legitimate 2-operator pool -- still must.
+// ============================================================================
+
+namespace {
+const NetService SELF{};                         // locally minted (default, localhost:0)
+const NetService SELF_ZERO{"0.0.0.0", 0};        // the other local marker
+const NetService RESTORED{"database", 0};        // loaded from LevelDB (node.cpp)
+const NetService PEER_A{"10.0.0.1", 8999};
+const NetService PEER_A_NEW_PORT{"10.0.0.1", 51234};  // PEER_A after a reconnect
+const NetService PEER_B{"10.0.0.2", 8999};
+
+// n YES-votes (desired 36), all received from `from`.
+std::vector<dash::VoteOrigin> yes_window(int n, const NetService& from) {
+    return std::vector<dash::VoteOrigin>(n, dash::VoteOrigin{36, from});
+}
+}  // namespace
+
+TEST(DashRatchetDistinctOrigin, SelfMarkersCollapseToOneOrigin) {
+    EXPECT_TRUE(dash::is_self_origin(SELF));
+    EXPECT_TRUE(dash::is_self_origin(SELF_ZERO));
+    EXPECT_TRUE(dash::is_self_origin(RESTORED));
+    EXPECT_FALSE(dash::is_self_origin(PEER_A));
+    EXPECT_FALSE(dash::is_self_origin(PEER_A_NEW_PORT));
+    auto w = yes_window(5, SELF);
+    auto z = yes_window(5, SELF_ZERO);
+    auto r = yes_window(5, RESTORED);
+    w.insert(w.end(), z.begin(), z.end());
+    w.insert(w.end(), r.begin(), r.end());
+    EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 1);
+}
+
+TEST(DashRatchetDistinctOrigin, OnlyYesVotesCount) {
+    // PEER_A votes 16 (NO) and must not count as an origin of the v36 supermajority.
+    auto w = yes_window(9, SELF);
+    w.push_back({16, PEER_A});
+    EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 1);
+    w.push_back({36, PEER_A});
+    EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 2);
+    // A YES-vote is a vote for exactly the gate's version: the 95% gate tallies
+    // weights[36] alone, so a v37 vote is not part of a v36 supermajority.
+    w.push_back({37, PEER_B});
+    EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 2);
+}
+
+// RESTART: a node alone on its chain restarts. The older part of the window was
+// restored from LevelDB (peer_addr "database":0), the newer part minted since.
+// Both parts are this node: exactly ONE origin, and the floor does not lift.
+TEST(DashRatchetDistinctOrigin, RestoredSharesCountAsSelf) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto minted = yes_window(CL / 20, SELF);
+    window.insert(window.end(), minted.begin(), minted.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::ratchet_min_protocol_version(w, 36, COLD, TARGET), TARGET);  // weight alone would
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// COMPANION: the same restarted node with one real peer voting YES still lifts.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusOnePeerLift) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto other  = yes_window(CL / 20, PEER_A);
+    window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 2);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), TARGET);
+}
+
+// Origins are keyed by IP address: one peer seen on two ports is one origin.
+TEST(DashRatchetDistinctOrigin, SamePeerIpOnTwoPortsIsOneOrigin) {
+    auto window = yes_window(CL / 20, PEER_A);
+    auto again  = yes_window(CL / 20, PEER_A_NEW_PORT);
+    window.insert(window.end(), again.begin(), again.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// THE #920 BUG: a node alone on its sharechain, 100% desired_version=36, full window.
+// The weight gate alone lifts; the origin precondition must hold it COLD.
+TEST(DashRatchetDistinctOrigin, SelfAuthoredSupermajorityDoesNotLift) {
+    auto window = yes_window(CL / 10, SELF);
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::ratchet_min_protocol_version(w, 36, COLD, TARGET), TARGET);  // weight alone would
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// The relayed shape: every YES-vote arrives through ONE external peer.
+TEST(DashRatchetDistinctOrigin, SinglePeerRelayedSupermajorityDoesNotLift) {
+    auto window = yes_window(CL / 10, PEER_A);
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// COMPANION: the legitimate 2-operator crossing (self + the other node) still lifts.
+TEST(DashRatchetDistinctOrigin, TwoOperatorCrossingLifts) {
+    auto window = yes_window(5, SELF);
+    auto other  = yes_window(5, PEER_A);
+    window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 2);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), TARGET);
+}
+
+// COMPANION: two external origins with no local YES-vote also lifts.
+TEST(DashRatchetDistinctOrigin, TwoExternalOriginsLift) {
+    auto window = yes_window(5, PEER_A);
+    auto other  = yes_window(5, PEER_B);
+    window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 2);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), TARGET);
+}
+
+// The origin precondition never substitutes for weight: 2 origins below 95% stays cold.
+TEST(DashRatchetDistinctOrigin, OriginsDoNotOverrideWeightGate) {
+    auto w = std::map<uint64_t, uint288>{{36, u(94)}, {16, u(6)}};
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, MULTI), COLD);
+}
+
+// ============================================================================
+// The node's origin window IS its weight window. apply_min_protocol_ratchet reads
+// get_desired_version_weights and get_desired_version_origins at the same
+// (anchor, size); both walk version_negotiation.hpp for_each_weighted_window_share
+// (same min(size, height) clamp, same live-share filter). Pinned on a real
+// dash::ShareChain at a size below, at and above the anchor height.
+// ============================================================================
+
+namespace {
+uint256 chain_hash(uint8_t tag) {
+    std::vector<unsigned char> v(32, 0x00);
+    v[0] = tag; v[30] = 0x92; v[31] = 0x0a;
+    return uint256(v);
+}
+}  // namespace
+
+TEST(DashRatchetOriginWindow, OriginWindowIsTheWeightWindow) {
+    namespace vn = dash::version_negotiation;
+    constexpr uint32_t BITS = 0x1d00ffffu;
+    const uint288 per_share = chain::target_to_average_attempts(chain::bits_to_target(BITS));
+    const NetService from[] = {RESTORED, SELF, PEER_A, PEER_A_NEW_PORT, PEER_B, SELF_ZERO};
+
+    dash::ShareChain ch;
+    uint256 prev;
+    std::vector<dash::VoteOrigin> walk;  // expected walk order: tip back to genesis
+    constexpr uint8_t N = 12;
+    for (uint8_t i = 1; i <= N; ++i) {
+        auto* s = new dash::DashShare();
+        s->m_hash = chain_hash(i);
+        s->m_prev_hash = prev;
+        s->m_bits = s->m_max_bits = BITS;
+        s->m_desired_version = (i % 4 == 0) ? 16 : 36;
+        s->peer_addr = from[i % 6];
+        walk.insert(walk.begin(),
+                    dash::VoteOrigin{static_cast<int64_t>(s->m_desired_version), s->peer_addr});
+        ch.add(s);
+        prev = s->m_hash;
+    }
+    const uint256 tip = prev;
+    ASSERT_EQ(ch.get_height(tip), N);
+
+    for (uint64_t dist : {uint64_t(5), uint64_t(N), uint64_t(40)}) {
+        SCOPED_TRACE(dist);
+        const auto origins = vn::get_desired_version_origins(ch, tip, dist);
+        const auto weights = vn::get_desired_version_weights(ch, tip, dist);
+        const uint64_t n = std::min<uint64_t>(dist, N);
+        ASSERT_EQ(origins.size(), n);
+
+        // Share for share, in walk order: the vote and the reception peer_addr.
+        for (uint64_t k = 0; k < n; ++k) {
+            EXPECT_EQ(origins[k].desired_version, walk[k].desired_version);
+            EXPECT_TRUE(origins[k].peer_addr == walk[k].peer_addr);
+        }
+        // The weighted tally covers the same shares: same versions, and each
+        // version's weight is its origin-list count times the per-share work.
+        std::map<uint64_t, uint64_t> per_version;
+        for (const auto& o : origins) per_version[static_cast<uint64_t>(o.desired_version)] += 1;
+        ASSERT_EQ(weights.size(), per_version.size());
+        for (const auto& [v, c] : per_version) {
+            ASSERT_TRUE(weights.contains(v));
+            EXPECT_TRUE(weights.at(v) == per_share * static_cast<uint32_t>(c));
+        }
+    }
+
+    // The node's decision over the full window: self (RESTORED, SELF, SELF_ZERO)
+    // + 10.0.0.1 (two ports) + 10.0.0.2 = 3 distinct YES origins.
+    EXPECT_EQ(dash::count_distinct_yes_origins(
+                  vn::get_desired_version_origins(ch, tip, N), 36), 3);
 }

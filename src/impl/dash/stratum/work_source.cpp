@@ -52,7 +52,7 @@
 #include <impl/dash/coin/gbt_xcheck_dashd_only_collateral.hpp>  // GBT-xcheck modulo-dashd-only-collateral label
 #include <impl/dash/coin/serve_staleness.hpp> // serve-staleness sentinel (steady_now_ms + the incident catalogue)
 
-#include <core/address_utils.hpp>             // core::address_to_script (mint payout from username)
+#include <core/address_utils.hpp>             // core::CoinAddressAcceptance (the payout acceptance published in the ctor)
 #include <core/log.hpp>
 #include <core/target_utils.hpp>              // chain::target_to_difficulty
 
@@ -186,6 +186,14 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // Derived directly from a smoothed hashrate, so it cannot oscillate. DASH-only;
     // other coins keep the legacy ratio path (use_hashrate_vardiff=false).
     config_.use_hashrate_vardiff = true;
+    // A session whose miner names no difficulty starts at 1, not at the
+    // 0.0005 floor: firmware that reads mining.set_difficulty as an integer
+    // reads 0.0005 as 0, never submits a share, and vardiff, which moves only
+    // on shares, never raises it. 1 is on the hashrate vardiff's power-of-two
+    // grid, and the bounds stay [min_difficulty, max_difficulty], so a slow
+    // rig still goes below 1 after its shares. --stratum-start-difficulty
+    // overrides it (set_start_difficulty).
+    config_.start_difficulty = 1.0;
     // ── Zombie-session leak fix (production): OPT DASH IN to the live-session
     // hygiene knobs (default-off in StratumConfig so other coins are unchanged).
     // A NAT-dropped rig's TCP session is never FIN/RST'd, so socket_.is_open()
@@ -215,9 +223,25 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // 25 s -- comfortably under the 60 s watchdog -- so any node is a stable
     // backup regardless of slot/path/RPC-timeout settings.
     config_.keepalive_notify_sec     = kKeepaliveNotifySec;   // 25 s
+    // #961: a share carries the payout its job was built with, and the stratum
+    // session sets that payout from the login at mining.authorize and at each
+    // job build, classified against StratumConfig.payout_*. Publish DASH's own
+    // acceptance set here (mainnet 76/16, testnet 140/19, no bech32; regtest
+    // reuses the testnet bytes) so a foreign-coin login is refused at that door
+    // even when a caller never calls set_payout_acceptance. main_dash and the
+    // v37 main publish this same set; a set the caller passes in is kept, and
+    // set_payout_acceptance refuses an empty one, so the set is never empty.
+    if (config_.payout_p2pkh_versions.empty() && config_.payout_p2sh_versions.empty()
+        && config_.payout_bech32_hrps.empty()) {
+        const auto acc = dash::address_acceptance(is_testnet_, /*regtest=*/false);
+        config_.payout_p2pkh_versions = acc.p2pkh_versions;
+        config_.payout_p2sh_versions  = acc.p2sh_versions;
+        config_.payout_bech32_hrps    = acc.bech32_hrps;
+    }
     LOG_INFO << "[DASH-STRATUM] DASHWorkSource constructed"
              << " (min_diff=" << config_.min_difficulty
              << " max_diff=" << config_.max_difficulty
+             << " start_diff=" << config_.start_difficulty
              << " target_time=" << config_.target_time
              << "s vardiff=" << (config_.vardiff_enabled ? "on" : "off")
              << " dashd_fallback=" << (dashd_fallback_ ? "wired" : "UNSET")
@@ -232,6 +256,31 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
 }
 
 DASHWorkSource::~DASHWorkSource() = default;
+
+bool DASHWorkSource::set_payout_acceptance(std::vector<uint8_t> p2pkh_versions,
+                                           std::vector<uint8_t> p2sh_versions,
+                                           std::vector<std::string> bech32_hrps)
+{
+    // #961: the share's payout is the job's, and the job's payout is built at
+    // the session's door from this set. An empty set would switch that door
+    // to the chain-agnostic address_to_script (any coin's address built into
+    // a payout), so it is never applied: the current set, never empty, stays.
+    if (p2pkh_versions.empty() && p2sh_versions.empty() && bech32_hrps.empty()) {
+        std::ostringstream cur;
+        for (auto v : config_.payout_p2pkh_versions) cur << ' ' << static_cast<unsigned>(v);
+        cur << " /";
+        for (auto v : config_.payout_p2sh_versions) cur << ' ' << static_cast<unsigned>(v);
+        LOG_ERROR << "[DASH-STRATUM] set_payout_acceptance REFUSED an empty payout-address "
+                     "acceptance set: the stratum door would accept any coin's address "
+                     "(#961). Keeping the current set (p2pkh / p2sh versions:"
+                  << cur.str() << ")";
+        return false;
+    }
+    config_.payout_p2pkh_versions = std::move(p2pkh_versions);
+    config_.payout_p2sh_versions  = std::move(p2sh_versions);
+    config_.payout_bech32_hrps    = std::move(bech32_hrps);
+    return true;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fused get_work(): the single miner-facing entry point. Thin node-bound
@@ -2895,6 +2944,60 @@ nlohmann::json DASHWorkSource::mining_submit(
     // SINGLE-CALL CONTRACT: it MOVES `coinbase` / `branch_hashes` into the mint
     // inputs, so exactly one classify arm may invoke it, exactly once. The
     // won-block arm therefore calls it only after block_bytes is fully built.
+    //
+    // THE PAYOUT HANDED TO THE MINT IS THE JOB'S, NEVER THE SUBMIT'S LOGIN.
+    // The stratum session builds each job for the payout the connection has
+    // at notify time and freezes that payout with the job (JobSnapshot::
+    // has_payout / payout_script, as core MiningInterface::mining_submit
+    // reads it). The login at submit time can differ from it: a job notified
+    // on mining.subscribe was built before mining.authorize with an empty
+    // payout, and a re-authorize between notify and submit changes the
+    // login, not the job. So `in.payout_script` is the job's session payout
+    // and the login is never re-read here.
+    //
+    // What the coinbase and its ref commit to is the RESOLVED identity, which
+    // need not be that payout:
+    //   * producer job (non-zero ref): the run loop resolves the session
+    //     payout through the fee policy (resolve_mint_identity: a --fee roll
+    //     or --redistribute can make it the node owner, with its donation),
+    //     builds the gentx for that identity and freezes it with the ref
+    //     (FrozenMintJob::payout_script_override). The binding must key the
+    //     share on that frozen identity; `in.payout_script` is only its
+    //     fallback when none was frozen;
+    //   * non-producer job (zero ref): the coinbase pays the session payout
+    //     itself, and main_dash's binding mints nothing from it.
+    // main_dash's binding always has the frozen identity, so its credits are
+    // unchanged by this; a binding that keys on `in.payout_script` (the v37
+    // carrier) now gets the job's payout instead of the submit's login.
+    //
+    // #961 holds where the session payout is set: the session's
+    // mining.authorize door and its per-job build classify the login against
+    // DASH's own version bytes (StratumConfig.payout_*, which this work source
+    // publishes in its constructor and never lets go empty; main_dash
+    // publishes the same set) and refuse a foreign-coin address, so a job
+    // never carries one.
+    //
+    // Which solves reach the mint:
+    //   * a job with a session payout: always, with that payout;
+    //   * a job built with an EMPTY payout (pre-authorize, or an empty login):
+    //     only when its coinbase commits a producer ref (the identity the fee
+    //     policy resolved, frozen with it), and the mint is handed the empty
+    //     payout, so nothing but that frozen identity can key the share. A
+    //     zero ref commits no identity at all: share arm skipped;
+    //   * a job that records no payout decision (has_payout false: not built
+    //     by a stratum session): share arm skipped.
+    //   A skipped share is logged (rate-limited) and the miner's submit is
+    //   still accepted. The block arm is not gated: the block went out from
+    //   the job's frozen coinbase before this runs, and the block-winning
+    //   share still reaches the mint (#887/#889) with the job's payout, empty
+    //   or not.
+    uint256 job_ref;   // the coinb1 tail: the job's OP_RETURN ref commitment
+    if (coinb1_bytes.size() >= 32)
+        std::memcpy(job_ref.begin(),
+                    coinb1_bytes.data() + coinb1_bytes.size() - 32, 32);
+    static const std::vector<unsigned char> kNoPayout;
+    const std::vector<unsigned char>& job_payout =
+        job->has_payout ? job->payout_script : kNoPayout;
     auto mint_solved_share = [&](bool won_block) {
         const char* tag = won_block ? "[DASH-STRATUM-BLOCK-SHARE]"
                                     : "[DASH-STRATUM-SHARE]";
@@ -2904,6 +3007,22 @@ nlohmann::json DASHWorkSource::mining_submit(
             mint_fn = mint_share_fn_;
         }
 
+        if (mint_fn && !won_block
+            && (!job->has_payout || (job_payout.empty() && job_ref.IsNull()))) {
+            static std::atomic<uint64_t> skip_log{0};
+            if (skip_log.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+                LOG_INFO << tag << " accepted, NOT minted: the job "
+                         << (!job->has_payout
+                                 ? "records no payout"
+                                 : "was built with no payout (sent before "
+                                   "mining.authorize, or an empty login) and "
+                                   "commits no share identity")
+                         << " -- the share would not match its coinbase "
+                            "commitment (user=" << username << " job=" << job_id
+                         << "; logged 1 in 50)";
+            return;
+        }
+
         uint256 share_hash;
         if (mint_fn) {
             MintShareInputs in;
@@ -2911,26 +3030,7 @@ nlohmann::json DASHWorkSource::mining_submit(
             in.subsidy         = job->subsidy;
             in.prev_share_hash = job->prev_share_hash;
             in.merkle_branches = std::move(branch_hashes);
-            // #961: validate the payout address against DASH's OWN version bytes
-            // before building a script. The chain-agnostic address_to_script()
-            // would happily turn a foreign-coin address into a DASH script and
-            // MISDIRECT the miner's funds; classify_address_for_coin rejects a
-            // foreign address (→ empty script → the mint's existing empty-payout
-            // fallback), never repurposes it. The accepted set is REGISTRY-SOURCED
-            // (dash::address_acceptance → oracle networks/dash.py): mainnet
-            // 76/16, testnet 140/19, no bech32; DASH regtest reuses testnet
-            // base58 bytes.
-            {
-                std::vector<unsigned char> payout_script;
-                auto amatch = core::classify_address_for_coin(
-                    username, dash::address_acceptance(is_testnet_, is_regtest_),
-                    payout_script);
-                if (amatch == core::AddressCoinMatch::Foreign)
-                    LOG_WARNING << "[DASH-STRATUM] REJECTED foreign-coin payout "
-                                   "address (user=" << username << ") — not a DASH "
-                                   "address; refusing to misdirect funds";
-                in.payout_script = std::move(payout_script);
-            }
+            in.payout_script   = job_payout;
             in.pow_hash        = pow_hash;
             // #889: tell the mint binding this solve is a WON BLOCK, so it
             // takes a bounded wait on the tracker rather than the ordinary
@@ -2942,9 +3042,7 @@ nlohmann::json DASHWorkSource::mining_submit(
             // 32-byte OP_RETURN ref_hash (before the 8B nonce64 slot), so the
             // commitment is the coinb1 tail. Raw LE-internal bytes — embedded
             // via ref_hash.data() at build time, recovered the same way.
-            if (coinb1_bytes.size() >= 32)
-                std::memcpy(in.ref_hash.begin(),
-                            coinb1_bytes.data() + coinb1_bytes.size() - 32, 32);
+            in.ref_hash        = job_ref;
             // nonce64 = LE u64 of extranonce1 || extranonce2 (4+4 bytes).
             if (en1_bytes.size() + en2_bytes.size() == 8) {
                 unsigned char n64[8];

@@ -173,6 +173,23 @@ void HashrateTracker::set_difficulty_hint(double hint) {
     }
 }
 
+void HashrateTracker::set_start_difficulty(double start) {
+    std::lock_guard<std::mutex> lock(shares_mutex_);
+    if (!(start > 0.0) || fixed_)
+        return;
+    double d = bounded_unlocked(start);
+    // The hashrate vardiff's grid: every difficulty it sets is a power of
+    // two, so one of 1 or more is a whole number on the wire. The start
+    // joins that grid (rounded down, never below min) instead of waiting
+    // for the first vardiff step after warm-up.
+    if (use_hashrate_vardiff_ && d >= 1.0) {
+        const double q = std::exp2(std::floor(std::log2(d)));
+        if (q >= min_difficulty_)
+            d = q;
+    }
+    current_difficulty_ = d;
+}
+
 void HashrateTracker::set_fixed_difficulty(double difficulty) {
     std::lock_guard<std::mutex> lock(shares_mutex_);
     if (!(difficulty > 0.0)) {

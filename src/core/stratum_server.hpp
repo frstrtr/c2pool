@@ -567,6 +567,12 @@ private:
 /// refuses is logged and skipped.
 void apply_stratum_tcp_liveness(tcp::socket& socket, const core::stratum::StratumConfig& cfg);
 
+/// A session's vardiff from cfg, as every StratumSession starts: the bounds
+/// (the difficulty starts at min_difficulty), the target time, the hashrate
+/// vardiff, vardiff on or off, then StratumConfig::start_difficulty.
+void configure_session_vardiff(c2pool::hashrate::HashrateTracker& tracker,
+                               const core::stratum::StratumConfig& cfg);
+
 /// What the per-IP cap (StratumConfig::max_stratum_connections_per_ip) counts
 /// by: the IPv4 address (an IPv4-mapped IPv6 address counts as its IPv4
 /// address), or the /64 of an IPv6 address -- one host is handed a whole /64

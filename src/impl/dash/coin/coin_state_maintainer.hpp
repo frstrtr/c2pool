@@ -47,6 +47,7 @@
 #include <impl/dash/coin/credit_pool.hpp>        // CreditPool (independent per-block accrual, E2)
 #include <impl/dash/coin/subsidy.hpp>            // compute_dash_platform_reward_post_v20_mn_rr
 #include <impl/dash/coin/block_producer.hpp>     // block_body_binds_to_header (E2 finding A body↔header bind)
+#include <impl/dash/coin/islock_verify.hpp>      // IslockVerifyResult (isdlock verifier seam)
 #include <impl/dash/crypto/hash_x11.hpp>         // dash::crypto::hash_x11 (block identity for the seed)
 
 #include <core/uint256.hpp>
@@ -1230,9 +1231,12 @@ public:
     /// Verifier seam for isdlock adoption (G4 conflict-tx-lock feed):
     /// BLS-verifies a deterministic InstantSend lock's recovered threshold
     /// signature against the ROTATED LLMQ_60_75 quorum dashcore's
-    /// SelectQuorumForSigning designates (islock_verify.hpp). Installed by
-    /// main_dash; UNSET IS FAIL-CLOSED (see on_new_isdlock).
-    using IslockVerifyFn = std::function<bool(
+    /// SelectQuorumForSigning designates, and tells the refusals apart
+    /// (islock_verify.hpp classify_islock: Verified, BadSignature,
+    /// QuorumNotHeld, Invalid). Installed by main_dash; UNSET IS FAIL-CLOSED
+    /// (see on_new_isdlock).
+    using IslockVerifyResult = islock::IslockVerifyResult;
+    using IslockVerifyFn = std::function<IslockVerifyResult(
         const std::vector<std::pair<uint256, uint32_t>>& inputs,
         const uint256& txid, const uint256& cycle_hash,
         const std::array<uint8_t, 96>& sig)>;
@@ -1277,18 +1281,56 @@ public:
     /// the pool nor in a block on record asks peers for the tx (the
     /// on_locked_tx_missing sink), `from_peer` (the peer that delivered the
     /// lock) first (net_instantsend.cpp:396-399, :429).
+    ///
+    /// A lock that passes Dash Core's pre-signature checks but names a
+    /// signing quorum we do not hold (QuorumNotHeld: an older cycle, or the
+    /// previous cycle while the retained set is empty) is neither adopted nor
+    /// revoked: Mempool::keep_unverifiable_islock keeps the relay lane's
+    /// outpoint exclusion and drops its hold short-circuit, and nothing else
+    /// happens (no verified store, no N2 sink, no request for its tx). A bad
+    /// signature against a quorum we hold, or a failed pre-signature check,
+    /// is revoked as before. No peer is penalised either way.
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
                         const std::array<uint8_t, 96>& sig,
                         const std::string& from_peer = {}) {
         if (!m_islock_verify) return;                     // no verifier => fail closed
-        if (!m_islock_verify(inputs, txid, cycle_hash, sig)) {
+        const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
+        if (verdict == IslockVerifyResult::QuorumNotHeld) {
+            const auto k = m_state.mempool().keep_unverifiable_islock(txid, inputs);
+            const std::string head = "[ISLOCK] unverifiable isdlock txid="
+                + txid.GetHex().substr(0, 16) + "... cycle=" + cycle_hash.GetHex().substr(0, 16)
+                + "... (signing quorum not held) -- ";
+            if (k.kept && !k.over_cap) {
+                LOG_WARNING << head << "outpoint exclusion kept, no lock effect (outpoints="
+                            << k.outpoints << " released=" << k.released << ")";
+            } else if (k.kept) {
+                LOG_WARNING << head << "outpoint exclusion kept as it was (outpoints=" << k.outpoints
+                            << "); the outpoints this copy adds would exceed the sub-cap of "
+                            << Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
+            } else if (k.over_cap) {
+                LOG_WARNING << head << "not kept: outpoints=" << k.outpoints
+                            << " exceed the sub-cap of " << Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+                            << "; relay-lane effects revoked (g4_cleared=" << k.revoked.g4_cleared << ")";
+            } else if (k.released_self) {
+                LOG_WARNING << head << "kept, then released at the sub-cap (released="
+                            << k.released << ")";
+            } else {
+                LOG_WARNING << head << "nothing kept, relay-lane effects revoked"
+                            << " (hold_restored=" << k.revoked.hold_restored
+                            << " g4_cleared=" << k.revoked.g4_cleared
+                            << " g4_restored=" << k.revoked.g4_restored << ")";
+            }
+            return;
+        }
+        if (verdict != IslockVerifyResult::Verified) {
             // The relay lane (on_islock) has already applied this lock,
             // unverified, a moment ago in the same isdlock handler. Undo that:
             // a refused lock keeps neither the hold short-circuit nor its
             // outpoint exclusion (Mempool::revoke_unverified_islock). The
             // feed-liveness tick stays.
-            const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
+            const auto rv = m_state.mempool().revoke_unverified_islock(
+                txid, inputs, verdict == IslockVerifyResult::BadSignature);
             LOG_WARNING << "[ISLOCK] rejected unverified isdlock txid="
                         << txid.GetHex().substr(0, 16) << "... cycle="
                         << cycle_hash.GetHex().substr(0, 16) << "... -- relay-lane"
@@ -2215,6 +2257,8 @@ private:
     /// ChainLock already at or above it prunes it at once (the ChainLock
     /// arrived before the body); with ChainLocks off, the locks confirmed
     /// nInstantSendKeepLock blocks below it leave (UpdatedBlockTip, :520-535).
+    /// Each such block also releases the exclusion-only locks kept longer
+    /// than Mempool::UNVERIFIABLE_LOCK_KEEP_SECS.
     void record_lock_positions(const dash::coin::BlockType& block, uint32_t height,
                                const uint256& hash) {
         if (m_chain_hash_at_height_fn) {
@@ -2222,6 +2266,10 @@ private:
             if (active && *active != hash) return;   // not the active chain's block
         }
         m_state.mempool().record_lock_positions_for_block(block, Mempool::ChainPos{height, hash});
+        if (const size_t expired = m_state.mempool().expire_unverifiable_islocks(); expired > 0)
+            LOG_INFO << "[ISLOCK] " << expired << " unverifiable isdlock(s) released: outpoint"
+                        " exclusion kept longer than "
+                     << Mempool::UNVERIFIABLE_LOCK_KEEP_SECS / 3600 << " h";
         if (m_last_verified_cl && height <= m_last_verified_cl->height)
             prune_locks_at_verified_chainlock();
         const bool chainlocks_on = !m_chainlocks_enabled_fn || m_chainlocks_enabled_fn();
