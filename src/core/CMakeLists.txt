@@ -114,4 +114,11 @@ target_link_libraries(core_utxo core ${SECP256K1_LIBRARIES})
 add_executable(c2pool-utxo utxo_tools_main.cpp)
 target_link_libraries(c2pool-utxo PRIVATE core_utxo core c2pool_merged_mining c2pool_payout c2pool_hashrate ltc_coin)
 
+# Consensus script verification (coin/script_verify.hpp): the plain-bytes API
+# over the vendored Bitcoin Core interpreter (btclibs_script). Its own static
+# library, NOT a source of the `core` OBJECT library: object libraries link
+# every object into every binary, and nothing outside the tests calls this yet.
+add_library(core_script_verify STATIC coin/script_verify.hpp coin/script_verify.cpp)
+target_link_libraries(core_script_verify PUBLIC btclibs_script)
+
 add_subdirectory(test)
