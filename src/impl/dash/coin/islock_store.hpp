@@ -109,6 +109,9 @@ public:
         std::optional<ChainPos> mined;      ///< a block holding the locked tx
         std::optional<ChainPos> conflict;   ///< a block spending an input with another tx
         uint64_t                seq{0};     ///< adoption order
+        /// Its tx may be asked of peers when it is missing; false for a lock
+        /// that only guards its outpoints (a drained one).
+        bool                    ask_for_tx{true};
         bool awaiting_chainlock() const { return mined.has_value() || conflict.has_value(); }
         /// The lowest height among its positions (awaiting_chainlock() only).
         uint32_t position_height() const
@@ -279,6 +282,12 @@ public:
         m_excl_order.emplace(at, lit->second.seq, txid);
         m_excl_inputs += lit->second.inputs.size();
         return true;
+    }
+
+    /// Whether the tx of lock `txid` may be asked of peers when missing.
+    void set_ask_for_tx(const uint256& txid, bool ask)
+    {
+        if (const auto it = m_locks.find(txid); it != m_locks.end()) it->second.ask_for_tx = ask;
     }
 
     /// Lock `txid` again (a verified copy of an exclusion-only lock).

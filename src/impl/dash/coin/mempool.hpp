@@ -2281,9 +2281,12 @@ public:
     /// lock: it is re-applied (its pool conflicts are evicted again).
     ///
     /// `tx_missing` is set on the lock's first adoption only: a lock held
-    /// already does not ask for its tx again.
+    /// already does not ask for its tx again. `ask_for_tx` false (a drained
+    /// lock): the lock records that its tx is never asked for, also not when
+    /// a block holding the tx leaves the active chain (LockPrune::missing).
     VerifiedLockAdd add_verified_islock(const uint256& locked_txid,
-                                        const std::vector<std::pair<uint256, uint32_t>>& inputs)
+                                        const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                        bool ask_for_tx = true)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         VerifiedLockAdd r;
@@ -2298,6 +2301,7 @@ public:
         }
         add_islock_locked(locked_txid, inputs, /*verified=*/true);
         const bool fresh = m_verified_locks.add(locked_txid);
+        if (fresh) m_verified_locks.set_ask_for_tx(locked_txid, ask_for_tx);
         for (const auto& in : inputs) m_verified_locks.claim(locked_txid, in);
         if (fresh) position_from_recent_blocks_locked(m_verified_locks, locked_txid);
         r.evicted = enforce_verified_lock_cap_locked(locked_txid);
@@ -4720,7 +4724,8 @@ private:
 
     /// Block `b` is not on the active chain: forget the positions it gave.
     /// A verified lock that so loses its confirming block, and whose tx is not
-    /// in the pool, is reported missing (the caller asks peers for the tx).
+    /// in the pool, is reported missing (the caller asks peers for the tx),
+    /// unless its tx is never asked for (Lock::ask_for_tx, a drained lock).
     /// Returns whether any position was cleared (either store).
     bool clear_lock_block_locked(const IslockStore::BlockKey& b, LockPrune& r)
     {
@@ -4730,7 +4735,8 @@ private:
         for (const auto& txid : m_verified_locks.clear_block(b)) {
             ++r.positions_cleared;
             const IslockStore::Lock* l = m_verified_locks.find(txid);
-            if (l != nullptr && !l->mined && !m_pool.count(txid)) r.missing.push_back(txid);
+            if (l != nullptr && !l->mined && !m_pool.count(txid) && l->ask_for_tx)
+                r.missing.push_back(txid);
         }
         return relay || verified;
     }

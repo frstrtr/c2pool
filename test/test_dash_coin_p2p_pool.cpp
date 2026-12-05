@@ -2617,6 +2617,7 @@ struct DrainRig : PoolRig
         size_t payload{0};
     };
     std::map<std::string, std::vector<Wrote>> wrote;   // per peer, in order
+    std::map<std::string, uint64_t> last_ping;          // per peer: the last ping's nonce
 
     DrainRig()
     {
@@ -2627,6 +2628,12 @@ struct DrainRig : PoolRig
             PackStream ps = m.m_data;
             w.payload = ps.get_span().size();
             if (m.m_command == "getdata") w.items = inv_entries(m);
+            if (m.m_command == "ping" && ps.get_span().size() == 8) {
+                const auto* b = reinterpret_cast<const unsigned char*>(ps.get_span().data());
+                uint64_t nonce = 0;
+                for (int i = 7; i >= 0; --i) nonce = (nonce << 8) | b[i];
+                last_ping[k] = nonce;
+            }
             wrote[k].push_back(std::move(w));
         });
     }
@@ -2659,6 +2666,12 @@ struct DrainRig : PoolRig
         const auto it = wrote.find(peer_key(n));
         return it == wrote.end() ? 0 : it->second.size();
     }
+    /// Peer n answers the last ping it was sent (none sent: nothing).
+    void pong(int n)
+    {
+        const auto it = last_ping.find(peer_key(n));
+        if (it != last_ping.end()) deliver(n, p2p::message_pong::make_raw(it->second));
+    }
     static std::unique_ptr<RawMessage> inv(const std::vector<std::pair<uint32_t, uint256>>& e)
     {
         std::vector<p2p::inventory_type> v;
@@ -2687,6 +2700,7 @@ std::pair<std::unique_ptr<RawMessage>, uint256> isdlock_msg(uint32_t seed)
 /// its tail out, so it closes.
 void reply_and_close(DrainRig& rig, int n, uint32_t seed)
 {
+    rig.pong(n);
     rig.deliver(n, DrainRig::inv({{kClsig, hash_n(0x0b000000u + seed)}}));
     rig.run_seconds(DrainClient::LOCK_DRAIN_TAIL_SEC + 1);
 }
@@ -2832,6 +2846,7 @@ TEST(DashCoinP2PLockDrain, a_late_reply_is_not_pulled_as_tx_invs)
     rig.run_seconds(1);
     ASSERT_EQ(rig.count(1, "mempool"), 1u);
     const int64_t started = rig.fake_now;
+    rig.pong(1);
 
     rig.fake_now = started + 70;   // relayed isdlocks meanwhile: not the reply
     rig.deliver(1, DrainRig::inv({{kIsd, hash_n(0x7501)}}));
@@ -3012,7 +3027,11 @@ TEST(DashCoinP2PLockDrain, counts_the_reply_traffic_in_wire_bytes)
     for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
     rig.run_seconds(1);
     ASSERT_EQ(rig.count(1, "mempool"), 1u);
-    EXPECT_EQ(rig.wrote[PoolRig::peer_key(1)].back().payload, 0u) << "`mempool` has no payload";
+    const auto& sent = rig.wrote[PoolRig::peer_key(1)];
+    ASSERT_GE(sent.size(), 2u);
+    EXPECT_EQ(sent[sent.size() - 2].cmd, "mempool");
+    EXPECT_EQ(sent[sent.size() - 2].payload, 0u) << "`mempool` has no payload";
+    EXPECT_EQ(sent.back().cmd, "ping") << "a ping right after it";
 
     constexpr uint32_t N = 300, L = 270;
     std::vector<std::pair<uint32_t, uint256>> reply;
@@ -3057,4 +3076,68 @@ TEST(DashCoinP2PLockDrain, counts_the_reply_traffic_in_wire_bytes)
     EXPECT_EQ(d.inv_bytes, 20'583u);
     EXPECT_EQ(d.getdata_bytes, 9'747u);
     EXPECT_EQ(d.lock_bytes, 69'660u);
+}
+
+// The reply starts only after the pong that answers the ping sent right after
+// `mempool`: Dash Core keeps sending relayed tx invs while the request waits
+// behind the peer's getdata requests (net_processing.cpp:5899-5915@v24.0.5).
+// A tx inv before that pong starts no tail.
+TEST(DashCoinP2PLockDrain, the_reply_starts_only_after_the_pong)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    ASSERT_EQ(rig.count(1, "ping"), 1u);
+    const int64_t started = rig.fake_now;
+
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7901)}, {kClsig, hash_n(0x7902)}}));   // relayed
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, 0) << "before the pong: not the reply";
+    rig.fake_now = started + DrainClient::LOCK_DRAIN_TAIL_SEC + DrainClient::LOCK_DRAIN_QUIET_SEC + 5;
+    rig.client.tick_for_test();
+    ASSERT_TRUE(rig.session(1)->lock_drain.active) << "no tail started";
+    rig.deliver(1, p2p::message_pong::make_raw(rig.last_ping.at(PoolRig::peer_key(1)) ^ 2u));
+    EXPECT_FALSE(rig.session(1)->lock_drain.pong_seen) << "another nonce";
+
+    rig.pong(1);
+    EXPECT_TRUE(rig.session(1)->lock_drain.pong_seen);
+    const int64_t reply = rig.fake_now;
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7903)}, {kClsig, hash_n(0x7904)}}));
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, reply);
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 0u);
+    rig.fake_now = reply + DrainClient::LOCK_DRAIN_TAIL_SEC;
+    rig.client.tick_for_test();
+    EXPECT_FALSE(rig.session(1)->lock_drain.active);
+}
+
+// The drain waits for the lock checker (set_lock_drain_ready_fn), and starts
+// LOCK_DRAIN_READY_WAIT_SEC after the first handshake in any case.
+TEST(DashCoinP2PLockDrain, waits_for_the_lock_checker)
+{
+    for (const bool becomes_ready : {true, false}) {
+        SCOPED_TRACE(becomes_ready ? "ready later" : "never ready");
+        DrainRig rig;
+        rig.client.set_tx_pull(true);
+        rig.client.set_lock_drain(true);
+        bool ready = false;
+        int asked = 0;
+        rig.client.set_lock_drain_ready_fn([&] { ++asked; return ready; });
+        const int64_t first = rig.fake_now;
+        for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+        rig.run_seconds(DrainClient::LOCK_DRAIN_SETTLE_SEC + 20);
+        EXPECT_GT(asked, 0);
+        for (int n = 1; n <= 3; ++n) EXPECT_EQ(rig.count(n, "mempool"), 0u) << "the checker is not ready";
+        if (becomes_ready) {
+            ready = true;
+            rig.run_seconds(1);
+            EXPECT_EQ(rig.count(1, "mempool"), 1u);
+        } else {
+            rig.run_seconds(first + DrainClient::LOCK_DRAIN_READY_WAIT_SEC - 1 - rig.fake_now);
+            EXPECT_EQ(rig.count(1, "mempool"), 0u);
+            rig.run_seconds(1);
+            EXPECT_EQ(rig.count(1, "mempool"), 1u) << "the drain runs after the longest wait";
+        }
+    }
 }

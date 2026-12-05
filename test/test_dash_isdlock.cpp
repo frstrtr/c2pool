@@ -3273,6 +3273,47 @@ TEST(DashIslockRestart, DrainedIsdlocksArmTheOutpointGuard)
     EXPECT_EQ(r.tx_asks[0].first, r.relay_peer.to_string()) << "the delivering peer first";
 }
 
+// A verified lock whose block leaves the active chain asks for its tx again
+// (after_clear), unless it is a drained lock: that one never asks.
+TEST(DashIslockLifetime, AskForTxFollowsTheLockWhenItsBlockLeavesTheChain)
+{
+    LifetimeRig r(98);
+    std::vector<std::pair<uint256, bool>> asks;   // (txid, after_clear)
+    r.m.set_on_locked_tx_missing(
+        [&](const uint256& t, const std::string&, bool after_clear) { asks.emplace_back(t, after_clear); });
+    const auto A = make_spend(r.cbid, 0, 90'000, /*salt=*/981);   // relayed live
+    const auto D = make_spend(r.cbid, 1, 80'000, /*salt=*/982);   // drained
+    const uint256 a = dash_txid(A), d = dash_txid(D);
+    r.m.on_islock(a, {{r.cbid, 0u}});
+    r.m.on_new_isdlock({{r.cbid, 0u}}, a, raw256(0x33), r.sig, "p", /*ask_for_tx=*/true);
+    r.m.on_islock(d, {{r.cbid, 1u}});
+    r.m.on_new_isdlock({{r.cbid, 1u}}, d, raw256(0x33), r.sig, "p", /*ask_for_tx=*/false);
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0].first, a) << "only the relayed lock asks at adoption";
+
+    const auto X = r.block(2, {A, D}, /*salt=*/983);
+    r.connect(X, 2);
+    ASSERT_TRUE(r.st.mempool().lock_mined_at(d, true).has_value());
+    r.active[2] = raw256(0xE2);   // X leaves the active chain
+    r.m.on_sml_reorg();
+    ASSERT_EQ(asks.size(), 2u);
+    EXPECT_EQ(asks[1].first, a);
+    EXPECT_TRUE(asks[1].second) << "after its block left the chain";
+    EXPECT_TRUE(r.st.mempool().verified_islock_held(d)) << "the drained lock stays, without an ask";
+}
+
+TEST(DashIslockVerify, CheckerReadyNeedsTheSigningSetAndTheTip)
+{
+    using dash::coin::islock::islock_checker_ready;
+    const auto& p = p60_75();
+    const size_t full = p.signing_active_quorum_count;
+    EXPECT_TRUE(islock_checker_ready(full, p, 1000, 1000));
+    EXPECT_TRUE(islock_checker_ready(full, p, 998, 1000)) << "within the slack";
+    EXPECT_FALSE(islock_checker_ready(full, p, 997, 1000)) << "the header tip behind";
+    EXPECT_FALSE(islock_checker_ready(full - 1, p, 1000, 1000)) << "not a full signing set";
+    EXPECT_FALSE(islock_checker_ready(full, p, 1000, 0)) << "no peer height known";
+}
+
 // ═══ 4. FAIL-CLOSED — real BLS (gated on the dashbls backend) ════════════════
 
 #ifdef C2POOL_DASH_BLS

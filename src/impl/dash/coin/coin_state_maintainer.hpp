@@ -1283,7 +1283,8 @@ public:
     /// lock) first (net_instantsend.cpp:396-399, :429), unless `ask_for_tx`
     /// is false: a lock the coin-P2P lock drain asked for
     /// (IsdLockEvent::from_drain) arms the outpoint exclusion only; its tx is
-    /// not fetched, so the pool stays fed by relay.
+    /// not fetched, also not when a block holding it later leaves the active
+    /// chain, so the pool stays fed by relay.
     ///
     /// A lock that passes Dash Core's pre-signature checks but names a
     /// signing quorum we do not hold (QuorumNotHeld: an older cycle, or the
@@ -1343,7 +1344,7 @@ public:
                         << " g4_restored=" << rv.g4_restored << ")";
             return;
         }
-        const auto add = m_state.mempool().add_verified_islock(txid, inputs);
+        const auto add = m_state.mempool().add_verified_islock(txid, inputs, ask_for_tx);
         if (add.refused) {
             const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
             LOG_WARNING << "[ISLOCK] refused verified isdlock txid="

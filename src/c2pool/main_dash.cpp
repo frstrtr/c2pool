@@ -524,6 +524,21 @@ static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& bod
     return std::nullopt;
 }
 
+// The InstantSend lock checker is ready (islock_verify.hpp
+// islock_checker_ready): the active set holds a full signing set of the
+// InstantSend LLMQ and the header tip is at the best peer height. Read on the
+// io thread, where the quorum set changes.
+bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
+                          dash::coin::LlmqNetwork net)
+{
+    const auto* p = dash::coin::islock::islock_params(net);
+    if (p == nullptr) return false;
+    size_t rotated = 0;
+    for (const auto& e : st.qmgr().active_entries())
+        if (e.key.llmqType == p->type) ++rotated;
+    return dash::coin::islock::islock_checker_ready(rotated, *p, hc.height(), hc.peer_tip_height());
+}
+
 // ── PR-2 FORWARD: mined-commitment index arming flags ─────────────────────
 // Arms dashd's mined-commitment store (mined_commitment_index.hpp). BOTH
 // halves of CQuorumBlockProcessor are ported and merged in #1309: the
@@ -9369,8 +9384,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         if (embedded_mempool_ingest) {
             coin_p2p->set_tx_pull(true, /*cap=*/64);
             // The lock drain: `mempool` to up to two peers, isdlock invs of
-            // the reply only (see the BIP35 note at the handshake kick).
+            // the reply only (see the BIP35 note at the handshake kick). It
+            // starts once the lock checker is ready (islock_checker_ready).
             coin_p2p->set_lock_drain(true);
+            coin_p2p->set_lock_drain_ready_fn(
+                [st = &node_coin_state, hc = header_chain.get(), net = (testnet
+                     ? dash::coin::LlmqNetwork::Testnet : dash::coin::LlmqNetwork::Mainnet)]() {
+                    return islock_checker_ready(*st, *hc, net);
+                });
             // Say what the lane is doing on a cadence: what we were offered,
             // what we asked for, what arrived, and what the pool now holds.
             // received==0 with getdata>0 sustained is the signature of a peer
