@@ -75,6 +75,7 @@
 #include "xmr/xmr_node_config.hpp"
 #include "xmr/xmr_live_transport.hpp"
 #include "xmr/xmr_o2_randomx_verify.hpp"
+#include "xmr/xmr_node_rx_verify.hpp"
 #include "xmr/xmr_live_submit.hpp"
 #include "xmr/xmr_stratum_listener.hpp"
 #include "xmr/xmr_web_dashboard.hpp"
@@ -93,8 +94,10 @@
 #include "xmr/pathb/pathb_stratum_hooks.hpp"
 #include "xmr/pathb/pathb_policy.hpp"
 #include "xmr/pathb/pathb_follower_rows.hpp"
+#include "xmr/pathb/pathb_node_rx.hpp"
 #include "xmr/pathb/pathb_job_source.hpp"
 #include "xmr/pathb/pathb_own_share.hpp"
+#include "xmr/pathb/pathb_serve_pass.hpp"
 #include "xmr/pathb/xmr_pathb_store.hpp"
 
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
@@ -164,6 +167,12 @@ static std::optional<std::uint32_t> g_relay_ban_seconds; // --relay-ban-seconds 
 static std::uint32_t g_relay_verify_threads = 0;         // --relay-verify-threads N (0 = auto)
 static std::optional<std::uint32_t> g_relay_solicited;   // --relay-solicited-credits N
 static std::size_t   g_relay_parked_max = 0;             // --relay-parked-max N (0 = the relay node's default)
+static std::uint64_t g_relay_frame_rate_x = 0;           // --relay-frame-rate-x N (0 = the relay node's default)
+static std::uint64_t g_relay_frame_burst = 0;            // --relay-frame-burst N (0 = the default)
+static std::uint64_t g_relay_frame_start = 0;            // --relay-frame-start N (0 = the default)
+static std::size_t   g_relay_frame_keys = 0;             // --relay-frame-keys N (0 = the default)
+static std::size_t   g_relay_own_asks_max = 0;           // --relay-own-asks-max N (0 = master's own bound)
+static std::optional<std::uint32_t> g_relay_park_retry_ms;  // --relay-park-retry-ms MS
 static std::optional<std::uint32_t> g_relay_keepalive_ms;   // --relay-keepalive-ms MS
 static std::optional<std::uint32_t> g_relay_silence_ms;     // --relay-silence-timeout-ms MS
 static std::optional<double> g_relay_peer_valid_rate;    // --relay-peer-valid-rate R (P-15; raise only)
@@ -682,6 +691,12 @@ static bool relay_options_of(const XmrNodeConfig& cfg, pb::PathbRelayOptions& ro
     ro.discovery = g_relay_discovery;
     if (g_relay_solicited) ro.solicited_credits = *g_relay_solicited;
     if (g_relay_parked_max) ro.parked_max = g_relay_parked_max;
+    ro.frame_rate_x = g_relay_frame_rate_x;
+    ro.frame_burst = g_relay_frame_burst;
+    ro.frame_start = g_relay_frame_start;
+    ro.frame_keys = g_relay_frame_keys;
+    ro.relay_own_asks_max = g_relay_own_asks_max;
+    if (g_relay_park_retry_ms) ro.park_retry_ms = *g_relay_park_retry_ms;
     if (g_relay_keepalive_ms) ro.keepalive_ms = *g_relay_keepalive_ms;
     if (g_relay_silence_ms) ro.silence_timeout_ms = *g_relay_silence_ms;
     if (g_relay_peer_valid_rate) ro.peer_valid_rate = *g_relay_peer_valid_rate;  // P-15 (its capacity follows P-09)
@@ -942,11 +957,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     "randomx is %s\n", o2::O2RandomXVerifier::to_string(rx.mode()));
         return 3;
     }
-    o2::O2RandomXVerifier node_rx;
-    {
-        o2::RandomXPolicy np = o2::RandomXPolicy::from_config(cfg);
-        np.lazy_prefetch_on_miss = true;
-        node_rx.init(np);
+    o2::NodeRxVerifier node_rx;
+    if (!node_rx.init(o2::node_rx_policy(cfg))) {
+        std::printf("REFUSED: the pool node's verifier needs RandomX: randomx is %s\n",
+                    o2::O2RandomXVerifier::to_string(node_rx.mode()));
+        return 3;
     }
     std::printf("randomx: stratum %s; node %s\n", rx.describe().c_str(), node_rx.describe().c_str());
 
@@ -1110,27 +1125,17 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return pb::resolve_pr_on_branch(view, rows, p_r,
                                         [nn](const pb::Hash32& id) { return nn->index().verified_child_version(id); });
     };
-    io.seed_of = [&view, nn](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
-        const std::optional<pb::BranchBlock> b = view.block(p_r);
-        if (!b) return std::nullopt;
-        return nn->index().seed_hash_for_height(b->height + 1);
-    };
-    // RandomX on the node's verifier: the hash, or false with the reason it computed none
-    const auto node_hash = [&node_rx](const std::vector<std::uint8_t>& bytes, const pb::Hash32& seed, pb::Hash32& pow,
-                                      std::string& why) {
-        if (node_rx.randomx_hash(bytes.data(), bytes.size(), 0, seed, pow)) return true;
-        if (!node_rx.ready())
-            why = std::string("the node verifier is not ready (") + o2::O2RandomXVerifier::to_string(node_rx.mode()) + ")";
-        else if (!node_rx.seed_resident(seed))
-            why = "the seed " + hex_of(seed).substr(0, 16) + " is not keyed (its cache could not be built)";
-        else
-            why = "the VM gave no hash with the seed " + hex_of(seed).substr(0, 16);
-        return false;
-    };
-    // a hash not computed leaves as RandomxFailure (node-internal), never as a PoW verdict
-    io.verify = [node_hash](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
-        return pb::verify_rx_at_d(node_hash, b, d, seed);
-    };
+    // the seed of P_r's branch; RandomX on the node's verifier: a hash not computed leaves as RandomxFailure
+    // (node-internal), never as a PoW verdict; a seed not keyed posts its keying request (RandomxNotKeyed)
+    pb::VerifierEngine<o2::NodeRxVerifier> node_rx_engine(node_rx);
+    pb::NodeRxWiring rxw;
+    rxw.engine = &node_rx_engine;
+    rxw.rows = pb::index_seed_rows(nn->index(), rows);
+    rxw.open_heights = nc.p.open_bins + nc.p.fresh_max;
+    rxw.walk_bound = pb::kept_rows_cap(cfg.alt_max_blocks ? cfg.alt_max_blocks : native::ChainIndexOptions{}.alt_max_blocks);
+    pb::NodeRxIo rxio = pb::make_node_rx_io(std::move(rxw));
+    io.seed_of = rxio.seed_of;
+    io.verify = rxio.verify;
     io.monero_tip = [nn]() -> std::optional<std::uint64_t> {
         const auto t = nn->index().tip();
         if (!t) return std::nullopt;
@@ -1241,10 +1246,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return true;
         };
         // a hash not computed leaves as RandomxFailure (the relay's alarm; the context judged again later)
-        cs.rx = [node_hash](const std::vector<std::uint8_t>& blob, const ::v37::bytes32& seed, ::v37::bytes32& pow) {
+        cs.rx = [ctx_hash = rxio.ctx_hash](const std::vector<std::uint8_t>& blob, const ::v37::bytes32& seed,
+                                           ::v37::bytes32& pow) {
             pb::Hash32 s{}, out{};
             std::memcpy(s.data(), seed.data(), 32);
-            pb::rx_hash_or_fail(node_hash, blob, s, out);
+            ctx_hash(blob, s, out);
             std::memcpy(pow.data(), out.data(), 32);
             return true;
         };
@@ -1260,10 +1266,31 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         relay->set_ctx_source(std::move(cs));
     }
+    // the keying worker: the jobs held for a seed run again when it is keyed; the pinned main seeds keyed before the
+    // links open
+    relay->set_seed_resident([e = rxio.engine](const pb::Hash32& s) { return e->resident(s); });
+    // repin's lane floor (the node lock taken and let go before the rows hold)
+    *rxio.lane_floor = [r = relay.get()]() {
+        return r->with_node([](pb::PathbNode& n) { return n.lane_floor_height(); });
+    };
+    rxio.keyer->set_on_adopted([r = relay.get()](const pb::Hash32& s) { r->on_seed_keyed(s); });
+    rxio.keyer->set_on_failed([r = relay.get()](const pb::Hash32& s) { r->on_seed_key_failed(s); });
+    rxio.keyer->start();
+    struct KeyerStop {
+        pb::RxKeyer* k;
+        ~KeyerStop() { k->stop(); }
+    } keyer_stop{rxio.keyer.get()};  // before the relay goes (every return)
+    {
+        const std::vector<std::pair<std::uint64_t, pb::Hash32>> pins = rxio.repin();
+        if (const std::uint64_t failed = rxio.keyer->wait_idle())
+            std::printf("randomx: node: %llu of %zu pinned seeds could not be keyed at start (%s)\n",
+                        static_cast<unsigned long long>(failed), pins.size(), node_rx.describe().c_str());
+    }
     {
         std::string why;
         if (!relay->start(why)) {
             std::printf("REFUSED: %s\n", why.c_str());
+            rxio.keyer->stop();
             backend->stop();
             return 2;
         }
@@ -1413,6 +1440,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     });
     if (const std::string e = listener.bind(); !e.empty()) {
         std::printf("REFUSED: %s\n", e.c_str());
+        rxio.keyer->stop();
         relay->stop();
         backend->stop();
         return 2;
@@ -1530,7 +1558,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     LaneSuspendState lane_state;
     bool have_state = false;
     pb::Hash32 last_best{};
-    std::uint64_t last_pending_digest = 0;
+    pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
     pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate, last_tstatus = pb::TemplateStatus::Ok;
@@ -1561,6 +1589,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::PathbNode::SwitchCounts sw{};
         std::uint64_t own_carriers = 0, own_orphaned = 0;
         std::size_t repend_watched = 0;
+        pb::PathbNode::DemotedCounts demoted{};
+        std::size_t demoted_watched = 0;
+        std::uint64_t carried_seq = 0;
         pb::PathbNode::AmountCounts amounts{};
         pb::PathbNode::OpenState open{};
         std::uint64_t open_evaluated = 0;
@@ -1592,6 +1623,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.own_carriers = n.own_carriers();
             v.own_orphaned = n.own_orphaned();
             v.repend_watched = n.repend_watch_size();
+            v.demoted = n.demoted_counts();
+            v.demoted_watched = n.demoted_watch_size();
+            v.carried_seq = n.carried_seq();
             v.amounts = n.amount_counts();
             // computed once per status period (the status line's); the kept values on the other passes
             const pb::PathbNode::StatusSample& ss = n.status_sample(now_s, cfg.status_every_s);
@@ -1620,11 +1654,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 else ++tip_extends;
             }
         }
-        // a Monero tip change or a new RowWeights record: the frames parked on a Monero input run again (the relay
-        // node's on_monero_tip, called here outside the node lock)
+        // a Monero tip change or a new RowWeights record: one event (node_rx_event): the keyer's new interval; the pinned
+        // main seeds of the new tip keyed ahead (off the node lock); the seed memo's row event (under the node lock);
+        // the frames parked on a Monero input run again (the relay node's on_monero_tip, outside the node lock)
         if (tip_moved || rows.recorded() != last_rows_recorded) {
             last_rows_recorded = rows.recorded();
-            relay->on_monero_tip();
+            pb::node_rx_event(
+                    *rxio.keyer, tip_moved, [&] { (void)rxio.repin(); },
+                    [&] {
+                        relay->with_node([&](pb::PathbNode&) {
+                            rxio.on_rows_event();
+                            return 0;
+                        });
+                    },
+                    [&] { relay->on_monero_tip(); });
         }
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
         if (inject_pump) inject_pump();
@@ -1644,62 +1687,171 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         const NodeView nv = node_view(now);
         const bool best_moved = !have_state || nv.best != last_best;
 
-        // 3. the template (E2), at a new best tip, a Monero tip, the source's epoch or the pending set
+        // the --mine hit path (the drain of step 3 and step 5): a Monero block to the exact gate, a share or a block to
+        // the own-share hook
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+        const auto on_hit = [&](const mine::MinerHit& h) {
+            if (h.network) {
+                ++mine_blocks;
+                sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
+            }
+            if (h.share || h.network) {
+                ++mine_hits;
+                strat::AcceptedShare acc;
+                acc.template_id = h.template_id;
+                acc.extra_nonce = h.extra_nonce;
+                acc.nonce = h.nonce;
+                acc.pow_hash = h.pow_hash;
+                acc.achieved_target = h.achieved_target;
+                acc.height = h.height;
+                acc.is_network_block = h.network;
+                acc.worker = "cpu-miner";
+                acc.address = cfg.payout_address;
+                sink.on_accepted_share(acc);
+            }
+        };
+#endif
+
+        // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
+        //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
+        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD and
+        //    FORK-FUSE). The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
+        //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
+        //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
+        //    4: the lane gate (logins park while it is closed).
         std::string why;
         const bool resolved = backend->source().resolve(&why);
         const native::MinerDataEpoch ep = backend->source().epoch();
         const bool epoch_moved = !(ep == last_epoch);
-        const bool pending_moved = nv.pending_digest != last_pending_digest;
-        const bool due = best_moved || tip_moved || (epoch_moved && ep.prev_id != last_epoch.prev_id) ||
-                         ((epoch_moved || pending_moved || !jobs.has_template()) && now >= last_refresh_s + refresh_every_s) ||
-                         !have_state;
-        if (due) {
+        pb::ServeDueIn din;
+        din.best_moved = best_moved;
+        din.tip_moved = tip_moved;
+        din.prev_moved = epoch_moved && ep.prev_id != last_epoch.prev_id;
+        din.have_state = have_state;
+        din.epoch_moved = epoch_moved;
+        din.held = jobs.has_template();
+        din.thr = now >= last_refresh_s + refresh_every_s;
+        pb::ServePassOps ops;
+        ops.reset_clock = [&](pb::ServeDue d) {
             last_refresh_s = now;
-            last_epoch = ep;
-            last_pending_digest = nv.pending_digest;
+            if (d == pb::ServeDue::Attempt) last_epoch = ep;
+        };
+        ops.make_template = [&](pb::JobNetwork& net) {
             std::optional<node::MinerData> md;
             if (resolved) md = backend->source().snapshot(&why);
             if (!md) {
                 const native::MinerDataReadiness rd = backend->source().readiness();
                 tstatus = pb::TemplateStatus::Defer;
                 tstatus_why = rd.pool_warm ? ("source not ready: " + (why.empty() ? rd.why : why)) : "pool cold";
-                jobs.clear();
-            } else {
-                cur_cands = candidates_of(*md);
-                const pb::PathbTemplate t = relay->with_node([&](pb::PathbNode& n) { return n.make_template(unix_now_s()); });
-                tstatus = t.status;
-                tstatus_why.clear();
-                fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
-                if (t.status == pb::TemplateStatus::Ok) {
-                    pb::JobNetwork net;
-                    if (md->prev_id == t.p_r && md->height == t.h) {
-                        net.known = true;
-                        net.difficulty_lo = md->difficulty.lo;
-                        net.difficulty_hi = md->difficulty.hi;
-                        net.seed = md->seed_hash;
-                        net.next_seed = md->next_seed_hash;
-                    } else if (const auto sd = nn->index().seed_hash_for_height(t.h)) {
-                        net.seed = *sd;
-                    }
-                    const std::uint32_t tid = jobs.set_template(t, net);
-                    template_kept = false;
-                    ++templates;
-                    if (const auto b = pbs::stratum_budget_of(t.d, g_stratum_min_diff_shift))
-                        listener.set_stratum_budget(b->min_diff, b->refill_per_t);
-                    listener.notify_new_template();
-                    std::printf("template %u: tip=%s x=%llu h=%llu hf=%u d=%llu R=%llu n_tx=%zu cb=%llu P_r=%s%s\n", tid,
-                                hex_of(t.tip).substr(0, 16).c_str(), static_cast<unsigned long long>(t.x),
-                                static_cast<unsigned long long>(t.h), static_cast<unsigned>(t.hf),
-                                static_cast<unsigned long long>(t.d), static_cast<unsigned long long>(t.reward),
-                                t.txs.size(), static_cast<unsigned long long>(t.coinbase), hex_of(t.p_r).substr(0, 16).c_str(),
-                                net.known ? "" : " (no network block: P_r is not the source's parent)");
-                } else if (t.status == pb::TemplateStatus::NoTemplate) {
-                    template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
-                } else {
-                    jobs.clear();
-                }
+                pb::PathbTemplate none;
+                none.status = pb::TemplateStatus::Defer;
+                return none;
             }
-        }
+            cur_cands = candidates_of(*md);
+            pb::PathbTemplate t = relay->with_node([&](pb::PathbNode& n) { return n.make_template(unix_now_s()); });
+            tstatus = t.status;
+            tstatus_why.clear();
+            fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
+            if (t.status == pb::TemplateStatus::Ok) {
+                if (md->prev_id == t.p_r && md->height == t.h) {
+                    net.known = true;
+                    net.difficulty_lo = md->difficulty.lo;
+                    net.difficulty_hi = md->difficulty.hi;
+                    net.seed = md->seed_hash;
+                    net.next_seed = md->next_seed_hash;
+                } else if (const auto sd = nn->index().seed_hash_for_height(t.h)) {
+                    net.seed = *sd;
+                }
+            } else if (t.status == pb::TemplateStatus::NoTemplate) {
+                template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
+            }
+            return t;
+        };
+        ops.clear = [&] { jobs.clear(); };
+        ops.lane_update = [&] {
+            const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
+            if (edge.suspend_edge || edge.resume_edge)
+                std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
+                            LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
+                            static_cast<unsigned long long>(nv.hold.h_hold));
+            if (nv.hold.hold && edge.suspend_edge)
+                std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n",
+                            static_cast<unsigned>(nv.hold.epoch_cur), static_cast<unsigned long long>(nv.hold.x),
+                            static_cast<unsigned long long>(nv.hold.h_hold));
+        };
+        ops.lane_suspended = [&] { return lane_state.suspended(); };
+        ops.listener_suspended = [&] { return listener.lane_suspended(); };
+        ops.view_best = [&] { return nv.best; };
+        ops.has_template = [&] { return jobs.has_template(); };
+        ops.current = [&] { return jobs.current(); };
+        ops.drain = [&](bool closed) {
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+            if (!cpu_miner) return;
+            mine::MinerHit h;
+            std::size_t dropped = 0;
+            while (cpu_miner->pop_hit(h)) {
+                if (closed)
+                    ++dropped;
+                else
+                    on_hit(h);
+            }
+            if (dropped != 0) {
+                mine_gate_dropped += dropped;
+                std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", dropped);
+            }
+#else
+            (void)closed;
+#endif
+        };
+        ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
+            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h); });
+        };
+        ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
+            const std::uint32_t tid = jobs.set_template(t, net);
+            template_kept = false;
+            ++templates;
+            if (const auto b = pbs::stratum_budget_of(t.d, g_stratum_min_diff_shift))
+                listener.set_stratum_budget(b->min_diff, b->refill_per_t);
+            std::printf("template %u: tip=%s x=%llu h=%llu hf=%u d=%llu R=%llu n_tx=%zu cb=%llu P_r=%s list=%zu seq=%llu%s\n",
+                        tid, hex_of(t.tip).substr(0, 16).c_str(), static_cast<unsigned long long>(t.x),
+                        static_cast<unsigned long long>(t.h), static_cast<unsigned>(t.hf),
+                        static_cast<unsigned long long>(t.d), static_cast<unsigned long long>(t.reward), t.txs.size(),
+                        static_cast<unsigned long long>(t.coinbase), hex_of(t.p_r).substr(0, 16).c_str(),
+                        t.carried ? t.carried->bodies.size() : 0,
+                        static_cast<unsigned long long>(t.carried ? t.carried->seq : 0),
+                        net.known ? "" : " (no network block: P_r is not the source's parent)");
+            return tid;
+        };
+        ops.reissue = [&](const std::shared_ptr<const pb::CarriedSet>& set) {
+            const std::uint32_t tid = jobs.reissue(set);
+            std::printf("template %u: re-issued with the carried list of tip=%s list=%zu seq=%llu\n", tid,
+                        set ? hex_of(set->tip).substr(0, 16).c_str() : "-", set ? set->bodies.size() : 0,
+                        static_cast<unsigned long long>(set ? set->seq : 0));
+            return tid;
+        };
+        ops.notify = [&] { listener.notify_new_template(); };
+        ops.apply_gate = [&] {
+            return apply_lane_gate(listener, lane_state.suspended(), [&]() {
+                const std::optional<pb::PathbTemplate> cur = jobs.current();
+                return cur && cur->tip == nv.best;
+            });
+        };
+        const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
+        const bool gate_closed = pass.gate_closed;
+        if (pass.action == pb::TickAction::VoidDrop)
+            std::printf("template dropped: its tip is not the best tip at the carried-list tick; the next pass attempts "
+                        "(drops=%llu)\n", static_cast<unsigned long long>(serve_state.drops));
+        else if (pass.action == pb::TickAction::Void)
+            std::printf("carried list void: the held template's tip is not the best tip (voids=%llu)\n",
+                        static_cast<unsigned long long>(serve_state.voids));
+        if (pass.mismatch)
+            std::printf("%slane gate: preview=%s gate=%s%s (preview-mismatch=%llu drop=%llu)\n",
+                        pass.action == pb::TickAction::VoidDrop ? "" : "ALARM: ", pass.preview_closed ? "closed" : "open",
+                        gate_closed ? "closed" : "open",
+                        pass.action == pb::TickAction::VoidDrop ? " on a pass that dropped its template" : "",
+                        static_cast<unsigned long long>(serve_state.gate_mismatch),
+                        static_cast<unsigned long long>(serve_state.drop_mismatch));
 
         {  // a store not caught up building templates while a peer's HELLO tip is not held and no verified header wins
             const bool uc = relay->with_node([](pb::PathbNode& n) { return n.unverified_claims(); });
@@ -1716,45 +1868,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             last_tstatus_why = tstatus_why;
         }
 
-        // 4. job withdrawal: HOLD and FORK-FUSE close the stratum gate (logins park)
-        const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
-        if (edge.suspend_edge || edge.resume_edge)
-            std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
-                        LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
-                        static_cast<unsigned long long>(nv.hold.h_hold));
-        if (nv.hold.hold && edge.suspend_edge)
-            std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n", static_cast<unsigned>(nv.hold.epoch_cur),
-                        static_cast<unsigned long long>(nv.hold.x), static_cast<unsigned long long>(nv.hold.h_hold));
-        const bool gate_closed = apply_lane_gate(listener, lane_state.suspended(), [&]() {
-            const std::optional<pb::PathbTemplate> cur = jobs.current();
-            return cur && cur->tip == nv.best;
-        });
         last_best = nv.best;
         have_state = true;
 
-        // 5. --mine (W-E5b): the miner's job is PathbNode::make_job for its own session
+        // 5. --mine (W-E5b): the miner's job is PathbNode::make_job for its own session; the hits found after the drain
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (cpu_miner) {
-            const auto on_hit = [&](const mine::MinerHit& h) {
-                if (h.network) {
-                    ++mine_blocks;
-                    sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
-                }
-                if (h.share || h.network) {
-                    ++mine_hits;
-                    strat::AcceptedShare acc;
-                    acc.template_id = h.template_id;
-                    acc.extra_nonce = h.extra_nonce;
-                    acc.nonce = h.nonce;
-                    acc.pow_hash = h.pow_hash;
-                    acc.achieved_target = h.achieved_target;
-                    acc.height = h.height;
-                    acc.is_network_block = h.network;
-                    acc.worker = "cpu-miner";
-                    acc.address = cfg.payout_address;
-                    sink.on_accepted_share(acc);
-                }
-            };
             if (mine_slot.withdraw_due(jobs)) {  // the template is withdrawn: no job is current for the miner
                 const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, gate_closed, on_hit);
                 mine_gate_dropped += w.dropped;
@@ -1893,16 +2012,24 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const o2::StratumListenerStats ls = listener.stats();
             std::printf("  stratum: conns=%llu active=%llu logins=%llu parked=%llu shares=%llu rejected=%llu "
-                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu) jobs=%llu "
-                        "min-diff=%llu gate=%s\n",
+                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu) "
+                        "demoted=%llu (live %llu, dead %llu, sealed %llu, evicted %llu, watched %zu) jobs=%llu "
+                        "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
                         static_cast<unsigned long long>(ls.connections), static_cast<unsigned long long>(ls.active),
                         static_cast<unsigned long long>(ls.logins), static_cast<unsigned long long>(ls.parked_logins),
                         static_cast<unsigned long long>(ls.accepted_shares), static_cast<unsigned long long>(ls.rejected_submits),
                         static_cast<unsigned long long>(own_shares.load()), static_cast<unsigned long long>(own_placed.load()),
                         static_cast<unsigned long long>(own_pending.load()), static_cast<unsigned long long>(own_other.load()),
                         static_cast<unsigned long long>(own_below_d.load()), static_cast<unsigned long long>(own_stale.load()),
+                        static_cast<unsigned long long>(nv.demoted.own), static_cast<unsigned long long>(nv.demoted.live),
+                        static_cast<unsigned long long>(nv.demoted.dead), static_cast<unsigned long long>(nv.demoted.sealed),
+                        static_cast<unsigned long long>(nv.demoted.evicted), nv.demoted_watched,
                         static_cast<unsigned long long>(jobs.issued_count()),
-                        static_cast<unsigned long long>(listener.min_difficulty_effective()), gate_closed ? "closed" : "open");
+                        static_cast<unsigned long long>(listener.min_difficulty_effective()), gate_closed ? "closed" : "open",
+                        static_cast<unsigned long long>(serve_state.gate_mismatch),
+                        static_cast<unsigned long long>(serve_state.drop_mismatch),
+                        static_cast<unsigned long long>(nv.carried_seq), static_cast<unsigned long long>(serve_state.reissues),
+                        static_cast<unsigned long long>(serve_state.drops));
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
                 std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
@@ -2101,6 +2228,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
 #endif
     listener.stop();
+    rxio.keyer->stop();
     relay->stop();
     {
         std::string w;
@@ -2338,6 +2466,9 @@ static void print_help() {
             "  --relay-ban-seconds <s>      address ban\n"
             "  --relay-verify-threads <n>   RandomX verify workers (0 = auto)\n"
             "  --relay-solicited-credits <n>  --relay-parked-max <n>\n"
+            "  --relay-frame-rate-x <n>  --relay-frame-burst <n>  --relay-frame-start <n>  --relay-frame-keys <n>\n"
+            "  --relay-own-asks-max <n>\n"
+            "  --relay-park-retry-ms <ms>   a parked job's wait before its next try (default 500; 100 .. 2000)\n"
             "  --relay-keepalive-ms <ms>    PING interval (default 5000; 0 = off)\n"
             "  --relay-silence-timeout-ms <ms>  drop a silent link (default 25000; 0 = never)\n"
             "  --relay-peer-valid-rate <r>  valid objects per peer per second (default and floor 1.7; raise only)\n"
@@ -2549,6 +2680,17 @@ int main(int argc, char** argv) {
             else if (a == "--relay-verify-threads") g_relay_verify_threads = u32();
             else if (a == "--relay-solicited-credits") g_relay_solicited = u32();
             else if (a == "--relay-parked-max") g_relay_parked_max = static_cast<std::size_t>(u64());
+            else if (a == "--relay-frame-rate-x") g_relay_frame_rate_x = u64();
+            else if (a == "--relay-frame-burst") g_relay_frame_burst = u64();
+            else if (a == "--relay-frame-start") g_relay_frame_start = u64();
+            else if (a == "--relay-frame-keys") g_relay_frame_keys = static_cast<std::size_t>(u64());
+            else if (a == "--relay-own-asks-max") g_relay_own_asks_max = static_cast<std::size_t>(u64());
+            else if (a == "--relay-park-retry-ms") {
+                g_relay_park_retry_ms = u32();
+                if (*g_relay_park_retry_ms < pb::kParkRetryMsMin || *g_relay_park_retry_ms > pb::kParkRetryMsMax)
+                    throw cs::UsageError(a + " wants an integer " + std::to_string(pb::kParkRetryMsMin) + " .. " +
+                                         std::to_string(pb::kParkRetryMsMax));
+            }
             else if (a == "--relay-keepalive-ms") g_relay_keepalive_ms = u32();
             else if (a == "--relay-silence-timeout-ms") g_relay_silence_ms = u32();
             else if (a == "--relay-peer-valid-rate") {

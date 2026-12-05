@@ -231,9 +231,10 @@ inline std::string lane_digest(KatNode& n) {
 }
 
 // A joined-shape copy of a node's store: first_pos = root + 1 - N_rt, root_pos
-// = root (its S kept, the AR joiner seed there), base_pos = base, the base's
-// leaf count and peaks at the joined MMR's start lc(H(root)) (F-5; the leaves
-// below it gone), the records below the root headers without S, K_BLO = root + 1.
+// = root (its S kept, the AR joiner seed there), base_pos (the store base, set
+// by hand) = base, the base's leaf count and peaks at the joined MMR's start
+// lc(H(root)) (F-5; the leaves below it gone), the records below the root
+// headers without S, K_BLO = root + 1.
 inline MemoryKv joined_shape(const MemoryKv& from, KatNode& n, std::uint64_t root, std::uint64_t base) {
     MemoryKv kv = from;
     pb::StoreHead h = *pb::decode_phead(kv.data[pb::store_keys::phead(0)]);

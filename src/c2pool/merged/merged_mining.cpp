@@ -1562,6 +1562,7 @@ bool MergedMiningManager::apply_fetch_locked(size_t index, FetchResult& r)
         break;
     case Kind::new_work:
         chain.current_work = std::move(r.work);
+        update_check_difficulty();
         changed = true;
         if (r.via_failover)
             break;
@@ -1785,6 +1786,19 @@ struct MergedMiningManager::SubmitJob
     double                               difficulty{0.0};
     SubmitVerdict                        verdict;
 };
+
+void MergedMiningManager::update_check_difficulty()
+{
+    // The easiest target of any chain: try_submit_merged_blocks checks a
+    // parent hash against every chain's current target.
+    double easiest = 0.0;
+    for (const auto& c : m_chains) {
+        if (c.current_work.target.IsNull()) continue;
+        const double d = chain::target_to_difficulty(c.current_work.target);
+        if (d > 0.0 && (easiest == 0.0 || d < easiest)) easiest = d;
+    }
+    m_check_difficulty.store(easiest * (1.0 - kCheckDifficultyMargin), std::memory_order_release);
+}
 
 void MergedMiningManager::try_submit_merged_blocks(
     const std::string& parent_header_hex,
@@ -2831,11 +2845,11 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
 
-// [v36-audit C4] Output ordering here is NODE-LOCAL and NOT consensus-bearing:
-// the assembled DOGE coinbase is submitted only to dogecoind, which accepts any
-// valid ordering. The sharechain commits to merged work via the AuxPoW merkle
-// proof, not by re-deriving these outputs across peers. Donation split + dust
-// tiebreak below are deterministic purely for stable local block assembly.
+// The output order, the donation split and the dust tie-break here are
+// consensus for LTC shares: LTC peers rebuild this coinbase
+// (src/impl/ltc/share_check.hpp verify_merged_coinbase_commitment) and refuse
+// a share whose merged block commits to another, so a change here splits the
+// share chain.
 // The donation output, always last, pays merged_donation_script() (the single
 // P2PKH key, merged_donation.hpp); every payout entry with that script or the
 // combined P2SH the aux coinbase paid before is folded into it.

@@ -28,8 +28,9 @@
 //     is folded into coinbasevalue via resolve_coinbase_value (#207), never
 //     fabricated, and transactions[] is passed through build_work_template
 //     verbatim.
-//   * previousblockhash is emitted ONLY when HeaderChain::tip_hash() carries a
-//     real tip id, rendered through the coin/hash_format.hpp SSOT so it is
+//   * previousblockhash is emitted ONLY when HeaderChain::template_tip_hash()
+//     carries a real tip id (a tip whose own PoW the chain verified), rendered
+//     through the coin/hash_format.hpp SSOT so it is
 //     byte-identical to the stratum caller's previousblockhash.
 //   * bits is HELD BACK (MultiShield V4 next-target is a 5-algo global window
 //     == V37; a Scrypt-only walk would emit a known-wrong difficulty). It
@@ -123,7 +124,7 @@ public:
         in.median_time_past = m_chain.median_time_past();
         in.curtime          = curtime;
         in.transactions     = std::move(sel.transactions);
-        if (auto th = m_chain.tip_hash()) {
+        if (auto th = m_chain.template_tip_hash()) {   // a tip whose own PoW was verified
             in.previousblockhash = u256_be_display_hex(*th);
             // #179: real DigiByte-Core MultiShield V4 next-target from the synced
             // header chain (SAME SSOT as the stratum work source), replacing the

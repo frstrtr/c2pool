@@ -602,6 +602,166 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRestoresIdenticalSet)
     EXPECT_FALSE(fold.have_coin({cb1_id, 0}));
 }
 
+// #2069: undo of a block whose txs spend each other. Block h=3 carries
+// {cb3, A: x -> a0, B: a0 -> b0}, where x is a coin from h=1 and a0 is created
+// AND spent inside h=3. dashd's DisconnectBlock walks the txs in reverse and,
+// per tx, removes its outputs before restoring its inputs, so an output the
+// block itself created never survives the undo. After disconnect_tip the set
+// must be exactly the h=2 set: x present, a0 / b0 / cb3:0 absent, and the
+// set hash byte-identical to the never-connected one. The same block must
+// then fold again (the reorg-back case).
+TEST(ReplayUtxoFoldTest, DisconnectTipDropsIntraBlockSpentOutput)
+{
+    TmpDir tmp;
+    ReplayUtxoFoldOptions opts;
+    opts.flush_interval = 1;
+    ReplayUtxoFold fold(opts);
+    ASSERT_TRUE(fold.open(tmp.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{5000, p2pkh(0x11)}});
+    const uint256 x_id = dash_txid(cb1);
+    ASSERT_TRUE(fold.on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto cb2 = make_coinbase(2, {{5000, p2pkh(0x22)}});
+    ASSERT_TRUE(fold.on_replay_block(2, fake_block_hash(2), make_block({cb2})));
+
+    auto before = fold.hash_serialized_2();
+    ASSERT_TRUE(before.has_value());
+
+    auto cb3 = make_coinbase(3, {{5000, p2pkh(0x33)}});
+    const uint256 cb3_id = dash_txid(cb3);
+    auto tx_a = make_spend({{x_id, 0}}, {{4500, p2pkh(0xA0)}});
+    const uint256 a_id = dash_txid(tx_a);
+    auto tx_b = make_spend({{a_id, 0}}, {{4000, p2pkh(0xB0)}});
+    const uint256 b_id = dash_txid(tx_b);
+    auto blk3 = make_block({cb3, tx_a, tx_b});
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3))
+        << fold.refusal();
+    EXPECT_FALSE(fold.have_coin({x_id, 0}));
+    EXPECT_FALSE(fold.have_coin({a_id, 0})) << "a0 is spent inside h=3";
+    EXPECT_TRUE(fold.have_coin({b_id, 0}));
+
+    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    EXPECT_EQ(fold.best_height(), 2u);
+    EXPECT_TRUE(fold.have_coin({x_id, 0}))
+        << "the coin h=3 spent from an earlier block is restored";
+    EXPECT_FALSE(fold.have_coin({a_id, 0}))
+        << "a0 was created by h=3 itself; undoing h=3 must not bring it back";
+    EXPECT_FALSE(fold.have_coin({b_id, 0}));
+    EXPECT_FALSE(fold.have_coin({cb3_id, 0}));
+
+    auto after = fold.hash_serialized_2();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->hash.GetHex(), before->hash.GetHex())
+        << "connect+disconnect must be byte-identical to never-connected";
+
+    // Reorg back onto the same block: it must fold again (an a0 left over
+    // from the undo would be refused as an existing unspent output).
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3))
+        << fold.refusal();
+    EXPECT_FALSE(fold.have_coin({a_id, 0}));
+    EXPECT_TRUE(fold.have_coin({b_id, 0}));
+}
+
+// #2069, wider shapes: one tx spending two outputs created earlier in the same
+// block, inside a three-deep chain. h=3 = {cb3, A: x -> a0,a1, B: a0 -> b0,
+// C: a1,b0 -> c0}. Undo leaves exactly the h=2 set.
+TEST(ReplayUtxoFoldTest, DisconnectTipDropsDeepAndFanInIntraBlockOutputs)
+{
+    TmpDir tmp;
+    ReplayUtxoFoldOptions opts;
+    opts.flush_interval = 1;
+    ReplayUtxoFold fold(opts);
+    ASSERT_TRUE(fold.open(tmp.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{9000, p2pkh(0x11)}});
+    const uint256 x_id = dash_txid(cb1);
+    ASSERT_TRUE(fold.on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto cb2 = make_coinbase(2, {{5000, p2pkh(0x22)}});
+    ASSERT_TRUE(fold.on_replay_block(2, fake_block_hash(2), make_block({cb2})));
+    auto before = fold.hash_serialized_2();
+    ASSERT_TRUE(before.has_value());
+
+    auto cb3  = make_coinbase(3, {{5000, p2pkh(0x33)}});
+    auto tx_a = make_spend({{x_id, 0}}, {{4000, p2pkh(0xA0)}, {4000, p2pkh(0xA1)}});
+    const uint256 a_id = dash_txid(tx_a);
+    auto tx_b = make_spend({{a_id, 0}}, {{3500, p2pkh(0xB0)}});
+    const uint256 b_id = dash_txid(tx_b);
+    auto tx_c = make_spend({{a_id, 1}, {b_id, 0}}, {{7000, p2pkh(0xC0)}});
+    const uint256 c_id = dash_txid(tx_c);
+    auto blk3 = make_block({cb3, tx_a, tx_b, tx_c});
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
+    EXPECT_TRUE(fold.have_coin({c_id, 0}));
+
+    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    EXPECT_TRUE(fold.have_coin({x_id, 0}));
+    for (const auto& op : std::vector<::core::coin::Outpoint>{
+             {a_id, 0}, {a_id, 1}, {b_id, 0}, {c_id, 0}, {dash_txid(cb3), 0}})
+        EXPECT_FALSE(fold.have_coin(op)) << op.txid.GetHex().substr(0, 16) << ":" << op.index;
+    auto after = fold.hash_serialized_2();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->hash.GetHex(), before->hash.GetHex());
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
+}
+
+// #2069, refusals: disconnect_tip given a body that does not match the stored
+// undo record must refuse BEFORE touching the set, so the fold stays exactly
+// at the tip (same coins, same set hash) and the right body still undoes it.
+// Two wrong bodies: one with a tx missing, and one with the same shape (same
+// tx count, same input counts) whose last tx spends a different coin.
+TEST(ReplayUtxoFoldTest, DisconnectTipRefusesMismatchedBodyWithoutWriting)
+{
+    TmpDir tmp;
+    ReplayUtxoFoldOptions opts;
+    opts.flush_interval = 1;
+    ReplayUtxoFold fold(opts);
+    ASSERT_TRUE(fold.open(tmp.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{5000, p2pkh(0x11)}});
+    const uint256 x_id = dash_txid(cb1);
+    ASSERT_TRUE(fold.on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto cb2 = make_coinbase(2, {{5000, p2pkh(0x22)}});
+    const uint256 y_id = dash_txid(cb2);
+    ASSERT_TRUE(fold.on_replay_block(2, fake_block_hash(2), make_block({cb2})));
+    auto at_h2 = fold.hash_serialized_2();
+    ASSERT_TRUE(at_h2.has_value());
+
+    auto cb3  = make_coinbase(3, {{5000, p2pkh(0x33)}});
+    auto tx_a = make_spend({{x_id, 0}}, {{4500, p2pkh(0xA0)}});
+    const uint256 a_id = dash_txid(tx_a);
+    auto tx_b = make_spend({{a_id, 0}}, {{4000, p2pkh(0xB0)}});
+    const uint256 b_id = dash_txid(tx_b);
+    auto blk3 = make_block({cb3, tx_a, tx_b});
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
+    auto at_h3 = fold.hash_serialized_2();
+    ASSERT_TRUE(at_h3.has_value());
+
+    auto expect_untouched = [&](const char* what) {
+        EXPECT_EQ(fold.best_height(), 3u) << what;
+        EXPECT_TRUE(fold.have_coin({b_id, 0})) << what;
+        EXPECT_TRUE(fold.have_coin({y_id, 0})) << what;
+        EXPECT_FALSE(fold.have_coin({x_id, 0})) << what;
+        EXPECT_FALSE(fold.have_coin({a_id, 0})) << what;
+        auto now = fold.hash_serialized_2();
+        ASSERT_TRUE(now.has_value()) << what;
+        EXPECT_EQ(now->hash.GetHex(), at_h3->hash.GetHex()) << what;
+    };
+
+    // A tx missing from the body.
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a})));
+    expect_untouched("short body");
+
+    // Same shape, different last tx: spends y (cb2:0) instead of a0.
+    auto tx_b_other = make_spend({{y_id, 0}}, {{4000, p2pkh(0xB0)}});
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_other})));
+    expect_untouched("same-shape body");
+
+    // The right body still undoes h=3 exactly.
+    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    auto after = fold.hash_serialized_2();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->hash.GetHex(), at_h2->hash.GetHex());
+}
+
 TEST(ReplayUtxoFoldTest, EmptyVinSpecialTxShapeFoldsOutputsOnly)
 {
     // Asset-unlock (type 9) shape: NO inputs, plain vouts — must fold its
@@ -809,6 +969,44 @@ TEST(FoldLiveController, ReorgUndoRestoresCoinSpentOnlyOnOrphanedBranch)
         EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
             << "coin spent only on the orphaned branch is restored";
     }
+    EXPECT_FALSE(ctl.reorg_stranded());
+}
+
+// #2069 through the live path: a reorg that orphans a block with an
+// intra-block spend chain (x -> a0 -> b0) leaves a0 unspendable. The fee
+// lookup reads this same fold, so an a0 left behind would price a tx whose
+// parent is not on the chain.
+TEST(FoldLiveController, ReorgUndoLeavesNoIntraBlockOutput)
+{
+    TmpDir dir;
+    auto fold = std::make_shared<ReplayUtxoFold>();
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    const uint256 X = dash_txid(cb1);
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+
+    FoldLiveController ctl(fold);
+    auto cb2  = make_coinbase(2, {{1, p2pkh(0xBB)}});
+    auto tx_a = make_spend({{X, 0}}, {{90000, p2pkh(0xA0)}});
+    const uint256 A = dash_txid(tx_a);
+    auto tx_b = make_spend({{A, 0}}, {{80000, p2pkh(0xB0)}});
+    const uint256 B = dash_txid(tx_b);
+    ASSERT_TRUE(ctl.on_block_connected(make_block({cb2, tx_a, tx_b}), 2));
+
+    auto canonical = [&](uint32_t h) -> std::optional<uint256> {
+        if (h == 1) return fake_block_hash(1);
+        if (h == 2) return fake_block_hash(0xBEEF);   // != orphan h2 identity
+        return std::nullopt;
+    };
+    EXPECT_TRUE(ctl.handle_reorg(canonical));
+    EXPECT_EQ(fold->best_height(), 1u);
+    ::core::coin::Coin c;
+    EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(X, 0), c))
+        << "x was spent only on the orphaned branch";
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
+        << "a0 existed only inside the orphaned block";
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(B, 0), c));
     EXPECT_FALSE(ctl.reorg_stranded());
 }
 
