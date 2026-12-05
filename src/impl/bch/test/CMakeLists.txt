@@ -363,6 +363,12 @@ if(BUILD_TESTING)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp"
         BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp")
+    # Stratum latency refresh KAT (stratum_worker_rtt_test.cpp, BCH half of the
+    # DASH fix in #2033) rides the same EXISTING allowlisted target: it drives
+    # the real BCHWorkSource worker registry, which this target already compiles
+    # (stratum/work_source.cpp). Invoked from main() via
+    # run_stratum_worker_rtt_checks(); no new executable, no build.yml change.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE stratum_worker_rtt_test.cpp)
     # Dashboard feeds KAT (bch.voidbind 2026-11-29): pool_hash_rate from the
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().

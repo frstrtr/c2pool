@@ -78,6 +78,9 @@ int run_self_connection_ban_checks();
 int run_v35_address_kat_checks();
 int run_v35_gentx_kat_checks();
 int run_pool_dialer_redial_checks();
+// Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
+// its own TU, run from this already-allowlisted executable.
+int run_stratum_worker_rtt_checks();
 int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
@@ -194,6 +197,8 @@ int main() {
 
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
+    // Stratum latency refresh: a submit-time RTT replaces the authorize one.
+    failures += run_stratum_worker_rtt_checks();
     failures += run_dashboard_feeds_checks();
 
     // Per-peer remembered-tx cap: both handlers and the send side.
