@@ -670,7 +670,8 @@ TEST(DashHeaderChainDiag, BackfillProgressBaselinesThenReports) {
 //       verbosity 1 partially.
 //   (b) REFUSE what needs bodies, NAMING the reason and the remedies, in a
 //       shape no empty answer can imitate.
-//   (c) archive mode is the remedy the refusal itself advertises.
+//   (c) the refusal itself names the remedy (an external daemon RPC); it
+//       never offers archive mode, which is not planned (#1147).
 //
 // The regression these pin is the one that motivated the whole task: an
 // unwired seam answered HTTP 200 with a well-formed EMPTY document, so a dead
@@ -773,14 +774,14 @@ TEST(DashDaemonlessBlockData, GetBlockRawAndDecodedShapesAreRefusedWithRemedies)
     for (int verbosity : {0, 2}) {
         auto r = chain_rpc::getblock(*mc.hc, h, verbosity, mc.tip_time + 60);
         expect_is_refusal(r, chain_rpc::CODE_REQUIRES_BLOCK_BODIES);
-        // Both product choices are advertised in the payload itself, so the
-        // operator never has to consult docs to learn the way out.
+        // The remedy is advertised in the payload itself, so the operator
+        // never has to consult docs to learn the way out. Archive mode is not
+        // planned (#1147), so neither the list nor the prose offers it.
         ASSERT_TRUE(r.contains("requires")) << r.dump(2);
         auto req = r["requires"];
         EXPECT_NE(std::find(req.begin(), req.end(), "external-daemon-rpc"), req.end())
             << r.dump(2);
-        EXPECT_NE(std::find(req.begin(), req.end(), "archive-mode"), req.end())
-            << r.dump(2);
+        EXPECT_EQ(r.dump().find("archive"), std::string::npos) << r.dump(2);
     }
 }
 
@@ -788,15 +789,17 @@ TEST(DashDaemonlessBlockData, GetRawTransactionNamesBOTHMissingCapabilities) {
     auto r = chain_rpc::getrawtransaction(
         "0000000000000000000000000000000000000000000000000000000000000001");
     expect_is_refusal(r, chain_rpc::CODE_REQUIRES_BLOCK_BODIES);
-    // Archive mode ALONE does not fix this one: without a txid->block index we
-    // still cannot find which body to open. Saying so prevents an operator
-    // paying the archive disk cost and finding the query still refuses.
+    // Bodies alone do not fix this one: without a txid->block index we still
+    // cannot find which body to open, so the second code stays and the prose
+    // asks for transaction indexing on the daemon behind the RPC.
     EXPECT_EQ(r.value("also_requires", std::string()), chain_rpc::CODE_REQUIRES_TX_INDEX);
     auto req = r["requires"];
-    EXPECT_NE(std::find(req.begin(), req.end(), "archive-mode+txindex"), req.end())
+    EXPECT_NE(std::find(req.begin(), req.end(), "external-daemon-rpc"), req.end())
         << r.dump(2);
-    EXPECT_EQ(std::find(req.begin(), req.end(), "archive-mode"), req.end())
-        << "plain archive-mode must NOT be offered as a sufficient remedy here: "
+    EXPECT_NE(r.value("error", std::string()).find("transaction indexing"), std::string::npos)
+        << r.dump(2);
+    EXPECT_EQ(r.dump().find("archive"), std::string::npos)
+        << "archive mode is not planned (#1147) and must not be offered: "
         << r.dump(2);
 }
 
