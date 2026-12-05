@@ -13,6 +13,8 @@
 #include <core/target_utils.hpp>
 
 #include <map>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include <chrono>
 
@@ -259,8 +261,17 @@ struct Formatter
 
 using ShareType = chain::ShareVariants<Formatter, Share, NewShare, SegwitMiningShare, PaddingBugfixShare, MergedMiningShare>;
 
+// A share type below 35 is an obsolete share (p2pool-dgb-scrypt@22761e7
+// data.py:57-59 load_share): refused before it is parsed.
+inline void refuse_obsolete_share_type(int64_t type)
+{
+    if (type < PaddingBugfixShare::version)
+        throw std::invalid_argument("obsolete share version " + std::to_string(type));
+}
+
 inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
+    refuse_obsolete_share_type(static_cast<int64_t>(rshare.type));
     auto stream = rshare.contents.as_stream();
     auto share = ShareType::load(rshare.type, stream);
     share.ACTION({ obj->peer_addr = peer_addr; });
@@ -270,6 +281,7 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 template <typename StreamType>
 inline ShareType load_share(int64_t version, StreamType& is, NetService peer_addr)
 {
+    refuse_obsolete_share_type(version);
     auto share = ShareType::load(version, is);
     share.ACTION({ obj->peer_addr = peer_addr; });
     return share;

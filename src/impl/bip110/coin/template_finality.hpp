@@ -8,11 +8,11 @@
 // final in that block (IsFinalTx at the height and the median time past,
 // BIP68 relative lock-times), with its in-pool children.
 //
-// A median time past is the median nTime of a block and up to 10 of its
+// A median time past is the median block time (block.hpp) of a block and up to 10 of its
 // ancestors (11 blocks, fewer only down to genesis), on the branch walked
 // back from the template's tip by previous-block links (BranchTimes). A
 // header the window needs that the branch does not hold, or a null header
-// (nTime 0, or a null previous-block link above height 0: a checkpoint root
+// (block time 0, or a null previous-block link above height 0: a checkpoint root
 // seeded without its header), leaves the median unknown: with the tip's
 // unknown there is no cutoff, and the filter leaves every candidate out.
 
@@ -34,11 +34,12 @@
 
 namespace bip110::coin {
 
-/// The nTimes of the branch that ends at `tip` (height `tip_height`), walked
-/// back by previous-block links (`header_of(hash)`: an entry with `header`
-/// and `height`, or nullopt): the nTime at a height of the branch; nullopt
+/// The block times (block.hpp block_time) of the branch that ends at `tip`
+/// (height `tip_height`), walked back by previous-block links
+/// (`header_of(hash)`: an entry with `header` and `height`, or nullopt): the
+/// block time at a height of the branch; nullopt
 /// above the tip, or at and below a header the walk cannot take (not held,
-/// at another height, or a null header: nTime 0, or a null previous-block
+/// at another height, or a null header: block time 0, or a null previous-block
 /// link above height 0). Each header is looked up once.
 template <typename Entry>
 class BranchTimes
@@ -66,12 +67,12 @@ private:
     {
         const auto e = m_header_of(m_next);
         const uint32_t expected = m_tip_height - static_cast<uint32_t>(m_times.size());
-        if (!e || e->height != expected || e->header.m_timestamp == 0
+        if (!e || e->height != expected || block_time(e->header) == 0
             || (e->height > 0 && e->header.m_previous_block.IsNull())) {
             m_stopped = true;
             return;
         }
-        m_times.push_back(static_cast<int64_t>(e->header.m_timestamp));
+        m_times.push_back(static_cast<int64_t>(block_time(e->header)));
         if (e->height == 0)
             m_stopped = true;
         else

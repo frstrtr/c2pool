@@ -338,6 +338,8 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/node_interface.hpp>
 #include <impl/ltc/coin/header_chain.hpp>
 #include <impl/ltc/coin/mempool.hpp>
+#include <impl/ltc/coin/script_flags.hpp>    // the LTC pool's script checks (#2462)
+#include <impl/doge/coin/script_flags.hpp>   // the DOGE pool's
 #include <impl/ltc/coin/mweb_builder.hpp>
 #include <c2pool/ltc/mweb_topology_state.hpp>
 #include <impl/ltc/coin/template_builder.hpp>
@@ -2833,6 +2835,9 @@ int main(int argc, char* argv[]) {
             auto ltc_mweb_ext_src = std::make_unique<ltc::coin::mweb_ext::MwebExtSource>(ltc_mweb_ext);
             std::unique_ptr<ltc::coin::mweb_ext::MwebExtPoller> ltc_mweb_ext_poller;
             auto ltc_mweb_ext_alive = std::make_shared<std::atomic<bool>>(true);
+            // The pools' script checks drop a peer on the io_context
+            // (Mempool::set_on_drop_peer); none once shutdown has begun.
+            auto script_drop_alive = std::make_shared<std::atomic<bool>>(true);
             std::unique_ptr<ltc::coin::MWEBTracker>     mweb_tracker;
             std::unique_ptr<ltc::coin::EmbeddedCoinNode> embedded_node;
             // The header-validation pools (LTC, DOGE, NMC): their tasks use the
@@ -2900,6 +2905,7 @@ int main(int argc, char* argv[]) {
                 //    more blocks, headers or txs), the merged-mining poll, the
                 //    MWEB extension's getblocktemplate poller.
                 ltc_mweb_ext_alive->store(false);
+                script_drop_alive->store(false);
                 if (ltc_mweb_ext_poller)
                     ltc_mweb_ext_poller->stop();
                 web_server.stop();
@@ -2918,6 +2924,10 @@ int main(int argc, char* argv[]) {
                 //    connected); then the compute thread, whose think+clean
                 //    cycle takes seconds.
                 std::vector<std::string> still_running = worker_pools.stop_and_join(POOLS_DEADLINE);
+                // The LTC pool's script worker (the DOGE pool's stops with
+                // shutdown_stop_merged): pending checks dropped, joined.
+                if (embedded_pool)
+                    embedded_pool->stop_script_worker();
                 if (shutdown_join_lane && !shutdown_join_lane(POOLS_DEADLINE))
                     still_running.push_back("DOGE full set");
                 if (ltc_full_pool && !core::stop_and_join_within(ltc_full_pool, POOLS_DEADLINE))
@@ -3228,6 +3238,19 @@ int main(int argc, char* argv[]) {
                 // Relay eligibility: a relayed tx joins a template once the
                 // live local daemon or peers in 2 network groups announced it.
                 embedded_pool->enable_relay_quorum(true);
+                // Script checks: a tx with every input known is checked on the
+                // pool's worker under the next block's consensus flags
+                // (litecoind GetBlockScriptFlags, the network's heights); a
+                // template takes it once they pass. Without them, templates
+                // take no tx (require_script_flags).
+                embedded_pool->require_script_flags();
+                embedded_pool->set_script_flags(
+                    [heights = coin_regtest ? ltc::coin::kLtcRegtestScriptFlagHeights
+                             : settings->m_testnet ? ltc::coin::kLtcTestnetScriptFlagHeights
+                                                   : ltc::coin::kLtcMainnetScriptFlagHeights](uint32_t h) {
+                        return ltc::coin::ltc_script_flags(h, heights);
+                    },
+                    core::coin::verify_tx_scripts);
 
                 // UTXO set for transaction fee computation
                 {
@@ -3514,6 +3537,15 @@ int main(int argc, char* argv[]) {
                     ioc, parent_symbol, p2p_prefix,
                     std::move(ltc_local_daemon),
                     pm_data_dir, ltc_pm_cfg);
+                // A tx whose scripts fail under the mandatory flags: its sender
+                // is dropped on the io_context (never the local daemon).
+                embedded_pool->set_on_drop_peer(
+                    [&ioc, bc = embedded_broadcaster.get(), alive = script_drop_alive](const std::string& key) {
+                        boost::asio::post(ioc, [bc, alive, key]() {
+                            if (alive->load())
+                                bc->drop_peer(key);
+                        });
+                    });
                 LOG_INFO << "[EMB-LTC] Broadcaster: " << ltc_daemon_str
                          << (ltc_pm_cfg.connect_only.empty() ? std::string()
                              : " connect-only (" + std::to_string(ltc_pm_cfg.connect_only.size()) + " peer(s))");
@@ -3549,7 +3581,7 @@ int main(int argc, char* argv[]) {
                         // Against the view the pool prices against (the full set
                         // once it completed: an unknown input is an orphan there).
                         (void)utxo;
-                        auto reject = pool->admit(mtx, pool->utxo());
+                        auto reject = pool->admit(mtx, pool->utxo(), peer_key);
                         if (pool->priced_changes() != priced_before)
                             web_server.trigger_work_refresh_mempool();
                         if (!reject) {
@@ -5182,6 +5214,7 @@ int main(int argc, char* argv[]) {
                                                    const uint256& tip_hash) {
                     if (!pool || !chain)
                         return;
+                    pool->set_tip_hash(tip_hash);
                     if (auto e = chain->get_header(tip_hash))
                         pool->set_lock_time_cutoff(
                             e->height + 1, ltc::coin::TemplateBuilder::median_time_past(*chain, *e),
@@ -5504,6 +5537,9 @@ int main(int argc, char* argv[]) {
                 }
                 ltc::PoolConfig::v3601_activation_time_override = static_cast<uint32_t>(*v3601_activation_time);
             }
+            if (ltc::merged_coinbase_check_mode() == ltc::MergedCoinbaseCheckMode::LOG_ONLY)
+                LOG_WARNING << "[Sharechain] merged coinbase rules: LOG-ONLY (C2POOL_MERGED_COINBASE_CHECK=log): "
+                               "a share that does not pass is logged and accepted";
             if (ltc::PoolConfig::v3601_activation_time() == 0xFFFFFFFFu)
                 LOG_INFO << "[Sharechain] share version 3601 flag day: not scheduled";
             else
@@ -8296,10 +8332,12 @@ int main(int argc, char* argv[]) {
             // lane can run. The DB the explorer reads DOGE blocks from follows
             // the set (doge::coin::UtxoFullState).
             auto doge_full = std::make_shared<doge::coin::UtxoFullState>();
-            shutdown_stop_merged = [&merged_broadcasters, &mm_manager, doge_full]() {
+            shutdown_stop_merged = [&merged_broadcasters, &mm_manager, &doge_pool, doge_full]() {
                 for (auto& [chain_id, b] : merged_broadcasters)
                     if (b)
                         b->stop();
+                if (doge_pool)
+                    doge_pool->stop_script_worker();   // pending checks dropped, joined
                 if (mm_manager)
                     mm_manager->stop();
                 doge_full->stopping = true;
@@ -8491,6 +8529,22 @@ int main(int argc, char* argv[]) {
                         if (!doge_pool) {
                             doge_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
                             doge_pool->enable_relay_quorum(true);   // as the LTC pool
+                            // Script checks, as the LTC pool (dogecoind
+                            // ConnectBlock's flags, the network's heights).
+                            // testnet4alpha (--doge-testnet4alpha) is in no
+                            // Dogecoin Core release's chainparams (1.14.9 and
+                            // master define main, test, regtest): it takes the
+                            // testnet heights, which can only leave DERSIG or
+                            // CLTV off below them, never refuse a tx the
+                            // network takes.
+                            doge_pool->require_script_flags();
+                            doge_pool->set_script_flags(
+                                [heights = coin_regtest ? doge::coin::kDogeRegtestScriptFlagHeights
+                                         : settings->m_testnet ? doge::coin::kDogeTestnetScriptFlagHeights
+                                                               : doge::coin::kDogeMainnetScriptFlagHeights](uint32_t h) {
+                                    return doge::coin::doge_script_flags(h, heights);
+                                },
+                                core::coin::verify_tx_scripts);
                         }
 
                         // The full DOGE UTXO set, built from genesis and strictly
@@ -8932,7 +8986,7 @@ int main(int argc, char* argv[]) {
                                             ltc::coin::note_relayed_tx(*pool, *bc, peer_key, mtx);
                                             // Priced against the set the pool prices against
                                             // (the full set once it is live).
-                                            bool added = pool->add_tx(mtx, pool->utxo());
+                                            bool added = !pool->admit(mtx, pool->utxo(), peer_key);
                                             if (added) {
                                                 auto txid = ltc::coin::compute_txid(mtx);
                                                 LOG_INFO << "[EMB-DOGE] Mempool: tx=" << txid.GetHex().substr(0, 16)
@@ -8940,6 +8994,15 @@ int main(int argc, char* argv[]) {
                                                          << " size=" << pool->size()
                                                          << " fee=" << (pool->contains(txid) ? "pending" : "?");
                                             }
+                                        });
+                                    // A tx whose scripts fail under the mandatory flags:
+                                    // its sender dropped on the io_context (as LTC).
+                                    doge_pool->set_on_drop_peer(
+                                        [&ioc, bc = broadcaster.get(), alive = script_drop_alive](const std::string& key) {
+                                            boost::asio::post(ioc, [bc, alive, key]() {
+                                                if (alive->load())
+                                                    bc->drop_peer(key);
+                                            });
                                         });
                                     LOG_INFO << "DOGE mempool wired via P2P broadcaster";
                                 }
@@ -10805,7 +10868,8 @@ int main(int argc, char* argv[]) {
             // Match p2pool's implicit sync gate: block startup until the
             // parent chain is ready.  p2pool blocks on getblocktemplate()
             // which fails until the daemon is synced.  We block on
-            // HeaderChain::is_synced() (tip within 2 hours of wall clock).
+            // HeaderChain::is_synced() (a tip at most 86400 s behind the wall
+            // clock and at most 7200 s ahead of it).
             //
             // During this loop ioc runs — P2P header sync proceeds — but
             // Stratum is NOT open yet, so miners see "connection refused".
@@ -10815,7 +10879,7 @@ int main(int argc, char* argv[]) {
                 LOG_INFO << "[EMB-LTC] Waiting for header sync + UTXO maturity before starting Stratum...";
                 auto sync_log_timer = std::chrono::steady_clock::now();
                 // Gate on EmbeddedCoinNode::is_synced() which checks BOTH:
-                //   1. HeaderChain tip within 2 hours (Bitcoin Core IsInitialBlockDownload)
+                //   1. HeaderChain::is_synced (the tip-age part of Litecoin Core's IsInitialBlockDownload)
                 //   2. UTXO blocks_connected >= COINBASE_MATURITY (100 for LTC)
                 while (!embedded_node->is_synced() && !g_shutdown_requested) {
                     ioc.restart();

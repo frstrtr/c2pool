@@ -29,6 +29,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <set>
 #include <vector>
 
 #include <core/uint256.hpp>
@@ -61,5 +64,34 @@ inline constexpr bool has_flat_new_tx_hashes =
 template <typename ShareObj>
 inline constexpr bool has_nested_new_tx_hashes =
     requires(ShareObj* o) { o->m_tx_info.m_new_transaction_hashes; };
+
+// Send side of the per-peer remembered-tx cap (p2pool p2p.py sendShares): the
+// remember_tx that precedes a shares message must keep the receiver's
+// remembered set under its cap. Returns the length of the longest prefix of
+// `per_share_refs` (each element a share's list of tx hashes) whose distinct
+// txs with needed(hash) == true, each charged charge(hash), total strictly less
+// than `cap`. send_shares sends only that prefix; the shares past it are not
+// pushed, and a peer fetches them with sharereq.
+template <typename PerShareRefs, typename NeededFn, typename ChargeFn>
+inline std::size_t remember_cap_prefix(
+    const PerShareRefs& per_share_refs,
+    std::int64_t cap, NeededFn needed, ChargeFn charge)
+{
+    std::set<uint256> counted;
+    std::int64_t total = 0;
+    for (std::size_t i = 0; i < per_share_refs.size(); ++i)
+    {
+        std::set<uint256> fresh;
+        std::int64_t add = 0;
+        for (const auto& th : per_share_refs[i])
+            if (!counted.contains(th) && needed(th) && fresh.insert(th).second)
+                add += charge(th);
+        if (total + add >= cap)
+            return i;
+        total += add;
+        counted.insert(fresh.begin(), fresh.end());
+    }
+    return per_share_refs.size();
+}
 
 } // namespace ltc

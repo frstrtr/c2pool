@@ -484,7 +484,7 @@ TEST(EmbeddedCoinNodeTest, GetblockchainInfoMainnet) {
 }
 
 TEST(EmbeddedCoinNodeTest, IsSyncedFalseForOldTip) {
-    // Testnet genesis was in 2017 — well beyond the 2-hour sync window.
+    // Testnet genesis was in 2017 — far more than 86400 s behind the clock.
     auto chain = make_chain_with_genesis();
     Mempool pool;
 

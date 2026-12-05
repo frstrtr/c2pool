@@ -73,6 +73,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify-failed/late-reply share is freed, an adopted one is not. Same
     # folding rule: into the existing allowlisted target.
     #
+    # remembered_txs_cap_test.cpp: the per-peer remembered-tx cap
+    # (25,000,000 bytes, p2pool-merged-v36 p2p.py:40) through the real
+    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary; and
+    # the send side: remember_cap_prefix under 2,500,000 bytes, the sender's
+    # charge against the receiver's, and send_shares sending only that prefix.
+    #
     # per_peer_ingest_test.cpp: #1600 per-peer ingest-budget fairness — one peer
     # cannot exceed its per-peer slice while others still admit, releases
     # decrement the per-peer counters, and the global ceiling is never exceeded.
@@ -178,6 +184,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mining gate closed until the set is built from genesis, a body spending
     # a coin the set does not hold refused. Same folding rule.
     #
+    # tip_age_synced_test.cpp: the LTC and DOGE header chains' tip-age rule
+    # (is_synced), the tip-age part of Core's IsInitialBlockDownload: synced
+    # unless the tip is more than 86400 s behind the clock or more than
+    # 7200 s ahead of it; the DOGE merged-mining backend serves work on a tip
+    # up to 7200 s ahead. Same folding rule.
+    #
     # doge_utxo_full_wiring_test.cpp: the rules main_ltc's DOGE handlers apply
     # through doge::coin::UtxoFullState (every copy of a deep body placed, the
     # pool's tip never 0, start live only near the tip, the swap on every
@@ -259,6 +271,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # chain's own block size limit; one slow or throwing submit neither delays
     # nor aborts the others; the chain merkle tree height is capped. Same
     # folding rule.
+    #
+    # merged_coinbase_verification_test.cpp: a share's merged coinbase is
+    # rebuilt from the merged PPLNS weights at its previous share: the split
+    # equals the p2pool oracle's on ported vectors, on-chain COMBINED-donation
+    # coinbases re-serialize to their txids, the minted coinbase is the SINGLE
+    # form the check rebuilds, other coinbases do not pass, the unmarked
+    # commitment shape, the header chain id, the merged_payout_hash claim and
+    # the log-only mode. Reads share_check.hpp and main_ltc.cpp through
+    # C2POOL_IMPL_DIR. Same folding rule.
     #
     # merged_donation_kat_test.cpp: the aux coinbase's donation output pays the
     # single P2PKH key (c2pool/merged/merged_donation.hpp), the LTC providers
@@ -523,6 +544,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # Core v27.2 interpreter vendored in btclibs_script, directly and through
     # core::coin::verify_tx_scripts. Same folding rule.
     #
+    # mempool_script_verify_test.cpp (+ script_spend_fixtures.cpp, spends
+    # signed by libsecp256k1 in a btclibs-only TU): the LTC/DOGE pool's
+    # script checks on its own worker (prevouts from the view or an in-pool
+    # parent, the next block's flags, a template takes a tx only once its
+    # scripts passed), the punish split (P2SH-only re-check), refusals kept
+    # by wtxid until the tip changes, Core's weight and sigop bounds per
+    # chain, results for entries no longer there, a pool destroyed with
+    # checks pending, the bounded queue, the required-and-unset pool, and
+    # main_ltc's wiring of both pools. Same folding rule.
+    #
     # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
     # verify_input_script driven with spends signed here by libsecp256k1
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
@@ -593,8 +624,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp
+        mempool_script_verify_test.cpp
         relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
+        merged_coinbase_verification_test.cpp
         merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
@@ -616,14 +649,18 @@ if (BUILD_TESTING AND GTest_FOUND)
         pool_rate_head_select_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
+        script_spend_fixtures.cpp
         script_vectors_test.cpp
         script_verify_api_test.cpp
         self_connection_ban_test.cpp
+        one_link_per_peer_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
+        share_address_all_upper_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp
@@ -640,6 +677,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
         version_switch_floor_test.cpp

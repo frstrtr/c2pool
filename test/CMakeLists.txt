@@ -1436,6 +1436,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         # cached template -- golden serve byte-identity (work-source API and a
         # real StratumServer on loopback) plus the sharing contract.
         test_dash_p5_shared_tx_hex.cpp
+        # test_dash_stratum_start_difficulty.cpp: a session that names no
+        # difficulty starts at StratumConfig::start_difficulty (DASH: 1) --
+        # a real StratumServer over a DASHWorkSource, and the vardiff range
+        # on the wire (simulated rigs).
+        test_dash_stratum_start_difficulty.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/dash/coin/zmq_tip_notify.cpp)
     target_link_libraries(test_dash_stratum_work_source PRIVATE
         GTest::gtest_main GTest::gtest
