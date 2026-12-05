@@ -1002,9 +1002,6 @@ private:
         return true;
     }
 
-    /// MEDIAN_TIME_SPAN: the parent and its 10 ancestors.
-    static constexpr int MEDIAN_TIME_SPAN = 11;
-
     /// The parent's median time past (Bitcoin Core GetMedianTimePast): the
     /// median of the times of `parent` and its 10 ancestors, read by parent
     /// links. Root: an entry of the window has no parent (a checkpoint root,
@@ -1013,7 +1010,7 @@ private:
     enum class MtpWindow { Full, Root, Missing };
     MtpWindow median_time_past_internal(const IndexEntry& parent, int64_t& mtp) const {
         int64_t times[MEDIAN_TIME_SPAN];
-        int n = 0;
+        std::size_t n = 0;
         IndexEntry cur = parent;
         for (;;) {
             if (cur.header.m_previous_block.IsNull())
