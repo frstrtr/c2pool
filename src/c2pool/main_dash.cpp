@@ -524,26 +524,32 @@ static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& bod
     return std::nullopt;
 }
 
+// The lock file (islock_persist.hpp): how often the held InstantSend locks are
+// written while the node runs (besides the write at shutdown), and how the
+// read-back locks are verified again once the lock checker is ready: every
+// second at most ISLOCK_RESTORE_SLICE_LOCKS of them, and for at most
+// ISLOCK_RESTORE_SLICE_MS of the io thread.
+constexpr int     ISLOCK_SAVE_SEC            = 60;
+constexpr size_t  ISLOCK_RESTORE_SLICE_LOCKS = 200;
+constexpr int64_t ISLOCK_RESTORE_SLICE_MS    = 100;
+
 // The InstantSend lock checker is ready (islock_verify.hpp
 // islock_checker_ready): the active set holds a full signing set of the
-// InstantSend LLMQ and the header tip is at the best peer height. Read on the
-// io thread, where the quorum set changes.
-// The lock file (islock_persist.hpp): how often the held InstantSend locks are
-// written while the node runs (besides the write at shutdown), and how many
-// read-back locks are verified again per second once the lock checker is
-// ready.
-constexpr int    ISLOCK_SAVE_SEC      = 60;
-constexpr size_t ISLOCK_RESTORE_BATCH = 500;
-
-bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
-                          dash::coin::LlmqNetwork net)
+// InstantSend LLMQ, and the header tip is within 2 blocks of the median start
+// height of the handshaked coin peers (one peer announcing a height far above
+// the others does not hold it back). Read on the io thread, where the quorum
+// set and the peer set change.
+static bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
+                                 const dash::coin::p2p::CoinClient<dash::Config>& cp,
+                                 dash::coin::LlmqNetwork net)
 {
     const auto* p = dash::coin::islock::islock_params(net);
     if (p == nullptr) return false;
     size_t rotated = 0;
     for (const auto& e : st.qmgr().active_entries())
         if (e.key.llmqType == p->type) ++rotated;
-    return dash::coin::islock::islock_checker_ready(rotated, *p, hc.height(), hc.peer_tip_height());
+    return dash::coin::islock::islock_checker_ready(rotated, *p, hc.height(),
+                                                    cp.median_peer_start_height());
 }
 
 // ── PR-2 FORWARD: mined-commitment index arming flags ─────────────────────
@@ -8885,9 +8891,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // <net>/dash_islocks.dat every ISLOCK_SAVE_SEC and at shutdown (temp
         // file, fsync, rename, directory fsync) and read back here, before
         // the first peer message (CoinStateMaintainer::restore_islocks): the
-        // ones a ChainLock on the active chain ended leave, the rest are held
-        // exclusion-only at once and verified again in batches once the lock
-        // checker is ready (islock_verify_timer). A file that is damaged,
+        // ones a ChainLock on the active chain ended leave, the rest (within
+        // an outpoint budget) are held exclusion-only at once and verified
+        // again in time-boxed slices once the lock checker is ready, or after
+        // 600 s in any case (islock_verify_timer). A file that is damaged,
         // larger than its bound or older than its bound is ignored as a
         // whole, with one line. Under --embedded-ingest-isdlock only.
         if (embedded_ingest_isdlock) {
@@ -8909,7 +8916,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                     : std::string("(none on the active chain)"))
                              << ": confirmed=" << r.confirmed << " conflicting=" << r.conflicting
                              << " chained=" << r.chained << "; past the budget of "
-                             << dash::coin::CoinStateMaintainer::kMaxRestoredLocks << ": "
+                             << dash::coin::CoinStateMaintainer::kRestoreOutpointBudget
+                             << " outpoints: "
                              << r.over_budget << "; held exclusion-only=" << r.held
                              << " not held=" << r.not_held << " released=" << r.released
                              << "; positions cleared=" << r.positions_cleared
@@ -8922,13 +8930,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             }
             islock_verify_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
             islock_verify_timer->start(1,
-                [m = maintainer.get(), st = &node_coin_state, hc = header_chain.get(), net]() {
+                [m = maintainer.get(), st = &node_coin_state, hc = header_chain.get(),
+                 cp = coin_p2p.get(), net]() {
                     if (m->restored_islocks_pending() == 0) return;
-                    m->verify_restored_islocks(ISLOCK_RESTORE_BATCH,
-                                               islock_checker_ready(*st, *hc, net));
+                    const bool ready = cp != nullptr && islock_checker_ready(*st, *hc, *cp, net);
+                    m->verify_restored_islocks(ISLOCK_RESTORE_SLICE_LOCKS, ready,
+                                               static_cast<int64_t>(std::time(nullptr)),
+                                               std::chrono::milliseconds(ISLOCK_RESTORE_SLICE_MS));
                 });
+            // The writer runs on this (io) thread: a snapshot within the
+            // read-back budget is at most ~1 MB to encode and write, once a
+            // minute, with one fsync of the file and one of the directory.
             islock_saver = std::make_unique<dash::coin::IslockFileSaver>(
-                islock_path, ISLOCK_SAVE_SEC,
+                islock_path,
                 [m = maintainer.get()]() { return m->islock_file_snapshot(); },
                 [m = maintainer.get()]() { return m->islock_file_writable(); });
             islock_save_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
@@ -9464,9 +9478,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // starts once the lock checker is ready (islock_checker_ready).
             coin_p2p->set_lock_drain(true);
             coin_p2p->set_lock_drain_ready_fn(
-                [st = &node_coin_state, hc = header_chain.get(), net = (testnet
+                [st = &node_coin_state, hc = header_chain.get(), cp = coin_p2p.get(), net = (testnet
                      ? dash::coin::LlmqNetwork::Testnet : dash::coin::LlmqNetwork::Mainnet)]() {
-                    return islock_checker_ready(*st, *hc, net);
+                    return islock_checker_ready(*st, *hc, *cp, net);
                 });
             // Say what the lane is doing on a cadence: what we were offered,
             // what we asked for, what arrived, and what the pool now holds.

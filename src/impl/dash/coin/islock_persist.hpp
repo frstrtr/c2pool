@@ -40,12 +40,15 @@
 ///     348-389@v24.0.5): the rules the live stores follow on a ChainLock;
 ///   * a saved position stays only when the header chain holds that block at
 ///     that height;
-///   * at most kMaxRestoredLocks locks are read back: the verified ones
-///     first, newest first, then the exclusion-only ones, newest first;
+///   * the locks read back claim at most an outpoint budget below the
+///     exclusion-only sub-cap (select_islock_budget): the verified ones
+///     first, newest first, then the exclusion-only ones, newest first; the
+///     writer saves the same selection, so the file stays within it;
 ///   * each is held exclusion-only at once, with the existing caps; then each
-///     is verified again through the live path, in batches once the lock
-///     checker is ready, before it counts as verified; one whose signing
-///     quorum is not held stays exclusion-only, a refused one leaves.
+///     is verified again through the live path, in time-boxed slices once the
+///     lock checker is ready (or once a bounded wait has passed), before it
+///     counts as verified; one whose signing quorum is not held stays
+///     exclusion-only; a refused one releases the outpoints it names.
 
 #include <impl/dash/coin/islock_store.hpp>   // ChainPos
 
@@ -114,8 +117,8 @@ inline constexpr uint32_t kVersion = 1;
 inline constexpr uint32_t kMaxLocks  = 1'000'000;
 inline constexpr uint32_t kMaxInputs = 2'000'000 / 41;
 /// A file is read only up to this size, and only when saved at most this
-/// long ago (Dash Core's mempool expiry, DEFAULT_MEMPOOL_EXPIRY_HOURS = 336:
-/// kernel/mempool_options.h:29@v24.0.5, the exclusion-only keep bound too).
+/// long ago (Dash Core's mempool expiry, 336 h: kernel/mempool_options.h:
+/// 29@v24.0.5; the exclusion-only keep bound too).
 inline constexpr uint64_t kMaxFileBytes = 256ULL * 1024 * 1024;
 inline constexpr int64_t  kMaxAgeSecs   = 336 * 3600;
 inline constexpr size_t   kHeaderBytes = 8 + 4 + 8;
@@ -295,6 +298,7 @@ inline std::optional<IslockFile> decode_islock_file(std::span<const unsigned cha
     uint8_t has_cl = 0;
     if (!r.u64(saved_at)) return refuse("truncated save time");
     f.saved_at = static_cast<int64_t>(saved_at);
+    if (f.saved_at < 0) return refuse("negative save time");
     if (!r.u8(has_cl) || has_cl > 1) return refuse("bad ChainLock flag");
     if (has_cl && !get_pos(r, f.chainlock)) return refuse("truncated ChainLock");
     uint32_t count = 0;
@@ -312,6 +316,7 @@ inline std::optional<IslockFile> decode_islock_file(std::span<const unsigned cha
             if (!r.u64(at)) return refuse("truncated mark time");
             l.exclusion_only = true;
             l.marked_at = static_cast<int64_t>(at);
+            if (l.marked_at < 0) return refuse("negative mark time");
             if (!get_outpoints(r, l.claims, kMaxInputs)) return refuse("bad claims");
         }
         if (!r.h256(l.cycle_hash) || !r.bytes(l.sig.data(), l.sig.size()))
@@ -400,13 +405,49 @@ struct IslockRestorePlan {
     size_t conflicting{0};        // left: an input spent by another tx at or below it
     size_t chained{0};            // left: built on a conflicting lock
     size_t positions_cleared{0};  // positions naming a block the header chain does not hold there
-    size_t over_budget{0};        // left: past `max_locks`
+    size_t over_budget{0};        // left: past the outpoint budget
 };
+
+/// The outpoints a saved lock claims when it is held: an exclusion-only one
+/// its claims, a verified one its inputs.
+inline size_t islock_record_outpoints(const IslockRecord& l)
+{
+    return l.exclusion_only ? l.claims.size() : l.inputs.size();
+}
+
+/// Of `locks` (in file order: verified ones by adoption, then exclusion-only
+/// ones by mark, oldest first), the ones a read-back takes within
+/// `outpoint_budget` outpoints: the verified ones first, newest first, then
+/// the exclusion-only ones the same way; a lock wider than what is left is
+/// passed over. File order is kept among those taken. `over`: how many were
+/// left out.
+inline std::vector<IslockRecord> select_islock_budget(std::vector<IslockRecord> locks,
+                                                      size_t outpoint_budget, size_t* over = nullptr)
+{
+    std::vector<bool> take(locks.size(), false);
+    size_t left = outpoint_budget;
+    for (const bool kept_kind : {false, true})
+        for (size_t i = locks.size(); i-- > 0;) {
+            if (locks[i].exclusion_only != kept_kind) continue;
+            const size_t n = islock_record_outpoints(locks[i]);
+            if (n > left) continue;
+            take[i] = true;
+            left -= n;
+        }
+    std::vector<IslockRecord> out;
+    size_t dropped = 0;
+    for (size_t i = 0; i < locks.size(); ++i) {
+        if (take[i]) out.push_back(std::move(locks[i]));
+        else ++dropped;
+    }
+    if (over) *over = dropped;
+    return out;
+}
 
 inline IslockRestorePlan plan_islock_restore(
     std::vector<IslockRecord> locks, const std::optional<ChainPos>& chainlock,
     const std::function<std::optional<uint256>(uint32_t)>& active_hash_at, int64_t now,
-    size_t max_locks)
+    size_t outpoint_budget)
 {
     IslockRestorePlan plan;
     auto on_chain = [&](const ChainPos& p) {
@@ -454,44 +495,27 @@ inline IslockRestorePlan plan_islock_restore(
         }
         rest = std::move(next);
     }
-    // The budget: the verified locks first, newest first (the file holds them
-    // oldest first), then the exclusion-only ones the same way; the order of
-    // the file is kept among those read back.
-    std::vector<bool> take(rest.size(), false);
-    size_t taken = 0;
-    for (const bool kept_kind : {false, true})
-        for (size_t i = rest.size(); i-- > 0 && taken < max_locks;)
-            if (rest[i].exclusion_only == kept_kind) {
-                take[i] = true;
-                ++taken;
-            }
-    for (size_t i = 0; i < rest.size(); ++i) {
-        if (take[i]) plan.keep.push_back(std::move(rest[i]));
-        else ++plan.over_budget;
-    }
+    plan.keep = select_islock_budget(std::move(rest), outpoint_budget, &plan.over_budget);
     return plan;
 }
 
-/// Writes the lock file: every `interval` seconds while the node runs, and at
-/// shutdown, and only while `writable()` holds (a start that read locks back
-/// does not overwrite the file before they are verified again, or before a
-/// verified ChainLock came: CoinStateMaintainer::islock_file_writable).
-/// `snapshot()` gives the content; the save time is set here.
+/// Writes the lock file: on every on_tick call (main_dash calls it every
+/// ISLOCK_SAVE_SEC, from a steady timer, so a wall-clock step changes
+/// nothing) and at shutdown, and only while `writable()` holds (a start that
+/// read locks back does not overwrite the file before they are verified
+/// again, or before a verified ChainLock came:
+/// CoinStateMaintainer::islock_file_writable). `snapshot()` gives the
+/// content; the save time (wall clock, for the age bound) is set here.
 class IslockFileSaver {
 public:
     using SnapshotFn = std::function<IslockFile()>;
     using WritableFn = std::function<bool()>;
-    IslockFileSaver(std::string path, int64_t interval, SnapshotFn snapshot, WritableFn writable)
-        : m_path(std::move(path)), m_interval(interval), m_snapshot(std::move(snapshot)),
+    IslockFileSaver(std::string path, SnapshotFn snapshot, WritableFn writable)
+        : m_path(std::move(path)), m_snapshot(std::move(snapshot)),
           m_writable(std::move(writable)) {}
 
-    /// The periodic write: when `interval` has passed since the last write
-    /// (or none yet). True when written.
-    bool on_tick(int64_t now)
-    {
-        if (m_last_write != 0 && now - m_last_write < m_interval) return false;
-        return write(now);
-    }
+    /// The periodic write. True when written.
+    bool on_tick(int64_t now) { return write(now); }
     /// The write at shutdown. True when written.
     bool on_shutdown(int64_t now) { return write(now); }
 
@@ -514,17 +538,14 @@ private:
             ++m_failures;
             return false;
         }
-        m_last_write = now;
         m_last_count = f.locks.size();
         ++m_writes;
         return true;
     }
 
     std::string m_path;
-    int64_t     m_interval;
     SnapshotFn  m_snapshot;
     WritableFn  m_writable;
-    int64_t     m_last_write{0};
     size_t      m_last_count{0};
     uint64_t    m_writes{0};
     uint64_t    m_failures{0};

@@ -438,9 +438,12 @@ verify_islock_two_pass(const LlmqParamsView& p,
 
 /// Whether the verifier is ready to decide the locks of the current cycle:
 /// the active set holds `rotated_quorums` quorums of the InstantSend LLMQ, at
-/// least a full signing set (signingActiveQuorumCount), and the header tip is
-/// within `slack` blocks of the best height a peer reported (a known one).
-/// The coin-P2P lock drain waits for it (CoinClient::set_lock_drain_ready_fn).
+/// least a full signing set (`p.signing_active_quorum_count`: 32 quorums,
+/// llmq/params.h:394@v24.0.5), and the header tip is within `slack` blocks
+/// of `peer_height` (a known one; main_dash passes the median start height
+/// of the handshaked peers, CoinClient::median_peer_start_height). The
+/// coin-P2P lock drain and the lock-file read-back wait for it, each with
+/// its own upper bound on the wait.
 inline bool islock_checker_ready(size_t rotated_quorums, const LlmqParamsView& p,
                                  uint32_t header_height, uint32_t peer_height,
                                  uint32_t slack = 2)

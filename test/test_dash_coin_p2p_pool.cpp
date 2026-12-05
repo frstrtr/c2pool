@@ -3141,3 +3141,17 @@ TEST(DashCoinP2PLockDrain, waits_for_the_lock_checker)
         }
     }
 }
+
+// The lock checker reads the median start height of the handshaked peers: one
+// peer announcing a height far above the others does not move it.
+TEST(DashCoinP2PLockDrain, median_peer_height_ignores_one_outlying_peer)
+{
+    DrainRig rig;
+    EXPECT_EQ(rig.client.median_peer_start_height(), 0u) << "no peer";
+    rig.handshake_as(1, kFullBloom, 1000);
+    rig.handshake_as(2, kFullBloom, 999'999);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "two peers: the lower middle one";
+    rig.handshake_as(3, kFullBloom, 1001);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1001u);
+    EXPECT_EQ(rig.client.best_peer_height(), 999'999u) << "the highest announced";
+}

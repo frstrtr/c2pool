@@ -1842,6 +1842,19 @@ public:
     /// honest answer to "how far behind are we" — a single lagging member
     /// cannot walk it backwards.
     uint32_t best_peer_height() const { return m_best_peer_height; }
+    /// The median start height of the handshaked peers (the lower middle one
+    /// for an even count; 0: none). Unlike best_peer_height it never follows
+    /// one peer that announced a height far above the others.
+    uint32_t median_peer_start_height() const
+    {
+        std::vector<uint32_t> h;
+        for (const auto& p : m_pool)
+            if (p->handshake.complete()) h.push_back(p->start_height);
+        if (h.empty()) return 0;
+        const size_t mid = (h.size() - 1) / 2;
+        std::nth_element(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(mid), h.end());
+        return h[mid];
+    }
     const std::string& chain_label() const { return m_chain_label; }
     int64_t peer_uptime_sec() const {
         auto* p = described(); return p ? p->age_sec() : 0;

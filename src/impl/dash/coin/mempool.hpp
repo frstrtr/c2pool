@@ -2909,14 +2909,23 @@ public:
         }
     }
 
-    /// A read-back lock the verifier refused: its relay-lane copy leaves when
-    /// it is still exclusion-only and no verified lock holds the txid. True
-    /// when it left.
-    bool drop_restored_islock(const uint256& txid)
+    /// A read-back lock the verifier refused: the outpoints the refused copy
+    /// names (`inputs`) leave its exclusion-only hold; the others, claimed by
+    /// other copies of the txid, stay until the hold's mark expires. The hold
+    /// leaves once it claims nothing. Nothing changes when the txid is not
+    /// held exclusion-only or a verified lock holds it. Returns the outpoints
+    /// released.
+    size_t release_refused_restored_islock(const uint256& txid,
+                                           const std::vector<std::pair<uint256, uint32_t>>& inputs)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_relay_locks.exclusion_only(txid) || m_verified_locks.has(txid)) return false;
-        return m_relay_locks.erase(txid);
+        if (!m_relay_locks.exclusion_only(txid) || m_verified_locks.has(txid)) return 0;
+        size_t n = 0;
+        for (const auto& op : inputs)
+            if (m_relay_locks.release(op, txid)) ++n;
+        const IslockStore::Lock* l = m_relay_locks.find(txid);
+        if (l != nullptr && l->inputs.empty()) m_relay_locks.erase(txid);
+        return n;
     }
 
     /// The feed-liveness tick (when a lock was last seen; 0 = never). A
