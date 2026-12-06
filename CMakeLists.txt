@@ -28,6 +28,14 @@ if(MSVC)
     # and fails C1128. /bigobj raises the cap; it is link-compatible and
     # has no runtime cost, so apply it to every MSVC target.
     add_compile_options(/bigobj)
+    # Keep <coroutine> out of every TU. Boost.Asio includes it under C++20
+    # for its awaitable support, which c2pool does not use (no co_await
+    # anywhere). MSVC 19.44 fails on the c2pool-dgb TU with C2065
+    # '__noop_coroutine_handler' / '__noop_coroutine_frame_instance': names
+    # its front end makes for <coroutine>'s __builtin_coro_noop, in code it
+    # generates itself (line 0xF00F00). Nothing else the build includes
+    # (Boost, or the MSVC STL in C++20) pulls in <coroutine>.
+    add_compile_definitions(BOOST_ASIO_DISABLE_CO_AWAIT BOOST_ASIO_DISABLE_STD_COROUTINE)
 endif()
 
 # Handle CMake 3.30+ policy for FindBoost removal
