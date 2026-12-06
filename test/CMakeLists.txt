@@ -233,7 +233,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # HeaderChain + DarkGravityWave v3 retarget. header_chain.hpp pulls in the
     # additive dash_x11 primitive (hash_x11.hpp) + core (uint256/leveldb/pack/log);
     # no ltc/pool SCC dependency. Mirrors the test_dash_x11_kat link set.
-    add_executable(test_dash_header_chain test_dash_header_chain.cpp)
+    # test_dash_header_store_rules.cpp is folded in (same link set): the header
+    # store rules -- the work floor over a headers message, the fast-start
+    # anchor as checkpoint, a fully held DGW window, the two time rules.
+    add_executable(test_dash_header_chain test_dash_header_chain.cpp
+                   test_dash_header_store_rules.cpp)
     target_link_libraries(test_dash_header_chain PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core

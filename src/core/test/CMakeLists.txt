@@ -303,6 +303,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # sigop_cost_test.cpp: core/coin/sigop_cost.hpp on the scriptSig shapes
     # Core's GetSigOpCount(scriptSig) / CountWitnessSigOps read (the last
     # push of a push-only scriptSig; 0 when it does not parse). Same folding.
+    # header_work_floor_test.cpp: core/coin/header_work_floor.hpp, the total work
+    # a chain of headers from a coin peer needs before it is stored. Same folding.
     # package_limits_test.cpp: core/coin/package_limits.hpp, Core's mempool
     # package limits over a toy pool in any arrival order (BIP110's admission
     # KAT set), the walk bound under a pool's resource limits, NO_LIMITS.
@@ -406,6 +408,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         found_block_submit_test.cpp
         graph_history_test.cpp
         hashrate_vardiff_test.cpp
+        header_work_floor_test.cpp
         host_port_test.cpp
         inject_ledger_obs_test.cpp
         inject_status_test.cpp

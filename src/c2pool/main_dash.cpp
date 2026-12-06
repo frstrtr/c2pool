@@ -8466,7 +8466,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             coin_state.new_isdlock.subscribe(
                 [m = maintainer.get()]
                 (const dash::interfaces::Node::IsdLockEvent& e) {
-                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer);
+                    // A lock the lock drain asked for arms the outpoint
+                    // guard only: its tx is not asked for (see the BIP35
+                    // note at the handshake kick).
+                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer,
+                                      /*ask_for_tx=*/!e.from_drain);
                 }));
 
         // Bridge: new_headers -> HeaderChain::add_headers (X11 PoW + DGW
@@ -9364,6 +9368,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // body. See the/docs/DASH-OWN-MEMPOOL-DESIGN.md.
         if (embedded_mempool_ingest) {
             coin_p2p->set_tx_pull(true, /*cap=*/64);
+            // The lock drain: `mempool` to up to two peers, isdlock invs of
+            // the reply only (see the BIP35 note at the handshake kick).
+            coin_p2p->set_lock_drain(true);
             // Say what the lane is doing on a cadence: what we were offered,
             // what we asked for, what arrived, and what the pool now holds.
             // received==0 with getdata>0 sustained is the signature of a peer
@@ -9514,11 +9521,24 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // it live, and would silently convert those two rows into gaps
                 // without the re-audit the invariant demands.
                 //
-                // So when ingest is armed we do NOT drain: the pool fills from
-                // relay only, exactly the path the invariant is written about.
-                // The cost is cold-start latency (we learn a transaction when
-                // it is next announced, not retroactively) — minutes on a
-                // 2.5-minute chain, and it buys the audit staying true.
+                // So when ingest is armed we do NOT drain transactions: the
+                // pool fills from relay only, exactly the path the invariant
+                // is written about. The cost is cold-start latency (we learn a
+                // transaction when it is next announced, not retroactively) —
+                // minutes on a 2.5-minute chain, and it buys the audit staying
+                // true.
+                //
+                // The RULE with ingest armed: `mempool` is sent only by the
+                // client's lock drain (CoinClient::set_lock_drain), to at most
+                // two peers that offer NODE_BLOOM, one at a time, and while a
+                // drain is open on a peer that peer's tx and dstx invs earn no
+                // getdata: only its isdlock invs are pulled. Dash Core re-serves
+                // the locks of its pool only in that reply (net_processing.cpp:
+                // 6635-6673@v24.0.5), and a node that starts with no locks
+                // needs them for the G4 outpoint guard. A drained lock arms the
+                // guard only: its tx is not asked for (IsdLockEvent::from_drain,
+                // the new_isdlock leg above), so no tx enters the pool from a
+                // drain and the two rows above stay N/A.
                 if (!cp->tx_pull_enabled()) cp->send_mempool();
                 // Peer-crawl: getaddr feeds set_addr_callback -> the isolated
                 // peer manager (addr-crawl source, +50 scored) so the diverse

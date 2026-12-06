@@ -8195,8 +8195,9 @@ int main(int argc, char* argv[]) {
                     // keeps working on the old chain tip and creates duplicate
                     // shares at the same height (self-orphaning).
                     // p2pool does this via set_best_share() → work_event.
-                    // notify_local_share() is a fast-path that bypasses
-                    // run_think() scoring — it directly sets the new tip.
+                    // notify_local_share() verifies the minted share inline
+                    // (tracker try-lock) and kicks a think() cycle on the io
+                    // thread, which elects it.
                     p2p_node->notify_local_share(share_hash);
 
                     // p2pool format: GOT SHARE! addr.worker hash prev age
@@ -10184,8 +10185,8 @@ int main(int argc, char* argv[]) {
                                 // The AuxPoW-carrying join point: the raw 'headers'
                                 // sink hands us the payload bytes with the AuxPoW proof
                                 // INTACT; parse to (header, optional<AuxPow>) and admit
-                                // via add_auxpow_header (proof-verified) / add_header
-                                // (own-PoW). Serialized on a 1-thread pool (mirror DOGE).
+                                // the message (AuxPoW headers proof-verified, plain
+                                // ones on their own PoW). Serialized on a 1-thread pool (mirror DOGE).
                                 broadcaster->set_raw_headers_sink(
                                     [nc, nmc_hdr_pool, bcaster_ptr, &ioc](
                                         const std::string& /*peer*/,
@@ -10195,25 +10196,18 @@ int main(int argc, char* argv[]) {
                                             [payload, nc, bcaster_ptr, &ioc]() {
                                                 auto parsed = nmc::coin::parse_nmc_headers_message(
                                                     payload->data(), payload->size());
-                                                int acc = 0;
-                                                uint256 last_hash;
-                                                for (auto& wh : parsed) {
-                                                    bool ok = wh.auxpow
-                                                        ? nc->add_auxpow_header(wh.header, *wh.auxpow)
-                                                        : nc->add_header(wh.header);
-                                                    if (ok) ++acc;
-                                                    last_hash = nmc::coin::block_hash(wh.header);
-                                                }
+                                                const int acc = nc->add_headers(parsed);
                                                 if (acc > 0)
                                                     LOG_INFO << "[EMB-NMC] admitted " << acc << "/"
                                                              << parsed.size() << " headers, height="
                                                              << nc->height();
-                                                bool full_batch = (parsed.size() >= 2000);
-                                                if (acc > 0 || full_batch) {
+                                                // More after new headers; the timer asks otherwise.
+                                                if (acc > 0) {
+                                                    const uint256 last_hash = nmc::coin::block_hash(parsed.back().header);
                                                     boost::asio::post(ioc,
-                                                        [acc, last_hash, nc, bcaster_ptr]() {
+                                                        [last_hash, nc, bcaster_ptr]() {
                                                           try {
-                                                            if (acc > 0 && !last_hash.IsNull())
+                                                            if (nc->has_header(last_hash))
                                                                 bcaster_ptr->request_headers({last_hash}, uint256::ZERO);
                                                             else
                                                                 bcaster_ptr->request_headers(nc->get_locator(), uint256::ZERO);

@@ -15,6 +15,7 @@
 #include <impl/bip110/pow.hpp>   // BLAKE2b block-identity + PoW pipeline (fork >= 961640)
 #include <core/coin/utxo.hpp>  // DEFAULT_MAX_TIP_AGE
 
+#include <core/coin/header_work_floor.hpp>
 #include <core/uint256.hpp>
 #include <core/leveldb_store.hpp>
 #include <core/log.hpp>
@@ -216,6 +217,10 @@ struct BTCChainParams {
         p.checkpoints = {{961641u, first}, {963648u, first_retarget}};
     }
 
+    // Total work a synced chain from genesis has (chainparams nMinimumChainWork,
+    // Knots); zero: none known. add_headers (core/coin/header_work_floor.hpp).
+    uint256 minimum_chain_work;
+
     /// A genesis header (version 1, no parent).
     static BlockHeaderType genesis_header(const char* merkle_root_hex, uint32_t time, uint32_t bits, uint32_t nonce) {
         BlockHeaderType g;
@@ -254,6 +259,7 @@ struct BTCChainParams {
         // recent height to skip early IBD; using {0, genesis} just makes
         // genesis itself the anchor.
         p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash, genesis_header(GENESIS_MERKLE_ROOT, 1231006505, 0x1d00ffff, 2083236893)};
+        p.minimum_chain_work.SetHex("0000000000000000000000000000000000000000dee8e2a309ad8a9820433c68");
         return p;
     }
 
@@ -676,7 +682,10 @@ public:
         PendingTipChange ptc;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            bool ok = add_header_internal(header);
+            const std::vector<BlockHeaderType> one{header};
+            const uint256 floor = header_work_floor_internal();
+            core::coin::HeaderBatchWork work(one, floor);
+            bool ok = enough_work_internal(work, floor, one, 0) && add_header_internal(header);
             if (ok) {
                 persist_tip();
                 LOG_INFO << "[EMB-BTC] Single header accepted: height=" << m_tip_height
@@ -731,6 +740,8 @@ public:
 
     /// Add a batch of headers (from a `headers` P2P message).
     /// Returns the number of new headers accepted.
+    /// Headers of a chain with too little work are not stored (the rule of
+    /// core/coin/header_work_floor.hpp).
     /// Processes in sub-batches to avoid holding the mutex for the entire batch.
     /// The reported peer tip only paces this (larger sub-batches and shorter
     /// yields far below it); every header is fully validated either way.
@@ -739,12 +750,18 @@ public:
         size_t BATCH_SIZE = (peer_tip > 0 && m_tip_height + 2100 < peer_tip) ? 500 : 50;
         int accepted = 0;
         PendingTipChange last_ptc;
+        uint256 floor;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            floor = header_work_floor_internal();
+        }
+        core::coin::HeaderBatchWork work(headers, floor);
         for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 size_t end = std::min(offset + BATCH_SIZE, headers.size());
                 for (size_t i = offset; i < end; ++i) {
-                    if (add_header_internal(headers[i]))
+                    if (enough_work_internal(work, floor, headers, i) && add_header_internal(headers[i]))
                         ++accepted;
                 }
                 // Capture any pending tip change from this batch
@@ -758,6 +775,17 @@ public:
                 // Short yield far below the peer tip, longer near it.
                 auto ms = (BATCH_SIZE >= 500) ? 1 : 10;
                 std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            }
+        }
+        if (work.refused() > 0) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto now = std::chrono::steady_clock::now();
+            if (m_last_low_work_log == std::chrono::steady_clock::time_point{}
+                || now - m_last_low_work_log >= std::chrono::minutes(1)) {
+                m_last_low_work_log = now;
+                LOG_WARNING << "[EMB-BIP110] ignored headers on a chain with too little proven work ("
+                            << headers.size() << " headers in the message); the tip is at height="
+                            << m_tip_height;
             }
         }
         if (accepted > 0) {
@@ -850,6 +878,38 @@ public:
     void set_on_tip_changed(TipChangedCallback cb) { m_on_tip_changed = std::move(cb); }
 
 private:
+    /// The total work a chain of headers needs to be stored (caller holds
+    /// mutex). The pinned minimum counts from genesis, so it applies to a chain
+    /// rooted there. Minimum-difficulty networks have no floor.
+    uint256 header_work_floor_internal() const {
+        if (m_params.allow_min_difficulty) return uint256::ZERO;
+        const auto tip = lookup_header_internal(m_tip);
+        if (!tip) return uint256::ZERO;
+        return core::coin::header_work_floor(
+            tip->chain_work, get_block_proof(tip->header.m_bits),
+            m_height_index.count(0) != 0 ? m_params.minimum_chain_work : uint256::ZERO);
+    }
+
+    /// May headers[i] be stored, by the work of its chain? (Caller holds mutex.)
+    /// Yes for a header the chain holds or cannot connect: add_header_internal
+    /// stores neither.
+    bool enough_work_internal(core::coin::HeaderBatchWork<std::vector<BlockHeaderType>>& work, const uint256& floor,
+                              const std::vector<BlockHeaderType>& headers, size_t i) const {
+        if (floor.IsNull() || has_header_internal(block_hash(headers[i]))) return true;
+        const auto parent = lookup_header_internal(headers[i].m_previous_block);
+        if (!parent || parent->chain_work >= floor) return true;
+        return work.allows(
+            i, parent->chain_work, [](const BlockHeaderType& h) { return block_hash(h); },
+            [](const BlockHeaderType& h) { return get_block_proof(h.m_bits); },
+            [&](size_t k) {
+                // The fork's headers are v2 from its first block on, v1 below it.
+                const uint32_t height = parent->height + 1 + static_cast<uint32_t>(k - i);
+                if (headers[k].is_v2() != (height >= m_params.blake2b_height)) return false;
+                const uint256 hash = block_hash(headers[k]);   // null: a layout add_header_internal refuses
+                return !hash.IsNull() && check_pow(hash, headers[k].m_bits, m_params.pow_limit);
+            });
+    }
+
     /// Add a single header (caller holds mutex).
     bool add_header_internal(const BlockHeaderType& header) {
         // Compute hashes
@@ -1603,6 +1663,7 @@ private:
         uint32_t old_height{0}, new_height{0};
     };
     PendingTipChange m_pending_tip_change;
+    std::chrono::steady_clock::time_point m_last_low_work_log{};   // at most one line a minute
 };
 
 } // namespace coin

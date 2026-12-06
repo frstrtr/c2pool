@@ -1280,7 +1280,10 @@ public:
     /// behaviour). A lock adopted for the first time whose tx is neither in
     /// the pool nor in a block on record asks peers for the tx (the
     /// on_locked_tx_missing sink), `from_peer` (the peer that delivered the
-    /// lock) first (net_instantsend.cpp:396-399, :429).
+    /// lock) first (net_instantsend.cpp:396-399, :429), unless `ask_for_tx`
+    /// is false: a lock the coin-P2P lock drain asked for
+    /// (IsdLockEvent::from_drain) arms the outpoint exclusion only; its tx is
+    /// not fetched, so the pool stays fed by relay.
     ///
     /// A lock that passes Dash Core's pre-signature checks but names a
     /// signing quorum we do not hold (QuorumNotHeld: an older cycle, or the
@@ -1293,7 +1296,8 @@ public:
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
                         const std::array<uint8_t, 96>& sig,
-                        const std::string& from_peer = {}) {
+                        const std::string& from_peer = {},
+                        bool ask_for_tx = true) {
         if (!m_islock_verify) return;                     // no verifier => fail closed
         const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
         if (verdict == IslockVerifyResult::QuorumNotHeld) {
@@ -1357,9 +1361,11 @@ public:
         LOG_INFO << "[ISLOCK] adopted VERIFIED isdlock txid="
                  << txid.GetHex().substr(0, 16) << "... inputs="
                  << inputs.size()
-                 << (add.tx_missing ? " (tx not held: asking peers)" : "");
+                 << (add.tx_missing ? (ask_for_tx ? " (tx not held: asking peers)"
+                                                  : " (tx not held; drained: not asked for)")
+                                    : "");
         if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
-        if (add.tx_missing && m_on_locked_tx_missing)
+        if (ask_for_tx && add.tx_missing && m_on_locked_tx_missing)
             m_on_locked_tx_missing(txid, from_peer, /*after_clear=*/false);
     }
 

@@ -80,6 +80,26 @@ std::string get_body(uint16_t port, const std::string& target, const Headers& he
     return fetch(port, target, headers).body();
 }
 
+// One loopback JSON-RPC POST through the real server.
+std::string post_body(uint16_t port, const std::string& body, const Headers& headers)
+{
+    net::io_context ioc;
+    tcp::socket sock(ioc);
+    sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    http::request<http::string_body> req{http::verb::post, "/", 11};
+    for (const auto& [name, value] : headers)
+        req.set(name, value);
+    req.body() = body;
+    req.prepare_payload();
+    http::write(sock, req);
+    beast::flat_buffer buffer;
+    http::response<http::string_body> res;
+    http::read(sock, buffer, res);
+    beast::error_code ec;
+    sock.shutdown(tcp::socket::shutdown_both, ec);
+    return res.body();
+}
+
 std::unique_ptr<core::WebServer> make_server(net::io_context& ioc)
 {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
@@ -186,6 +206,23 @@ TEST(WebLocalOnly, ConfigApiRefusesProxiedRequest)
     EXPECT_EQ(get_status(port, "/api/config", {{"X-Forwarded-For", "203.0.113.7"}}), 403);
     EXPECT_EQ(get_status(port, "/api/config/schema", {{"X-Forwarded-For", "203.0.113.7"}}), 403);
     EXPECT_EQ(get_status(port, "/api/admin/pool/bans/list", {{"X-Forwarded-For", "203.0.113.7"}}), 403);
+}
+
+// A client behind an SSH port forward reaches the node from 127.0.0.1 with its
+// own headers: a direct local client. The same call through a proxy is not.
+TEST(WebLocalOnly, ASshForwardedTemplateCallIsLocal)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    const uint16_t port = ws->bound_port();
+    const std::string call = R"({"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[]})";
+    Headers h{{"Host", "127.0.0.1:40123"}, {"Content-Type", "application/json"},
+              {"User-Agent", "Python-urllib/3.12"}};
+    EXPECT_NE(post_body(port, call, h).find("previousblockhash"), std::string::npos);
+    h.push_back({"X-Forwarded-For", "203.0.113.7"});
+    const std::string refused = post_body(port, call, h);
+    EXPECT_NE(refused.find("getblocktemplate answers direct local clients only; remote miners use stratum"),
+              std::string::npos) << refused;
 }
 
 // GET /mempool_entry (fee-parity shadow probe): a direct local request only,

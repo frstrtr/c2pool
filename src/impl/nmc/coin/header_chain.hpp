@@ -50,6 +50,7 @@
 #include "aux_id.hpp"        // NMC_AUXPOW_CHAIN_ID SSOT
 #include "aux_expected_index.hpp"  // aux_expected_index (CAuxPow::getExpectedIndex)
 
+#include <core/coin/header_work_floor.hpp>
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
@@ -61,6 +62,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -142,13 +144,13 @@ inline uint256 pow_hash(const BlockHeaderType& header) {
 inline uint256 aux_merkle_root(const uint256& leaf,
                                const std::vector<uint256>& branch,
                                uint32_t index) {
-    if (!branch.empty() && index >= (1u << branch.size()))
+    if (!branch.empty() && branch.size() < 32 && index >= (1u << branch.size()))
         throw std::invalid_argument("aux_merkle_root: index too large for branch depth");
 
     uint256 cur = leaf;
     for (size_t i = 0; i < branch.size(); ++i) {
         PackStream ps;
-        if ((index >> i) & 1u) {
+        if (i < 32 && ((index >> i) & 1u)) {
             ps << branch[i];   // sibling on the left
             ps << cur;
         } else {
@@ -490,6 +492,13 @@ struct AuxPow {
         // reconstruct the parent header's tx-merkle-root, or an MM marker that
         // commits a different root / wrong tree-size / wrong slot) is INVALID.
 
+        // namecoin-core auxpow.cpp:41-60, validation.cpp:1918: the parent
+        // transaction is the parent block's coinbase (its first transaction),
+        // the chain merkle branch has at most 30 levels, and the parent block
+        // has no AuxPoW of its own.
+        if (parent_coinbase_index != 0 || chain_merkle_branch.size() > 30 || has_auxpow_flag(parent_header))
+            return CheckResult::INVALID;
+
         // ── step 1 (P1b): chain-merkle leg ──
         if (chain_merkle_index < 0)
             return CheckResult::INVALID;  // negative slot index is malformed
@@ -526,17 +535,9 @@ struct AuxPow {
         }
 
         // ── step 3 (P1c): parent-coinbase tx-merkle leg ──
-        if (parent_coinbase_index < 0)
-            return CheckResult::INVALID;  // negative slot index is malformed
-        uint256 reconstructed_parent_merkle;
-        try {
-            // The parent tx-merkle tree commits the WITNESS-STRIPPED txid.
-            reconstructed_parent_merkle = aux_merkle_root(
-                parent_coinbase_txid(parent_coinbase), parent_coinbase_branch,
-                static_cast<uint32_t>(parent_coinbase_index));
-        } catch (const std::invalid_argument&) {
-            return CheckResult::INVALID;  // branch index out of range for depth
-        }
+        // The parent tx-merkle tree commits the WITNESS-STRIPPED txid.
+        const uint256 reconstructed_parent_merkle =
+            aux_merkle_root(parent_coinbase_txid(parent_coinbase), parent_coinbase_branch, 0);
         // The equality gate only fires once a parent header is present: a real
         // proof always carries one, but a leg-only structural fixture leaves it
         // null and has nothing to match against yet (step 2 may also pend).
@@ -618,6 +619,9 @@ struct NMCChainParams {
     }
     uint256 pow_limit;
     uint256 genesis_hash;
+    // Total work a synced chain from genesis has (chainparams nMinimumChainWork);
+    // zero: none known. HeaderChain::add_headers.
+    uint256 minimum_chain_work;
     // P2P network magic (Namecoin Core pchMessageStart). The 4-byte frame
     // prefix every parent-NMC P2P message carries; the embedded won-block
     // broadcaster (PE) needs it to talk the NMC wire protocol. SSOT for the
@@ -648,6 +652,8 @@ struct NMCChainParams {
     //   merged-mining tree. PINNED via the aux_id.hpp SSOT (no longer a -1
     //   sentinel); live cross-check vs .140 namecoind deferred to PE item4 soak.
     int32_t aux_chain_id{static_cast<int32_t>(NMC_AUXPOW_CHAIN_ID)};                // = 0x0001; namecoin-core@6697dba src/kernel/chainparams.cpp:179/345/620/725
+
+    bool    strict_chain_id{true};   // consensus.fStrictChainId (testnet: false)
 
     // segwit_height: consensus.SegwitHeight, from namecoin-core
     // src/kernel/chainparams.cpp (mainnet 475000, testnet 232000, regtest 0).
@@ -697,6 +703,8 @@ struct NMCChainParams {
         // chain_id stays 1 (field default, nAuxpowChainId = 0x0001).
         p.auxpow_activation_height = 19200;
         p.segwit_height = 475000;   // CMainParams consensus.SegwitHeight
+        // namecoin-core ba124bac7 src/kernel/chainparams.cpp:176
+        p.minimum_chain_work.SetHex("0000000000000000000000000000000000000000c4359afc65ff5ca49a7fd1d9");
         return p;
     }
 
@@ -726,6 +734,7 @@ struct NMCChainParams {
         // (fStrictChainId=false). AuxPoW is active from genesis on testnet, so
         // is_auxpow_active(0) must be true.
         p.auxpow_activation_height = 0;
+        p.strict_chain_id = false;
         p.segwit_height = 232000;   // CTestNetParams consensus.SegwitHeight
         return p;
     }
@@ -1068,6 +1077,13 @@ inline uint32_t get_next_work_required(
 
 // ─── HeaderChain ─────────────────────────────────────────────────────────────
 
+/// One entry of a 'headers' message: the 80-byte base header and, iff the
+/// version flags AuxPoW, the merge-mining proof that backs it.
+struct WireHeader {
+    BlockHeaderType        header;
+    std::optional<AuxPow>  auxpow;
+};
+
 /// Header-only chain for embedded NMC. Mirrors the public surface of
 /// btc::coin::HeaderChain. The validation internals are WIRED: AuxPow gate
 /// (P1d), in-memory connect / cumulative-work / fork-choice (P1e) and LevelDB
@@ -1262,8 +1278,13 @@ public:
     /// NO difficulty/PoW validation and NO cumulative-work summation yet (the
     /// next sub-leg); this leg pins connection topology + the activation gate.
     bool add_header(const BlockHeaderType& header) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return connect_locked(header, std::nullopt);
+        const std::vector<BlockHeaderType> one{header};
+        const uint256 floor = header_work_floor();
+        core::coin::HeaderBatchWork work(one, floor);
+        const bool ok = enough_work(work, floor, one, 0, [&](size_t) { return proof_meets_bits(header, nullptr); })
+                     && store_header(header);
+        log_low_work(work.refused(), 1);
+        return ok;
     }
 
     /// Verify the AuxPow consensus GATE for an incoming merge-mined header.
@@ -1275,6 +1296,10 @@ public:
     /// parent's own). A header is admissible ONLY when this returns VALID.
     AuxPow::CheckResult verify_auxpow_header(const BlockHeaderType& header,
                                              const AuxPow& auxpow) const {
+        // namecoin-core auxpow.cpp:44: the parent is not a block of this chain.
+        if (m_params.strict_chain_id
+            && static_cast<int32_t>(auxpow.parent_header.m_version) / (1 << 16) == m_params.aux_chain_id)
+            return AuxPow::CheckResult::INVALID;
         return auxpow.check_proof(block_hash(header), m_params.aux_chain_id,
                                   header.m_bits);
     }
@@ -1320,6 +1345,104 @@ public:
     /// blob -- so it survives a reopen. The rejection half still runs first:
     /// nothing unproven (or premature, or orphan) gets in.
     bool add_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
+        const std::vector<BlockHeaderType> one{header};
+        const uint256 floor = header_work_floor();
+        core::coin::HeaderBatchWork work(one, floor);
+        const bool ok = enough_work(work, floor, one, 0, [&](size_t) { return proof_meets_bits(header, &auxpow); })
+                     && store_auxpow_header(header, auxpow);
+        log_low_work(work.refused(), 1);
+        return ok;
+    }
+
+    /// Add the headers of one 'headers' message, in its order. Returns the
+    /// number of headers newly stored. Headers of a chain with too little work
+    /// are not stored (the rule of core/coin/header_work_floor.hpp).
+    int add_headers(const std::vector<WireHeader>& batch) {
+        std::vector<BlockHeaderType> headers;
+        headers.reserve(batch.size());
+        for (const auto& wh : batch)
+            headers.push_back(wh.header);
+        const uint256 floor = header_work_floor();
+        core::coin::HeaderBatchWork work(headers, floor);
+        int accepted = 0;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto proof_ok = [&](size_t k) {
+                return proof_meets_bits(headers[k], batch[k].auxpow ? &*batch[k].auxpow : nullptr);
+            };
+            if (!enough_work(work, floor, headers, i, proof_ok))
+                continue;
+            if (batch[i].auxpow ? store_auxpow_header(headers[i], *batch[i].auxpow)
+                                : store_header(headers[i]))
+                ++accepted;
+        }
+        log_low_work(work.refused(), headers.size());
+        return accepted;
+    }
+
+private:
+    /// The total work a chain of headers needs to be stored. The pinned minimum
+    /// counts from genesis, so it applies to a chain rooted there.
+    /// Minimum-difficulty networks have no floor.
+    uint256 header_work_floor() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_params.allow_min_difficulty) return uint256::ZERO;
+        const auto tip = m_index.find(m_tip);
+        if (tip == m_index.end()) return uint256::ZERO;
+        return core::coin::header_work_floor(
+            tip->second.chain_work, get_block_proof(tip->second.header.m_bits),
+            m_index.count(m_params.genesis_hash) != 0 ? m_params.minimum_chain_work : uint256::ZERO);
+    }
+
+    /// May headers[i] be stored, by the work of its chain? Yes for a header the
+    /// chain holds or cannot connect: connect_locked stores neither. No for one
+    /// on top of a header of the same message that was not stored.
+    template <typename ProofOk>
+    bool enough_work(core::coin::HeaderBatchWork<std::vector<BlockHeaderType>>& work, const uint256& floor,
+                     const std::vector<BlockHeaderType>& headers, size_t i, ProofOk&& proof_ok) const {
+        if (floor.IsNull()) return true;
+        uint256 parent_work;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_index.count(block_hash(headers[i])) != 0) return true;
+            const auto parent = m_index.find(headers[i].m_previous_block);
+            if (parent == m_index.end())
+                return i == 0 || headers[i].m_previous_block != block_hash(headers[i - 1]);
+            parent_work = parent->second.chain_work;
+        }
+        return work.allows(
+            i, parent_work, [](const BlockHeaderType& h) { return block_hash(h); },
+            [](const BlockHeaderType& h) { return get_block_proof(h.m_bits); }, proof_ok);
+    }
+
+    /// Does the header's proof of work meet its nBits? An AuxPoW header's is its
+    /// parent block's.
+    bool proof_meets_bits(const BlockHeaderType& header, const AuxPow* auxpow) {
+        const auto target = derive_target(header.m_bits, m_params.pow_limit);
+        if (!target || has_auxpow_flag(header) != (auxpow != nullptr)) return false;
+        if (!auxpow) return pow_hash(header) <= *target;
+        m_auxpow_checks.fetch_add(1, std::memory_order_relaxed);
+        return verify_auxpow_header(header, *auxpow) == AuxPow::CheckResult::VALID;
+    }
+
+    /// At most one line a minute.
+    void log_low_work(size_t refused, size_t total) {
+        if (refused == 0) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (m_last_low_work_log != std::chrono::steady_clock::time_point{}
+            && now - m_last_low_work_log < std::chrono::minutes(1))
+            return;
+        m_last_low_work_log = now;
+        LOG_WARNING << "[EMB-NMC] ignored headers on a chain with too little proven work (" << total
+                    << " headers in the message); the tip is at height=" << m_tip_height;
+    }
+
+    bool store_header(const BlockHeaderType& header) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return connect_locked(header, std::nullopt);
+    }
+
+    bool store_auxpow_header(const BlockHeaderType& header, const AuxPow& auxpow) {
         // Answered before the proof is checked, as connect_locked would answer
         // them, so they cost a lookup, not a verify: a header already stored
         // (a batch a second peer re-sends), a header without the AuxPoW
@@ -1352,22 +1475,7 @@ public:
         return connect_locked(header, auxpow);
     }
 
-    /// Add a batch of plain (non-merge-mined) headers, as delivered by a
-    /// getheaders response during SPV header-sync. Each header is run through
-    /// the same connect path as add_header() under a single lock. Headers are
-    /// expected in ascending (parent-before-child) order; out-of-order or
-    /// gapped entries simply fail to connect and are skipped without aborting
-    /// the batch. Returns the number of headers newly connected.
-    int add_headers(const std::vector<BlockHeaderType>& headers) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        int accepted = 0;
-        for (const auto& h : headers) {
-            if (connect_locked(h, std::nullopt))
-                ++accepted;
-        }
-        return accepted;
-    }
-
+public:
     /// P1 PC: look up a header by absolute height by walking the tip's ancestry
     /// through m_previous_block. NMC keeps NO height index (mirror of
     /// get_locator()'s note) so a height lookup walks parent links down the
@@ -1813,8 +1921,8 @@ private:
     }
 
 public:
-    /// AuxPoW proofs checked by add_auxpow_header (a header already stored
-    /// is answered before its proof is checked and is not counted).
+    /// AuxPoW proofs checked (a header already stored is answered before its
+    /// proof is checked and is not counted).
     uint64_t auxpow_checks() const { return m_auxpow_checks.load(std::memory_order_relaxed); }
     /// Index lookups get_locator has made walking parent links (KAT: a call
     /// whose tip has not changed makes none).
@@ -1846,6 +1954,7 @@ private:
     uint256        m_tip;            // null until first accepted header
     uint32_t       m_tip_height{0};
     uint256        m_best_work;
+    std::chrono::steady_clock::time_point m_last_low_work_log{};   // log_low_work
     std::atomic<uint32_t> m_peer_tip_height{0};  // L2: peer-advertised height (log only)
 
     // Wired so far: AuxPow verification (P1d), the in-memory connect /
