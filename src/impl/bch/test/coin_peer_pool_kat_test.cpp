@@ -8,8 +8,9 @@
 //   PoolKeepsItsTargetAndRefills: 20 slots; 3 lose their link for 91 s and
 //     one never handshakes for 31 s: they are dropped and the pool is at 20
 //     again.
-//   PinsComeFirst: pool_candidates gives the pins first, then the manager's;
-//     exclusive gives the pins only; the pool dials the pin first.
+//   PinsArePinned: the pin is a pinned peer (pinned_endpoints), not a
+//     candidate; the pool dials it first, in a slot outside the target;
+//     exclusive: the pin only.
 //   UnservedBodyIsAskedOfAnotherPeer: the peer that announced the tip does
 //     not serve its body and stays connected; 3 s later another peer is asked
 //     and the body is delivered.
@@ -53,6 +54,9 @@
 //     manager; enable_coin_pool(false) does.
 //   PoolBackfillRunsFromTheTick: in pool mode backfill_tick asks the pooled
 //     peers for the bodies above the ABLA cursor.
+//   DeepBodiesOnlyFromFullNodes: of 3 pooled peers 2 are NODE_NETWORK_LIMITED;
+//     a backfill body more than 288 blocks below the tip is asked only of the
+//     NODE_NETWORK peer.
 // Headers are synthetic and mined on test-only params; no chain data is read.
 //
 // Rides the allowlisted bch_embedded_block_broadcast_test executable (its
@@ -118,6 +122,7 @@ struct FakePeer final : PoolPeer {
     PoolPeerHooks hooks;
     std::atomic<bool> hs{false};
     uint32_t height = 0;
+    uint64_t svc = 1;   // NODE_NETWORK
     std::vector<uint256> blocks_asked;
     int getheaders = 0;
     std::atomic<int> relayed{0};   // written on the io thread in the daemon test
@@ -131,6 +136,7 @@ struct FakePeer final : PoolPeer {
     bool handshaked() const override { return hs; }
     std::string subver() const override { return "/fake/"; }
     uint32_t start_height() const override { return height; }
+    uint64_t services() const override { return svc; }
     void send_getheaders(const std::vector<uint256>&, const uint256&) override { ++getheaders; }
     bool relay_block(const std::vector<unsigned char>&) override
     {
@@ -264,7 +270,7 @@ void PoolKeepsItsTargetAndRefills()
     CHECK(g_dial_order.size() == 26);
 }
 
-void PinsComeFirst()
+void PinsArePinned()
 {
     const NetService pin("2.2.0.1", 8333);
     auto cands = endpoints(5);
@@ -275,18 +281,18 @@ void PinsComeFirst()
             if (!ex.count(ep.to_string())) out.push_back(ep);
         return out;
     };
-    const auto all = bch::coin::pool_candidates({pin}, none, false, manager);
-    CHECK(all.size() == 6 && all.front().to_string() == pin.to_string());
-    const auto only = bch::coin::pool_candidates({pin}, none, true, manager);
-    CHECK(only.size() == 1 && only.front().to_string() == pin.to_string());
-    const std::set<std::string> taken{pin.to_string()};
-    const auto rest = bch::coin::pool_candidates({pin}, taken, false, manager);
-    CHECK(rest.size() == 5);   // a pin already in the pool is not offered again
+    const auto pinned = bch::coin::pinned_endpoints({pin, pin});
+    CHECK(pinned.size() == 1 && pinned.front().to_string() == pin.to_string());
+    const auto all = bch::coin::pool_candidates(none, false, manager);
+    CHECK(all.size() == 5);   // the manager's; the pin is not a candidate
+    CHECK(bch::coin::pool_candidates(none, true, manager).empty());   // exclusive
+    const std::set<std::string> taken{all.front().to_string()};
+    CHECK(bch::coin::pool_candidates(taken, false, manager).size() == 4);
     {
         Rig r(4, cands, Rec::time, 0, {pin});
         r.pool->tick();
         CHECK(!g_dial_order.empty() && g_dial_order.front() == pin.to_string());
-        CHECK(r.pool->slot_count() == 4);
+        CHECK(r.pool->slot_count() == 5);   // 4 + the pin, outside the target
     }
     {
         Rig x(4, cands, Rec::time, 0, {pin}, /*exclusive=*/true);
@@ -887,13 +893,64 @@ void PoolBackfillRunsFromTheTick()
     d.stop();
 }
 
+void DeepBodiesOnlyFromFullNodes()
+{
+    const uint32_t now_s = static_cast<uint32_t>(std::time(nullptr));
+    const uint256 anchor = uint256S(std::string(Rec::hash));
+    using Daemon = bch::coin::EmbeddedDaemon<DaemonConfig>;
+    boost::asio::io_context ioc;
+    DaemonConfig cfg;
+    Daemon d(&ioc, &cfg, 0,
+             Daemon::TestChainParams{bch::test::minable_params(Rec::height, anchor, Rec::time,
+                                                               Rec::mediantime)});
+    d.enable_coin_pool();
+    const auto cands = endpoints(3, 160);
+    fill_daemon_pool(d, cands);
+    d.arm_p2p_no_rpc();
+    if (!d.coin_pool()) {
+        d.stop();
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t kBlocks = 300;
+    const auto blocks = bch::test::synth_chain<true>(d.chain().params(), Rec::height, anchor,
+                                                     Rec::time, kBlocks, 600, 67, now_s - kBlocks * 600);
+    CHECK(d.chain().add_headers(bch::test::headers_of(blocks)) == static_cast<int>(kBlocks));
+    const std::string full = cands[0].to_string();
+    for (auto& [k, p] : g_peers) {
+        p->hs = true;
+        p->svc = k == full ? (1u | 1024u) : 1024u;   // NODE_NETWORK_LIMITED only
+    }
+    d.coin_pool()->tick();
+    d.backfill_tick();
+    // The deep bodies: more than 288 below the tip (Rec::height + kBlocks).
+    std::set<uint256> deep;
+    for (uint32_t i = 0; i < kBlocks; ++i)
+        if (Rec::height + 1 + i + 288 < Rec::height + kBlocks)
+            deep.insert(blocks[i].hash);
+    bool full_asked_first = false;
+    for (const auto& ep : cands) {
+        auto* p = peer(ep.to_string());
+        if (!p)
+            continue;
+        for (const auto& h : p->blocks_asked) {
+            if (ep.to_string() == full)
+                full_asked_first = full_asked_first || h == blocks[0].hash;
+            else
+                CHECK(!deep.count(h));   // a limited peer is never asked a deep body
+        }
+    }
+    CHECK(full_asked_first);
+    d.stop();
+}
+
 } // namespace
 
 int run_coin_peer_pool_checks()
 {
     failures = 0;
     PoolKeepsItsTargetAndRefills();
-    PinsComeFirst();
+    PinsArePinned();
     UnservedBodyIsAskedOfAnotherPeer();
     HeadersFailingPowDoNotMoveTheTip();
     StalledPeerIsRotatedOut();
@@ -911,6 +968,7 @@ int run_coin_peer_pool_checks()
     PinsOnlyRule();
     ExclusiveLeavesDiscoveryUnarmed();
     PoolBackfillRunsFromTheTick();
+    DeepBodiesOnlyFromFullNodes();
     if (failures == 0)
         std::cout << "coin_peer_pool_kat_test: ALL PASS\n";
     else

@@ -54,7 +54,7 @@ struct BchPoolWiring {
     boost::asio::io_context* ioc = nullptr;
     ConfigT* config = nullptr;
     HeaderChain* chain = nullptr;
-    std::vector<NetService> pins;   // --peer: first, never exclusive unless `exclusive`
+    std::vector<NetService> pins;   // --peer: pinned peers (outside the target)
     // The pins at each refill instead of `pins` (a resolved hostname --peer).
     std::function<std::vector<NetService>()> pin_source;
     bool exclusive = false;
@@ -86,9 +86,11 @@ CoinPeerPoolHost make_pool_host(BchPoolWiring<ConfigT> w)
         return std::make_unique<BchPoolPeer<ConfigT>>(ioc, config, addr, std::move(hooks),
                                                       std::string(), configure);
     };
-    h.candidates = [pins = w.pins, pin_source = w.pin_source, exclusive = w.exclusive,
-                    manager = w.manager](const std::set<std::string>& exclude) {
-        return pool_candidates(pin_source ? pin_source() : pins, exclude, exclusive, manager);
+    h.pinned_peers = [pins = w.pins, pin_source = w.pin_source]() {
+        return pinned_endpoints(pin_source ? pin_source() : pins);
+    };
+    h.candidates = [exclusive = w.exclusive, manager = w.manager](const std::set<std::string>& exclude) {
+        return pool_candidates(exclude, exclusive, manager);
     };
     h.connected = w.connected;
     h.disconnected = w.disconnected;

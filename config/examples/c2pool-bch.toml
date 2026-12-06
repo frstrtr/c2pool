@@ -61,7 +61,7 @@
 [bch.coin_p2p]
 discover = true             # daemonless Bitcoin Cash peer discovery; default false. Must be exactly true (lower case)
 # connect = "203.0.113.10:8333"   # one explicit BCHN peer HOST[:PORT] (CLI --peer); default none. Port omitted = network default (8333 mainnet); port 0 = no explicit peer, use the seed ladder
-# exclusive = false         # the coin peer pool dials only the connect peer (CLI --coin-p2p-exclusive); default false: the connect peer first, then up to 20 discovered peers. Must be exactly true (lower case)
+# exclusive = false         # the coin peer pool dials only the connect peer (CLI --coin-p2p-exclusive); default false: the connect peer, kept connected outside the target, and up to 20 discovered peers. Must be exactly true (lower case)
 
 [bch.web]
 port = 8085                 # dashboard TCP port; default 0 (off). For a specific bind address use the CLI: --http 127.0.0.1:8085

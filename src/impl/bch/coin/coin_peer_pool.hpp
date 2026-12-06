@@ -8,9 +8,11 @@
 // peer that moved the header tip least recently is rotated out; block bodies
 // are re-asked of another peer; a won block goes to every handshaked peer.
 //
-// Candidates (pool_candidates): the pinned peers first (--peer), then the
-// peer manager's, de-duplicated against the pool's own slots. In exclusive
-// mode (--coin-p2p-exclusive) only the pins.
+// Pins (--peer) are the pool's pinned peers (pinned_endpoints): each is
+// dialed whenever it holds no slot, in a slot outside the target, and is
+// never rotated out. Candidates (pool_candidates): the peer manager's,
+// de-duplicated against the pool's own slots; none in exclusive mode
+// (--coin-p2p-exclusive: the pins only).
 
 #include "block.hpp"
 #include "mempool.hpp"      // compute_txid
@@ -61,24 +63,31 @@ inline bool coin_pool_pins_only(bool exclusive, bool is_regtest, bool discover)
     return exclusive || (is_regtest && !discover);
 }
 
-/// The pool's candidates: `pins` first, then `manager(taken)` unless
-/// `exclusive`, each address once, none of `exclude` (the pool's slots).
+/// The pool's pinned peers: the pins (--peer), each address once.
+inline std::vector<PeerEndpoint> pinned_endpoints(const std::vector<NetService>& pins)
+{
+    std::set<std::string> seen;
+    std::vector<PeerEndpoint> out;
+    for (const auto& ns : pins)
+        if (auto ep = PeerEndpoint::from(ns); ep && seen.insert(ep->to_string()).second)
+            out.push_back(*ep);
+    return out;
+}
+
+/// The pool's candidates: `manager(exclude)` unless `exclusive`, each address
+/// once, none of `exclude` (the pool's slots). The pins are not candidates:
+/// the pool dials them as pinned peers.
 inline std::vector<PeerEndpoint> pool_candidates(
-    const std::vector<NetService>& pins, const std::set<std::string>& exclude, bool exclusive,
+    const std::set<std::string>& exclude, bool exclusive,
     const std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)>& manager)
 {
-    std::set<std::string> taken = exclude;
     std::vector<PeerEndpoint> out;
-    for (const auto& ns : pins) {
-        auto ep = PeerEndpoint::from(ns);
-        if (!ep || !taken.insert(ep->to_string()).second)
-            continue;
-        out.push_back(*ep);
-    }
-    if (!exclusive && manager)
-        for (const auto& ep : manager(taken))
-            if (taken.insert(ep.to_string()).second)
-                out.push_back(ep);
+    if (exclusive || !manager)
+        return out;
+    std::set<std::string> taken = exclude;
+    for (const auto& ep : manager(taken))
+        if (taken.insert(ep.to_string()).second)
+            out.push_back(ep);
     return out;
 }
 

@@ -540,6 +540,28 @@ public:
         p2p->request_backfill_bodies(hashes);
     }
 
+    /// A NODE_NETWORK_LIMITED peer serves the last 288 blocks (BIP159). A
+    /// body deeper than that below the header tip is asked only of a peer
+    /// that serves the whole chain (NODE_NETWORK); the others of any peer.
+    static constexpr uint32_t LIMITED_PEER_BLOCKS = 288;
+    void pool_fetch_bodies(const std::vector<uint256>& hashes) {
+        if (!m_coin_pool || hashes.empty())
+            return;
+        const auto tip = m_chain.tip();
+        const uint32_t tip_height = tip ? tip->height : 0;
+        std::vector<uint256> recent, deep;
+        for (const auto& h : hashes) {
+            const auto e = m_chain.get_header(h);
+            (e && e->height + LIMITED_PEER_BLOCKS < tip_height ? deep : recent).push_back(h);
+        }
+        if (!recent.empty())
+            m_coin_pool->fetch_bodies(recent);
+        if (!deep.empty())
+            m_coin_pool->fetch_bodies(deep, [](const btc::coin::PoolPeer& p) {
+                return (p.services() & NODE_NETWORK) != 0;
+            });
+    }
+
     /// Pool mode: the top bodies not yet held, then the next backfill bodies,
     /// are asked through the pool (fetch_bodies: tracked, re-asked of another
     /// peer, delivered through full_block). A backfill body counts as in
@@ -549,7 +571,7 @@ public:
         if (!m_coin_pool || m_coin_pool->live_count() == 0)
             return;
         if (caught_up && m_chain.is_synced())
-            m_coin_pool->fetch_bodies(tip_sweep());
+            pool_fetch_bodies(tip_sweep());
         for (auto it = m_pool_backfill_asked.begin(); it != m_pool_backfill_asked.end();)
             it = now - it->second >= POOL_BACKFILL_ASK_MS ? m_pool_backfill_asked.erase(it)
                                                           : std::next(it);
@@ -562,8 +584,7 @@ public:
             m_backfill.on_requested(h, e->block_hash);
             m_pool_backfill_asked[e->block_hash] = now;
         }
-        if (!hashes.empty())
-            m_coin_pool->fetch_bodies(hashes);
+        pool_fetch_bodies(hashes);
     }
 
     /// Unix-epoch-independent monotonic milliseconds (the backfill bucket clock).
@@ -734,13 +755,13 @@ public:
                     // Called from inside a full_block delivery: the pool is
                     // asked after that delivery returns.
                     if (!m_context) {
-                        m_coin_pool->fetch_bodies(hashes);
+                        pool_fetch_bodies(hashes);
                         return;
                     }
                     std::weak_ptr<char> alive = m_alive;
                     boost::asio::post(*m_context, [this, alive, hashes]() {
                         if (alive.lock() && m_coin_pool)
-                            m_coin_pool->fetch_bodies(hashes);
+                            pool_fetch_bodies(hashes);
                     });
                 } else if (auto* p2p = m_node.p2p())
                     p2p->request_block_downloads(hashes);
