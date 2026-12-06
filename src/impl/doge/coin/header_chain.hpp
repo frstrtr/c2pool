@@ -849,11 +849,11 @@ private:
                 if (gp_it == m_headers.end() || gp_it->second.header.m_bits == 0) {
                     // The grandparent is a checkpoint root without its header:
                     // any bits one retarget could give are taken.
-                    const int64_t far = int64_t{1} << 40;
+                    const int64_t max_span = int64_t{1} << 40;
                     return bits_between(
-                        calculate_doge_next_work(prev.header.m_bits, 0, far, new_height, m_params),
+                        calculate_doge_next_work(prev.header.m_bits, 0, max_span, new_height, m_params),
                         header.m_bits,
-                        calculate_doge_next_work(prev.header.m_bits, far, 0, new_height, m_params));
+                        calculate_doge_next_work(prev.header.m_bits, max_span, 0, new_height, m_params));
                 }
                 first_time = gp_it->second.header.m_timestamp;
             }
