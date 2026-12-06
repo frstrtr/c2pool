@@ -1225,11 +1225,16 @@ int main(int argc, char* argv[])
     // getheaders locator forward to drive sync to peer's tip. LTC dispatches
     // this off-thread (scrypt CPU cost); BTC's PoW is SHA256d so inline is
     // fine for testnet (and for mainnet IBD too, given SHA256d is ~us/header).
+    // The unknown-block resync state (TipReconcileGate::UnknownBlockResync):
+    // one per process, shared by the block-announce resync, every other
+    // getheaders on the coin_node link and the headers answers.
+    auto unknown_resync = std::make_shared<btc::coin::TipReconcileGate::UnknownBlockResync>();
     coin_node.new_headers.subscribe(
         [&header_chain, &coin_node, header_block_hash, &chain_params,
-         pending_mu, pending_submits, hdr_caught_up]
+         pending_mu, pending_submits, hdr_caught_up, unknown_resync]
         (const std::vector<btc::coin::BlockHeaderType>& headers)
         {
+            unknown_resync->on_headers();
             if (headers.empty()) return;
             int accepted = header_chain.add_headers(headers);
             uint256 last_hash = header_block_hash(headers.back());
@@ -1262,6 +1267,7 @@ int main(int argc, char* argv[])
             // tips via inv/sendheaders.
             if (headers.size() >= 2000) {
                 *hdr_caught_up = false;
+                unknown_resync->note_getheaders_sent(std::chrono::steady_clock::now());
                 coin_node.send_getheaders(
                     BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
             } else {
@@ -1272,10 +1278,30 @@ int main(int argc, char* argv[])
             (void)chain_params;  // captured for genesis fallback if needed later
         });
 
+    // Unknown-block resync: a block INV whose header HeaderChain does not have
+    // means bitcoind fell back from sendheaders to inv (reorg / storm), so
+    // re-issue getheaders(locator) or the full_block that follows is dropped
+    // and HeaderChain stalls forever (.234 G3b testnet3, 2026-10-25). The
+    // decision + throttle live in TipReconcileGate (SSOT with the KAT).
     coin_node.new_block.subscribe(
-        [](const uint256& block_hash)
+        [&header_chain, &coin_node, unknown_resync, BTC_PROTOCOL_VERSION]
+        (const uint256& block_hash)
         {
             LOG_INFO << "[BTC] new_block: " << block_hash.GetHex().substr(0, 32) << "...";
+
+            // Only the handshaked external link (coin_node) resyncs; a pool
+            // peer's INV reaches here too and is skipped (the pool's own
+            // header_source_step drives its peers).
+            const bool known = header_chain.get_header(block_hash).has_value();
+            if (!unknown_resync->on_announce(known, coin_node.is_handshake_complete(),
+                                             std::chrono::steady_clock::now()))
+                return;
+            auto locator = header_chain.get_locator();
+            LOG_INFO << "[BTC] new_block: header unknown for "
+                     << block_hash.GetHex().substr(0, 16)
+                     << " -- resync getheaders chain_height=" << header_chain.height()
+                     << " locator_len=" << locator.size();
+            coin_node.send_getheaders(BTC_PROTOCOL_VERSION, locator, uint256::ZERO);
         });
 
     // BTC txid: SHA256d of the non-witness serialization (BIP 144). Witness
@@ -1583,7 +1609,7 @@ int main(int argc, char* argv[])
     boost::asio::steady_timer initial_getheaders(ioc);
     initial_getheaders.expires_after(std::chrono::seconds(3));
     initial_getheaders.async_wait(
-        [&coin_node, &header_chain, &chain_params, header_block_hash, &coin_pool]
+        [&coin_node, &header_chain, &chain_params, header_block_hash, &coin_pool, unknown_resync]
         (const boost::system::error_code& ec)
         {
             if (ec) return;
@@ -1607,6 +1633,7 @@ int main(int argc, char* argv[])
                      << locator.front().GetHex().substr(0, 16)
                      << " (" << locator.size() << " hashes, chain_height="
                      << header_chain.height() << ")";
+            unknown_resync->note_getheaders_sent(std::chrono::steady_clock::now());
             coin_node.send_getheaders(
                 BTC_PROTOCOL_VERSION, locator, uint256::ZERO);
         });
@@ -1695,11 +1722,11 @@ int main(int argc, char* argv[])
     std::weak_ptr<std::function<void()>> weak_reconcile = schedule_reconcile;
     *schedule_reconcile = [reconcile_timer, &coin_node, &header_chain,
                            &chain_params, pending_mu, pending_submits,
-                           weak_reconcile, BTC_PROTOCOL_VERSION, &coin_pool]() {
+                           weak_reconcile, BTC_PROTOCOL_VERSION, &coin_pool, unknown_resync]() {
         reconcile_timer->expires_after(btc::coin::TipReconcileGate::kPollInterval);
         reconcile_timer->async_wait(
             [reconcile_timer, &coin_node, &header_chain, &chain_params,
-             pending_mu, pending_submits, weak_reconcile, BTC_PROTOCOL_VERSION, &coin_pool]
+             pending_mu, pending_submits, weak_reconcile, BTC_PROTOCOL_VERSION, &coin_pool, unknown_resync]
             (const boost::system::error_code& ec) {
                 if (ec) return;
                 bool have_pending;
@@ -1721,6 +1748,7 @@ int main(int argc, char* argv[])
                              << locator.front().GetHex().substr(0, 16)
                              << " (" << locator.size() << " hashes)"
                              << " chain_height=" << header_chain.height();
+                    unknown_resync->note_getheaders_sent(std::chrono::steady_clock::now());
                     coin_node.send_getheaders(
                         BTC_PROTOCOL_VERSION, locator, uint256::ZERO);
                     if (coin_pool)
