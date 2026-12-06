@@ -12,6 +12,16 @@
 //     holds).
 //   * c2pool peer without this rule (services bit 0 only): the new link.
 //
+// Directions: links a node dials to us can be dropped on the path while our
+// own dial to it holds. When a link it dialed ended unacknowledged and our dial
+// has reached that node before, the next link it dials gives way to our dial,
+// whoever has the lower nonce, at most once per TAKE_OVER_INTERVAL. A node our
+// dial never reached keeps its own link. On links from such an IP our version
+// waits until the link is kept: a node that has not read our version on a link
+// has no duplicate to settle, so refusing the link closes nothing on its side.
+// p2pool keeps its end of the lost link for up to 100 s and would refuse our
+// dial: its links are refused, and it is not dialed, until that is over.
+//
 // LinkRecords: which addresses are not dialed.
 //   * an address recorded against a nonce that has a live link (a completed
 //     outbound handshake, a refused duplicate, an addrme, an early end next
@@ -108,6 +118,13 @@ inline bool ended_unanswered(const std::string& err)
     return err == TIMED_OUT_TEXT || err == WRITE_TIMED_OUT_TEXT || err == PEER_TIMEOUT_TEXT;
 }
 
+// The kernel gave up on data the peer never acknowledged. Our own peer timeout
+// is not one: an idle p2pool peer can be silent for longer than that.
+inline bool ended_unacknowledged(const std::string& err)
+{
+    return err == TIMED_OUT_TEXT || err == WRITE_TIMED_OUT_TEXT;
+}
+
 class LinkRecords
 {
 public:
@@ -118,6 +135,9 @@ public:
     static constexpr time_t      BACKOFF_FIRST = 30;
     static constexpr time_t      BACKOFF_MAX   = 1800;
     static constexpr time_t      BACKOFF_MAX_PINNED = 120;   // bootstrap / addnode / operator peers
+    static constexpr std::size_t MAX_REACHED   = 512;
+    static constexpr time_t      TAKE_OVER_INTERVAL = 1800;  // per node address
+    static constexpr time_t      TAKE_OVER_WAIT = 10;        // for our dial, before its link is taken again
 
     // A is the address of node `nonce`.
     void record(const NetService& a, uint64_t nonce)
@@ -237,6 +257,89 @@ public:
         return true;
     }
 
+    // Our dial to `endpoint` reached node `nonce`.
+    void reached(const NetService& endpoint, uint64_t nonce)
+    {
+        auto it = m_reached.find(endpoint);
+        if (it == m_reached.end()) {
+            if (m_reached.size() >= MAX_REACHED)
+                evict_oldest(m_reached);
+            it = m_reached.emplace(endpoint, Reached{}).first;
+        }
+        it->second.nonce = nonce;
+        it->second.seq = ++m_seq;
+    }
+
+    // A link node `nonce` dialed from `ip` ended unacknowledged; the node may
+    // keep its end until `held_until`. Kept only for a node our dial has reached
+    // at that IP: under this nonce, or under the nonce it had before a restart
+    // (its addrme names the address, and no other live node is there).
+    template <typename NonceLive>
+    void inbound_ended(uint64_t nonce, const std::string& ip, time_t held_until, NonceLive&& nonce_live)
+    {
+        for (auto& [a, r] : m_reached) {
+            if (a.address() != ip)
+                continue;
+            if (r.nonce != nonce) {
+                auto rec = m_records.find(a);
+                if (rec == m_records.end() || rec->second.nonce != nonce || nonce_live(r.nonce))
+                    continue;
+                r.nonce = nonce;
+            }
+            r.inbound_ends = true;
+            r.held_until = held_until;
+            r.seq = ++m_seq;
+        }
+    }
+
+    // A link we dialed to node `nonce` ended unacknowledged: our direction is
+    // no better.
+    void outbound_ended(uint64_t nonce)
+    {
+        for (auto& [a, r] : m_reached)
+            if (r.nonce == nonce)
+                r.inbound_ends = false;
+    }
+
+    // Links dialed from `ip` end unacknowledged: our version waits until the
+    // link is kept.
+    bool version_waits(const std::string& ip) const
+    {
+        return std::any_of(m_reached.begin(), m_reached.end(), [&](const auto& e) {
+            return e.second.inbound_ends && e.first.address() == ip;
+        });
+    }
+
+    // Where we dial node `nonce`, linked from `ip`, instead of keeping its link.
+    std::optional<NetService> dial_instead(uint64_t nonce, const std::string& ip) const
+    {
+        for (const auto& [a, r] : m_reached)
+            if (r.inbound_ends && r.nonce == nonce && a.address() == ip)
+                return a;
+        return std::nullopt;
+    }
+
+    // Seconds since the last take-over of `a`; none: never.
+    std::optional<time_t> since_take_over(const NetService& a, time_t now) const
+    {
+        auto it = m_reached.find(a);
+        if (it == m_reached.end() || !it->second.taken_over_at)
+            return std::nullopt;
+        return now - *it->second.taken_over_at;
+    }
+    // The node at `a` may still keep its end of the lost link.
+    bool end_held(const NetService& a, time_t now) const
+    {
+        auto it = m_reached.find(a);
+        return it != m_reached.end() && it->second.held_until > now;
+    }
+    void taken_over(const NetService& a, time_t now)
+    {
+        if (auto it = m_reached.find(a); it != m_reached.end())
+            it->second.taken_over_at = now;
+    }
+
+    std::size_t reached_count() const { return m_reached.size(); }
     uint64_t duplicates_total() const { return m_duplicates_total; }
     std::size_t record_count() const { return m_records.size(); }
     std::size_t backoff_count() const { return m_backoffs.size(); }
@@ -246,6 +349,14 @@ private:
     struct Record   { uint64_t nonce; time_t hold_until; uint64_t seq; };
     struct Backoff  { time_t until; time_t step; uint64_t seq; };
     struct Duplicates { uint64_t count; uint64_t seq; };
+    struct Reached
+    {
+        uint64_t nonce = 0;
+        bool inbound_ends = false;               // its last unacknowledged link was one it dialed
+        time_t held_until = 0;                   // it may keep its end of that link
+        std::optional<time_t> taken_over_at;
+        uint64_t seq = 0;
+    };
 
     template <typename Map>
     static void evict_oldest(Map& m)
@@ -261,6 +372,7 @@ private:
     std::map<NetService, Record>  m_records;
     std::map<NetService, Backoff> m_backoffs;
     std::map<uint64_t, Duplicates>  m_duplicates;
+    std::map<NetService, Reached>   m_reached;     // endpoints our dials reached
     std::set<NetService>            m_pinned;      // config and admin dials, not capped
     std::function<bool(const NetService&)> m_operator_peer;
     uint64_t m_seq = 0;
@@ -325,11 +437,15 @@ bool refuse_duplicate(LinkRecords& rec, Peers& peers, const Outbound& outbound,
     const bool old_out = outbound.contains(old_addr);
     const bool new_out = outbound.contains(new_addr);
     const PeerKind kind = peer_kind(peer_services);
-    const Keep verdict = keep(old_out, new_out, our_nonce, peer_nonce, kind);
+    // It dialed us and has not read our version: our own link to it stays.
+    const bool unread = new_peer->m_version_waits && old_out && !new_out;
+    const Keep verdict = unread ? Keep::old_link : keep(old_out, new_out, our_nonce, peer_nonce, kind);
     const bool first = rec.note_duplicate(peer_nonce);
     if (verdict == Keep::old_link) {
-        if (new_out)
+        if (new_out) {
             record_link(rec, new_peer, peer_nonce);
+            rec.reached(new_addr, peer_nonce);
+        }
         if (first)
             LOG_INFO << "[Pool] Duplicate link to peer " << nonce_hex(peer_nonce) << " (" << kind_name(kind)
                      << "): keeping " << old_addr.to_string() << ", refusing " << new_addr.to_string()
@@ -365,6 +481,37 @@ void on_handshake(LinkRecords& rec, const Outbound& outbound, const PeerPtr& pee
     record_link(rec, peer, peer_nonce);
     rec.handshake_ok(peer->addr());
     rec.handshake_ok(peer->dialed());
+    rec.reached(peer->addr(), peer_nonce);
+}
+
+// handle_version, before refuse_duplicate: true when the node dialed this link,
+// its links end unacknowledged, and we dial the node instead. The caller returns
+// nullopt and the bridge closes the link. With a live link to the node,
+// refuse_duplicate decides. `busy(a)`: a dial or a link of ours to `a`.
+// `may_dial(a)`: no ban.
+template <typename Peers, typename PeerPtr, typename Busy, typename MayDial, typename Dial>
+bool take_over(LinkRecords& rec, const Peers& peers, const PeerPtr& peer, uint64_t peer_nonce,
+               time_t now, Busy&& busy, MayDial&& may_dial, Dial&& dial)
+{
+    if (!peer->m_version_waits || peers.contains(peer_nonce))
+        return false;
+    const auto target = rec.dial_instead(peer_nonce, peer->addr().address());
+    if (!target)
+        return false;
+    const auto since = rec.since_take_over(*target, now);
+    if (since && *since < LinkRecords::TAKE_OVER_INTERVAL)
+        return *since < LinkRecords::TAKE_OVER_WAIT && busy(*target);   // ours is on its way
+    if (!may_dial(*target))
+        return false;
+    if (rec.end_held(*target, now))
+        return true;   // it would refuse our dial, and drop this link as a duplicate
+    rec.taken_over(*target, now);
+    if (busy(*target))
+        return true;   // a dial of ours is on its way already
+    LOG_INFO << "[Pool] Links dialed by peer " << nonce_hex(peer_nonce) << " end unacknowledged: closing "
+             << peer->addr().to_string() << " and dialing " << target->to_string();
+    dial(*target);
+    return true;
 }
 
 // handle_version's self path (our own nonce came back): a name we dialed that
@@ -443,6 +590,15 @@ void on_link_error(LinkRecords& rec, const Connections& connections, const Peers
             record_link(rec, peer, *inbound_nonce);
         return;
     }
+    if (ended_unacknowledged(err))
+        if (const auto n = nonce_at(peers, addr)) {
+            if (was_out)
+                rec.outbound_ended(*n);
+            else
+                rec.inbound_ended(*n, addr.address(),
+                                  peer_kind(peer->m_other_services) == PeerKind::python ? now + LinkRecords::PYTHON_HOLD : 0,
+                                  [&](uint64_t o) { return peers.contains(o); });
+        }
     if (!ended_unanswered(err) || peer_kind(peer->m_other_services) != PeerKind::python)
         return;
     // Python keeps its end of this link until its own timeout: its addresses

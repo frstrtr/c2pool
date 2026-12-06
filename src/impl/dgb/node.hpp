@@ -690,6 +690,15 @@ protected:
     // so we track which req_ids belong to which peer for cancel-on-disconnect.
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
 
+    // Download requests abandoned because the tracker was busy when their
+    // stops were built (download_shares).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
+
+    // The head advertised_best_share() last read under the tracker lock; what
+    // it advertises while the tracker is busy.
+    std::mutex m_last_advertised_mtx;
+    uint256 m_last_advertised;
+
     // Track recently-broadcast share hashes + timestamp so we can detect
     // rapid disconnections (peer rejected our share → PoW invalid loop).
     struct BroadcastRecord {

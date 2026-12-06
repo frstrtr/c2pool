@@ -73,6 +73,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify-failed/late-reply share is freed, an adopted one is not. Same
     # folding rule: into the existing allowlisted target.
     #
+    # remembered_txs_cap_test.cpp: the per-peer remembered-tx cap
+    # (25,000,000 bytes, p2pool-merged-v36 p2p.py:40) through the real
+    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary; and
+    # the send side: remember_cap_prefix under 2,500,000 bytes, the sender's
+    # charge against the receiver's, and send_shares sending only that prefix.
+    #
     # per_peer_ingest_test.cpp: #1600 per-peer ingest-budget fairness — one peer
     # cannot exceed its per-peer slice while others still admit, releases
     # decrement the per-peer counters, and the global ceiling is never exceeded.
@@ -177,6 +183,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # order within the window, every block from best + 1 after a restart, the
     # mining gate closed until the set is built from genesis, a body spending
     # a coin the set does not hold refused. Same folding rule.
+    #
+    # tip_age_synced_test.cpp: the LTC and DOGE header chains' tip-age rule
+    # (is_synced), the tip-age part of Core's IsInitialBlockDownload: synced
+    # unless the tip is more than 86400 s behind the clock or more than
+    # 7200 s ahead of it; the DOGE merged-mining backend serves work on a tip
+    # up to 7200 s ahead. Same folding rule.
     #
     # doge_utxo_full_wiring_test.cpp: the rules main_ltc's DOGE handlers apply
     # through doge::coin::UtxoFullState (every copy of a deep body placed, the
@@ -637,6 +649,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         pool_rate_head_select_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
         script_flags_test.cpp
@@ -664,6 +677,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
         version_switch_floor_test.cpp

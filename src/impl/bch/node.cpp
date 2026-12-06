@@ -3,6 +3,7 @@
 #include "known_txs_retention.hpp"  // bch::all_txs_backable / partition_backable / broadcast_and_mark (F2/F3)
 
 #include "share_tx_refs.hpp"    // bch::new_tx_hashes -- uniform send-side probe (#905)
+#include "clean_drop_tails.hpp"  // bch::drop_tails -- clean_tracker Step 3
 
 #include <core/common.hpp>
 #include <core/hash.hpp>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <random>
+#include <utility>
 
 #ifndef _WIN32
 #include <execinfo.h>  // backtrace() for think() watchdog stack dump (glibc-only)
@@ -176,7 +178,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         map_pin(addr, dialed);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
@@ -377,6 +383,14 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { begin_outbound_dial(a); }))
+            return std::nullopt;
+
         // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
         // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
         // the rule keeps the link dialed by the lower nonce (the new one when both
@@ -396,6 +410,9 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                     serve_pin(pin, kept->second->addr());
             return std::nullopt;
         }
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
@@ -428,10 +445,17 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             }
         }
 
-        // Advertise ourselves to the peer (matching Python p2pool sendAdvertisement)
+        // Advertise ourselves to the peer. Canonical frstrtr/p2poolBCH
+        // (6603b79) p2p.py:113 sendAdvertisement: `if
+        // self.node.serverfactory.listen_port is not None`. A node whose
+        // listen() bind failed (pool_entrypoint.hpp:214 logs and carries on,
+        // then starts dialing out) has a closed acceptor, and the bare
+        // core::Server::listen_port() throws bad_descriptor out of this
+        // handler, dropping every peer (#925). No listener means nothing to
+        // advertise: skip the addrme.
+        if (auto our_listen_port = core::Server::listen_port_or_none())
         {
-            auto port = core::Server::listen_port();
-            auto addrme_msg = bch::message_addrme::make_raw(port);
+            auto addrme_msg = bch::message_addrme::make_raw(*our_listen_port);
             peer->write(std::move(addrme_msg));
         }
 
@@ -2453,92 +2477,18 @@ void NodeImpl::clean_tracker()
         }
     }
 
-    // Step 3: Drop tails — remove ALL children of qualifying tails.
-    // C++ implementation of the p2pool tail-dropping step.
-    // p2pool has NO best-chain protection — the 2*CHAIN_LENGTH+10 threshold
-    // ensures only shares far beyond the PPLNS window are removed.
+    // Step 3: Drop tails — remove ALL children of qualifying tails
+    // (clean_drop_tails.hpp). p2pool has NO best-chain protection — the
+    // 2*CHAIN_LENGTH+10 threshold ensures only shares far beyond the PPLNS
+    // window are removed. While the supersede hint is active, the challenger
+    // segment's tail (keyed by its segment id) is not trimmed.
     {
-        int total_dropped = 0;
-        for (int iter = 0; iter < 1000; ++iter)
-        {
-            std::vector<uint256> to_remove;
-            auto tails_copy = m_tracker.chain.get_tails();
-            for (auto& [tail_hash, head_hashes] : tails_copy)
-            {
-                // Restart-reorg: never drop the tail of the converging challenger
-                // segment (needs its FULL ~2*CL depth). Matched by segment id.
-                if (m_supersede_hint.active) {
-                    try {
-                        if (m_tracker.chain.contains(tail_hash) &&
-                            m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                            continue;
-                    } catch (...) {}
-                }
-
-                int32_t min_height = 0;  // default 0 → skip if no valid heads
-                for (auto& hh : head_hashes) {
-                    if (!m_tracker.chain.contains(hh)) continue;
-                    auto h = m_tracker.chain.get_height(hh);
-                    if (min_height == 0 || h < min_height)
-                        min_height = h;
-                }
-                if (min_height < 2 * CL + 10) continue;
-
-                if (iter == 0) {
-                    LOG_WARNING << "[drop-tails-QUALIFY] tail=" << tail_hash.GetHex().substr(0,16)
-                                << " min_height=" << min_height << " threshold=" << (2*CL+10)
-                                << " n_heads=" << head_hashes.size()
-                                << " chain_size=" << m_tracker.chain.size();
-                }
-
-                // p2pool node.py:386: to_remove.update(tracker.reverse.get(tail, set()))
-                auto& rev = m_tracker.chain.get_reverse();
-                auto rev_it = rev.find(tail_hash);
-                if (rev_it != rev.end()) {
-                    for (const auto& child : rev_it->second)
-                        to_remove.push_back(child);
-                }
-            }
-
-            if (to_remove.empty()) break;
-
-            // p2pool node.py:392-398
-            size_t _drop_idx = 0;
-            for (const auto& aftertail : to_remove)
-            {
-                try {
-                    // DIAG: contabo 2026-04-21 froze 40s inside
-                    // unordered_map::contains() on an aftertail at bucket 2332.
-                    // If we spin here again this is the last line flushed —
-                    // gives us the iter index, which aftertail triggered it,
-                    // and the queue size to correlate with the freeze.
-                    std::fprintf(stderr,
-                        "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
-                        "chain_size=%zu\n",
-                        iter, _drop_idx, to_remove.size(),
-                        aftertail.GetHex().c_str(),
-                        m_tracker.chain.size());
-                    std::fflush(stderr);
-                    ++_drop_idx;
-
-                    if (!m_tracker.chain.contains(aftertail)) continue;
-                    // p2pool node.py:393: if items[aftertail].previous_hash not in tails: continue
-                    auto* idx = m_tracker.chain.get_index(aftertail);
-                    if (!idx) continue;
-                    if (!m_tracker.chain.get_tails().count(idx->tail)) {
-                        continue;
-                    }
-                    if (m_tracker.verified.contains(aftertail))
-                        m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                    m_tracker.chain.remove(aftertail);
-                    ++total_dropped;
-                } catch (...) {}
-            }
-        }
-        if (total_dropped > 0)
-            LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
+        const auto dropped = bch::drop_tails(m_tracker, m_supersede_hint, CL);
+        if (dropped.total_dropped > 0 || dropped.exempted > 0)
+            LOG_INFO << "[clean-drop-tails] dropped " << dropped.total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
-                     << " heads=" << m_tracker.chain.get_heads().size();
+                     << " heads=" << m_tracker.chain.get_heads().size()
+                     << " exempted=" << dropped.exempted;
     }
 
     // Step 3b: bounded known_txs eviction (B-BCH.EVICT). m_known_txs is the

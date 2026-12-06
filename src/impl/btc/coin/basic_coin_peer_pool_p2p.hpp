@@ -19,10 +19,14 @@
 // The driver API it uses: set_lifetime / lifetime_armed, set_on_headers_message,
 // set_fetch_filter, connect, chain_label, is_handshake_complete, peer_subver,
 // peer_start_height, send_getheaders, submit_block_raw, request_full_block and
-// request_tx(txid) (and request_tx(std::vector<uint256>) if it has one: one
-// getdata for request_txs), peer_wtxidrelay / request_wtx / peer_has_witness
-// where it has them; the sink's new_headers / new_block / new_tx /
-// full_block events.
+// request_tx(txid); and where the driver has them, request_tx(std::vector<uint256>)
+// (one getdata for request_txs), stop() (called when the slot goes: a connect
+// still in flight is closed unused), peer_services() and set_on_not_found
+// (a block's notfound); the sink's new_headers / new_block / new_tx /
+// full_block events. The getheaders protocol version is the coin's
+// (getheaders_version_v).
+// Also peer_wtxidrelay / request_wtx / peer_has_witness where the driver has
+// them.
 
 #include "basic_coin_peer_pool.hpp"
 
@@ -36,6 +40,7 @@
 #include <vector>
 
 #include <boost/asio.hpp>
+#include <cstdint>
 
 namespace btc::coin {
 
@@ -45,6 +50,18 @@ namespace btc::coin {
 /// connection is never a wtxidrelay one.
 template <typename Driver>
 inline constexpr bool pool_driver_negotiates_wtxidrelay = requires(const Driver& d) { d.wtxidrelay_negotiated(); };
+
+/// A driver that can be stopped: its adapter stops it when the slot goes.
+template <class D>
+inline constexpr bool has_stop_v = requires(D& d) { d.stop(); };
+
+/// The protocol version a coin's getheaders carries: 70016 (the version the
+/// BTC driver advertises) unless the coin names its own (kGetheadersVersion).
+template <class C>
+inline constexpr uint32_t getheaders_version_v = 70016;
+template <class C>
+    requires requires { C::kGetheadersVersion; }
+inline constexpr uint32_t getheaders_version_v<C> = C::kGetheadersVersion;
 
 template <typename Coin, typename ConfigT, template <typename> class DriverT, typename Sink>
 class BasicNodeP2PPoolPeer final : public PoolPeer {
@@ -83,9 +100,21 @@ public:
             m_node->set_on_headers_message(std::move(hooks.headers_message));
         if (hooks.fetch)
             m_node->set_fetch_filter(std::move(hooks.fetch));
+        if constexpr (requires(Driver& d, std::function<void(const uint256&)> f) { d.set_on_not_found(f); }) {
+            if (hooks.not_found)
+                m_node->set_on_not_found(std::move(hooks.not_found));
+        }
         if (configure)
             configure(*m_node);
         m_node->connect(addr);
+    }
+
+    /// The slot is gone: a driver that can be stopped is, so a dial still in
+    /// flight is closed unused instead of completing into a dropped slot.
+    ~BasicNodeP2PPoolPeer() override
+    {
+        if constexpr (has_stop_v<Driver>)
+            m_node->stop();
     }
 
     /// The driver's enable_shared_from_this is set: the sockets it makes
@@ -104,11 +133,17 @@ public:
     bool handshaked() const override { return m_node->is_handshake_complete(); }
     std::string subver() const override { return m_node->peer_subver(); }
     uint32_t start_height() const override { return m_node->peer_start_height(); }
+    uint64_t services() const override
+    {
+        if constexpr (requires(const Driver& d) { d.peer_services(); })
+            return m_node->peer_services();
+        else
+            return 0;
+    }
 
     void send_getheaders(const std::vector<uint256>& locator, const uint256& stop) override
     {
-        // 70016: the protocol version this driver's version message advertises.
-        m_node->send_getheaders(70016, locator, stop);
+        m_node->send_getheaders(getheaders_version_v<Coin>, locator, stop);
     }
 
     bool relay_block(const std::vector<unsigned char>& block_bytes) override

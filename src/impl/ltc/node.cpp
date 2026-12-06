@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "node.hpp"
 #include <future>
+#include <span>
 #include <thread>
 
 #include "share_tx_refs.hpp"
@@ -197,7 +198,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::note_disconnect_for_reject_marks(const NetService& service, const std::string& reason,
@@ -441,6 +446,14 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { m_pending_outbound.insert(a); core::Client::connect(a); }))
+            return std::nullopt;
+
         // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
         // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
         // the rule keeps the link dialed by the lower nonce (the new one when both
@@ -450,6 +463,9 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                                            [this](const NetService& a) { close_connection(a); }))
             return std::nullopt;
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
@@ -1625,26 +1641,49 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
-    // Collect transactions that the peer doesn't know about
-    std::set<uint256> needed_txs;
+    // Per-peer remembered-tx cap, send side (ltc::remember_send_plan): the
+    // remember_tx below stays strictly under Peer::MAX_REMEMBER_TX_SEND, each
+    // tx charged as the receiver charges it. Only the longest prefix of
+    // `shares` that fits is sent. `shares` runs child first (broadcast_share,
+    // readvertise), so the prefix keeps the newest shares; the shares past it
+    // are not pushed, and a peer fetches them with sharereq.
+    //
+    // The prefix counts only this call's txs. The remember_tx, the shares and
+    // the forget_tx below go out in order on one io thread, so nothing this
+    // node sent stays remembered at the peer between calls. A remember_tx kept
+    // standing at the peer (DASH send_standing_remember is one) is not counted
+    // here, and with one in place a receiver capped at 2,500,000 bytes could be
+    // exceeded.
+    std::vector<std::span<const uint256>> per_share_refs;
+    per_share_refs.reserve(shares.size());
     for (auto& share : shares)
     {
+        std::span<const uint256> refs;
         share.invoke([&](auto* obj) {
-            // The list is nested in m_tx_info on v17/v33 and absent on v34+;
-            // probing obj->m_new_transaction_hashes directly (as this used to)
-            // matches NO share variant, which made the whole forwarding block
-            // below unreachable. See impl/ltc/share_tx_refs.hpp.
-            const auto* new_txs = ltc::new_tx_hashes(obj);
-            if (new_txs == nullptr)
-                return;
-            for (const auto& th : *new_txs)
-            {
-                if (!peer->m_remote_txs.count(th) &&
-                    !peer->m_remembered_txs.count(th))
-                    needed_txs.insert(th);
-            }
+            if (const auto* new_txs = ltc::new_tx_hashes(obj))
+                refs = *new_txs;
         });
+        per_share_refs.push_back(refs);
     }
+    const auto plan = ltc::remember_send_plan(*peer, m_known_txs, per_share_refs);
+    if (plan.fits < shares.size())
+    {
+        static int cap_log = 0;
+        if (cap_log++ % 20 == 0)
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - plan.fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << " this round: their txs would reach "
+                        << ltc::Peer::MAX_REMEMBER_TX_SEND
+                        << " remembered bytes at the peer";
+        shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(plan.fits), shares.end());
+        if (shares.empty())
+            return {};
+    }
+
+    // The txs of the shares sent that the peer needs (ltc::remember_send_plan;
+    // the list is nested in m_tx_info on v17/v33 and absent on v34+, see
+    // impl/ltc/share_tx_refs.hpp).
+    const std::set<uint256>& needed_txs = plan.needed;
 
     // Send remember_tx for txs the peer needs
     if (!needed_txs.empty())

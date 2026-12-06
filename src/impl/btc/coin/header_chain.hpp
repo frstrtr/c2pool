@@ -29,10 +29,13 @@
 #include <optional>
 #include <thread>
 #include <functional>
+#include <algorithm>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <algorithm>
 #include <vector>
 
 namespace btc {
@@ -597,6 +600,54 @@ public:
         return low;
     }
 
+    /// Headers a median time past is taken over (Core MEDIAN_TIME_SPAN).
+    static constexpr std::size_t MEDIAN_TIME_SPAN = 11;
+
+    /// The median time past of `prev_hash` (Bitcoin Core GetMedianTimePast: the
+    /// median of the timestamps of that block and its 10 ancestors). A block
+    /// on top of it must carry a later time (ContextualCheckBlockHeader,
+    /// "time-too-old"). nullopt when `prev_hash` is not a recent parent
+    /// (recent_parent_internal), or when one of those 11 headers is not held
+    /// (a checkpoint seed has no header).
+    std::optional<int64_t> median_time_past_of(
+        const uint256& prev_hash,
+        uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto e = recent_parent_internal(prev_hash, max_depth);
+        if (!e) return std::nullopt;
+        std::vector<int64_t> times;
+        times.reserve(MEDIAN_TIME_SPAN);
+        for (;;) {
+            if (is_seeded_root(*e)) return std::nullopt;   // no header fields
+            times.push_back(static_cast<int64_t>(e->header.m_timestamp));
+            if (times.size() == MEDIAN_TIME_SPAN || e->height == 0) break;
+            e = lookup_header_internal(e->header.m_previous_block);
+            if (!e) return std::nullopt;
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    }
+
+    /// The nBits a block on top of `prev_hash` must carry at `block_time`: the
+    /// rule validate_difficulty applies (get_next_work_required), for any
+    /// recent parent (recent_parent_internal). nullopt for any other block, or
+    /// when the rule reads a block this chain holds no header for.
+    std::optional<uint32_t> expected_bits_after(
+        const uint256& prev_hash, int64_t block_time,
+        uint32_t max_depth = std::numeric_limits<uint32_t>::max()) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto prev = recent_parent_internal(prev_hash, max_depth);
+        if (!prev || is_seeded_root(*prev)) return std::nullopt;
+        if (block_time < 0 || block_time > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+            return std::nullopt;
+        BranchWalker walker(*this, *prev);
+        const uint32_t bits = get_next_work_required(
+            [&walker](uint32_t h) { return walker.at(h); }, prev->height, prev->header.m_bits,
+            prev->header.m_timestamp, static_cast<uint32_t>(block_time), m_params);
+        if (walker.reached_root() || walker.missing()) return std::nullopt;
+        return bits;
+    }
+
     /// Add a single header. Returns true if accepted (new + valid).
     bool add_header(const BlockHeaderType& header) {
         PendingTipChange ptc;
@@ -721,7 +772,29 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
+    /// MAX_FUTURE_BLOCK_TIME: 7200 s (2 h).
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// The tip-age part of IsInitialBlockDownload (is_synced has no latch and
+    /// no minimum-chain-work check): synced while now - tip_time <=
+    /// DEFAULT_MAX_TIP_AGE (24 h), the age signed. A tip more than
+    /// MAX_FUTURE_BLOCK_TIME (7200 s) after the local clock is not synced
+    /// (Core refuses such a header against its adjusted time).
+    static bool tip_age_synced(int64_t now, uint32_t tip_time)
+    {
+        const int64_t t = static_cast<int64_t>(tip_time);
+        return t <= now + MAX_FUTURE_BLOCK_TIME &&
+               now - t <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+    }
+
+    /// The clock add_header (time-too-new) and is_synced read, in seconds
+    /// since the epoch; the system clock unless set.
+    void set_clock(std::function<int64_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = std::move(now);
+    }
+
+    /// Whether the chain is synced: tip_age_synced() against the wall clock.
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
     /// p2pool uses the same gate implicitly: getblocktemplate() fails until
@@ -731,9 +804,9 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - tip_opt->header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t now = now_internal();
+        const int64_t age = now - static_cast<int64_t>(tip_opt->header.m_timestamp);
+        const bool synced = tip_age_synced(now, tip_opt->header.m_timestamp);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
@@ -824,6 +897,40 @@ private:
             return false;
         }
 
+        // time-too-new (Bitcoin Core ContextualCheckBlockHeader): nTime at
+        // most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock. The refusal is
+        // temporary: nothing is recorded (no index entry, no failed mark) and
+        // no peer is charged, so the same header is taken once the clock
+        // reaches it. Matches the reference implementation (Knots
+        // validation.cpp:4920-4922 returns before AddToBlockIndex at :4968;
+        // net_processing.cpp:1857-1858, BLOCK_TIME_FUTURE: no punishment).
+        const int64_t now = now_internal();
+        if (static_cast<int64_t>(header.m_timestamp) > now + MAX_FUTURE_BLOCK_TIME) {
+            LOG_WARNING << "[EMB-BTC] time-too-new at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " time=" << header.m_timestamp << " now=" << now;
+            return false;
+        }
+
+        // time-too-old (Bitcoin Core ContextualCheckBlockHeader): nTime above
+        // the parent's median time past. Within 11 headers above a checkpoint
+        // root (or genesis) the check is not applied.
+        {
+            int64_t mtp = 0;
+            const MtpWindow w = median_time_past_internal(prev, mtp);
+            if (w == MtpWindow::Missing) {
+                LOG_WARNING << "[EMB-BTC] time-too-old: an ancestor of the window is not stored, height="
+                            << new_height << " hash=" << bhash.GetHex().substr(0, 16);
+                return false;
+            }
+            if (w == MtpWindow::Full && static_cast<int64_t>(header.m_timestamp) <= mtp) {
+                LOG_WARNING << "[EMB-BTC] time-too-old at height=" << new_height
+                            << " hash=" << bhash.GetHex().substr(0, 16)
+                            << " time=" << header.m_timestamp << " mtp=" << mtp;
+                return false;
+            }
+        }
+
         // Validate difficulty
         if (!validate_difficulty(header, new_height)) {
             LOG_WARNING << "[EMB-BTC] Difficulty FAIL at height=" << new_height
@@ -893,6 +1000,32 @@ private:
         }
 
         return true;
+    }
+
+    /// The parent's median time past (Bitcoin Core GetMedianTimePast): the
+    /// median of the times of `parent` and its 10 ancestors, read by parent
+    /// links. Root: an entry of the window has no parent (a checkpoint root,
+    /// with or without header fields, or genesis), so within 11 headers above
+    /// it the check is not applied. Missing: an ancestor is not stored.
+    enum class MtpWindow { Full, Root, Missing };
+    MtpWindow median_time_past_internal(const IndexEntry& parent, int64_t& mtp) const {
+        int64_t times[MEDIAN_TIME_SPAN];
+        std::size_t n = 0;
+        IndexEntry cur = parent;
+        for (;;) {
+            if (cur.header.m_previous_block.IsNull())
+                return MtpWindow::Root;
+            times[n++] = static_cast<int64_t>(cur.header.m_timestamp);
+            if (n == MEDIAN_TIME_SPAN)
+                break;
+            auto p = lookup_header_internal(cur.header.m_previous_block);
+            if (!p)
+                return MtpWindow::Missing;
+            cur = std::move(*p);
+        }
+        std::sort(times, times + n);
+        mtp = times[n / 2];
+        return MtpWindow::Full;
     }
 
     /// Validate that the header's nBits matches the expected difficulty.
@@ -1019,6 +1152,24 @@ private:
         bool m_reached_root{false};
         bool m_missing{false};
     };
+
+    /// The stored header `hash` when a block on it may still count as recent:
+    /// it is on the best chain at most `max_depth` blocks below the tip, or on
+    /// a side branch that leaves the best chain at such a block (an equal-work
+    /// sibling of the tip is one). Never a block above the tip. Reads at most
+    /// max_depth + 2 headers. Caller holds the mutex.
+    std::optional<IndexEntry> recent_parent_internal(const uint256& hash, uint32_t max_depth) const {
+        const auto e = lookup_header_internal(hash);
+        if (!e || e->height > m_tip_height) return std::nullopt;
+        uint256 at = hash;
+        for (auto cur = e; cur; cur = lookup_header_internal(at)) {
+            if (m_tip_height - cur->height > max_depth) return std::nullopt;
+            const auto best = m_height_index.find(cur->height);
+            if (best != m_height_index.end() && best->second == at) return e;
+            at = cur->header.m_previous_block;
+        }
+        return std::nullopt;
+    }
 
     /// Internal get_header_by_height (caller holds mutex).
     std::optional<IndexEntry> get_header_by_height_internal(uint32_t h) const {
@@ -1359,6 +1510,11 @@ private:
     std::string    m_db_path;
 
     mutable std::mutex m_mutex;
+
+    std::function<int64_t()> m_now;   // set_clock; empty: the system clock
+    int64_t now_internal() const {
+        return m_now ? m_now() : static_cast<int64_t>(std::time(nullptr));
+    }
 
     // Phase 1C: bounded LRU cache for IndexEntry. The full m_height_index is
     // kept in RAM (~46 MB for the BTC mainnet tip), but m_headers is a

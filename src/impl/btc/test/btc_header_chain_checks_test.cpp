@@ -18,6 +18,7 @@
 #include <core/pack.hpp>
 
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -382,6 +383,103 @@ TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
         << "the side branch's own";
 }
 
+// ── The tip age ────────────────────────────────────────────────────────────
+// Synced while the tip is at most 24 h older than the clock and at most 2 h
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
+TEST(BtcHeaderChainChecks, TipAgeSyncedRule)
+{
+    const int64_t now = 1700000000;
+    EXPECT_EQ(HeaderChain::MAX_FUTURE_BLOCK_TIME, 7200);
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 15)) << "15 s ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60)) << "2 h ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 7200)) << "7200 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 7201)) << "7201 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 3 * 24 * 60 * 60)) << "3 days ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now)) << "0 s";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60)) << "24 h old";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1)) << "24 h + 1 s old";
+}
+
+TEST(BtcHeaderChainChecks, TipAheadOfTheClockIsSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, now - 25 * 60 * 60);
+    EXPECT_FALSE(chain.is_synced()) << "a tip 25 h old";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 15)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 15 s ahead of the clock";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 7185)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 7185 s ahead of the clock";
+}
+
+TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = 1700000000;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(clock - 60));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 60 s old";
+    ASSERT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(clock + 3600))));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 1 h ahead of the clock";
+    clock -= 2 * 3600;
+    EXPECT_FALSE(chain.is_synced()) << "the same tip, 3 h ahead of the clock";
+}
+
+// ── time-too-new ───────────────────────────────────────────────────────────
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+TEST(BtcHeaderChainChecks, TimeTooNewRule)
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        ASSERT_TRUE(chain.init());
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        EXPECT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200)))) << "7200 s ahead";
+    }
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    EXPECT_FALSE(chain.add_header(far)) << "7201 s ahead";
+    EXPECT_EQ(chain.height(), height);
+    EXPECT_EQ(chain.tip()->block_hash, tip);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(far))) << "nothing recorded";
+    clock += 1;
+    EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
+    EXPECT_EQ(chain.height(), height + 1);
+
+    // The refusal is temporary on the batch path (the headers message path)
+    // too: refused twice on the same clock with nothing recorded, then the
+    // same header (same hash) is admitted as the tip once the clock moves on.
+    HeaderChain batch(p);
+    ASSERT_TRUE(batch.init());
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = btc::coin::block_hash(later);
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused on the batch path";
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused again on the same clock";
+    EXPECT_FALSE(batch.has_header(later_hash)) << "nothing recorded";
+    bclock += 1;
+    EXPECT_EQ(batch.add_headers({later}), 1) << "the same header once the clock is 1 s later";
+    ASSERT_TRUE(batch.tip().has_value());
+    EXPECT_EQ(batch.tip()->block_hash, later_hash) << "... as the tip";
+}
+
 TEST(BtcHeaderChainChecks, GenesisRootsCarryTheirHeaders)
 {
     // Every network's fast-start root is its genesis block with its own header
@@ -522,6 +620,154 @@ TEST(BtcHeaderChainChecks, StoreRulesVersionClearsAnOldStore)
         HeaderChain chain(p, dir);
         ASSERT_TRUE(chain.init());
         EXPECT_EQ(chain.height(), 1u) << "a store under the version keeps its headers";
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ── time-too-old ───────────────────────────────────────────────────────────
+// A header's nTime is above its parent's median time past: the median of the
+// times of the parent and its 10 ancestors, read by parent links. Within 11
+// headers above a checkpoint root the check is not applied.
+namespace {
+constexpr uint32_t kT0 = 1700000000;
+
+// Heights 1..10 at kT0 + 6000 * k on `b`, then height 11 at kT0 + 60: the
+// last height within 11 above the root. Height 12's window (heights 1..11)
+// has the median kT0 + 30000.
+void near_root_chain(HeaderChain& chain, Branch& b, const char* what)
+{
+    for (uint32_t k = b.entries.back().height + 1; k <= 10; ++k)
+        ASSERT_TRUE(chain.add_header(b.extend(kT0 + 6000 * k))) << what << " height " << k;
+    EXPECT_TRUE(chain.add_header(b.extend(kT0 + 60)))
+        << what << ": height 11, below the median of the times above the root, is admitted";
+    EXPECT_EQ(chain.height(), 11u) << what;
+}
+
+// Heights 1..12 at kT0 + 600 * k: height 13's window (heights 2..12) has the
+// median kT0 + 4200.
+Branch window_chain(HeaderChain& chain, const BTCChainParams& p)
+{
+    Branch b = start_branch(chain, p, kT0 + 600);
+    for (uint32_t k = 2; k <= 12; ++k)
+        EXPECT_TRUE(chain.add_header(b.extend(kT0 + 600 * k)));
+    return b;
+}
+} // namespace
+
+TEST(BtcHeaderChainChecks, TimeTooOldRule)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kT0 + 6000);
+    near_root_chain(chain, b, "checkpoint root");
+    const uint256 parent = b.entries.back().block_hash;
+    const uint32_t m = kT0 + 30000;
+    const auto at_m = make_header(parent, m, b.next_bits(m));
+    EXPECT_FALSE(chain.add_header(at_m)) << "height 12 at the median time past";
+    EXPECT_EQ(chain.height(), 11u);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(at_m))) << "nothing recorded";
+    EXPECT_TRUE(chain.add_header(make_header(parent, m + 1, b.next_bits(m + 1)))) << "1 s above it";
+    EXPECT_EQ(chain.height(), 12u);
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldNearARootWithHeaderFields)
+{
+    // A root stored with its header fields (genesis) is a root as well.
+    auto p = easy_params(2016);
+    p.fast_start_checkpoint.reset();
+    const auto g = make_header(uint256(), kT0, kEasyBits);
+    p.genesis_hash = btc::coin::block_hash(g);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_TRUE(chain.add_header(g));
+    IndexEntry e0;
+    e0.header = g;
+    e0.block_hash = p.genesis_hash;
+    e0.height = 0;
+    Branch b{{e0}, &p};
+    near_root_chain(chain, b, "genesis");
+    const uint256 parent = b.entries.back().block_hash;
+    EXPECT_FALSE(chain.add_header(make_header(parent, kT0 + 30000, b.next_bits(kT0 + 30000))))
+        << "height 12 at the median time past";
+    EXPECT_TRUE(chain.add_header(make_header(parent, kT0 + 30001, b.next_bits(kT0 + 30001))))
+        << "1 s above it";
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldReadsTheHeadersOwnBranch)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch a = window_chain(chain, p);
+    Branch side = a;
+    for (uint32_t k = 13; k <= 23; ++k)
+        ASSERT_TRUE(chain.add_header(a.extend(kT0 + 600 * k, 1)));
+    for (uint32_t k = 13; k <= 23; ++k)
+        ASSERT_TRUE(chain.add_header(side.extend(kT0 + 600 * k + 100000, 2)));
+    ASSERT_EQ(chain.height(), 23u);
+    ASSERT_TRUE(chain.has_header(a.entries.back().block_hash) && chain.has_header(side.entries.back().block_hash))
+        << "both branches stored, one of them the tip";
+    // Median time past: kT0 + 10800 on the first branch, kT0 + 110800 on the
+    // other; whichever is the tip, each header is read against its own.
+    const uint32_t t = kT0 + 600 * 18 + 1;
+    EXPECT_TRUE(chain.add_header(make_header(a.entries.back().block_hash, t, a.next_bits(t), true, 3)))
+        << "above the median time past of its own branch";
+    EXPECT_FALSE(chain.add_header(make_header(side.entries.back().block_hash, t, side.next_bits(t), true, 4)))
+        << "below the median time past of its own branch";
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldReadsAncestorsFromTheStore)
+{
+    // The window's ancestors are on disk, not in the cache: a chain stored,
+    // closed and opened again.
+    const auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_hdr_mtp");
+    std::filesystem::remove_all(dir);
+    Branch b = [&] {
+        HeaderChain chain(p, dir);
+        EXPECT_TRUE(chain.init());
+        return window_chain(chain, p);
+    }();
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        ASSERT_EQ(chain.height(), 12u);
+        const uint256 parent = b.entries.back().block_hash;
+        const uint32_t m = kT0 + 4200;
+        EXPECT_FALSE(chain.add_header(make_header(parent, m, b.next_bits(m)))) << "at the median time past";
+        EXPECT_TRUE(chain.add_header(make_header(parent, m + 1, b.next_bits(m + 1)))) << "1 s above it";
+        EXPECT_EQ(chain.height(), 13u);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(BtcHeaderChainChecks, TimeTooOldMissingWindowAncestorRefuses)
+{
+    // Height 13's window is heights 2..12; with height 5's stored entry
+    // removed the window cannot be read and the header is refused.
+    const auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_hdr_mtp_gap");
+    std::filesystem::remove_all(dir);
+    Branch b = [&] {
+        HeaderChain chain(p, dir);
+        EXPECT_TRUE(chain.init());
+        return window_chain(chain, p);
+    }();
+    {
+        core::LevelDBOptions o;
+        core::LevelDBStore st(dir, o);
+        ASSERT_TRUE(st.open());
+        ASSERT_TRUE(st.remove(header_key(b.entries[5 - 1].block_hash)));
+    }
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        ASSERT_EQ(chain.height(), 12u);
+        const uint32_t t = kT0 + 600 * 13;
+        EXPECT_FALSE(chain.add_header(make_header(b.entries.back().block_hash, t, b.next_bits(t))))
+            << "height 5 missing";
+        EXPECT_EQ(chain.height(), 12u);
     }
     std::filesystem::remove_all(dir);
 }

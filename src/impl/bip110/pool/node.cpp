@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <random>
+#include <utility>
 
 #ifndef _WIN32
 #include <execinfo.h>  // backtrace() for think() watchdog stack dump (glibc-only)
@@ -168,7 +169,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
@@ -357,6 +362,16 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
         if (m_nonce == msg->m_nonce)
         {
                 LOG_WARNING << "[Pool] was connected to self";
+                ++m_self_connections;
+                // The address we dialed leads back to us: never dial it again,
+                // as configured (a HOST:PORT name) and as resolved.
+                if (m_outbound_addrs.contains(peer->addr()))
+                {
+                        m_self_addrs.insert(peer->addr());
+                        m_self_addrs.insert(peer->dialed());
+                        LOG_INFO << "[Pool] " << peer->dialed().to_string()
+                                 << " is this node's own listen address: not dialed again";
+                }
                 // A name we dialed resolves to this node: it is not dialed again
                 // for SELF_NAME_BAN (python resolves a name once).
                 ::pool::link::ban_self_name(*this, peer);
@@ -377,6 +392,14 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
             throw std::runtime_error("peer protocol too old");
         }
 
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { m_pending_outbound.insert(a); core::Client::connect(a); }))
+            return std::nullopt;
+
         // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
         // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
         // the rule keeps the link dialed by the lower nonce (the new one when both
@@ -385,6 +408,9 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                                            m_nonce, msg->m_nonce, msg->m_services,
                                            [this](const NetService& a) { close_connection(a); }))
             return std::nullopt;
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
@@ -414,10 +440,14 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
             }
         }
 
-        // Advertise ourselves to the peer (matching Python p2pool sendAdvertisement)
+        // Advertise ourselves to the peer, as p2pool p2p.py sendAdvertisement:
+        // only `if self.node.serverfactory.listen_port is not None`. A node whose
+        // listen() bind failed has a closed acceptor, and the bare
+        // core::Server::listen_port() throws bad_descriptor out of this handler,
+        // dropping the peer (#925). No listener means nothing to advertise.
+        if (auto our_listen_port = core::Server::listen_port_or_none())
         {
-            auto port = core::Server::listen_port();
-            auto addrme_msg = bip110::pool::message_addrme::make_raw(port);
+            auto addrme_msg = bip110::pool::message_addrme::make_raw(*our_listen_port);
             peer->write(std::move(addrme_msg));
         }
 
@@ -1939,9 +1969,13 @@ void NodeImpl::start_outbound_connections()
             // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
             if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
                 continue;
+            // An address that led back to this node.
+            if (m_self_addrs.contains(ap.addr))
+                continue;
 
             LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
             m_pending_outbound.insert(ap.addr);
+            on_dial_attempt(ap.addr);
             core::Client::connect(ap.addr);
             --needed;
         }
@@ -1959,9 +1993,10 @@ void NodeImpl::start_outbound_connections()
     // Initial burst
     try_connect_peers();
 
-    // Periodic maintenance — every 30 seconds, check if we need more outbound peers
+    // Periodic maintenance — every m_connect_interval (30) seconds, check if we
+    // need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
-    m_connect_timer->start(30, try_connect_peers);
+    m_connect_timer->start(m_connect_interval, try_connect_peers);
 }
 
 void NodeImpl::prune_shares(const uint256& /*best_share*/)

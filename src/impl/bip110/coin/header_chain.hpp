@@ -795,7 +795,29 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
+    /// MAX_FUTURE_BLOCK_TIME: 7200 s (2 h).
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// The tip-age part of IsInitialBlockDownload (is_synced has no latch and
+    /// no minimum-chain-work check): synced while now - tip_time <=
+    /// DEFAULT_MAX_TIP_AGE (24 h), the age signed. A tip more than
+    /// MAX_FUTURE_BLOCK_TIME (7200 s) after the local clock is not synced
+    /// (Core refuses such a header against its adjusted time).
+    static bool tip_age_synced(int64_t now, uint32_t tip_time)
+    {
+        const int64_t t = static_cast<int64_t>(tip_time);
+        return t <= now + MAX_FUTURE_BLOCK_TIME &&
+               now - t <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+    }
+
+    /// The clock add_header (time-too-new) and is_synced read, in seconds
+    /// since the epoch; the system clock unless set.
+    void set_clock(std::function<int64_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = std::move(now);
+    }
+
+    /// Whether the chain is synced: tip_age_synced() against the wall clock.
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
     /// p2pool uses the same gate implicitly: getblocktemplate() fails until
@@ -805,9 +827,10 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - block_time(tip_opt->header);
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t now = now_internal();
+        const uint32_t tip_time = block_time(tip_opt->header);
+        const int64_t age = now - static_cast<int64_t>(tip_time);
+        const bool synced = tip_age_synced(now, tip_time);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
@@ -935,6 +958,24 @@ private:
             LOG_WARNING << "[EMB-BIP110] PoW FAIL at height=" << new_height
                         << " hash=" << bhash.GetHex().substr(0, 16)
                         << " bits=0x" << std::hex << header.m_bits << std::dec;
+            return false;
+        }
+
+        // time-too-new (Bitcoin Core ContextualCheckBlockHeader; Knots
+        // validation.cpp:4739 compares the block time, block.hpp block_time):
+        // the block time at most MAX_FUTURE_BLOCK_TIME (7200 s) after the
+        // clock. The refusal is temporary: nothing is recorded (no index
+        // entry, no failed mark) and no peer is charged, so the same header is
+        // taken once the clock reaches it. Matches the reference
+        // implementation (Knots validation.cpp:4920-4922 returns before
+        // AddToBlockIndex at :4968; net_processing.cpp:1857-1858,
+        // BLOCK_TIME_FUTURE: no punishment).
+        const int64_t now = now_internal();
+        const int64_t time = static_cast<int64_t>(block_time(header));
+        if (time > now + MAX_FUTURE_BLOCK_TIME) {
+            LOG_WARNING << "[EMB-BIP110] time-too-new at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " time=" << time << " now=" << now;
             return false;
         }
 
@@ -1517,6 +1558,11 @@ private:
     std::string    m_db_path;
 
     mutable std::mutex m_mutex;
+
+    std::function<int64_t()> m_now;   // set_clock; empty: the system clock
+    int64_t now_internal() const {
+        return m_now ? m_now() : static_cast<int64_t>(std::time(nullptr));
+    }
 
     // Phase 1C: bounded LRU cache for IndexEntry. The full m_height_index is
     // kept in RAM (~46 MB for the BTC mainnet tip), but m_headers is a

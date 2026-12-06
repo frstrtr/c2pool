@@ -18,12 +18,14 @@ if (BUILD_TESTING AND GTest_FOUND)
         coin_peer_manager_test.cpp
         coin_peer_pool_p2p_test.cpp
         coin_peer_pool_test.cpp
+        coin_peer_pool_port_test.cpp
         dashboard_found_block_test.cpp
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
+        found_block_bits_gate_test.cpp
         found_block_ledger_test.cpp
         found_block_verify_test.cpp
         g01_share_format_parity_test.cpp
@@ -36,6 +38,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         idle_progress_gate_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
+        listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
         merged_backend_test.cpp
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
@@ -79,6 +82,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         job_guards_test.cpp
         job_snapshot_header_test.cpp
         template_finality_test.cpp
+        web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
     )
     target_link_libraries(btc_share_test PRIVATE
@@ -90,6 +94,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(btc_share_test PRIVATE
         BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
+    # found_block_bits_gate_test.cpp: its wiring checks read the shipped main_btc.cpp.
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the
     # --import-found-blocks argv pass and the import over a real in-memory
     # btc::coin::HeaderChain (impl/btc/found_block_ledger.hpp), plus a
