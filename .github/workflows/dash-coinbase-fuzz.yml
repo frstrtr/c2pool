@@ -10,8 +10,12 @@ name: dash-coinbase-fuzz
 # the two proto directories, this workflow, the compiled sources
 # (compiled-sources.txt) and the c2pool headers the fuzzer reads
 # (tested-headers.txt). The first step checks the filter against the lists;
-# after configure, a second step checks the lists against the compiler. Fork pull requests run on GitHub-hosted runners only, never on
-# the self-hosted fleet.
+# after configure, a second step checks the lists against the compiler.
+#
+# The job runs on a GitHub-hosted ubuntu-24.04 runner for every event: the
+# self-hosted c2pool-build runners have no clang with the libFuzzer runtime.
+# The runner gets clang 18 from the Ubuntu archive; "Check tools" fails the
+# job when clang is not major version 18 or cannot link -fsanitize=fuzzer.
 
 on:
   pull_request:
@@ -296,11 +300,17 @@ jobs:
   fuzz:
     name: Dash coinbase differential fuzz
     if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue')) }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    # Half of the hosted 6 h job limit. The hosted runner has 4 cores; the
+    # fuzzer itself runs in one process, so the cores matter for the build only.
+    timeout-minutes: 180
     env:
       # Pull requests and pushes: 100,000 inputs.
       FUZZ_RUNS: '100000'
+      # clang 18 from the Ubuntu 24.04 archive; "Check tools" checks the major version.
+      CLANG_MAJOR: '18'
+      CC: clang-18
+      CXX: clang++-18
     steps:
       - uses: actions/checkout@v6
 
@@ -315,25 +325,30 @@ jobs:
             echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
           fi
 
-      - name: Install tools (GitHub-hosted only)
-        if: runner.environment == 'github-hosted'
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+
+      - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++-13 clang libclang-rt-18-dev cmake make
+          sudo apt-get install -y --no-install-recommends \
+            g++-13 "clang-$CLANG_MAJOR" "libclang-rt-$CLANG_MAJOR-dev" cmake make zstd
           pip install "conan==2.*"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Check tools (self-hosted)
-        if: runner.environment != 'github-hosted'
+      - name: Check tools
         run: |
           missing=""
-          for t in clang clang++ cmake conan gcc-13 g++-13 zstd; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          for t in "$CC" "$CXX" cmake conan gcc-13 g++-13 zstd; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          major="$("$CXX" -dumpversion 2>/dev/null | cut -d. -f1)"
+          [ "$major" = "$CLANG_MAJOR" ] || missing="$missing clang-major-$CLANG_MAJOR(found:${major:-none})"
           printf 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char*, unsigned long){return 0;}\n' > "$RUNNER_TEMP/probe.cpp"
-          clang++ -fsanitize=fuzzer "$RUNNER_TEMP/probe.cpp" -o "$RUNNER_TEMP/probe" 2>/dev/null || missing="$missing libclang-rt(fuzzer)"
+          "$CXX" -fsanitize=fuzzer "$RUNNER_TEMP/probe.cpp" -o "$RUNNER_TEMP/probe" 2>/dev/null || missing="$missing libclang-rt(fuzzer)"
           if [ -n "$missing" ]; then
-            echo "this runner lacks:$missing (installing them is a host change, not done here)" >&2
+            echo "this runner lacks:$missing" >&2
             exit 1
           fi
+          "$CXX" --version | head -1
 
       - name: Lean toolchain (pinned release archives)
         # elan v4.5.0:  https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
@@ -403,7 +418,7 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S proto/lean/dash-coinbase-fuzz -B build-dash-fuzz \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/build-dash-fuzz/conan/conan_toolchain.cmake" \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           python3 proto/lean/dash-coinbase-fuzz/check_path_filter.py .github/workflows/dash-coinbase-fuzz.yml \
