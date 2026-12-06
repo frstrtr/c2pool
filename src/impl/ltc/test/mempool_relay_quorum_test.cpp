@@ -289,6 +289,37 @@ TEST(MempoolRelayQuorum, AnotherWitnessCopyStoredFirstIsNeverSelected)
     }
 }
 
+// A copy without its witness data (its wtxid is its txid) stored first is
+// never selected: the full copy that 2 /16s and the handshaked daemon send
+// after it is refused as a duplicate, and its notes qualify the full copy's
+// wtxid, never the stored copy's.
+TEST(MempoolRelayQuorum, ACopyWithoutItsWitnessStoredFirstIsNeverSelected)
+{
+    const std::string daemon = "192.168.86.197:9333";
+    const LiveKey bc{daemon};
+    Rig r;
+    const Outpoint op(tag_hash(0x64, 1), 0);
+    r.view.add_coin(op, coin_of(100000000, TIP - 200, false, 1));
+    auto full = spend(op.txid, op.index, 99900000, 1);
+    full.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(72, 0x30));
+    full.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(33, 0x02));
+    auto bare = full;
+    bare.vin[0].scriptWitness.stack.clear();
+    ASSERT_FALSE(bare.HasWitness());
+    ASSERT_EQ(compute_wtxid(bare), txid_of(bare));
+    ASSERT_EQ(txid_of(bare), txid_of(full));
+    ASSERT_NE(compute_wtxid(full), txid_of(full));
+    deliver(r, bc, "9.9.9.9:9333", bare);                           // stored first
+    deliver(r, bc, "1.2.3.4:9333", full);
+    deliver(r, bc, "5.6.7.8:9333", full);
+    deliver(r, bc, daemon, full);
+    ASSERT_TRUE(r.pool.contains(txid_of(full)));
+    EXPECT_EQ(r.pool.get_entry(txid_of(full))->wtxid, txid_of(full)) << "the stored copy is the one without witness";
+    EXPECT_FALSE(selected(r.pool, txid_of(full))) << "the full copy's notes do not qualify the stored copy";
+    EXPECT_TRUE(r.pool.relay_quorum().eligible(compute_wtxid(full)));
+    EXPECT_FALSE(r.pool.relay_quorum().eligible(txid_of(full)));
+}
+
 // An orphan that leaves for good (evicted past the orphan bound, or taken by
 // a block) takes its relay record with it; clear() takes every record.
 TEST(MempoolRelayQuorum, OrphanDropsAndClearForgetRecords)

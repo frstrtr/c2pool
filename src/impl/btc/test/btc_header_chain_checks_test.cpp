@@ -18,6 +18,7 @@
 #include <core/pack.hpp>
 
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -380,4 +381,245 @@ TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
         << "the main branch's last non-minimum nBits";
     EXPECT_TRUE(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kSideBits, true, 7)))
         << "the side branch's own";
+}
+
+// ── The tip age ────────────────────────────────────────────────────────────
+// Synced while the tip is at most 24 h older than the clock and at most 2 h
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
+TEST(BtcHeaderChainChecks, TipAgeSyncedRule)
+{
+    const int64_t now = 1700000000;
+    EXPECT_EQ(HeaderChain::MAX_FUTURE_BLOCK_TIME, 7200);
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 15)) << "15 s ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60)) << "2 h ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 7200)) << "7200 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 7201)) << "7201 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 3 * 24 * 60 * 60)) << "3 days ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now)) << "0 s";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60)) << "24 h old";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1)) << "24 h + 1 s old";
+}
+
+TEST(BtcHeaderChainChecks, TipAheadOfTheClockIsSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, now - 25 * 60 * 60);
+    EXPECT_FALSE(chain.is_synced()) << "a tip 25 h old";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 15)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 15 s ahead of the clock";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 7185)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 7185 s ahead of the clock";
+}
+
+TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = 1700000000;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(clock - 60));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 60 s old";
+    ASSERT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(clock + 3600))));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 1 h ahead of the clock";
+    clock -= 2 * 3600;
+    EXPECT_FALSE(chain.is_synced()) << "the same tip, 3 h ahead of the clock";
+}
+
+// ── time-too-new ───────────────────────────────────────────────────────────
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+TEST(BtcHeaderChainChecks, TimeTooNewRule)
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        ASSERT_TRUE(chain.init());
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        EXPECT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200)))) << "7200 s ahead";
+    }
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    EXPECT_FALSE(chain.add_header(far)) << "7201 s ahead";
+    EXPECT_EQ(chain.height(), height);
+    EXPECT_EQ(chain.tip()->block_hash, tip);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(far))) << "nothing recorded";
+    clock += 1;
+    EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
+    EXPECT_EQ(chain.height(), height + 1);
+
+    // The refusal is temporary on the batch path (the headers message path)
+    // too: refused twice on the same clock with nothing recorded, then the
+    // same header (same hash) is admitted as the tip once the clock moves on.
+    HeaderChain batch(p);
+    ASSERT_TRUE(batch.init());
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = btc::coin::block_hash(later);
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused on the batch path";
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused again on the same clock";
+    EXPECT_FALSE(batch.has_header(later_hash)) << "nothing recorded";
+    bclock += 1;
+    EXPECT_EQ(batch.add_headers({later}), 1) << "the same header once the clock is 1 s later";
+    ASSERT_TRUE(batch.tip().has_value());
+    EXPECT_EQ(batch.tip()->block_hash, later_hash) << "... as the tip";
+}
+
+TEST(BtcHeaderChainChecks, GenesisRootsCarryTheirHeaders)
+{
+    // Every network's fast-start root is its genesis block with its own header
+    // (Bitcoin Core chainparams), which hashes to the pinned genesis hash.
+    for (const auto& p : {BTCChainParams::mainnet(), BTCChainParams::testnet(), BTCChainParams::testnet4(),
+                          BTCChainParams::regtest()}) {
+        ASSERT_TRUE(p.fast_start_checkpoint.has_value());
+        ASSERT_TRUE(p.fast_start_checkpoint->header.has_value());
+        EXPECT_EQ(btc::coin::block_hash(*p.fast_start_checkpoint->header), p.genesis_hash);
+        EXPECT_EQ(p.fast_start_checkpoint->hash, p.genesis_hash);
+    }
+    HeaderChain chain(BTCChainParams::regtest());
+    ASSERT_TRUE(chain.init());
+    const auto root = chain.tip();
+    ASSERT_TRUE(root.has_value());
+    EXPECT_EQ(root->header.m_bits, 0x207fffffu);
+    EXPECT_EQ(root->header.m_timestamp, 1296688602u);
+}
+
+namespace {
+// Easy params rooted at a mined header of ours, carried by the checkpoint.
+BTCChainParams params_rooted_at(const BlockHeaderType& root, int64_t interval)
+{
+    auto p = easy_params(interval);
+    p.fast_start_checkpoint = BTCChainParams::Checkpoint{0, btc::coin::block_hash(root), root};
+    return p;
+}
+} // namespace
+
+TEST(BtcHeaderChainChecks, RootWithItsHeaderIsRuleChecked)
+{
+    // A root with its header: the header on it repeats the root's nBits, and
+    // the retarget whose window starts at the root reads the root's time.
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    const auto p = params_rooted_at(root, 4);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_EQ(chain.tip()->header.m_bits, kStartBits);
+    EXPECT_FALSE(chain.add_header(make_header(btc::coin::block_hash(root), t0 + 600, kEasyBits)))
+        << "the header on the root repeats its nBits";
+    IndexEntry r;
+    r.header = root;
+    r.block_hash = btc::coin::block_hash(root);
+    r.height = 0;
+    Branch b{{r}, &p};
+    for (uint32_t h = 1; h <= 3; ++h)
+        ASSERT_TRUE(chain.add_header(b.extend(t0 + 300 * h))) << h;
+    const uint32_t t4 = t0 + 1200;
+    const uint32_t want = b.next_bits(t4);
+    ASSERT_NE(want, kStartBits) << "a short window retargets";
+    EXPECT_FALSE(chain.add_header(make_header(b.entries.back().block_hash, t4, kStartBits, true, 9)))
+        << "the retarget at 4 reads the root's time";
+    EXPECT_TRUE(chain.add_header(b.extend(t4)));
+}
+
+TEST(BtcHeaderChainChecks, PinnedHeaderMustHashToItsCheckpoint)
+{
+    // A checkpoint header that does not hash to the pinned hash is not
+    // adopted: the root is a placeholder (its readers accepted, as before).
+    const uint32_t t0 = 1700000000;
+    const auto other = make_header(uint256(), t0, kStartBits);
+    auto p = easy_params(4);
+    p.fast_start_checkpoint->header = other;   // pinned hash is root_hash()
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    EXPECT_EQ(chain.tip()->block_hash, root_hash());
+    EXPECT_EQ(chain.tip()->header.m_bits, 0u) << "no fields adopted";
+    EXPECT_TRUE(chain.add_header(make_header(root_hash(), t0, kEasyBits)));
+}
+
+TEST(BtcHeaderChainChecks, StoredPlaceholderRootTakesItsHeader)
+{
+    // A store seeded before the root's header was pinned: on open with the
+    // header pinned, the stored root takes its fields, and the rule reads them.
+    const uint32_t t0 = 1700000000;
+    const auto root = make_header(uint256(), t0, kStartBits);
+    const auto with_header = params_rooted_at(root, 2016);
+    auto placeholder = with_header;
+    placeholder.fast_start_checkpoint->header.reset();
+    const auto dir = temp_dir("btc_root_upgrade");
+    std::filesystem::remove_all(dir);
+    const uint256 rh = btc::coin::block_hash(root);
+    {
+        HeaderChain chain(placeholder, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.tip()->header.m_bits, 0u);
+        EXPECT_TRUE(chain.add_header(make_header(rh, t0 + 600, kEasyBits, true, 1)))
+            << "on a placeholder root its readers are accepted";
+    }
+    {
+        HeaderChain chain(with_header, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_FALSE(chain.add_header(make_header(rh, t0 + 600, kEasyBits, true, 2)))
+            << "the stored root now has its nBits";
+        EXPECT_TRUE(chain.add_header(make_header(rh, t0 + 600, kStartBits, true, 3)));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(BtcHeaderChainChecks, CheckpointHeightRequiresItsBlock)
+{
+    const uint32_t t0 = 1700000000;
+    auto p = easy_params(2016);
+    HeaderChain probe(p);
+    ASSERT_TRUE(probe.init());
+    Branch b = start_branch(probe, p, t0);           // height 1 on the root
+    const auto two = b.extend(t0 + 600, 1);          // the required block at 2
+    p.checkpoints = {{2u, btc::coin::block_hash(two)}};
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    ASSERT_TRUE(chain.add_header(b.entries[0].header));
+    EXPECT_FALSE(chain.add_header(make_header(b.entries[0].block_hash, t0 + 600, kEasyBits, true, 2)))
+        << "another block at the checkpoint height";
+    EXPECT_TRUE(chain.add_header(two));
+}
+
+TEST(BtcHeaderChainChecks, StoreRulesVersionClearsAnOldStore)
+{
+    auto p = easy_params(2016);
+    const auto dir = temp_dir("btc_rules_store");
+    std::filesystem::remove_all(dir);
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        Branch b = start_branch(chain, p, 1700000000);
+        ASSERT_TRUE(chain.add_header(b.extend(1700000600)));
+        ASSERT_EQ(chain.height(), 2u);
+    }
+    p.store_rules_version = 1;
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.height(), 0u) << "the old store is cleared: the root again";
+        start_branch(chain, p, 1700000000);
+    }
+    {
+        HeaderChain chain(p, dir);
+        ASSERT_TRUE(chain.init());
+        EXPECT_EQ(chain.height(), 1u) << "a store under the version keeps its headers";
+    }
+    std::filesystem::remove_all(dir);
 }

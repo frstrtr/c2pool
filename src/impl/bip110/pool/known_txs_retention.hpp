@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <set>
 #include <vector>
@@ -93,6 +94,34 @@ inline std::vector<std::size_t> select_backable_shares(
         if (all_txs_backable(per_share_refs[i], held))
             out.push_back(i);
     return out;
+}
+
+// Send side of the per-peer remembered-tx cap (p2pool p2p.py sendShares): the
+// remember_tx that precedes a shares message must keep the receiver's
+// remembered set under its cap. Returns the length of the longest prefix of
+// `per_share_refs` whose distinct txs with needed(hash) == true, each charged
+// charge(hash), total strictly less than `cap`. send_shares sends only that
+// prefix; the rest stay unsent and are offered again later.
+template <typename NeededFn, typename ChargeFn>
+inline std::size_t remember_cap_prefix(
+    const std::vector<std::vector<uint256>>& per_share_refs,
+    std::int64_t cap, NeededFn needed, ChargeFn charge)
+{
+    std::set<uint256> counted;
+    std::int64_t total = 0;
+    for (std::size_t i = 0; i < per_share_refs.size(); ++i)
+    {
+        std::set<uint256> fresh;
+        std::int64_t add = 0;
+        for (const auto& th : per_share_refs[i])
+            if (!counted.contains(th) && needed(th) && fresh.insert(th).second)
+                add += charge(th);
+        if (total + add >= cap)
+            return i;
+        total += add;
+        counted.insert(fresh.begin(), fresh.end());
+    }
+    return per_share_refs.size();
 }
 
 // Batch form of the F3 gate. Keeps in `shares` only entries every one of whose

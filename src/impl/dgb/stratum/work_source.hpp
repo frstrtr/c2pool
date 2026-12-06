@@ -220,8 +220,9 @@ public:
     // sized by that login's local hash rate (set_local_rate_fn).
     // `share_donation`: decide_job_payout's for the job (a split job), the
     // donation its ref_hash commits to; none: the node's own (--give-author).
-    // `desired_share_difficulty` (the login's "/N") is not used yet: the
-    // share target stays the per-login cap.
+    // `desired_share_difficulty` (the login's "/N"): the job asks for
+    // difficulty_to_target(N) in place of the per-login cap, as python's
+    // get_work does, clipped into the chain's band.
     core::stratum::CoinbaseResult        build_connection_coinbase_for(
         const core::stratum::PayoutKey& login_key,
         const uint256& prev_share_hash,
@@ -360,7 +361,8 @@ public:
     /// bits, so the PPLNS walk's block target, p2pool generate_transaction's
     /// block_target) and the value its coinbase may claim.
     /// `local_hash_rate`: the login's local hash rate (attempts/s; 0 unknown),
-    /// which sizes the job's share target.
+    /// which sizes the job's share target; `share_difficulty`: the login's
+    /// "/N", which replaces that cap (none: no "/N").
     struct JobBlock {
         uint32_t height = 0;
         uint32_t bits   = 0;
@@ -378,6 +380,7 @@ public:
                         : std::span<const dgb::coin::JobTx>{};
         }
         double   local_hash_rate = 0.0;
+        std::optional<double> share_difficulty;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
         std::optional<uint16_t> share_donation;
@@ -511,7 +514,25 @@ public:
     /// When set, build_connection_coinbase() splices the cached 44-byte AuxPoW
     /// commitment into the coinbase scriptSig and mining_submit() relays any aux
     /// (DOGE) block a submitted share solves via try_submit_merged_blocks().
-    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
+    /// Binds the merged submit (MergedSubmitFn) to the manager's
+    /// try_submit_merged_blocks, run while it has chains, the coinbase at
+    /// index 0 of the parent merkle tree; null leaves no merged submit. Set
+    /// before the first submission.
+    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm);
+
+    /// The merged (DOGE) submit mining_submit runs once per accepted
+    /// submission: the parent header (80 bytes) and coinbase as hex, the job's
+    /// merkle branches (hex, internal byte order; the coinbase is leaf 0) and
+    /// the parent's scrypt PoW hash.
+    using MergedSubmitFn = std::function<void(const std::string& parent_header_hex,
+                                              const std::string& parent_coinbase_hex,
+                                              const std::vector<std::string>& parent_merkle_branch,
+                                              const uint256& parent_hash)>;
+    /// Replace the merged submit set_merged_mining_manager binds (a later
+    /// set_merged_mining_manager binds it again). A replacement runs for
+    /// every accepted submission, with or without a manager. Set before the
+    /// first submission.
+    void set_merged_submit_fn_for_test(MergedSubmitFn fn) { merged_submit_fn_ = std::move(fn); }
 
     /// #961: mark this node as running on the DGB regtest network so the payout
     /// money-path validates a miner's address against the REGTEST address set
@@ -665,7 +686,8 @@ private:
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-        double local_hash_rate, const std::optional<uint16_t>& share_donation) const;
+        double local_hash_rate, const std::optional<uint16_t>& share_donation,
+        const std::optional<double>& share_difficulty = std::nullopt) const;
 
     // Embedded DGB-as-DOGE-parent merged-mining manager (set_merged_mining_manager).
     // Non-owning; null unless a --merged DOGE spec armed the aux backend in
@@ -673,11 +695,15 @@ private:
     // submit below are structural no-ops (standalone DGB coinbase, byte-identical
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
+    // The merged submit: bound by set_merged_mining_manager, replaced by
+    // set_merged_submit_fn_for_test. Empty: no merged submit.
+    MergedSubmitFn                       merged_submit_fn_;
 
     /// The merged submit of one submission (mining_submit and
     /// check_merged_submission): its 80-byte header, its coinbase, the job's
     /// merkle branches (the coinbase is leaf 0) and its scrypt PoW hash, to
-    /// the manager's try_submit_merged_blocks. No manager or no chain: nothing.
+    /// merged_submit_fn_ (set_merged_mining_manager binds the manager's
+    /// try_submit_merged_blocks, run while it has chains). Unset: nothing.
     void check_merged_mining(const std::vector<uint8_t>& header,
                              const std::vector<uint8_t>& coinbase,
                              const std::vector<std::string>& merkle_branches,

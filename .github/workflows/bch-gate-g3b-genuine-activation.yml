@@ -23,6 +23,15 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: bch-gate-g3b-genuine-activation-${{ github.ref }}-${{ github.workflow == 'BCH gate G3b — genuine Upgrade9 activation' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -37,7 +46,7 @@ jobs:
     # Skipped on the merge queue's merge_group run (called from ci-required.yml);
     # the skip reports success under the required "caller / job" context.
     if: github.event_name != 'merge_group'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     # ccache for the gate's from-source c2pool build: cmake reads
     # CMAKE_<LANG>_COMPILER_LAUNCHER from the env as cache-var defaults, so the
     # tests/gates/*.sh entrypoint stays untouched. Cache = runner-persistent
@@ -45,6 +54,8 @@ jobs:
     env:
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # Build parallelism of the gate entrypoint on a c2pool-build runner.
+      GATE_BUILD_JOBS: '8'
     steps:
       - uses: actions/checkout@v6
 
@@ -68,6 +79,17 @@ jobs:
       - name: Check gate entrypoint presence
         id: presence
         run: |
+          # On a pull request, the gate runs when the PR touches a path outside the
+          # set below (other coins' sources, docs, UI). Push runs always run it.
+          REL=1
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            REL="$(bash ci/pr_scope.sh "${{ github.event.pull_request.base.sha }}" '^(src/impl/(ltc|doge|dash|dgb|nmc|xmr|bip110)/|src/c2pool/main_(ltc|dash|dgb|bip110|xmr|nmc|btc)[^/]*$|src/c2pool/(ltc|doge|dash|dgb|nmc|xmr|bip110|btc)_[^/]*$|docs/|web-static/|ui/|tests/gates/(dash|dgb|ltc|doge|btc|bip110|xmr)[^/]*$|[^/]*\.md$|.*/[^/]*\.md$)' | sed -n 's/^relevant=//p')"
+          fi
+          if [ "${REL:-1}" = "0" ]; then
+            echo "exists=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::No BCH-affecting path in this pull request — neutral skip."
+            exit 0
+          fi
           if [ -f "tests/gates/bch_g3b_genuine_activation.sh" ]; then
             echo "exists=1" >> "$GITHUB_OUTPUT"
             echo "::notice::G3b entrypoint present — running genuine Upgrade9 activation gate."

@@ -23,6 +23,7 @@
 
 // (LTC's btclibs/crypto/scrypt.h removed — BTC PoW is SHA256d via core/hash.hpp)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <list>
@@ -177,8 +178,57 @@ struct BTCChainParams {
     // Fast-start checkpoint: skip syncing from genesis, start from a recent height.
     // The header chain seeds this checkpoint as if it were the genesis block.
     // All headers before this height are implicitly trusted.
-    struct Checkpoint { uint32_t height{0}; uint256 hash; };
+    struct Checkpoint {
+        uint32_t height{0};
+        uint256 hash;
+        // The block's own header, when known. init() seeds the root with it,
+        // after checking that it hashes to `hash` (no trust beyond the pinned
+        // hash), so the nBits rule reads real fields at the root. Without it
+        // the root is a placeholder (no parent, no nBits) whose readers
+        // validate_difficulty accepts.
+        std::optional<BlockHeaderType> header;
+    };
     std::optional<Checkpoint> fast_start_checkpoint;
+
+    // Blocks the chain must hold at these heights: a header at one of them
+    // with another hash is refused.
+    std::vector<std::pair<uint32_t, uint256>> checkpoints;
+
+    // The header-rules version a store is kept under (0: not checked). On
+    // open, a store without it is cleared and the chain syncs again.
+    uint32_t store_rules_version{0};
+
+    /// --fork-checkpoint: follow the fork without a full genesis IBD. The
+    /// chain is rooted at 961640, the first BLAKE2b block (Knots
+    /// chainparams.cpp:227, checkpointData). The root is a placeholder, its
+    /// hash only, so the nBits rule cannot read it or the blocks below it: the
+    /// chain must hold the fork's own blocks at 961641 (the first header on
+    /// the root) and 963648 (its retarget reads block 961632). Pre-root
+    /// history is implicitly trusted.
+    static void use_fork_checkpoint(BTCChainParams& p) {
+        Checkpoint cp;
+        cp.height = 961640;
+        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
+        p.fast_start_checkpoint = cp;
+        uint256 first, first_retarget;
+        first.SetHex("0000000000000010ef13157db08c138ea82aa1ac0ec360bdb9f101ce3ed7f7b6");
+        first_retarget.SetHex("000000000000004033e654c51d046a440d29f32129f6f909c0075b15991b66a9");
+        p.checkpoints = {{961641u, first}, {963648u, first_retarget}};
+    }
+
+    /// A genesis header (version 1, no parent).
+    static BlockHeaderType genesis_header(const char* merkle_root_hex, uint32_t time, uint32_t bits, uint32_t nonce) {
+        BlockHeaderType g;
+        g.m_version = 1;
+        g.m_previous_block.SetNull();
+        g.m_merkle_root.SetHex(merkle_root_hex);
+        g.m_timestamp = time;
+        g.m_bits = bits;
+        g.m_nonce = nonce;
+        return g;
+    }
+    static constexpr const char* GENESIS_MERKLE_ROOT =
+        "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
 
     /// Standard BTC mainnet params (port 8333).
     /// Genesis + powLimit per ref/bitcoin/src/kernel/chainparams.cpp.
@@ -203,7 +253,7 @@ struct BTCChainParams {
         // anything in the index. fast_start_checkpoint normally points at a
         // recent height to skip early IBD; using {0, genesis} just makes
         // genesis itself the anchor.
-        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash};
+        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash, genesis_header(GENESIS_MERKLE_ROOT, 1231006505, 0x1d00ffff, 2083236893)};
         return p;
     }
 
@@ -218,7 +268,7 @@ struct BTCChainParams {
         p.no_retargeting = false;
         p.pow_limit.SetHex("00000000ffff0000000000000000000000000000000000000000000000000000");
         p.genesis_hash.SetHex("000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943");
-        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash};
+        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash, genesis_header(GENESIS_MERKLE_ROOT, 1296688602, 0x1d00ffff, 414098458)};
         return p;
     }
 
@@ -232,7 +282,7 @@ struct BTCChainParams {
         p.no_retargeting = false;
         p.pow_limit.SetHex("00000000ffff0000000000000000000000000000000000000000000000000000");
         p.genesis_hash.SetHex("00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043");
-        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash};
+        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash, genesis_header("7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e", 1714777860, 0x1d00ffff, 393743547)};
         return p;
     }
 
@@ -250,7 +300,7 @@ struct BTCChainParams {
         p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
         // Regtest genesis (Bitcoin Core CRegTestParams).
         p.genesis_hash.SetHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
-        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash};
+        p.fast_start_checkpoint = Checkpoint{0, p.genesis_hash, genesis_header(GENESIS_MERKLE_ROOT, 1296688602, 0x207fffff, 2)};
         // CRegTestParams nSubsidyHalvingInterval = 150 (Bitcoin Core consensus).
         // Without this the field inherits the 210,000 mainnet default, so the
         // embedded TemplateBuilder emits the un-halved 50 BTC at h>=150 and a
@@ -462,7 +512,7 @@ inline uint32_t get_next_work_required_base(
     if (!first_entry)
         return tip_bits; // shouldn't happen for a connected chain
 
-    int64_t first_time = first_entry->header.m_timestamp;
+    int64_t first_time = block_time(first_entry->header);
 
     return calculate_next_work_required(tip_bits, tip_time, first_time, params);
 }
@@ -519,7 +569,15 @@ public:
                 return false;
             }
             LOG_INFO << "[EMB-BTC] HeaderChain LevelDB opened at " << m_db_path;
-            load_from_db();
+            if ((m_params.store_rules_version != 0 && !ensure_store_rules_version())
+                || !ensure_store_root()) {
+                LOG_ERROR << "[EMB-BIP110] the header store at " << m_db_path
+                          << " could not be checked or cleared -- continuing in-memory: headers will"
+                          << " not persist, and the node syncs them again on its next start";
+                m_db.reset();
+            } else {
+                load_from_db();
+            }
         }
         // Fast-start checkpoint: if chain is empty and a checkpoint is configured,
         // seed it as the starting point.  All headers before this height are
@@ -531,12 +589,14 @@ public:
             entry.height = cp.height;
             entry.chain_work = uint256::ONE;  // minimal non-zero work
             entry.status = HEADER_VALID_CHAIN;
-            // Minimal header — we don't have the actual header data, but we
-            // have the hash. Peers will send headers AFTER this point. The
-            // null prev_block (and no nBits) marks it as the checkpoint root:
-            // validate_difficulty accepts a header whose nBits rule reads it
-            // (is_seeded_root), on this root's branch only.
+            // The checkpoint's own header when it is pinned and hashes to the
+            // pinned hash; else a minimal header -- only the hash. Peers send
+            // headers AFTER this point. A null prev_block with no nBits marks
+            // a placeholder root: validate_difficulty accepts a header whose
+            // nBits rule reads it (is_seeded_root), on this root's branch only.
             entry.header.m_previous_block.SetNull();
+            if (pinned_root_header(cp))
+                entry.header = *cp.header;
 
             put_header_internal(cp.hash, entry);
             m_height_index[cp.height] = cp.hash;
@@ -546,7 +606,20 @@ public:
             m_best_work = entry.chain_work;
             persist_tip();
             LOG_INFO << "HeaderChain: fast-start from checkpoint height="
-                     << cp.height << " hash=" << cp.hash.GetHex().substr(0, 16) << "...";
+                     << cp.height << " hash=" << cp.hash.GetHex().substr(0, 16) << "..."
+                     << (entry.header.m_bits ? " (with its header)" : "");
+        } else if (m_params.fast_start_checkpoint.has_value()) {
+            // A store seeded before the checkpoint's header was pinned: its
+            // root takes the header's fields in place (same block, same hash).
+            const auto& cp = m_params.fast_start_checkpoint.value();
+            auto stored = lookup_header_internal(cp.hash);
+            if (stored && stored->height == cp.height && is_seeded_root(*stored) && pinned_root_header(cp)) {
+                stored->header = *cp.header;
+                put_header_internal(cp.hash, *stored);
+                flush_dirty();
+                LOG_INFO << "HeaderChain: the checkpoint root at height=" << cp.height
+                         << " takes its header's fields";
+            }
         }
         return true;
     }
@@ -722,7 +795,29 @@ public:
         return has_header_internal(prev_hash);
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
+    /// MAX_FUTURE_BLOCK_TIME: 7200 s (2 h).
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// The tip-age part of IsInitialBlockDownload (is_synced has no latch and
+    /// no minimum-chain-work check): synced while now - tip_time <=
+    /// DEFAULT_MAX_TIP_AGE (24 h), the age signed. A tip more than
+    /// MAX_FUTURE_BLOCK_TIME (7200 s) after the local clock is not synced
+    /// (Core refuses such a header against its adjusted time).
+    static bool tip_age_synced(int64_t now, uint32_t tip_time)
+    {
+        const int64_t t = static_cast<int64_t>(tip_time);
+        return t <= now + MAX_FUTURE_BLOCK_TIME &&
+               now - t <= static_cast<int64_t>(core::coin::DEFAULT_MAX_TIP_AGE);
+    }
+
+    /// The clock add_header (time-too-new) and is_synced read, in seconds
+    /// since the epoch; the system clock unless set.
+    void set_clock(std::function<int64_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = std::move(now);
+    }
+
+    /// Whether the chain is synced: tip_age_synced() against the wall clock.
     /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
     /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
     /// p2pool uses the same gate implicitly: getblocktemplate() fails until
@@ -732,9 +827,10 @@ public:
         if (m_tip.IsNull()) return false;
         auto tip_opt = lookup_header_internal(m_tip);
         if (!tip_opt) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - tip_opt->header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t now = now_internal();
+        const uint32_t tip_time = block_time(tip_opt->header);
+        const int64_t age = now - static_cast<int64_t>(tip_time);
+        const bool synced = tip_age_synced(now, tip_time);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
@@ -777,6 +873,9 @@ private:
                             << " expected=" << m_params.genesis_hash.GetHex().substr(0, 16);
                 return false; // wrong genesis
             }
+            // The genesis header is accepted only while the chain has no tip.
+            if (!m_tip.IsNull())
+                return false;
 
             IndexEntry entry;
             entry.header = header;
@@ -807,6 +906,16 @@ private:
 
         const auto& prev = *prev_opt;
         uint32_t new_height = prev.height + 1;
+
+        // A block the chain must hold at this height (params.checkpoints).
+        for (const auto& [cp_height, cp_hash] : m_params.checkpoints) {
+            if (cp_height == new_height && cp_hash != bhash) {
+                LOG_WARNING << "[EMB-BIP110] REJECT header at checkpoint height=" << new_height
+                            << " hash=" << bhash.GetHex().substr(0, 16)
+                            << " (the chain holds " << cp_hash.GetHex().substr(0, 16) << " there)";
+                return false;
+            }
+        }
 
         // ── BIP-110 fork version/height gate (UNCONDITIONAL, before PoW) ─────────
         // This is what makes the node FOLLOW the BLAKE2b chain instead of the
@@ -849,6 +958,24 @@ private:
             LOG_WARNING << "[EMB-BIP110] PoW FAIL at height=" << new_height
                         << " hash=" << bhash.GetHex().substr(0, 16)
                         << " bits=0x" << std::hex << header.m_bits << std::dec;
+            return false;
+        }
+
+        // time-too-new (Bitcoin Core ContextualCheckBlockHeader; Knots
+        // validation.cpp:4739 compares the block time, block.hpp block_time):
+        // the block time at most MAX_FUTURE_BLOCK_TIME (7200 s) after the
+        // clock. The refusal is temporary: nothing is recorded (no index
+        // entry, no failed mark) and no peer is charged, so the same header is
+        // taken once the clock reaches it. Matches the reference
+        // implementation (Knots validation.cpp:4920-4922 returns before
+        // AddToBlockIndex at :4968; net_processing.cpp:1857-1858,
+        // BLOCK_TIME_FUTURE: no punishment).
+        const int64_t now = now_internal();
+        const int64_t time = static_cast<int64_t>(block_time(header));
+        if (time > now + MAX_FUTURE_BLOCK_TIME) {
+            LOG_WARNING << "[EMB-BIP110] time-too-new at height=" << new_height
+                        << " hash=" << bhash.GetHex().substr(0, 16)
+                        << " time=" << time << " now=" << now;
             return false;
         }
 
@@ -946,12 +1073,96 @@ private:
         BranchWalker walker(*this, tip);
         uint32_t expected_bits = get_next_work_required(
             [&walker](uint32_t h) { return walker.at(h); }, tip.height, tip.header.m_bits,
-            tip.header.m_timestamp, header.m_timestamp, m_params);
+            block_time(tip.header), block_time(header), m_params);
         if (walker.reached_root())
             return true;    // the rule reads at or below this branch's checkpoint root
         if (walker.missing())
             return false;   // an ancestor the rule needs is not stored
         return header.m_bits == expected_bits;
+    }
+
+    /// `cp` pins a header that hashes to its hash.
+    bool pinned_root_header(const BTCChainParams::Checkpoint& cp) const {
+        if (!cp.header) return false;
+        if (block_hash(*cp.header) == cp.hash) return true;
+        LOG_ERROR << "[EMB-BIP110] the checkpoint header at height=" << cp.height
+                  << " does not hash to the pinned hash; the root is seeded without its fields";
+        return false;
+    }
+
+    /// The store's "rules" key holds params.store_rules_version, else every
+    /// key is removed and the key written. false when the store cannot be
+    /// read, cleared or written. Caller: init(), before any concurrent access.
+    bool ensure_store_rules_version() {
+        const uint32_t v = m_params.store_rules_version;
+        const std::vector<uint8_t> want{static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
+                                        static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24)};
+        std::vector<uint8_t> have;
+        if (m_db->get("rules", have) && have == want)
+            return true;
+        return clear_store("under older header rules") && m_db->put("rules", want);
+    }
+
+    /// With a fast-start checkpoint above genesis, the stored chain holds the
+    /// checkpoint and the required blocks (params.checkpoints), and its tip is
+    /// not below the checkpoint; else every key is removed and the chain syncs
+    /// again from the checkpoint. A chain from genesis that has not reached
+    /// the checkpoint and a store without a height index (migrated on load)
+    /// are kept. false when the store could not be read or cleared. Caller:
+    /// init(), before any concurrent access.
+    bool ensure_store_root() {
+        const auto& cp = m_params.fast_start_checkpoint;
+        std::vector<uint8_t> v;
+        bool tip = false, genesis = false;
+        if (!cp || cp->height == 0)
+            return true;
+        if (!m_db->lookup("tip", v, tip) || !m_db->lookup(make_height_key(0), v, genesis))
+            return false;
+        if (!tip || m_db->list_keys("i", 1).empty())
+            return true;
+        bool root_held = false;
+        auto blocks = m_params.checkpoints;
+        blocks.emplace_back(cp->height, cp->hash);
+        for (const auto& [height, hash] : blocks) {
+            bool found = false;
+            if (!m_db->lookup(make_height_key(height), v, found))
+                return false;
+            if (!found && (genesis || height != cp->height))
+                continue;   // not reached yet
+            if (!found || v.size() != 32 || !std::equal(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(hash.data())))
+                return clear_store("under another root");
+            root_held |= height == cp->height;
+        }
+        bool found = false;
+        if (root_held && !m_db->lookup("height", v, found))
+            return false;
+        if (found && v.size() == 4
+            && ((uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3]) < cp->height)
+            return clear_store("under another root");
+        return true;
+    }
+
+    /// Removes every key (scanned with for_each_prefix, removed in synced
+    /// batches). false when the store cannot be read or cleared.
+    bool clear_store(const char* why) {
+        std::vector<std::string> keys;
+        if (!m_db->for_each_prefix("", [&keys](const std::string& k, const std::vector<uint8_t>&) {
+                keys.push_back(k);
+                return true;
+            }))
+            return false;
+        constexpr size_t kBatch = 10000;
+        for (size_t i = 0; i < keys.size(); i += kBatch) {
+            auto batch = m_db->create_batch();
+            for (size_t j = i; j < keys.size() && j < i + kBatch; ++j)
+                batch.remove(keys[j]);
+            if (!batch.commit_sync())
+                return false;
+        }
+        if (!keys.empty())
+            LOG_WARNING << "[EMB-BIP110] cleared " << keys.size() << " keys stored " << why << ";"
+                        << " the chain syncs again";
+        return true;
     }
 
     /// A checkpoint root as init / set_dynamic_checkpoint store it: no parent
@@ -965,9 +1176,11 @@ private:
     /// it (get_next_work_required asks heights that never increase: the
     /// retarget window's first block once, or the min-difficulty run
     /// downward, so a whole validation walks each parent at most once).
-    /// Remembers whether a walk stopped at a checkpoint root (an entry stored
-    /// without a parent above the height asked, or a seeded root asked for
-    /// itself) or at a parent that is not stored.
+    /// Remembers whether a walk stopped at a placeholder checkpoint root (an
+    /// entry stored with a null parent above the height asked, or a seeded
+    /// root asked for itself) or at a parent that is not stored. A root
+    /// stored with its header is read like any header; its parent is not
+    /// stored, so a walk below it stops as missing.
     class BranchWalker {
     public:
         BranchWalker(const HeaderChain& chain, IndexEntry from) : m_chain(chain), m_cur(std::move(from)) {}
@@ -976,9 +1189,11 @@ private:
                 return std::nullopt;   // above the walk (never asked by the rule)
             while (m_cur.height > h) {
                 if (m_cur.header.m_previous_block.IsNull()) {
-                    // A stored entry with no parent above height h: only a
-                    // seeded checkpoint root (add_header_internal stores a
-                    // header only on a stored parent, or the genesis at 0).
+                    // A stored entry with a null parent above height h: only a
+                    // placeholder checkpoint root (add_header_internal stores a
+                    // header only on a stored parent, and init / set_dynamic_
+                    // checkpoint store roots; a root with its header carries
+                    // its real parent and is walked past as missing).
                     m_reached_root = true;
                     return std::nullopt;
                 }
@@ -1343,6 +1558,11 @@ private:
     std::string    m_db_path;
 
     mutable std::mutex m_mutex;
+
+    std::function<int64_t()> m_now;   // set_clock; empty: the system clock
+    int64_t now_internal() const {
+        return m_now ? m_now() : static_cast<int64_t>(std::time(nullptr));
+    }
 
     // Phase 1C: bounded LRU cache for IndexEntry. The full m_height_index is
     // kept in RAM (~46 MB for the BTC mainnet tip), but m_headers is a
