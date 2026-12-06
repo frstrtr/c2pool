@@ -852,6 +852,10 @@ void print_banner(const char* argv0)
         << "        witness is an object you can never fetch. Holding N peers drops\n"
         << "        the miss probability geometrically -- which is what makes\n"
         << "        \"we hold no commitment, therefore mine null\" trustworthy.\n"
+        << "        --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): the\n"
+        << "        body of a new tip block is also requested (getdata block) from up to\n"
+        << "        N peers besides the announcer, at once; the first complete body\n"
+        << "        that binds to its header is used and later copies are dropped.\n"
         << "        --web-port PORT (alias --http-port, default 8080) serves the FULL\n"
         << "        c2pool web dashboard + JSON API on --web-host (default 0.0.0.0)\n"
         << "        from --dashboard-dir (default web-static); --web-port 0 disables.\n"
@@ -9147,6 +9151,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 });
         }
 
+        // Tip-body latency line (p2p_client.hpp tip_fanout_report): the first
+        // template served on each new tip closes the header -> body ->
+        // template measurement. Posted onto ioc, the client's thread;
+        // observation only, nothing served depends on it.
+        if (work_source && coin_p2p) {
+            std::weak_ptr<dash::coin::p2p::CoinClient<dash::Config>> cp_weak = coin_p2p;
+            work_source->set_on_tip_template_served(
+                [&ioc, cp_weak](uint32_t, const uint256& prev, int64_t served_ms) {
+                    boost::asio::post(ioc, [cp_weak, prev, served_ms]() {
+                        if (auto c = cp_weak.lock())
+                            c->note_tip_template_served(prev, served_ms);
+                    });
+                });
+        }
+
         header_chain->set_on_tip_changed(
             [&coin_state, &stratum_server, hc = header_chain.get(),
              // Dash Core v24: block version (ComputeBlockVersion) of the next
@@ -13423,6 +13442,22 @@ int main(int argc, char** argv)
             coin_p2p_magic = argv[++i];
         else if (std::strcmp(argv[i], "--coin-p2p-peers") == 0 && i + 1 < argc)
             coin_p2p_peers = static_cast<std::size_t>(std::strtoul(argv[++i], nullptr, 10));
+        // --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): a new
+        // tip block's body is also requested from up to N peers besides the
+        // announcer; the first complete body that binds is used
+        // (tip_body_fanout.hpp). Process-wide, read by the coin-P2P client.
+        // Anything but an integer in [0, 8] stops the start.
+        else if (std::strcmp(argv[i], "--coin-p2p-tip-body-fanout") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const long k = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || k < 0
+                || k > dash::coin::kTipBodyFanoutMaxK) {
+                std::cerr << "--coin-p2p-tip-body-fanout: expected an integer in [0, "
+                          << dash::coin::kTipBodyFanoutMaxK << "], got '" << argv[i] << "'\n";
+                return 1;
+            }
+            dash::coin::set_tip_body_fanout_k(k);
+        }
         else if (std::strcmp(argv[i], "--regtest-force-won-block") == 0)
             force_won_block = true;
         else if (std::strcmp(argv[i], "--embedded-superblock") == 0)
