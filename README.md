@@ -16,6 +16,8 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 ## Latest releases
 
+- **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
+- **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
 - **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
 - **[v0.2.12.15](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.15)** — LTC/DOGE miner page: the merged-mining panel lists the miner's merged blocks, and LTC blocks recorded before v0.2.12.7 count for their miner. BTC: found blocks are kept across restarts, and `--import-found-blocks` as on LTC. DASH: previous-cycle InstantSend locks keep verifying through a reorg.
 - **[v0.2.12.14](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.14)** — All coins: the read-only web API can also answer on the stratum port (`--stratum-http`, off by default), and the web port answers `HEAD`. Dashboard: local hashrate counts only sessions that are currently submitting. DASH: the superblock payment total is checked against the budget at every step.
@@ -48,10 +50,12 @@ c2pool-dash builds valid Dash mainnet blocks from embedded coin-state. The
 deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
-into the node, so a daemon-less pool has no dashd to upgrade. v24 signalling
-started at block 2,576,448 (2026-11-22): the earliest lock-in is block 2,580,480
-and the earliest activation block 2,584,512 (around 2026-12-07). c2pool is
-compatible with Dash Core 24.0.2 peers.
+into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
+signalling started at block 2,576,448: the first window did not lock in, so the
+earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
+the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
+peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
