@@ -69,8 +69,12 @@
 //     confirmed transactions leave the mempool only as they expire);
 //   - transactions: fetched from the first announcer; the others are kept,
 //     and one not received after kCoinPoolTxRetrySec is asked of the next.
-//     At most kCoinPoolSeenTxMax tracked, the oldest evicted first, each for
-//     kCoinPoolSeenTtlSec;
+//     At most kCoinPoolSeenTxMax records, the oldest dropped first, each for
+//     kCoinPoolSeenTtlSec; a caller's fetch of one asked before renews its
+//     ask with a new record, and a dropped record takes its transaction only
+//     when it is that transaction's newest. Announcements and deliveries
+//     reach the relay sink (on_tx_announced, on_tx_from) only from a peer
+//     that relays witness data (PoolPeer::witness);
 //   - a won block goes to every pooled peer with a completed handshake; the
 //     same bytes (SHA256d of the whole block) once per kCoinPoolRelayDedupSec;
 //   - the dashboard rows: one per pooled peer with a completed handshake;
@@ -87,9 +91,11 @@
 
 #include "header_source_step.hpp"
 
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>
+#include <core/netgroup.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
@@ -114,7 +120,19 @@
 
 namespace btc::coin {
 
-inline constexpr size_t  kCoinPoolTargetPeers       = 8;
+// The pool's size: 20 outbound coin peers by default (a host passes another
+// target to the constructor). Pinned peers are outside it.
+inline constexpr size_t  kCoinPoolTargetPeers       = 20;
+// Outbound diversity: one slot per network group (core::netgroup: an IPv4 /16,
+// an IPv6 /32), as Bitcoin Core keeps its outbound peers; a host that allows it
+// (allow_same_group_when_short) takes a second one in a held group only when
+// no candidate from a new group is left and slots are short, never more than
+// this many per group.
+inline constexpr size_t  kCoinPoolMaxPerGroupShort  = 2;
+// How many candidates a host asks its peer manager for (get_peers_to_connect's
+// depth): the pool dials only what it needs, one per network group, so it
+// needs candidates from beyond the best-scored few, which may share a group.
+inline constexpr int     kCoinPoolCandidateDepth    = 64;
 inline constexpr int64_t kCoinPoolTickSec           = 12;
 inline constexpr int64_t kCoinPoolPollSec           = 3;
 inline constexpr int64_t kCoinPoolDialTimeoutSec    = 30;
@@ -124,6 +142,9 @@ inline constexpr size_t  kCoinPoolAnnouncementMax   = 3;
 inline constexpr int64_t kCoinPoolAskResponseSec    = 120;
 inline constexpr int64_t kCoinPoolAskEverySec       = 2;
 inline constexpr int64_t kCoinPoolFailoverMinAgeSec = 40;
+// A pinned peer that holds no slot is dialed again no sooner than this after
+// its last dial.
+inline constexpr int64_t kCoinPoolPinRedialSec      = 60;
 inline constexpr int64_t kCoinPoolBodyRetrySec      = 20;
 inline constexpr int64_t kCoinPoolTipBodyRetrySec   = 3;
 inline constexpr int     kCoinPoolBodyMaxAsks       = 3;
@@ -134,6 +155,20 @@ inline constexpr int64_t kCoinPoolBodyHoldSec       = 60;
 inline constexpr uint32_t kCoinPoolMaxBodyGap       = 6;
 inline constexpr int64_t kCoinPoolSeenTtlSec        = 600;
 inline constexpr int64_t kCoinPoolTxRetrySec        = 60;
+
+/// The key a relay quorum (core::coin::TxAnnounceQuorum) notes for a pooled
+/// peer: its own key when it is the protected peer (the configured local
+/// daemon) or routable; else the one shared key kRelayNonRoutableKey, so every
+/// non-routable peer (loopback, private, link-local, ...) counts as a single
+/// network group, however many there are and on whichever ports.
+inline constexpr const char* kRelayNonRoutableKey = "non-routable";
+inline std::string relay_quorum_key(const std::string& peer_key, const std::optional<std::string>& protected_key)
+{
+    if (protected_key && peer_key == *protected_key)
+        return peer_key;
+    const std::string host = core::coin::TxAnnounceQuorum::host_of(peer_key);
+    return classify_address(host) == AddrClass::routable ? peer_key : std::string(kRelayNonRoutableKey);
+}
 inline constexpr size_t  kCoinPoolTxAnnouncersMax   = 8;
 inline constexpr size_t  kCoinPoolSeenTxMax         = 50000;
 inline constexpr int64_t kCoinPoolRelayDedupSec     = 120;
@@ -325,6 +360,9 @@ struct BasicPoolPeerHooks {
     std::function<void(const BlockType&)>                    full_block;
     /// Consulted before the getdata for an announced block / transaction.
     std::function<bool(const uint256&, bool is_block)>       fetch;
+    /// The peer answered a getdata for a block with notfound (where the
+    /// connection reports it).
+    std::function<void(const uint256&)>                      not_found;
 };
 
 /// One outbound coin-network connection (a BasicNodeP2PPoolPeer in production).
@@ -334,6 +372,8 @@ public:
     virtual bool        handshaked() const = 0;
     virtual std::string subver() const = 0;
     virtual uint32_t    start_height() const = 0;
+    /// The services its version message advertised (0: unknown).
+    virtual uint64_t    services() const { return 0; }
     virtual void        send_getheaders(const std::vector<uint256>& locator,
                                         const uint256& stop) = 0;
     /// Relay a serialized block; true iff it was written to the peer.
@@ -348,6 +388,14 @@ public:
         for (const auto& h : txids)
             request_tx(h);
     }
+    /// BIP 339: the peer negotiated wtxidrelay, so it announces transactions
+    /// by wtxid (MSG_WTX), and a transaction it announced is asked of it by
+    /// wtxid (request_wtxs: getdata MSG_WTX). Default: no.
+    virtual bool        wtxidrelay() const { return false; }
+    virtual void        request_wtxs(const std::vector<uint256>& wtxids) { request_txs(wtxids); }
+    /// The peer relays witness data (it advertises NODE_WITNESS where the
+    /// connection knows its services). Default: yes.
+    virtual bool        witness() const { return true; }
 };
 
 /// What the pool needs from its surroundings.
@@ -363,6 +411,25 @@ struct BasicCoinPeerPoolHost {
     std::function<std::unique_ptr<PoolPeer>(const NetService& addr, PoolPeerHooks hooks)> dial;
     /// Candidate peers not in `exclude` (the peer manager's get_peers_to_connect).
     std::function<std::vector<PeerEndpoint>(const std::set<std::string>& exclude)> candidates;
+    /// Outbound diversity. A candidate's network group (optional; unset =
+    /// core::netgroup); explicitly configured peers (--peer), exempt from the
+    /// one-per-group rule (optional; unset = none); and whether a second peer
+    /// may take a held group when no new group is left and slots are short
+    /// (at most kCoinPoolMaxPerGroupShort per group; off by default).
+    std::function<std::string(const PeerEndpoint&)> netgroup;
+    std::function<bool(const PeerEndpoint&)>        is_explicit;
+    bool                                            allow_same_group_when_short{false};
+    /// Pinned peers (optional), as Core keeps its manual connections: each is
+    /// dialed whenever it holds no slot (no sooner than kCoinPoolPinRedialSec
+    /// after its last dial), whether or not the candidates offer it, in a slot
+    /// outside the target; never the failover victim; exempt from the
+    /// one-per-group rule but holding its group. Read once per tick.
+    std::function<std::vector<PeerEndpoint>()>      pinned_peers;
+    /// The peers a block body may be asked of (optional; unset: any): every
+    /// tracked body, announced, fetched or a held block's parent, is asked
+    /// only of a peer it accepts, now and on every retry (fetch_bodies'
+    /// own filter replaces it for the bodies it asks).
+    std::function<bool(const PoolPeer&)>            body_eligible;
     /// Peer manager reports (optional).
     std::function<void(const std::string&)> connected;
     std::function<void(const std::string&)> disconnected;
@@ -390,8 +457,21 @@ struct BasicCoinPeerPoolHost {
     std::function<std::optional<uint32_t>()> body_best_height;
     /// Into the coin node's existing paths.
     std::function<void(const std::vector<BlockHeaderType>&)> on_headers;
+    /// The same, with the key of the peer that sent them (optional; when set
+    /// it replaces on_headers: one path).
+    std::function<void(const std::string& key, const std::vector<BlockHeaderType>&)> on_headers_from;
+    /// A headers message whose first header does not connect, with the key of
+    /// the peer that sent it, once per message (optional).
+    std::function<void(const std::string& key)>              on_unconnecting_headers;
     std::function<void(const uint256&)>                      on_block_announced;  // optional
     std::function<void(const Transaction&)>                  on_tx;               // optional
+    /// Relay eligibility (optional): every transaction announcement a
+    /// wtxidrelay slot makes (BIP 339: the id is a wtxid; a txid
+    /// announcement is never reported), and every transaction a slot
+    /// delivers (asked of it, before on_tx), each with that slot's key; from
+    /// a slot whose peer relays witness data (PoolPeer::witness) only.
+    std::function<void(const uint256& id, const std::string& key)>      on_tx_announced;
+    std::function<void(const std::string& key, const Transaction& tx)> on_tx_from;
     /// A valid block body, once, on arrival (mempool cleanup, work refresh).
     std::function<void(const BlockType&)>                    on_full_block;       // optional
     /// The same body in chain order (the UTXO connect; optional). For a body
@@ -435,6 +515,8 @@ public:
     /// One maintenance + header-source tick (IO thread).
     void tick()
     {
+        m_dropped.clear();
+        refresh_pins();
         const auto t = now();
         m_last_tick = t;
         std::vector<std::string> fresh;
@@ -451,6 +533,7 @@ public:
     /// hold; the full tick() once kCoinPoolTickSec passed since the last one.
     void poll()
     {
+        m_dropped.clear();
         const auto t = now();
         if (m_last_tick == Clock::time_point{} || secs(t - m_last_tick) >= kCoinPoolTickSec) {
             tick();
@@ -539,6 +622,22 @@ public:
     size_t tracked_bodies() const { return m_bodies.size(); }
     size_t tracked_txs() const { return m_txs.size(); }
 
+    /// Drop the slot `key`, dialing or connected (IO thread; also from inside
+    /// any of this pool's callbacks): it leaves the pool at once and is
+    /// reported to the peer manager once, as any drop is (disconnected after
+    /// a handshake, else dial_failed); its connection is destroyed at the
+    /// next tick or poll, so a caller inside one of its events keeps a valid
+    /// slot. It is dialed again only when the candidates offer it again (a
+    /// pinned peer: as every pin is). False for a key the pool does not hold.
+    bool drop_peer(const std::string& key, const char* why = "dropped by host")
+    {
+        auto it = m_slots.find(key);
+        if (it == m_slots.end())
+            return false;
+        drop(it, why, /*deferred=*/true);
+        return true;
+    }
+
     /// The key of every slot, dialing or connected (IO thread).
     std::vector<std::string> slot_keys() const
     {
@@ -551,9 +650,9 @@ public:
 
     /// getdata for `txids` from one pooled peer with a completed handshake,
     /// the next one each call (a caller's own fetches, such as the parents a
-    /// mempool needs to price a transaction; not tracked, and not retried).
-    /// A transaction that arrives goes to on_tx like any other. Returns the
-    /// number of peers asked (0 or 1).
+    /// mempool needs to price a transaction; not retried). Each is recorded as
+    /// asked of that peer, so its answer goes to on_tx like any other. Returns
+    /// the number of peers asked (0 or 1).
     size_t request_txs(const std::vector<uint256>& txids)
     {
         if (txids.empty())
@@ -562,6 +661,9 @@ public:
         if (live.empty())
             return 0;
         Slot* s = live[m_req_rr++ % live.size()];
+        const auto t = now();
+        for (const auto& h : txids)
+            note_tx_asked(h, *s, t);
         s->peer->request_txs(txids);
         return 1;
     }
@@ -573,9 +675,15 @@ public:
     /// matching its header), then tracked, retried, checked and delivered in
     /// chain order like an announced body. One pending or held is left to
     /// its own retries; one already received (and passed on) is asked again
-    /// (its full_block pass does not run twice). Returns the number asked.
-    size_t fetch_bodies(const std::vector<uint256>& hashes)
+    /// (its full_block pass does not run twice). With `eligible` (else the
+    /// host's body_eligible) only a peer it accepts is asked, now and on every
+    /// retry; with no such live peer the body is not asked (nor tracked).
+    /// Returns the number asked.
+    size_t fetch_bodies(const std::vector<uint256>& hashes,
+                        std::function<bool(const PoolPeer&)> eligible = {})
     {
+        if (!eligible)
+            eligible = m_host.body_eligible;
         const auto t = now();
         size_t asked = 0;
         for (const auto& hash : hashes) {
@@ -586,20 +694,15 @@ public:
                 continue;   // pending: its retries run
             if (it == m_bodies.end() && !make_room_for_body(false))
                 continue;
-            auto live = live_slots();
-            Slot* s = nullptr;
-            for (size_t i = 0; i < live.size() && !s; ++i) {
-                Slot* c = live[(m_body_rr + i) % live.size()];
-                if (it == m_bodies.end() || !it->second.bad.count(c->id))
-                    s = c;
-            }
-            ++m_body_rr;
+            Slot* s = pick_body_peer(eligible, it == m_bodies.end() ? nullptr : &it->second);
             if (!s)
                 continue;
             if (it == m_bodies.end()) {
                 track_body(hash, *s, t);
+                m_bodies.at(hash).eligible = eligible;
             } else {
                 Body& b = it->second;
+                b.eligible = eligible;
                 b.received = false;
                 b.awaiting_room = false;
                 b.first = t;
@@ -621,6 +724,7 @@ private:
     struct Slot {
         uint64_t              id{0};
         std::string           key;
+        std::string           group;   // its network group (an explicit peer's too)
         bool                  routable{false};
         std::unique_ptr<PoolPeer> peer;
         Clock::time_point     dialed_at{};
@@ -646,6 +750,7 @@ private:
         bool               passed{false};        // its on_full_block ran
         bool               awaiting_room{false}; // not held (hold full): asked again once it has room
         bool               loud{false};          // several bad bodies logged
+        std::function<bool(const PoolPeer&)> eligible;   // the peers it may be asked of (unset: any)
         Clock::time_point  sent{};      // last ask sent
         Clock::time_point  asked_hs{};  // the asked peer's handshake when it was asked
         int                same_asks{0};// asks in a row of the same peer
@@ -663,6 +768,16 @@ private:
         uint64_t              asked{0};
         std::vector<uint64_t> announcers;   // not asked yet, in order
         bool                  received{false};
+        bool                  wtxid{false};   // the id is a wtxid (announced by a wtxidrelay peer)
+        uint64_t              record{0};      // its newest record (TxRecord::seq)
+    };
+
+    /// When a transaction was asked (the order of m_tx_order); a record older
+    /// than its transaction's newest is dropped without it.
+    struct TxRecord {
+        Clock::time_point at;
+        uint256           hash;
+        uint64_t          seq;
     };
 
     struct PublishedRow {
@@ -689,6 +804,34 @@ private:
     }
 
     bool has_header(const uint256& h) const { return m_host.has_header && m_host.has_header(h); }
+
+    bool pinned(const std::string& key) const { return m_pins.count(key) != 0; }
+
+    /// The pinned peers for this tick (pinned_peers).
+    void refresh_pins()
+    {
+        m_pin_eps = m_host.pinned_peers ? m_host.pinned_peers() : std::vector<PeerEndpoint>{};
+        m_pins.clear();
+        for (const auto& ep : m_pin_eps)
+            m_pins.insert(ep.to_string());
+        for (auto it = m_pin_dialed.begin(); it != m_pin_dialed.end();)
+            it = m_pins.count(it->first) ? std::next(it) : m_pin_dialed.erase(it);
+    }
+
+    /// A live peer `eligible` accepts (unset: any) and that did not send a
+    /// bad body for `b` (round robin). nullptr = none.
+    Slot* pick_body_peer(const std::function<bool(const PoolPeer&)>& eligible, const Body* b = nullptr)
+    {
+        auto live = live_slots();
+        Slot* s = nullptr;
+        for (size_t i = 0; i < live.size() && !s; ++i) {
+            Slot* c = live[(m_body_rr + i) % live.size()];
+            if ((!b || !b->bad.count(c->id)) && (!eligible || eligible(*c->peer)))
+                s = c;
+        }
+        ++m_body_rr;
+        return s;
+    }
 
     std::optional<uint32_t> header_height(const uint256& h) const
     {
@@ -719,15 +862,19 @@ private:
             fn(key);
     }
 
-    void drop(typename SlotMap::iterator it, const char* why)
+    /// `deferred`: the slot (and its connection) is kept until the next tick
+    /// or poll (drop_peer), else destroyed now.
+    void drop(typename SlotMap::iterator it, const char* why, bool deferred = false)
     {
-        Slot& s = *it->second;
-        LOG_INFO << m_tag << " coin peer pool: dropping " << s.key << " (" << why << ")";
-        if (s.ever_handshaked)
-            report(m_host.disconnected, s.key);
-        else
-            report(m_host.dial_failed, s.key);
+        std::unique_ptr<Slot> s = std::move(it->second);
         m_slots.erase(it);
+        LOG_INFO << m_tag << " coin peer pool: dropping " << s->key << " (" << why << ")";
+        if (s->ever_handshaked)
+            report(m_host.disconnected, s->key);
+        else
+            report(m_host.dial_failed, s->key);
+        if (deferred)
+            m_dropped.push_back(std::move(s));
     }
 
     void observe_slots(Clock::time_point t, std::vector<std::string>& fresh)
@@ -784,7 +931,7 @@ private:
         Slot* victim = nullptr;
         Clock::time_point victim_rank{};
         for (auto* s : live) {
-            if (secs(t - s->handshaked_at) < kCoinPoolFailoverMinAgeSec)
+            if (secs(t - s->handshaked_at) < kCoinPoolFailoverMinAgeSec || pinned(s->key))
                 continue;
             const auto rank = std::max(s->last_tip_headers_at, s->handshaked_at);
             if (!victim || rank < victim_rank) {
@@ -805,6 +952,7 @@ private:
         if (advanced) {
             m_last_height = h;
             m_last_progress = t;
+            m_advanced_since_start = true;
         }
         auto live = live_slots();
         const int64_t quiet = secs(t - m_last_progress);
@@ -850,6 +998,13 @@ private:
             LOG_INFO << m_tag << " coin peer pool: no header progress for " << quiet
                      << "s (chain_height=" << h << ", caught_up=" << cu << ", live="
                      << live.size() << ")";
+            // At most one line in 10 minutes.
+            if (!cu && !m_advanced_since_start && !live.empty()
+                && (m_last_stuck_log == Clock::time_point{} || secs(t - m_last_stuck_log) >= 600)) {
+                m_last_stuck_log = t;
+                LOG_WARNING << m_tag << " coin peer pool: no header progress since start (chain_height="
+                            << h << "): none of " << live.size() << " peer(s) extends the chain";
+            }
             m_last_progress = t;   // grace window
             if (Slot* victim = failover_victim(t, live)) {
                 const std::string key = victim->key;
@@ -871,38 +1026,97 @@ private:
 
     void refill(Clock::time_point t)
     {
-        size_t need = pool_dials_needed(m_slots.size(), m_target);
+        dial_pins(t);
+        size_t unpinned = 0;
+        for (const auto& [key, s] : m_slots)
+            unpinned += pinned(key) ? 0 : 1;
+        size_t need = pool_dials_needed(unpinned, m_target);
         if (need == 0 || !m_host.candidates || !m_host.dial)
             return;
         std::set<std::string> exclude;
-        for (const auto& [key, s] : m_slots)
+        std::map<std::string, size_t> held;   // slots per network group
+        for (const auto& [key, s] : m_slots) {
             exclude.insert(key);
+            ++held[s->group];
+        }
+        // One slot per network group. An explicit peer is exempt from the
+        // check but holds its group, as Core counts a manual connection.
+        // Candidates in a held group wait for the second pass.
+        std::vector<std::pair<PeerEndpoint, std::string>> same_group;
         for (const auto& ep : m_host.candidates(exclude)) {
             if (need == 0)
                 break;
             const std::string key = ep.to_string();
+            if (m_slots.count(key) || pinned(key))
+                continue;
+            std::string group = m_host.netgroup ? m_host.netgroup(ep) : core::netgroup(ep);
+            const bool is_explicit = m_host.is_explicit && m_host.is_explicit(ep);
+            if (!is_explicit && held[group] > 0) {
+                same_group.emplace_back(ep, std::move(group));
+                continue;
+            }
+            const std::string g = group;
+            if (dial(ep, key, std::move(group), t)) {   // a failed dial holds no group
+                ++held[g];
+                --need;
+            }
+        }
+        // No new group is left and slots are short: a host that allows it
+        // takes a second peer in a held group, at most kCoinPoolMaxPerGroupShort.
+        if (!m_host.allow_same_group_when_short)
+            return;
+        for (auto& [ep, group] : same_group) {
+            if (need == 0)
+                break;
+            if (held[group] >= kCoinPoolMaxPerGroupShort)
+                continue;
+            const std::string key = ep.to_string();
             if (m_slots.count(key))
                 continue;
-            dial(ep, key, t);
-            --need;
+            const std::string g = group;
+            if (dial(ep, key, std::move(group), t)) {
+                ++held[g];
+                --need;
+            }
         }
     }
 
-    void dial(const PeerEndpoint& ep, const std::string& key, Clock::time_point t)
+    /// Dial every pinned peer that holds no slot (kCoinPoolPinRedialSec after
+    /// its last dial), outside the target and the one-per-group rule.
+    void dial_pins(Clock::time_point t)
+    {
+        if (!m_host.dial)
+            return;
+        for (const auto& ep : m_pin_eps) {
+            const std::string key = ep.to_string();
+            if (m_slots.count(key))
+                continue;
+            auto last = m_pin_dialed.find(key);
+            if (last != m_pin_dialed.end() && secs(t - last->second) < kCoinPoolPinRedialSec)
+                continue;
+            m_pin_dialed[key] = t;
+            dial(ep, key, m_host.netgroup ? m_host.netgroup(ep) : core::netgroup(ep), t);
+        }
+    }
+
+    /// True when the dial started (a slot now holds `key`).
+    bool dial(const PeerEndpoint& ep, const std::string& key, std::string group, Clock::time_point t)
     {
         auto slot = std::make_unique<Slot>();
         slot->id = ++m_next_id;
         slot->key = key;
+        slot->group = std::move(group);
         slot->routable = ep.is_routable();
         slot->dialed_at = t;
         slot->peer = m_host.dial(ep.to_net_service(), hooks(key, slot->id));
         if (!slot->peer) {
             report(m_host.dial_failed, key);
-            return;
+            return false;
         }
         LOG_INFO << m_tag << " coin peer pool: dialing " << key << " (" << (m_slots.size() + 1)
                  << "/" << m_target << " slots)";
         m_slots.emplace(key, std::move(slot));
+        return true;
     }
 
     PoolPeerHooks hooks(const std::string& key, uint64_t id)
@@ -925,6 +1139,9 @@ private:
         };
         hk.fetch = [this, key, id](const uint256& hash, bool is_block) {
             return wants_fetch(key, id, hash, is_block);
+        };
+        hk.not_found = [this, key, id](const uint256& hash) {
+            on_not_found(key, id, hash);
         };
         return hk;
     }
@@ -952,8 +1169,23 @@ private:
         const bool connects = prev.IsNull() || has_header(prev);
         const bool last_known = connects && has_header(last);
         const auto verdict = pool_headers_verdict(hdrs.size(), connects, last_known);
+        if (!connects && m_host.on_unconnecting_headers) {
+            m_host.on_unconnecting_headers(key);
+            s = find(key, id);   // the host may have dropped it
+            if (!s)
+                return;
+        }
         switch (verdict) {
         case PoolHeadersVerdict::Ignore:
+            // A batch that does not connect: the peer's chain holds none of
+            // the hashes asked from (at most one line a minute).
+            if (!connects && (m_last_unconnected_log == Clock::time_point{}
+                              || secs(now() - m_last_unconnected_log) >= 60)) {
+                m_last_unconnected_log = now();
+                LOG_WARNING << m_tag << " coin peer pool: ignored " << hdrs.size() << " headers from " << key
+                            << ": the parent " << prev.GetHex() << " is not in the chain (chain_height="
+                            << height() << ")";
+            }
             return;
         case PoolHeadersVerdict::AskSender:
             announce(*s, last);
@@ -963,7 +1195,9 @@ private:
             break;
         }
         const uint32_t before = height();
-        if (m_host.on_headers)
+        if (m_host.on_headers_from)
+            m_host.on_headers_from(key, hdrs);
+        else if (m_host.on_headers)
             m_host.on_headers(hdrs);
         Slot* again = find(key, id);
         if (!again)
@@ -1040,9 +1274,23 @@ private:
                 || !pool_body_wanted(*hh, height(), body_best())
                 || !make_room_for_body(is_tip(hash)))
                 return false;
+            const auto& eligible = m_host.body_eligible;
+            if (eligible && !eligible(*s->peer)) {
+                // Asked of a peer the host accepts instead (none: not tracked).
+                if (Slot* e = pick_body_peer(eligible)) {
+                    track_body(hash, *e, t);
+                    m_bodies.at(hash).eligible = eligible;
+                    e->peer->request_block(hash);
+                }
+                return false;
+            }
             track_body(hash, *s, t);
+            m_bodies.at(hash).eligible = eligible;
             return true;
         }
+        // A txid (MSG_TX) announcement is never noted.
+        if (m_host.on_tx_announced && s->peer->wtxidrelay() && s->peer->witness())
+            m_host.on_tx_announced(hash, key);
         auto it = m_txs.find(hash);
         if (it != m_txs.end()) {
             TxState& tx = it->second;
@@ -1052,15 +1300,13 @@ private:
                 tx.announcers.push_back(s->id);
             return false;
         }
-        while (m_txs.size() >= kCoinPoolSeenTxMax && !m_tx_order.empty()) {
-            m_txs.erase(m_tx_order.front().second);   // the oldest first
-            m_tx_order.pop_front();
-        }
-        TxState tx;
+        TxState& tx = m_txs[hash];
         tx.asked_at = t;
         tx.asked = s->id;
-        m_txs.emplace(hash, std::move(tx));
-        m_tx_order.emplace_back(t, hash);
+        // A wtxidrelay peer announces by wtxid (BIP 339), and its driver asks
+        // for an announced id with the matching getdata.
+        tx.wtxid = s->peer->wtxidrelay();
+        record_tx(hash, tx, t);
         return true;
     }
 
@@ -1103,19 +1349,61 @@ private:
 
     void on_tx(const std::string& key, uint64_t id, const Transaction& tx)
     {
-        if (!find(key, id))
+        Slot* s = find(key, id);
+        if (!s)
             return;
         auto it = m_txs.find(Coin::txid(tx));
-        if (it == m_txs.end() && tx.HasWitness())
-            it = m_txs.find(Coin::wtxid(tx));
-        if (it != m_txs.end()) {
-            if (it->second.received)
-                return;   // already passed on
-            it->second.received = true;
-            it->second.announcers.clear();
+        if constexpr (requires(const Transaction& x) { x.HasWitness(); }) {
+            if (it == m_txs.end() && tx.HasWitness())
+                it = m_txs.find(Coin::wtxid(tx));
         }
+        // Only a transaction asked of this connection is passed on: one never
+        // asked for, or asked of another peer, is dropped.
+        if (it == m_txs.end() || it->second.asked != id)
+            return;
+        if (it->second.received)
+            return;   // already passed on
+        it->second.received = true;
+        it->second.announcers.clear();
+        if (m_host.on_tx_from && s->peer->witness())
+            m_host.on_tx_from(key, tx);
         if (m_host.on_tx)
             m_host.on_tx(tx);
+    }
+
+    /// A new record of `hash` (asked at `t`), the newest of `tx`; at most
+    /// kCoinPoolSeenTxMax records, the oldest dropped first.
+    void record_tx(const uint256& hash, TxState& tx, Clock::time_point t)
+    {
+        tx.record = ++m_tx_seq;
+        while (m_tx_order.size() >= kCoinPoolSeenTxMax)
+            drop_oldest_tx_record();
+        m_tx_order.push_back(TxRecord{t, hash, tx.record});
+    }
+
+    /// The oldest record goes; its transaction goes with it unless it has a
+    /// newer record (asked again since).
+    void drop_oldest_tx_record()
+    {
+        const TxRecord r = m_tx_order.front();
+        m_tx_order.pop_front();
+        auto it = m_txs.find(r.hash);
+        if (it != m_txs.end() && it->second.record == r.seq)
+            m_txs.erase(it);
+    }
+
+    /// Record `hash` as asked of `s` now (a caller's fetch): its answer from
+    /// `s` is passed on. One asked before is asked anew (a new record); one
+    /// already passed on stays so.
+    void note_tx_asked(const uint256& hash, Slot& s, Clock::time_point t)
+    {
+        auto it = m_txs.find(hash);
+        if (it != m_txs.end() && it->second.received)
+            return;
+        TxState& tx = it != m_txs.end() ? it->second : m_txs[hash];
+        tx.asked = s.id;
+        tx.asked_at = t;
+        record_tx(hash, tx, t);
     }
 
     /// A transaction not received kCoinPoolTxRetrySec after it was asked for
@@ -1131,7 +1419,16 @@ private:
                 Slot* s = find_id(next);
                 if (!s || !s->peer->handshaked())
                     continue;
-                s->peer->request_tx(hash);
+                // A wtxid is asked by wtxid, of a wtxidrelay peer only; a txid
+                // of any peer (by txid; for a tx without witness the two are
+                // the same id).
+                if (tx.wtxid) {
+                    if (!s->peer->wtxidrelay())
+                        continue;
+                    s->peer->request_wtxs({hash});   // getdata MSG_WTX
+                } else {
+                    s->peer->request_tx(hash);
+                }
                 tx.asked = next;
                 tx.asked_at = t;
                 break;
@@ -1141,10 +1438,8 @@ private:
 
     void prune_seen(Clock::time_point t)
     {
-        while (!m_tx_order.empty() && secs(t - m_tx_order.front().first) >= kCoinPoolSeenTtlSec) {
-            m_txs.erase(m_tx_order.front().second);
-            m_tx_order.pop_front();
-        }
+        while (!m_tx_order.empty() && secs(t - m_tx_order.front().at) >= kCoinPoolSeenTtlSec)
+            drop_oldest_tx_record();
     }
 
     void on_full_block(const std::string& key, uint64_t id, const BlockType& block)
@@ -1157,17 +1452,24 @@ private:
         auto it = m_bodies.find(hash);
         if (it == m_bodies.end() || it->second.received)
             return;   // not asked for, or already passed on
-        Body& b = it->second;
         if (!has_header(hash))
             return;
         if (m_host.body_valid && !m_host.body_valid(block)) {
-            const bool first_bad = b.bad.insert(s->id).second;
+            const uint64_t sid = s->id;
+            const bool first_bad = it->second.bad.insert(sid).second;
             if (first_bad)   // once per peer and block
                 LOG_WARNING << m_tag << " coin peer " << key << " sent block "
                             << hash.GetHex().substr(0, 16)
                             << " whose body does not match its header: dropped";
-            if (first_bad && m_host.on_bad_body)
-                m_host.on_bad_body(block, b.bad.size());
+            if (first_bad && m_host.on_bad_body) {
+                m_host.on_bad_body(block, it->second.bad.size());
+                // The host may drop the peer (drop_peer) or fetch bodies:
+                // the body is found again by its hash.
+                it = m_bodies.find(hash);
+                if (it == m_bodies.end() || it->second.received)
+                    return;
+            }
+            Body& b = it->second;
             if (b.bad.size() >= 2 && !b.loud
                 && (m_last_bad_log == Clock::time_point{}
                     || secs(t - m_last_bad_log) >= kCoinPoolBadBodyLogSec)) {
@@ -1179,14 +1481,30 @@ private:
             }
             // Asked again only for the peer it was asked of, the first time
             // that peer sends a bad one (junk from others asks nobody).
-            if (s->id == b.asked && first_bad)
+            if (sid == b.asked && first_bad)
                 ask_body_again(hash, b, t, /*counts=*/false);   // not an ask used up
             return;
         }
+        Body& b = it->second;
         b.received = true;
         b.awaiting_room = false;
         b.at = t;
-        deliver(hash, b, block, t);
+        deliver(hash, block, t);
+    }
+
+    /// A peer has no block it was asked for (notfound): asked of another peer
+    /// now (an ask used up), not after the retry window, while it has asks
+    /// left (kCoinPoolBodyMaxAsks); past them only the timed retries ask.
+    void on_not_found(const std::string& key, uint64_t id, const uint256& hash)
+    {
+        Slot* s = find(key, id);
+        if (!s)
+            return;
+        auto it = m_bodies.find(hash);
+        if (it == m_bodies.end() || it->second.received || it->second.asked != s->id
+            || it->second.asks >= kCoinPoolBodyMaxAsks)
+            return;
+        ask_body_again(hash, it->second, now(), /*counts=*/true);
     }
 
     /// Ask a block body of a live peer other than the one asked last and any
@@ -1194,7 +1512,8 @@ private:
     /// last when it is the only such peer, if it handshaked again since it was
     /// asked or after pool_same_peer_backoff_sec. `counts`: the ask counts
     /// toward kCoinPoolBodyMaxAsks (a retry; not the re-ask after a body that
-    /// did not match). Nobody to ask: only the clock restarts.
+    /// did not match). Nobody to ask: only the clock restarts, and a body
+    /// with an eligibility filter uses up the ask (so it reaches give-up).
     void ask_body_again(const uint256& hash, Body& b, Clock::time_point t, bool counts)
     {
         auto live = live_slots();
@@ -1202,7 +1521,7 @@ private:
         Slot* same = nullptr;
         for (size_t i = 0; i < live.size() && !other; ++i) {
             Slot* c = live[(m_body_rr + i) % live.size()];
-            if (b.bad.count(c->id))
+            if (b.bad.count(c->id) || (b.eligible && !b.eligible(*c->peer)))
                 continue;
             if (c->id == b.asked)
                 same = c;
@@ -1220,8 +1539,11 @@ private:
         }
         ++m_body_rr;
         b.at = t;
-        if (!other)
+        if (!other) {
+            if (counts && b.eligible)
+                ++b.asks;
             return;
+        }
         other->peer->request_block(hash);
         if (counts)
             ++b.asks;
@@ -1248,24 +1570,37 @@ private:
 
     /// A valid body: the UTXO connect in chain order (pool_body_order), the
     /// full_block path once, now (after the connect when the body is not
-    /// held).
-    void deliver(const uint256& hash, Body& b, const BlockType& block, Clock::time_point t)
+    /// held). No Body& is held across a host callback: a callback may fetch
+    /// bodies (fetch_bodies), and making room for one can erase this one;
+    /// it is found again by its hash after each.
+    void deliver(const uint256& hash, const BlockType& block, Clock::time_point t)
     {
+        auto body = [&]() -> Body* {
+            auto it = m_bodies.find(hash);
+            return it == m_bodies.end() ? nullptr : &it->second;
+        };
+        // Marked before the host sees it: a re-entrant pass finds it passed.
+        auto pass_once = [&]() {
+            Body* b = body();
+            if (!b || b->passed)
+                return;
+            b->passed = true;
+            pass_on(block);
+        };
         const auto hh = header_height(hash);
         const std::optional<uint32_t> best = body_best();
         const auto order = hh ? pool_body_order(best, *hh) : PoolBodyOrder::Deliver;
         if (order == PoolBodyOrder::Hold) {
             // Mempool cleanup and the work refresh do not wait for the parent.
-            if (!b.passed) {
-                pass_on(block);
-                b.passed = true;
-            }
+            pass_once();
             if (m_held.size() >= kCoinPoolMaxBodyGap) {
                 // No room to hold it: not connected out of order either; asked
                 // for again (for the connect only) once the hold has room.
-                b.received = false;
-                b.awaiting_room = true;
-                b.at = t;
+                if (Body* b = body()) {
+                    b->received = false;
+                    b->awaiting_room = true;
+                    b->at = t;
+                }
                 LOG_INFO << m_tag << " coin peer pool: block " << hash.GetHex().substr(0, 16)
                          << " (height " << *hh << ") not held (" << m_held.size()
                          << " bodies already wait): asked for again when there is room";
@@ -1279,18 +1614,27 @@ private:
             LOG_INFO << m_tag << " coin peer pool: block " << hash.GetHex().substr(0, 16)
                      << " (height " << *hh << ") waits for its parent (body best "
                      << (best ? std::to_string(*best) : std::string("-")) << ")";
-            request_parent(block.m_previous_block, t);
+            const Body* child = body();
+            request_parent(block.m_previous_block, t,
+                           child ? child->eligible : m_host.body_eligible);
             return;
         }
         if (order == PoolBodyOrder::DeliverWithGap)
             LOG_INFO << m_tag << " coin peer pool: block " << hash.GetHex().substr(0, 16)
                      << " (height " << (hh ? *hh : 0) << ") passed on above a gap (body best "
                      << (best ? std::to_string(*best) : std::string("-")) << ")";
+        const Body* before = body();
+        const bool late = before && before->passed;
         connect_in_order(block);
-        const bool late = b.passed;
-        if (!b.passed) {
-            pass_on(block);
-            b.passed = true;
+        if (!late) {
+            // Passed on once, even when the connect's callbacks dropped the
+            // tracked body.
+            Body* b = body();
+            if (!b || !b->passed) {
+                if (b)
+                    b->passed = true;
+                pass_on(block);
+            }
         }
         // One maintenance pass for this connect and the held ones it releases.
         auto released = release_held();
@@ -1307,16 +1651,17 @@ private:
     }
 
     /// Ask for the body of a held block's parent (a block the chain holds,
-    /// not yet tracked).
-    void request_parent(const uint256& parent, Clock::time_point t)
+    /// not yet tracked), of a peer `eligible` accepts (the child's filter).
+    void request_parent(const uint256& parent, Clock::time_point t,
+                        const std::function<bool(const PoolPeer&)>& eligible)
     {
         if (!has_header(parent) || m_bodies.count(parent) || !make_room_for_body(false))
             return;
-        auto live = live_slots();
-        if (live.empty())
+        Slot* s = pick_body_peer(eligible);
+        if (!s)
             return;
-        Slot* s = live[m_body_rr++ % live.size()];
         track_body(parent, *s, t);
+        m_bodies.at(parent).eligible = eligible;
         s->peer->request_block(parent);
     }
 
@@ -1430,6 +1775,10 @@ private:
 
     // IO thread only.
     SlotMap            m_slots;   // key -> slot
+    std::vector<std::unique_ptr<Slot>> m_dropped;   // drop_peer'd, destroyed at the next tick / poll
+    std::vector<PeerEndpoint>          m_pin_eps;   // pinned_peers, this tick
+    std::set<std::string>              m_pins;      // their keys
+    std::map<std::string, Clock::time_point> m_pin_dialed;   // a pin's last dial
     uint64_t           m_next_id{0};
     size_t             m_rr{0};
     size_t             m_body_rr{0};
@@ -1439,11 +1788,15 @@ private:
     Clock::time_point  m_last_bad_log{};
     Clock::time_point  m_last_progress{};
     Clock::time_point  m_last_getheaders{};
+    Clock::time_point  m_last_unconnected_log{};
+    Clock::time_point  m_last_stuck_log{};
+    bool               m_advanced_since_start{false};
     uint256            m_last_announced;
     std::map<uint256, Body>    m_bodies;
     std::map<uint256, Held>    m_held;
     std::map<uint256, TxState> m_txs;
-    std::deque<std::pair<Clock::time_point, uint256>> m_tx_order;   // oldest first
+    std::deque<TxRecord>       m_tx_order;   // oldest first
+    uint64_t                   m_tx_seq{0};
     std::map<uint256, std::pair<Clock::time_point, size_t>> m_relayed;
 
     // Any thread.

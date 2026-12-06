@@ -343,6 +343,33 @@ int run_block_body_check_kat()
         uint256 unknown;
         unknown.SetHex("00000000000000000000000000000000000000000000000000000000000000ff");
         CHECK(!parent_median_time_past(unknown, lookup), "[E] an unknown parent: no median time");
+
+        // The median reads the block time: 11 v2 headers at base + 10 * i
+        // (i = 0..10, median base + 50); the one at base + 50 with flags 4 and
+        // offset 1000 has the block time base + 1050, so the median is base + 60
+        // (Knots chain.h:252-265 over GetBlockTime, primitives/block.h:124).
+        std::map<uint256, BlockHeaderType> v2_chain;
+        uint256 pv;
+        for (uint32_t i = 0; i <= 10; ++i) {
+            BlockHeaderType h;
+            h.m_version = static_cast<int32_t>(0x80000000u | 0x20000000u);
+            h.m_previous_block = pv;
+            h.m_timestamp = 1800000000u + 10 * i;
+            h.m_bits = 0x1d00ffff;
+            h.m_nonce = i;
+            h.m_flags = i == 5 ? 4 : 0;
+            h.m_time_offset = i == 5 ? 1000 : 7;
+            pv = sha256d_of_header(h);
+            v2_chain[pv] = h;
+        }
+        auto v2_lookup = [&v2_chain](const uint256& h) -> std::optional<BlockHeaderType> {
+            auto it = v2_chain.find(h);
+            if (it == v2_chain.end()) return std::nullopt;
+            return it->second;
+        };
+        const auto mtp_bt = parent_median_time_past(pv, v2_lookup);
+        CHECK(mtp_bt && *mtp_bt == 1800000000u + 60,
+              "[E] median of the block times: base + 60 (flags 4, offset 1000 at base + 50; offset 7 without flags 4 ignored)");
     }
 
     // ── [F] the rule a body breaks; the alarm ─────────────────────────────────
