@@ -22,6 +22,8 @@
 #include <btclibs/util/strencodings.h>
 #include <crypto/scrypt.h>
 
+#include "embedded_relay_wait.hpp"
+
 // ---------------------------------------------------------------------------
 // KATs for core::MiningInterface::submitblock — the SHARED-CORE HTTP won-block
 // submit path (LTC's + NMC's PRIMARY block-submit path; also DASH/BTC/DGB/BCH).
@@ -136,6 +138,7 @@ struct EmbeddedFixture {
     std::vector<int>          fires;
     std::vector<uint8_t>      parent;
     EmbeddedCoinNode          node;
+    c2pool_test::EmbeddedRelayToken relay;
     core::MiningInterface     mi{/*testnet=*/true};
 
     explicit EmbeddedFixture(const char* bits, bool with_template = true) {
@@ -152,11 +155,17 @@ struct EmbeddedFixture {
         mi.set_coin_node(&node);
         mi.set_on_block_submitted([this](const std::string&, int s) { fires.push_back(s); });
         // The relay runs on its own detached thread: it holds the counter only.
-        mi.set_on_block_relay([n = relay_count](const std::string&) { ++*n; });
+        mi.set_on_block_relay(relay.callback());
         if (with_template) mi.refresh_work();
     }
 
-    std::shared_ptr<std::atomic<int>> relay_count = std::make_shared<std::atomic<int>>(0);
+    // The relay thread is done before the test ends.
+    ~EmbeddedFixture() {
+        mi.set_on_block_relay(nullptr);
+        EXPECT_TRUE(relay.wait_released());
+    }
+
+    std::shared_ptr<std::atomic<int>>& relay_count = relay.relays;
     bool relayed() const {
         for (int i = 0; i < 500 && *relay_count == 0; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));

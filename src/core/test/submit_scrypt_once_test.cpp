@@ -41,6 +41,8 @@
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+
+#include "embedded_relay_wait.hpp"
 #include <c2pool/merged/merged_mining.hpp>
 #include <btclibs/util/strencodings.h>
 #include <crypto/scrypt.h>
@@ -662,6 +664,8 @@ TEST(SubmitScryptOnce, AnEmbeddedNodeTakesAStratumWinWithoutASecondHash)
         mi.set_solo_mode(solo);
         std::vector<std::string> headers;
         mi.set_on_block_submitted([&](const std::string& h, int) { headers.push_back(h); });
+        c2pool_test::EmbeddedRelayToken relay;
+        mi.set_on_block_relay(relay.callback());
 
         const auto j = make_job();
         const std::string lower = block_nonce(mi, j, 0x00abc000u);
@@ -675,6 +679,10 @@ TEST(SubmitScryptOnce, AnEmbeddedNodeTakesAStratumWinWithoutASecondHash)
         EXPECT_EQ(MiningInterface::header_scrypt_count() - c0, 1u);
         const auto h = oracle_header(j, lower);
         EXPECT_EQ(headers, std::vector<std::string>{HexStr(std::span<const unsigned char>(h.data(), h.size()))});
+        // The relay thread is done before the test goes on.
+        mi.set_on_block_relay(nullptr);
+        EXPECT_TRUE(relay.wait_released());
+        EXPECT_EQ(*relay.relays, 1) << "the block is relayed once";
     }
 }
 
@@ -689,9 +697,11 @@ TEST(SubmitScryptOnce, AJobLessBlockRebuiltOnANewTemplateNeedsItsOwnWork)
         return HexStr(std::span<const unsigned char>(b.data(), b.size()));
     };
     int taken = 0, dropped = 0;
+    c2pool_test::EmbeddedRelayToken relay;   // every rig's relay thread holds it
     for (uint32_t n = 0; n < 32; ++n) {
         AuxRig r;
         r.ltc.embedded = true;
+        r.mi.set_on_block_relay(relay.callback());
         // A job-less share is built from the live template's own coinbase,
         // which refresh_work makes once it has a PPLNS split.
         uint256 best;
@@ -731,6 +741,9 @@ TEST(SubmitScryptOnce, AJobLessBlockRebuiltOnANewTemplateNeedsItsOwnWork)
     }
     EXPECT_GT(taken, 0);
     EXPECT_GT(dropped, 0);
+    // Every rig is gone: the relay threads are done before the test ends.
+    EXPECT_TRUE(relay.wait_released());
+    EXPECT_EQ(*relay.relays, taken) << "each block taken is relayed once";
 }
 
 // For the same 80 bytes the snapshot's digest is the one the merged and the
