@@ -274,7 +274,17 @@ public:
     inline static thread_local bool t_direct_local_request = false;
     // The aux chain a getblocktemplate params names, if not the node's own.
     std::optional<std::string> aux_template_chain(const nlohmann::json& params) const;
-    nlohmann::json submitblock(const std::string& hex_data, const std::string& request_id = "");
+    // `solved_header_hex`: the 80-byte header (hex) whose proof of work the
+    // caller has verified (mining_submit). With no daemon to judge the block
+    // (embedded node), any other header is checked first (block_work_ok).
+    nlohmann::json submitblock(const std::string& hex_data, const std::string& request_id = "",
+                               const std::string& solved_header_hex = "");
+
+    // Whether an 80-byte block header meets the network's proof-of-work target:
+    // the cached template's, when the header is built on the template's parent;
+    // else four times that target, the most one retarget moves it. False with
+    // no template to take the bits from.
+    bool block_work_ok(const std::vector<unsigned char>& header80) const;
 
     // Recent-won-block dedup (#886). Keyed on the BLOCK HASH (SHA256d of the
     // 80-byte header), NOT the prev-hash: many distinct valid blocks share one
@@ -2240,7 +2250,6 @@ private:
     
     // Internal state
     uint64_t m_work_id_counter;
-    std::map<std::string, nlohmann::json> m_active_work;
     bool m_testnet;  // Store testnet flag
     Blockchain m_blockchain;  // Store blockchain type
     std::string m_coin_label; // Raw configured coin string; fallback label for chains absent from the Blockchain enum

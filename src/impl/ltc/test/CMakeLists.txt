@@ -603,6 +603,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         head_retention_test.cpp
         head_score_block_solution_test.cpp
         header_pow_always_test.cpp
+        # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
+        header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
@@ -677,6 +679,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        think_kick_thread_test.cpp
         tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp

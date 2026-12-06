@@ -568,6 +568,34 @@ struct PeerSession
     int misbehavior{0};
     std::string disconnect_reason;   // non-empty = flagged for disconnect
 
+    // Lock drain (CoinClient LOCK DRAIN, service_lock_drain): a `mempool`
+    // request sent to this peer to learn the InstantSend locks of its pool.
+    // While the drain is open (CoinClient::lock_drain_open) this peer's tx
+    // and dstx invs are not pulled and its isdlock invs are (up to the
+    // drain's count bound). The counters describe the open (or last) drain;
+    // `pending` outlives the drain, so a lock asked for under it is still
+    // known as a drained one when it arrives.
+    struct LockDrain {
+        bool     active{false};     // open (service_lock_drain closes it)
+        int64_t  started{0};        // when `mempool` was sent
+        int64_t  reply_at{0};       // the first inv after it carrying a tx, dstx or clsig inv
+        int64_t  last_burst_at{0};  // the last inv carrying tx or dstx invs since then
+        std::set<uint256> pending;  // isdlock invs asked for, not delivered yet
+        uint64_t isdlock_invs{0};   // isdlock invs seen
+        uint64_t isdlock_pulled{0}; // isdlock invs asked for (getdata)
+        uint64_t isdlock_known{0};  // isdlock invs asked for already (this or another drain, or relay)
+        uint64_t isdlock_over{0};   // isdlock invs past the count bound
+        uint64_t isdlock_delivered{0};   // asked-for isdlocks that arrived
+        uint64_t tx_invs{0};        // tx invs not pulled
+        uint64_t dstx_invs{0};      // dstx invs not pulled
+        uint64_t other_invs{0};     // other invs (normal handling)
+        uint64_t inv_msgs{0};       // inv messages
+        uint64_t inv_bytes{0};      // their wire bytes (24-byte header included)
+        uint64_t getdata_bytes{0};  // the isdlock getdata we sent, wire bytes
+        uint64_t locks_received{0}; // isdlock messages from this peer while open
+        uint64_t lock_bytes{0};     // their wire bytes
+    } lock_drain;
+
     // TEST-ONLY write observer, stamped at attach from the client's
     // set_write_tap_for_test(). Empty in production.
     std::function<void(const std::string&, const RawMessage&)> write_tap;
@@ -1064,6 +1092,84 @@ private:
     // announces at most one isdlock per locked tx, orders of magnitude rarer
     // than MSG_TX, and the payload is bounded at decode (MAX_ISDLOCK_INPUTS).
     bool     m_isdlock_pull_enabled{false};
+    // ── LOCK DRAIN: the InstantSend locks of a peer's pool ───────────────
+    // Locks are announced once, when they form. Dash Core re-serves the
+    // ISDLOCK invs of its pool only in reply to `mempool`
+    // (net_processing.cpp:6635-6673@v24.0.5: an inv per pool tx, an ISDLOCK
+    // inv for each locked one, then its best ChainLock's inv at :6668-6673),
+    // so a node that starts with no locks knows none of the earlier ones. The
+    // reply lists pool txs only (:6636-6665): a lock whose tx is in a block
+    // is not in it.
+    // The drain sends `mempool` to up to LOCK_DRAIN_PEERS peers, one at a
+    // time, and from the reply takes the isdlock invs only:
+    //   * a peer is asked only when it offers NODE_BLOOM: Dash Core answers
+    //     `mempool` only then and otherwise disconnects the asking peer
+    //     (net_processing.cpp:5444-5455@v24.0.5). Among those, peers at the
+    //     best height come first, then Dash Core peers, then full
+    //     (NODE_NETWORK) ones (lock_drain_rank), once LOCK_DRAIN_SETTLE_SEC
+    //     have passed since the first handshake or LOCK_DRAIN_SETTLE_PEERS
+    //     peers are handshaked;
+    //   * while the drain is open on a peer, its tx and dstx invs are not
+    //     pulled and take no dedup slot, so the pool stays fed by relay only;
+    //     its isdlock invs are asked for in one getdata per inv message, at
+    //     most LOCK_DRAIN_MAX_LOCKS per drain, each at most once across the
+    //     drains and never one relay has asked for (lock_drain_take). These
+    //     asks are kept apart from the relay dedup (InvDedup), so a large
+    //     reply evicts none of its entries; every other inv type is handled
+    //     as always;
+    //   * the drain stays open until its reply has come and ended: the reply
+    //     starts with the first inv after `mempool` carrying a tx, dstx or
+    //     clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC have passed
+    //     since then and LOCK_DRAIN_QUIET_SEC since the last inv carrying tx
+    //     or dstx invs (lock_drain_open). Dash Core sends tx invs to an
+    //     inbound peer only at its inv trickle, 5 s apart on average
+    //     (net_processing.cpp:187, :6617-6620), and the whole reply in one
+    //     trickle; the tail covers a first marker that is not the reply (a
+    //     ChainLock relayed meanwhile). LOCK_DRAIN_CAP_SEC after the request
+    //     the drain closes whether or not a reply came;
+    //   * a drain counts once it closes with the peer connected; a peer that
+    //     leaves first frees the slot for another, at most
+    //     LOCK_DRAIN_MAX_ATTEMPTS requests per process. When a drain ends,
+    //     its isdlocks not delivered yet may be asked for by the next one;
+    //   * an isdlock the drain asked for reaches the isdlock handler like any
+    //     other, marked as drained (IsdLockEvent::from_drain): the maintainer
+    //     adopts it but does not ask peers for its tx.
+    // OFF by default; main_dash arms it with the MSG_TX pull, which sends no
+    // other `mempool`.
+public:
+    static constexpr int64_t  LOCK_DRAIN_TAIL_SEC     = 30;
+    static constexpr int64_t  LOCK_DRAIN_QUIET_SEC    = 3;
+    static constexpr int64_t  LOCK_DRAIN_CAP_SEC      = 600;
+    static constexpr int64_t  LOCK_DRAIN_SETTLE_SEC   = 10;
+    static constexpr size_t   LOCK_DRAIN_SETTLE_PEERS = 3;
+    static constexpr size_t   LOCK_DRAIN_PEERS        = 2;
+    static constexpr size_t   LOCK_DRAIN_MAX_ATTEMPTS = 4;
+    static constexpr uint64_t LOCK_DRAIN_MAX_LOCKS    = 50'000;   // Dash Core MAX_INV_SZ (net.h:76)
+    static constexpr uint32_t LOCK_DRAIN_SYNC_SLACK   = 3;        // blocks behind the best peer height
+    static constexpr uint64_t NODE_BLOOM              = 1u << 2;
+    // A tx or dstx inv the drain did not pull is watched this long for the
+    // same txid from another peer (announced or received); at most
+    // LOCK_DRAIN_WATCH_CAP watched at once.
+    static constexpr int64_t  LOCK_DRAIN_WATCH_SEC    = 60;
+    static constexpr size_t   LOCK_DRAIN_WATCH_CAP    = 50'000;
+private:
+    bool     m_lock_drain_enabled{false};
+    int64_t  m_first_handshake_at{0};
+    size_t   m_lock_drains_done{0};      // drains closed with the peer connected
+    size_t   m_lock_drain_attempts{0};   // `mempool` requests sent by the drain
+    std::set<std::string> m_lock_drain_asked;   // peers asked (at most MAX_ATTEMPTS keys)
+    // isdlock invs a drain asked for (delivered, or pending on an open drain);
+    // cleared once no drain can start any more.
+    std::set<uint256> m_lock_drain_known;
+    uint64_t m_lock_drain_pulled{0};     // isdlock invs asked for under a drain, in all
+    uint64_t m_lock_drain_delivered{0};  // of those, arrived
+    uint64_t m_lock_drain_tx_skipped{0}; // tx + dstx invs not pulled under a drain, in all
+    // The watch on those (LOCK_DRAIN_WATCH_SEC): oldest first.
+    std::deque<std::pair<int64_t, uint256>> m_lock_drain_watch;
+    std::set<uint256> m_lock_drain_watched;
+    uint64_t m_lock_drain_skipped_seen{0};      // later announced by another peer, or received
+    uint64_t m_lock_drain_skipped_unseen{0};    // neither within LOCK_DRAIN_WATCH_SEC
+    uint64_t m_lock_drain_skipped_unwatched{0}; // past LOCK_DRAIN_WATCH_CAP
     // DSTX (CoinJoin broadcast tx) lane (--embedded-ingest-dstx): OPT-IN,
     // and — unlike isdlock — the GETDATA ITSELF is gated: a DSTX has no
     // fee-only-safe unconditional consumer (its whole effect is putting a
@@ -2261,12 +2367,12 @@ public:
         }
     }
 
-    /// Request the peer's mempool inventory (E2a initial-sync seam). The peer
-    /// replies with inv(MSG_TX,...) announcements; our inv handler currently
-    /// only pulls block invs (tx pull is relay-driven), so this primes the
-    /// relay feed — mempool contents are OPTIONAL for embedded-template
-    /// viability (an empty mempool still yields a valid coinbase-only template),
-    /// so this never gates populate; it only enriches the assembled template.
+    /// Request the PRIMARY's mempool inventory (E2a initial-sync seam). The
+    /// peer replies with inv(MSG_TX,...) announcements and an ISDLOCK inv for
+    /// each locked tx. main_dash sends it only while the MSG_TX pull is off,
+    /// so those tx invs earn no getdata; with the pull on, the lock drain
+    /// (set_lock_drain) sends `mempool` instead and takes only the isdlock
+    /// invs of the reply.
     void send_mempool()
     {
         if (!m_primary) return;
@@ -2317,6 +2423,21 @@ public:
     /// stays dormant.
     void set_isdlock_pull(bool on) { m_isdlock_pull_enabled = on; }
     bool isdlock_pull_enabled() const { return m_isdlock_pull_enabled; }
+
+    /// Arm the lock drain (see LOCK DRAIN above). OFF by default.
+    void set_lock_drain(bool on) { m_lock_drain_enabled = on; }
+    bool lock_drain_enabled() const { return m_lock_drain_enabled; }
+    size_t   lock_drains_done()          const { return m_lock_drains_done; }
+    size_t   lock_drain_attempts()       const { return m_lock_drain_attempts; }
+    uint64_t lock_drain_pulled_count()   const { return m_lock_drain_pulled; }
+    uint64_t lock_drain_delivered_count() const { return m_lock_drain_delivered; }
+    uint64_t lock_drain_tx_skipped_count() const { return m_lock_drain_tx_skipped; }
+    /// tx/dstx invs a drain did not pull: later announced by another peer or
+    /// received; neither within LOCK_DRAIN_WATCH_SEC; not watched (cap).
+    uint64_t lock_drain_skipped_seen_count()      const { return m_lock_drain_skipped_seen; }
+    uint64_t lock_drain_skipped_unseen_count()    const { return m_lock_drain_skipped_unseen; }
+    uint64_t lock_drain_skipped_unwatched_count() const { return m_lock_drain_skipped_unwatched; }
+    size_t   lock_drain_known_count()             const { return m_lock_drain_known.size(); }
 
     /// Arm the DSTX (CoinJoin broadcast tx) lane (--embedded-ingest-dstx).
     /// OFF by default: an explicit operator decision. Unlike isdlock this
@@ -2397,7 +2518,14 @@ public:
              + "/" + std::to_string(m_tx_retry_drained)
              + " dstx_inv=" + std::to_string(m_dstx_inv_seen)
              + " dstx_getdata=" + std::to_string(m_dstx_pull_sent)
-             + " dstx_received=" + std::to_string(m_dstx_received);
+             + " dstx_received=" + std::to_string(m_dstx_received)
+             + " drain_isdlock(asked/delivered)=" + std::to_string(m_lock_drain_pulled)
+             + "/" + std::to_string(m_lock_drain_delivered)
+             + " drain_tx_not_pulled=" + std::to_string(m_lock_drain_tx_skipped)
+             + " (seen_elsewhere/unseen/unwatched)="
+             + std::to_string(m_lock_drain_skipped_seen) + "/"
+             + std::to_string(m_lock_drain_skipped_unseen) + "/"
+             + std::to_string(m_lock_drain_skipped_unwatched);
     }
     uint64_t tx_received_count() const { return m_tx_received; }
     size_t   tx_pull_inflight()  const { return m_tx_pull_inflight.size(); }
@@ -4220,6 +4348,10 @@ private:
         m_retired_pings_sent += p->liveness.pings_sent();
         m_retired_pongs_matched += p->liveness.pongs_matched();
         m_locked_tx_req.on_peer_gone(key);
+        // A drain open on it ends without counting; either way its isdlocks
+        // not delivered yet may be asked for by the next drain.
+        if (p->lock_drain.active) close_lock_drain(*p, now_sec(), /*completed=*/false);
+        else for (const auto& h : p->lock_drain.pending) m_lock_drain_known.erase(h);
 
         if (m_active == p) m_active = nullptr;
         if (was_primary) m_primary = nullptr;
@@ -4757,6 +4889,7 @@ private:
         service_pending_bodies(now);
         drain_tx_retry_busy(now);
         service_locked_tx_requests(now);
+        service_lock_drain(now);
         prune_stale_dials(now);
         // dashd acquisition parity: while behind on archival coverage, dial
         // more and rotate the frozen full pool's worst non-server out for a
@@ -4767,6 +4900,180 @@ private:
         // server. Default OFF => no-op (byte-identical to master).
         maybe_proactive_rotate(now);
         maybe_log_pool_status(now);
+    }
+
+    // ── Lock drain service (one pass per pool tick) ──────────────────────
+    static uint64_t compact_size_bytes(uint64_t n)
+    {
+        return n < 253 ? 1 : n <= 0xffff ? 3 : n <= 0xffffffffull ? 5 : 9;
+    }
+    /// Wire bytes of an inv or getdata message with `n` entries: the 24-byte
+    /// message header, CompactSize(n), 36 bytes per entry.
+    static uint64_t inv_wire_bytes(uint64_t n) { return 24 + compact_size_bytes(n) + 36 * n; }
+
+    /// Whether the drain on `s` is open at `now` (see LOCK DRAIN): started,
+    /// under LOCK_DRAIN_CAP_SEC old, and its reply not yet seen and ended.
+    bool lock_drain_open(const PeerSession& s, int64_t now) const
+    {
+        const auto& d = s.lock_drain;
+        if (!d.active) return false;
+        if (now >= d.started + LOCK_DRAIN_CAP_SEC) return false;
+        if (d.reply_at != 0 && now >= d.reply_at + LOCK_DRAIN_TAIL_SEC
+            && now >= d.last_burst_at + LOCK_DRAIN_QUIET_SEC)
+            return false;
+        return true;
+    }
+
+    /// Close the drains that are no longer open and expire the watch on the
+    /// tx invs they did not pull; then, with none open, start the next drain
+    /// on the best peer the drain may ask.
+    void service_lock_drain(int64_t now)
+    {
+        bool open = false;
+        for (auto& up : m_pool) {
+            PeerSession& s = *up;
+            if (!s.lock_drain.active) continue;
+            if (!lock_drain_open(s, now)) close_lock_drain(s, now, /*completed=*/true);
+            else open = true;
+        }
+        while (!m_lock_drain_watch.empty()
+               && now - m_lock_drain_watch.front().first >= LOCK_DRAIN_WATCH_SEC) {
+            if (m_lock_drain_watched.erase(m_lock_drain_watch.front().second))
+                ++m_lock_drain_skipped_unseen;
+            m_lock_drain_watch.pop_front();
+        }
+        if (open) return;
+        const bool finished = !m_lock_drain_enabled || m_lock_drains_done >= LOCK_DRAIN_PEERS
+                              || m_lock_drain_attempts >= LOCK_DRAIN_MAX_ATTEMPTS;
+        if (finished) {
+            m_lock_drain_known.clear();   // no drain will ask again
+            return;
+        }
+        if (m_first_handshake_at == 0) return;
+        if (handshaked_peer_count() < LOCK_DRAIN_SETTLE_PEERS
+            && now - m_first_handshake_at < LOCK_DRAIN_SETTLE_SEC)
+            return;
+        PeerSession* best = nullptr;
+        int best_rank = -1;
+        for (auto& up : m_pool) {
+            const int r = lock_drain_rank(*up);
+            if (r < 0) continue;
+            if (r > best_rank || (r == best_rank && up->start_height > best->start_height)) {
+                best = up.get();
+                best_rank = r;
+            }
+        }
+        if (best) start_lock_drain(*best, now);
+    }
+
+    /// The drain's preference for `p`, higher first; -1 = never asked: not
+    /// handshaked, flagged for disconnect, asked already, or not offering
+    /// NODE_BLOOM. Then, by weight: a start height within
+    /// LOCK_DRAIN_SYNC_SLACK of the best peer height (its pool is current),
+    /// a Dash Core subversion, a full (NODE_NETWORK) node.
+    int lock_drain_rank(const PeerSession& p) const
+    {
+        if (!p.handshake.complete() || !p.disconnect_reason.empty()) return -1;
+        if (!(p.services & NODE_BLOOM)) return -1;
+        if (m_lock_drain_asked.count(p.key)) return -1;
+        int r = 0;
+        if (static_cast<uint64_t>(p.start_height) + LOCK_DRAIN_SYNC_SLACK >= m_best_peer_height) r += 4;
+        if (p.subver.rfind("/Dash Core:", 0) == 0) r += 2;
+        if (p.services & NODE_NETWORK) r += 1;
+        return r;
+    }
+
+    void start_lock_drain(PeerSession& p, int64_t now)
+    {
+        p.lock_drain = PeerSession::LockDrain{};
+        p.lock_drain.active = true;
+        p.lock_drain.started = now;
+        m_lock_drain_asked.insert(p.key);
+        ++m_lock_drain_attempts;
+        auto msg = message_mempool::make_raw();
+        p.write(msg);
+        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool -> " << p.key
+                 << " (" << p.subver << " height=" << p.start_height << " services=0x"
+                 << std::hex << p.services << std::dec << "); its isdlock invs are asked"
+                    " for and its tx invs are not pulled until its reply has ended (at"
+                    " most " << LOCK_DRAIN_CAP_SEC << "s)";
+    }
+
+    /// End the drain on `s`: `completed` when it closed with the peer
+    /// connected (counts toward LOCK_DRAIN_PEERS), else the peer left. Its
+    /// isdlocks not delivered yet may be asked for by the next drain; they
+    /// stay pending on the session, so one that still arrives is known as
+    /// drained. One line with what the drain saw; the counters stay.
+    void close_lock_drain(PeerSession& s, int64_t now, bool completed)
+    {
+        auto& d = s.lock_drain;
+        if (completed) ++m_lock_drains_done;
+        for (const auto& h : d.pending) m_lock_drain_known.erase(h);
+        LOG_INFO << "[" << m_chain_label << "] lock drain "
+                 << (completed ? "closed" : "ended, peer left") << ": " << s.key
+                 << " after " << (now - d.started) << "s (reply "
+                 << (d.reply_at ? "at +" + std::to_string(d.reply_at - d.started) + "s"
+                                : std::string("not seen"))
+                 << "): isdlock invs=" << d.isdlock_invs << " (asked=" << d.isdlock_pulled
+                 << " delivered=" << d.isdlock_delivered << " already-asked=" << d.isdlock_known
+                 << " past-bound=" << d.isdlock_over << ") tx invs not pulled=" << d.tx_invs
+                 << " dstx=" << d.dstx_invs << " other=" << d.other_invs
+                 << " inv msgs=" << d.inv_msgs << " inv bytes=" << d.inv_bytes
+                 << " getdata bytes=" << d.getdata_bytes << " isdlocks received="
+                 << d.locks_received << " bytes=" << d.lock_bytes << "; drains done "
+                 << m_lock_drains_done << "/" << LOCK_DRAIN_PEERS;
+        d.active = false;
+    }
+
+    /// One inv under an open drain on `p`. True when consumed here: a tx or
+    /// dstx inv (not pulled, no dedup slot; watched, LOCK_DRAIN_WATCH_SEC)
+    /// or an isdlock inv (put in `batch`, or skipped: asked for already by a
+    /// drain or by relay, or past the count bound). False: any other type,
+    /// which the inv handler handles as always. The drain's asks are kept in
+    /// the drain (pending, m_lock_drain_known), not in the relay dedup.
+    bool lock_drain_take(PeerSession& p, const inventory_type& inv, int64_t now,
+                         std::vector<inventory_type>& batch)
+    {
+        auto& d = p.lock_drain;
+        const bool tx = inv.base_type() == inventory_type::tx;
+        if (tx || inv.m_type == inventory_type::dstx) {
+            ++(tx ? d.tx_invs : d.dstx_invs);
+            ++m_lock_drain_tx_skipped;
+            if (m_lock_drain_watched.size() >= LOCK_DRAIN_WATCH_CAP) {
+                ++m_lock_drain_skipped_unwatched;
+            } else if (m_lock_drain_watched.insert(inv.m_hash).second) {
+                m_lock_drain_watch.emplace_back(now, inv.m_hash);
+            }
+            return true;
+        }
+        if (inv.m_type != inventory_type::isdlock) {
+            ++d.other_invs;
+            return false;
+        }
+        ++d.isdlock_invs;
+        if (m_lock_drain_known.count(inv.m_hash)
+            || m_inv_dedup.contains(static_cast<uint32_t>(inv.m_type), inv.m_hash)) {
+            ++d.isdlock_known;
+            return true;
+        }
+        if (d.isdlock_pulled >= LOCK_DRAIN_MAX_LOCKS) {
+            ++d.isdlock_over;
+            return true;
+        }
+        d.pending.insert(inv.m_hash);
+        m_lock_drain_known.insert(inv.m_hash);
+        ++d.isdlock_pulled;
+        ++m_lock_drain_pulled;
+        batch.push_back(inventory_type(inv.m_type, inv.m_hash));
+        return true;
+    }
+
+    /// A tx with this hash was announced by a peer without an open drain, or
+    /// received: it leaves the watch on the tx invs a drain did not pull.
+    void lock_drain_watch_seen(const uint256& h)
+    {
+        if (!m_lock_drain_watched.empty() && m_lock_drain_watched.erase(h))
+            ++m_lock_drain_skipped_seen;
     }
 
     /// Lost-body watchdog service (one pass per pool tick). A tracked
@@ -5111,6 +5418,7 @@ private:
         // is the ping/pong policy, NOT a bare "peer went quiet" stopwatch.
         p->handshake_deadline = 0;
         p->liveness.start(now_sec());
+        if (m_first_handshake_at == 0) m_first_handshake_at = now_sec();   // lock drain settle
         ensure_pool_timer();
 
         // SPORK SYNC: ask THIS peer for its full spork set (dashd answers
@@ -5216,9 +5524,36 @@ private:
         // oracle currently holds ~5400 votes); emitting one getdata per inv
         // would be a self-inflicted flood. InvDedup still collapses the N-peer
         // fan-in to one pull per (type, hash) before an inv reaches the batch.
+        //
+        // LOCK DRAIN: while a drain is open on THIS peer (see LOCK DRAIN),
+        // its tx and dstx invs are not pulled and its isdlock invs are asked
+        // for in one getdata after the loop (lock_drain_take); the message
+        // also tells when the drain's reply starts and ends. Every other
+        // peer, and this one once its drain closes, is handled as below.
         std::vector<inventory_type> gov_pull_batch;
+        const bool drain = lock_drain_open(*p, now);
+        std::vector<inventory_type> drain_lock_batch;
+        if (drain) {
+            auto& d = p->lock_drain;
+            ++d.inv_msgs;
+            d.inv_bytes += inv_wire_bytes(msg->m_invs.size());
+            bool has_tx = false, has_clsig = false;
+            for (const auto& inv : msg->m_invs) {
+                if (inv.base_type() == inventory_type::tx || inv.m_type == inventory_type::dstx)
+                    has_tx = true;
+                else if (inv.m_type == inventory_type::clsig)
+                    has_clsig = true;
+            }
+            if (d.reply_at == 0 && (has_tx || has_clsig)) d.reply_at = now;
+            if (d.reply_at != 0 && has_tx) d.last_burst_at = now;
+        }
         for (auto& inv : msg->m_invs)
         {
+            if (drain && lock_drain_take(*p, inv, now, drain_lock_batch))
+                continue;
+            if (!drain && (inv.base_type() == inventory_type::tx
+                           || inv.m_type == inventory_type::dstx))
+                lock_drain_watch_seen(inv.m_hash);   // counter only
             // inv_type_is_pulled is the TYPE predicate. isdlock is pulled
             // UNCONDITIONALLY (#1230): the fee-only-safe new_islock lane
             // (G4 guard + IS mining-safety hold) rides every received
@@ -5349,6 +5684,14 @@ private:
             record_block_announcer(inv.m_hash, p->key);
             m_coin->new_block.happened(inv.m_hash);
         }
+        // LOCK DRAIN: ONE getdata for the isdlock invs this message carried
+        // under the drain, to the peer that announced them.
+        if (!drain_lock_batch.empty())
+        {
+            p->lock_drain.getdata_bytes += inv_wire_bytes(drain_lock_batch.size());
+            auto getdata_msg = message_getdata::make_raw(drain_lock_batch);
+            p->write(getdata_msg);
+        }
         // E-SUPERBLOCK: ONE batched getdata for every admitted governance inv
         // in this inv message (objects on the initial govsync, per-object vote
         // invs on a govsync(nProp=hash) — see send_govsync). Asking the peer
@@ -5376,6 +5719,7 @@ private:
         if (is_asset_unlock_with_stable_txid(msg->m_tx))
             m_tx_pull_inflight.erase(dash_instance_hash(msg->m_tx));
         m_locked_tx_req.on_tx(dash_txid(msg->m_tx));
+        lock_drain_watch_seen(dash_txid(msg->m_tx));   // counter only
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
@@ -5584,6 +5928,27 @@ private:
         //   (CoinStateMaintainer::on_new_isdlock, fail-closed) decides whether
         //   the verified adoption path ever runs.
         //
+        // Lock drain: an isdlock this peer's drain asked for (its inv hash,
+        // SerializeHash of the payload, is pending there) is a drained lock:
+        // it is marked so (IsdLockEvent::from_drain) and leaves the pending
+        // set. One from a peer whose drain is open is counted with its wire
+        // bytes (header, version, inputs, txid, cycleHash, signature).
+        bool from_drain = false;
+        std::optional<uint256> inv_hash;
+        if (m_active && !m_active->lock_drain.pending.empty()) {
+            auto ps = ::pack(*msg);
+            inv_hash = ::Hash(ps.get_span());
+            if (m_active->lock_drain.pending.erase(*inv_hash) > 0) {
+                from_drain = true;
+                ++m_active->lock_drain.isdlock_delivered;
+                ++m_lock_drain_delivered;
+            }
+        }
+        if (m_active && lock_drain_open(*m_active, now_sec())) {
+            ++m_active->lock_drain.locks_received;
+            m_active->lock_drain.lock_bytes += 24 + 1 + compact_size_bytes(msg->m_inputs.size())
+                                             + 36 * msg->m_inputs.size() + 32 + 32 + msg->m_sig.size();
+        }
         // Version-gate defensively for BOTH lanes: dashd CURRENT_VERSION==1
         // (deterministic islock); anything else is a layout we have not
         // pinned, so drop it rather than mis-map outpoints.
@@ -5643,11 +6008,14 @@ private:
         // The inv hash is SerializeHash(payload) — SHA256d over the whole
         // message — same shape as clsig's. Diagnostic only (names the object
         // in logs); the getdata echoed the announcing peer's hash back.
-        {
+        if (inv_hash) {
+            ev.inv_hash = *inv_hash;
+        } else {
             auto ps = ::pack(*msg);
             ev.inv_hash = ::Hash(ps.get_span());
         }
         ev.peer = m_active ? m_active->key : std::string{};
+        ev.from_drain = from_drain;
         LOG_INFO << "[" << m_chain_label << "] isdlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": txid=" << msg->m_txid.GetHex().substr(0, 16)

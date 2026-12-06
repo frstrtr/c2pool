@@ -1933,6 +1933,26 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     }
 
     // Trigger async think() — will pick up the local share through scoring.
+    // The think goes through kick_think() (the caller may be the HTTP
+    // JSON-RPC thread, mining.submit).
+    kick_think();
+}
+
+void NodeImpl::kick_think()
+{
+    if (m_context != nullptr && !m_context->get_executor().running_in_this_thread()) {
+        m_think_kicks_posted.fetch_add(1, std::memory_order_relaxed);
+        boost::asio::post(*m_context, [this]() {
+            try {
+                run_think();
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[kick_think] posted run_think threw: " << e.what();
+            } catch (...) {
+                LOG_ERROR << "[kick_think] posted run_think threw unknown";
+            }
+        });
+        return;
+    }
     run_think();
 }
 
@@ -3511,8 +3531,9 @@ void NodeImpl::clean_tracker()
 
     // Skip if think() is already in flight — the 5s timer will retry.
     // Taking the slot is one compare-exchange (it blocks think() re-entry
-    // during clean): a run_think() from another thread (the HTTP submit path)
-    // cannot take it between a check and a store.
+    // during clean); no run_think() can take it between a check and a store.
+    // run_think() runs on the io thread (kick_think() posts the HTTP submit
+    // path's think there); the slot protocol holds from any thread.
     if (!ltc::think::acquire_clean_slot(m_think_running)) {
         m_clean_running.store(false);
         return;

@@ -7,11 +7,12 @@
 //     owner's release; any number of lost requests collapse into one;
 //   - the CLEAN slot records nothing when it loses;
 //   - clean_cycle_best_changed compares the tip at entry with the tip at exit;
-//   - LTC run_think() is reached from the io thread AND the HTTP submit
-//     thread, so acquire_think_slot() runs on several threads at once: under
-//     contention the slot is never held twice, and when everything is quiet
-//     the last cycle started after the last request (none lost) and nothing
-//     is left pending.
+//   - acquire_think_slot() is written for any thread. LTC run_think() runs
+//     on the io thread (kick_think() posts the HTTP submit path's think
+//     there); these cases run acquire_think_slot() on several threads at
+//     once: under contention the slot is never held
+//     twice, and when everything is quiet the last cycle started after the
+//     last request (none lost) and nothing is left pending.
 //
 // Folded into the EXISTING allowlisted `share_test` target (the #769 trap).
 // ---------------------------------------------------------------------------

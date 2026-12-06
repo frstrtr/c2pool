@@ -43,10 +43,15 @@
 #include <impl/dash/coin/vendor/bls_verify.hpp>
 #include <impl/dash/coin/islock_store.hpp>
 #include <impl/dash/coin/locked_tx_request.hpp>
+#include <impl/dash/coin/p2p_client.hpp>
+#include <impl/dash/config.hpp>
 
+#include <core/netaddress.hpp>
 #include <core/uint256.hpp>
+#include <btclibs/util/strencodings.h>   // ParseHexBytes (wire-magic bytes)
 #include <core/pack.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -3072,6 +3077,200 @@ TEST(DashIsdlockUnknownQuorum, AVerifiedLockKeepsItsTxEligibleInEitherOrder)
         ASSERT_TRUE(mp.add_tx(W));
         EXPECT_FALSE(selected_contains(mp, dash_txid(W)));
     }
+}
+
+// ═══ Locks held at start: the lock drain ═════════════════════════════════════
+//
+// A node starts with empty lock stores. Dash Core re-serves the ISDLOCK invs
+// of the txs in its pool only in reply to `mempool` (net_processing.cpp:
+// 6635-6673@v24.0.5); the coin-P2P client's lock drain asks for it and pulls
+// the isdlock invs of the reply only. The locks reach the maintainer through
+// the isdlock handler, wired as main_dash wires it: a drained lock arms the
+// outpoint guard and its tx is not asked for.
+
+namespace {
+
+struct DrainNodeRig : LifetimeRig {
+    boost::asio::io_context                                     ioc;
+    dash::interfaces::Node                                      coin_state;
+    dash::Config                                                config{"dash-islock-drain-kat"};
+    dash::coin::p2p::CoinClient<dash::Config>                   client{&ioc, &coin_state, &config,
+                                                                       "ISLOCK-DRAIN-KAT"};
+    std::vector<std::shared_ptr<void>>                          subs;
+    int64_t                                                     now{2'000'000};
+    NetService                                                  peer{"192.0.2.31", 19999};
+    NetService                                                  relay_peer{"192.0.2.32", 19999};
+    std::vector<std::string>                                    commands;   // written to `peer`
+    std::vector<std::pair<uint32_t, uint256>>                   asked;      // getdata entries, `peer`
+    std::vector<std::pair<std::string, uint256>>                tx_asks;    // getdata(MSG_TX), any peer
+    std::map<uint256, std::vector<unsigned char>>               locks;      // inv hash -> isdlock payload
+
+    explicit DrainNodeRig(uint32_t salt) : LifetimeRig(salt)
+    {
+        config.coin()->m_p2p.prefix = ParseHexBytes("cee2caff");   // testnet magic
+        client.set_now_fn([this] { return now; });
+        client.set_tx_pull(true);
+        client.set_isdlock_pull(true);
+        client.set_lock_drain(true);
+        // The isdlock legs and the locked-tx sink, as main_dash wires them.
+        subs.push_back(coin_state.new_islock.subscribe(
+            [this](const dash::interfaces::Node::IslockSeen& e) { m.on_islock(e.txid, e.inputs); }));
+        subs.push_back(coin_state.new_isdlock.subscribe(
+            [this](const dash::interfaces::Node::IsdLockEvent& e) {
+                m.on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer,
+                                 /*ask_for_tx=*/!e.from_drain);
+            }));
+        m.set_on_locked_tx_missing(
+            [this](const uint256& txid, const std::string& from, bool after_clear) {
+                boost::asio::post(ioc, [this, txid, from, after_clear]() {
+                    client.request_locked_tx(txid, from, after_clear);
+                });
+            });
+        client.set_write_tap_for_test([this](const std::string& key, const RawMessage& msg) {
+            if (key == peer.to_string()) commands.push_back(msg.m_command);
+            if (msg.m_command != "getdata") return;
+            PackStream ps = msg.m_data;
+            auto sp = ps.get_span();
+            const auto* p = reinterpret_cast<const unsigned char*>(sp.data());
+            const size_t n = sp.empty() ? 0 : p[0];   // small counts only
+            for (size_t i = 0; i < n && 1 + (i + 1) * 36 <= sp.size(); ++i) {
+                const unsigned char* q = p + 1 + i * 36;
+                uint256 h;
+                std::memcpy(h.data(), q + 4, 32);
+                const uint32_t type = q[0] | (q[1] << 8) | (q[2] << 16) | (uint32_t(q[3]) << 24);
+                if (key == peer.to_string()) asked.emplace_back(type, h);
+                if (type == 1) tx_asks.emplace_back(key, h);
+            }
+        });
+    }
+    void handle(std::unique_ptr<RawMessage> msg, const NetService& from)
+    {
+        client.handle(std::move(msg), from);
+    }
+    void handshake(const NetService& who)
+    {
+        client.attach_peer_for_test(who);
+        const uint64_t services = 1u | (1u << 2);   // NODE_NETWORK | NODE_BLOOM
+        handle(dash::coin::p2p::message_version::make_raw(
+                   70230, services, 1234567890ull, addr_t{services, who}, addr_t{services, who},
+                   0x1122334455667788ull, "/Dash Core:24.0.5/", 2),
+               who);
+        handle(dash::coin::p2p::message_verack::make_raw(), who);
+    }
+    /// The isdlock a peer holds for `txid`; returns its inv hash
+    /// (SerializeHash of the payload).
+    uint256 hold_lock(const uint256& txid, const std::vector<std::pair<uint256, uint32_t>>& in)
+    {
+        std::vector<dash::coin::p2p::GovOutPoint> ops;
+        for (const auto& [h, i] : in) {
+            dash::coin::p2p::GovOutPoint o;
+            o.hash = h;
+            o.index = i;
+            ops.push_back(o);
+        }
+        auto msg = dash::coin::p2p::message_isdlock::make_raw(uint8_t{1}, ops, txid, raw256(0x33),
+                                                              std::vector<uint8_t>(96, 0xab));
+        PackStream ps = msg->m_data;
+        const auto sp = ps.get_span();
+        const uint256 h = ::Hash(sp);
+        const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+        locks[h].assign(b, b + sp.size());
+        return h;
+    }
+    /// `who` answers a getdata(isdlock) for `h` with the lock.
+    void serve_lock(const uint256& h, const NetService& who)
+    {
+        handle(std::make_unique<RawMessage>("isdlock", PackStream(locks.at(h))), who);
+    }
+    /// The drain's peer answers every getdata(isdlock) asked of it so far.
+    void serve_asked_locks()
+    {
+        for (const auto& [type, h] : asked)
+            if (type == 31 && locks.count(h)) serve_lock(h, peer);
+    }
+    /// Run what the locked-tx sink posted, then a pool tick (which sends the
+    /// asks it queued).
+    void settle()
+    {
+        ioc.poll();
+        ioc.restart();
+        client.tick_for_test();
+    }
+};
+
+} // namespace
+
+// The drain's reply carries an ISDLOCK inv for every locked tx in the peer's
+// pool: an unconfirmed one, and one whose block left the active chain (its tx
+// is in the peers' pools again). Their isdlocks are asked for and adopted; no
+// tx is asked for, and none is pulled from the reply. Another spend of a
+// locked outpoint, offered after the lock arrived, stays out of the template.
+// A lock relayed live (not drained) still asks for its tx.
+//
+// The drain cannot carry a lock whose tx is in a block that has no ChainLock
+// yet and is still on the chain: Dash Core's reply lists its pool txs only
+// (net_processing.cpp:6636-6665@v24.0.5). Such a lock outlives a restart only
+// through the saved lock stores.
+TEST(DashIslockRestart, DrainedIsdlocksArmTheOutpointGuard)
+{
+    DrainNodeRig r(95);
+    Mempool& mp = r.st.mempool();
+    const std::pair<uint256, uint32_t> O1{r.cbid, 0u}, O2{r.cbid, 1u}, O3{r.cbid, 2u};
+    const auto A1 = make_spend(r.cbid, 0, 90'000, /*salt=*/951);
+    const auto A2 = make_spend(r.cbid, 1, 80'000, /*salt=*/952);
+    const auto A3 = make_spend(r.cbid, 2, 70'000, /*salt=*/957);
+    const uint256 a1 = dash_txid(A1), a2 = dash_txid(A2), a3 = dash_txid(A3);
+    const auto X = r.block(2, {A2}, /*salt=*/953);
+    r.connect(X, 2);
+    r.active[2] = raw256(0xE2);   // X leaves the active chain
+    r.m.on_sml_reorg();
+
+    r.handshake(r.peer);
+    r.handshake(r.relay_peer);
+    r.now += decltype(r.client)::LOCK_DRAIN_SETTLE_SEC;
+    r.client.tick_for_test();
+    ASSERT_EQ(std::count(r.commands.begin(), r.commands.end(), std::string("mempool")), 1);
+
+    const uint256 l1 = r.hold_lock(a1, {O1});
+    const uint256 l2 = r.hold_lock(a2, {O2});
+    std::vector<dash::coin::p2p::inventory_type> reply{
+        {dash::coin::p2p::inventory_type::tx, a1}, {dash::coin::p2p::inventory_type::isdlock, l1},
+        {dash::coin::p2p::inventory_type::tx, a2}, {dash::coin::p2p::inventory_type::isdlock, l2}};
+    r.handle(dash::coin::p2p::message_inv::make_raw(reply), r.peer);
+    r.serve_asked_locks();
+    r.settle();
+
+    for (const auto& [type, h] : r.asked) EXPECT_EQ(type, 31u) << "only isdlocks are asked for";
+    EXPECT_EQ(r.asked.size(), 2u);
+    EXPECT_EQ(r.client.tx_pull_sent_count(), 0u) << "no tx of the reply is pulled";
+    EXPECT_TRUE(r.tx_asks.empty()) << "a drained lock does not ask for its tx";
+    EXPECT_EQ(r.client.locked_tx_getdata_count(), 0u);
+    EXPECT_TRUE(mp.verified_islock_held(a1));
+    EXPECT_TRUE(mp.verified_islock_held(a2));
+    EXPECT_TRUE(mp.locked_tx_missing(a1)) << "held without its tx, and not asked for";
+
+    // Other spends of the locked outpoints, offered after the locks arrived.
+    const auto B1 = make_spend(r.cbid, 0, 70'000, /*salt=*/954);
+    const auto B2 = make_spend(r.cbid, 1, 60'000, /*salt=*/955);
+    ASSERT_TRUE(mp.add_tx(B1));
+    ASSERT_TRUE(mp.add_tx(B2));
+    for (const auto& b : {dash_txid(B1), dash_txid(B2)}) {
+        EXPECT_TRUE(mp.contains(b));
+        EXPECT_FALSE(selected_contains(mp, b))
+            << "a spend of an outpoint locked to another txid entered a template";
+    }
+
+    // A lock relayed live by another peer asks for its tx, as before.
+    const uint256 l3 = r.hold_lock(a3, {O3});
+    r.handle(dash::coin::p2p::message_inv::make_raw(std::vector<dash::coin::p2p::inventory_type>{
+                 {dash::coin::p2p::inventory_type::isdlock, l3}}),
+             r.relay_peer);
+    r.serve_lock(l3, r.relay_peer);
+    r.settle();
+    EXPECT_TRUE(mp.verified_islock_held(a3));
+    ASSERT_EQ(r.tx_asks.size(), 1u);
+    EXPECT_EQ(r.tx_asks[0].second, a3);
+    EXPECT_EQ(r.tx_asks[0].first, r.relay_peer.to_string()) << "the delivering peer first";
 }
 
 // ═══ 4. FAIL-CLOSED — real BLS (gated on the dashbls backend) ════════════════

@@ -1318,9 +1318,10 @@ int run_embedded(bool coin_p2p_discover,
                 // More follow only if this batch extended the chain to its
                 // last header (a full batch that added nothing does not hold
                 // work again: the work gate reads this flag).
-                if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash)))
+                if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash))) {
                     *hdr_caught_up = false;
-                coin_node.send_getheaders(70016, {last_hash}, uint256::ZERO);
+                    coin_node.send_getheaders(70016, {last_hash}, uint256::ZERO);
+                }
             } else {
                 *hdr_caught_up = true;
             }

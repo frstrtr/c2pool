@@ -940,8 +940,8 @@ int main(int argc, char* argv[])
                 auto nmc_sync = std::make_shared<NmcHeaderSync>(bcaster_ptr);
 
                 // The AuxPoW-carrying join point: parse the raw 'headers'
-                // payload to (header, optional<AuxPow>) and admit via
-                // add_auxpow_header (proof-verified) / add_header (own-PoW).
+                // payload to (header, optional<AuxPow>) and admit the message
+                // (AuxPoW headers proof-verified, plain ones on their own PoW).
                 // Serialized on a 1-thread pool (mirror DOGE/LTC-side NMC).
                 // The batch's ask is answered once the batch is taken, back on
                 // the io_context, so the tick asks no second peer meanwhile.
@@ -958,12 +958,7 @@ int main(int argc, char* argv[])
                                     auto parsed = nmc::coin::parse_nmc_headers_message(
                                         payload->data(), payload->size());
                                     total = parsed.size();
-                                    for (auto& wh : parsed) {
-                                        bool ok = wh.auxpow
-                                            ? nc->add_auxpow_header(wh.header, *wh.auxpow)
-                                            : nc->add_header(wh.header);
-                                        if (ok) ++acc;
-                                    }
+                                    acc = nc->add_headers(parsed);
                                 } catch (const std::exception& e) {
                                     LOG_WARNING << "[EMB-NMC] headers from " << peer << ": " << e.what();
                                 }
@@ -1261,9 +1256,12 @@ int main(int argc, char* argv[])
             // batch); otherwise we're caught up and bitcoind will push new
             // tips via inv/sendheaders.
             if (headers.size() >= 2000) {
-                *hdr_caught_up = false;
-                coin_node.send_getheaders(
-                    BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                // Only from a batch the chain took to its last header.
+                if (header_chain.has_header(last_hash)) {
+                    *hdr_caught_up = false;
+                    coin_node.send_getheaders(
+                        BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                }
             } else {
                 *hdr_caught_up = true;
                 LOG_INFO << "[BTC] Header sync caught up (last batch=" << headers.size()

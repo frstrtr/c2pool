@@ -771,3 +771,191 @@ TEST(BtcHeaderChainChecks, TimeTooOldMissingWindowAncestorRefuses)
     }
     std::filesystem::remove_all(dir);
 }
+
+// ---------------------------------------------------------------------------
+// The work a chain of headers needs to be stored (core/coin/header_work_floor.hpp):
+// the tip's total work less 144 of its blocks.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint32_t kWorkT0 = 1700000000;
+
+// `n` headers on `b`'s last one, `spacing` seconds apart.
+std::vector<BlockHeaderType> extend_by(Branch& b, size_t n, uint32_t salt = 0, uint32_t spacing = 600)
+{
+    std::vector<BlockHeaderType> out;
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(b.extend(b.entries.back().header.m_timestamp + spacing, salt));
+    return out;
+}
+
+// The first `n` entries of `b`.
+Branch first_of(const Branch& b, size_t n)
+{
+    return Branch{{b.entries.begin(), b.entries.begin() + static_cast<std::ptrdiff_t>(n)}, b.params};
+}
+
+// `n` linked headers with the pow limit's nBits from `prev`.
+std::vector<BlockHeaderType> easy_headers(uint256 prev, size_t n, uint32_t salt)
+{
+    std::vector<BlockHeaderType> out;
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(make_header(prev, kWorkT0 + 600 * static_cast<uint32_t>(i), kEasyBits, true, salt));
+        prev = btc::coin::block_hash(out.back());
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(BtcHeaderChainWork, AChainWithTooLittleWorkIsNotStored)
+{
+    const auto p = easy_params(2016);
+    const auto low = easy_headers(root_hash(), 100, 9);
+    {
+        // While the chain has little work itself, the headers are stored.
+        HeaderChain fresh(p);
+        ASSERT_TRUE(fresh.init());
+        EXPECT_EQ(fresh.add_headers(low), 100);
+        EXPECT_EQ(fresh.height(), 100u);
+    }
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kWorkT0, kStartBits);
+    ASSERT_EQ(chain.add_headers(extend_by(b, 299)), 299);
+    ASSERT_EQ(chain.height(), 300u);
+    const auto tip = chain.tip()->block_hash;
+
+    EXPECT_EQ(chain.add_headers(low), 0) << "a message of them";
+    for (const auto& h : low)
+        EXPECT_FALSE(chain.has_header(btc::coin::block_hash(h)));
+    EXPECT_FALSE(chain.add_header(low[0])) << "a single one";
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(low[0])));
+    EXPECT_EQ(chain.tip()->block_hash, tip);
+
+    // Headers the chain holds are no reason to refuse the ones after them.
+    std::vector<BlockHeaderType> next;
+    for (size_t i = 0; i < 10; ++i)
+        next.push_back(b.entries[i].header);
+    EXPECT_EQ(chain.add_headers(next), 0);
+    next.clear();
+    for (size_t i = 290; i < 300; ++i)
+        next.push_back(b.entries[i].header);
+    for (const auto& h : extend_by(b, 5))
+        next.push_back(h);
+    EXPECT_EQ(chain.add_headers(next), 5);
+    EXPECT_EQ(chain.height(), 305u);
+}
+
+TEST(BtcHeaderChainWork, AChainSwitchOf144BlocksIsTakenHeaderByHeader)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kWorkT0, kStartBits);
+    ASSERT_EQ(chain.add_headers(extend_by(b, 299)), 299);
+
+    Branch side = first_of(b, 300 - 144);
+    for (const auto& h : extend_by(side, 145, 5))
+        ASSERT_TRUE(chain.add_header(h));
+    EXPECT_EQ(chain.height(), 301u);
+    EXPECT_EQ(chain.tip()->block_hash, side.entries.back().block_hash);
+}
+
+TEST(BtcHeaderChainWork, ADeeperChainSwitchIsTakenInOneMessage)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kWorkT0, kStartBits);
+    ASSERT_EQ(chain.add_headers(extend_by(b, 299)), 299);
+
+    Branch side = first_of(b, 100);
+    const auto headers = extend_by(side, 201, 5);
+    EXPECT_FALSE(chain.add_header(headers[0])) << "one header, 199 blocks of work below the tip";
+    EXPECT_EQ(chain.height(), 300u);
+    EXPECT_EQ(chain.add_headers(headers), 201) << "the whole chain has more work than the tip";
+    EXPECT_EQ(chain.height(), 301u);
+    EXPECT_EQ(chain.tip()->block_hash, side.entries.back().block_hash);
+}
+
+TEST(BtcHeaderChainWork, AForkJustBelowARetarget)
+{
+    // Retargets at heights 160, 320 and 480, the tip at 490. A fork whose last
+    // block before a retarget is late has a quarter of the difficulty after it.
+    constexpr uint32_t kBits = 0x1f3fffffu;
+    auto p = easy_params(160);
+    p.target_spacing = 1;
+    p.target_timespan = 160;
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kWorkT0, kBits);
+    ASSERT_EQ(chain.add_headers(extend_by(b, 489, 0, 1)), 489);
+    ASSERT_EQ(chain.height(), 490u);
+
+    auto fork_below = [&](uint32_t retarget, uint32_t salt) {
+        Branch f = first_of(b, retarget - 2);
+        f.extend(f.entries.back().header.m_timestamp + 100000, salt);
+        return f;
+    };
+    // 171 blocks below the tip: ten easier headers are far below its work.
+    {
+        Branch f = fork_below(320, 3);
+        std::vector<BlockHeaderType> headers{f.entries.back().header};
+        for (const auto& h : extend_by(f, 10, 3, 1))
+            headers.push_back(h);
+        ASSERT_LT(btc::coin::get_block_proof(headers.back().m_bits), btc::coin::get_block_proof(kBits));
+        EXPECT_EQ(chain.add_headers(headers), 0);
+    }
+    // 11 blocks below it: within the 144, taken at the nBits the rule gives.
+    {
+        Branch f = fork_below(480, 4);
+        ASSERT_TRUE(chain.add_header(f.entries.back().header));
+        const uint32_t t = f.entries.back().header.m_timestamp + 1;
+        const auto last = f.entries.back().block_hash;
+        uint256 quarter;
+        quarter.SetCompact(f.entries.back().header.m_bits);
+        quarter <<= 2;
+        ASSERT_EQ(f.next_bits(t), quarter.GetCompact());
+        EXPECT_FALSE(chain.add_header(make_header(last, t, kEasyBits, true, 4)));
+        EXPECT_TRUE(chain.add_header(f.extend(t, 4)));
+    }
+    EXPECT_EQ(chain.tip()->block_hash, b.entries.back().block_hash);
+}
+
+TEST(BtcHeaderChainWork, TheMinimumChainWorkCountsFromGenesis)
+{
+    // The mainnet value is pinned (Bitcoin Core kernel/chainparams.cpp:141).
+    EXPECT_EQ(BTCChainParams::mainnet().minimum_chain_work.GetHex(),
+              "000000000000000000000000000000000000000145ec036acc5ba740052af1a0");
+
+    const auto low = easy_headers(root_hash(), 3, 9);
+    for (const uint32_t root_height : {0u, 1000u}) {
+        auto p = easy_params(2016, root_height);
+        // 250 blocks' work.
+        for (int i = 0; i < 250; ++i)
+            p.minimum_chain_work = p.minimum_chain_work + btc::coin::get_block_proof(kStartBits);
+        HeaderChain chain(p);
+        ASSERT_TRUE(chain.init());
+        Branch b = start_branch(chain, p, kWorkT0, kStartBits);
+        ASSERT_EQ(chain.add_headers(extend_by(b, 199)), 199);
+        // 200 blocks: below the minimum, a chain from genesis has no floor yet;
+        // a chain from a later checkpoint has the tip's, less 144 blocks.
+        EXPECT_EQ(chain.add_headers({low[0]}), root_height == 0 ? 1 : 0) << "root " << root_height;
+        ASSERT_EQ(chain.add_headers(extend_by(b, 60)), 60);
+        // 260 blocks: over the minimum.
+        EXPECT_EQ(chain.add_headers(easy_headers(root_hash(), 1, 10)), 0) << "root " << root_height;
+    }
+}
+
+TEST(BtcHeaderChainWork, AMinimumDifficultyNetworkHasNoFloor)
+{
+    auto p = easy_params(2016);
+    p.allow_min_difficulty = true;
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    Branch b = start_branch(chain, p, kWorkT0, kStartBits);
+    ASSERT_EQ(chain.add_headers(extend_by(b, 299)), 299);
+    EXPECT_EQ(chain.add_headers(easy_headers(root_hash(), 1, 9)), 1);
+    EXPECT_EQ(chain.height(), 300u);
+}
