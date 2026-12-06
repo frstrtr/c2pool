@@ -20,6 +20,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -58,6 +59,27 @@ struct PinPeek : bch::NodeImpl
                 return true;
         return false;
     }
+};
+
+// A node whose outbound dials are only recorded and marked pending.
+struct DialNode : bch::Node
+{
+    DialNode(boost::asio::io_context* ctx, bch::Config* cfg)
+        : bch::NodeImpl(ctx, cfg), bch::Node(ctx, cfg) {}
+
+    std::vector<NetService> dials;
+
+protected:
+    void begin_outbound_dial(const NetService& a) override
+    {
+        dials.push_back(a);
+        m_pending_outbound.insert(a);
+    }
+};
+
+struct DialLink : Link
+{
+    using Node = DialNode;
 };
 
 std::string slurp(const char* path)
@@ -258,6 +280,58 @@ int run_one_link_per_peer_checks()
         } catch (const std::exception& e) {
             fail(std::string("threw: ") + e.what());
         }
+    }
+    // A pin whose address is recorded against a node with a live link is not
+    // dialed while the record stands, but once per PIN_MAX_DELAY_S (the record
+    // can name the wrong node). It is dialed at once when the link ends: the
+    // early-end backoff does not apply to a pin.
+    try {
+        using namespace pool::link::kat;
+        auto expect = [&](bool ok, const char* what) {
+            if (!ok) {
+                std::cerr << "  FAIL: bch: held pin: " << what << "\n";
+                ++failures;
+            }
+        };
+        Rig<DialLink> rig;
+        auto& node = rig.node();
+        auto [in, in_ok] = rig.link(kHigh, kRule, /*outbound=*/false);
+        const NetService pin{in->addr().address(), kAdvertisedPort};
+        node.add_pinned_peer(pin);
+        node.addrme(in, kAdvertisedPort);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto at = [&](int s) { return t0 + std::chrono::seconds(s); };
+        expect(in_ok && node.maintain_pinned_peers(at(0)) == 0, "dialed while its node has a link");
+        expect(node.maintain_pinned_peers(at(3599)) == 0, "dialed within the hour");
+        expect(node.maintain_pinned_peers(at(3601)) == 1 && node.dials == std::vector<NetService>{pin},
+               "not dialed once the hour is over");
+        node.connect_failed(pin);
+        expect(node.maintain_pinned_peers(at(3700)) == 0, "the hour does not start again after a dial");
+        expect(node.maintain_pinned_peers(at(7301)) == 1, "not dialed after the second hour");
+        node.connect_failed(pin);
+        node.close_connection(in->addr());
+        expect(node.maintain_pinned_peers(at(7400)) == 1, "not dialed when the link ends");
+    } catch (const std::exception& e) {
+        std::cerr << "  FAIL: bch: held pin KAT threw: " << e.what() << "\n";
+        ++failures;
+    }
+    // A pin of a p2pool node whose link ended unanswered waits out the hold.
+    try {
+        using namespace pool::link::kat;
+        Rig<DialLink> rig;
+        auto& node = rig.node();
+        auto [in, in_ok] = rig.link(kHigh, kPython, /*outbound=*/false);
+        const NetService pin{in->addr().address(), kAdvertisedPort};
+        node.add_pinned_peer(pin);
+        node.addrme(in, kAdvertisedPort);
+        node.error(std::string(pool::link::TIMED_OUT_TEXT), in->addr());
+        if (!in_ok || node.link_of(kHigh) || node.maintain_pinned_peers(std::chrono::steady_clock::now()) != 0) {
+            std::cerr << "  FAIL: bch: held pin: dialed while p2pool still holds the old link\n";
+            ++failures;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "  FAIL: bch: p2pool-held pin KAT threw: " << e.what() << "\n";
+        ++failures;
     }
     report(pool::link::kat::check_dial_loop_source("bch", slurp(BCH_NODE_SRC)));
     if (pool::parse_net_error(boost::asio::error::timed_out) != pool::link::TIMED_OUT_TEXT) {
