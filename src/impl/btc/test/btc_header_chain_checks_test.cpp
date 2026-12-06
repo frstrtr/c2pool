@@ -18,6 +18,7 @@
 #include <core/pack.hpp>
 
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -380,6 +381,103 @@ TEST(BtcHeaderChainChecks, MinimumDifficultyWalkOnTheSideBranch)
         << "the main branch's last non-minimum nBits";
     EXPECT_TRUE(chain.add_header(make_header(side_b.entries.back().block_hash, t6, kSideBits, true, 7)))
         << "the side branch's own";
+}
+
+// ── The tip age ────────────────────────────────────────────────────────────
+// Synced while the tip is at most 24 h older than the clock and at most 2 h
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
+TEST(BtcHeaderChainChecks, TipAgeSyncedRule)
+{
+    const int64_t now = 1700000000;
+    EXPECT_EQ(HeaderChain::MAX_FUTURE_BLOCK_TIME, 7200);
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 15)) << "15 s ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60)) << "2 h ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now + 7200)) << "7200 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 7201)) << "7201 s ahead";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now + 3 * 24 * 60 * 60)) << "3 days ahead";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now)) << "0 s";
+    EXPECT_TRUE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60)) << "24 h old";
+    EXPECT_FALSE(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1)) << "24 h + 1 s old";
+}
+
+TEST(BtcHeaderChainChecks, TipAheadOfTheClockIsSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, now - 25 * 60 * 60);
+    EXPECT_FALSE(chain.is_synced()) << "a tip 25 h old";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 15)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 15 s ahead of the clock";
+    ASSERT_TRUE(chain.add_header(b.extend(now + 7185)));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 7185 s ahead of the clock";
+}
+
+TEST(BtcHeaderChainChecks, TipBeyondTheFutureBoundIsNotSynced)
+{
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = 1700000000;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(clock - 60));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 60 s old";
+    ASSERT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(clock + 3600))));
+    EXPECT_TRUE(chain.is_synced()) << "a tip 1 h ahead of the clock";
+    clock -= 2 * 3600;
+    EXPECT_FALSE(chain.is_synced()) << "the same tip, 3 h ahead of the clock";
+}
+
+// ── time-too-new ───────────────────────────────────────────────────────────
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+TEST(BtcHeaderChainChecks, TimeTooNewRule)
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        ASSERT_TRUE(chain.init());
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        EXPECT_TRUE(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200)))) << "7200 s ahead";
+    }
+    HeaderChain chain(p);
+    ASSERT_TRUE(chain.init());
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    EXPECT_FALSE(chain.add_header(far)) << "7201 s ahead";
+    EXPECT_EQ(chain.height(), height);
+    EXPECT_EQ(chain.tip()->block_hash, tip);
+    EXPECT_FALSE(chain.has_header(btc::coin::block_hash(far))) << "nothing recorded";
+    clock += 1;
+    EXPECT_TRUE(chain.add_header(far)) << "the same header once the clock is 1 s later";
+    EXPECT_EQ(chain.height(), height + 1);
+
+    // The refusal is temporary on the batch path (the headers message path)
+    // too: refused twice on the same clock with nothing recorded, then the
+    // same header (same hash) is admitted as the tip once the clock moves on.
+    HeaderChain batch(p);
+    ASSERT_TRUE(batch.init());
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = btc::coin::block_hash(later);
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused on the batch path";
+    EXPECT_EQ(batch.add_headers({later}), 0) << "refused again on the same clock";
+    EXPECT_FALSE(batch.has_header(later_hash)) << "nothing recorded";
+    bclock += 1;
+    EXPECT_EQ(batch.add_headers({later}), 1) << "the same header once the clock is 1 s later";
+    ASSERT_TRUE(batch.tip().has_value());
+    EXPECT_EQ(batch.tip()->block_hash, later_hash) << "... as the tip";
 }
 
 TEST(BtcHeaderChainChecks, GenesisRootsCarryTheirHeaders)

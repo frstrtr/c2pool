@@ -28,6 +28,15 @@ on:
       - '.github/workflows/proto-harness.yml'
   workflow_call:      # required-but-skip-tolerant job in ci-required.yml
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: proto-harness-${{ github.ref }}-${{ github.workflow == 'proto-harness' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 permissions:
   contents: read
 

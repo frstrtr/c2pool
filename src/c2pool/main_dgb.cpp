@@ -1826,6 +1826,40 @@ int run_node(const core::CoinParams& params, bool testnet,
         }
     }
 
+    // Operator decision (2026-11-27): DGB is HELD at V35 until a flag day
+    // (dgb::DgbVersionPolicy): without --v36-ratchet the node mints V35 and
+    // votes 35, and no ratchet state is read or written. With it, the
+    // AutoRatchet (the producer below). The policy keeps its own mutex (stratum sessions
+    // build coinbases concurrently under the SHARED tracker lock).
+    const std::string ratchet_path =
+        (core::filesystem::config_path() / net_subdir / "v36_ratchet.json").string();
+    auto dgb_versions = std::make_shared<dgb::DgbVersionPolicy>(v36_ratchet, ratchet_path);
+    if (auto* r = dgb_versions->ratchet()) {
+        LOG_INFO << "[AutoRatchet] Initialized (--v36-ratchet): state="
+                 << dgb::ratchet_state_str(r->state())
+                 << " base=V" << dgb::DGB_BASE_VERSION
+                 << " target=V" << dgb::DGB_TARGET_VERSION
+                 << " file=" << ratchet_path;
+    } else {
+        LOG_INFO << "[AutoRatchet] OFF: DGB shares are V35, voting 35 (the V36 ratchet needs --v36-ratchet)";
+        if (dgb_versions->stale_state_file_ignored())
+            LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
+                        << " exists and is IGNORED while --v36-ratchet is off";
+    }
+#ifdef AUX_DOGE
+    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
+    // node's own DOGE payouts count them at their DGB payout key (operator
+    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
+    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
+    // only while the node mints V35 (the version policy). Node-local: the V36
+    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
+    // Set before the DOGE payout provider is wired below: no payout is
+    // read before the rule is in place.
+    if (mm_manager)
+        p2p_node.tracker().set_pre_v36_parent_key_payouts(
+            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
+#endif // AUX_DOGE
+
 #ifdef AUX_DOGE
     // Arm the #1413 DGBWorkSource merged-mining seams: once bound, every built
     // coinbase splices the cached 44-byte DOGE AuxPoW commitment and every
@@ -1976,37 +2010,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // persists per-coin under <net_subdir>/v36_ratchet.json so a crossed node
     // never regresses on restart.
     //
-    // Operator decision (2026-11-27): DGB is HELD at V35 until a flag day
-    // (dgb::DgbVersionPolicy): without --v36-ratchet the node mints V35 and
-    // votes 35, and no ratchet state is read or written. With it, the
-    // AutoRatchet as above. The policy keeps its own mutex (stratum sessions
-    // build coinbases concurrently under the SHARED tracker lock).
-    const std::string ratchet_path =
-        (core::filesystem::config_path() / net_subdir / "v36_ratchet.json").string();
-    auto dgb_versions = std::make_shared<dgb::DgbVersionPolicy>(v36_ratchet, ratchet_path);
-    if (auto* r = dgb_versions->ratchet()) {
-        LOG_INFO << "[AutoRatchet] Initialized (--v36-ratchet): state="
-                 << dgb::ratchet_state_str(r->state())
-                 << " base=V" << dgb::DGB_BASE_VERSION
-                 << " target=V" << dgb::DGB_TARGET_VERSION
-                 << " file=" << ratchet_path;
-    } else {
-        LOG_INFO << "[AutoRatchet] OFF: DGB shares are V35, voting 35 (the V36 ratchet needs --v36-ratchet)";
-        if (dgb_versions->stale_state_file_ignored())
-            LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
-                        << " exists and is IGNORED while --v36-ratchet is off";
-    }
-#ifdef AUX_DOGE
-    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
-    // node's own DOGE payouts count them at their DGB payout key (operator
-    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
-    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
-    // only while the node mints V35 (the version policy). Node-local: the V36
-    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
-    if (mm_manager)
-        p2p_node.tracker().set_pre_v36_parent_key_payouts(
-            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
-#endif // AUX_DOGE
+    // The version policy (dgb_versions) is made above, before the DOGE
+    // wiring: the V35 DOGE payout rule reads it.
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
@@ -2037,6 +2042,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.block_bits        = block.bits;
                 req.block_value       = block.value;
                 req.local_hash_rate   = block.local_hash_rate;
+                req.share_difficulty  = block.share_difficulty;   // the login's "/N"
                 req.now               = static_cast<uint32_t>(std::time(nullptr));
                 // --give-author's, or a split job's own (decide_job_payout):
                 // the ref_hash commits to it.

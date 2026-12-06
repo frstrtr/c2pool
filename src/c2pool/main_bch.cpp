@@ -773,19 +773,10 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
     // share/PPLNS/coinbase untouched; the node JOINS the existing chain via the
     // standard handshake, it cannot fork it.
     bch::seed_sharechain_bootstrap(*config.pool(), sharechain_addnodes, regtest);
-    if (!sharechain_addnodes.empty()) {
-        // Explicit pin: reset any stale public addr book so saved public peers
-        // (scored by first_seen/last_seen) can't outrank the pinned target.
-        // Mirrors main_btc.cpp's ExplicitPeers addrs.json reset. Best-effort;
-        // the addr store lives under <data-dir>/bch/addrs.json -- AddrStore
-        // (addr_store.hpp:59) builds config_path()/<coin_name>/addrs.json with
-        // NO <net> subdir, so a net_label segment pointed the reset at a path
-        // that never exists and the stale public book was never cleared.
-        std::filesystem::path addrs_path = core::filesystem::config_path()
-            / "bch" / "addrs.json";
-        std::error_code rm_ec;
-        std::filesystem::remove(addrs_path, rm_ec);  // best-effort
-    }
+    // The addr book (<data-dir>/bch/addrs.json) is kept with --sharechain-addnode
+    // too: pins are dialed first, on their own timer, ahead of the outbound
+    // target (standup_pool_run add_pinned_peer), so saved addresses never
+    // displace them, and a pin that refuses leaves the gossiped peers to dial.
     {
         const char* mode_name = !sharechain_addnodes.empty()
             ? "explicit --sharechain-addnode"
