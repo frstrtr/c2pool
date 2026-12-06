@@ -271,6 +271,16 @@ public:
     /// (policy_vsize).
     static constexpr uint32_t DEFAULT_BYTES_PER_SIGOP = 20;
 
+    /// Dash Core DUST_RELAY_TX_FEE (policy/policy.h:47,
+    /// kernel/mempool_options.h:55@v24.0.5): the default -dustrelayfee, in
+    /// duffs per 1000 bytes. It defines the dust threshold of an output
+    /// (dust_threshold): 546 duffs for P2PKH, 540 for P2SH.
+    static constexpr int64_t DUST_RELAY_TX_FEE = 3000;
+
+    /// Dash Core MAX_SCRIPT_SIZE (script/script.h:33@v24.0.5): a longer
+    /// scriptPubKey is unspendable (script/script.h:534-537).
+    static constexpr size_t MAX_SCRIPT_SIZE = 10000;
+
     /// dashd BlockAssembler MAX_CONSECUTIVE_FAILURES (src/node/miner.cpp:490):
     /// once this many packages in a row fail the byte/sigop caps AND the block
     /// is within 1000 bytes of full, addPackageTxs gives up scanning.
@@ -570,6 +580,46 @@ public:
     static int64_t min_relay_fee_for_vsize(int64_t duff_per_k, uint64_t vsize)
     {
         return block_min_fee_for_size(duff_per_k, vsize);
+    }
+
+    /// Dash Core -dustrelayfee (node/mempool_args.cpp:75-80@v24.0.5), in duffs
+    /// per 1000 bytes. Admission refuses a tx with an output below its dust
+    /// threshold at this rate (dust_output_locked). 0 (default, unit tests)
+    /// makes every threshold 0, as -dustrelayfee=0 does in Core; c2pool-dash
+    /// arms DUST_RELAY_TX_FEE at startup.
+    void set_dust_relay_fee(int64_t duff_per_k)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dust_relay_fee = duff_per_k;
+    }
+    int64_t dust_relay_fee() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_dust_relay_fee;
+    }
+    /// Txs refused at admission for a dust output.
+    uint64_t dust_refusals() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_dust_refusals;
+    }
+
+    /// Dash Core's dust threshold of an output (policy/policy.cpp:29-45
+    /// @v24.0.5): 0 for an unspendable scriptPubKey (OP_RETURN first, or longer
+    /// than MAX_SCRIPT_SIZE, script/script.h:534-537); otherwise the fee at
+    /// `duff_per_k` (rounded up, policy/feerate.cpp:23-37) for the serialized
+    /// output (8-byte value, compact-size length, script) plus the 148 bytes
+    /// of the input that would spend it. An output whose value is below it is
+    /// dust (policy/policy.cpp:47-50).
+    static int64_t dust_threshold(const std::vector<unsigned char>& script_pubkey,
+                                  int64_t duff_per_k)
+    {
+        if ((!script_pubkey.empty() && script_pubkey[0] == 0x6a /* OP_RETURN */)
+            || script_pubkey.size() > MAX_SCRIPT_SIZE)
+            return 0;
+        const uint64_t n = script_pubkey.size();
+        const uint64_t len_bytes = n < 253 ? 1 : n <= 0xffff ? 3 : n <= 0xffffffffull ? 5 : 9;
+        return block_min_fee_for_size(duff_per_k, 8 + len_bytes + n + 148);
     }
 
     /// Arm/disarm the IS/CL mining-safety hold. The caller (main_dash, off the
@@ -985,6 +1035,8 @@ public:
         BadAssetLock,        // a type-8 asset lock that fails CheckAssetLockTx
                              // (asset_lock_fold.hpp, Dash Core's reject reason).
                              // The selector would drop it anyway; refuse by name.
+        Dust,                // an output below its dust threshold at -dustrelayfee
+                             // (dust_output_locked; Dash Core reason "dust").
     };
     static const char* inject_gate_name(InjectGate g) {
         switch (g) {
@@ -1001,6 +1053,7 @@ public:
             case InjectGate::ScriptInvalid:      return "inject-script-invalid";
             case InjectGate::SpentShapedOutput:  return "inject-spent-shaped-output";
             case InjectGate::BadAssetLock:       return "inject-bad-assetlocktx";
+            case InjectGate::Dust:               return "inject-dust";
         }
         return "inject-unknown";
     }
@@ -1287,8 +1340,8 @@ public:
         if (const auto g = inject_shape_gate_locked(tx)) { r.gate = *g; return r; }
         // (3) dedup
         if (m_pool.count(r.txid)) { r.gate = InjectGate::AlreadyKnown; return r; }
-        // (5) add_tx_locked: its contextual and spent-shaped refusals are in
-        //     the shape gate above; what is left is the #125 check.
+        // (5) add_tx_locked: its contextual, spent-shaped and dust refusals
+        //     are in the shape gate above; what is left is the #125 check.
         if (own_output_already_a_coin_locked(tx, r.txid, utxo)) {
             r.gate = InjectGate::AlreadyConfirmed;
             return r;
@@ -1595,6 +1648,43 @@ private:
         return std::nullopt;
     }
 
+    /// The first output of `tx` below its dust threshold at -dustrelayfee, as
+    /// Dash Core's standardness check finds it at admission
+    /// (policy/policy.cpp:113-143, called at validation.cpp:877-879@v24.0.5).
+    /// Every output is checked, whatever the tx type and whether or not an
+    /// InstantSend lock is held: Core has no exemption by type or lock. The
+    /// one output skipped is the shared-collateral template at the declared
+    /// collateral index of a shared ProRegTx with internal collateral
+    /// (policy/policy.cpp:118-129); consensus requires that output to hold
+    /// the collateral amount (evo/specialtxman.cpp:1272-1276). An OP_RETURN
+    /// output has threshold 0, so it is never dust. Core applies the check
+    /// before it reads any input, so an unpriced tx is checked too, and to
+    /// the txs it puts back from disconnected blocks (validation.cpp:450-452
+    /// does not skip it). The other standardness rules of that loop are not
+    /// ported here; a tx this refuses, Core refuses.
+    std::optional<uint32_t> dust_output_locked(const MutableTransaction& tx) const
+    {
+        if (m_dust_relay_fee == 0) return std::nullopt;
+        std::optional<vendor::CProRegTx> shared_reg;
+        bool shared_reg_read = false;
+        for (uint32_t i = 0; i < tx.vout.size(); ++i) {
+            const auto& out = tx.vout[i];
+            if (tx_is_special_version(tx.version) && tx.type == vendor::CProRegTx::SPECIALTX_TYPE
+                && is_shared_collateral_script(out.scriptPubKey.m_data)) {
+                if (!shared_reg_read) {
+                    shared_reg_read = true;
+                    vendor::CProRegTx p;
+                    if (vendor::decode_special_payload(tx.extra_payload, p)) shared_reg = std::move(p);
+                }
+                if (shared_reg && shared_reg->IsShared() && shared_reg->collateralOutpoint.hash.IsNull()
+                    && shared_reg->collateralOutpoint.index == i)
+                    continue;
+            }
+            if (out.value < dust_threshold(out.scriptPubKey.m_data, m_dust_relay_fee)) return i;
+        }
+        return std::nullopt;
+    }
+
     bool add_tx_locked(const MutableTransaction& tx,
                        ::core::coin::UTXOViewCache* utxo,
                        bool is_dstx,
@@ -1632,6 +1722,17 @@ private:
                          << " (an output with value 0 and an empty script)";
                 return false;
             }
+        }
+        // Dash Core's dust rule, in its place: the standardness check
+        // (validation.cpp:877-879@v24.0.5) runs just before tx-size-small
+        // (:885-886) and before any input is read (dust_output_locked).
+        if (const auto i = dust_output_locked(tx)) {
+            ++m_dust_refusals;
+            LOG_INFO << "[MEMPOOL] reject dust txid=" << dash_txid(tx).GetHex().substr(0, 16)
+                     << " output " << *i << " value=" << tx.vout[*i].value << " < "
+                     << dust_threshold(tx.vout[*i].scriptPubKey.m_data, m_dust_relay_fee)
+                     << " at " << m_dust_relay_fee << " duff/kB";
+            return false;
         }
         if (m_min_standard_tx_size != 0
             && ::pack(tx).get_span().size() < m_min_standard_tx_size) {
@@ -4164,6 +4265,8 @@ private:
     uint32_t                                           m_min_standard_tx_size{0};   // 0 = off; c2pool-dash: 65
     int64_t                                            m_min_relay_tx_fee{0};       // 0 = off; c2pool-dash: 1000
     uint64_t                                           m_min_relay_fee_refusals{0};
+    int64_t                                            m_dust_relay_fee{0};         // 0 = off; c2pool-dash: 3000
+    uint64_t                                           m_dust_refusals{0};
     std::atomic<::core::coin::UTXOViewCache*>          m_utxo{nullptr};
     // Second-source coin lookup for the PINNED-TX gate only (see
     // set_external_coin_lookup). Set once at wiring time, before any template
@@ -4329,6 +4432,11 @@ private:
                 vout_running += vout.value;
             }
         }
+        // (2c) Dash Core's dust rule (dust_output_locked). add_tx_locked
+        //     refuses it too, but that refusal would surface here as
+        //     AlreadyConfirmed; name it, for the dry run as well.
+        if (dust_output_locked(tx))
+            return InjectGate::Dust;
         return std::nullopt;
     }
 

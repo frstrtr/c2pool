@@ -789,7 +789,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         test_dash_utxo_full.cpp           # S2: full UTXO set from a pinned snapshot (lane, open rule, pin, status)
         test_dash_utxo_scan.cpp           # N1: GET /api/utxo/scan over the full set (rows, posture, tip moved, mempool)
         test_dash_mempool_probe.cpp       # GET /mempool_entry: one entry's template candidacy (fee-parity shadow)
-        test_dash_min_relay_fee.cpp)      # Dash Core v24.0.5 min relay fee at admission (KATs from Core's fee tests)
+        test_dash_min_relay_fee.cpp       # Dash Core v24.0.5 min relay fee at admission (KATs from Core's fee tests)
+        test_dash_dust.cpp)               # Dash Core v24.0.5 dust rule at admission (KATs from Core's transaction_tests)
     target_link_libraries(test_dash_mempool PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core core_utxo
