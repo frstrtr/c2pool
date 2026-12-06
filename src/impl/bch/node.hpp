@@ -537,8 +537,9 @@ public:
     }
 
     /// One pass over the pins: dial every pin that is neither connected nor
-    /// already being dialed and whose back-off has run out. Returns how many
-    /// dials were started. Driven by a 1 s timer from start_outbound_connections().
+    /// already being dialed, whose back-off has run out and which is not held
+    /// (pin_held). Returns how many dials were started. Driven by a 1 s timer
+    /// from start_outbound_connections().
     size_t maintain_pinned_peers(std::chrono::steady_clock::time_point now)
     {
         size_t dialed = 0;
@@ -546,8 +547,9 @@ public:
         {
             if (pin_connected(addr) || m_pending_outbound.contains(addr))
                 continue;
-            if (pin.next_dial > now)
+            if (pin.next_dial > now || pin_held(addr, pin, now))
                 continue;
+            pin.held_since.reset();
             LOG_INFO << "[Pool] Dialing pinned sharechain peer " << addr.to_string();
             begin_outbound_dial(addr);
             ++dialed;
@@ -997,6 +999,7 @@ protected:
     {
         double delay_s = PIN_INITIAL_DELAY_S;
         std::chrono::steady_clock::time_point next_dial{};
+        std::optional<std::chrono::steady_clock::time_point> held_since;   // pin_held
     };
     std::map<NetService, PinState> m_pinned_peers;
     std::unique_ptr<core::Timer> m_pin_timer;
@@ -1084,6 +1087,27 @@ protected:
         map_pin(live, pin);
         if (auto it = m_pinned_peers.find(pin); it != m_pinned_peers.end())
             it->second.delay_s = PIN_INITIAL_DELAY_S;
+    }
+
+    // The pin's address is recorded against a node that has a live link, or is
+    // held after a p2pool link (pool/peer_link_rule.hpp): dialing it would make
+    // a duplicate. A record can name the wrong node (two nodes behind one IP),
+    // so a held pin is still dialed once per PIN_MAX_DELAY_S. The early-end
+    // backoff does not apply: a pin has its own redial clock.
+    bool pin_held(const NetService& addr, PinState& pin, std::chrono::steady_clock::time_point now) const
+    {
+        if (!m_link_records.held(addr, std::time(nullptr), [this](uint64_t n) { return m_peers.contains(n); }))
+        {
+            pin.held_since.reset();
+            return false;
+        }
+        if (!pin.held_since)
+        {
+            pin.held_since = now;
+            LOG_INFO << "[Pool] Pinned sharechain peer " << addr.to_string()
+                     << " is not dialed: a link with its node is live or just ended";
+        }
+        return now - *pin.held_since < std::chrono::duration<double>(PIN_MAX_DELAY_S);
     }
 
     // A live link other than `ending` serves the pin.
