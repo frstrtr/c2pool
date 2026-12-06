@@ -64,6 +64,7 @@
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
+#include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
 #include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
@@ -6560,21 +6561,7 @@ int main(int argc, char* argv[]) {
                         ? (best_height < stats_lookbehind ? best_height
                                                           : stats_lookbehind)
                         : 0;
-                    int stale_ct = 0;
-                    if (lb_actual > 0 && !best.IsNull()) {
-                        uint256 pos = best;
-                        for (int i = 0; i < lb_actual && !pos.IsNull(); ++i) {
-                            if (!chain.contains(pos)) break;
-                            try {
-                                auto& cd = chain.get(pos);
-                                cd.share.invoke([&](auto* s) {
-                                    int si = static_cast<int>(s->m_stale_info);
-                                    if (si == 253 || si == 254) ++stale_ct;
-                                    pos = s->m_prev_hash;
-                                });
-                            } catch (...) { break; }
-                        }
-                    }
+                    const int stale_ct = ltc::mint::count_announced_stales(chain, best, lb_actual);
                     result["pool_stale_prop"] =
                         sharechain::average_stale_prop(stale_ct, lb_actual);
                 }
@@ -7715,8 +7702,35 @@ int main(int argc, char* argv[]) {
             // Also stores the computed share target so mining.notify and share
             // creation use the share difficulty (not block difficulty).
             auto* mi_for_share_bits = web_server.get_mining_interface();
+            // #2250: this node's own minted shares and their fate (p2pool
+            // work.py my_share_hashes / my_doa_share_hashes / get_stale_counts).
+            // ref_hash_fn reads it for the byte a job announces; create_share_fn
+            // records every mint.
+            auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
+            // It also settles once a minute when no job is built (no miner
+            // connected), so a share on the best chain is folded as on chain
+            // long before the tracker prunes it. best_share_hash() takes its
+            // own try-lock: read it before the tracker guard.
+            {
+                auto settle_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                auto settle_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                *settle_fn = [settle_fn, settle_timer, stale_ledger, &p2p_node](boost::system::error_code ec) {
+                    if (ec) return;  // cancelled (ioc stopped)
+                    settle_timer->expires_after(std::chrono::seconds(60));
+                    settle_timer->async_wait(*settle_fn);
+                    try {
+                        const uint256 best = p2p_node->best_share_hash();
+                        auto guard = p2p_node->read_tracker();
+                        if (guard) stale_ledger->settle(guard->chain, best);
+                    } catch (const std::exception& e) {
+                        LOG_WARNING << "[Pool] stale ledger settle: " << e.what();
+                    }
+                };
+                settle_timer->expires_after(std::chrono::seconds(60));
+                settle_timer->async_wait(*settle_fn);
+            }
             web_server.get_mining_interface()->set_ref_hash_fn(
-                [&p2p_node, &whale_detector, mi_for_share_bits, dev_donation, &web_server, &auto_ratchet](
+                [&p2p_node, &whale_detector, mi_for_share_bits, dev_donation, &web_server, &auto_ratchet, stale_ledger](
                     const uint256& frozen_prev_share,
                     const std::vector<unsigned char>& coinbase_scriptSig,
                     const std::vector<unsigned char>& payout_script,
@@ -7774,6 +7788,11 @@ int main(int argc, char* argv[]) {
                     // carries its own: the share's donation, not added to it.
                     params.donation = core::job_share_donation(share_donation, dev_donation);
                     params.desired_version = desired_ver;
+                    // #2250: the node's own unannounced orphan/DOA (p2pool
+                    // get_work stale_info), against the job's previous share.
+                    // Committed in the ref_hash; the share carries the same byte.
+                    params.stale_info = static_cast<uint8_t>(
+                        ltc::mint::job_stale_info(*stale_ledger, guard->chain, frozen_prev_share));
 
                     // Per-miner desired_target (p2pool-merged-v36 work.py get_work
                     // 3013-3028): Cap 1 (1.67% of pool shares) and Cap 2 (dust)
@@ -7953,6 +7972,7 @@ int main(int argc, char* argv[]) {
                     result.merged_payout_hash = params.merged_payout_hash;
                     result.share_version = share_version;
                     result.desired_version = desired_ver;
+                    result.stale_info = params.stale_info;
                     // Freeze segwit merkle branches + witness root — these change
                     // between GBT updates but the ref_hash was computed with these values.
                     result.frozen_merkle_branches = merkle_branches;
@@ -7974,7 +7994,7 @@ int main(int argc, char* argv[]) {
             // Wire the share creation hook so mining_submit() creates a real
             // V36 share in the tracker and broadcasts it to peers.
             web_server.get_mining_interface()->set_create_share_fn(
-                [&p2p_node, dev_donation, &share_creation_ready, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
+                [&p2p_node, dev_donation, &share_creation_ready, mi_for_share_bits, stale_ledger, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
                 // Counters for periodic status reporting
                 static std::atomic<uint64_t> s_call_count{0};
                 static std::atomic<uint64_t> s_guard_blocked{0};
@@ -7983,6 +8003,11 @@ int main(int argc, char* argv[]) {
                 static std::atomic<int64_t>  s_last_report{0};
 
                 uint64_t calls = ++s_call_count;
+                // #2250: dead on arrival when the LTC block changed since the
+                // job (p2pool work.py on_time, PERSIST rule). Read before the
+                // tracker lock is taken (the template has its own mutex).
+                const bool solve_doa = ltc::mint::solve_is_doa(
+                    p.prev_block_hash, mi_for_share_bits->get_current_gbt_prevhash());
                 {
                     auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
                     if (now_ns - s_last_report.load() > 60'000'000'000LL) { // every 60s
@@ -8138,6 +8163,9 @@ int main(int argc, char* argv[]) {
                         ++s_pow_failed;
                         return uint256();  // share failed PoW or validation; don't broadcast
                     }
+                    // #2250: remember the mint (p2pool work.py my_share_hashes,
+                    // my_doa_share_hashes) with the byte it announces.
+                    stale_ledger->record_mint(share_hash, solve_doa, stale);
                     // Into LevelDB like a received share (a restart then
                     // reloads our own shares too).
                     if (!p2p_node->persist_local_share(share_hash))
