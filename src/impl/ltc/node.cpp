@@ -3541,6 +3541,9 @@ void NodeImpl::clean_tracker()
       // set), captured from Step-1's think() result and consulted by Step-2's head
       // GC so a head we are ACTIVELY downloading toward is not purged mid-catch-up.
       std::set<uint256> desired_parents;
+      // Head GC: the dead heads of Step-1's own think() (the same result its
+      // top-5 comes from), never run_think's.
+      std::map<uint256, ltc::TrackerThinkResult::DeadHead> dead_heads;
       // [CLEAN] pass line: the exclusive hold, timed with steady_clock from the
       // lock taken to its release (the guard below is destroyed just before
       // the lock is, on every exit from the scope).
@@ -3593,6 +3596,7 @@ void NodeImpl::clean_tracker()
                 std::chrono::steady_clock::now() - think_t0).count();
 
             m_last_top5_heads = std::move(result.top5_heads);
+            dead_heads = std::move(result.dead_heads);
 
             // #25(B): snapshot the parents think() still wants for Step-2's GC.
             for (const auto& [peer, hash] : result.desired)
@@ -3641,8 +3645,10 @@ void NodeImpl::clean_tracker()
                 ltc::HeadGcInput gc;
                 gc.now = now_sec;
 
-                // Guard 1: top-5 scored heads (p2pool node.py:363).
+                // Guard 1: top-5 scored heads (p2pool node.py:363), unless dead
+                // (head GC: Step-1 think's dead_heads).
                 gc.in_top5 = top5_set.count(head_hash) != 0;
+                gc.dead = m_head_gc_enabled && dead_heads.count(head_hash) != 0;
 
                 // Guard 1b (c2pool restart-reorg): converging challenger segment.
                 // Its verified height is below CHAIN_LENGTH so it is never in the
@@ -3697,6 +3703,14 @@ void NodeImpl::clean_tracker()
 
                 if (ltc::head_retained(gc)) continue;
 
+                if (gc.in_top5 && gc.dead) {
+                    const auto& d = dead_heads.at(head_hash);
+                    LOG_INFO << "[HEAD-GC] head=" << head_hash.GetHex().substr(0, 16)
+                             << " work_below=" << d.work_below
+                             << " age_ts=" << d.age_ts << "s age_seen=" << d.age_seen << "s"
+                             << " (N=" << ltc::kHeadGcDepth << ", T=" << ltc::kHeadGcAge
+                             << "): dead, not top-5 protected, removed";
+                }
                 to_remove.push_back(head_hash);
             }
 
