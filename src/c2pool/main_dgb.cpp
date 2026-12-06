@@ -156,6 +156,17 @@ namespace io = boost::asio;
 
 namespace {
 
+// What the found-block report takes at the moment of the find (run_node,
+// make_found_block_report<FoundBlockAt>). Kept at namespace scope: as a class
+// local to run_node and used as that template argument, MSVC 19.44 stopped at
+// the end of this TU (C2065 on names it makes itself, then C1001).
+struct FoundBlockAt {
+    uint256  block_hash;
+    uint64_t height = 0;
+    uint64_t time = 0;
+    double   network_difficulty = 0.0;
+};
+
 // Live network summary sourced from the oracle-populated CoinParams
 // (make_coin_params) — never a hardcoded string. These are the exact constants
 // the sharechain score() consumes (block_period etc.).
@@ -3094,12 +3105,6 @@ int run_node(const core::CoinParams& params, bool testnet,
         // the record (record_found_block asks digibyted for the header) runs
         // on won_block_rpc's thread after the block's submit, with those
         // values, or on the finding thread without digibyted's RPC.
-        struct FoundBlockAt {
-            uint256  block_hash;
-            uint64_t height = 0;
-            uint64_t time = 0;
-            double   network_difficulty = 0.0;
-        };
         *found_block_report = dgb::coin::make_found_block_report<FoundBlockAt>(
             [mi, header_tip_pub, block_id = params.block_hash_func](
                 const uint256& /*share_hash*/,
