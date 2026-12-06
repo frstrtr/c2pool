@@ -3794,6 +3794,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Dash Core v24 MIN_STANDARD_TX_SIZE (65 bytes, CVE-2017-12842 shape):
     // never admitted, never mined. Policy; Core refuses these too.
     node_coin_state.mempool().set_min_standard_tx_size(65);
+    // Dash Core's default min relay fee (DEFAULT_MIN_RELAY_TX_FEE,
+    // policy/policy.h:49@v24.0.5): a priced tx below it is refused at
+    // admission, as Core refuses it (validation.cpp:1068-1072).
+    node_coin_state.mempool().set_min_relay_tx_fee(dash::coin::Mempool::DEFAULT_MIN_RELAY_TX_FEE);
+    LOG_INFO << "[MEMPOOL] min relay fee "
+             << node_coin_state.mempool().min_relay_tx_fee()
+             << " duff/kB of relay size (the larger of serialized bytes and sigops x "
+             << dash::coin::Mempool::DEFAULT_BYTES_PER_SIGOP
+             << "); no InstantSend exemption; MNHF signals exempt";
     // B.9 (Dash Core v23.1.8 delta): the types 1-4 fold verifies the BLS
     // operator signature of every ProUpServTx / ProUpRevTx against the
     // pre-block operator key (dashd CheckProUpServTx / CheckProUpRevTx ->
