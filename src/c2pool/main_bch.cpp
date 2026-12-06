@@ -43,6 +43,7 @@
 #include <impl/bch/coin/rpc.hpp>
 #include <impl/bch/coin/node.hpp>
 #include <impl/bch/pool_entrypoint.hpp>
+#include <impl/bch/found_block_ledger.hpp>   // found_blocks_db persistence + --import-found-blocks
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (sharechain prefix)
 
 #include <core/core_util.hpp>
@@ -161,6 +162,21 @@ void print_banner(const char* argv0)
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
+        << "  --import-found-blocks FILE  restore the pool's found-block history\n"
+        << "                            (Recent Blocks, luck, effort) from FILE: another\n"
+        << "                            node's /recent_blocks JSON, or block hashes one\n"
+        << "                            per line. Repeatable or FILE,FILE; imported in\n"
+        << "                            order, e.g.\n"
+        << "                              curl http://NODE:WEBPORT/recent_blocks > blocks.json\n"
+        << "                              --import-found-blocks blocks.json\n"
+        << "                            Each block is validated against this node's own\n"
+        << "                            embedded BCH header chain once it is synced; rows\n"
+        << "                            already held only gain missing fields. Needs\n"
+        << "                            --http (the ledger is the dashboard's). The ledger\n"
+        << "                            is kept across restarts in\n"
+        << "                            <data-dir>/bitcoincash/found_blocks_db\n"
+        << "                            (bitcoincash_testnet, bitcoincash_testnet4,\n"
+        << "                            bitcoincash_regtest on the test networks).\n"
         << "Control-plane / config:\n"
         << "  --settings PATH           load an L1 settings file\n"
         << "  --dump-resolved-config    print the resolved launch config and exit\n"
@@ -733,7 +749,8 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              double dev_donation, double node_owner_fee,
              const std::string& node_owner_address,
              bool coin_p2p_discover,
-             uint32_t abla_backfill_kbps)
+             uint32_t abla_backfill_kbps,
+             const std::vector<std::string>& import_found_blocks)
 {
     bch::PoolConfig::is_testnet = testnet;
 
@@ -828,7 +845,8 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover, abla_backfill_kbps);
+                              coin_p2p_discover, abla_backfill_kbps,
+                              import_found_blocks);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -888,7 +906,23 @@ int main(int argc, char** argv)
     // else-if chain with a trailing else, so an unknown flag is rejected with a
     // nonzero exit (matching LTC/BTC) instead of being silently ignored. Every
     // strcmp is a disjoint literal, so the known-flag behaviour is unchanged.
+    // --import-found-blocks FILE[,FILE...]: taken out of argv here, before
+    // the parse loop below (which skips the values taken). Every value is
+    // refused or canonicalized now, before anything starts
+    // (core::found_block_import::open_import_file): a value must not swallow
+    // the next option (--import-found-blocks --testnet would start a MAINNET
+    // node), and a missing / non-regular / over-cap file must not surface
+    // only after the header sync.
+    const bch::found_block_ledger::ImportFlags import_found_blocks =
+        bch::found_block_ledger::take_import_flags(argc, argv);
+    if (!import_found_blocks.error.empty()) {
+        std::cerr << "error: " << import_found_blocks.error << "\n";
+        return 1;
+    }
+
     for (int i = 1; i < argc; ++i) {
+        if (import_found_blocks.is_value(i))
+            continue;   // an --import-found-blocks value (the pass above)
         if (std::strcmp(argv[i], "--version") == 0) {
             // tls=: the TLS stratum listener is built in (on) or not.
             std::cout << "c2pool-bch " << C2POOL_VERSION
@@ -1035,6 +1069,10 @@ int main(int argc, char** argv)
             node_owner_fee = std::atof(argv[++i]);  // node-owner fee percent (default 0 = off)
         else if (std::strcmp(argv[i], "--node-owner-address") == 0 && i + 1 < argc)
             node_owner_address = argv[++i];         // node-owner fee destination address
+        else if (std::strcmp(argv[i], "--import-found-blocks") == 0) {
+            // Taken, checked and canonicalized by the pass before this loop
+            // (its value is skipped above).
+        }
         else {
             std::cerr << "unknown argument: " << argv[i] << "\n";
             return 1;
@@ -1164,7 +1202,7 @@ int main(int argc, char** argv)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
                         dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
-                        abla_backfill_kbps);
+                        abla_backfill_kbps, import_found_blocks.paths);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);

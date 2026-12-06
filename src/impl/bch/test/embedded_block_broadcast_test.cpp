@@ -87,6 +87,7 @@ int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
+int run_found_block_ledger_checks();   // found_block_ledger_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -213,6 +214,9 @@ int main() {
 
     // #925 part (b): a failed listen() must not drop every handshake.
     failures += run_listen_port_guard_checks();
+
+    // Found-block ledger: found_blocks_db across a restart, --import-found-blocks.
+    failures += run_found_block_ledger_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

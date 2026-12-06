@@ -388,6 +388,12 @@ if(BUILD_TESTING)
     # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
     # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
     target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
+    # Found-block ledger KAT (found_block_ledger_kat_test.cpp): found_blocks_db
+    # across a restart, the --import-found-blocks argv pass, the import against
+    # the anchored BCH header chain, and the main_bch / pool_entrypoint wiring
+    # (reads the two sources named above); main() calls
+    # run_found_block_ledger_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE found_block_ledger_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 

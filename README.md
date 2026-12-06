@@ -1696,6 +1696,7 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
+| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). |
 
 ### c2pool-bip110 — Bitcoin Knots BLAKE2b fork
 
@@ -1828,6 +1829,18 @@ LIST
 
 The rows are then kept in `<data-dir>/bitcoin/found_blocks_db` like the
 node's own finds, so the flag is needed once.
+
+`c2pool-bch` takes the same flag (no YAML key): each row is checked against
+the embedded BCH header chain under the `BCH` label, with no merged chain and
+no coinbase check, and the node needs `--http`. On mainnet that chain starts
+at the built-in cold-start anchor (height 955,700), so an older block is
+skipped as `below_header_chain`. The ledger is kept in
+`<data-dir>/bitcoincash/found_blocks_db`:
+
+```bash
+curl -s https://bch.voidbind.com/recent_blocks -o bch-blocks.json
+./c2pool-bch <your usual options> --import-found-blocks bch-blocks.json
+```
 
 ---
 
