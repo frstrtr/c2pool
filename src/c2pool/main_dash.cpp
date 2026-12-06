@@ -536,9 +536,9 @@ constexpr int64_t ISLOCK_RESTORE_SLICE_MS    = 100;
 // The InstantSend lock checker is ready (islock_verify.hpp
 // islock_checker_ready): the active set holds a full signing set of the
 // InstantSend LLMQ, and the header tip is within 2 blocks of the median start
-// height of the handshaked coin peers (one peer announcing a height far above
-// the others does not hold it back). Read on the io thread, where the quorum
-// set and the peer set change.
+// height of the handshaked coin peers that announced a height above 0 (the
+// lower middle one for an even count). Read on the io thread, where the
+// quorum set and the peer set change.
 static bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
                                  const dash::coin::p2p::CoinClient<dash::Config>& cp,
                                  dash::coin::LlmqNetwork net)
@@ -8940,8 +8940,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                std::chrono::milliseconds(ISLOCK_RESTORE_SLICE_MS));
                 });
             // The writer runs on this (io) thread: a snapshot within the
-            // read-back budget is at most ~1 MB to encode and write, once a
-            // minute, with one fsync of the file and one of the directory.
+            // read-back budget (12,500 outpoints, the saved inputs counted
+            // too, so at most 12,500 locks) is at most about 4 MB to encode
+            // and write, once a minute, with one fsync of the file and one of
+            // the directory.
             islock_saver = std::make_unique<dash::coin::IslockFileSaver>(
                 islock_path,
                 [m = maintainer.get()]() { return m->islock_file_snapshot(); },

@@ -32,18 +32,22 @@
 ///
 /// Load rules (plan_islock_restore, then the maintainer):
 ///   * the saved ChainLock counts only when the header chain holds its block
-///     at its height;
+///     at its height; it is used for these drops and saved again, never
+///     taken as a verified ChainLock (its signature is not saved);
 ///   * a lock whose tx is in a block of the active chain at or below that
 ///     height leaves (Dash Core instantsend/instantsend.cpp:537-563@v24.0.5),
 ///     and so does a lock one of whose inputs another tx spends there, with
 ///     every lock built on it (instantsend.cpp:361-371, instantsend/db.cpp:
 ///     348-389@v24.0.5): the rules the live stores follow on a ChainLock;
+///     the locks built on a removed one are found in one pass, whatever the
+///     file order;
 ///   * a saved position stays only when the header chain holds that block at
 ///     that height;
-///   * the locks read back claim at most an outpoint budget below the
-///     exclusion-only sub-cap (select_islock_budget): the verified ones
-///     first, newest first, then the exclusion-only ones, newest first; the
-///     writer saves the same selection, so the file stays within it;
+///   * the locks read back hold at most an outpoint budget below the
+///     exclusion-only sub-cap (select_islock_budget, counting every outpoint
+///     the file holds for a lock): the verified ones first, newest first,
+///     then the exclusion-only ones, newest first; the writer saves the same
+///     selection, so the file stays within it (at most kMaxLocks locks);
 ///   * each is held exclusion-only at once, with the existing caps; then each
 ///     is verified again through the live path, in time-boxed slices once the
 ///     lock checker is ready (or once a bounded wait has passed), before it
@@ -65,6 +69,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -111,10 +116,11 @@ namespace islock_file {
 
 inline constexpr std::array<unsigned char, 8> kMagic{'c', '2', 'd', 'i', 's', 'l', 'k', 0};
 inline constexpr uint32_t kVersion = 1;
-/// Bounds a decoder enforces: more locks than the relay-lane store and the
-/// verified store can hold together, and Dash Core's input bound per lock
-/// (instantsend/lock.h:31@v24.0.5: 2,000,000 / 41).
-inline constexpr uint32_t kMaxLocks  = 1'000'000;
+/// Bounds a decoder enforces: the most locks a writer saves (each saved lock
+/// counts at least one outpoint against the read-back budget of 12,500,
+/// CoinStateMaintainer::kRestoreOutpointBudget), and Dash Core's input bound
+/// per lock (instantsend/lock.h:31@v24.0.5: 2,000,000 / 41).
+inline constexpr uint32_t kMaxLocks  = 12'500;
 inline constexpr uint32_t kMaxInputs = 2'000'000 / 41;
 /// A file is read only up to this size, and only when saved at most this
 /// long ago (Dash Core's mempool expiry, 336 h: kernel/mempool_options.h:
@@ -415,10 +421,13 @@ inline const std::vector<std::pair<uint256, uint32_t>>& islock_record_claims(con
 {
     return l.exclusion_only ? l.claims : l.inputs;
 }
-/// How many of them (the read-back budget counts these).
+/// The outpoints a saved lock counts against the read-back budget: the ones
+/// the file holds for it (an exclusion-only one its claims and its isdlock's
+/// inputs, a verified one its inputs). The claims are among them, so the
+/// holds stay within the budget, and so does the file.
 inline size_t islock_record_outpoints(const IslockRecord& l)
 {
-    return islock_record_claims(l).size();
+    return l.exclusion_only ? l.claims.size() + l.inputs.size() : l.inputs.size();
 }
 
 /// Of `locks` (in file order: verified ones by adoption, then exclusion-only
@@ -482,26 +491,34 @@ inline IslockRestorePlan plan_islock_restore(
         if (l.exclusion_only) l.marked_at = std::min(l.marked_at, now);
         rest.push_back(std::move(l));
     }
-    // The locks built on a removed one (an input spends its outputs), to a
-    // fixed point.
-    for (bool more = !removed.empty(); more;) {
-        more = false;
-        std::vector<IslockRecord> next;
-        for (auto& l : rest) {
-            bool built_on = false;
-            for (const auto& in : l.inputs)
-                if (removed.count(in.first)) { built_on = true; break; }
-            if (built_on) {
-                ++plan.chained;
-                removed.insert(l.txid);
-                more = true;
-            } else {
-                next.push_back(std::move(l));
-            }
+    // The locks built on a removed one (an input spends its outputs), and the
+    // ones built on those, in one pass over an index of the locks by the
+    // file's txids their inputs spend (whatever the file order).
+    std::set<uint256> txids(removed);
+    for (const auto& l : rest) txids.insert(l.txid);
+    std::map<uint256, std::vector<size_t>> built_on;   // a txid -> the locks spending it
+    for (size_t i = 0; i < rest.size(); ++i)
+        for (const auto& in : rest[i].inputs)
+            if (txids.count(in.first)) built_on[in.first].push_back(i);
+    std::vector<bool> chained(rest.size(), false);
+    std::vector<uint256> todo(removed.begin(), removed.end());
+    while (!todo.empty()) {
+        const uint256 t = todo.back();
+        todo.pop_back();
+        const auto d = built_on.find(t);
+        if (d == built_on.end()) continue;
+        for (const size_t i : d->second) {
+            if (chained[i]) continue;
+            chained[i] = true;
+            ++plan.chained;
+            todo.push_back(rest[i].txid);
         }
-        rest = std::move(next);
     }
-    plan.keep = select_islock_budget(std::move(rest), outpoint_budget, &plan.over_budget);
+    std::vector<IslockRecord> kept;
+    kept.reserve(rest.size() - plan.chained);
+    for (size_t i = 0; i < rest.size(); ++i)
+        if (!chained[i]) kept.push_back(std::move(rest[i]));
+    plan.keep = select_islock_budget(std::move(kept), outpoint_budget, &plan.over_budget);
     return plan;
 }
 

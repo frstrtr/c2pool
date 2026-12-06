@@ -2535,6 +2535,19 @@ public:
         if (!at || l == nullptr) return std::nullopt;
         return UnverifiableHold{*at, l->seq};
     }
+    /// A read-back lock's exclusion-only hold waits for its slice: the
+    /// sub-cap release passes it over until unpin_restored_islock (the
+    /// expiry does not). The pin leaves with the hold.
+    void pin_restored_islock(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_relay_locks.pin_exclusion_only(txid, true);
+    }
+    void unpin_restored_islock(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_relay_locks.pin_exclusion_only(txid, false);
+    }
     /// Exclusion-only locks the expiry or the sub-cap released, in all.
     uint64_t unverifiable_locks_released() const
     {
@@ -2848,25 +2861,50 @@ public:
 
     /// Remember the isdlock behind a lock the verified store holds, or the
     /// relay-lane store keeps exclusion-only (CoinStateMaintainer, after it
-    /// adopted or kept the lock). Proofs of locks no longer held are dropped
-    /// once the map holds more than twice the held locks plus
-    /// ISLOCK_PROOF_SLACK, and are never saved.
-    void remember_islock_proof(const uint256& txid, IslockProof proof)
+    /// adopted or kept the lock). The map is bounded by its inputs: proofs
+    /// of locks no longer held are dropped once the map holds more than
+    /// twice the held locks plus ISLOCK_PROOF_SLACK entries, or more inputs
+    /// than the held locks claim plus ISLOCK_PROOF_SLACK_INPUTS; a proof that
+    /// would still go over that is not kept (its lock is not saved). Proofs
+    /// of locks no longer held are never saved. Returns whether it was kept.
+    bool remember_islock_proof(const uint256& txid, IslockProof proof)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_islock_proofs[txid] = std::move(proof);
+        if (const auto old = m_islock_proofs.find(txid); old != m_islock_proofs.end()) {
+            m_islock_proof_inputs -= old->second.inputs.size();
+            m_islock_proofs.erase(old);
+        }
         const size_t held = m_verified_locks.lock_count() + m_relay_locks.exclusion_only_count();
-        if (m_islock_proofs.size() > 2 * held + ISLOCK_PROOF_SLACK) {
+        const size_t inputs_bound = m_verified_locks.outpoint_count()
+                                    + m_relay_locks.exclusion_only_outpoints()
+                                    + ISLOCK_PROOF_SLACK_INPUTS;
+        const size_t n = proof.inputs.size();
+        if (m_islock_proofs.size() + 1 > 2 * held + ISLOCK_PROOF_SLACK
+            || m_islock_proof_inputs + n > inputs_bound) {
             for (auto it = m_islock_proofs.begin(); it != m_islock_proofs.end();) {
-                if (m_verified_locks.has(it->first) || m_relay_locks.exclusion_only(it->first)) ++it;
-                else it = m_islock_proofs.erase(it);
+                if (m_verified_locks.has(it->first) || m_relay_locks.exclusion_only(it->first)) {
+                    ++it;
+                    continue;
+                }
+                m_islock_proof_inputs -= it->second.inputs.size();
+                it = m_islock_proofs.erase(it);
             }
         }
+        if (m_islock_proof_inputs + n > inputs_bound) return false;
+        m_islock_proof_inputs += n;
+        m_islock_proofs.emplace(txid, std::move(proof));
+        return true;
     }
     size_t islock_proof_count() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_islock_proofs.size();
+    }
+    /// The inputs the remembered isdlocks name, in all.
+    size_t islock_proof_inputs() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_islock_proof_inputs;
     }
 
     /// The locks to save: the verified store's locks in adoption order, then
@@ -2986,6 +3024,7 @@ public:
         m_relay_locks.clear();
         m_verified_locks.clear();
         m_islock_proofs.clear();
+        m_islock_proof_inputs = 0;
         m_last_islock_seen = 0;
         m_fee_deltas.clear();
         m_fee_delta_order.clear();
@@ -4119,7 +4158,11 @@ private:
     // The isdlocks behind the held locks (remember_islock_proof), for the
     // lock file; at most twice the held locks plus ISLOCK_PROOF_SLACK.
     static constexpr size_t                            ISLOCK_PROOF_SLACK = 1024;
+    // and at most the inputs the held locks claim plus this many (about
+    // 3.6 MB of outpoints).
+    static constexpr size_t                            ISLOCK_PROOF_SLACK_INPUTS = 100'000;
     std::map<uint256, IslockProof>                     m_islock_proofs;
+    size_t                                             m_islock_proof_inputs{0};
     // The verified store's byte cap: a safety bound, not the lifetime rule.
     // Dash Core signers stop locking once locked txs take half of a default
     // mempool (250 MB of Core's memory accounting, instantsend/signing.cpp:
@@ -4702,12 +4745,18 @@ private:
     {
         size_t n = 0;
         while (const auto o = m_relay_locks.oldest_exclusion_only()) {
-            const bool expired = o->marked_at < now - UNVERIFIABLE_LOCK_KEEP_SECS;
-            const bool over = m_relay_locks.exclusion_only_outpoints()
-                              > MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
-            if (!expired && !over) break;
+            if (!(o->marked_at < now - UNVERIFIABLE_LOCK_KEEP_SECS)) break;
             m_relay_locks.erase(o->txid);
-            ++(expired ? m_unverifiable_released_expiry : m_unverifiable_released_cap);
+            ++m_unverifiable_released_expiry;
+            ++n;
+        }
+        // Over the sub-cap: the oldest first, read-back holds waiting for
+        // their slice passed over (they claim at most half of it).
+        while (m_relay_locks.exclusion_only_outpoints() > MAX_UNVERIFIABLE_LOCK_OUTPOINTS) {
+            const auto o = m_relay_locks.oldest_unpinned_exclusion_only();
+            if (!o) break;
+            m_relay_locks.erase(o->txid);
+            ++m_unverifiable_released_cap;
             ++n;
         }
         return n;

@@ -3142,9 +3142,9 @@ TEST(DashCoinP2PLockDrain, waits_for_the_lock_checker)
     }
 }
 
-// The lock checker reads the median start height of the handshaked peers: one
-// peer announcing a height far above the others does not move it.
-TEST(DashCoinP2PLockDrain, median_peer_height_ignores_one_outlying_peer)
+// The lock checker reads the median start height of the handshaked peers: the
+// middle one for an odd count, the lower middle one for an even count.
+TEST(DashCoinP2PLockDrain, median_peer_height_is_the_lower_middle)
 {
     DrainRig rig;
     EXPECT_EQ(rig.client.median_peer_start_height(), 0u) << "no peer";
@@ -3156,9 +3156,7 @@ TEST(DashCoinP2PLockDrain, median_peer_height_ignores_one_outlying_peer)
     EXPECT_EQ(rig.client.best_peer_height(), 999'999u) << "the highest announced";
 }
 
-// A peer announcing start height 0 is left out of the median: in a pool of
-// two it would otherwise be the lower middle one and hold the lock checker
-// shut until the read-back's wait ran out.
+// A peer announcing start height 0 is left out of the median.
 TEST(DashCoinP2PLockDrain, median_peer_height_leaves_out_a_peer_announcing_zero)
 {
     DrainRig rig;

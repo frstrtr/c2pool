@@ -1842,10 +1842,9 @@ public:
     /// honest answer to "how far behind are we" — a single lagging member
     /// cannot walk it backwards.
     uint32_t best_peer_height() const { return m_best_peer_height; }
-    /// The median start height of the handshaked peers that announced one
-    /// (above 0; the lower middle one for an even count; 0: none). Unlike
-    /// best_peer_height it never follows one peer that announced a height
-    /// far above the others, and a peer announcing 0 does not pull it down.
+    /// The median start height of the handshaked peers that announced a
+    /// height above 0: the lower middle one for an even count; 0 when there
+    /// is none.
     uint32_t median_peer_start_height() const
     {
         std::vector<uint32_t> h;

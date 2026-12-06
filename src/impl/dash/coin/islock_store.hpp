@@ -165,6 +165,28 @@ public:
         const ExclKey& k = *m_excl_order.begin();
         return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
     }
+    /// The exclusion-only lock marked first among those not pinned
+    /// (pin_exclusion_only; ties by adoption order).
+    std::optional<ExclusionOnly> oldest_unpinned_exclusion_only() const
+    {
+        if (m_excl_unpinned.empty()) return std::nullopt;
+        const ExclKey& k = *m_excl_unpinned.begin();
+        return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
+    }
+    /// Pin the exclusion-only lock `txid` (true) or unpin it (false): a
+    /// pinned one is passed over by oldest_unpinned_exclusion_only. The pin
+    /// belongs to this hold: it leaves with it, and a later hold of the txid
+    /// starts unpinned. Returns false when `txid` is not exclusion-only.
+    bool pin_exclusion_only(const uint256& txid, bool pin)
+    {
+        const auto it = m_excl_marked.find(txid);
+        const auto lit = m_locks.find(txid);
+        if (it == m_excl_marked.end() || lit == m_locks.end()) return false;
+        const ExclKey key{it->second, lit->second.seq, txid};
+        if (pin) m_excl_unpinned.erase(key);
+        else     m_excl_unpinned.insert(key);
+        return true;
+    }
     const Lock* find(const uint256& txid) const
     {
         const auto it = m_locks.find(txid);
@@ -293,6 +315,7 @@ public:
         if (lit == m_locks.end()) return false;
         if (!m_excl_marked.emplace(txid, at).second) return false;
         m_excl_order.emplace(at, lit->second.seq, txid);
+        m_excl_unpinned.emplace(at, lit->second.seq, txid);
         m_excl_inputs += lit->second.inputs.size();
         return true;
     }
@@ -403,6 +426,7 @@ public:
         m_unconfirmed.clear();
         m_excl_marked.clear();
         m_excl_order.clear();
+        m_excl_unpinned.clear();
         m_excl_inputs = 0;
         m_contested.clear();
         m_bytes = 0;
@@ -457,6 +481,7 @@ private:
         const auto it = m_excl_marked.find(txid);
         if (it == m_excl_marked.end()) return false;
         m_excl_order.erase(ExclKey{it->second, l.seq, txid});
+        m_excl_unpinned.erase(ExclKey{it->second, l.seq, txid});
         m_excl_inputs -= std::min(m_excl_inputs, l.inputs.size());
         m_excl_marked.erase(it);
         return true;
@@ -505,6 +530,7 @@ private:
     std::set<std::pair<uint64_t, uint256>>  m_unconfirmed;   // (seq, txid): no position
     std::map<uint256, int64_t>              m_excl_marked;   // exclusion-only locks: txid -> marked at
     std::set<ExclKey>                       m_excl_order;    // the same, oldest mark first
+    std::set<ExclKey>                       m_excl_unpinned; // the same, less the pinned ones
     size_t                                  m_excl_inputs{0};
     std::map<Outpoint, std::set<uint256>>   m_contested;     // contested outpoint -> co-claimants
     uint64_t                                m_next_seq{0};
