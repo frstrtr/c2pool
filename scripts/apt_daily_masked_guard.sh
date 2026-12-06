@@ -13,7 +13,8 @@
 # guard never false-reds a correctly-masked host.
 #
 # Usage:
-#   apt_daily_masked_guard.sh            # check THIS host; exit 1 if any timer unmasked
+#   apt_daily_masked_guard.sh            # check THIS host; exit 1 if any timer unmasked;
+#                                        # exit 0 with a notice (N/A) on a container runner
 #   apt_daily_masked_guard.sh --selftest # prove the guard goes red on an unmasked
 #                                        # input (falsifiability); does not touch the host
 set -uo pipefail
@@ -41,6 +42,20 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "SELFTEST FAILED: guard stayed green on an unmasked timer (not falsifiable)"; exit 3
   fi
   echo "SELFTEST PASSED: guard goes red on an unmasked timer."
+  exit 0
+fi
+
+# A container runner has no systemd of its own: the timers belong to the
+# host it runs on, which this job cannot read. Report N/A, not red.
+no_host_systemd() {
+  if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet; then
+    return 0
+  fi
+  [ -f /.dockerenv ] || [ -f /run/.containerenv ] || [ ! -d /run/systemd/system ]
+}
+
+if no_host_systemd; then
+  echo "::notice title=apt-daily guard N/A::$(hostname) is a container runner (no host systemd); its host is checked when the guard lands on a host runner"
   exit 0
 fi
 
