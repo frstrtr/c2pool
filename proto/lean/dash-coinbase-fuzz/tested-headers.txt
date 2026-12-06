@@ -43,6 +43,7 @@ src/core/version_gate.hpp
 src/impl/bitcoin_family/coin/base_block.hpp
 src/impl/bitcoin_family/coin/base_transaction.hpp
 src/impl/dash/address_encoding.hpp
+src/impl/dash/auto_ratchet.hpp
 src/impl/dash/coin/block.hpp
 src/impl/dash/coin/block_producer.hpp
 src/impl/dash/coin/dash_deployments.hpp
