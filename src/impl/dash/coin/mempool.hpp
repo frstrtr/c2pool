@@ -2448,6 +2448,13 @@ public:
             return r;
         }
         const bool was_kept = m_relay_locks.exclusion_only(locked_txid);
+        if (was_kept && m_relay_locks.pinned(locked_txid)) {
+            // A read-back hold waiting for its slice: kept as it is, as one
+            // over the sub-cap; a copy adds no claims to it.
+            r.kept = true;
+            r.outpoints = l->inputs.size();
+            return r;
+        }
         std::vector<std::pair<uint256, uint32_t>> extra;
         for (const auto& in : inputs) {
             if (l->inputs.count(in)) continue;
@@ -2861,37 +2868,49 @@ public:
 
     /// Remember the isdlock behind a lock the verified store holds, or the
     /// relay-lane store keeps exclusion-only (CoinStateMaintainer, after it
-    /// adopted or kept the lock). The map is bounded by its inputs: proofs
-    /// of locks no longer held are dropped once the map holds more than
-    /// twice the held locks plus ISLOCK_PROOF_SLACK entries, or more inputs
-    /// than the held locks claim plus ISLOCK_PROOF_SLACK_INPUTS; a proof that
-    /// would still go over that is not kept (its lock is not saved). Proofs
-    /// of locks no longer held are never saved. Returns whether it was kept.
+    /// adopted or kept the lock). The map is bounded by its inputs, in two
+    /// parts: the isdlocks of verified locks by the verified store's
+    /// outpoints plus ISLOCK_PROOF_SLACK_INPUTS, the others by the
+    /// exclusion-only outpoints plus as many, so an exclusion-only hold
+    /// whose claims dropped never keeps a verified lock's isdlock out.
+    /// Proofs of locks no longer held are dropped once the map holds more
+    /// than twice the held locks plus ISLOCK_PROOF_SLACK entries, or its part
+    /// would go over its bound (looked for only when a lock left a store
+    /// since the last look, or one not held was remembered); a proof that
+    /// would still go over is not kept (its lock is not saved). Proofs of
+    /// locks no longer held are never saved. Returns whether it was kept.
     bool remember_islock_proof(const uint256& txid, IslockProof proof)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (const auto old = m_islock_proofs.find(txid); old != m_islock_proofs.end()) {
-            m_islock_proof_inputs -= old->second.inputs.size();
-            m_islock_proofs.erase(old);
-        }
-        const size_t held = m_verified_locks.lock_count() + m_relay_locks.exclusion_only_count();
-        const size_t inputs_bound = m_verified_locks.outpoint_count()
-                                    + m_relay_locks.exclusion_only_outpoints()
-                                    + ISLOCK_PROOF_SLACK_INPUTS;
+        if (const auto old = m_islock_proofs.find(txid); old != m_islock_proofs.end())
+            forget_islock_proof_locked(old);
+        const bool verified = m_verified_locks.has(txid);
         const size_t n = proof.inputs.size();
-        if (m_islock_proofs.size() + 1 > 2 * held + ISLOCK_PROOF_SLACK
-            || m_islock_proof_inputs + n > inputs_bound) {
+        auto over = [&] {
+            return verified ? m_islock_proof_inputs_verified + n
+                                  > m_verified_locks.outpoint_count() + ISLOCK_PROOF_SLACK_INPUTS
+                            : m_islock_proof_inputs_kept + n
+                                  > m_relay_locks.exclusion_only_outpoints() + ISLOCK_PROOF_SLACK_INPUTS;
+        };
+        const size_t held = m_verified_locks.lock_count() + m_relay_locks.exclusion_only_count();
+        const uint64_t erased = m_verified_locks.erased() + m_relay_locks.erased();
+        const bool unheld_may_exist = m_islock_proof_unheld || erased != m_islock_proof_looked_at;
+        if (unheld_may_exist && (m_islock_proofs.size() + 1 > 2 * held + ISLOCK_PROOF_SLACK || over())) {
             for (auto it = m_islock_proofs.begin(); it != m_islock_proofs.end();) {
-                if (m_verified_locks.has(it->first) || m_relay_locks.exclusion_only(it->first)) {
-                    ++it;
-                    continue;
-                }
-                m_islock_proof_inputs -= it->second.inputs.size();
-                it = m_islock_proofs.erase(it);
+                if (m_verified_locks.has(it->first) || m_relay_locks.exclusion_only(it->first)) ++it;
+                else it = forget_islock_proof_locked(it);
             }
+            m_islock_proof_looked_at = erased;
+            m_islock_proof_unheld = false;
         }
-        if (m_islock_proof_inputs + n > inputs_bound) return false;
-        m_islock_proof_inputs += n;
+        if (over()) return false;
+        if (verified) {
+            m_islock_proof_verified.insert(txid);
+            m_islock_proof_inputs_verified += n;
+        } else {
+            m_islock_proof_inputs_kept += n;
+            if (!m_relay_locks.exclusion_only(txid)) m_islock_proof_unheld = true;
+        }
         m_islock_proofs.emplace(txid, std::move(proof));
         return true;
     }
@@ -2904,7 +2923,7 @@ public:
     size_t islock_proof_inputs() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_islock_proof_inputs;
+        return m_islock_proof_inputs_verified + m_islock_proof_inputs_kept;
     }
 
     /// The locks to save: the verified store's locks in adoption order, then
@@ -3024,7 +3043,11 @@ public:
         m_relay_locks.clear();
         m_verified_locks.clear();
         m_islock_proofs.clear();
-        m_islock_proof_inputs = 0;
+        m_islock_proof_verified.clear();
+        m_islock_proof_inputs_verified = 0;
+        m_islock_proof_inputs_kept = 0;
+        m_islock_proof_unheld = false;
+        m_islock_proof_looked_at = m_verified_locks.erased() + m_relay_locks.erased();
         m_last_islock_seen = 0;
         m_fee_deltas.clear();
         m_fee_delta_order.clear();
@@ -4162,7 +4185,23 @@ private:
     // 3.6 MB of outpoints).
     static constexpr size_t                            ISLOCK_PROOF_SLACK_INPUTS = 100'000;
     std::map<uint256, IslockProof>                     m_islock_proofs;
-    size_t                                             m_islock_proof_inputs{0};
+    std::set<uint256>                                  m_islock_proof_verified;   // kept for a verified lock
+    size_t                                             m_islock_proof_inputs_verified{0};
+    size_t                                             m_islock_proof_inputs_kept{0};
+    // A proof of a lock not held may be in the map: one was remembered for a
+    // txid not held, or a lock left a store since the last look (the stores'
+    // erased() sum then).
+    bool                                               m_islock_proof_unheld{false};
+    uint64_t                                           m_islock_proof_looked_at{0};
+    /// Drop the remembered isdlock at `it`; returns the next entry.
+    std::map<uint256, IslockProof>::iterator forget_islock_proof_locked(
+        std::map<uint256, IslockProof>::iterator it)
+    {
+        const size_t n = it->second.inputs.size();
+        if (m_islock_proof_verified.erase(it->first)) m_islock_proof_inputs_verified -= n;
+        else m_islock_proof_inputs_kept -= n;
+        return m_islock_proofs.erase(it);
+    }
     // The verified store's byte cap: a safety bound, not the lifetime rule.
     // Dash Core signers stop locking once locked txs take half of a default
     // mempool (250 MB of Core's memory accounting, instantsend/signing.cpp:

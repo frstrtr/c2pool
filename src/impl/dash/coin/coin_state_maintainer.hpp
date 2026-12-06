@@ -1550,9 +1550,9 @@ private:
                 ? m_state.mempool().keep_unverifiable_islock(txid, restore->claims, restore->marked_at)
                 : m_state.mempool().keep_unverifiable_islock(txid, inputs);
             // The isdlock of a new exclusion-only hold is kept for the lock
-            // file; a hold keeps its first one, and a copy over the sub-cap
-            // (which claims nothing) is not kept.
-            if (k.kept && !k.over_cap && !held_before)
+            // file; a hold keeps its first one (a copy over the sub-cap, which
+            // claims nothing, is kept only for a hold already there).
+            if (k.kept && !held_before)
                 m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
             if (restore) return k.kept ? IsdlockAdoption::Kept : IsdlockAdoption::Refused;
             const std::string head = "[ISLOCK] unverifiable isdlock txid="

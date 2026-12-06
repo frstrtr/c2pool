@@ -177,6 +177,16 @@ public:
     /// pinned one is passed over by oldest_unpinned_exclusion_only. The pin
     /// belongs to this hold: it leaves with it, and a later hold of the txid
     /// starts unpinned. Returns false when `txid` is not exclusion-only.
+    /// The exclusion-only lock `txid` is pinned.
+    bool pinned(const uint256& txid) const
+    {
+        const auto it = m_excl_marked.find(txid);
+        const auto lit = m_locks.find(txid);
+        if (it == m_excl_marked.end() || lit == m_locks.end()) return false;
+        return m_excl_unpinned.count(ExclKey{it->second, lit->second.seq, txid}) == 0;
+    }
+    /// Locks that left the store, in all (erase, clear).
+    uint64_t erased() const { return m_erased; }
     bool pin_exclusion_only(const uint256& txid, bool pin)
     {
         const auto it = m_excl_marked.find(txid);
@@ -303,6 +313,7 @@ public:
         unmark_exclusion_only(txid, l);
         unorder(txid, l);
         m_locks.erase(it);
+        ++m_erased;
         return true;
     }
 
@@ -419,6 +430,7 @@ public:
 
     void clear()
     {
+        ++m_erased;
         m_locks.clear();
         m_by_outpoint.clear();
         m_by_block.clear();
@@ -534,6 +546,7 @@ private:
     size_t                                  m_excl_inputs{0};
     std::map<Outpoint, std::set<uint256>>   m_contested;     // contested outpoint -> co-claimants
     uint64_t                                m_next_seq{0};
+    uint64_t                                m_erased{0};
     uint64_t                                m_input_steps{0};
     size_t                                  m_bytes{0};
 };

@@ -4266,6 +4266,62 @@ TEST(DashIslockPersist, TheIsdlocksKeptForTheFileAreBoundedByInputs)
     EXPECT_LE(mp.islock_proof_inputs(), 100'000u);
 }
 
+// The isdlocks of verified locks have their own bound: exclusion-only holds
+// whose claims dropped after their isdlock was kept do not keep a verified
+// lock's isdlock, and so the lock, out of the file.
+TEST(DashIslockPersist, AVerifiedLockIsSavedAfterExclusionOnlyHoldsShrank)
+{
+    VerdictRig r(84);
+    Mempool& mp = r.st.mempool();
+    const int64_t now = std::time(nullptr);
+    for (uint32_t k = 0; k < 6; ++k) {   // 6 isdlocks of 20,000 inputs, each hold left with 1
+        std::vector<std::pair<uint256, uint32_t>> in;
+        for (uint32_t i = 0; i < 20'000; ++i) in.emplace_back(id256(8, k), i);
+        const uint256 x = id256(9, k);
+        r.m.on_islock(x, in);
+        ASSERT_TRUE(mp.keep_unverifiable_islock(x, in, now).kept) << k;
+        Mempool::IslockProof p;
+        p.inputs = in;
+        ASSERT_TRUE(mp.remember_islock_proof(x, p)) << k;
+        in.pop_back();
+        ASSERT_EQ(mp.release_refused_restored_islock(x, in), 19'999u) << k;
+        ASSERT_TRUE(mp.unverifiable_islock_kept(x)) << k;
+    }
+    ASSERT_EQ(mp.unverifiable_lock_outpoints(), 6u);
+    ASSERT_GT(mp.islock_proof_inputs(), 6u + 100'000u);
+    const uint256 w = id256(10, 0);
+    std::vector<std::pair<uint256, uint32_t>> w_in;
+    for (uint32_t i = 0; i < 5; ++i) w_in.emplace_back(id256(11, 0), i);
+    r.lock_as(IslockVerifyResult::Verified, w, w_in);
+    ASSERT_TRUE(mp.verified_islock_held(w));
+    const auto snap = r.m.islock_file_snapshot();
+    EXPECT_TRUE(std::any_of(snap.locks.begin(), snap.locks.end(),
+                            [&](const IslockRecord& l) { return l.txid == w && !l.exclusion_only; }))
+        << "the verified lock is saved";
+}
+
+// A read-back hold waiting for its slice gains no claims from a live copy of
+// its txid (as a hold over the sub-cap); after its slice it is an ordinary
+// hold again.
+TEST(DashIslockPersist, AReadBackHoldGainsNoClaimsBeforeItsSlice)
+{
+    VerdictRig r(85);
+    Mempool& mp = r.st.mempool();
+    const uint256 x = raw256(0x9a);
+    const std::pair<uint256, uint32_t> a{raw256(0x9b), 0u}, b{raw256(0x9b), 1u};
+    IslockFile f;
+    f.locks = {kept_record(x, {a}, std::time(nullptr) - 60)};
+    r.verdicts[x] = IslockVerifyResult::QuorumNotHeld;
+    ASSERT_EQ(r.m.restore_islocks(f, std::time(nullptr)).held, 1u);
+    r.lock_as(IslockVerifyResult::QuorumNotHeld, x, {a, b});
+    EXPECT_FALSE(mp.islock_owner(b).has_value()) << "no claim before its slice";
+    EXPECT_EQ(mp.unverifiable_lock_outpoints(), 1u);
+    r.verify_all();
+    EXPECT_EQ(r.m.islock_restore_stats().kept, 1u);
+    r.lock_as(IslockVerifyResult::QuorumNotHeld, x, {a, b});
+    EXPECT_EQ(mp.islock_owner(b), std::optional<uint256>(x)) << "after it, as any hold";
+}
+
 // The read-back budget, and so the file, counts every outpoint the file holds
 // for a lock: an exclusion-only lock counts its claims and its isdlock's
 // inputs (here inputs a verified lock owns, which it does not claim).
