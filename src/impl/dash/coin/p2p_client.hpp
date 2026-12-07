@@ -578,7 +578,9 @@ struct PeerSession
     struct LockDrain {
         bool     active{false};     // open (service_lock_drain closes it)
         int64_t  started{0};        // when `mempool` was sent
-        int64_t  reply_at{0};       // the first inv after it carrying a tx, dstx or clsig inv
+        uint64_t ping_nonce{0};     // the ping sent right after it
+        bool     pong_seen{false};  // its pong came: the peer has read `mempool`
+        int64_t  reply_at{0};       // the first inv after that pong carrying a tx, dstx or clsig inv
         int64_t  last_burst_at{0};  // the last inv carrying tx or dstx invs since then
         std::set<uint256> pending;  // isdlock invs asked for, not delivered yet
         uint64_t isdlock_invs{0};   // isdlock invs seen
@@ -1108,7 +1110,11 @@ private:
     //     best height come first, then Dash Core peers, then full
     //     (NODE_NETWORK) ones (lock_drain_rank), once LOCK_DRAIN_SETTLE_SEC
     //     have passed since the first handshake or LOCK_DRAIN_SETTLE_PEERS
-    //     peers are handshaked;
+    //     peers are handshaked, and once the lock checker is ready
+    //     (set_lock_drain_ready_fn: the signing quorums loaded, the header
+    //     tip synced), so the locks of the reply are verified when they
+    //     arrive; LOCK_DRAIN_READY_WAIT_SEC after the first handshake the
+    //     drain starts in any case;
     //   * while the drain is open on a peer, its tx and dstx invs are not
     //     pulled and take no dedup slot, so the pool stays fed by relay only;
     //     its isdlock invs are asked for in one getdata per inv message, at
@@ -1117,12 +1123,16 @@ private:
     //     asks are kept apart from the relay dedup (InvDedup), so a large
     //     reply evicts none of its entries; every other inv type is handled
     //     as always;
-    //   * the drain stays open until its reply has come and ended: the reply
-    //     starts with the first inv after `mempool` carrying a tx, dstx or
-    //     clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC have passed
-    //     since then and LOCK_DRAIN_QUIET_SEC since the last inv carrying tx
-    //     or dstx invs (lock_drain_open). Dash Core sends tx invs to an
-    //     inbound peer only at its inv trickle, 5 s apart on average
+    //   * the drain stays open until its reply has come and ended. A ping
+    //     goes right after `mempool`: Dash Core reads a peer's messages in
+    //     order and holds the next one while that peer's getdata requests are
+    //     being served (net_processing.cpp:5899-5915@v24.0.5), sending
+    //     relayed tx invs meanwhile, so its pong marks that `mempool` has been
+    //     read. The reply starts with the first inv after that pong carrying a
+    //     tx, dstx or clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC
+    //     have passed since then and LOCK_DRAIN_QUIET_SEC since the last inv
+    //     carrying tx or dstx invs (lock_drain_open). Dash Core sends tx invs
+    //     to an inbound peer only at its inv trickle, 5 s apart on average
     //     (net_processing.cpp:187, :6617-6620), and the whole reply in one
     //     trickle; the tail covers a first marker that is not the reply (a
     //     ChainLock relayed meanwhile). LOCK_DRAIN_CAP_SEC after the request
@@ -1133,7 +1143,8 @@ private:
     //     its isdlocks not delivered yet may be asked for by the next one;
     //   * an isdlock the drain asked for reaches the isdlock handler like any
     //     other, marked as drained (IsdLockEvent::from_drain): the maintainer
-    //     adopts it but does not ask peers for its tx.
+    //     adopts it but never asks peers for its tx, also not when a block
+    //     holding the tx later leaves the active chain.
     // OFF by default; main_dash arms it with the MSG_TX pull, which sends no
     // other `mempool`.
 public:
@@ -1141,6 +1152,7 @@ public:
     static constexpr int64_t  LOCK_DRAIN_QUIET_SEC    = 3;
     static constexpr int64_t  LOCK_DRAIN_CAP_SEC      = 600;
     static constexpr int64_t  LOCK_DRAIN_SETTLE_SEC   = 10;
+    static constexpr int64_t  LOCK_DRAIN_READY_WAIT_SEC = 600;
     static constexpr size_t   LOCK_DRAIN_SETTLE_PEERS = 3;
     static constexpr size_t   LOCK_DRAIN_PEERS        = 2;
     static constexpr size_t   LOCK_DRAIN_MAX_ATTEMPTS = 4;
@@ -1154,6 +1166,7 @@ public:
     static constexpr size_t   LOCK_DRAIN_WATCH_CAP    = 50'000;
 private:
     bool     m_lock_drain_enabled{false};
+    std::function<bool()> m_lock_drain_ready_fn;   // the lock checker is ready; unset = ready
     int64_t  m_first_handshake_at{0};
     size_t   m_lock_drains_done{0};      // drains closed with the peer connected
     size_t   m_lock_drain_attempts{0};   // `mempool` requests sent by the drain
@@ -1829,6 +1842,19 @@ public:
     /// honest answer to "how far behind are we" — a single lagging member
     /// cannot walk it backwards.
     uint32_t best_peer_height() const { return m_best_peer_height; }
+    /// The median start height of the handshaked peers that announced a
+    /// height above 0: the lower middle one for an even count; 0 when there
+    /// is none.
+    uint32_t median_peer_start_height() const
+    {
+        std::vector<uint32_t> h;
+        for (const auto& p : m_pool)
+            if (p->handshake.complete() && p->start_height > 0) h.push_back(p->start_height);
+        if (h.empty()) return 0;
+        const size_t mid = (h.size() - 1) / 2;
+        std::nth_element(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(mid), h.end());
+        return h[mid];
+    }
     const std::string& chain_label() const { return m_chain_label; }
     int64_t peer_uptime_sec() const {
         auto* p = described(); return p ? p->age_sec() : 0;
@@ -2426,6 +2452,9 @@ public:
 
     /// Arm the lock drain (see LOCK DRAIN above). OFF by default.
     void set_lock_drain(bool on) { m_lock_drain_enabled = on; }
+    /// Whether the lock checker is ready (see LOCK DRAIN); called on the
+    /// pool tick. Unset: ready.
+    void set_lock_drain_ready_fn(std::function<bool()> fn) { m_lock_drain_ready_fn = std::move(fn); }
     bool lock_drain_enabled() const { return m_lock_drain_enabled; }
     size_t   lock_drains_done()          const { return m_lock_drains_done; }
     size_t   lock_drain_attempts()       const { return m_lock_drain_attempts; }
@@ -4953,6 +4982,9 @@ private:
         if (handshaked_peer_count() < LOCK_DRAIN_SETTLE_PEERS
             && now - m_first_handshake_at < LOCK_DRAIN_SETTLE_SEC)
             return;
+        if (m_lock_drain_ready_fn && now - m_first_handshake_at < LOCK_DRAIN_READY_WAIT_SEC
+            && !m_lock_drain_ready_fn())
+            return;
         PeerSession* best = nullptr;
         int best_rank = -1;
         for (auto& up : m_pool) {
@@ -4992,7 +5024,10 @@ private:
         ++m_lock_drain_attempts;
         auto msg = message_mempool::make_raw();
         p.write(msg);
-        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool -> " << p.key
+        p.lock_drain.ping_nonce = core::random::random_nonce() | 1u;
+        auto ping = message_ping::make_raw(p.lock_drain.ping_nonce);
+        p.write(ping);
+        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool + ping -> " << p.key
                  << " (" << p.subver << " height=" << p.start_height << " services=0x"
                  << std::hex << p.services << std::dec << "); its isdlock invs are asked"
                     " for and its tx invs are not pulled until its reply has ended (at"
@@ -5492,6 +5527,10 @@ private:
         // ping. That isolation is the difference between a pool and a pool that
         // holds dead sockets open forever.
         const bool matched = p->liveness.on_pong(msg->m_nonce, now_sec());
+        // The lock drain's ping: the peer has read the `mempool` before it.
+        if (p->lock_drain.active && p->lock_drain.ping_nonce != 0
+            && msg->m_nonce == p->lock_drain.ping_nonce)
+            p->lock_drain.pong_seen = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] pong from " << p->key
                         << " (nonce=" << msg->m_nonce
                         << (matched ? ") — ping answered" : ") — unsolicited/stale");
@@ -5544,7 +5583,7 @@ private:
                 else if (inv.m_type == inventory_type::clsig)
                     has_clsig = true;
             }
-            if (d.reply_at == 0 && (has_tx || has_clsig)) d.reply_at = now;
+            if (d.reply_at == 0 && d.pong_seen && (has_tx || has_clsig)) d.reply_at = now;
             if (d.reply_at != 0 && has_tx) d.last_burst_at = now;
         }
         for (auto& inv : msg->m_invs)
