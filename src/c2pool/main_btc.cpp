@@ -2524,51 +2524,17 @@ int main(int argc, char* argv[])
                                                                      nmc_p2sh_split->owner_script.size())))
                      << " (" << owner_src << ")";
         }
-        mm_manager->set_payout_provider(
-            [p2p_node_raw, auto_ratchet, split = std::shared_ptr<const c2pool::merged::AuxP2shSplit>(nmc_p2sh_split)](
-                uint32_t chain_id, uint64_t coinbase_value)
-            -> std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
-        {
-            if (!p2p_node_raw) return {};
-            auto best = p2p_node_raw->best_share_hash();
-            if (best.IsNull()) return {};
-            auto guard = p2p_node_raw->read_tracker();
-            if (!guard) return {};
-            auto& tracker = *guard;
-            if (!tracker.chain.contains(best)) return {};
-            // The NMC split (impl/btc/coin/nmc_payouts.hpp): the aux block
-            // target is the best share's min_header bits; the donation and
-            // PPLNS remainder go to the single P2PKH key
-            // (c2pool::merged::merged_donation_script, merged_donation.hpp),
-            // the BTC coinbase keeping its own version-dependent donation.
-            // The operator's V35 rules apply while the version policy mints
-            // V35 (AutoRatchet::mint_version_peek); from V36 the split is
-            // canonical.
-            std::map<std::vector<unsigned char>, uint64_t> payouts_map;
-            try {
-                payouts_map = btc::nmc_merged_payouts(tracker, best, chain_id, coinbase_value,
-                                                      auto_ratchet->mint_version_peek(), *split);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[BTC-MM] get_merged_expected_payouts threw: "
-                            << e.what();
-                return {};
-            }
-            std::vector<std::pair<std::vector<unsigned char>, uint64_t>> result;
-            result.reserve(payouts_map.size());
-            for (auto& [script, amount] : payouts_map)
-                if (amount >= 1) result.emplace_back(script, amount);
-            std::sort(result.begin(), result.end());
-            return result;
-        });
-        // Fresh aux tip / commitment -> repush stratum jobs so miners never mine
-        // a stale aux commitment (a stale commitment => any NMC block found is
-        // orphaned). refresh_aux_work posts this on the io_context.
-        mm_manager->set_on_work_changed(
-            [ws = work_source.get()]() { ws->bump_work_generation(); });
-        // Provider is live now; force the first rebuild so the commitment is
-        // populated on the next job build (refresh_aux_work otherwise rebuilds
-        // only on aux-tip change; build_connection_coinbase also honours this).
-        mm_manager->mark_pplns_dirty();
+        // The provider (impl/btc/coin/nmc_payouts.hpp, KAT-driven): the NMC
+        // split at the best share, the operator's V35 rules while the version
+        // policy mints V35 (AutoRatchet::mint_version_peek), else canonical;
+        // the aux donation and PPLNS remainder go to the single P2PKH key
+        // (merged_donation_script), the BTC coinbase keeping its own
+        // version-dependent donation. A fresh aux tip or commitment re-pushes
+        // stratum jobs (a stale commitment would orphan any NMC block found).
+        btc::wire_nmc_merged_payouts(
+            mm_manager.get(), p2p_node_raw,
+            [auto_ratchet]() { return auto_ratchet->mint_version_peek(); },
+            std::shared_ptr<const c2pool::merged::AuxP2shSplit>(nmc_p2sh_split), work_source.get());
         LOG_INFO << "[BTC-MM] payout provider + work-change hook wired ("
                  << mm_manager->chain_count() << " aux chain(s))";
     }
@@ -3299,13 +3265,8 @@ int main(int argc, char* argv[])
              halving = chain_params.subsidy_halving_interval, testnet, last_payouts]()
             -> nlohmann::json {
                 if (!p2p_node_raw) return nlohmann::json::object();
-                // best_share_hash() takes its OWN try-shared-lock; read it BEFORE
-                // read_tracker() so we never re-enter the same shared_mutex from a
-                // thread already holding it (the nested-acquire hazard the DASH
-                // lane calls out at main_dash.cpp).
-                const uint256 best = p2p_node_raw->best_share_hash();
                 const uint32_t tip = header_chain.height();
-                if (best.IsNull() || tip == 0) return nlohmann::json::object();
+                if (tip == 0) return nlohmann::json::object();
                 // Difficulty epoch bits: GBT block bits when a stratum session has
                 // built work; on a zero-rig relay that never built any, fall back
                 // to the header follower's own tip bits.
@@ -3317,6 +3278,11 @@ int main(int argc, char* argv[])
                     std::lock_guard<std::mutex> l(last_payouts->m);
                     return last_payouts->j;
                 }
+                // btc::NodeImpl::best_share_hash() takes no lock of its own: it
+                // reads the tracker's verified chain, so it is read under the
+                // guard.
+                const uint256 best = p2p_node_raw->best_share_hash();
+                if (best.IsNull()) return nlohmann::json::object();
                 auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
                 (void)dv;
                 auto out = btc::dashboard::pplns_payouts_current(
