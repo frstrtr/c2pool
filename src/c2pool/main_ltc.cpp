@@ -8055,12 +8055,13 @@ int main(int argc, char* argv[]) {
                     // shares immediately with whatever depth it has)
                     {
                         auto& tracker = p2p_node->tracker();
-                        if (tracker.chain.contains(p.prev_share_hash)) {
+                        // The first 5 mints only: the depth walk runs for them.
+                        static int depth_log = 0;
+                        if (depth_log < 5 && tracker.chain.contains(p.prev_share_hash)) {
+                            ++depth_log;
                             auto depth = tracker.chain.get_height(p.prev_share_hash);
-                            static int depth_log = 0;
-                            if (depth_log++ < 5)
-                                LOG_INFO << "[Pool] Creating share at chain depth " << depth
-                                         << " prev=" << p.prev_share_hash.GetHex().substr(0, 16);
+                            LOG_INFO << "[Pool] Creating share at chain depth " << depth
+                                     << " prev=" << p.prev_share_hash.GetHex().substr(0, 16);
                         }
                     }
 
