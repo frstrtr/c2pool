@@ -887,6 +887,7 @@ static void k9_refusal_cause_table()
         {"inject-rate-limited-bytes", 422, State::Ready, RetryClass::RateWindow, false},
         {"inject-pool-full", 422, State::Ready, RetryClass::PoolFull, false},
         {"inject-pool-total-bytes-exceeded", 422, State::Ready, RetryClass::PoolFull, false},
+        {"inject-pool-parent-refused", 422, State::Ready, RetryClass::PoolFull, false},
         {"inject-script-check-unarmed", 422, State::BlockedNode, RetryClass::Slow, false},
         {"inject-unpriceable", 422, State::Ready, RetryClass::Unpriceable, false},
         {"inject-oversize", 422, State::Refused, RetryClass::None, false},
@@ -896,6 +897,7 @@ static void k9_refusal_cause_table()
         {"inject-bip68-unsupported", 422, State::Refused, RetryClass::None, false},
         {"inject-bad-txns-vout-range", 422, State::Refused, RetryClass::None, false},
         {"inject-spent-shaped-output", 422, State::Refused, RetryClass::None, false},
+        {"inject-bad-assetlocktx", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-too-many-inputs", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-too-many-outputs", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-scriptsig-too-large", 422, State::Refused, RetryClass::None, false},
@@ -904,6 +906,7 @@ static void k9_refusal_cause_table()
         {"inject-sandbox-unknown", 422, State::BlockedNode, RetryClass::Operator, true},
         {"inject-unknown", 422, State::BlockedNode, RetryClass::Operator, true},
         {"inject-pool-unknown", 422, State::BlockedNode, RetryClass::Operator, true},
+        {"inject-pool-not-tracked", 422, State::BlockedNode, RetryClass::Operator, true},
         {"inject-rate-limited-unknown", 422, State::BlockedNode, RetryClass::Operator, true},
         {"inject-rate-limited-peers-unknown", 422, State::BlockedNode, RetryClass::Operator, true},
         {"inject-rate-limited-peers-count", 422, State::Ready, RetryClass::RateWindow, false},
@@ -1986,7 +1989,7 @@ static void k9d_node_vocabulary()
 {
     size_t n = 0;
     const char* const* names = node_cause_names(n);
-    // Master c7a3bd0cd, copied from the node sources (see SubmitOutcome.hpp).
+    // Master 7ab5099b0, copied from the node sources (see SubmitOutcome.hpp).
     const char* master[] = {
         "ok", "inject-disabled", "inject-type-unsupported", "inject-oversize", "inject-script-check-unarmed",
         "inject-already-known", "inject-already-confirmed", "inject-unpriceable", "inject-bip68-unsupported",
@@ -1997,15 +2000,16 @@ static void k9d_node_vocabulary()
         "inject-rate-limited-peers-count", "inject-rate-limited-peers-bytes", "inject-rate-limited-peers-unknown",
         "inject-sandbox-too-many-inputs", "inject-sandbox-too-many-outputs", "inject-sandbox-scriptsig-too-large",
         "inject-sandbox-total-scriptsig-too-large", "inject-sandbox-too-many-sigops", "inject-sandbox-unknown",
+        "inject-pool-parent-refused", "inject-bad-assetlocktx", "inject-pool-not-tracked",
     };
     std::set<std::string> ours(names, names + n), want(std::begin(master), std::end(master));
     size_t pn = 0;
     const char* const* pending = pending_node_cause_names(pn);
     // N3 names (inject-tip-unknown, inject-input-spent-in-mempool) land with
     // the node PR: the tripwire below accepts them in node headers, the
-    // 32-name master equality does not count them (K9e).
+    // 35-name master equality does not count them (K9e).
     const std::set<std::string> pending_set(pending, pending + pn);
-    CHECK(ours == want, "K9d/L6: scheduler vocabulary == master node vocabulary (32 names)");
+    CHECK(ours == want, "K9d/L6: scheduler vocabulary == master node vocabulary (35 names)");
     int recognized = 0;
     for (size_t i = 0; i < n; ++i) recognized += classify_cause(names[i], 422).recognized ? 1 : 0;
     CHECK(recognized == static_cast<int>(n) && !classify_cause("inject-some-future-cause", 422).recognized,
@@ -2044,7 +2048,7 @@ static void k9d_node_vocabulary()
 }
 
 // The node slice N3 names (validate dry-run branch; they land with that node
-// PR). They stay OUT of the 32-name master list K9d pins, are recognized and
+// PR). They stay OUT of the 35-name master list K9d pins, are recognized and
 // classified on their own (never the generic unknown-cause alert), and the
 // drift tripwire accepts them once the node headers carry them.
 static void k9e_pending_n3_vocabulary()
@@ -2058,7 +2062,7 @@ static void k9e_pending_n3_vocabulary()
           "K9e: the pending N3 names");
     bool disjoint = true;
     for (const auto& s : ps) disjoint &= !ms.count(s);
-    CHECK(disjoint && m == 32, "K9e: none of them is in the master list (still 32 names)");
+    CHECK(disjoint && m == 35, "K9e: none of them is in the master list (still 35 names)");
     for (const auto& s : ps) {
         const Outcome o = classify_cause(s, 422);
         CHECK(o.recognized && !(o.next == State::BlockedNode && o.retry == RetryClass::Operator),
