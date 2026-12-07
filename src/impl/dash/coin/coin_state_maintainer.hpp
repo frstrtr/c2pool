@@ -2797,6 +2797,21 @@ public:
         m_on_sml_rerequest = std::move(fn);
     }
 
+    /// Wall-clock tick (main_dash calls it once a second on the io thread).
+    ///
+    /// The SML re-request (m_sml_resync, min_quiet 4 s) and the 30 s
+    /// doomed-tip demote are both decided inside check_tip_body_overdue(),
+    /// and before this tick that function ran only on maintainer EVENTS:
+    /// on_new_tip, on_mnlistdiff and on_mempool_tx. When the mempool is quiet
+    /// there are no events, so a tip-change getmnlistd that got no reply was
+    /// re-asked only when the next tx happened to arrive. On mainnet
+    /// 2026-12-07 that took 27-48 s, the rigs kept hashing on the old tip the
+    /// whole time, and a block found 21 s after the other block's ChainLock
+    /// was orphaned (h=2584571). The tick lets the configured 4 s re-ask fire
+    /// at 4 s. It changes WHEN the existing checks run, not what they decide:
+    /// the watchdog is time-based, so extra calls never add requests.
+    void on_clock_tick() { check_tip_body_overdue(); }
+
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
     /// CreditPoolDb::write_state). Invoked from on_mnlistdiff after an accepted
     /// diff re-anchors the pool, with the same (blockHash, height) the SML persist
@@ -3831,8 +3846,8 @@ private:
     /// old-tip work — past the propagation window that work is knowingly
     /// doomed, and refusing (dashd fallback / not-populated) is the safe
     /// state. Promotion re-arms the serve tip when the inputs finally land.
-    /// The maintainer owns no timer, so this is checked opportunistically on
-    /// every maintainer event (mempool relay being the high-cadence clock).
+    /// The maintainer owns no timer: this runs on every maintainer event and
+    /// on main_dash's 1 s on_clock_tick(), so a quiet mempool cannot delay it.
     void check_tip_body_overdue() {
         if (!m_body_first_serve_tip || !m_tip_body_pending) return;
 

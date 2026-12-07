@@ -1490,6 +1490,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
+    # Source pin: main_dash must wire the 1 s maintainer tick + second tip ask.
+    target_compile_definitions(test_dash_coin_state_maintainer PRIVATE
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
     gtest_add_tests(test_dash_coin_state_maintainer "" AUTO)
 
     # NodeImpl embedded coin-state HOLD KAT -- constructs a real NodeImpl, so

@@ -1965,6 +1965,10 @@ public:
     /// TEST-ONLY: record a non-server strike directly (stands in for the live
     /// NOTFOUND/stall path the archival-rotation KATs demote a peer through).
     void note_bulk_nonserver_for_test(const std::string& key) { note_bulk_nonserver(key); }
+    /// TEST-ONLY: record `key` as the peer that announced block `hash`, as a
+    /// block inv does.
+    void record_block_announcer_for_test(const uint256& hash, const std::string& key)
+    { record_block_announcer(hash, key); }
     // ── archival outbound-rotation pump — test seams ──────────────────────
     /// TEST-ONLY: master switch. Default ON; OFF restores the byte-identical
     /// pre-port frozen-full-pool behaviour (the RED arm of the acquisition KATs).
@@ -2768,6 +2772,60 @@ public:
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+    }
+
+    /// Tip-change SECOND carrier. send_getmnlistd() asks m_primary only, and a
+    /// peer that does not have the block yet does not answer: Dash Core
+    /// v24.0.5 sends nothing back for a diff it cannot build and scores the
+    /// asking peer 1 point (src/net_processing.cpp:5629-5651). On mainnet
+    /// 2026-12-07 the pinned primary left 7.6% of 829 tip asks unanswered for
+    /// more than 4 s. Ask one more peer, not the primary, at the same moment.
+    /// Both replies carry the same (base, target): the first is applied, the
+    /// second is the maintainer's "diff target already held" no-op, and a
+    /// reply that lands after a newer tip is the base-continuity reject that
+    /// keeps the state. Every reply is still checked against the block's own
+    /// cbTx before it is used.
+    ///
+    /// The peer that announced the block holds it, so it is asked first;
+    /// otherwise the next peer in rotation. This ask does NOT become
+    /// m_last_stateful_peer: that slot names the carrier a later re-ask
+    /// strikes as a non-server (send_getmnlistd_reask), and it must stay the
+    /// carrier of the rotating/fold ask, not this extra one.
+    ///
+    /// Incremental asks only: a ZERO base asks for the full list, too large to
+    /// ask for twice. Returns the peer asked, or empty when none qualified.
+    std::string send_getmnlistd_second(const uint256& base_block_hash,
+                                       const uint256& block_hash)
+    {
+        if (base_block_hash.IsNull()) return {};
+        PeerSession* p = nullptr;
+        if (PeerSession* a = announced_source(block_hash);
+            a && a != m_primary && dash::coin::getmnlistd_emit_eligible(a->version))
+            p = a;
+        // Else the same order as next_stateful_peer() (round-robin,
+        // block-serving peers first, the same capability filter), minus the
+        // primary. Not next_stateful_peer() itself: it skips the last carrier
+        // first, so with one other peer it would keep returning the primary.
+        const std::size_t n = m_pool.size();
+        for (int pass = 0; pass < 2 && !p; ++pass) {
+            for (std::size_t i = 0; i < n; ++i) {
+                PeerSession* c = m_pool[(m_stateful_rr + i) % n].get();
+                if (c == m_primary || !c->handshake.complete()) continue;
+                if (pass == 0 && !bulk_eligible(c)) continue;
+                if (!dash::coin::getmnlistd_emit_eligible(c->version)) continue;
+                m_stateful_rr = (m_stateful_rr + i + 1) % n;
+                p = c;
+                break;
+            }
+        }
+        if (!p) return {};
+        LOG_INFO << "[COIN-P2P] getmnlistd(second) -> peer=" << p->key
+                 << " base=" << base_block_hash.GetHex()
+                 << " target=" << block_hash.GetHex();
+        auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
+        p->write(msg);
+        p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+        return p->key;
     }
 
     /// TIMEOUT RE-ASK of the STATEFUL getmnlistd leg — the recovery half of
