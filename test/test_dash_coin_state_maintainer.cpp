@@ -889,14 +889,21 @@ TEST(DashCoinStateMaintainer, MainDashWiresClockTickAndSecondTipAsk) {
         const auto c = line.find("//");
         code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
     }
-    EXPECT_NE(code.find("maintainer->on_clock_tick()"), std::string::npos)
-        << "the 1 s maintainer tick is not wired";
+    const auto tick   = code.find("maintainer->on_clock_tick()");
+    const auto rearm  = code.find("maint_clock_timer.async_wait(*maint_clock_tick)");
+    ASSERT_NE(tick, std::string::npos) << "the 1 s maintainer tick is not wired";
+    ASSERT_NE(rearm, std::string::npos) << "the maintainer tick is never armed";
     EXPECT_NE(code.find("maint_clock_timer.expires_after(std::chrono::seconds(1))"),
               std::string::npos)
         << "the maintainer tick must re-arm every 1 s";
-    EXPECT_NE(code.find("cp->send_getmnlistd_second(m->sml_current_hash(), new_tip)"),
+    // The handler re-arms BEFORE it ticks, so an exception from the tick
+    // cannot stop the clock (the first async_wait is the one in the handler).
+    EXPECT_LT(rearm, tick) << "re-arm the timer before calling on_clock_tick()";
+    // The second tip ask only at the live tip (not during header catch-up).
+    EXPECT_NE(code.find("if (hc->is_synced())\n"
+                        "                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip)"),
               std::string::npos)
-        << "the tip-change path must ask a second peer";
+        << "the tip-change path must ask a second peer, and only when synced";
 }
 
 // H-7 base-continuity: once the SML is current at block A, an INCREMENTAL diff

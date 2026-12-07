@@ -9402,8 +9402,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     cp->send_getmnlistd(m->sml_current_hash(), new_tip);
                     // A second peer at the same moment: the primary may not
                     // have the block yet and then never answers (see
-                    // CoinClient::send_getmnlistd_second).
-                    cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
+                    // CoinClient::send_getmnlistd_second). Only at the live
+                    // tip: during header catch-up each batch tip would double
+                    // a diff that can span days.
+                    if (hc->is_synced())
+                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
                 }
                 // #739 + stale-payee window close: event-driven stale-work
                 // notify. INVALIDATE the template cache FIRST (mirrors the
@@ -12701,9 +12704,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         [&maint_clock_timer, maint_clock_tick, &maintainer](
             const boost::system::error_code& ec) {
             if (ec) return;   // cancelled at shutdown
-            if (maintainer) maintainer->on_clock_tick();
+            // Re-arm FIRST: if the tick throws, the run loop logs it and goes
+            // on, and the clock must still be running for the next second.
             maint_clock_timer.expires_after(std::chrono::seconds(1));
             maint_clock_timer.async_wait(*maint_clock_tick);
+            if (maintainer) maintainer->on_clock_tick();
         };
     maint_clock_timer.expires_after(std::chrono::seconds(1));
     maint_clock_timer.async_wait(*maint_clock_tick);

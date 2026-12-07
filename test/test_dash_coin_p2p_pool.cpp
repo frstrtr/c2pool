@@ -3228,3 +3228,50 @@ TEST(DashTipSml, tip_getmnlistd_second_ask_skips_full_list_and_lone_primary)
     EXPECT_TRUE(lone.client.send_getmnlistd_second(hash_n(7301), hash_n(7302)).empty());
     EXPECT_EQ(lone.session(1)->msgs_sent, p1_before);
 }
+
+// The peer that announced the block holds it, so it gets the second ask ahead
+// of the rotation; an announcement by the primary falls back to the rotation.
+TEST(DashTipSml, tip_getmnlistd_second_ask_prefers_the_block_announcer)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    rig.handshake_services(4, SVC_FULL);
+
+    for (int round = 0; round < 4; ++round) {
+        const uint256 tip = hash_n(7500 + round);
+        rig.client.record_block_announcer_for_test(tip, PoolRig::peer_key(3));
+        EXPECT_EQ(rig.client.send_getmnlistd_second(hash_n(7499), tip), PoolRig::peer_key(3))
+            << "round " << round << ": the announcer must be asked, not the next in rotation";
+    }
+
+    const uint256 own = hash_n(7600);
+    rig.client.record_block_announcer_for_test(own, PoolRig::peer_key(1));
+    const std::string k = rig.client.send_getmnlistd_second(hash_n(7499), own);
+    EXPECT_FALSE(k.empty());
+    EXPECT_NE(k, PoolRig::peer_key(1)) << "an announcing primary never gets the second ask";
+}
+
+// The second ask must not take over the "last carrier" slot: a later re-ask
+// strikes the carrier of the rotating (fold) ask that stayed silent, never the
+// peer that only got the extra tip ask.
+TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+
+    const std::string x = rig.client.select_stateful_peer_key_for_test();  // fold carrier
+    ASSERT_FALSE(x.empty());
+    const std::string y = rig.client.send_getmnlistd_second(hash_n(7700), hash_n(7701));
+    ASSERT_FALSE(y.empty());
+    ASSERT_NE(x, y);
+
+    rig.client.send_getmnlistd_reask(hash_n(7700), hash_n(7702));
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(x), 1)
+        << "the silent fold carrier is the one struck";
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(y), 0)
+        << "the second tip peer must not be struck for the fold's silence";
+}
