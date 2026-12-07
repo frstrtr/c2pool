@@ -2555,6 +2555,12 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_relay_locks.pin_exclusion_only(txid, false);
     }
+    /// The exclusion-only hold of `txid` is pinned (pin_restored_islock).
+    bool restored_islock_pinned(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.pinned(txid);
+    }
     /// Exclusion-only locks the expiry or the sub-cap released, in all.
     uint64_t unverifiable_locks_released() const
     {

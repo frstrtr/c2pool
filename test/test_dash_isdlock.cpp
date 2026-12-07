@@ -4316,8 +4316,16 @@ TEST(DashIslockPersist, AReadBackHoldGainsNoClaimsBeforeItsSlice)
     r.lock_as(IslockVerifyResult::QuorumNotHeld, x, {a, b});
     EXPECT_FALSE(mp.islock_owner(b).has_value()) << "no claim before its slice";
     EXPECT_EQ(mp.unverifiable_lock_outpoints(), 1u);
+    std::vector<bool> pinned_at_verdict;   // the hold stays pinned through its own verdict
+    r.m.set_islock_verify_fn([&](const std::vector<std::pair<uint256, uint32_t>>&, const uint256& t,
+                                 const uint256&, const std::array<uint8_t, 96>&) {
+        pinned_at_verdict.push_back(mp.restored_islock_pinned(t));
+        return IslockVerifyResult::QuorumNotHeld;
+    });
     r.verify_all();
     EXPECT_EQ(r.m.islock_restore_stats().kept, 1u);
+    EXPECT_EQ(pinned_at_verdict, std::vector<bool>{true});
+    EXPECT_FALSE(mp.restored_islock_pinned(x)) << "unpinned after its slice";
     r.lock_as(IslockVerifyResult::QuorumNotHeld, x, {a, b});
     EXPECT_EQ(mp.islock_owner(b), std::optional<uint256>(x)) << "after it, as any hold";
 }

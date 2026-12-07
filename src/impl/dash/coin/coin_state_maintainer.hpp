@@ -58,6 +58,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <ctime>
 #include <chrono>
@@ -1401,7 +1402,7 @@ public:
                 mp.pin_restored_islock(l.txid);
                 hold = mp.unverifiable_islock_hold(l.txid);
             }
-            m_restore_queue.push_back(RestoreItem{std::move(l), mark, hold});
+            m_restore_queue.push_back(RestoreItem{std::move(l), hold});
         }
         mp.set_islock_feed_seen_at(feed);
         r.released += mp.expire_unverifiable_islocks(now);
@@ -1456,7 +1457,7 @@ public:
                 mp.unpin_restored_islock(l.txid);
                 continue;
             }
-            const RestoreMode mode{it.mark, islock_record_claims(l)};
+            const RestoreMode mode{};
             const IsdlockAdoption verdict =
                 adopt_isdlock(l.inputs, l.txid, l.cycle_hash, l.sig, {}, /*ask_for_tx=*/false, &mode);
             mp.unpin_restored_islock(l.txid);
@@ -1517,17 +1518,13 @@ private:
     }
     /// How adopt_isdlock ended.
     enum class IsdlockAdoption : uint8_t { NoVerifier, Verified, Kept, Refused };
-    /// A lock read back by verify_restored_islocks: no line per lock; an
-    /// exclusion-only lock is marked at `marked_at` and claims `claims`.
-    struct RestoreMode {
-        int64_t                                          marked_at{0};
-        const std::vector<std::pair<uint256, uint32_t>>& claims;
-    };
+    /// A lock read back by verify_restored_islocks: no line per lock, and
+    /// with "signing quorum not held" its pinned hold stays as it is.
+    struct RestoreMode {};
     /// A read-back lock waiting for verify_restored_islocks, with the hold
     /// restore_islocks made for it (nullopt: none was made).
     struct RestoreItem {
         IslockRecord                            lock;
-        int64_t                                 mark{0};
         std::optional<Mempool::UnverifiableHold> hold;
     };
     /// The hold restore_islocks made for `it` is still there: the same mark
@@ -1545,16 +1542,20 @@ private:
         if (!m_islock_verify) return IsdlockAdoption::NoVerifier;   // no verifier => fail closed
         const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
         if (verdict == IslockVerifyResult::QuorumNotHeld) {
+            if (restore) {
+                // A read-back lock is verified only while the hold
+                // restore_islocks made for it is there, and that hold stays
+                // pinned until after the verdict: it is kept as it is.
+                assert(m_state.mempool().restored_islock_pinned(txid));
+                return IsdlockAdoption::Kept;
+            }
             const bool held_before = m_state.mempool().unverifiable_islock_kept(txid);
-            const auto k = restore
-                ? m_state.mempool().keep_unverifiable_islock(txid, restore->claims, restore->marked_at)
-                : m_state.mempool().keep_unverifiable_islock(txid, inputs);
+            const auto k = m_state.mempool().keep_unverifiable_islock(txid, inputs);
             // The isdlock of a new exclusion-only hold is kept for the lock
             // file; a hold keeps its first one (a copy over the sub-cap, which
             // claims nothing, is kept only for a hold already there).
             if (k.kept && !held_before)
                 m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
-            if (restore) return k.kept ? IsdlockAdoption::Kept : IsdlockAdoption::Refused;
             const std::string head = "[ISLOCK] unverifiable isdlock txid="
                 + txid.GetHex().substr(0, 16) + "... cycle=" + cycle_hash.GetHex().substr(0, 16)
                 + "... (signing quorum not held) -- ";

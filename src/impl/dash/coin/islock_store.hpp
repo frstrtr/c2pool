@@ -173,10 +173,6 @@ public:
         const ExclKey& k = *m_excl_unpinned.begin();
         return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
     }
-    /// Pin the exclusion-only lock `txid` (true) or unpin it (false): a
-    /// pinned one is passed over by oldest_unpinned_exclusion_only. The pin
-    /// belongs to this hold: it leaves with it, and a later hold of the txid
-    /// starts unpinned. Returns false when `txid` is not exclusion-only.
     /// The exclusion-only lock `txid` is pinned.
     bool pinned(const uint256& txid) const
     {
@@ -187,6 +183,10 @@ public:
     }
     /// Locks that left the store, in all (erase, clear).
     uint64_t erased() const { return m_erased; }
+    /// Pin the exclusion-only lock `txid` (true) or unpin it (false): a
+    /// pinned one is passed over by oldest_unpinned_exclusion_only. The pin
+    /// belongs to this hold: it leaves with it, and a later hold of the txid
+    /// starts unpinned. Returns false when `txid` is not exclusion-only.
     bool pin_exclusion_only(const uint256& txid, bool pin)
     {
         const auto it = m_excl_marked.find(txid);
