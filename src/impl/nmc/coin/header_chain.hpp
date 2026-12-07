@@ -660,6 +660,10 @@ struct NMCChainParams {
     // At and after it a block template activates the segwit rule, and its
     // coinbase carries the witness commitment. -1 (unset): never.
     int32_t segwit_height{-1};
+
+    // subsidy_halving_interval: consensus.nSubsidyHalvingInterval, from
+    // namecoin-core src/kernel/chainparams.cpp (210000; regtest 150).
+    uint32_t subsidy_halving_interval{210'000u};
     bool is_segwit_active(int32_t height) const { return segwit_height >= 0 && height >= segwit_height; }
 
     int64_t difficulty_adjustment_interval() const {
@@ -801,6 +805,7 @@ struct NMCChainParams {
         p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
         p.auxpow_activation_height = 0;
         p.segwit_height = 0;        // CRegTestParams consensus.SegwitHeight
+        p.subsidy_halving_interval = 150;   // CRegTestParams consensus.nSubsidyHalvingInterval
         return p;
     }
 
