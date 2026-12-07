@@ -38,6 +38,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <map>
 #include <optional>
 #include <utility>
@@ -831,6 +833,70 @@ TEST(DashCoinStateMaintainer, DiffPhaseReRequestFiresBoundedThenDefersToDemote) 
     // boundary) — it never promoted into a dmn-stale serve. The clamped re-ask
     // only tries to heal the stall sooner; the demote gate is untouched.
     EXPECT_TRUE(m.tip_body_pending());
+}
+
+// Orphan h=2584571 (mainnet 2026-12-07): the tip-change getmnlistd got no
+// answer and the mempool was quiet, so no maintainer event ran the re-ask
+// check; it fired 27 s late, and the rigs hashed on the old tip meanwhile.
+// on_clock_tick() (main_dash: once a second) must fire the same re-ask at the
+// configured ~4 s with NO mempool, mnlistdiff or tip events at all.
+TEST(DashCoinStateMaintainer, ClockTickFiresSmlReRequestWithoutAnyEvent) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_body_first_serve_tip(true);
+    m.set_tip_body_overdue_secs(30);
+
+    int64_t now = 2000;
+    m.set_now_fn([&now]() { return now; });
+
+    std::vector<std::pair<uint256, uint256>> reqs;
+    std::vector<int64_t> req_times;
+    m.set_on_sml_rerequest(
+        [&reqs, &req_times, &now](const uint256& base, const uint256& target) {
+            reqs.emplace_back(base, target);
+            req_times.push_back(now);
+        });
+
+    arm_cp_and_payee_at(st, PREV_HASH, H - 1);
+    st.set_have_sml(true);
+    st.set_sml_current_hash(raw256(0xCD));
+    m.on_new_tip(H - 1, PREV_HASH, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    ASSERT_TRUE(m.tip_body_pending()) << "SML one behind the tip holds it pending";
+
+    // Only the clock from here on: no on_mempool_tx, on_mnlistdiff or
+    // on_new_tip call, exactly the quiet-mempool case of 2026-12-07.
+    for (now = 2001; now <= 2010; ++now) m.on_clock_tick();
+
+    ASSERT_EQ(reqs.size(), 1u)
+        << "one re-ask inside the first 10 s, driven by the tick alone";
+    EXPECT_GE(req_times[0], 2004) << "not before min_quiet (4 s)";
+    EXPECT_LE(req_times[0], 2006) << "within a tick or two of min_quiet";
+    EXPECT_EQ(reqs[0].first,  raw256(0xCD)) << "base = where the SML is";
+    EXPECT_EQ(reqs[0].second, PREV_HASH)    << "target = the header tip";
+}
+
+// main_dash.cpp must actually run the tick and the second tip ask; the unit
+// KATs above prove nothing if the wiring is dropped. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashWiresClockTickAndSecondTipAsk) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    EXPECT_NE(code.find("maintainer->on_clock_tick()"), std::string::npos)
+        << "the 1 s maintainer tick is not wired";
+    EXPECT_NE(code.find("maint_clock_timer.expires_after(std::chrono::seconds(1))"),
+              std::string::npos)
+        << "the maintainer tick must re-arm every 1 s";
+    EXPECT_NE(code.find("cp->send_getmnlistd_second(m->sml_current_hash(), new_tip)"),
+              std::string::npos)
+        << "the tip-change path must ask a second peer";
 }
 
 // H-7 base-continuity: once the SML is current at block A, an INCREMENTAL diff

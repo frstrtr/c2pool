@@ -9398,7 +9398,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // longer strand the request base ahead of the cursor (the
                 // reception-time sml_base tracker's latch); the next advance
                 // re-requests the same contiguous span and is accepted.
-                if (cp && m) cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                if (cp && m) {
+                    cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                    // A second peer at the same moment: the primary may not
+                    // have the block yet and then never answers (see
+                    // CoinClient::send_getmnlistd_second).
+                    cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
+                }
                 // #739 + stale-payee window close: event-driven stale-work
                 // notify. INVALIDATE the template cache FIRST (mirrors the
                 // #770/#772 fire_refresh trio: invalidate + bump + notify) so the
@@ -12680,6 +12686,27 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         };
     mn_service_timer.expires_after(std::chrono::seconds(3));
     mn_service_timer.async_wait(*mn_service_tick);
+
+    // Maintainer clock: 1 s. The SML re-request after an unanswered tip-change
+    // getmnlistd (min_quiet 4 s) and the 30 s doomed-tip demote are decided in
+    // CoinStateMaintainer::check_tip_body_overdue(), which otherwise runs only
+    // on maintainer events; with a quiet mempool the re-ask waited 27-48 s and
+    // the rigs hashed on the old tip meanwhile (orphan h=2584571, 2026-12-07).
+    // Timing only: the watchdog is time-based, so a tick never adds a request
+    // that an event at the same moment would not have sent.
+    io::steady_timer maint_clock_timer(ioc);
+    auto maint_clock_tick =
+        std::make_shared<std::function<void(const boost::system::error_code&)>>();
+    *maint_clock_tick =
+        [&maint_clock_timer, maint_clock_tick, &maintainer](
+            const boost::system::error_code& ec) {
+            if (ec) return;   // cancelled at shutdown
+            if (maintainer) maintainer->on_clock_tick();
+            maint_clock_timer.expires_after(std::chrono::seconds(1));
+            maint_clock_timer.async_wait(*maint_clock_tick);
+        };
+    maint_clock_timer.expires_after(std::chrono::seconds(1));
+    maint_clock_timer.async_wait(*maint_clock_tick);
 
     // ═════════════════════════════════════════════════════════════════════
     // SERVE-STALENESS SENTINEL — REPORT-ONLY (2026-08-07 dead-height incident)

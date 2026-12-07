@@ -2770,6 +2770,50 @@ public:
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
     }
 
+    /// Tip-change SECOND carrier. send_getmnlistd() asks m_primary only, and a
+    /// peer that does not have the block yet does not answer: on mainnet
+    /// 2026-12-07 the pinned primary left 7.6% of 829 tip asks unanswered for
+    /// more than 4 s. Ask one more peer, not the primary, at the same moment.
+    /// Both replies carry the same (base, target): the first is applied, the
+    /// second is the maintainer's "diff target already held" no-op, and a
+    /// reply that lands after a newer tip is the base-continuity reject that
+    /// keeps the state. Peer selection only; every reply is still checked
+    /// against the block's own cbTx before it is used.
+    ///
+    /// Incremental asks only: a ZERO base asks for the full list, too large to
+    /// ask for twice. Returns the peer asked, or empty when none qualified.
+    std::string send_getmnlistd_second(const uint256& base_block_hash,
+                                       const uint256& block_hash)
+    {
+        if (base_block_hash.IsNull()) return {};
+        // Same order as next_stateful_peer() (round-robin, block-serving peers
+        // first, the same capability filter), minus the primary. Not
+        // next_stateful_peer() itself: it skips the last carrier first, so with
+        // one other peer it would keep returning the primary.
+        PeerSession* p = nullptr;
+        const std::size_t n = m_pool.size();
+        for (int pass = 0; pass < 2 && !p; ++pass) {
+            for (std::size_t i = 0; i < n; ++i) {
+                PeerSession* c = m_pool[(m_stateful_rr + i) % n].get();
+                if (c == m_primary || !c->handshake.complete()) continue;
+                if (pass == 0 && !bulk_eligible(c)) continue;
+                if (!dash::coin::getmnlistd_emit_eligible(c->version)) continue;
+                m_stateful_rr = (m_stateful_rr + i + 1) % n;
+                p = c;
+                break;
+            }
+        }
+        if (!p) return {};
+        m_last_stateful_peer = p->key;
+        LOG_INFO << "[COIN-P2P] getmnlistd(second) -> peer=" << p->key
+                 << " base=" << base_block_hash.GetHex()
+                 << " target=" << block_hash.GetHex();
+        auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
+        p->write(msg);
+        p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+        return p->key;
+    }
+
     /// TIMEOUT RE-ASK of the STATEFUL getmnlistd leg — the recovery half of
     /// dashd's rotate-on-stall sync-peer behaviour, fired when the carrier we
     /// last asked did not answer in time (the tip-follow SmlResyncWatchdog
