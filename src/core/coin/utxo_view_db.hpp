@@ -349,7 +349,7 @@ public:
         if (tip_height <= keep_depth) return 0;
         uint32_t prune_below = tip_height - keep_depth;
         if (m_oldest_block_height == 0 && prune_below > 0) {
-            const uint32_t swept = remove_raw_blocks_below(prune_below, keep_depth);
+            const uint32_t swept = remove_raw_blocks_below(prune_below);
             m_oldest_block_height = prune_below;
             if (swept > 0) {
                 LOG_INFO << "[UTXO-DB] Pruned " << swept << " raw blocks below height "
@@ -372,31 +372,32 @@ public:
         return pruned;
     }
 
-    /// Remove every stored raw block below `floor`. Keys are 'F' + big-endian
-    /// height, so the first record is the lowest height: read that one key,
-    /// remove by key the keep_depth + 1 heights from it (one run's window),
-    /// repeat until the lowest stored height is at or above `floor`. One key
-    /// read per window, no body copied. Returns the heights removed.
-    uint32_t remove_raw_blocks_below(uint32_t floor, uint32_t keep_depth) {
-        uint32_t removed = 0;
-        std::optional<uint32_t> prev;
-        for (;;) {
-            std::optional<uint32_t> low;
-            const bool scanned = m_store.for_each_prefix_at(m_store.snapshot(), "F",
-                [&low](std::string_view key, std::string_view) {
-                    if (key.size() == 5)
-                        low = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
-                            | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
-                    return false;   // the first record only
-                });
-            if (!scanned || !low || *low >= floor || low == prev)
-                return removed;
-            prev = low;
-            const uint64_t end = std::min<uint64_t>(floor, uint64_t(*low) + keep_depth + 1);
-            for (uint64_t h = *low; h < end; ++h)
-                if (remove_raw_block(static_cast<uint32_t>(h)))
-                    ++removed;
-        }
+    /// Remove every stored raw block below `floor`, in one batch. Keys are
+    /// 'F' + big-endian height, so one pass over one snapshot, from the lowest
+    /// key up to the first key at or above `floor`, finds them all: one seek,
+    /// then the stored keys in order (each step loads the block that holds its
+    /// value). Only the keys found are removed. Returns the bodies removed.
+    uint32_t remove_raw_blocks_below(uint32_t floor) {
+        std::vector<std::string> found;
+        const bool scanned = m_store.for_each_prefix_at(m_store.snapshot(), "F",
+            [&found, floor](std::string_view key, std::string_view) {
+                if (key.size() != 5)
+                    return true;   // not a block key
+                const uint32_t h = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
+                                 | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
+                if (h >= floor)
+                    return false;  // the rest are in the window
+                found.emplace_back(key);
+                return true;
+            });
+        if (!scanned || found.empty())
+            return 0;
+        auto batch = m_store.create_batch();
+        for (const auto& k : found)
+            batch.remove(k);
+        if (!batch.commit())
+            return 0;
+        return static_cast<uint32_t>(found.size());
     }
 
     // ── Re-anchor (wipe) ────────────────────────────────────────────────

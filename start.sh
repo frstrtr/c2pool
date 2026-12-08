@@ -131,14 +131,19 @@ fi
 # A web/stratum port given in EXTRA_ARGS wins (the parsers keep the last value).
 # --analytics-id ID is also given to the explorer, so its pages carry the tag.
 # --explorer / --no-explorer given here win over the config (the last one given).
+# --settings FILE and --data-dir DIR locate the TOML settings file c2pool-ltc reads.
 prev=""
 ANALYTICS_ID=""
 EXPLORER_CLI=""
+SETTINGS_ARG=""
+DATA_DIR_ARG=""
 for a in "$@"; do
     case "$prev" in
         --web-port|--http-port|--http) WEB_PORT="${a##*:}" ;;
         --stratum|-w|--worker-port|--stratum-port) STRATUM_PORT="${a##*:}" ;;
         --analytics-id) ANALYTICS_ID="$a" ;;
+        --settings) SETTINGS_ARG="$a" ;;
+        --data-dir) DATA_DIR_ARG="$a" ;;
     esac
     case "$a" in
         --explorer) EXPLORER_CLI=1 ;;
@@ -151,7 +156,8 @@ EXPLORER_API="http://127.0.0.1:${WEB_PORT}/api/explorer"
 # Explorer: explorer.py reads the node's /api/explorer surface, which answers
 # direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
 # it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
-# in its config and no --explorer. btc, dgb and bch do not serve it.
+# in its config (no config: web.explorer = false in its TOML settings file,
+# below) and no --explorer. btc, dgb and bch do not serve it.
 # explorer.py binds EXPLORER_BIND (its own default 0.0.0.0). For c2pool-ltc it
 # binds 127.0.0.1 unless the config names an address in "explorer_host:".
 EXPLORER_BIND=0.0.0.0
@@ -184,6 +190,24 @@ fi
 if [ ${#EXPLORER_ARGS[@]} -gt 0 ] && ! command -v python3 >/dev/null 2>&1; then
     EXPLORER_ARGS=()
     EXPLORER_NOTE="not started: python3 not found (install python3)"
+fi
+# c2pool-ltc without a YAML config reads the TOML settings file: --settings
+# FILE, else <data dir>/c2pool.toml (--data-dir, default ~/.c2pool). Its
+# web.explorer turns the explorer off unless --explorer is given; any value
+# but true is off, as the node reads it.
+if [ "$COIN" = ltc ] && [ ${#EXPLORER_ARGS[@]} -gt 0 ] && [ "$USE_CONFIG" = 0 ] && [ "$EXPLORER_CLI" != 1 ]; then
+    if [ -n "$SETTINGS_ARG" ]; then
+        TOML="$SETTINGS_ARG"
+    elif [ -n "$DATA_DIR_ARG" ]; then
+        TOML="$DATA_DIR_ARG/c2pool.toml"
+    else
+        TOML="${HOME:-.}/.c2pool/c2pool.toml"
+    fi
+    TV=$(python3 -I "$DIR/explorer/c2pool_toml.py" "$TOML" ltc web.explorer 2>/dev/null || true)
+    if [ -n "$TV" ] && [ "$(printf '%s' "$TV" | tr '[:upper:]' '[:lower:]')" != true ]; then
+        EXPLORER_ARGS=()
+        EXPLORER_NOTE="off (web.explorer = $TV in $TOML)"
+    fi
 fi
 
 NODE_ARGS=("${NODE_ARGS[@]}" "$@")

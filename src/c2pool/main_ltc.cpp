@@ -1146,6 +1146,7 @@ int main(int argc, char* argv[]) {
     std::optional<bool> explorer_config;   // YAML "explorer" / settings file web.explorer
     bool explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
     std::string explorer_url;
+    std::string explorer_host = c2pool::ltc_doge::LTC_EXPLORER_HOST_DEFAULT;   // start.sh / start.bat
     uint32_t explorer_depth_ltc = 288;
     uint32_t explorer_depth_doge = 1440;
 
@@ -2360,6 +2361,8 @@ int main(int argc, char* argv[]) {
             }
             if (cfg["explorer_url"])
                 explorer_url = cfg["explorer_url"].as<std::string>();
+            if (cfg["explorer_host"])
+                explorer_host = cfg["explorer_host"].as<std::string>();
             if (cfg["explorer_depth_ltc"])
                 explorer_depth_ltc = cfg["explorer_depth_ltc"].as<uint32_t>();
             if (cfg["explorer_depth_doge"])
@@ -3156,6 +3159,7 @@ int main(int argc, char* argv[]) {
                 web_server.set_explorer_enabled(true);
                 if (!explorer_url.empty())
                     web_server.set_explorer_url(explorer_url);
+                web_server.set_explorer_local_only(c2pool::ltc_doge::explorer_host_is_local(explorer_host));
             }
             if (!address_explorer_prefix.empty())
                 web_server.get_mining_interface()->set_custom_explorer_links(

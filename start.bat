@@ -41,6 +41,9 @@ if not defined CONFIG set "CONFIG=%DIR%config\c2pool_mainnet.yaml"
 rem Remaining arguments go to the node; a web/stratum port among them wins.
 rem --analytics-id ID is also given to the explorer, so its pages carry the tag.
 rem --explorer / --no-explorer here win over the config (the last one given).
+rem --settings FILE and --data-dir DIR locate the TOML settings file c2pool-ltc reads.
+set "SETTINGS_OVR="
+set "DATADIR_OVR="
 set "EXTRA="
 set "PREV="
 set "WEB_PORT_OVR="
@@ -58,6 +61,8 @@ if /i "%PREV%"=="--stratum-port" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="--worker-port" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="-w" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="--analytics-id" set "ANALYTICS_ID=%A%"
+if /i "%PREV%"=="--settings" set "SETTINGS_OVR=%A%"
+if /i "%PREV%"=="--data-dir" set "DATADIR_OVR=%A%"
 if /i "%A%"=="--explorer" set "EXPLORER_CLI=1"
 if /i "%A%"=="--no-explorer" set "EXPLORER_CLI=0"
 set "EXTRA=%EXTRA% %1"
@@ -177,7 +182,8 @@ set "EXPLORER_API=http://127.0.0.1:%WEB_PORT%/api/explorer"
 rem Explorer: explorer.py reads the node's /api/explorer surface, which answers
 rem direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
 rem it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
-rem in its config and no --explorer. btc, dgb and bch do not serve it.
+rem in its config (no config: web.explorer = false in its TOML settings file,
+rem below) and no --explorer. btc, dgb and bch do not serve it.
 rem explorer.py binds EXPLORER_BIND (its own default 0.0.0.0). For c2pool-ltc
 rem it binds 127.0.0.1 unless the config names an address in "explorer_host:".
 set "EXPLORER_ARGS="
@@ -198,6 +204,7 @@ findstr /r /i /b /c:"explorer: *false" /c:"explorer: *no" /c:"explorer: *off" /c
 set "EXPLORER_BIND=127.0.0.1"
 set "CFG_EXPLORER_HOST="
 if "%USE_CONFIG%"=="1" for /f "tokens=2" %%h in ('findstr /r /b /c:"explorer_host:" "%CONFIG%"') do if not defined CFG_EXPLORER_HOST set "CFG_EXPLORER_HOST=%%~h"
+if defined CFG_EXPLORER_HOST set "CFG_EXPLORER_HOST=%CFG_EXPLORER_HOST:'=%"
 if defined CFG_EXPLORER_HOST set "EXPLORER_BIND=%CFG_EXPLORER_HOST%"
 set "EXPLORER_ARGS=--host %EXPLORER_BIND% --web-port %EXPLORER_PORT% --ltc-c2pool %EXPLORER_API% --doge-c2pool %EXPLORER_API%"
 goto explorer_chosen
@@ -215,6 +222,25 @@ if defined PY goto python_done
 set "EXPLORER_ARGS="
 set "EXPLORER_NOTE=not started, Python 3 not found (install it from python.org)"
 :python_done
+
+rem c2pool-ltc without a YAML config reads the TOML settings file: --settings
+rem FILE, else <data dir>\c2pool.toml (--data-dir, default %APPDATA%\c2pool).
+rem Its web.explorer turns the explorer off unless --explorer is given; any
+rem value but true is off, as the node reads it.
+if not defined EXPLORER_ARGS goto toml_done
+if /i not "%COIN%"=="ltc" goto toml_done
+if "%USE_CONFIG%"=="1" goto toml_done
+if "%EXPLORER_CLI%"=="1" goto toml_done
+set "TOML=%APPDATA%\c2pool\c2pool.toml"
+if defined DATADIR_OVR set "TOML=%DATADIR_OVR%\c2pool.toml"
+if defined SETTINGS_OVR set "TOML=%SETTINGS_OVR%"
+set "TOML_EXPLORER="
+for /f "usebackq delims=" %%v in (`%PY% "%DIR%explorer\c2pool_toml.py" "%TOML%" ltc web.explorer 2^>nul`) do set "TOML_EXPLORER=%%v"
+if not defined TOML_EXPLORER goto toml_done
+if /i "%TOML_EXPLORER%"=="true" goto toml_done
+set "EXPLORER_ARGS="
+set "EXPLORER_NOTE=off, web.explorer = %TOML_EXPLORER% in %TOML%"
+:toml_done
 
 echo === %BINNAME% ===
 if "%USE_CONFIG%"=="1" echo Config:   %CONFIG%

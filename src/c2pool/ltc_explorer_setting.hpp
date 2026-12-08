@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace c2pool::ltc_doge {
 
@@ -28,6 +29,17 @@ inline bool ltc_explorer_enabled(std::optional<bool> cli, std::optional<bool> co
     if (config)
         return *config;
     return LTC_EXPLORER_DEFAULT;
+}
+
+/// The address start.sh / start.bat bind explorer.py to: the config's
+/// "explorer_host", 127.0.0.1 without it.
+inline constexpr const char* LTC_EXPLORER_HOST_DEFAULT = "127.0.0.1";
+
+/// explorer.py bound to `host` listens on this host only: localhost, an
+/// address in 127.0.0.0/8, or ::1.
+inline bool explorer_host_is_local(const std::string& host)
+{
+    return host == "localhost" || host.rfind("127.", 0) == 0 || host == "::1" || host == "[::1]";
 }
 
 /// A body at `height` is in the served window of a chain whose tip is at

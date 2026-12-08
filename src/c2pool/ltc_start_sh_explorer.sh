@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # ctest ltc_start_sh_explorer: start.sh's ltc arm starts explorer.py unless
 # --no-explorer is given or the config says "explorer: false" (and no
-# --explorer), and binds it to 127.0.0.1 unless the config names another
-# address in "explorer_host:". Runs start.sh in dry-run mode (C2POOL_DRY_RUN=1)
+# --explorer), or, with no YAML config, the TOML settings file c2pool-ltc
+# reads (--settings, --data-dir, ~/.c2pool) gives web.explorer a value other
+# than true (and no --explorer); it binds explorer.py to 127.0.0.1 unless the
+# config names another address in "explorer_host:". Runs start.sh in dry-run mode (C2POOL_DRY_RUN=1)
 # beside a stub c2pool-ltc; an "explorer:" line is the explorer.py command it
 # would start. Also checks that explorer.py takes --host.
 # Without python3 start.sh never starts explorer.py: Skipped (77).
@@ -12,6 +14,8 @@ command -v python3 >/dev/null 2>&1 || exit 77
 work=$(mktemp -d "${TMPDIR:-/tmp}/ltc-start-sh.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 cp "$start_sh" "$work/start.sh"
+mkdir -p "$work/explorer" "$work/home"
+cp "$(dirname "$start_sh")/explorer/c2pool_toml.py" "$work/explorer/" || exit 1
 printf '#!/bin/sh\nexit 0\n' > "$work/c2pool-ltc"
 chmod +x "$work/start.sh" "$work/c2pool-ltc"
 mkdir -p "$work/config"
@@ -21,7 +25,7 @@ fail=0
 run() {
     local name=$1 expect=$2; shift 2
     local out got line
-    out=$(cd "$work" && C2POOL_DRY_RUN=1 bash ./start.sh "$@" 2>&1)
+    out=$(cd "$work" && HOME="$work/home" C2POOL_DRY_RUN=1 bash ./start.sh "$@" 2>&1)
     line=$(printf '%s\n' "$out" | grep '^explorer:.*explorer\.py' | head -1)
     if [ -n "$line" ]; then
         got="started@$(printf '%s\n' "$line" | sed -n 's/.* --host \([^ ]*\) .*/\1/p')"
@@ -57,6 +61,32 @@ cfg pub.yaml "explorer_host: 0.0.0.0   # every interface"
 run "explorer_host: 0.0.0.0" started@0.0.0.0 config/pub.yaml
 cfg quoted.yaml 'explorer_host: "10.8.0.1"'
 run "explorer_host: \"10.8.0.1\"" started@10.8.0.1 config/quoted.yaml
+
+# No YAML config: the TOML settings file's web.explorer, as c2pool-ltc reads it.
+# toml FILE TEXT: write a settings file.
+toml() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; }
+home_toml="$work/home/.c2pool/c2pool.toml"
+toml "$home_toml" $'[web]\nexplorer = false'
+run "~/.c2pool [web] explorer = false" off
+run "~/.c2pool false + --explorer" started@127.0.0.1 --explorer
+run "~/.c2pool false + YAML config (TOML not read)" started@127.0.0.1 config/plain.yaml
+toml "$home_toml" $'[ltc.web]\nexplorer = "False"   # a comment'
+run "~/.c2pool [ltc.web] explorer = \"False\"" off
+toml "$home_toml" 'web = { explorer = false, port = 8080 }'
+run "~/.c2pool web = { explorer = false }" off
+toml "$home_toml" 'web.explorer = no'
+run "~/.c2pool web.explorer = no" off
+toml "$home_toml" $'[web]\nexplorer = true'
+run "~/.c2pool explorer = true" started@127.0.0.1
+toml "$home_toml" $'[dash.web]\nexplorer = false'
+run "~/.c2pool [dash.web] only" started@127.0.0.1
+rm -f "$home_toml"
+toml "$work/s/my.toml" $'[web]\nexplorer = false'
+run "--settings FILE explorer = false" off --settings "$work/s/my.toml"
+toml "$work/dd/c2pool.toml" $'[web]\nexplorer = false'
+run "--data-dir DIR explorer = false" off --data-dir "$work/dd"
+run "--data-dir DIR + --explorer" started@127.0.0.1 --data-dir "$work/dd" --explorer
+run "no settings file" started@127.0.0.1
 
 # explorer.py takes --host and binds it.
 ex="$(dirname "$start_sh")/explorer/explorer.py"

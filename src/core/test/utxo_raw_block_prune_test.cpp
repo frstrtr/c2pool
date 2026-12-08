@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // UTXOViewDB raw-block retention ('F' + height): the first prune after open
-// removes every body an earlier run left below the window; later prunes
-// follow the tip.
+// removes every body an earlier run left below the window, and only those
+// (the count is exact); later prunes follow the tip.
 #include "utxo_kat_fixture.hpp"
 
 #include <core/coin/utxo_view_db.hpp>
@@ -51,8 +51,8 @@ TEST(UtxoRawBlockPrune, FirstPruneAfterOpenRemovesEveryBodyBelowTheWindow)
     UTXOViewDB db(path);
     ASSERT_TRUE(db.open());
     ASSERT_TRUE(db.put_raw_block(2000, body(2000)));
-    // Tip 2000, depth 10: the window starts at 1990.
-    EXPECT_GT(db.prune_raw_blocks(2000, DEPTH), 0u);
+    // Tip 2000, depth 10: the window starts at 1990. 4 + 11 + 11 + 5 bodies below it.
+    EXPECT_EQ(db.prune_raw_blocks(2000, DEPTH), 31u);
     for (uint32_t h : {0u, 3u, 100u, 105u, 110u, 500u, 510u, 1985u, 1989u})
         EXPECT_FALSE(stored(db, h)) << "height " << h << " is below the window";
     for (uint32_t h : {1990u, 1995u, 2000u})
@@ -64,6 +64,41 @@ TEST(UtxoRawBlockPrune, FirstPruneAfterOpenRemovesEveryBodyBelowTheWindow)
     EXPECT_FALSE(stored(db, 1990));
     EXPECT_TRUE(stored(db, 1991));
     EXPECT_TRUE(stored(db, 2001));
+    db.close();
+}
+
+TEST(UtxoRawBlockPrune, FirstPruneRemovesManySeparateClustersAndOnlyThem)
+{
+    utxo_kat::TempDir tmp("rawclusters");
+    const std::string path = tmp.sub("db");
+    constexpr uint32_t DEPTH = 10;
+    constexpr uint32_t CLUSTERS = 200;
+    constexpr uint32_t SPACING = 1000;   // far more than DEPTH + 1 apart
+    uint32_t below = 0;
+    {   // Earlier runs: clusters of 1, 2 or 3 bodies, then the live window.
+        UTXOViewDB db(path);
+        ASSERT_TRUE(db.open());
+        for (uint32_t c = 0; c < CLUSTERS; ++c) {
+            const uint32_t lo = 5 + c * SPACING;
+            const uint32_t n = 1 + c % 3;
+            store_range(db, lo, lo + n - 1);
+            below += n;
+        }
+        db.close();
+    }
+    const uint32_t tip = CLUSTERS * SPACING + 500;
+    UTXOViewDB db(path);
+    ASSERT_TRUE(db.open());
+    store_range(db, tip - DEPTH, tip);
+    // Exactly the stored bodies below the window are removed.
+    EXPECT_EQ(db.prune_raw_blocks(tip, DEPTH), below);
+    for (uint32_t c = 0; c < CLUSTERS; ++c) {
+        const uint32_t lo = 5 + c * SPACING;
+        for (uint32_t h = lo; h < lo + 3; ++h)
+            EXPECT_FALSE(stored(db, h)) << "cluster " << c << " height " << h;
+    }
+    for (uint32_t h = tip - DEPTH; h <= tip; ++h)
+        EXPECT_TRUE(stored(db, h)) << h;
     db.close();
 }
 

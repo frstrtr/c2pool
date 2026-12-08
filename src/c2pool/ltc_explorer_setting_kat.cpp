@@ -5,7 +5,9 @@
 //     false in the settings file);
 //   - off by flag (--no-explorer), and the command line wins over the config;
 //   - a body is stored only within the served window of the tip, and the
-//     body stored at a height is served only for its own hash.
+//     body stored at a height is served only for its own hash;
+//   - the dashboard links an explorer bound to this host only (explorer_host,
+//     default 127.0.0.1) for a visitor on this host only.
 // The resolution is pure; main_ltc.cpp is pinned to resolve every source
 // through it. The binary's own argument loop is run by the ctest
 // ltc_explorer_flag_parses, start.sh's ltc arm by ltc_start_sh_explorer.
@@ -16,6 +18,7 @@
 #include <sstream>
 #include <string>
 
+using c2pool::ltc_doge::explorer_host_is_local;
 using c2pool::ltc_doge::explorer_in_window;
 using c2pool::ltc_doge::ltc_explorer_enabled;
 
@@ -80,6 +83,21 @@ static std::string after(const std::string& src, const std::string& anchor, size
     return src.substr(at, span);
 }
 
+static void host()
+{
+    CHECK(explorer_host_is_local(c2pool::ltc_doge::LTC_EXPLORER_HOST_DEFAULT));
+    CHECK(explorer_host_is_local("127.0.0.1"));
+    CHECK(explorer_host_is_local("127.0.1.1"));
+    CHECK(explorer_host_is_local("localhost"));
+    CHECK(explorer_host_is_local("::1"));
+    CHECK(explorer_host_is_local("[::1]"));
+    CHECK(!explorer_host_is_local("0.0.0.0"));
+    CHECK(!explorer_host_is_local("::"));
+    CHECK(!explorer_host_is_local("10.8.0.1"));
+    CHECK(!explorer_host_is_local("192.168.1.127"));
+    CHECK(!explorer_host_is_local(""));
+}
+
 static void main_wiring()
 {
     const std::string src = main_source();
@@ -113,12 +131,21 @@ static void main_wiring()
     // Both DOGE catch-up stores keep to the served window.
     CHECK(count(src, "c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())") == 2);
     CHECK(count(src, "h + explorer_depth_doge >= dc->height()") == 0);
+
+    // explorer_host: the start scripts' default, the YAML key, and the
+    // dashboard flag set from it whenever the explorer is on.
+    CHECK(src.find("std::string explorer_host = c2pool::ltc_doge::LTC_EXPLORER_HOST_DEFAULT;") != std::string::npos);
+    const std::string eh = after(src, "if (cfg[\"explorer_host\"])", 120);
+    CHECK(eh.find("explorer_host = cfg[\"explorer_host\"].as<std::string>()") != std::string::npos);
+    const std::string on = after(src, "web_server.set_explorer_enabled(true);", 300);
+    CHECK(on.find("web_server.set_explorer_local_only(c2pool::ltc_doge::explorer_host_is_local(explorer_host));") != std::string::npos);
 }
 
 int main()
 {
     resolution();
     window();
+    host();
     main_wiring();
     if (g_fail) {
         std::printf("ltc_explorer_setting_kat: %d FAILED\n", g_fail);

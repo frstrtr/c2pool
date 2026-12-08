@@ -212,9 +212,12 @@ fully user-customizable — edit the HTML/JS/CSS there to restyle it.
 
 **Lite block explorer** — a separate bundled Python app for browsing recent
 blocks, decoded coinbase scripts, and THE commitment proofs. c2pool-ltc serves
-its API by default (`explorer: false` or `--no-explorer` turns it off), and
+its API by default (`explorer: false` or `--no-explorer` turns it off; without
+a YAML config, `web.explorer = false` in the TOML settings file), and
 `start.sh` / `start.bat` start it on 127.0.0.1:9090 (`explorer_host:` in the
-config names another address):
+config names another address) unless it is off. On 127.0.0.1 the dashboard
+shows its Explorer link to a visitor on the node's host only; `explorer_url`
+sets a link for every visitor:
 
 ```yaml
 # in your config
