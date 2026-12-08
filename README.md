@@ -249,10 +249,13 @@ and does not yet exist, so the work can be judged on what it actually is.
   peer discovery and a persistent peer book (PR #1820), and the node's fees
   disclosed in every stratum login reply (PR #1880). The earlier owed-ledger
   model and its rules (PRs #1697 / #1704, #1872, #1884, #1894, #1895) are retired
-  on this lane. Its payout rules and a public comparison with other decentralized
-  pools are in [docs/xmr-lane/payout-fairness.md](docs/xmr-lane/payout-fairness.md)
-  (PR #1879) and [docs/xmr-lane/comparison.md](docs/xmr-lane/comparison.md) (PR
-  #1901), both written for the earlier owed-ledger model.
+  on this lane. Payout rules by track (the V36 share chain, the v37 reference
+  engine and Path B), with Path B's verification status, are in
+  [docs/xmr-lane/payout-fairness.md](docs/xmr-lane/payout-fairness.md); the
+  c2pool tracks next to other pools, one track at a time, are in
+  [docs/xmr-lane/comparison.md](docs/xmr-lane/comparison.md). Both pages were
+  first written for the earlier owed-ledger model (PRs #1879, #1901) and now
+  keep it only in an archive section.
 - **Rule upgrades (XMR lane).** Rule upgrades are voted by miners' work (PR
   #1962, wired at PR #2010): a node operator can set `--vote no`; a miner can set
   `vote=<n>` as the password in a stock xmrig. Every build today compiles only

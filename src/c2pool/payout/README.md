@@ -21,7 +21,8 @@ The old `developer_payout.{hpp,cpp}`, with its 0.5% developer floor, was never
 compiled and has been removed. The rules above are pinned by `core_test`
 `PayoutRules.*` (`src/core/test/payout_manager_rules_test.cpp`).
 
-This module is **not** part of the v37 settlement path (W4 owed ledger, W5
-coinbase, the XMR lane). The XMR lane's fee model is
-`src/c2pool/v37/xmr/xmr_fee_model.hpp`, described in
-`docs/xmr-lane/payout-fairness.md` §5.
+This module is **not** part of the v37 settlement code: neither the v37
+reference engine (W4 settlement, W5 coinbase) nor `c2pool-v37-xmr` (Path B)
+includes it. Path B's fee percentages are stated in every stratum login reply
+(`src/c2pool/v37/xmr/pathb/pathb_stratum_hooks.hpp`); see
+`docs/xmr-lane/payout-fairness.md` §1.
