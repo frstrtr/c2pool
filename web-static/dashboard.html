@@ -2819,6 +2819,31 @@
             return out;
         }
         // END c2pBanners
+        // Dashboard only: the pool is one share chain served by many nodes, so
+        // "no miners on this node" is a notice while the share chain is live.
+        // Auto-refresh is off by default, so the tip is polled on its own
+        // timer and the banners are re-rendered from the last stats seen.
+        var c2pLastLs = null, c2pLastGs = null;
+        function c2pRenderBanners(local_stats, global_stats) {
+            c2pLastLs = local_stats; c2pLastGs = global_stats;
+            var box = document.getElementById('warnings');
+            if (!box) return;
+            while (box.firstChild) box.removeChild(box.firstChild);
+            c2pBanners(local_stats, global_stats).forEach(function(b) {
+                var el = document.createElement('div');
+                el.className = b.kind === 'notice' ? 'warning-item notice-banner'
+                    : (b.text.indexOf('V36 TRANSITION:') === 0
+                        ? 'warning-item transition-banner' : 'warning-item');
+                el.textContent = b.text;
+                box.appendChild(el);
+            });
+        }
+        setInterval(function() {
+            d3.json('../web/best_share_hash', function(h) {
+                c2pObserveTip(h);
+                if (c2pLastLs) c2pRenderBanners(c2pLastLs, c2pLastGs);
+            });
+        }, 30000);
         // BEGIN c2pLayout
         // Treemap layout: the one squarify in web-static, loaded in <head>
         // as sharechain-explorer/dist/layout.js (global C2PLayout). The
@@ -4565,22 +4590,8 @@
                         local_stats.node_fee_merged_symbol || mergedSym || 'DOGE');
                 }
 
-                // Warnings (red) and notices (neutral). The pool is one share
-                // chain served by many nodes: "no miners on this node" is a
-                // notice while the share chain has hashrate. Older nodes send
-                // that line as a warning; c2pBanners demotes it the same way.
-                var _wbox = document.getElementById('warnings');
-                if (_wbox) {
-                    while (_wbox.firstChild) _wbox.removeChild(_wbox.firstChild);
-                    c2pBanners(local_stats, global_stats).forEach(function(b) {
-                        var el = document.createElement('div');
-                        el.className = b.kind === 'notice' ? 'warning-item notice-banner'
-                            : (b.text.indexOf('V36 TRANSITION:') === 0
-                                ? 'warning-item transition-banner' : 'warning-item');
-                        el.textContent = b.text;
-                        _wbox.appendChild(el);
-                    });
-                }
+                // Warnings (red) and notices (neutral); see c2pRenderBanners.
+                c2pRenderBanners(local_stats, global_stats);
 
                 // Share messages: available via /msg/* API only (no dashboard display)
                 

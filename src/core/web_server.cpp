@@ -8114,7 +8114,7 @@ nlohmann::json MiningInterface::rest_local_stats()
                 notices.push_back("No miners on this node — the pool is active on other nodes. "
                                   "Connect a miner to this node's stratum port to mine through it.");
             else
-                warnings.push_back("No miners connected — pool is idle (no hashrate on the share chain)");
+                warnings.push_back("No miners connected — pool is idle (no new shares on the share chain)");
         }
 
         // 6. Version signaling: majority voting for unsupported version
