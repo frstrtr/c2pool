@@ -69,6 +69,7 @@ no_p2p_relay = false        # true = do not relay won blocks over the embedded c
 
 [dgb.web]
 port = 8084                 # dashboard TCP port, bound on 0.0.0.0; default 0 (off). For a loopback-only bind use the CLI: --http 127.0.0.1:8084
+# explorer = true            # loopback-only, read-only /api/explorer for explorer/explorer.py --c2pool, with the bodies of the last 288 blocks received kept in memory; default on. CLI --explorer / --no-explorer wins
 # analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [dgb.embedded]

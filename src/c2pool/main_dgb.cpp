@@ -91,6 +91,7 @@
 #include <impl/dgb/network_plan.hpp>          // dgb::plan_network — what --run reaches out to (--offline)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
 #include <impl/dgb/coin/coin_peer_pool_p2p.hpp> // dgb::coin::CoinPool — up to 20 coin peers, the --coin-daemon pin kept
+#include <impl/dgb/coin/explorer_wiring.hpp>    // the read-only /api/explorer (explorer/explorer.py --c2pool)
 #include <impl/dgb/coin/chain_seeds.hpp>  // dgb::coin::dgb_dns_seeds / dgb_fixed_seeds — DGB mainnet/testnet seed bootstrap
 #include <impl/dgb/config_coin.hpp>     // dgb::CoinParams::MAINNET_RPC_PORT default
 
@@ -201,7 +202,11 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "       [--analytics-id ID]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
-        << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n\n"
+        << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
+        << "       [--explorer|--no-explorer]\n\n"
+        << "  --no-explorer    no /api/explorer (default on: the loopback-only, read-only\n"
+        << "                   explorer API explorer/explorer.py --c2pool reads, with the\n"
+        << "                   bodies of the last 288 blocks received kept in memory)\n"
         << "  --coin-p2p-exclusive  the coin peer pool dials only the --coin-daemon\n"
         << "                   pin (default: the pin, kept outside the target, and\n"
         << "                   up to 20 discovered peers; a won block goes to all;\n"
@@ -351,7 +356,10 @@ int run_node(const core::CoinParams& params, bool testnet,
              // dials only the --coin-daemon pin.
              bool coin_p2p_exclusive = false,
              // --offline / --no-discovery (impl/dgb/network_plan.hpp).
-             bool offline = false)
+             bool offline = false,
+             // web.explorer, --explorer / --no-explorer: the read-only
+             // /api/explorer (loopback only) and the block bodies it keeps.
+             bool explorer_enabled = true)
 {
     // Held at V35 (no --v36-ratchet): V36 shares are refused too, from peers
     // and from the store (share_init_verify), before any is loaded.
@@ -1497,6 +1505,28 @@ int run_node(const core::CoinParams& params, bool testnet,
                      "(fee-proof accrual)" << std::endl;
     }
 
+    // ── The explorer's block bodies (explorer_api.hpp; display only) ─────
+    // With the explorer on and a web server to serve it (--http), the bodies
+    // of the blocks this node receives whose headers the header chain holds
+    // are kept in memory for the last kExplorerDepth heights, for
+    // /api/explorer/getblock. The handler only looks the header up; the copy
+    // and the serialization are posted, after the io thread's queued work
+    // (the UTXO view, the mempool, the work refresh). Declared before its
+    // subscription, so the subscription goes first at teardown.
+    dgb::coin::ExplorerBlockRing explorer_ring;
+    std::shared_ptr<EventDisposable> explorer_block_sub;
+    if (explorer_enabled && http_port != 0)
+        explorer_block_sub = coin_iface.full_block.subscribe(
+            [&ioc, &header_chain, &explorer_ring](const dgb::coin::BlockType& block) {
+                if (!dgb::coin::explorer_keep_height(explorer_ring, header_chain,
+                                                     static_cast<const dgb::coin::BlockHeaderType&>(block)))
+                    return;
+                boost::asio::post(ioc, [&header_chain, &explorer_ring,
+                                        kept = std::make_shared<const dgb::coin::BlockType>(block)]() {
+                    dgb::coin::explorer_retain_block(explorer_ring, header_chain, *kept);
+                });
+            });
+
     // ── Embedded coin P2P: the coin peer pool ─────────────────────────────
     //
     // dgb::coin::CoinPool (coin/coin_peer_pool_p2p.hpp) runs up to
@@ -2583,6 +2613,16 @@ int run_node(const core::CoinParams& params, bool testnet,
             return s;
         });
 
+        // The read-only /api/explorer (explorer_wiring.hpp): off, the route
+        // answers 404 (http_session.cpp).
+        if (explorer_enabled) {
+            dgb::coin::wire_explorer(*mi, header_chain, explorer_ring, mempool,
+                                     dgb::coin::explorer_net(testnet, regtest));
+            LOG_INFO << "[DGB] explorer API on (loopback only): /api/explorer/{getblockchaininfo,"
+                        "getblockhash,getblock,getmempoolinfo,getrawmempool,getmempoolentry}; block bodies kept for "
+                     << dgb::coin::kExplorerDepth << " heights";
+        }
+
         // (4) scrypt pool stats (sharechain_stats.hpp, LTC's field shape),
         //     read under the tracker guard. While think() holds the tracker:
         //     the last full result with the snapshot's live counts (LTC's
@@ -3257,6 +3297,8 @@ int main(int argc, char** argv)
     bool coin_p2p_discover = false;         // --coin-p2p-discover: DGB-isolated scored/diverse coin-network peer discovery (network-standalone arm; independent of local digibyted)
     bool coin_p2p_exclusive = false;        // --coin-p2p-exclusive: the coin peer pool dials only the --coin-daemon pin
     bool offline = false;                   // --offline / --no-discovery (impl/dgb/network_plan.hpp)
+    bool explorer_enabled = true;           // web.explorer: --explorer / --no-explorer
+    bool explorer_cli = false;              // either spelling given (the CLI wins over the file)
     bool serve_mempool_txs = false;         // --embedded-serve-mempool-txs: arm the embedded UTXO fee-proof lane (S1)
     bool serve_mempool_txs_off = false;     // --embedded-serve-mempool-txs=false: explicit opt-out
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
@@ -3364,6 +3406,8 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
         else if (std::strcmp(argv[i], "--coin-p2p-exclusive") == 0) coin_p2p_exclusive = true;
         else if (std::strcmp(argv[i], "--offline") == 0 || std::strcmp(argv[i], "--no-discovery") == 0) offline = true;
+        else if (std::strcmp(argv[i], "--explorer") == 0)    { explorer_enabled = true;  explorer_cli = true; }
+        else if (std::strcmp(argv[i], "--no-explorer") == 0) { explorer_enabled = false; explorer_cli = true; }
         else if (std::strcmp(argv[i], "--redistribute") == 0 && i + 1 < argc) {
             redistribute_spec = argv[++i];     // pplns|fee|boost|donate or hybrid "boost:70,donate:20"
         }
@@ -3533,6 +3577,15 @@ int main(int argc, char** argv)
         if (rc.file_set("daemon_rpc.auth_file"))     rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
+        // web.explorer: the file turns the explorer off or on unless the CLI
+        // said either.
+        if (!explorer_cli && rc.file_set("web.explorer")) {
+            switch (rc.get_tri("web.explorer")) {
+                case cs::TriBool::True:  explorer_enabled = true;  break;
+                case cs::TriBool::False: explorer_enabled = false; break;
+                case cs::TriBool::Unset: break;
+            }
+        }
         if (rc.file_set("sharechain.no_p2p_relay") && rc.get_string("sharechain.no_p2p_relay").value_or("") == "true") no_p2p_relay = true;
         if (rc.file_set("money.redistribute"))       redistribute_spec  = rc.get_string("money.redistribute").value_or(redistribute_spec);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
@@ -3608,7 +3661,8 @@ int main(int argc, char** argv)
                         node_owner_merged_address,
                         v36_ratchet,
                         coin_p2p_exclusive,
-                        offline);
+                        offline,
+                        explorer_enabled);
 
     // --selftest, or a bare invocation: drive the live score path so the
     // binary exercises real consensus code, then exit cleanly.
