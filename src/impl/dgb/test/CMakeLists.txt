@@ -359,6 +359,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # build on the node's best share (locked cell, one best-change hook) and a
     # miner is never served the stub coinbase (real core::StratumServer rig).
     # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
+    # coin_peer_pool_test.cpp: the coin peer pool (pin, won-block relay, per-peer header score, body check).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -369,7 +370,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
                    gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
-                   coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp)
+                   coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

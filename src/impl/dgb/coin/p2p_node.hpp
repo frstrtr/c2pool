@@ -45,6 +45,15 @@ namespace coin
 namespace p2p
 {
 
+/// A won block goes to a peer as a compact block (BIP 152 v2) when the peer
+/// took compact blocks, unless the driver relays full blocks (a pinned
+/// digibyted: a compact block it cannot rebuild would wait on a getdata for
+/// the missing transactions, which this driver does not answer).
+inline bool won_block_as_compact(bool full_block_relay, bool peer_cmpct, uint64_t peer_cmpct_version)
+{
+    return !full_block_relay && peer_cmpct && peer_cmpct_version >= 2;
+}
+
 std::string parse_net_error(const boost::system::error_code& ec);
 
 // Whether a message is the current connection's: core::Socket hands every
@@ -152,6 +161,23 @@ private:
     // Raw block parser: if set, re-parses DOGE AuxPoW full blocks from raw P2P bytes.
     using RawBlockParser = std::function<BlockType(const uint8_t*, size_t)>;
     RawBlockParser m_raw_block_parser;
+
+    // Pooled use (coin_peer_pool_p2p.hpp): the fetch filter is asked before
+    // the getdata for an announced block (inv, or a headers announcement of
+    // at most 3) or transaction (inv); false skips that item. With a fetch
+    // filter set the pool asks for headers and bodies, so this driver sends
+    // no getheaders of its own (no walk-forward, no on_block_inv). Unset:
+    // every announced item is fetched, as before.
+    using FetchFilter = std::function<bool(const uint256& hash, bool is_block)>;
+    FetchFilter m_fetch_filter;
+    // Called with the entry count of every headers message, an empty one
+    // included (new_headers fires only for a non-empty one). Unset: nothing.
+    using HeadersMessageCallback = std::function<void(size_t count)>;
+    HeadersMessageCallback m_on_headers_message;
+    // Called with the hash of each block the peer answered notfound for.
+    std::function<void(const uint256& hash)> m_on_not_found;
+    // Won blocks as a full block message (won_block_as_compact).
+    bool m_full_block_relay{false};
 
 public:
     NodeP2P(io::io_context* context, dgb::interfaces::Node* coin, config_t* config,
@@ -432,6 +458,40 @@ public:
 
     /// Set callback for received addr messages (peer discovery).
     void set_addr_callback(AddrCallback cb) { m_addr_callback = std::move(cb); }
+    /// Pooled use: the fetch filter for announced blocks and transactions.
+    void set_fetch_filter(FetchFilter f) { m_fetch_filter = std::move(f); }
+    bool pooled() const { return static_cast<bool>(m_fetch_filter); }
+    /// The entry count of every headers message (pooled use).
+    void set_on_headers_message(HeadersMessageCallback cb) { m_on_headers_message = std::move(cb); }
+    /// Fired with each block hash the peer answers notfound for.
+    void set_on_not_found(std::function<void(const uint256&)> cb) { m_on_not_found = std::move(cb); }
+    /// The address this driver dials.
+    const NetService& target_address() const { return m_target_addr; }
+    /// Won blocks to this peer as a full block message, never compact.
+    void set_full_block_relay(bool on) { m_full_block_relay = on; }
+    bool full_block_relay() const { return m_full_block_relay; }
+
+    /// Request a transaction with its witness (MSG_WITNESS_TX).
+    void request_tx(const uint256& txid)
+    {
+        if (m_peer) {
+            auto msg = message_getdata::make_raw({inventory_type(inventory_type::witness_tx, txid)});
+            m_peer->write(msg);
+        }
+    }
+
+    /// Request transactions with their witness in one getdata.
+    void request_tx(const std::vector<uint256>& txids)
+    {
+        if (!m_peer || txids.empty())
+            return;
+        std::vector<inventory_type> inv;
+        inv.reserve(txids.size());
+        for (const auto& id : txids)
+            inv.emplace_back(inventory_type::witness_tx, id);
+        auto msg = message_getdata::make_raw(inv);
+        m_peer->write(msg);
+    }
     /// Set callback for peer's reported chain height (from version message).
     void set_on_peer_height(PeerHeightCallback cb) { m_on_peer_height = std::move(cb); }
     /// Set custom raw headers parser (for DOGE AuxPoW extended headers).
@@ -509,12 +569,13 @@ public:
 
     /// Relay a pre-serialized block via P2P.
     /// Uses compact block format (BIP 152 v2) for peers that support it,
-    /// falling back to full block otherwise.
-    void submit_block_raw(const std::vector<unsigned char>& block_bytes)
+    /// falling back to full block otherwise; a full block always with
+    /// set_full_block_relay. True: written to the peer.
+    bool submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
-        if (!m_peer) return;
+        if (!m_peer) return false;
 
-        if (m_peer_supports_cmpct && m_peer_cmpct_version >= 2) {
+        if (won_block_as_compact(m_full_block_relay, m_peer_supports_cmpct, m_peer_cmpct_version)) {
             // Deserialize the block to build a compact representation
             try {
                 PackStream ps(block_bytes);
@@ -536,7 +597,7 @@ public:
                          << blockhash.GetHex()
                          << " (" << cb.short_ids.size() << " short IDs, "
                          << cb.prefilled_txns.size() << " prefilled)";
-                return;
+                return true;
             } catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_chain_label
                             << "] Compact block build failed (block_size=" << block_bytes.size()
@@ -551,6 +612,7 @@ public:
 
         // Fallback: send full block
         submit_block_full(block_bytes);
+        return true;
     }
 
     /// Send a full block message (legacy relay).
@@ -585,6 +647,11 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    bool wants_fetch(const uint256& hash, bool is_block) const
+    {
+        return !m_fetch_filter || m_fetch_filter(hash, is_block);
     }
 
     void start_dial()
@@ -744,7 +811,8 @@ private:
             // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
             // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
             if (inv.m_type == inventory_type::wtx) {
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 continue;
             }
 
@@ -755,17 +823,20 @@ private:
                 // transactions arrive with their witness data intact.
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
-                if (m_on_block_inv)
+                // Pooled: the pool asks the announcer for headers.
+                if (m_on_block_inv && !pooled())
                     m_on_block_inv();
                 // BTC advertises NODE_WITNESS — getdata for blocks must use
                 // MSG_WITNESS_BLOCK (0x40000002) per BIP 144, otherwise the
                 // peer drops witness data on the wire.
-                vinv.push_back(inventory_type(
-                    inventory_type::witness_block, inv.m_hash));
+                if (wants_fetch(inv.m_hash, true))
+                    vinv.push_back(inventory_type(
+                        inventory_type::witness_block, inv.m_hash));
                 break;
             case inventory_type::filtered_block:
             case inventory_type::cmpct_block:
@@ -857,6 +928,25 @@ private:
             }
         }
 
+        if (m_on_headers_message)
+            m_on_headers_message(vheaders.size());
+
+        if (!vheaders.empty() && pooled()) {
+            // Pooled: the pool asks for headers and bodies. Only an
+            // announcement (at most 3 headers) asks this peer for its blocks,
+            // where the fetch filter wants them (BIP 130).
+            m_coin->new_headers.happened(vheaders);
+            if (vheaders.size() <= 3 && m_peer) {
+                for (auto& hdr : vheaders) {
+                    auto packed = pack(hdr);
+                    const uint256 bhash = Hash(packed.get_span());
+                    if (wants_fetch(bhash, true))
+                        request_full_block(bhash);
+                }
+            }
+            return;
+        }
+
         if (!vheaders.empty()) {
             m_coin->new_headers.happened(vheaders);
 
@@ -946,6 +1036,8 @@ private:
                 try {
                     m_peer->get_header(inv.m_hash, BlockHeaderType{});
                 } catch (...) {}
+                if (m_on_not_found)
+                    m_on_not_found(inv.m_hash);
                 break;
             default:
                 break;
