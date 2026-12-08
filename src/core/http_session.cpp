@@ -1329,12 +1329,11 @@ void HttpSession::process_request()
                         }
                     }
                     else
-                    // ── Explorer API endpoints (loopback-only) ────────────────
+                    // ── Explorer API endpoints (direct local only) ────────────
                     if (target.substr(0, 14) == "/api/explorer/") {
-                        // Loopback guard: only accept requests from 127.0.0.1 / ::1
-                        // (never on the stratum port)
-                        auto remote_addr = socket_.remote_endpoint().address();
-                        if (opts_.stratum_port || !remote_addr.is_loopback()) {
+                        // Direct local guard: a loopback peer with no proxy
+                        // headers (is_direct_local), never on the stratum port.
+                        if (opts_.stratum_port || !is_direct_local()) {
                             response.result(http::status::forbidden);
                             response.body() = R"({"error":"Explorer API is local-only"})";
                             response.prepare_payload();
