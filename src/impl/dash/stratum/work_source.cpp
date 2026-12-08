@@ -36,24 +36,29 @@
 #include <impl/dash/stratum/work_source.hpp>
 
 #include <impl/dash/stratum/submit_payee_guard.hpp>  // check_submit_payee (won-block stale-payee gate)
+#include <impl/dash/stratum/won_block_record.hpp>    // won_block_height (the JOB's height, not the cache's)
 #include <impl/dash/coin/serve_gate_rollup_json.hpp>  // serve_gate_rollup_json — #119 follow-up web leg (per-cause TIME)
 #include <impl/dash/coin/serve_gate_ledger_json.hpp>  // serve_gate_ledger_{to_json,save,load} — cumulative cross-restart accounting
 #include <impl/dash/coinbase_builder.hpp>     // compute_dash_payouts, build, split_coinb, merkle helpers
 #include <impl/dash/coin/block_producer.hpp>  // compute_merkle_root, append_compact_size, target_from_nbits
+#include <impl/dash/coin/subsidy.hpp>         // is_superblock_height (the store brake's skip rule)
 #include <impl/dash/crypto/hash_x11.hpp>      // dash::crypto::hash_x11 (X11 PoW SSOT)
 #include <impl/dash/params.hpp>               // dash::make_coin_params
 #include <impl/dash/coin/vendor/cbtx.hpp>     // vendor::parse_cbtx (GBT-xcheck creditPool)
 #include <impl/dash/coin/special_tx_pool_delta.hpp> // #107: explain the pool delta
 #include <impl/dash/coin/tx_serve_referee.hpp>  // tx-serve internal-consistency referee (own-set vs dashd-parity)
 #include <impl/dash/coin/gbt_quorum_staleness.hpp>   // GBT-xcheck quorumroot-dashd-stale classifier
+#include <impl/dash/coin/gbt_xcheck_collateral.hpp>  // GBT-xcheck modulo-collateral label
+#include <impl/dash/coin/gbt_xcheck_dashd_only_collateral.hpp>  // GBT-xcheck modulo-dashd-only-collateral label
 #include <impl/dash/coin/serve_staleness.hpp> // serve-staleness sentinel (steady_now_ms + the incident catalogue)
 
-#include <core/address_utils.hpp>             // core::address_to_script (mint payout from username)
+#include <core/address_utils.hpp>             // core::CoinAddressAcceptance (the payout acceptance published in the ctor)
 #include <core/log.hpp>
 #include <core/target_utils.hpp>              // chain::target_to_difficulty
 
 #include <btclibs/util/strencodings.h>        // ParseHex, HexStr
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -73,6 +78,32 @@ constexpr auto kStaleAfter = std::chrono::seconds(30);
 // Negative-cache window after a failed sourcing attempt (set-gap / dashd
 // down): sessions retry notify every 1 s -- don't turn that into an RPC storm.
 constexpr auto kRetryAfter = std::chrono::seconds(5);
+
+// Serve timing span (DASHWorkSource::ServeTimingSummary): when THIS thread's
+// current session serve started, i.e. its get_current_work_template() call.
+// A span longer than kServeSpanMax is not a serve (an aborted serve left the
+// start behind) and is not measured.
+struct ServeSpanStart {
+    const void* owner{nullptr};
+    std::chrono::steady_clock::time_point at{};
+};
+thread_local ServeSpanStart t_serve_span;
+constexpr auto kServeSpanMax = std::chrono::seconds(5);
+
+inline int64_t elapsed_us(std::chrono::steady_clock::time_point from,
+                          std::chrono::steady_clock::time_point to)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
+}
+
+// p-th percentile (nearest rank below) of an unsorted sample; 0 when empty.
+inline uint32_t percentile_us(std::vector<uint32_t> v, unsigned p)
+{
+    if (v.empty()) return 0;
+    const size_t k = (v.size() - 1) * p / 100;
+    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+    return v[k];
+}
 
 // Stratum sends ntime/nonce/nbits as big-endian hex; sscanf(%x) decodes them.
 inline uint32_t parse_be_hex_u32(const std::string& s)
@@ -136,6 +167,10 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // (WorkSnapshot::has_header) and suppresses the job otherwise. This also
     // makes the core's legacy stub-coinbase fallback unreachable for DASH.
     config_.require_job_snapshot = true;
+    // Dash Core v24 deploys v24 on version bit 13 and evo_shares on bit 14;
+    // a rolled version must not clear or set them (BIP320's 0x1fffe000 would
+    // let it). Bits 15..28 stay rollable.
+    config_.version_rolling_pool_mask = 0x1fff8000u;
     // Vardiff target share rate: adopt p2pool-dash's FIELD-TUNED default of 10s
     // per pseudoshare (p2pool-dash/p2pool/main.py:1153 default=10., dest='share_rate'),
     // not the 3s jtoomim/BTC default (stratum_types.hpp:40). DASH's variable X11
@@ -151,6 +186,14 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // Derived directly from a smoothed hashrate, so it cannot oscillate. DASH-only;
     // other coins keep the legacy ratio path (use_hashrate_vardiff=false).
     config_.use_hashrate_vardiff = true;
+    // A session whose miner names no difficulty starts at 1, not at the
+    // 0.0005 floor: firmware that reads mining.set_difficulty as an integer
+    // reads 0.0005 as 0, never submits a share, and vardiff, which moves only
+    // on shares, never raises it. 1 is on the hashrate vardiff's power-of-two
+    // grid, and the bounds stay [min_difficulty, max_difficulty], so a slow
+    // rig still goes below 1 after its shares. --stratum-start-difficulty
+    // overrides it (set_start_difficulty).
+    config_.start_difficulty = 1.0;
     // ── Zombie-session leak fix (production): OPT DASH IN to the live-session
     // hygiene knobs (default-off in StratumConfig so other coins are unchanged).
     // A NAT-dropped rig's TCP session is never FIN/RST'd, so socket_.is_open()
@@ -179,10 +222,26 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // ~90 s. Re-notify the CURRENT job (non-clean, so no ASIC work reset) every
     // 25 s -- comfortably under the 60 s watchdog -- so any node is a stable
     // backup regardless of slot/path/RPC-timeout settings.
-    config_.keepalive_notify_sec     = 25;
+    config_.keepalive_notify_sec     = kKeepaliveNotifySec;   // 25 s
+    // #961: a share carries the payout its job was built with, and the stratum
+    // session sets that payout from the login at mining.authorize and at each
+    // job build, classified against StratumConfig.payout_*. Publish DASH's own
+    // acceptance set here (mainnet 76/16, testnet 140/19, no bech32; regtest
+    // reuses the testnet bytes) so a foreign-coin login is refused at that door
+    // even when a caller never calls set_payout_acceptance. main_dash and the
+    // v37 main publish this same set; a set the caller passes in is kept, and
+    // set_payout_acceptance refuses an empty one, so the set is never empty.
+    if (config_.payout_p2pkh_versions.empty() && config_.payout_p2sh_versions.empty()
+        && config_.payout_bech32_hrps.empty()) {
+        const auto acc = dash::address_acceptance(is_testnet_, /*regtest=*/false);
+        config_.payout_p2pkh_versions = acc.p2pkh_versions;
+        config_.payout_p2sh_versions  = acc.p2sh_versions;
+        config_.payout_bech32_hrps    = acc.bech32_hrps;
+    }
     LOG_INFO << "[DASH-STRATUM] DASHWorkSource constructed"
              << " (min_diff=" << config_.min_difficulty
              << " max_diff=" << config_.max_difficulty
+             << " start_diff=" << config_.start_difficulty
              << " target_time=" << config_.target_time
              << "s vardiff=" << (config_.vardiff_enabled ? "on" : "off")
              << " dashd_fallback=" << (dashd_fallback_ ? "wired" : "UNSET")
@@ -197,6 +256,31 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
 }
 
 DASHWorkSource::~DASHWorkSource() = default;
+
+bool DASHWorkSource::set_payout_acceptance(std::vector<uint8_t> p2pkh_versions,
+                                           std::vector<uint8_t> p2sh_versions,
+                                           std::vector<std::string> bech32_hrps)
+{
+    // #961: the share's payout is the job's, and the job's payout is built at
+    // the session's door from this set. An empty set would switch that door
+    // to the chain-agnostic address_to_script (any coin's address built into
+    // a payout), so it is never applied: the current set, never empty, stays.
+    if (p2pkh_versions.empty() && p2sh_versions.empty() && bech32_hrps.empty()) {
+        std::ostringstream cur;
+        for (auto v : config_.payout_p2pkh_versions) cur << ' ' << static_cast<unsigned>(v);
+        cur << " /";
+        for (auto v : config_.payout_p2sh_versions) cur << ' ' << static_cast<unsigned>(v);
+        LOG_ERROR << "[DASH-STRATUM] set_payout_acceptance REFUSED an empty payout-address "
+                     "acceptance set: the stratum door would accept any coin's address "
+                     "(#961). Keeping the current set (p2pkh / p2sh versions:"
+                  << cur.str() << ")";
+        return false;
+    }
+    config_.payout_p2pkh_versions = std::move(p2pkh_versions);
+    config_.payout_p2sh_versions  = std::move(p2sh_versions);
+    config_.payout_bech32_hrps    = std::move(bech32_hrps);
+    return true;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fused get_work(): the single miner-facing entry point. Thin node-bound
@@ -320,12 +404,22 @@ void DASHWorkSource::update_stratum_worker(const std::string& session_id,
     std::lock_guard<std::mutex> lk(workers_mutex_);
     auto it = workers_.find(session_id);
     if (it == workers_.end()) return;  // update for an unregistered session: drop.
+    if (accepted > it->second.accepted)
+        it->second.last_accepted_at = std::chrono::steady_clock::now();
     it->second.hashrate      = hashrate;
     it->second.dead_hashrate = dead_hashrate;
     it->second.difficulty    = difficulty;
     it->second.accepted      = accepted;
     it->second.rejected      = rejected;
     it->second.stale         = stale;
+}
+
+void DASHWorkSource::update_stratum_worker_rtt(const std::string& session_id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(session_id);
+    if (it == workers_.end()) return;  // update for an unregistered session: drop.
+    it->second.rtt_ms = rtt_ms;
 }
 
 std::map<std::string, core::stratum::WorkerInfo>
@@ -494,12 +588,29 @@ nlohmann::json DASHWorkSource::embedded_template_json() const
         out["cbtx"] = nullptr;
     }
 
-    // ── Superblock placeholder (govsync port pending: wf wxrmpvbao) ───────
-    // The field is emitted now so the harness can read it unconditionally;
-    // it flips to active with real payouts once the govsync lane lands.
-    out["superblock"] = nlohmann::json{
-        {"active",  false},
-        {"payouts", nlohmann::json::array()}};
+    // ── Superblock (governance treasury) outputs this coinbase pays ───────
+    // Read from the snapshot's own m_superblock_payments -- the payees the
+    // builder appended to m_packed_payments -- so it cannot disagree with
+    // coinbase_hex. This used to be a hardcoded {active:false} placeholder:
+    // at mainnet superblock 2558864 the served coinbase paid all six treasury
+    // payees while this field reported none. active=false with no payouts on
+    // an ordinary block or an unfunded superblock height. Payee is base58, or
+    // "!"+script hex for a non-standard script (the m_packed_payments form).
+    {
+        nlohmann::json payouts = nlohmann::json::array();
+        uint64_t sb_total = 0;
+        for (const auto& pp : wd->m_superblock_payments) {
+            payouts.push_back(nlohmann::json{
+                {"payee",        pp.payee},
+                {"amount_duffs", pp.amount}});
+            sb_total += pp.amount;
+        }
+        const bool active = !payouts.empty();
+        out["superblock"] = nlohmann::json{
+            {"active",      active},
+            {"payouts",     std::move(payouts)},
+            {"total_duffs", sb_total}};
+    }
 
     return out;
 }
@@ -937,8 +1048,9 @@ DASHWorkSource::CoinStateArm DASHWorkSource::resolve_coin_state_arm() const
     // run the embedded arm. Even when enabled, the NodeCoinState viability gate
     // (SML+quorum fresh at the tip, non-superblock, credit-pool seed height at
     // tip, bestCL fresh) fails safe to the fallback, so no invalid template mines.
-    // The DASH v36 network (set_dashd_templates_only) never serves the
-    // embedded arm: its templates come from dashd only.
+    // set_dashd_templates_only (the DASH v36 network with a dashd RPC arm, or
+    // with no work source at all) never serves the embedded arm. A daemonless
+    // v36 node leaves it OFF and serves the embedded arm like the public profile.
     const bool embedded_arm_enabled =
         (is_testnet_ || embedded_mainnet_) && !dashd_templates_only_;
     try {
@@ -996,6 +1108,13 @@ DASHWorkSource::CoinStateArm DASHWorkSource::resolve_coin_state_arm() const
             coin_state_.select_work([]() { return coin::DashWorkData{}; });
         if (sel.source != coin::WorkSource::Embedded) {
             arm.decline = std::move(sel.decline);
+            // Keep the height a VIABILITY refusal was refusing at too, exactly
+            // like the emit refusal below: on a daemonless node the fallback
+            // template is empty (m_height == 0), and every [EMBED-GATE-SEG]
+            // line closed by a cause change into a viability cause printed
+            // h=0 (2026-10-26 incident logs). 0 = no tip yet => stays 0.
+            if (coin_state_.prev_height() != 0)
+                arm.declined_height = coin_state_.prev_height() + 1;
             return arm;
         }
 
@@ -1255,6 +1374,58 @@ void DASHWorkSource::resource_template_now(CoinStateArm arm) const
                                     " (swapping would serve a bad-cbtx-"
                                     "quorummerkleroot template)";
                     } else {
+                    // MN-root difference explained EXACTLY by the collateral
+                    // spends the embedded builder excludes by design
+                    // (gbt_xcheck_collateral.hpp)? LABEL ONLY: the swap to
+                    // dashd's template below happens either way.
+                    const bool collateral_explained = !quorums_differ
+                        && coin::classify_mnroot_xcheck(coin::MnRootXcheckInput{
+                               emb_cb.merkleRootMNList, dref_cb.merkleRootMNList,
+                               /*quorum_roots_equal=*/true,
+                               sel.work.m_xcheck_collateral_alt_mnroot,
+                               &sel.work.m_xcheck_collateral_excluded_txids,
+                               &sel.work.m_tx_hashes, &dref.m_tx_hashes})
+                           == coin::MnRootXcheck::CollateralExplained;
+                    // Else: explained EXACTLY by collateral spends only dashd's
+                    // template carries, txs we never had
+                    // (gbt_xcheck_dashd_only_collateral.hpp)? A separate label:
+                    // a freshness/relay matter, not a design exclusion. LABEL
+                    // ONLY: the swap below happens either way.
+                    coin::DashdOnlyCollateralVerdict dashd_only;
+                    if (!quorums_differ && !collateral_explained)
+                        dashd_only = coin::classify_dashd_only_collateral(
+                            sel.work.m_xcheck_collateral_aid.get(),
+                            emb_cb.merkleRootMNList, dref_cb.merkleRootMNList,
+                            /*quorum_roots_equal=*/true,
+                            sel.work.m_tx_hashes,
+                            sel.work.m_xcheck_collateral_excluded_txids,
+                            dref.m_tx_hashes, dref.m_txs);
+                    const bool dashd_only_explained =
+                        dashd_only.verdict == coin::DashdOnlyCollateral::Explained;
+                    if (collateral_explained) {
+                        LOG_INFO << "[DASH-STRATUM-GBT] GBT-xcheck MATCH-MODULO-COLLATERAL at h="
+                                 << sel.work.m_height << " embedded mnlist="
+                                 << emb_cb.merkleRootMNList.GetHex().substr(0, 16)
+                                 << " dashd mnlist="
+                                 << dref_cb.merkleRootMNList.GetHex().substr(0, 16)
+                                 << " == embedded body + "
+                                 << sel.work.m_xcheck_collateral_excluded_txids.size()
+                                 << " excluded MN-collateral spend(s) dashd includes"
+                                    " (same fold, byte-equal root) — serving dashd"
+                                    " template; classification only";
+                    } else if (dashd_only_explained) {
+                        LOG_INFO << "[DASH-STRATUM-GBT] GBT-xcheck MATCH-MODULO-DASHD-ONLY-COLLATERAL at h="
+                                 << sel.work.m_height << " embedded mnlist="
+                                 << emb_cb.merkleRootMNList.GetHex().substr(0, 16)
+                                 << " dashd mnlist="
+                                 << dref_cb.merkleRootMNList.GetHex().substr(0, 16)
+                                 << " == embedded fold + " << dashd_only.spends
+                                 << " collateral spend(s) only dashd's template carries"
+                                 << " (" << dashd_only.removed << " MN removed, "
+                                 << dashd_only.dashd_only << " dashd-only tx(s);"
+                                    " fold collateral loop, byte-equal root) — serving"
+                                    " dashd template; classification only";
+                    } else {
                     LOG_WARNING << "[DASH-STRATUM-GBT] GBT-xcheck "
                                 << (quorums_differ ? "merkleRootQuorums"
                                                    : "merkleRootMNList")
@@ -1267,14 +1438,31 @@ void DASHWorkSource::resource_template_now(CoinStateArm arm) const
                                 << emb_cb.merkleRootMNList.GetHex().substr(0, 16)
                                 << " dashd mnlist="
                                 << dref_cb.merkleRootMNList.GetHex().substr(0, 16)
+                                << " collateral-aid alt="
+                                << (sel.work.m_xcheck_collateral_alt_mnroot.IsNull()
+                                        ? std::string("none")
+                                        : sel.work.m_xcheck_collateral_alt_mnroot.GetHex().substr(0, 16))
+                                << " excluded="
+                                << sel.work.m_xcheck_collateral_excluded_txids.size()
+                                << " dashd-only-aid="
+                                << (quorums_differ ? "n/a" : dashd_only.why)
+                                << " alt2="
+                                << (dashd_only.alt_mnroot.IsNull()
+                                        ? std::string("none")
+                                        : dashd_only.alt_mnroot.GetHex().substr(0, 16))
                                 << " — serving dashd template (reward-safety backstop:"
                                    " a wrong quorum/MN root is the bad-cbtx-"
                                    "quorummerkleroot reject vector)";
+                    }
                     coin::DeclineReport xcheck;
                     xcheck.viable    = false;
                     xcheck.cause     = quorums_differ
                                            ? "gbt-xcheck-quorumroot-mismatch"
-                                           : "gbt-xcheck-mnroot-mismatch";
+                                           : (collateral_explained
+                                                  ? "gbt-xcheck-modulo-collateral-explained"
+                                                  : (dashd_only_explained
+                                                         ? "gbt-xcheck-modulo-dashd-only-collateral"
+                                                         : "gbt-xcheck-mnroot-mismatch"));
                     xcheck.value     = (quorums_differ ? emb_cb.merkleRootQuorums
                                                        : emb_cb.merkleRootMNList).GetHex();
                     xcheck.threshold = (quorums_differ ? dref_cb.merkleRootQuorums
@@ -1606,6 +1794,72 @@ void DASHWorkSource::resource_template_now(CoinStateArm arm) const
         }
     }
 
+    // One tx-hex vector for every job this template will serve, set here,
+    // once per store, outside the template lock. `work` is a local no other
+    // thread can see; after the store below it is the immutable cached
+    // snapshot, so the vector can never drift from its bodies.
+    //
+    // A rebuild on the same tip whose ordered tx-hash list equals the cached
+    // template's (and whose bodies a txid may not pin are byte-equal) takes the
+    // cached template's vector: it already holds exactly these bodies, in this
+    // order (coin::template_tx_hex_reusable). Anything else encodes a fresh
+    // one from this template's own bodies: another list, the same txs in
+    // another order, a tip change, and any store after an invalidate, a set-gap
+    // or a failed serve-time re-check (each drops the cache, so there is no
+    // previous template to compare with). The candidate is read under the
+    // lock; a store racing in between can only change WHICH equal-bodied
+    // vector is taken.
+    if (work.m_bits != 0 && !work.m_previous_block.IsNull()) {
+        std::shared_ptr<const coin::DashWorkData> prev;
+        bool prev_is_embedded = false;
+        {
+            std::lock_guard<std::mutex> lk(template_mutex_);
+            prev = template_cache_;
+            prev_is_embedded = template_cache_is_embedded_;
+        }
+        // SAFETY BRAKE (frozen-job registry over its byte cap with no
+        // evictable entry left): a same-tip refresh from the same arm that
+        // changes only the tx set (the same payees and CbTx payload, not at a
+        // superblock height: store_brake_may_skip) is not stored. The cached template keeps
+        // being served and is re-stamped fresh, with the same generation
+        // discipline as a store, so the sessions do not re-source on every
+        // request. A tip change, an arm change and any store after an
+        // invalidate (the cache was dropped, so there is no `prev`: an islock
+        // conflict, a reconnect, a failed serve-time re-check) still store.
+        if (prev && prev_is_embedded == work_is_embedded
+            && store_brake_may_skip(*prev, work, superblock_cycle()) && store_brake_engaged()) {
+            bool skipped = false;
+            uint64_t skips = 0;
+            {
+                std::lock_guard<std::mutex> lk(template_mutex_);
+                if (template_cache_ == prev) {
+                    const uint64_t gen_now = work_generation_.load(std::memory_order_relaxed);
+                    template_cache_gen_ = (gen_now == gen_at_source) ? gen_now : gen_at_source;
+                    template_cache_at_  = std::chrono::steady_clock::now();
+                    template_last_fail_at_ = {};
+                    skips   = store_brake_skips_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    skipped = true;
+                }
+            }
+            if (skipped) {
+                if (skips == 1 || skips % 20 == 0)
+                    LOG_WARNING << "[DASH-STRATUM] SAFETY BRAKE: same-tip template refresh"
+                                   " that changes only the tx set NOT stored (h="
+                                << work.m_height << " txs kept=" << prev->m_tx_hashes.size()
+                                << " offered=" << work.m_tx_hashes.size()
+                                << " brake_skips=" << skips
+                                << ") -- the frozen-job registry is over its byte cap;"
+                                   " the cached template keeps being served";
+                return;
+            }
+        }
+        const uint64_t seq = template_store_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+        work.m_tx_hex_shared =
+            (prev && coin::template_tx_hex_reusable(*prev, work))
+                ? coin::TemplateTxHex::reuse(prev->m_tx_hex_shared, seq)
+                : coin::TemplateTxHex::encode(work.m_tx_data_hex, seq);
+    }
+
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(template_mutex_);
     if (work.m_bits == 0 || work.m_previous_block.IsNull()) {
@@ -1705,6 +1959,9 @@ void DASHWorkSource::note_arm_decision(coin::ServeGateJournal::Served served,
                 : coin::ServeGateLedger::Arm::Fallback;
         serve_gate_ledger_.bank_serve(ledger_arm, why.cause, d, now_sec);
         last_decline_      = served_embedded ? coin::DeclineReport{} : why;
+        pose_pass_decline_height_.store(
+            (!served_embedded && why.cause == "qc-real-pose-unfolded") ? height : 0,
+            std::memory_order_relaxed);
         last_arm_embedded_ = served_embedded;
         arm_ever_observed_ = true;
         // Cumulative roll-up on its own slow cadence, INDEPENDENT of whether
@@ -1895,6 +2152,39 @@ void DASHWorkSource::note_arm_decision(coin::ServeGateJournal::Served served,
                 << " suppressed=" << d.suppressed;
 }
 
+bool DASHWorkSource::note_ready_idle(uint32_t height) const
+{
+    const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+    coin::ServeGateJournal::Decision d;
+    {
+        std::lock_guard<std::mutex> lk(serve_gate_mutex_);
+        d = serve_gate_journal_.observe_ready_idle(now_sec);
+        pose_pass_decline_height_.store(0, std::memory_order_relaxed);
+        if (!d.emit()) return false;
+        serve_gate_ledger_.bank_ready_idle(d, now_sec);
+        last_decline_ = coin::DeclineReport{};
+    }
+    if (d.prev_cause_sec >= 0 && !d.previous_cause.empty()) {
+        LOG_WARNING << "[EMBED-GATE-SEG] h=" << height
+                    << " cause=" << d.previous_cause
+                    << " dur=" << d.prev_cause_sec << "s"
+                    << " terminal=ready-idle";
+    }
+    LOG_WARNING << "[EMBED-GATE] h=" << height
+                << " arm=READY-IDLE (the embedded arm would serve; no miner is"
+                   " connected, so no template was sourced) — closed cause="
+                << (d.previous_cause.empty() ? "unknown" : d.previous_cause)
+                << (d.episode_sec >= 0
+                        ? " episode dur=" + std::to_string(d.episode_sec) + "s"
+                        : std::string())
+                << " " << d.suppressed << " decline(s) suppressed. Time from"
+                   " here until a miner asks is miner absence, not node"
+                   " downtime, and is charged to no cause.";
+    return true;
+}
+
 // Operator surface (per-coin /api/node_topology no_work_reason). Publishes the
 // SAME DeclineReport the journal logged, so the page and the log cannot
 // disagree; "unknown" before the first template is sourced, never a fabricated
@@ -1913,6 +2203,26 @@ void DASHWorkSource::note_served_height(uint32_t h) const
     last_served_height_.store(h, std::memory_order_relaxed);
     last_served_at_ms_.store(coin::diag::steady_now_ms(),
                              std::memory_order_relaxed);
+}
+
+// Tip-body latency line (coin-P2P client): the first serve on each template
+// tip. One mutex-guarded compare per serve; the callback runs outside the lock
+// and can never change what is served.
+void DASHWorkSource::note_tip_template_served(const coin::DashWorkData& wd) const
+{
+    if (!on_tip_template_served_ || wd.m_height == 0 || wd.m_previous_block.IsNull())
+        return;
+    {
+        std::lock_guard<std::mutex> lk(tip_template_served_mutex_);
+        if (tip_template_served_prev_ == wd.m_previous_block) return;
+        tip_template_served_prev_ = wd.m_previous_block;
+    }
+    try {
+        on_tip_template_served_(wd.m_height, wd.m_previous_block,
+                                coin::diag::steady_now_ms());
+    } catch (...) {
+        // Diagnostics only: never let the report end a serve.
+    }
 }
 
 namespace {
@@ -2244,6 +2554,10 @@ nlohmann::json DASHWorkSource::get_current_work_template() const
     // send_notify_work() consumes: previousblockhash (BE display hex),
     // version (int), bits (8-char BE hex string), curtime, height. Empty
     // object on a set-gap -- the session skips the push and retries.
+    //
+    // The first of a session serve's three calls: the serve timing span
+    // starts here (closed by build_connection_coinbase on this thread).
+    t_serve_span = {this, std::chrono::steady_clock::now()};
     auto wd = cached_work();
     if (!wd) return nlohmann::json::object();
 
@@ -2253,6 +2567,7 @@ nlohmann::json DASHWorkSource::get_current_work_template() const
     // would have agreed with the freeze all hour. Two relaxed stores; no lock,
     // no allocation, no effect on the returned template.
     note_served_height(wd->m_height);
+    note_tip_template_served(*wd);
 
     nlohmann::json tmpl;
     tmpl["previousblockhash"] = wd->m_previous_block.GetHex();
@@ -2313,8 +2628,29 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
     // pool's sharechain is EMPTY, so the single connecting miner carries the
     // whole worker_payout -- weights {payout_script: 1}, total 1 -- plus the
     // GBT-mandated masternode/superblock outputs and the donation tail.
+    const auto coinbase_t0 = std::chrono::steady_clock::now();
     auto wd = cached_work();
     if (!wd) return {};   // no template -> no job (session retries)
+
+    // Serve timing: recorded on every exit below, against THIS wd.
+    struct TimingScope {
+        const DASHWorkSource&                 ws_;
+        const coin::DashWorkData&             wd_;
+        std::chrono::steady_clock::time_point t0_;
+        ~TimingScope()
+        {
+            const auto end = std::chrono::steady_clock::now();
+            int64_t serve_us = -1;
+            if (t_serve_span.owner == &ws_ && end - t_serve_span.at < kServeSpanMax)
+                serve_us = elapsed_us(t_serve_span.at, end);
+            t_serve_span.owner = nullptr;
+            try {
+                ws_.note_serve_timing(wd_, serve_us, elapsed_us(t0_, end));
+            } catch (...) {
+                // Diagnostics only: never let a timing record end a serve.
+            }
+        }
+    } timing_scope{*this, *wd, coinbase_t0};
 
     // Serve-staleness sentinel: the per-connection coinbase path is the OTHER
     // way a height reaches a miner (get_current_work_template is the first).
@@ -2353,8 +2689,11 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
             out.snapshot.frozen_ref.frozen_merkle_branches = raw;
             out.snapshot.merkle_branches = dash::coinbase::merkle_branches_hex(raw);
         }
-        out.snapshot.tx_data = std::make_shared<const std::vector<std::string>>(
-            wd->m_tx_data_hex);
+        // The template's own tx-hex vector, shared by every job over it (one
+        // pointer copy). It sits inside the same immutable `wd` the branches
+        // above came from, so the two cannot belong to different templates
+        // (a reused vector holds exactly this wd's bodies, in this order).
+        out.snapshot.tx_data = coin::job_tx_hex(*wd);
     };
 
     // ── Producer path (slice 3/3, run-loop mint) ─────────────────────────
@@ -2382,9 +2721,21 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
                         out.coinb1 = HexStr(b1);
                         out.coinb2 = HexStr(b2);
                         freeze_snapshot(out, pj->ref_hash);
-                        // Publish the share_info-committed target so the
-                        // mining_submit share gate matches the minted share's
-                        // own m_bits (the ban-safety alignment).
+                        // The share target THIS job's shares carry
+                        // (share_info.bits/max_bits). The stratum session
+                        // judges a submit by its own job's frozen bits
+                        // (core::stratum::pool_share_bits), not by the node-
+                        // global bits of the last job built for ANY
+                        // connection: Cap 1 sizes each miner's target by its
+                        // own rate (up to 30x apart), so judged by a bigger
+                        // miner's job a smaller miner's shares were dropped
+                        // as pseudoshares.
+                        out.snapshot.frozen_ref.bits     = pj->share_bits;
+                        out.snapshot.frozen_ref.max_bits = pj->share_max_bits;
+                        // Also publish it as the node's live target: the
+                        // dashboard reads it, and a job built without frozen
+                        // bits (the non-producer path) is gated by it. The
+                        // frozen value above is what gates THIS job.
                         // set_share_target only stores atomics; const_cast is
                         // safe here (build_connection_coinbase is const by
                         // interface contract, the target publish is a relaxed
@@ -2579,15 +2930,11 @@ nlohmann::json DASHWorkSource::mining_submit(
     const uint256 share_target = dash::coin::target_from_nbits(
         job->share_bits != 0 ? job->share_bits : 0x1d00ffffu);
 
-    auto bump = [&](bool accepted) {
-        std::lock_guard<std::mutex> lk(workers_mutex_);
-        for (auto& kv : workers_) {
-            if (kv.second.username == username) {
-                accepted ? kv.second.accepted++ : kv.second.rejected++;
-                break;
-            }
-        }
-    };
+    // The per-session accepted/rejected counters are owned by the stratum
+    // session, which reports them through update_stratum_worker(session_id,
+    // ...). Bumping here by username credited the FIRST registered session of
+    // that address, so a failover connection of a rig that hashes through a
+    // sibling session read as hashing. No registry write on this path.
 
     // NOTE: the dashboard "Best Share" feed is NOT recorded here — mining_submit
     // only runs for pool-quality shares / block solutions (the stratum session
@@ -2618,6 +2965,60 @@ nlohmann::json DASHWorkSource::mining_submit(
     // SINGLE-CALL CONTRACT: it MOVES `coinbase` / `branch_hashes` into the mint
     // inputs, so exactly one classify arm may invoke it, exactly once. The
     // won-block arm therefore calls it only after block_bytes is fully built.
+    //
+    // THE PAYOUT HANDED TO THE MINT IS THE JOB'S, NEVER THE SUBMIT'S LOGIN.
+    // The stratum session builds each job for the payout the connection has
+    // at notify time and freezes that payout with the job (JobSnapshot::
+    // has_payout / payout_script, as core MiningInterface::mining_submit
+    // reads it). The login at submit time can differ from it: a job notified
+    // on mining.subscribe was built before mining.authorize with an empty
+    // payout, and a re-authorize between notify and submit changes the
+    // login, not the job. So `in.payout_script` is the job's session payout
+    // and the login is never re-read here.
+    //
+    // What the coinbase and its ref commit to is the RESOLVED identity, which
+    // need not be that payout:
+    //   * producer job (non-zero ref): the run loop resolves the session
+    //     payout through the fee policy (resolve_mint_identity: a --fee roll
+    //     or --redistribute can make it the node owner, with its donation),
+    //     builds the gentx for that identity and freezes it with the ref
+    //     (FrozenMintJob::payout_script_override). The binding must key the
+    //     share on that frozen identity; `in.payout_script` is only its
+    //     fallback when none was frozen;
+    //   * non-producer job (zero ref): the coinbase pays the session payout
+    //     itself, and main_dash's binding mints nothing from it.
+    // main_dash's binding always has the frozen identity, so its credits are
+    // unchanged by this; a binding that keys on `in.payout_script` (the v37
+    // carrier) now gets the job's payout instead of the submit's login.
+    //
+    // #961 holds where the session payout is set: the session's
+    // mining.authorize door and its per-job build classify the login against
+    // DASH's own version bytes (StratumConfig.payout_*, which this work source
+    // publishes in its constructor and never lets go empty; main_dash
+    // publishes the same set) and refuse a foreign-coin address, so a job
+    // never carries one.
+    //
+    // Which solves reach the mint:
+    //   * a job with a session payout: always, with that payout;
+    //   * a job built with an EMPTY payout (pre-authorize, or an empty login):
+    //     only when its coinbase commits a producer ref (the identity the fee
+    //     policy resolved, frozen with it), and the mint is handed the empty
+    //     payout, so nothing but that frozen identity can key the share. A
+    //     zero ref commits no identity at all: share arm skipped;
+    //   * a job that records no payout decision (has_payout false: not built
+    //     by a stratum session): share arm skipped.
+    //   A skipped share is logged (rate-limited) and the miner's submit is
+    //   still accepted. The block arm is not gated: the block went out from
+    //   the job's frozen coinbase before this runs, and the block-winning
+    //   share still reaches the mint (#887/#889) with the job's payout, empty
+    //   or not.
+    uint256 job_ref;   // the coinb1 tail: the job's OP_RETURN ref commitment
+    if (coinb1_bytes.size() >= 32)
+        std::memcpy(job_ref.begin(),
+                    coinb1_bytes.data() + coinb1_bytes.size() - 32, 32);
+    static const std::vector<unsigned char> kNoPayout;
+    const std::vector<unsigned char>& job_payout =
+        job->has_payout ? job->payout_script : kNoPayout;
     auto mint_solved_share = [&](bool won_block) {
         const char* tag = won_block ? "[DASH-STRATUM-BLOCK-SHARE]"
                                     : "[DASH-STRATUM-SHARE]";
@@ -2627,6 +3028,22 @@ nlohmann::json DASHWorkSource::mining_submit(
             mint_fn = mint_share_fn_;
         }
 
+        if (mint_fn && !won_block
+            && (!job->has_payout || (job_payout.empty() && job_ref.IsNull()))) {
+            static std::atomic<uint64_t> skip_log{0};
+            if (skip_log.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+                LOG_INFO << tag << " accepted, NOT minted: the job "
+                         << (!job->has_payout
+                                 ? "records no payout"
+                                 : "was built with no payout (sent before "
+                                   "mining.authorize, or an empty login) and "
+                                   "commits no share identity")
+                         << " -- the share would not match its coinbase "
+                            "commitment (user=" << username << " job=" << job_id
+                         << "; logged 1 in 50)";
+            return;
+        }
+
         uint256 share_hash;
         if (mint_fn) {
             MintShareInputs in;
@@ -2634,26 +3051,7 @@ nlohmann::json DASHWorkSource::mining_submit(
             in.subsidy         = job->subsidy;
             in.prev_share_hash = job->prev_share_hash;
             in.merkle_branches = std::move(branch_hashes);
-            // #961: validate the payout address against DASH's OWN version bytes
-            // before building a script. The chain-agnostic address_to_script()
-            // would happily turn a foreign-coin address into a DASH script and
-            // MISDIRECT the miner's funds; classify_address_for_coin rejects a
-            // foreign address (→ empty script → the mint's existing empty-payout
-            // fallback), never repurposes it. The accepted set is REGISTRY-SOURCED
-            // (dash::address_acceptance → oracle networks/dash.py): mainnet
-            // 76/16, testnet 140/19, no bech32; DASH regtest reuses testnet
-            // base58 bytes.
-            {
-                std::vector<unsigned char> payout_script;
-                auto amatch = core::classify_address_for_coin(
-                    username, dash::address_acceptance(is_testnet_, is_regtest_),
-                    payout_script);
-                if (amatch == core::AddressCoinMatch::Foreign)
-                    LOG_WARNING << "[DASH-STRATUM] REJECTED foreign-coin payout "
-                                   "address (user=" << username << ") — not a DASH "
-                                   "address; refusing to misdirect funds";
-                in.payout_script = std::move(payout_script);
-            }
+            in.payout_script   = job_payout;
             in.pow_hash        = pow_hash;
             // #889: tell the mint binding this solve is a WON BLOCK, so it
             // takes a bounded wait on the tracker rather than the ordinary
@@ -2665,9 +3063,7 @@ nlohmann::json DASHWorkSource::mining_submit(
             // 32-byte OP_RETURN ref_hash (before the 8B nonce64 slot), so the
             // commitment is the coinb1 tail. Raw LE-internal bytes — embedded
             // via ref_hash.data() at build time, recovered the same way.
-            if (coinb1_bytes.size() >= 32)
-                std::memcpy(in.ref_hash.begin(),
-                            coinb1_bytes.data() + coinb1_bytes.size() - 32, 32);
+            in.ref_hash        = job_ref;
             // nonce64 = LE u64 of extranonce1 || extranonce2 (4+4 bytes).
             if (en1_bytes.size() + en2_bytes.size() == 8) {
                 unsigned char n64[8];
@@ -2705,7 +3101,15 @@ nlohmann::json DASHWorkSource::mining_submit(
     if (pow_hash <= block_target) {
         // A full network block. NEVER drop it.
         auto wd = cached_work();
-        const uint32_t height = wd ? wd->m_height : 0;
+        // The block's height comes from the JOB the miner hashed (its own
+        // BIP34 coinbase push), never from the CURRENT template: a solve on a
+        // stale job (the serve gate declining, the cache empty, the tip moved)
+        // was recorded at the cache's height -- h=0 for block 2561316 on
+        // 2026-10-25 -- and the confirm/orphan lane then asked about the wrong
+        // height forever. Facts read off `wd` below describe the job only when
+        // `wd` is the job's own template.
+        const bool wd_is_jobs = template_is_jobs(wd.get(), job->gbt_prevhash);
+        const uint32_t height = won_block_height(coinbase, job->gbt_prevhash, wd.get());
         LOG_WARNING << "[DASH-STRATUM-BLOCK] *** BLOCK FOUND *** user=" << username
                     << " height~=" << height
                     << " pow_hash=" << pow_hash.GetHex().substr(0, 16)
@@ -2730,7 +3134,7 @@ nlohmann::json DASHWorkSource::mining_submit(
                 arm_seen     = arm_ever_observed_;
                 arm_embedded = last_arm_embedded_;
             }
-            if (wd) {
+            if (wd_is_jobs) {
                 for (const auto& pp : wd->m_packed_payments) {
                     // dashd surfaces the platform credit-pool burn as a
                     // masternode[] entry with an EMPTY payee; counting it as a
@@ -2739,19 +3143,29 @@ nlohmann::json DASHWorkSource::mining_submit(
                     else ++mn_outs;
                 }
             }
+            // The payout split and the arm describe the CURRENT template. When
+            // that is not the job's template (moved on, or none cached) they
+            // say nothing about this block: print "?" rather than another
+            // block's facts, and name why in template=.
+            const char* arm_label = arm_seen ? (arm_embedded ? "EMBEDDED"
+                                                             : "dashd-fallback")
+                                             : "unobserved";
+            const std::string unknown = "?";
             LOG_WARNING
                 << "[BLOCK-LEDGER] event=found h=" << height
                 << " hash=" << pow_hash.GetHex().substr(0, 16)
                 << " miner=" << username
-                << " arm=" << (arm_seen ? (arm_embedded ? "EMBEDDED"
-                                                        : "dashd-fallback")
-                                        : "unobserved")
+                << " arm=" << (wd_is_jobs ? std::string(arm_label) : unknown)
                 << " coinbase_bytes=" << coinbase.size()
-                << " mn_payout_outputs=" << mn_outs
-                << " split=" << (mn_outs >= 2 ? "operator" : "none")
-                << " burn_outputs=" << burn_outs
+                << " mn_payout_outputs="
+                << (wd_is_jobs ? std::to_string(mn_outs) : unknown)
+                << " split=" << (wd_is_jobs ? (mn_outs >= 2 ? "operator" : "none")
+                                            : unknown)
+                << " burn_outputs="
+                << (wd_is_jobs ? std::to_string(burn_outs) : unknown)
                 << " txs=" << (job->tx_data ? job->tx_data->size() : 0)
-                << " subsidy=" << (wd ? wd->m_coinbase_value : 0)
+                << " subsidy=" << job->subsidy
+                << " template=" << (wd_is_jobs ? "job" : (wd ? "moved" : "none"))
                 << " job=" << job_id;
         }
 
@@ -2868,15 +3282,15 @@ nlohmann::json DASHWorkSource::mining_submit(
 
         // Recent-blocks dashboard record: a genuine block solution we
         // dispatched to the network. A local payee-guard reject was never sent
-        // (not a won block) so it is skipped. Display only; fired after the
-        // dispatch decision, never gates it.
+        // (not a won block) so it is skipped. Height and subsidy are the job's.
+        // Display only; fired after the dispatch decision, never gates it.
         if (!payee_guard_reject) {
             FoundBlockFn fb_fn;
             {
                 std::lock_guard<std::mutex> lk(found_block_mutex_);
                 fb_fn = on_found_block_fn_;
             }
-            if (fb_fn) fb_fn(height, pow_hash, username, reached_network);
+            if (fb_fn) fb_fn(height, pow_hash, username, reached_network, job->subsidy);
         }
 
         // #887: the won block is a SHARE too. Everything above (guard verdict,
@@ -2893,8 +3307,6 @@ nlohmann::json DASHWorkSource::mining_submit(
         // never consulted the payee guard either. Withholding here would be a
         // second, self-inflicted loss on top of the forfeited block.
         mint_solved_share(/*won_block=*/true);
-
-        bump(true);
         return nlohmann::json(true);
     }
 
@@ -2904,12 +3316,9 @@ nlohmann::json DASHWorkSource::mining_submit(
         // creation seam is unbound, accept for vardiff + LOUD log (documented
         // 4d follow-up) -- never a silent drop, never a false reject.
         mint_solved_share(/*won_block=*/false);
-
-        bump(true);
         return nlohmann::json(true);
     }
 
-    bump(false);
     return reject(23, "Low difficulty share");
 }
 
@@ -3004,7 +3413,7 @@ void DASHWorkSource::record_best_pseudoshare(
                       ? share_difficulty
                       : (pow_hash.IsNull() ? 0.0 : chain::target_to_difficulty(pow_hash));
     if (diff > 0.0)
-        fn(diff, miner, pow_hash);
+        fn(diff, miner, pow_hash, nbits_hex);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3066,6 +3475,147 @@ void DASHWorkSource::set_producer_job_fn(ProducerJobFn fn)
 {
     std::lock_guard<std::mutex> lk(producer_job_mutex_);
     producer_job_fn_ = std::move(fn);
+}
+
+void DASHWorkSource::set_store_brake_fn(StoreBrakeFn fn)
+{
+    std::lock_guard<std::mutex> lk(store_brake_mutex_);
+    store_brake_fn_ = std::move(fn);
+}
+
+bool DASHWorkSource::store_brake_engaged() const
+{
+    StoreBrakeFn fn;
+    {
+        std::lock_guard<std::mutex> lk(store_brake_mutex_);
+        fn = store_brake_fn_;
+    }
+    return fn && fn();
+}
+
+bool DASHWorkSource::store_brake_may_skip(const coin::DashWorkData& cached,
+                                          const coin::DashWorkData& next,
+                                          int superblock_cycle)
+{
+    // The same coin tip, and another tx set.
+    if (cached.m_previous_block != next.m_previous_block || cached.m_height != next.m_height
+        || cached.m_bits != next.m_bits)
+        return false;
+    if (cached.m_tx_hashes == next.m_tx_hashes)
+        return false;
+    // A superblock height pays governance triggers, which are not tip state: a
+    // trigger funded at this tip changes the payments, and a block over the
+    // kept template would fail bad-cb-payee. Never skip there.
+    if (coin::is_superblock_height(next.m_height, superblock_cycle))
+        return false;
+    // Anywhere else the payee list (in order) and the CbTx payload must be
+    // byte-equal. The amounts may differ: the masternode amount is a share of
+    // subsidy + fees, so it moves with the tx set the kept template keeps
+    // consistently (requiring equal amounts would never skip at all).
+    if (cached.m_packed_payments.size() != next.m_packed_payments.size())
+        return false;
+    for (size_t i = 0; i < next.m_packed_payments.size(); ++i)
+        if (cached.m_packed_payments[i].payee != next.m_packed_payments[i].payee)
+            return false;
+    return cached.m_coinbase_payload == next.m_coinbase_payload;
+}
+
+int DASHWorkSource::superblock_cycle() const
+{
+    // dashcore nSuperblockCycle: mainnet 16616, testnet 24, regtest 10.
+    return coin::dash_superblock_cycle(is_testnet_, is_regtest_);
+}
+
+// ── Serve timing (ServeTimingSummary) ───────────────────────────────────────
+
+std::string DASHWorkSource::format_serve_timing_line(const ServeTimingSummary& s)
+{
+    // A timing line, by name, for grep. Counts, sizes and durations only.
+    std::ostringstream o;
+    o << "[DASH-SERVE-TIMING] serve timing per template: seq=" << s.seq
+      << " h=" << s.height << " txs=" << s.txs << " bytes=" << s.body_bytes
+      << " serves=" << s.serves << " spans=" << s.spans
+      << " serve_us p50=" << s.serve_us_p50 << " p99=" << s.serve_us_p99
+      << " max=" << s.serve_us_max
+      << " coinbase_us p50=" << s.coinbase_us_p50 << " p99=" << s.coinbase_us_p99
+      << " max=" << s.coinbase_us_max
+      << " live_hex_chars=" << s.live_hex_chars
+      << " store_brake=" << (s.store_brake ? "on" : "off")
+      << " brake_skips=" << s.store_brake_skips;
+    return o.str();
+}
+
+void DASHWorkSource::note_serve_timing(const coin::DashWorkData& wd, int64_t serve_us,
+                                       int64_t coinbase_us) const
+{
+    const uint64_t seq = wd.m_tx_hex_shared.seq();
+    if (seq == 0) return;   // not a stored template
+    auto clamp_us = [](int64_t us) {
+        return static_cast<uint32_t>(std::clamp<int64_t>(us, 0, UINT32_MAX));
+    };
+    std::optional<ServeTimingSummary> done;
+    {
+        std::lock_guard<std::mutex> lk(serve_timing_mutex_);
+        auto& acc = serve_timing_;
+        if (acc.head.seq != seq) {
+            if (acc.head.seq != 0 && acc.head.serves != 0) {
+                ServeTimingSummary s = acc.head;
+                s.serve_us_p50    = percentile_us(acc.serve_us, 50);
+                s.serve_us_p99    = percentile_us(acc.serve_us, 99);
+                s.coinbase_us_p50 = percentile_us(acc.coinbase_us, 50);
+                s.coinbase_us_p99 = percentile_us(acc.coinbase_us, 99);
+                s.live_hex_chars  = coin::live_template_hex_chars();
+                s.store_brake       = store_brake_engaged();
+                s.store_brake_skips = store_brake_skips_.load(std::memory_order_relaxed);
+                last_serve_timing_ = s;
+                ++serve_timing_lines_;
+                done = s;
+            }
+            acc = ServeTimingAcc{};
+            acc.head.seq        = seq;
+            acc.head.height     = wd.m_height;
+            acc.head.txs        = wd.m_tx_data_hex.size();
+            acc.head.body_bytes = wd.m_tx_hex_shared.body_bytes();
+        }
+        ++acc.head.serves;
+        const uint32_t cb = clamp_us(coinbase_us);
+        acc.head.coinbase_us_max = std::max(acc.head.coinbase_us_max, cb);
+        if (acc.coinbase_us.size() < kServeTimingSamples) acc.coinbase_us.push_back(cb);
+        if (serve_us >= 0) {
+            const uint32_t sv = clamp_us(serve_us);
+            ++acc.head.spans;
+            acc.head.serve_us_max = std::max(acc.head.serve_us_max, sv);
+            if (acc.serve_us.size() < kServeTimingSamples) acc.serve_us.push_back(sv);
+        }
+    }
+    if (done) LOG_INFO << format_serve_timing_line(*done);
+}
+
+std::optional<DASHWorkSource::ServeTimingSummary> DASHWorkSource::last_serve_timing() const
+{
+    std::lock_guard<std::mutex> lk(serve_timing_mutex_);
+    return last_serve_timing_;
+}
+
+uint64_t DASHWorkSource::serve_timing_lines() const
+{
+    std::lock_guard<std::mutex> lk(serve_timing_mutex_);
+    return serve_timing_lines_;
+}
+
+std::optional<coin::IslockConflict>
+DASHWorkSource::served_template_islock_conflict(
+    const uint256& locked_txid,
+    const std::vector<std::pair<uint256, uint32_t>>& inputs) const
+{
+    std::shared_ptr<const coin::DashWorkData> snap;
+    {
+        std::lock_guard<std::mutex> lk(template_mutex_);
+        snap = template_cache_;
+    }
+    if (!snap) return std::nullopt;
+    return coin::body_conflicts_with_lock(snap->m_txs, snap->m_tx_hashes,
+                                          locked_txid, inputs);
 }
 
 void DASHWorkSource::invalidate_template_cache(const char* reason)

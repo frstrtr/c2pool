@@ -45,14 +45,46 @@
 //  (10) a pruned store (prune_batch): records below first_pos deleted, header
 //       records to root_pos, the root's record whole; K_BLHASH, K_BLEAF and
 //       K_AR untouched; a store launched here and a joined store (its AR seed
-//       below the pruned root) reload live-equal from the root.
+//       below the pruned root) reload live-equal from the root;
+//  (11) K_PSIDE: a torn row (truncated, or under another id's key) moved
+//       aside with its bytes, never a load failure; a corrupted table file of
+//       K_PSIDE rows: a load failure, the store moved aside (8b);
+//  (12) the restart's P-37 floor f (max(b0, H(max(L - J - J_0, first_pos)) -
+//       2 x (F + Fresh) + 1)): the store loads the placements of the bins >= f
+//       from s2 (the first position above the root with H >= f - Fresh) and
+//       sets entry_floor() = f = entry_floor_limit(); a Closure carrier on f
+//       in [root - J_0, root): bound and placed as at the never-restarted
+//       twin, the same window and canonical coinbase, no BAN; side branches
+//       forking at R - J_0 and R - 1 (R = L - J), their carriers carrying
+//       receipts (the deepest fresh receipt included): on the fork and on the
+//       sealed side carrier accepted and BANned as at the twin, the same
+//       windows, mmr_root and canonical coinbases; R - J_0 - 1 outside the
+//       view horizon; side carriers forking at R - J_0 and R - 1 written as
+//       K_PSIDE rows: in the tree only after the restart, a carrier on them
+//       DEFERs, never BAN; a carrier whose
+//       window reads a bin below f: DEFER MissingEntries (node-internal),
+//       never BAN, again on re-evaluation; receipts on tips below the root:
+//       the twin's verdicts; a root with H(root) + Fresh >= f, a missing body
+//       at s2, a placement of a bin >= f below s2: Phase1; a side branch
+//       forking below the root: no pending bin, the twin's roots (at a
+//       joined store with an adopt bound: pending); a pending
+//       bin of a store without an adopt bound: DEFER MissingEntries, no
+//       fetch; an unpruned joined store: loads, live-equal; root_pos() after
+//       a fall: max(store base, L - J); floors across restarts; J = 2 x J_0;
+//       a pool launched here: floor b0; restored() refusals; a store from
+//       genesis through drop_records_below, a tip fall by switch_best and a
+//       switch below base_pos(): root_pos() = first_record_pos() <=
+//       base_pos() - J_0, base_pos() never lower.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <unistd.h>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/xmr_pathb_store.hpp"
@@ -284,9 +316,9 @@ void prefix_and_joined() {
     KatStoreNode sn(net, 64);
     store_chain(sn, 3700, 0x81, 2, 21);
     KatNode& n = sn.n;
-    // a joined-shape store: first_pos = root - N_rt + 1, root_pos = x0 - 1, base_pos = L_j (every bin
-    // open at the root sealed by the base, as in a join span), the leaves below the base's leaf count
-    // gone, the AR seed at the root
+    // a joined-shape store: first_pos = root - N_rt + 1, root_pos = x0 - 1, base_pos (the store base, set by
+    // hand) = 3,600 (every bin open at the root sealed by the base, as in a join span), the leaves below the
+    // base's leaf count gone, the AR seed at the root
     const std::uint64_t root = 2300, base = 3600;
     const std::uint64_t first = root + 1 - pb::kRuledLaneParams.retarget_span;
     MemoryKv kv = sn.kv;
@@ -371,7 +403,7 @@ void prefix_and_joined() {
     {
         MemoryKv k2 = kv;
         pb::StoreHead h2 = h;
-        h2.base_pos = 3699;
+        h2.base_pos = 3699;  // the store base, set by hand
         k2.data[pb::store_keys::phead(0)] = pb::encode_phead(h2);
         Reloaded r2 = reload(net, k2, 64);
         check(r2.n && r2.r.state->q0 == 3700 && r2.n->tree.best().id == n.tree.best().id,
@@ -581,10 +613,10 @@ void head_reads() {
 void phase1_link() {
     const KatNet net;
     KatStoreNode sn(net, 64);
-    store_chain(sn, 3000, 0xC5, 1, 73);
+    store_chain(sn, 4000, 0xC5, 1, 73);  // phase 1 from above position 1: the floor above b0 + Fresh
     KatNode probe(net, 64);
     const pb::LoadResult clean = pb::pathb_load(sn.kv, net.pool_id, net.rules_g, inputs(probe, 64));
-    check(clean.fault == pb::StoreFault::None && clean.state, "(6) the 3,000-position store loads");
+    check(clean.fault == pb::StoreFault::None && clean.state, "(6) the 4,000-position store loads");
     if (!clean.state) return;
     const std::uint64_t s1 = clean.state->phase1_from;
     check(s1 > 1, "(6) phase 1 starts above position 1 (s1 " + std::to_string(s1) + ")");
@@ -731,11 +763,126 @@ void archive_corrupt() {
 }
 
 // ---------------------------------------------------------------------------
+// sidetorn: K_PSIDE rows that do not decode under their key (a truncated row; a row under another id's key) are moved
+// aside, their bytes kept under v37s:psideaside:, never deleted and never a load failure; the good row is placed; the
+// next load moves nothing.
+void side_torn() {
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 40, 0x73, 1, 13);
+    KatNode& n = sn.n;
+    std::vector<pb::Hash32> side;
+    for (const std::uint64_t fork : {35u, 36u}) {
+        const pb::CarrierBodyV3 c = scaffold_carrier(n, *n.store.best_at(fork), h_pos(fork + 1), 0x74, 50000 + fork, 3, {});
+        check(place_direct(n, c).outcome == pb::WriteOutcome::SideBranch, "sidetorn: a side carrier at " + std::to_string(fork + 1));
+        side.push_back(pb::receipt_id(c.own));
+    }
+    pb::LaneBatch b;
+    check(pb::put_side(b, 0, n.tree, n.store, n.bodies, side[0]) && pb::put_side(b, 0, n.tree, n.store, n.bodies, side[1])
+                  && pb::commit_lane_batch(sn.kv, b),
+          "sidetorn: two K_PSIDE rows written");
+    MemoryKv kv = sn.kv;
+    const std::string k1 = pb::store_keys::pside(0, side[1]);
+    std::string torn = kv.data.at(k1);
+    torn.pop_back();
+    kv.data[k1] = torn;
+    pb::Hash32 other{};
+    other[0] = 0x5a;
+    const std::string ko = pb::store_keys::pside(0, other);
+    const std::string moved = kv.data.at(pb::store_keys::pside(0, side[0]));
+    kv.data[ko] = moved;
+    KatNode probe(net, 64);
+    const pb::LoadResult r = pb::pathb_load(kv, net.pool_id, net.rules_g, inputs(probe, 64));
+    const std::string aside = pb::store_keys::pside_aside_prefix(0);
+    const std::string prefix = pb::store_keys::pside_prefix(0);
+    check(r.fault == pb::StoreFault::None && r.state && r.state->side_loaded == 1 && r.state->side_aside == 2
+                  && r.state->tree.find(side[0]) != nullptr && r.state->tree.find(side[1]) == nullptr,
+          "sidetorn: the load stands; the good row placed, the two torn rows moved aside: " + why(r));
+    check(kv.data.count(k1) == 0 && kv.data.count(ko) == 0 && kv.data.count(aside + k1.substr(prefix.size())) == 1
+                  && kv.data.at(aside + k1.substr(prefix.size())) == torn && kv.data.at(aside + ko.substr(prefix.size())) == moved,
+          "sidetorn: their bytes kept under the aside prefix (nothing deleted)");
+    const pb::LoadResult r2 = pb::pathb_load(kv, net.pool_id, net.rules_g, inputs(probe, 64));
+    check(r2.fault == pb::StoreFault::None && r2.state && r2.state->side_loaded == 1 && r2.state->side_aside == 0
+                  && kv.data.count(aside + k1.substr(prefix.size())) == 1,
+          "sidetorn: the next load moves nothing and keeps the aside rows: " + why(r2));
+}
+
+// ---------------------------------------------------------------------------
+// sidecorrupt: a corrupted table file of K_PSIDE rows (AC-08b): the load fails at a scan LevelDB cannot complete, the
+// store is unreadable, it is moved aside to <dir>.corrupt-<unix s> with its files (nothing deleted) and an empty store
+// opens in its place (the node starts on the joiner path).
+void side_corrupt() {
+    namespace fs = std::filesystem;
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 300, 0xC3, 2, 73);
+    const fs::path base = fs::temp_directory_path() / ("pathb_store_kat_sidecorrupt_" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    const fs::path dir = base / pb::store_dir_name(net.pool_id, net.rules_g);
+    fs::create_directories(dir);
+    {
+        std::unique_ptr<pb::PathbKv> db = pb::open_pathb_store(dir.string());
+        pb::LaneBatch all;
+        for (const auto& [k, v] : sn.kv.data) all.put(k, v);
+        check(db && pb::commit_lane_batch(*db, all), "sidecorrupt: the store written");
+    }
+    std::set<fs::path> before;
+    { std::unique_ptr<pb::PathbKv> db = pb::open_pathb_store(dir.string()); }  // the log into a table file
+    for (const auto& de : fs::directory_iterator(dir))
+        if (de.path().extension() == ".ldb") before.insert(de.path());
+    {
+        // K_PSIDE rows in a table file of their own
+        std::unique_ptr<pb::PathbKv> db = pb::open_pathb_store(dir.string());
+        pb::LaneBatch sides;
+        for (std::uint64_t x = 1; x <= 300; ++x) {
+            const std::optional<pb::CarrierRecord> c = pb::decode_pcarrier(sn.kv.data.at(pb::store_keys::pcarrier(0, x)));
+            if (c) sides.put(pb::store_keys::pside(0, c->id), pb::encode_pside(*c));
+        }
+        check(db && pb::commit_lane_batch(*db, sides), "sidecorrupt: 300 K_PSIDE rows written");
+    }
+    { std::unique_ptr<pb::PathbKv> db = pb::open_pathb_store(dir.string()); }
+    fs::path victim;
+    std::uintmax_t vsz = 0;
+    for (const auto& de : fs::directory_iterator(dir))
+        if (de.path().extension() == ".ldb" && before.count(de.path()) == 0 && de.file_size() > vsz) {
+            victim = de.path();
+            vsz = de.file_size();
+        }
+    check(!victim.empty(), "sidecorrupt: the K_PSIDE table file");
+    if (victim.empty()) return;
+    {
+        std::FILE* f = std::fopen(victim.string().c_str(), "r+b");
+        std::vector<unsigned char> blk(64);
+        std::fseek(f, static_cast<long>(vsz / 2), SEEK_SET);
+        const std::size_t nr = std::fread(blk.data(), 1, blk.size(), f);
+        for (std::size_t i = 0; i < nr; ++i) blk[i] ^= 0xa5;
+        std::fseek(f, static_cast<long>(vsz / 2), SEEK_SET);
+        std::fwrite(blk.data(), 1, nr, f);
+        std::fclose(f);
+    }
+    std::unique_ptr<pb::PathbKv> db = pb::open_pathb_store(dir.string());
+    check(db != nullptr, "sidecorrupt: the corrupted store opens");
+    if (!db) return;
+    KatNode probe(net, 64);
+    const pb::LoadResult r = pb::pathb_load(*db, net.pool_id, net.rules_g, inputs(probe, 64));
+    check(r.fault != pb::StoreFault::None && r.fault != pb::StoreFault::NoHead && !pb::store_readable(*db),
+          "sidecorrupt: a load failure, a full scan fails: " + why(r));
+    std::string moved, mwhy;
+    db = pb::move_store_aside(std::move(db), dir.string(), 1000, moved, mwhy);
+    check(db != nullptr && moved == dir.string() + ".corrupt-1000" && fs::exists(fs::path(moved) / victim.filename())
+                  && pb::store_readable(*db) && !db->get(pb::store_keys::phead(0))
+                  && pb::pathb_load(*db, net.pool_id, net.rules_g, inputs(probe, 64)).fault == pb::StoreFault::NoHead,
+          "sidecorrupt: moved aside with its files, an empty store in its place: " + mwhy);
+    db.reset();
+    fs::remove_all(base);
+}
+
+// ---------------------------------------------------------------------------
 // (10) a pruned store (prune_batch): K_PCARRIER below first deleted, [first, root) header records, the record at the
 // root whole, K_PHEAD first_pos / root_pos / base_pos >= root; K_BLHASH, K_BLEAF and K_AR untouched. A store launched
 // here (no AR seed) and a joined store (its AR seed below the pruned root) reload live-equal (the tree from the root,
 // its retarget window from the records), the header records as prefix headers; the reloaded node places the next
-// carriers as the live one.
+// carriers as the live one. Each pruned root with H(root) + Fresh below the restart's P-37 floor at 6,200 (J 64).
 std::size_t keys_under(const MemoryKv& kv, const std::string& prefix) {
     std::size_t n = 0;
     for (auto it = kv.data.lower_bound(prefix); it != kv.data.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
@@ -753,7 +900,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> window_through(const pb::Ca
 void pruned() {
     const KatNet net;
     KatStoreNode sn(net, 64);
-    store_chain(sn, 3700, 0x87, 2, 27);
+    store_chain(sn, 6200, 0x87, 2, 27);
     KatNode& n = sn.n;
     const auto header_only = [](const std::optional<std::string>& v) {
         const std::optional<pb::CarrierRecord> c = v ? pb::decode_pcarrier(*v) : std::nullopt;
@@ -800,8 +947,8 @@ void pruned() {
         }
     }
     {
-        // a joined store (root 2,300, its AR seed there, base 3,600) pruned at root 2,450 (the seed below it; at or
-        // below the phase-1 start of a restart at J 64), its records from 200 (the root's retarget window held)
+        // a joined store (root 2,300, its AR seed there, base 3,600) pruned at root 2,450 (the seed below it;
+        // H(2,450) + Fresh below the restart's P-37 floor at J 64), its records from 200 (the root's retarget window held)
         const std::uint64_t first = 200, root = 2450;
         MemoryKv kv = joined_shape(sn.kv, n, 2300, 3600);
         pb::StoreHead h = *pb::decode_phead(*kv.get(pb::store_keys::phead(0)));
@@ -820,6 +967,942 @@ void pruned() {
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// (12) the restart's P-37 floor (pathb_load step 5): f = max(b0, H(max(L - J - J_0, first_pos)) - 2 x (F + Fresh) + 1)
+// at the best tip L; phase 1 from s2 = the first position above the tree root with H(x) >= f - Fresh; the stored
+// placements of the bins >= f; the restored store's entry_floor() = f. The twin: the never-restarted node that wrote
+// the store (J_0 = 1,152 for its journal and view horizon); its store reloads at J 64 or J_0.
+namespace eb {
+
+const pb::LaneParams& P = pb::kRuledLaneParams;
+
+std::uint64_t j0() { return pb::journal_j0(P, pb::kSealDepth); }
+
+// H(x) on a node's best chain.
+std::uint64_t H_at(const KatNode& n, std::uint64_t x) { return n.tree.find(*n.store.best_at(x))->H; }
+
+// The restart's floor at the best tip L with journal depth J (first: the store's first record).
+std::uint64_t floor_of(const KatNode& n, std::uint64_t L, std::uint64_t J, std::uint64_t first = 0) {
+    const std::uint64_t back = J + j0();
+    const std::uint64_t at = std::max(L > back ? L - back : 0, first);
+    const std::uint64_t a = H_at(n, at);
+    const std::uint64_t span2 = 2 * (P.open_bins + P.fresh_max);
+    return std::max<std::uint64_t>(kLaneB0, (a > span2 ? a - span2 : 0) + 1);
+}
+
+// s2: the first position above root_pos with H(x) >= f - Fresh.
+std::uint64_t s2_of(const KatNode& n, std::uint64_t f, std::uint64_t root_pos, std::uint64_t L) {
+    std::uint64_t x = root_pos + 1;
+    if (f <= P.fresh_max) return x;
+    while (x <= L && H_at(n, x) < f - P.fresh_max) ++x;
+    return x;
+}
+
+// The first position with H(x) >= h.
+std::uint64_t pos_of_H(const KatNode& n, std::uint64_t h, std::uint64_t L) {
+    std::uint64_t x = 1;
+    while (x <= L && H_at(n, x) < h) ++x;
+    return x;
+}
+
+// One chain of 6,000 positions (two receipts per carrier at most) written by a node with J_0; the store and the twin
+// at 3,960, 4,000 and 4,300 kept.
+struct Chain {
+    KatNet net;
+    std::optional<KatStoreNode> sn;
+    MemoryKv kv3960, kv4000, kv4300;
+    std::optional<KatNode> t4000, t4300;
+};
+
+Chain& chain() {
+    static Chain* c = [] {
+        auto* x = new Chain;
+        x->sn.emplace(x->net, 1152);
+        store_chain(*x->sn, 3960, 0xE1, 2, 1201);
+        x->kv3960 = x->sn->kv;
+        store_chain(*x->sn, 40, 0xE1, 2, 1202);
+        x->kv4000 = x->sn->kv;
+        x->t4000.emplace(x->sn->n);
+        store_chain(*x->sn, 300, 0xE1, 2, 1203);
+        x->kv4300 = x->sn->kv;
+        x->t4300.emplace(x->sn->n);
+        store_chain(*x->sn, 1700, 0xE1, 2, 1204);
+        check(x->sn->n.tree.best().pos == 6000, "eb chain: 6,000 positions");
+        return x;
+    }();
+    return *c;
+}
+
+// The header variant of a carrier as served by `peer`.
+pb::HeaderVariant variant_of(const KatNet& net, const pb::CarrierBodyV3& c, std::uint64_t peer) {
+    pb::HeaderVariant y;
+    y.header = pb::header_of(c);
+    y.id = pb::receipt_id(c.own);
+    y.digest = *pb::header_digest(y.header);
+    y.peers = {peer};
+    y.height = h_of(net, c.own);
+    return y;
+}
+
+// The header of c served by `peer`, bound through bind_walked (its body set with it).
+struct HeaderBound {
+    pb::BindReport rep;
+    bool placed = false;
+};
+HeaderBound by_header(KatNode& n, const pb::CarrierBodyV3& c, std::uint64_t peer) {
+    HeaderBound out;
+    const pb::Hash32 id = pb::receipt_id(c.own);
+    const pb::CarrierHeader h = pb::header_of(c);
+    n.headers.add(peer, h, h_of(*n.net, c.own), true);
+    if (!c.carried.empty()) n.headers.add_body_set(peer, id, c.carried, pb::header_digest(h));
+    out.rep = pb::bind_walked(n.env(), pb::NodeRefs{n.tree, n.store, n.ar, n.headers, n.bodies}, {id});
+    out.placed = n.tree.find(id) != nullptr;
+    return out;
+}
+
+bool same_entries(const KatNode& a, const KatNode& b, const pb::Hash32& at, std::uint64_t bin) {
+    const pb::LaneView va = a.store.view_at(at), vb = b.store.view_at(at);
+    if (!va.ok() || !vb.ok() || !vb.entries_held(bin)) return false;
+    const std::vector<const pb::Placement*> ea = va.entries(bin, va.pos()), e2 = vb.entries(bin, vb.pos());
+    if (ea.size() != e2.size()) return false;
+    for (std::size_t i = 0; i < ea.size(); ++i)
+        if (ea[i]->id != e2[i]->id || ea[i]->q != e2[i]->q || ea[i]->p_own != e2[i]->p_own || ea[i]->live != e2[i]->live)
+            return false;
+    return true;
+}
+
+// The best tip, its S, its window and roots, and the entries of the bins open at it (the AR rows aside: a joined
+// store holds its joiner seed).
+bool live_equal(KatNode& a, KatNode& b) {
+    const pb::CarrierNode& x = a.tree.best();
+    const pb::CarrierNode& y = b.tree.best();
+    if (x.id != y.id || !(x.rs == y.rs)) return false;
+    const pb::TipWindow wa = a.window(x.id), wb = b.window(y.id);
+    if (!wa.ok() || !wb.ok() || wa.window_root != wb.window_root || wa.mmr_root != wb.mmr_root) return false;
+    for (std::uint64_t bin = x.H - P.open_bins + 1; bin <= x.H + P.fresh_max; ++bin)
+        if (!same_entries(a, b, x.id, bin)) return false;
+    return true;
+}
+
+std::string verdict_of(const pb::AdmitResult& r) {
+    return std::string(verdict_name(r.verdict)) + " row " + std::to_string(static_cast<int>(r.row));
+}
+
+// ---------------------------------------------------------------------------
+// closure: a restarted full node (not joined) whose first Closure carrier c1 has H(f) < H(root), f = parent(c1) =
+// root - J_0 + 8 in [root - J_0, root) (window(f) reads bins below H(root) - F + 1): the header binds and c1 is placed
+// as at the twin, no BAN, no alarm; window(f) (window_root) and the canonical coinbase on it equal the twin's. At J 64
+// (L 4,000) and J_0 (L 6,000).
+void closure_below_root_at(const MemoryKv& kv, KatNode& twin, std::uint64_t J, std::uint64_t L) {
+    const KatNet& net = chain().net;
+    const std::string tag = "eb closure (J " + std::to_string(J) + ", L " + std::to_string(L) + "): ";
+    MemoryKv k = kv;
+    Reloaded r = reload(net, k, J);
+    check(r.n.has_value() && r.r.state->q0 == L - J + 1, tag + "the store reloads at root L - J: " + why(r.r));
+    if (!r.n) return;
+    const std::uint64_t root = L - J;
+    const std::uint64_t fpos = root - j0() + 8;
+    const pb::Hash32 fid = *twin.store.best_at(fpos);
+    check(H_at(twin, fpos) < H_at(twin, root) && fpos + j0() >= root,
+          tag + "f " + std::to_string(fpos) + " in [root - J_0, root), H(f) " + std::to_string(H_at(twin, fpos) - kLaneB0)
+                  + " < H(root) " + std::to_string(H_at(twin, root) - kLaneB0) + " (above b0)");
+    const pb::CarrierBodyV3 c1 = carrier_on(twin, fid, twin.node(fid).h + 1, {}, 3, 0xE1000 + J);
+    KatNode tw(twin), rs(*r.n);
+    const HeaderBound bt = by_header(tw, c1, 7), br = by_header(rs, c1, 7);
+    check(bt.placed && bt.rep.banned.empty(), tag + "the twin binds the header and places c1");
+    check(br.placed == bt.placed && br.rep.banned.empty() && br.rep.struck.empty()
+                  && pb::coinbase_internal_count(rs.alarm) == 0,
+          tag + "the restarted node binds the header and places c1 as the twin: no BAN ("
+                  + std::to_string(br.rep.banned.size()) + " banned), no alarm");
+    const pb::TipWindow wt = twin.window(fid), wr = r.n->window(fid);
+    const pb::CarrierBodyV3 c1r = carrier_on(*r.n, fid, twin.node(fid).h + 1, {}, 3, 0xE1000 + J);
+    check(wt.ok() && wr.ok() && wt.window_root == wr.window_root && frame_of(c1r) == frame_of(c1),
+          tag + "window(f) and the canonical coinbase on it equal the twin's");
+}
+void closure_below_root() {
+    Chain& c = chain();
+    closure_below_root_at(c.kv4000, *c.t4000, 64, 4000);
+    closure_below_root_at(c.sn->kv, c.sn->n, 1152, 6000);
+}
+
+// ---------------------------------------------------------------------------
+// edges (J 64, L 4,000; J 1,152, L 6,000): the restarted store (no adopt bound, root_pos() = base_pos() = R = L - J)
+// and side branches forking at the edges of [R - J_0, R): P = R - J_0 (the lowest fork of the view horizon) and
+// P = R - 1. On each P (r: the deepest fresh receipt, its tip t the lowest position at or above pos(P) - J_0 with
+// h(t) + Fresh >= H(P) - F + 1, h(r) = max(H(P) - F + 1, h(t))):
+//   window(P) and window(t): window_root and mmr_root equal (the bins read and the oldest bin read printed);
+//   on P    c_own (c1 with its own coinbase paying window(L)): BAN row 10 body 0; c_rcv (carrying r' whose coinbase
+//           pays window(L)): BAN row 26 body 1;
+//   c1      the side carrier on P carrying r: placed as at the twin; mmr_root and leaf_count at c1 (one bin sealed
+//           there), no pending bin, window(c1) equal;
+//   on c1   carriers carrying r2 (tip c1, h(r2) = h(c1)) and r3 (the deepest fresh receipt of a carrier on c1):
+//           c2_root (own mmr_root byte 0 ^ 1): BAN row 10 body 0; c2_cb (own coinbase paying window(L)): BAN row 10
+//           body 0; c2_rcv (r2' pays window(L)): BAN row 26; c2_rroot (r2's mmr_root byte 0 ^ 1): BAN row 27; c2_ok:
+//           placed as at the twin, mmr_root, leaf_count and window(c2_ok) equal;
+//   c1 and c2_ok built on the restarted store (their canonical coinbases) are the twin's; no alarm at the restarted
+//   store. P - 1 below R - J_0: outside the view horizon; a carrier on it is not placed (at a twin with the same
+//   base_pos() as well, the same word and outcome). Also on a chain whose windows read sealed buckets far below their
+//   open bins (D_net 100 x the default).
+bool same_word(const pb::AdmitResult& a, const pb::AdmitResult& b) {
+    return a.verdict == b.verdict && a.row == b.row && a.body == b.body && a.missing == b.missing;
+}
+
+// The deepest tip of a fresh receipt carried on a parent at position pp with record Hp (a best-chain tip at or below
+// min(pp, the best-chain part of the branch)): the lowest position at or above pp - J_0 with h(t) + Fresh >= Hp - F +
+// 1; h(r) = max(Hp - F + 1, h(t)). `top`: the highest best-chain position it may take.
+std::pair<pb::Hash32, std::uint64_t> deepest_tip(const KatNode& n, std::uint64_t pp, std::uint64_t Hp, std::uint64_t top) {
+    const std::uint64_t lowest = Hp - P.open_bins + 1;
+    std::uint64_t x = pp - j0();
+    while (x < top && n.node(*n.store.best_at(x)).h + P.fresh_max < lowest) ++x;
+    const pb::Hash32 t = *n.store.best_at(x);
+    return {t, std::max(lowest, n.node(t).h)};
+}
+
+struct EdgeBodies {
+    bool ok = false;
+    pb::Hash32 pid{}, tid{}, c1id{};
+    std::uint64_t h_r = 0;
+    pb::ReceiptBodyV3 rr;
+    pb::CarrierBodyV3 c1, c_own, c_rcv, c2_ok, c2_root, c2_cb, c2_rcv, c2_rroot, c_deep;
+};
+
+// The bodies of one edge built on a copy of `n` (c1 placed there to build the carriers on it).
+EdgeBodies edge_bodies(const KatNode& n, std::uint64_t fpos, std::uint64_t nonce) {
+    EdgeBodies e;
+    const KatNet& net = *n.net;
+    KatNode b(n);
+    const pb::TipWindow wl = b.window(n.tree.best().id);
+    const auto pay_l = [&](pb::ReceiptBodyV3& r, const pb::Hash32& tip, std::uint64_t h) {
+        return wl.ok() && commit_miner_tx(r, *wl.window, tip, r.blob.prev_id, h, net.book, net.author);
+    };
+    const auto flip_mmr = [](pb::ReceiptBodyV3& r) { r.side.mmr_root[0] ^= 1; };
+    e.pid = *n.store.best_at(fpos);
+    const std::uint64_t h1 = n.node(e.pid).h + 1;
+    std::tie(e.tid, e.h_r) = deepest_tip(n, fpos, n.node(e.pid).H, fpos);
+    e.rr = body_on(b, e.tid, e.h_r, 5, nonce + 1);
+    pb::ReceiptBodyV3 rbad = body_on(b, e.tid, e.h_r, 6, nonce + 2);
+    bool ok = pay_l(rbad, e.tid, e.h_r);
+    e.c1 = carrier_on(b, e.pid, h1, {e.rr}, 7, nonce + 3);
+    e.c_own = carrier_on(b, e.pid, h1, {e.rr}, 8, nonce + 4);
+    ok = pay_l(e.c_own.own, e.pid, h1) && ok;
+    e.c_rcv = carrier_on(b, e.pid, h1, {rbad}, 9, nonce + 5);
+    if (fpos > 0) {
+        const pb::Hash32 q = *n.store.best_at(fpos - 1);
+        e.c_deep = carrier_on(b, q, n.node(q).h + 1, {}, 19, nonce + 15);
+    }
+    ok = admit_place(b, e.c1, pb::CarrierRole::Closure).placed && ok;
+    e.c1id = pb::receipt_id(e.c1.own);
+    const std::uint64_t hc1 = b.node(e.c1id).h, h2 = hc1 + 1;
+    const auto [t3, h3] = deepest_tip(n, fpos + 1, b.node(e.c1id).H, fpos);
+    const pb::ReceiptBodyV3 r2 = body_on(b, e.c1id, hc1, 10, nonce + 6);
+    const pb::ReceiptBodyV3 r3 = body_on(b, t3, h3, 11, nonce + 7);
+    pb::ReceiptBodyV3 r2bad = body_on(b, e.c1id, hc1, 12, nonce + 8);
+    ok = pay_l(r2bad, e.c1id, hc1) && ok;
+    const pb::ReceiptBodyV3 r2root = body_on(b, e.c1id, hc1, 13, nonce + 9, {}, flip_mmr);
+    e.c2_ok = carrier_on(b, e.c1id, h2, {r2, r3}, 14, nonce + 10);
+    e.c2_root = carrier_on(b, e.c1id, h2, {r2, r3}, 15, nonce + 11, {}, flip_mmr);
+    e.c2_cb = carrier_on(b, e.c1id, h2, {r2, r3}, 16, nonce + 12);
+    ok = pay_l(e.c2_cb.own, e.c1id, h2) && ok;
+    e.c2_rcv = carrier_on(b, e.c1id, h2, {r2bad, r3}, 17, nonce + 13);
+    e.c2_rroot = carrier_on(b, e.c1id, h2, {r2root, r3}, 18, nonce + 14);
+    e.ok = ok;
+    return e;
+}
+
+// Admitted and placed at both stores: the same word, placed; the view at c: no pending bin, the fork at fpos, the
+// leaf count one above its parent's, mmr_root and window(c) equal.
+bool placed_as_twin(KatNode& tw, KatNode& rs, const pb::CarrierBodyV3& c, std::uint64_t fpos, std::string& d) {
+    const Admitted at = admit_place(tw, c, pb::CarrierRole::Closure), ar = admit_place(rs, c, pb::CarrierRole::Closure);
+    d = desc(at.r) + " / " + desc(ar.r);
+    const pb::Hash32 id = pb::receipt_id(c.own);
+    const pb::LaneView vt = tw.store.view_at(id), vr = rs.store.view_at(id);
+    if (!(at.r.verdict == pb::AdmitVerdict::AdmitCarrier && same_word(at.r, ar.r) && at.placed && ar.placed && vt.ok()
+          && vr.ok()))
+        return false;
+    const pb::LaneView pv = rs.store.view_at(c.own.side.tip);
+    const pb::TipWindow wt = tw.window(id), wr = rs.window(id);
+    return vr.fork_pos() == fpos && !vr.pending_bin() && pv.ok() && vr.leaf_count() == pv.leaf_count() + 1
+           && vr.leaf_count() == vt.leaf_count() && vr.mmr_root() == vt.mmr_root() && wt.ok() && wr.ok()
+           && wr.window_root == wt.window_root && wr.mmr_root == wt.mmr_root;
+}
+
+void edges_at(const MemoryKv& kv, KatNode& twin, std::uint64_t J, std::uint64_t L, std::uint64_t seed, const std::string& shape) {
+    const KatNet& net = *twin.net;
+    const std::string tag0 = "eb edges (J " + std::to_string(J) + ", L " + std::to_string(L) + shape + "): ";
+    MemoryKv k = kv;
+    Reloaded r = reload(net, k, J);
+    const std::uint64_t R = L - J;
+    check(r.n && r.n->store.root_pos() == R && r.n->store.base_pos() == R && !r.n->store.adopt_bound()
+                  && r.n->store.fork_in_view(R - j0()) && !r.n->store.fork_in_view(R - j0() - 1),
+          tag0 + "the store reloads: root_pos() = base_pos() = L - J, no adopt bound, the lowest fork in view R - J_0 ("
+                  + why(r.r) + ")");
+    if (!r.n) return;
+    const std::uint64_t f = r.n->store.entry_floor();
+    for (const std::uint64_t fpos : {R - j0(), R - 1}) {
+        const std::string tag = tag0 + (fpos == R - 1 ? "P = R - 1 (" : "P = R - J_0 (") + std::to_string(fpos) + "): ";
+        const EdgeBodies e = edge_bodies(twin, fpos, seed + 64 * fpos);
+        const EdgeBodies er = edge_bodies(*r.n, fpos, seed + 64 * fpos);
+        const std::uint64_t tpos = twin.node(e.tid).pos;
+        check(e.ok && er.ok && fpos - tpos <= j0(), tag + "the bodies built (t at pos(P) - " + std::to_string(fpos - tpos) + ")");
+        if (!e.ok) continue;
+        {
+            KatNode tw(twin), rs(*r.n);
+            const pb::TipWindow wpt = tw.window(e.pid), wpr = rs.window(e.pid), wtt = tw.window(e.tid), wtr = rs.window(e.tid);
+            std::printf("  %sP %llu: t %llu, f b0 + %llu; window(t): %llu bins read, oldest bin b0 + %llu, its oldest "
+                        "open bin f + %llu\n",
+                        tag0.c_str(), (unsigned long long)fpos, (unsigned long long)tpos, (unsigned long long)(f - kLaneB0),
+                        (unsigned long long)wtt.bins_read, (unsigned long long)(wtt.oldest_bin - kLaneB0),
+                        (unsigned long long)(twin.node(e.tid).H - P.open_bins + 1 - f));
+            check(wpt.ok() && wpr.ok() && wpt.window_root == wpr.window_root && wpt.mmr_root == wpr.mmr_root && wtt.ok()
+                          && wtr.ok() && wtt.window_root == wtr.window_root && wtt.mmr_root == wtr.mmr_root
+                          && wtr.oldest_bin == wtt.oldest_bin,
+                  tag + "window(P) and window(t): the twin's window_root and mmr_root");
+            for (const bool own : {true, false}) {
+                const std::vector<std::uint8_t> fr = frame_of(own ? e.c_own : e.c_rcv);
+                const pb::AdmitResult at = pb::admit_carrier(tw.env(), fr, pb::CarrierRole::Closure);
+                const pb::AdmitResult ar = pb::admit_carrier(rs.env(), fr, pb::CarrierRole::Closure);
+                check(at.verdict == pb::AdmitVerdict::Ban && at.row == (own ? pb::RowId::R10 : pb::RowId::R26)
+                              && at.body == (own ? 0u : 1u) && same_word(at, ar),
+                      tag + "on P: " + (own ? "c_own (its coinbase pays window(L))" : "c_rcv (r' pays window(L))")
+                              + ": the twin's word (" + desc(at) + " / " + desc(ar) + ")");
+            }
+        }
+        KatNode tw(twin), rs(*r.n);
+        std::string d;
+        const bool c1_ok = placed_as_twin(tw, rs, e.c1, fpos, d);
+        check(c1_ok,
+              tag + "c1 (carrying r) on P: placed as at the twin (" + d + "), mmr_root at c1 (one bin sealed there), no "
+                    "pending bin, window(c1) the twin's");
+        {
+            const pb::TipWindow wt = tw.window(e.c1id), wr = rs.window(e.c1id);
+            check(wt.ok() && wr.ok() && wt.window_root == wr.window_root && wt.mmr_root == wr.mmr_root,
+                  tag + "window(c1) (the side tip): the twin's window_root and mmr_root");
+        }
+        struct Ban {
+            const pb::CarrierBodyV3* c;
+            pb::RowId row;
+            bool own;
+            const char* what;
+        };
+        for (const Ban& b : {Ban{&e.c2_root, pb::RowId::R10, true, "c2_root (own mmr_root byte 0 ^ 1)"},
+                             Ban{&e.c2_cb, pb::RowId::R10, true, "c2_cb (own coinbase pays window(L))"},
+                             Ban{&e.c2_rcv, pb::RowId::R26, false, "c2_rcv (r2' on c1 pays window(L))"},
+                             Ban{&e.c2_rroot, pb::RowId::R27, false, "c2_rroot (r2's mmr_root byte 0 ^ 1)"}}) {
+            const std::vector<std::uint8_t> fr = frame_of(*b.c);
+            const pb::AdmitResult at = pb::admit_carrier(tw.env(), fr, pb::CarrierRole::Closure);
+            const pb::AdmitResult ar = pb::admit_carrier(rs.env(), fr, pb::CarrierRole::Closure);
+            check(at.verdict == pb::AdmitVerdict::Ban && at.row == b.row && (b.own ? at.body == 0 : at.body >= 1)
+                          && same_word(at, ar),
+                  tag + "on c1: " + b.what + ": the twin's word (" + desc(at) + " / " + desc(ar) + ")");
+        }
+        const bool c2_placed = placed_as_twin(tw, rs, e.c2_ok, fpos, d);
+        check(c2_placed,
+              tag + "c2_ok (carrying r2, r3) on c1: placed as at the twin (" + d + "), mmr_root at c2_ok, no pending bin, "
+                    "window(c2_ok) the twin's");
+        check(bytes_of(er.rr) == bytes_of(e.rr) && frame_of(er.c1) == frame_of(e.c1) && frame_of(er.c2_ok) == frame_of(e.c2_ok)
+                      && rs.alarm.count() == 0,
+              tag + "r, c1 and c2_ok built on the restarted store (their canonical coinbases) are the twin's; no alarm");
+        if (fpos == R - j0()) {
+            KatNode t2(twin), r2(*r.n);
+            const std::uint64_t q = fpos - 1;
+            const Admitted at = admit_place(t2, e.c_deep, pb::CarrierRole::Closure);
+            const Admitted ar = admit_place(r2, e.c_deep, pb::CarrierRole::Closure);
+            const pb::Hash32 id = pb::receipt_id(e.c_deep.own);
+            const bool rs_deep = !r2.store.fork_in_view(q) && !ar.placed && r2.store.view_at(id).status() != pb::ViewStatus::Ok;
+            const bool tw_deep = !t2.store.fork_in_view(q) && !at.placed && same_word(at.r, ar.r) && at.w.outcome == ar.w.outcome;
+            const bool same_base = twin.store.base_pos() == R;  // a twin with a larger J holds P - 1 in its view
+            check(rs_deep && (!same_base || tw_deep),
+                  tag + "P - 1 = " + std::to_string(q) + ": outside the view horizon, a carrier on it not placed ("
+                          + desc(ar.r)
+                          + (same_base ? "; at the twin as well: " + desc(at.r)
+                                       : "; the twin's view (base_pos() " + std::to_string(twin.store.base_pos()) + ") holds it")
+                          + ")");
+        }
+    }
+}
+// A chain of 4,000 positions on a net whose Monero difficulty is 100 x the default (coverage = 2 x D_net): windows
+// read their open bins and sealed buckets far below them; written by a node with J 64.
+struct DeepChain {
+    KatNet net{kMonDiff * 100};
+    std::optional<KatStoreNode> sn;
+};
+DeepChain& deep_chain() {
+    static DeepChain* c = [] {
+        auto* x = new DeepChain;
+        x->sn.emplace(x->net, 64);
+        store_chain(*x->sn, 4000, 0xE7, 2, 1301);
+        check(x->sn->n.tree.best().pos == 4000, "eb deep chain: 4,000 positions");
+        return x;
+    }();
+    return *c;
+}
+void edges() {
+    Chain& c = chain();
+    edges_at(c.kv4000, *c.t4000, 64, 4000, 0xED0000, "");
+    edges_at(c.sn->kv, c.sn->n, 1152, 6000, 0xED80000, "");
+    DeepChain& d = deep_chain();
+    edges_at(d.sn->kv, d.sn->n, 64, 4000, 0xEE00000, ", D_net 100 x");
+}
+
+// ---------------------------------------------------------------------------
+// oldbranch (J 64, L 4,000; J 1,152, L 6,000): side carriers s forking at R - J_0 and R - 1 (R = L - J), each carrying
+// one receipt, placed at the twin and written as K_PSIDE rows; the store restarted at J: each s in the tree, not in
+// the BinStore (its fork below base_pos()). A carrier on s carrying a receipt on s: c3_ok (the twin: CARRIER) and c3_bad
+// (its own coinbase paying window(L); the twin: BAN row 10 body 0); at the restarted store, in the role Closure and
+// in the role Frame: DEFER, never BAN; bind_walked of their headers bans nobody and places nothing.
+void old_branch_at(const MemoryKv& kv0, const KatNode& twin0, std::uint64_t J, std::uint64_t L, std::uint64_t seed) {
+    const KatNet& net = *twin0.net;
+    const std::uint64_t R = L - J;
+    const std::string tag0 = "eb oldbranch (J " + std::to_string(J) + ", L " + std::to_string(L) + "): ";
+    KatNode tw(twin0);
+    MemoryKv kv = kv0;
+    pb::LaneBatch b;
+    bool ok = true;
+    std::vector<std::pair<std::uint64_t, pb::Hash32>> sides;
+    for (const std::uint64_t fpos : {R - j0(), R - 1}) {
+        const pb::Hash32 pid = *tw.store.best_at(fpos);
+        const pb::ReceiptBodyV3 rr = body_on(tw, pid, tw.node(pid).h, 4, seed + 8 * fpos + 1);
+        const pb::CarrierBodyV3 sc = carrier_on(tw, pid, tw.node(pid).h + 1, {rr}, 3, seed + 8 * fpos + 2);
+        const Admitted a = admit_place(tw, sc, pb::CarrierRole::Closure);
+        const pb::Hash32 sid = pb::receipt_id(sc.own);
+        ok = a.placed && a.w.outcome == pb::WriteOutcome::SideBranch && pb::put_side(b, 0, tw.tree, tw.store, tw.bodies, sid) && ok;
+        sides.emplace_back(fpos, sid);
+    }
+    ok = pb::commit_lane_batch(kv, b) && ok;
+    Reloaded r = reload(net, kv, J);
+    check(ok && r.n && r.r.state->side_loaded == 2 && r.n->store.base_pos() == R,
+          tag0 + "two side carriers placed at the twin and written as K_PSIDE rows; the store reloads with both ("
+                  + why(r.r) + ")");
+    if (!r.n) return;
+    const pb::TipWindow wl = tw.window(tw.tree.best().id);
+    for (const auto& [fpos, sid] : sides) {
+        const std::string tag = tag0 + (fpos == R - 1 ? "s on R - 1 (" : "s on R - J_0 (") + std::to_string(fpos) + "): ";
+        check(r.n->tree.find(sid) != nullptr && r.n->store.view_at(sid).status() == pb::ViewStatus::Unknown
+                      && fpos < r.n->store.base_pos(),
+              tag + "s in the tree, not in the BinStore (its fork below base_pos())");
+        const std::uint64_t h3 = tw.node(sid).h + 1;
+        const pb::ReceiptBodyV3 r3 = body_on(tw, sid, tw.node(sid).h, 6, seed + 8 * fpos + 3);
+        const pb::CarrierBodyV3 c3_ok = carrier_on(tw, sid, h3, {r3}, 7, seed + 8 * fpos + 4);
+        pb::CarrierBodyV3 c3_bad = carrier_on(tw, sid, h3, {r3}, 8, seed + 8 * fpos + 5);
+        const bool cb = wl.ok() && commit_miner_tx(c3_bad.own, *wl.window, sid, c3_bad.own.blob.prev_id, h3, net.book, net.author);
+        for (const bool bad : {false, true}) {
+            const pb::CarrierBodyV3& c3 = bad ? c3_bad : c3_ok;
+            KatNode t2(tw), rs(*r.n);
+            const pb::AdmitResult at = pb::admit_carrier(t2.env(), frame_of(c3), pb::CarrierRole::Closure);
+            const pb::AdmitResult ac = pb::admit_carrier(rs.env(), frame_of(c3), pb::CarrierRole::Closure);
+            const pb::AdmitResult af = pb::admit_carrier(rs.env(), frame_of(c3), pb::CarrierRole::Frame);
+            KatNode rs2(*r.n);
+            const HeaderBound hb = by_header(rs2, c3, 9);
+            const bool twin_word = bad ? at.verdict == pb::AdmitVerdict::Ban && at.row == pb::RowId::R10 && at.body == 0
+                                       : at.verdict == pb::AdmitVerdict::AdmitCarrier;
+            std::printf("  %s%s: the twin %s; restarted: Closure %s, Frame %s\n", tag.c_str(), bad ? "c3_bad" : "c3_ok",
+                        desc(at).c_str(), desc(ac).c_str(), desc(af).c_str());
+            check(cb && twin_word && ac.verdict == pb::AdmitVerdict::Defer && af.verdict == pb::AdmitVerdict::Defer
+                          && hb.rep.banned.empty() && hb.rep.struck.empty() && !hb.placed,
+                  tag + (bad ? "c3_bad" : "c3_ok") + " on s (the twin: " + desc(at) + "): at the restarted store DEFER, never "
+                          "BAN (Closure: " + desc(ac) + "; Frame: " + desc(af) + "); bind_walked bans nobody, places nothing");
+        }
+    }
+}
+void old_branch() {
+    Chain& c = chain();
+    old_branch_at(c.kv4000, *c.t4000, 64, 4000, 0xEF00000);
+    old_branch_at(c.sn->kv, c.sn->n, 1152, 6000, 0xEF80000);
+}
+
+// ---------------------------------------------------------------------------
+// defer: the restarted node (J 64, L 4,000); entry_floor() = entry_floor_limit() = f > b0. A carrier
+// c2 whose own receipt's tip P lies below the floor (H(P) = f - 1: window(P) reads bin f - 1 first): row 10 DEFERs
+// (MissingEntries, the node-internal alarm, no token), never BAN; its header binds nothing, nobody is banned; evaluated
+// again it DEFERs again; win_bins_at(P): MissingEntries f - 1. The twin (every placement held) binds c2's header. At
+// a tip P2 with H(P2) = f + 40: bins f and f + 1 hold the twin's entries. Phase 1 starts at s2, position s2 - 1 holds
+// no stored placement of a bin >= f.
+void defer_below_floor() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000;
+    const std::string tag = "eb defer (J 64, L 4,000): ";
+    MemoryKv k = c.kv4000;
+    Reloaded r = reload(c.net, k, J);
+    check(r.n.has_value(), tag + "the store reloads: " + why(r.r));
+    if (!r.n) return;
+    const std::uint64_t f = floor_of(twin, L, J), s2 = s2_of(twin, f, 0, L);
+    check(r.n->store.entry_floor() == f && r.n->store.entry_floor_limit() == f && f > kLaneB0,
+          tag + "entry_floor() " + std::to_string(r.n->store.entry_floor() - kLaneB0) + " = entry_floor_limit() = f "
+                  + std::to_string(f - kLaneB0) + " (above b0), > b0");
+    check(r.r.state->phase1_from == s2 && s2 > 1, tag + "phase 1 from s2 " + std::to_string(s2));
+    {
+        const pb::CarrierRecord below = *pb::decode_pcarrier(k.data.at(pb::store_keys::pcarrier(0, s2 - 1)));
+        bool none = !below.placements.empty();
+        for (const pb::StoredPlacement& sp : below.placements) none = none && sp.bin < f;
+        check(none, tag + "position s2 - 1 holds no stored placement of a bin >= f");
+    }
+    const std::uint64_t ppos = pos_of_H(twin, f - 1, L);
+    const pb::Hash32 pid = *twin.store.best_at(ppos);
+    const pb::CarrierBodyV3 c2 = carrier_on(twin, pid, twin.node(pid).h + 1, {}, 2, 0xE2000);
+    const pb::HeaderVariant y = variant_of(c.net, c2, 9);
+    check(pb::bind_header(twin.env(), y).bind == pb::HeaderBind::Match, tag + "the twin binds c2's header");
+    KatNode rs(*r.n);
+    const pb::HeaderBindResult hb = pb::bind_header(rs.env(), y);
+    const std::uint64_t alarms0 = rs.alarm.count_of(pb::RowId::R10, pb::Missing::NodeInternal);
+    const pb::AdmitResult a1 = pb::admit_carrier(rs.env(), frame_of(c2), pb::CarrierRole::Closure);
+    const pb::AdmitResult a2 = pb::admit_carrier(rs.env(), frame_of(c2), pb::CarrierRole::Closure);
+    const std::uint64_t alarms1 = rs.alarm.count_of(pb::RowId::R10, pb::Missing::NodeInternal);
+    const auto defer_entries = [&](const pb::AdmitResult& a) {
+        return a.verdict == pb::AdmitVerdict::Defer && a.row == pb::RowId::R10 && a.missing == pb::Missing::MissingEntries
+               && a.alarm && a.fetch_bin == f - 1 && a.fetch == pb::Hash32{};
+    };
+    check(hb.bind == pb::HeaderBind::Wait && hb.word != pb::AdmitVerdict::Ban,
+          tag + "c2's header binds nothing at the restarted node (no BAN)");
+    check(defer_entries(a1) && defer_entries(a2) && alarms1 >= alarms0 + 2,
+          tag + "row 10 DEFERs MissingEntries (bin f - 1), the node-internal alarm, no token, never BAN; "
+                "again on a second evaluation (" + verdict_of(a1) + ", " + verdict_of(a2) + ")");
+    KatNode rs2(*r.n);
+    const HeaderBound bb = by_header(rs2, c2, 9);
+    check(bb.rep.banned.empty() && bb.rep.struck.empty() && !bb.placed,
+          tag + "bind_walked bans nobody (" + std::to_string(bb.rep.banned.size()) + "), places nothing");
+    const pb::WinResult wb = pb::win_bins_at(r.n->store, pid);
+    check(wb.status == pb::WinStatus::MissingEntries && wb.missing_bin == f - 1 && !r.n->store.view_at(pid).entries_held(f - 1),
+          tag + "window(P) misses bin f - 1 (MissingEntries)");
+    const std::uint64_t p2pos = pos_of_H(twin, f + 40, L);
+    const pb::Hash32 p2id = *twin.store.best_at(p2pos);
+    check(H_at(twin, ppos) == f - 1 && same_entries(twin, *r.n, p2id, f) && same_entries(twin, *r.n, p2id, f + 1)
+                  && !twin.store.view_at(p2id).entries(f, p2pos).empty(),
+          tag + "bins f and f + 1 at P2 (H(P2) = f + 40): the twin's entries");
+}
+
+// ---------------------------------------------------------------------------
+// belowroot (J 64, L 4,000; root R = L - J): a Frame on the best tip carrying a receipt whose tip t lies on the best chain with
+// H(t) < H(R) (pos(t) < R) and h(r) open at the Frame's parent: placed as at the twin, no BAN, no alarm, the same lane
+// state after it; the receipt's window_root and canonical coinbase at t equal the twin's. The same receipt
+// unsolicited: the twin's word. Closure carriers on P' in [R - J_0, R): a carried receipt already placed in a
+// bin open at P' (STRIKE row 22, the twin's word); a fresh carried receipt (rows 10, 26, 27: placed as at the twin).
+void below_root_reads() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000, R = L - J;
+    const std::string tag = "eb belowroot (J 64, L 4,000): ";
+    MemoryKv k = c.kv4000;
+    Reloaded r = reload(c.net, k, J);
+    check(r.n.has_value(), tag + "the store reloads: " + why(r.r));
+    if (!r.n) return;
+    const pb::Hash32 Lid = twin.tree.best().id;
+    const std::uint64_t HL = twin.tree.best().H;
+    // t: t.h = H(L) - 97; h(r) = t.h + 2 (fresh), open at L (H(L) < h(r) + F)
+    const std::uint64_t tpos = pos_of_H(twin, HL - 97, L);
+    const pb::Hash32 tid = *twin.store.best_at(tpos);
+    const std::uint64_t h_r = twin.node(tid).h + 2;
+    check(tpos < R && H_at(twin, tpos) < H_at(twin, R) && HL < h_r + P.open_bins,
+          tag + "t at " + std::to_string(tpos) + ": H(t) < H(R), h(r) open at L");
+    const pb::ReceiptBodyV3 rr = body_on(twin, tid, h_r, 5, 0xE3001);
+    const pb::CarrierBodyV3 cf = carrier_on(twin, Lid, h_pos(L + 1), {rr}, 6, 0xE3002);
+    {
+        KatNode tw(twin), rs(*r.n);
+        const Admitted at = admit_place(tw, cf), ar = admit_place(rs, cf);
+        check(at.placed && ar.placed && ar.r.verdict == at.r.verdict && pb::coinbase_internal_count(rs.alarm) == 0
+                      && lane_digest(tw) == lane_digest(rs),
+              tag + "the Frame: placed as at the twin (" + desc(at.r) + " / " + desc(ar.r)
+                      + "), no BAN, no alarm, the same lane state");
+        const pb::ReceiptBodyV3 rr2 = body_on(*r.n, tid, h_r, 5, 0xE3001);
+        check(bytes_of(rr2) == bytes_of(rr) && twin.window(tid).window_root == r.n->window(tid).window_root,
+              tag + "window(t) and the canonical coinbase on it equal the twin's");
+    }
+    {
+        KatNode tw(twin), rs(*r.n);
+        const std::vector<std::uint8_t> b = bytes_of(rr);
+        const pb::AdmitResult at = pb::admit_receipt(tw.env(), b, pb::Role::Pending);
+        const pb::AdmitResult ar = pb::admit_receipt(rs.env(), b, pb::Role::Pending);
+        check(ar.verdict == at.verdict && ar.row == at.row && ar.verdict != pb::AdmitVerdict::Ban,
+              tag + "the receipt unsolicited: the twin's word (" + desc(at) + " / " + desc(ar) + ")");
+    }
+    // P' = R - 300; a receipt placed on the best chain in a bin open at P', below H(R) - F + 1
+    const std::uint64_t pp = R - 300;
+    const pb::Hash32 ppid = *twin.store.best_at(pp);
+    const std::uint64_t Hp = H_at(twin, pp), HR = H_at(twin, R);
+    std::optional<pb::ReceiptBodyV3> placed_body;
+    {
+        const pb::LaneView v = twin.store.view_at(ppid);
+        for (std::uint64_t bin = Hp - P.open_bins + 1; bin + P.open_bins <= HR && !placed_body; ++bin)
+            for (const pb::Placement* x : v.live_entries(bin, pp)) {
+                if (x->id == x->carrier) continue;
+                const pb::CarrierBodyV3* cb = twin.bodies.get(x->carrier);
+                for (const pb::ReceiptBodyV3& b : cb ? cb->carried : std::vector<pb::ReceiptBodyV3>{})
+                    if (pb::receipt_id(b) == x->id) placed_body = b;
+                if (placed_body) break;
+            }
+    }
+    check(placed_body.has_value(), tag + "a carried receipt placed in a bin open at P' and below H(R) - F + 1");
+    if (placed_body) {
+        const pb::CarrierBodyV3 cb = carrier_on(twin, ppid, twin.node(ppid).h + 1, {*placed_body}, 7, 0xE3003);
+        KatNode tw(twin), rs(*r.n);
+        const pb::AdmitResult at = pb::admit_carrier(tw.env(), frame_of(cb), pb::CarrierRole::Closure);
+        const pb::AdmitResult ar = pb::admit_carrier(rs.env(), frame_of(cb), pb::CarrierRole::Closure);
+        check(at.verdict == pb::AdmitVerdict::Strike && at.row == pb::RowId::R22 && ar.verdict == at.verdict && ar.row == at.row,
+              tag + "row 22 on P': the twin's word (" + desc(at) + " / " + desc(ar) + ")");
+    }
+    // a fresh receipt on t' = P' - 1, carried by a Closure carrier on P'
+    {
+        const pb::Hash32 t2 = *twin.store.best_at(pp - 1);
+        const pb::ReceiptBodyV3 r2 = body_on(twin, t2, twin.node(t2).h + 2, 8, 0xE3004);
+        const pb::CarrierBodyV3 cc = carrier_on(twin, ppid, twin.node(ppid).h + 1, {r2}, 9, 0xE3005);
+        KatNode tw(twin), rs(*r.n);
+        const Admitted at = admit_place(tw, cc, pb::CarrierRole::Closure), ar = admit_place(rs, cc, pb::CarrierRole::Closure);
+        check(at.placed && ar.placed && at.r.verdict == ar.r.verdict && pb::coinbase_internal_count(rs.alarm) == 0,
+              tag + "rows 10, 26, 27 on P': placed as at the twin (" + desc(at.r) + " / " + desc(ar.r) + ")");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rootedge (J 64, L 4,000): a store pruned at a root with H(root) = f - Fresh faults Phase1 at the root (the joiner path),
+// never a narrower load; H(root) = f - Fresh - 1 loads, live-equal. A record at s2 without its body: Phase1 at s2; a
+// position in (root, s2) whose stored row holds a placement of a bin >= f: Phase1 there.
+void root_edge() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000;
+    const std::string tag = "eb rootedge (J 64, L 4,000): ";
+    const std::uint64_t f = floor_of(twin, L, J);
+    const auto pruned_at = [&](std::uint64_t root) {
+        MemoryKv kv = c.kv4000;
+        pb::StoreHead h = *pb::decode_phead(*kv.get(pb::store_keys::phead(0)));
+        const std::optional<pb::LaneBatch> b = pb::prune_batch(0, h, twin.tree, twin.store, twin.bodies, 0, root);
+        check(b && pb::commit_lane_batch(kv, *b), tag + "pruned at " + std::to_string(root));
+        return kv;
+    };
+    const std::uint64_t at_edge = pos_of_H(twin, f - P.fresh_max, L);  // H = f - Fresh
+    MemoryKv kf = pruned_at(at_edge), kl = pruned_at(at_edge - 1);
+    Reloaded rf = reload(c.net, kf, J), rl = reload(c.net, kl, J);
+    check(H_at(twin, at_edge) == f - P.fresh_max && rf.r.fault == pb::StoreFault::Phase1 && rf.r.at == at_edge && !rf.n,
+          tag + "root " + std::to_string(at_edge) + " with H(root) = f - Fresh: Phase1 at the root: " + why(rf.r));
+    check(H_at(twin, at_edge - 1) + 1 == f - P.fresh_max && rl.n && lane_digest(*rl.n) == lane_digest(twin)
+                  && rl.r.state->phase1_from == at_edge,
+          tag + "root " + std::to_string(at_edge - 1) + " with H(root) = f - Fresh - 1: loads, live-equal, phase 1 from "
+                  + std::to_string(at_edge) + ": " + why(rl.r));
+    const std::uint64_t s2 = s2_of(twin, f, 0, L);
+    {
+        MemoryKv kv = c.kv4000;
+        pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data.at(pb::store_keys::pcarrier(0, s2)));
+        rec.kind = pb::RecordBody::None;
+        rec.bytes.clear();
+        kv.data[pb::store_keys::pcarrier(0, s2)] = pb::encode_pcarrier(rec);
+        const Reloaded r = reload(c.net, kv, J);
+        check(r.r.fault == pb::StoreFault::Phase1 && r.r.at == s2, tag + "a record at s2 without its body: Phase1 at s2: " + why(r.r));
+    }
+    {
+        MemoryKv kv = c.kv4000;
+        pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data.at(pb::store_keys::pcarrier(0, s2 - 1)));
+        rec.placements.back().bin = f;
+        kv.data[pb::store_keys::pcarrier(0, s2 - 1)] = pb::encode_pcarrier(rec);
+        const Reloaded r = reload(c.net, kv, J);
+        check(r.r.fault == pb::StoreFault::Phase1 && r.r.at == s2 - 1,
+              tag + "a stored row below s2 holding a placement of bin f: Phase1 there: " + why(r.r));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sidebranch (J 64, L 4,000): after the restart a side branch forking at fpos in [root - J_0, root), H rising 2 per carrier,
+// sealing the bins up to H(fpos) + Fresh on the branch: no bin pending (the store holds no adopt bound), the branch's
+// mmr_root and window at its tip equal the twin's. The same branch at a joined-shape store (root 2,300, store base
+// 3,600; an adopt bound) restarted at L: a bin at or below H(fpos) + Fresh pending at its first carrier that seals a
+// bin, window MissingBucket.
+void side_below_root() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000, root = L - J;
+    const std::string tag = "eb sidebranch (J 64, L 4,000): ";
+    MemoryKv k = c.kv4000;
+    Reloaded r = reload(c.net, k, J);
+    check(r.n.has_value(), tag + "the store reloads: " + why(r.r));
+    if (!r.n) return;
+    const std::uint64_t fpos = root - 400;
+    KatNode tw(twin), rs(*r.n);
+    pb::Hash32 prev = *twin.store.best_at(fpos);
+    std::uint64_t h = twin.node(prev).h;
+    bool ok = true;
+    std::vector<pb::CarrierBodyV3> branch;
+    for (std::uint64_t i = 1; i <= 6 && ok; ++i) {
+        h += P.fresh_max;
+        const pb::CarrierBodyV3 cb = scaffold_carrier(tw, prev, h, 0xE6, 0xE6000 + i, 4, {});
+        ok = place_direct(tw, cb).outcome == pb::WriteOutcome::SideBranch
+             && place_direct(rs, cb).outcome == pb::WriteOutcome::SideBranch;
+        branch.push_back(cb);
+        prev = pb::receipt_id(cb.own);
+    }
+    const pb::LaneView vt = tw.store.view_at(prev), vr = rs.store.view_at(prev);
+    const pb::TipWindow wt = tw.window(prev), wr = rs.window(prev);
+    check(ok && vt.ok() && vr.ok() && vr.fork_pos() == fpos && fpos < rs.store.root_pos()
+                  && vt.leaf_count() > pb::bin_leaf_count(H_at(twin, fpos), kLaneB0, P.open_bins) && !vr.pending_bin()
+                  && vr.mmr_root() == vt.mmr_root() && wt.ok() && wr.ok() && wr.window_root == wt.window_root,
+          tag + "a side branch forking below the restored root seals its bins from the store's placements: no pending "
+                "bin, the twin's mmr_root and window");
+    MemoryKv kj = joined_shape(c.kv4000, twin, 2300, 3600);
+    Reloaded rj = reload(c.net, kj, J);
+    check(rj.n && rj.n->store.adopt_bound() && fpos < rj.n->store.root_pos(),
+          tag + "the joined-shape store reloads (an adopt bound, fpos below its root): " + why(rj.r));
+    if (!rj.n) return;
+    // the branch placed up to its first carrier that seals a bin (a carrier on a pending bin is not sealed)
+    KatNode js(*rj.n);
+    pb::Hash32 tipj{};
+    std::optional<std::uint64_t> pj;
+    for (const pb::CarrierBodyV3& cb : branch) {
+        if (place_direct(js, cb).outcome != pb::WriteOutcome::SideBranch) break;
+        tipj = pb::receipt_id(cb.own);
+        const pb::LaneView vj = js.store.view_at(tipj);
+        if (vj.ok() && (pj = vj.pending_bin())) break;
+    }
+    const pb::TipWindow wj = js.window(tipj);
+    check(pj && *pj <= H_at(twin, fpos) + P.fresh_max && wj.defer == pb::WindowDefer::MissingBucket && wj.pending,
+          tag + "the same branch at the joined-shape store: bin b0 + " + std::to_string(pj ? *pj - kLaneB0 : 0)
+                  + " (<= H(fpos) + Fresh) pending at its first sealing carrier, window MissingBucket");
+}
+
+// ---------------------------------------------------------------------------
+// pending: a MissingBucket of a pending bin (claim_fork) on a store without an adopt bound: DEFER MissingEntries, no
+// fetch, no alarm (no FC_GETBUCKETS, no re-run); on a joined store: MissingBucket, FC_GETBUCKETS at the best tip.
+void pending_no_adopt() {
+    Chain& c = chain();
+    MemoryKv k = c.kv4000;
+    Reloaded full = reload(c.net, k, 64);
+    MemoryKv kj = joined_shape(c.kv4000, *c.t4000, 2300, 3600);
+    Reloaded joined = reload(c.net, kj, 64);
+    check(full.n && joined.n && !full.n->store.adopt_bound() && joined.n->store.adopt_bound(),
+          "eb pending: a full store (no adopt bound) and a joined-shape store (its adopt bound)");
+    if (!full.n || !joined.n) return;
+    pb::TipWindow tw;
+    tw.defer = pb::WindowDefer::MissingBucket;
+    tw.pending = true;
+    tw.missing_bin = kLaneB0 + 7;
+    const pb::admit_detail::Body b{};
+    const pb::AdmitResult af = pb::admit_detail::window_defer(full.n->env(), tw, b, pb::RowId::R26, 1);
+    const pb::AdmitResult aj = pb::admit_detail::window_defer(joined.n->env(), tw, b, pb::RowId::R26, 1);
+    check(af.verdict == pb::AdmitVerdict::Defer && af.missing == pb::Missing::MissingEntries && af.fetch == pb::Hash32{}
+                  && af.fetch_bin == kLaneB0 + 7 && !af.alarm,
+          "eb pending: a pending bin on a full store: DEFER MissingEntries, nothing to fetch, no alarm");
+    check(aj.verdict == pb::AdmitVerdict::Defer && aj.missing == pb::Missing::MissingBucket
+                  && aj.fetch == joined.n->store.best_tip() && aj.fetch_bin == kLaneB0 + 7,
+          "eb pending: a pending bin on a joined store: DEFER MissingBucket at the best tip");
+    tw.pending = false;
+    const pb::AdmitResult an = pb::admit_detail::window_defer(full.n->env(), tw, b, pb::RowId::R26, 1);
+    check(an.missing == pb::Missing::MissingBucket && an.fetch == full.n->store.best_tip(),
+          "eb pending: a MissingBucket of a sealed bin's bucket on a full store: DEFER MissingBucket, FC_GETBUCKETS at the "
+          "best tip");
+}
+
+// ---------------------------------------------------------------------------
+// joined (J 64): an unpruned joined-shape store (root 2,300 = x0 - 1, store base 3,600) restarted at L 4,000, its floor at
+// or below the adopt bound H(x0 - 1) + Fresh: no Phase1 fault from the positions below x0, the twin's lane state; at
+// L 6,000 (the floor above the adopt bound) it loads too; a record without its body at s2 (>= x0): Phase1 in both.
+// joined frame (L 4,000): belowroot's Frame (a receipt whose tip has H(t) < H(R)) at the restarted joined-shape store: the twin's
+// verdict, no BAN at row 26.
+void joined_restart() {
+    Chain& c = chain();
+    const std::uint64_t J = 64, root = 2300;
+    const auto at = [&](const MemoryKv& from, KatNode& twin, std::uint64_t L) {
+        const std::string tag = "eb joined (J 64, L " + std::to_string(L) + "): ";
+        const std::uint64_t f = floor_of(twin, L, J, root + 1 - P.retarget_span);
+        const std::uint64_t bound = H_at(twin, root) + P.fresh_max;
+        MemoryKv kv = joined_shape(from, twin, root, 3600);
+        Reloaded r = reload(c.net, kv, J);
+        check(r.n && live_equal(twin, *r.n) && r.n->store.entry_floor() == f,
+              tag + "the unpruned joined store (floor " + std::to_string(f - kLaneB0) + (f <= bound ? " <= " : " > ")
+                      + "the adopt bound " + std::to_string(bound - kLaneB0) + ") loads, live-equal: " + why(r.r));
+        const std::uint64_t s2 = s2_of(twin, f, root, L);
+        pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data.at(pb::store_keys::pcarrier(0, s2)));
+        rec.kind = pb::RecordBody::None;
+        rec.bytes.clear();
+        MemoryKv kv2 = kv;
+        kv2.data[pb::store_keys::pcarrier(0, s2)] = pb::encode_pcarrier(rec);
+        const Reloaded r2 = reload(c.net, kv2, J);
+        check(s2 > root && r2.r.fault == pb::StoreFault::Phase1 && r2.r.at == s2,
+              tag + "a record at s2 " + std::to_string(s2) + " (>= x0) without its body: Phase1: " + why(r2.r));
+        return f <= bound;
+    };
+    const bool inside = at(c.kv4000, *c.t4000, 4000);
+    const bool outside = !at(c.sn->kv, c.sn->n, 6000);
+    check(inside && outside, "eb joined: L 4,000 inside the exemption window, L 6,000 outside it");
+    // the Frame at the restarted joined-shape store
+    KatNode& twin = *c.t4000;
+    const std::uint64_t L = 4000, R = L - J;
+    MemoryKv kv = joined_shape(c.kv4000, twin, root, 3600);
+    Reloaded r = reload(c.net, kv, J);
+    if (!r.n) return;
+    const std::uint64_t tpos = pos_of_H(twin, twin.tree.best().H - 97, L);
+    const pb::Hash32 tid = *twin.store.best_at(tpos);
+    const pb::ReceiptBodyV3 rr = body_on(twin, tid, twin.node(tid).h + 2, 5, 0xE7001);
+    const pb::CarrierBodyV3 cf = carrier_on(twin, twin.tree.best().id, h_pos(L + 1), {rr}, 6, 0xE7002);
+    KatNode tw(twin), rs(*r.n);
+    const Admitted a1 = admit_place(tw, cf), a2 = admit_place(rs, cf);
+    check(tpos > root && H_at(twin, tpos) < H_at(twin, R) && a1.placed && a2.placed && a2.r.verdict == a1.r.verdict
+                  && pb::coinbase_internal_count(rs.alarm) == 0,
+          "eb joined frame (J 64, L 4,000): the restarted joined-shape store places the Frame as the twin (" + desc(a1.r) + " / "
+                  + desc(a2.r) + "), no BAN at row 26");
+}
+
+// ---------------------------------------------------------------------------
+// fallroot (J 64): after a fall (the best tip at 3,960, the session's journal base 3,936 persisted in K_PHEAD) a restart's
+// root_pos() and base_pos() are max(store base, L - J) = 3,896, not the persisted journal base; a joined store in its
+// first J positions (store base 3,990 above L - J): the store base.
+void fall_root() {
+    Chain& c = chain();
+    {
+        MemoryKv kv = c.kv3960;
+        pb::StoreHead h = *pb::decode_phead(kv.data.at(pb::store_keys::phead(0)));
+        h.journal_base = 4000 - 64;  // the base a session at 4,000 keeps after a switch to a tip at 3,960
+        kv.data[pb::store_keys::phead(0)] = pb::encode_phead(h);
+        const Reloaded r = reload(c.net, kv, 64);
+        check(r.n && r.n->store.root_pos() == 3960 - 64 && r.n->store.base_pos() == 3960 - 64 && r.r.state->q0 == 3960 - 63,
+              "eb fallroot: after a fall, root_pos() = base_pos() = L - J (" + std::to_string(r.n ? r.n->store.root_pos() : 0)
+                      + "), not the persisted journal base " + std::to_string(h.journal_base) + ": " + why(r.r));
+    }
+    {
+        MemoryKv kv = joined_shape(c.kv4000, *c.t4000, 2300, 3990);
+        const Reloaded r = reload(c.net, kv, 64);
+        check(r.n && r.n->store.root_pos() == 3990 && r.n->store.base_pos() == 3990,
+              "eb fallroot: a joined store in its first J positions: root_pos() = base_pos() = the store base 3,990: " + why(r.r));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// twice: restarts at 4,000 and at 4,300 (J 64): the second floor >= the first, both live-equal. j2j0: J = 2 x J_0 at 6,000:
+// the floor at L - J - J_0, phase 1 from its s2, live-equal. young: a pool launched here at 300 positions (the limit
+// saturates at b0): floor b0, phase 1 from position 1, every placement of the twin loaded.
+void restart_twice() {
+    Chain& c = chain();
+    MemoryKv k1 = c.kv4000, k2 = c.kv4300;
+    Reloaded r1 = reload(c.net, k1, 64), r2 = reload(c.net, k2, 64);
+    check(r1.n && r2.n && r2.n->store.entry_floor() >= r1.n->store.entry_floor()
+                  && r2.n->store.entry_floor() > r1.n->store.entry_floor() && lane_digest(*r1.n) == lane_digest(*c.t4000)
+                  && lane_digest(*r2.n) == lane_digest(*c.t4300),
+          "eb twice: restarts at 4,000 and 4,300: floors " + std::to_string(r1.n ? r1.n->store.entry_floor() - kLaneB0 : 0)
+                  + " <= " + std::to_string(r2.n ? r2.n->store.entry_floor() - kLaneB0 : 0) + ", both live-equal");
+}
+void journal_two_j0() {
+    Chain& c = chain();
+    const std::uint64_t J = 2 * j0(), L = 6000;
+    MemoryKv k = c.sn->kv;
+    Reloaded r = reload(c.net, k, J);
+    const std::uint64_t f = floor_of(c.sn->n, L, J);
+    check(r.n && r.n->store.entry_floor() == f && f > kLaneB0 && r.r.state->phase1_from == s2_of(c.sn->n, f, 0, L)
+                  && r.r.state->q0 == L - J + 1 && lane_digest(*r.n) == lane_digest(c.sn->n),
+          "eb j2j0: J = 2 x J_0 at 6,000: floor " + std::to_string(f - kLaneB0) + " at L - J - J_0, phase 1 from its s2, "
+                  "live-equal: " + why(r.r));
+}
+void young_pool() {
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 300, 0xE9, 2, 1209);
+    Reloaded r = reload(net, sn.kv, 64);
+    check(r.n.has_value(), "eb young: the store reloads: " + why(r.r));
+    if (!r.n) return;
+    const std::size_t nt = sn.n.store.view_at(sn.n.store.best_tip()).placement_count();
+    const std::size_t nr = r.n->store.view_at(r.n->store.best_tip()).placement_count();
+    check(r.n->store.entry_floor() == kLaneB0 && r.n->store.entry_floor_limit() == kLaneB0 && r.r.state->phase1_from == 1
+                  && nr == nt && lane_digest(*r.n) == lane_digest(sn.n),
+          "eb young: a pool launched here at 300 positions: floor b0, phase 1 from 1, every placement loaded ("
+                  + std::to_string(nr) + " / " + std::to_string(nt) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// ratchet (J 64, a store from genesis: no adopt bound, never restarted). After every step: root_pos() =
+// first_record_pos() (the lowest held record), root_pos() = 0 or root_pos() <= base_pos() - J_0, base_pos() not below
+// any earlier base_pos(). Steps: 1,600 positions; drop_records_below(tip): root_pos() = tip - J - J_0 = 384; a side
+// branch of 3 carriers forking at tip - 10 and a side carrier forking at base_pos() - 1; switch_best to the 3-carrier
+// branch's tip (the tip falls 7 positions, base_pos() stays 1,536); drop_records_below(tip) after it (nothing moves);
+// switch_best to the carrier below base_pos(): Deep, nothing moves; switch_best back to the first tip; 200 positions
+// more; drop_records_below(tip): root_pos() = 584.
+void ratchet() {
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 1600, 0xA7, 1, 4001);
+    KatNode& n = sn.n;
+    pb::BinStore& s = n.store;
+    std::uint64_t base_hi = 0;
+    const auto step = [&](const std::string& what) {
+        const std::uint64_t base = s.base_pos();
+        std::printf("  eb ratchet %s: tip %llu, base_pos %llu, root_pos %llu, first_record_pos %llu\n", what.c_str(),
+                    (unsigned long long)s.tip_pos(), (unsigned long long)base, (unsigned long long)s.root_pos(),
+                    (unsigned long long)s.first_record_pos());
+        const bool ok = !s.adopt_bound() && s.root_pos() == s.first_record_pos()
+                        && (s.root_pos() == 0 || s.root_pos() + j0() <= base) && base >= base_hi;
+        check(ok, "eb ratchet " + what + ": root_pos() " + std::to_string(s.root_pos()) + " = first_record_pos() "
+                          + std::to_string(s.first_record_pos()) + ", <= base_pos() - J_0 (base_pos() "
+                          + std::to_string(base) + "), base_pos() not below " + std::to_string(base_hi));
+        base_hi = std::max(base_hi, base);
+    };
+    const std::uint64_t tip0 = s.tip_pos();
+    const pb::Hash32 tip0_id = s.best_tip();
+    step("1,600 positions");
+    (void)s.drop_records_below(tip0);
+    check(s.root_pos() == tip0 - 64 - j0(), "eb ratchet: drop_records_below(tip): root_pos() = tip - J - J_0 = "
+                                                    + std::to_string(s.root_pos()));
+    step("drop_records_below(tip)");
+    const std::uint64_t base0 = s.base_pos();
+    pb::Hash32 parent = *s.best_at(tip0 - 10);
+    bool sides = true;
+    for (std::uint64_t x = tip0 - 9; x <= tip0 - 7; ++x) {
+        const pb::CarrierBodyV3 c = scaffold_carrier(n, parent, h_pos(x), 0xA8, 900000 + x, 3, {});
+        sides = sides && place_direct(n, c).outcome == pb::WriteOutcome::SideBranch;
+        parent = pb::receipt_id(c.own);
+    }
+    const pb::Hash32 side_tip = parent;
+    const pb::CarrierBodyV3 cb = scaffold_carrier(n, *s.best_at(base0 - 1), h_pos(base0), 0xA9, 910000, 3, {});
+    sides = sides && place_direct(n, cb).outcome == pb::WriteOutcome::SideBranch;
+    check(sides, "eb ratchet: a side branch of 3 carriers forking at tip - 10, a side carrier forking at base_pos() - 1");
+    step("side branches placed");
+    const pb::SwitchVerdict v1 = s.switch_best(side_tip);
+    check(v1 == pb::SwitchVerdict::Switched && s.tip_pos() == tip0 - 7 && s.base_pos() == base0,
+          "eb ratchet: switch_best to the 3-carrier branch: the tip falls to " + std::to_string(s.tip_pos())
+                  + ", base_pos() " + std::to_string(s.base_pos()));
+    step("the tip fallen 7 positions");
+    (void)s.drop_records_below(s.tip_pos());
+    step("drop_records_below(tip) after the fall");
+    const pb::SwitchVerdict v2 = s.switch_best(pb::receipt_id(cb.own));
+    check(v2 == pb::SwitchVerdict::Deep && s.tip_pos() == tip0 - 7,
+          "eb ratchet: switch_best to the carrier forking below base_pos(): Deep, the tip stays");
+    step("a switch below base_pos()");
+    const pb::SwitchVerdict v3 = s.switch_best(tip0_id);
+    check(v3 == pb::SwitchVerdict::Switched && s.tip_pos() == tip0 && s.best_tip() == n.tree.best().id,
+          "eb ratchet: switch_best back to the first tip");
+    step("back at the first tip");
+    store_chain(sn, 200, 0xA7, 1, 4002);
+    step("200 positions more");
+    (void)s.drop_records_below(s.tip_pos());
+    check(s.root_pos() == tip0 + 200 - 64 - j0(), "eb ratchet: drop_records_below(tip): root_pos() = tip - J - J_0 = "
+                                                          + std::to_string(s.root_pos()));
+    step("drop_records_below(tip) at 1,800");
+}
+
+// ---------------------------------------------------------------------------
+// restored (restored()): a floor at or below the bin of every placement builds the store (entry_floor() the floor); a
+// placement below the floor, or a nonzero floor below b0, refuses.
+void restored_floor() {
+    const auto start = [](std::uint64_t floor) {
+        pb::BinStore::RestoredStart rs;
+        rs.b0 = kLaneB0;
+        rs.first_pos = 0;
+        rs.ids = {seq32(0x51)};
+        rs.records = {kLaneB0 + 3};
+        rs.root_h = kLaneB0 + 3;
+        pb::Placement x;
+        x.id = seq32(0x52);
+        x.bin = kLaneB0 + 5;
+        x.q = 0;
+        x.carrier = seq32(0x51);
+        x.live = true;
+        rs.placements = {x};
+        rs.entry_floor = floor;
+        return pb::BinStore::restored(pb::kRuledLaneParams, 64, rs);
+    };
+    const std::optional<pb::BinStore> at = start(kLaneB0 + 5);
+    check(start(0) && start(kLaneB0) && at && at->entry_floor() == kLaneB0 + 5 && start(0)->entry_floor() == 0,
+          "eb restored: restored() with a floor at or below every placement's bin: a store, entry_floor() the floor");
+    check(!start(kLaneB0 + 6), "eb restored: restored() refuses a placement below the floor");
+    check(!start(kLaneB0 - 1) && !start(1), "eb restored: restored() refuses a nonzero floor below b0");
+}
+
+}  // namespace eb
 
 }  // namespace
 
@@ -841,5 +1924,22 @@ int main(int argc, char** argv) {
     run("archive", archive);
     run("archivecorrupt", archive_corrupt);
     run("pruned", pruned);
+    run("sidetorn", side_torn);
+    run("sidecorrupt", side_corrupt);
+    run("ebclosure", eb::closure_below_root);
+    run("ebedges", eb::edges);
+    run("eboldbranch", eb::old_branch);
+    run("ebdefer", eb::defer_below_floor);
+    run("ebbelowroot", eb::below_root_reads);
+    run("ebrestored", eb::restored_floor);
+    run("ebrootedge", eb::root_edge);
+    run("ebsidebranch", eb::side_below_root);
+    run("ebpending", eb::pending_no_adopt);
+    run("ebjoined", eb::joined_restart);
+    run("ebfallroot", eb::fall_root);
+    run("ebtwice", eb::restart_twice);
+    run("ebj2j0", eb::journal_two_j0);
+    run("ebyoung", eb::young_pool);
+    run("ebratchet", eb::ratchet);
     return finish("v37_xmr_pathb_store_kat");
 }

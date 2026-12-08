@@ -35,12 +35,20 @@
 //                     (undecodable: STRIKE; above the buffer: DROP)
 //   make_template     E2: hold, FORK-FUSE, catch-up P_r, the window at A_t, the
 //                     reward inputs at P_r, the selection with the real coinbase
-//                     size; R = Monero's reward for a child of P_r
-//   make_job          E3: side_data_v3, the carried list (the honest default,
-//                     the canonical order, the deep-tip boundary and the
-//                     closure), the canonical miner tx, the tree root
+//                     size; R = Monero's reward for a child of P_r (no list)
+//   carried_tick      E3: one carried-list build at (tip, h_c) (the honest
+//                     default, the canonical order, the deep-tip boundary and
+//                     the closure), compared with the current list by (tip,
+//                     ids); a change makes it current with the next seq; a
+//                     lower h_c than the last tick's, or carried_void(), leaves
+//                     no list current (the seq moves on); carried_step: the
+//                     tick at the best tip only, else the void
+//   make_job          E3: side_data_v3, the template's carried list (copied,
+//                     with its seq; no build), the canonical miner tx, the tree
+//                     root
 //   on_own_share      E5: the node's own receipt with its own hash: a carrier
-//                     on the best tip, else pending
+//                     on the best tip when its job's list is the current one
+//                     (its seq), else pending
 //   hold_state        E13
 //   tick              the abandon timers
 //   poison            a store write failure (3.3): the latch first in every
@@ -62,9 +70,9 @@
 //                     untouched until an adoption replaces it; a joined node
 //                     serves its claimed prefix headers; a full node that
 //                     pruned also offers a HELLO tip it does not hold
-//   relay glue        offer_empty_store_tip (an empty store whose catch-up
-//                     from position 0 got no header: the peer's HELLO tip a
-//                     join candidate), take_parked (a parked frame run again),
+//   relay glue        offer_empty_store_tip (a store whose catch-up from
+//                     position 0 got no header: the peer's HELLO tip a join
+//                     candidate), take_parked (a parked frame run again),
 //                     take_repended (the receipts a switch re-pended, to
 //                     relay), set_join_step (the join worker's step callback),
 //                     may_ask / take_rewalk_frames (the re-walk of parked
@@ -113,6 +121,7 @@
 #include "impl/xmr/pathb/pathb_relay_wire.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
 
+#include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"  // page_want
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_select.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_timers.hpp"
@@ -160,7 +169,8 @@ struct PathbNodeIo {
     const FollowerBranchView* monero = nullptr;
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
     std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
-    // RandomX of a hashing blob at d with the seed (the verify workers)
+    // RandomX of a hashing blob at d with the seed (the verify workers): false = the hash computed does not meet d;
+    // a hash not computed throws (RandomxFailure: verify_rx_at_d)
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> verify;
     // the follower's main chain: its tip height and the block at a height
     std::function<std::optional<std::uint64_t>()> monero_tip;
@@ -172,7 +182,30 @@ struct PathbNodeIo {
     std::function<void(const std::vector<std::uint8_t>& frame, std::optional<std::uint64_t> except)> flood;
     // FB_GETCTX of a Monero block from any peer into the follower within the timeout (a join attempt's context)
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
+    std::function<std::size_t(std::uint64_t peer)> ask_room;
 };
+
+// RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
+// when it computed no hash (the verifier not ready, a seed whose cache cannot be keyed, a VM error). No hash computed
+// is node-internal: it leaves as RandomxFailure with its reason, never as a PoW verdict.
+template <class HashFn>
+void rx_hash_or_fail(HashFn&& hash, const std::vector<std::uint8_t>& bytes, const Hash32& seed, Hash32& pow) {
+    std::string why;
+    if (!hash(bytes, seed, pow, why))
+        throw RandomxFailure("RandomX computed no hash: " + (why.empty() ? std::string("no reason given") : why));
+}
+// PathbNodeIo::verify over such a hash function: the hash computed is judged at d (false: it does not meet d).
+template <class HashFn>
+bool verify_rx_at_d(HashFn&& hash, const HashingBlob& b, std::uint64_t d, const Hash32& seed) {
+    std::vector<std::uint8_t> bytes;
+    encode_hashing_blob(b, bytes);
+    Hash32 pow{};
+    rx_hash_or_fail(hash, bytes, seed, pow);
+    unsigned char h[32];
+    std::copy(pow.begin(), pow.end(), h);
+    return ::xmr::coin::check_hash(h, d);
+}
 
 // ---------------------------------------------------------------------------
 // Outcomes
@@ -197,6 +230,7 @@ struct NodeEventResult {
     std::uint64_t lost = 0;      // abandoned placements whose bin is sealed on the new branch
     std::uint64_t omitted = 0;   // a peer's placed carrier with room: the receipts this node holds pending in bins open
                                  // at its parent that it did not carry (relay policy, never a verdict)
+    Hash32 object{};             // a STRIKE, REFUSE or BAN: the id of the body it names (zero: not decoded; logs only)
 };
 
 // A family C frame's token class for the relay node (it applies the token):
@@ -229,6 +263,8 @@ struct JoinStep {
     bool batch_written = false;  // the adoption batch committed into an empty store
     std::uint64_t reasked = 0;   // E-72: claimed leaves asked again at a carrier of the heavier chain
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
+    bool caught_up = false;      // a completed attempt that rule (4) did not take ended the store's K_NCU
+    bool adopt_caught_up = false;  // the adoption ended the store's K_NCU (its drain done)
 };
 
 // The join worker's half of a step (PathbNode::attempt_join): the E-72
@@ -245,15 +281,36 @@ struct JoinAttempted {
     std::optional<Joiner::Attempted> attempt;
 };
 
+// A frame's arrival at the caller's link, in link order: the caller's clock (ms) and its node lock's busy total then
+// (ms). Unstamped: a frame run again, or one given to the node directly; it is no arrival (the template gate, E-194).
+struct PathbArrival {
+    std::uint64_t ms = 0;
+    std::uint64_t busy_ms = 0;
+    bool stamped = false;
+};
+
 enum class TemplateStatus : std::uint8_t {
     Ok,
-    NoPathbPeer,  // an empty store with no Path B peer and no --pathb-launch
+    NoPathbPeer,  // an empty store with no Path B peer and no --pathb-launch; a store not caught up with no Path B peer
+    CatchingUp,   // a store not caught up: its first catch-up round in flight, or verified heavier headers being fetched
     Poisoned,     // the store failed a write: no template until the joiner path at the next start
     RestsOnClaims,  // no adopted state (a load failure), or the adopted state still replayed to its L
     Hold,         // E13
     ForkFuse,     // hf >= 17 (O-01)
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
+};
+
+// One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
+// ruled order, their ids, the receipts root over them (none: no job), and the list's sequence number (the node's
+// carried_seq at the tick that made it current).
+struct CarriedSet {
+    Hash32 tip{};
+    std::uint64_t h_c = 0;
+    std::vector<ReceiptBodyV3> bodies;
+    std::vector<Hash32> ids;
+    std::optional<Hash32> receipts_root;
+    std::uint64_t seq = 0;
 };
 
 struct PathbTemplate {
@@ -274,6 +331,7 @@ struct PathbTemplate {
     std::vector<TemplateTx> txs;
     TipWindow window;
     Hash32 fetch{};                // Defer: what to fetch
+    std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
 };
 
 // A stratum session (or the in-process miner's): its payee and stated vote.
@@ -291,6 +349,7 @@ struct PathbJob {
     Hash32 tip{};
     MinerTx miner_tx;
     BallotChoice ballot;
+    std::uint64_t carried_seq = 0;       // the seq of its template's list
 };
 
 // ---------------------------------------------------------------------------
@@ -438,7 +497,11 @@ private:
             const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b);
             const LaneBatch g = genesis_batch(cfg_.record_chain, head_, *tree_, *store_);
             b.ops.insert(b.ops.end(), g.ops.begin(), g.ops.end());
+            // a store that starts empty and is not launched here has not caught up (K_NCU, cleared when it does)
+            if (!cfg_.launch) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());
             if (!cleared || !commit_lane_batch(*kv_, b)) poison(tree_->genesis().id);
+            not_caught_up_ = !cfg_.launch;
+            first_round_ = not_caught_up_;
         }
         init_join();
     }
@@ -471,6 +534,8 @@ public:
             resumed_.set_x1(loaded.bound_lo - 1);
             claims_ = &resumed_;
         }
+        not_caught_up_ = loaded.not_caught_up && !cfg_.launch;  // K_NCU: still not caught up after the restart
+        first_round_ = not_caught_up_;
         init_join();
     }
 
@@ -504,12 +569,30 @@ public:
         if (!v.ok()) return std::nullopt;
         return v.record(v.pos());
     }
+    // The lowest Monero height the frame role admits on the best chain: H(base_pos) - (F - 1). None: no view held, or
+    // base_pos below the store's first record (the open heights alone).
+    std::optional<std::uint64_t> lane_floor_height() const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        if (!v.ok()) return std::nullopt;
+        const std::uint64_t base = std::min(store_->base_pos(), v.pos());
+        std::uint64_t h = 0;
+        try {
+            h = v.record(base);
+        } catch (const std::out_of_range&) {
+            return std::nullopt;
+        }
+        const std::uint64_t f1 = cfg_.p.open_bins > 0 ? cfg_.p.open_bins - 1 : 0;
+        return h > f1 ? h - f1 : 0;
+    }
     bool poisoned() const noexcept { return poisoned_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
     // those the pending set evicted (P-09) while watched; the joiner-path switches (rule (4) replaced the running
-    // state) and the placements they lost; the adoptions with no state before (a fresh start, a load failure).
+    // state) and the placements they lost; the adoptions with no state before (a fresh start, a load failure). Of the
+    // carried ones: H(q) - H_s by bucket 0 / 1 / 2 / 3 and above, and its maximum (q the placing position, H_s the
+    // record at the new tip at the switch); the abandoned placements the re-pend step did not re-pend (P_r not held,
+    // or evicted at once by the pending set) (logs only).
     struct SwitchCounts {
         std::uint64_t switches = 0;
         std::uint64_t last_repended = 0;
@@ -522,6 +605,9 @@ public:
         std::uint64_t joiner_switches = 0;
         std::uint64_t joiner_lost = 0;
         std::uint64_t joiner_adopted = 0;
+        std::array<std::uint64_t, 4> carry_bins{};
+        std::uint64_t carry_bins_max = 0;
+        std::uint64_t repend_skipped = 0;
     };
     const SwitchCounts& switch_counts() const noexcept { return switches_; }
     // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the newest bin
@@ -536,6 +622,34 @@ public:
     // The re-pended receipts still pending (at most the pending cap): each leaves at its placement, its seal, its
     // eviction or an adoption (the joiner path).
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
+    // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq): each went
+    // in as a receipt (own). Of those admitted pending, each is watched until it leaves the pending set: placed on the
+    // best chain live or dead, its origin bin sealed while pending, or evicted (P-09); an adoption ends the watch
+    // (logs only).
+    struct DemotedCounts {
+        std::uint64_t own = 0;
+        std::uint64_t live = 0;
+        std::uint64_t dead = 0;
+        std::uint64_t sealed = 0;
+        std::uint64_t evicted = 0;
+    };
+    const DemotedCounts& demoted_counts() const noexcept { return demoted_; }
+    std::size_t demoted_watch_size() const noexcept { return demoted_watch_.size(); }
+    // The admitted receipt bodies by (tip, P_r) while their origin bin is open at the best tip: the keys held, the keys
+    // that saw two distinct R, the least and greatest R seen; the carried bodies whose payee is not their carrier's
+    // payee, counted at the carrier's first placement (logs only; none noted while the state rests on claims).
+    struct AmountCounts {
+        std::uint64_t keys = 0;
+        std::uint64_t multi_fee = 0;
+        std::uint64_t r_min = 0;
+        std::uint64_t r_max = 0;
+        std::uint64_t foreign_carried = 0;
+    };
+    AmountCounts amount_counts() const noexcept {
+        AmountCounts c = amount_counts_;
+        c.keys = amounts_.size();
+        return c;
+    }
     // Own carriers placed on the best chain since start, and those orphaned (no longer best at their position). Each
     // is watched until it is below the journal base (confirmed) or orphaned, a joiner switch included: at most J
     // positions; the watch starts empty at every start.
@@ -603,6 +717,59 @@ public:
     }
     // open_state() evaluations since start.
     std::uint64_t open_state_calls() const noexcept { return open_state_calls_; }
+    // The carried lists built since start (E3: one per carried_build call), the receipts keyed for them (one tiebreak
+    // per eligible receipt per build), and the walked ids copied out of the walks of carried_build and omissions_of
+    // (0: those two walks read the verdict only).
+    struct CarriedStats {
+        std::uint64_t builds = 0;
+        std::uint64_t keyed = 0;
+        std::uint64_t walked_copied = 0;
+    };
+    const CarriedStats& carried_stats() const noexcept { return carried_stats_; }
+
+    // ---- E3: the current carried list (the serve pass's tick, under the node lock) ----
+    // carried_tick: one build at (tip, h_c). An h_c below the last tick's leaves no list current first (the void).
+    // changed: no list current, or its tip or its ids (in order) differ; then the set built is current with the next
+    // seq. Not changed: the current set itself (the same object, the same seq).
+    struct CarriedTick {
+        std::shared_ptr<const CarriedSet> set;
+        bool changed = false;
+    };
+    CarriedTick carried_tick(const Hash32& tip, std::uint64_t h_c) {
+        std::shared_ptr<CarriedSet> s = carried_build(tip, h_c);
+        if (carried_cur_ && h_c < carried_h_) carried_void();
+        carried_h_ = h_c;
+        const bool changed = !carried_cur_ || carried_cur_->tip != tip || carried_cur_->ids != s->ids;
+        if (!changed) return CarriedTick{carried_cur_, false};
+        s->seq = ++carried_seq_;
+        carried_cur_ = std::move(s);
+        return CarriedTick{carried_cur_, true};
+    }
+    // No list current: every issued job's seq is behind (its own shares go in as receipts) until the next tick.
+    void carried_void() {
+        carried_cur_.reset();
+        ++carried_seq_;
+    }
+    // The tick of one serve pass (one node-lock hold): at `tip` only when it is the best tip; else the void, no build.
+    struct CarriedStep {
+        bool tip_is_best = false;
+        bool changed = false;
+        std::shared_ptr<const CarriedSet> set;
+    };
+    CarriedStep carried_step(const Hash32& tip, std::uint64_t h_c) {
+        CarriedStep st;
+        st.tip_is_best = tip == tree_->best().id;
+        if (!st.tip_is_best) {
+            carried_void();
+            return st;
+        }
+        CarriedTick t = carried_tick(tip, h_c);
+        st.changed = t.changed;
+        st.set = std::move(t.set);
+        return st;
+    }
+    std::uint64_t carried_seq() const noexcept { return carried_seq_; }
+    const std::shared_ptr<const CarriedSet>& carried_current() const noexcept { return carried_cur_; }
     // The open state and the liveness line of the daemon's status line, computed once per status period: a call
     // less than period_s after the last computation returns the kept values (period_s 0: no status line, none).
     struct StatusSample {
@@ -631,6 +798,15 @@ public:
     }
     // An attempt runs (3.3a: A keeps building templates, relaying and judging meanwhile).
     bool attempting() const noexcept { return attempting_; }
+    // The x1 deep_switch reads: a joined node's (not young), or a restarted joined store's; nullopt: none.
+    std::optional<std::uint64_t> switch_x1() const {
+        if (joined_ != nullptr) return joined_->young ? std::nullopt : std::optional<std::uint64_t>(joined_->x1);
+        return own_chain_.joined_x1();
+    }
+    // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
+    const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
+    // The id of the join attempt taken last (0: none yet); the open attempt's while open_attempt() is set.
+    std::uint64_t join_seq() const noexcept { return join_seq_; }
     // E-72: the claimed leaves wait to be asked again after a switch by the journal (a joined store, in its session or
     // after a restart).
     bool reask_pending() const noexcept { return reask_pending_; }
@@ -659,14 +835,20 @@ public:
         for (const auto& [peer, l] : links_) held.push_back(l);
         attempting_ = true;
         if (reask_pending_ && joined_store()) reask_fetch(out);
-        if (attempt) out.attempt = joiner_->attempt_next();
+        if (attempt) {
+            ++join_seq_;  // the id of the attempt this call may take (open while its pair is running)
+            out.attempt = joiner_->attempt_next();
+        }
         attempting_ = false;
         for (const std::shared_ptr<PathbJoinLink>& l : held) l->reset();  // what an attempt received is its own
         return out;
     }
     JoinStep apply_join(JoinAttempted&& t) {
         JoinStep out;
-        if (poisoned_) return out;
+        if (poisoned_) {
+            joiner_->drop_running();  // not applied: its pair is no longer open
+            return out;
+        }
         reask_apply(t, out);
         if (t.attempt) {
             out.report = joiner_->apply(std::move(*t.attempt));
@@ -674,7 +856,9 @@ public:
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
+        const bool ncu_before = not_caught_up_;
         if (out.report && (out.sw.adopted || out.sw.replaced)) out.switched = adopt(out.batch_written);
+        out.adopt_caught_up = out.switched && ncu_before && !not_caught_up_;
         if (out.switched) {
             if (out.sw.replaced) {
                 ++switches_.joiner_switches;
@@ -683,6 +867,14 @@ public:
                 ++switches_.joiner_adopted;
             }
             watch_own_carriers();
+        }
+        // a completed attempt whose candidate rule (4) did not take: the node keeps its own chain, and a store not
+        // caught up (K_NCU) is caught up (the record leaves the store) once its drain is done (E-193; else the
+        // caller's finish_kept)
+        if (out.report && out.report->end == AttemptEnd::Completed && !out.sw.adopted && !out.sw.replaced
+            && not_caught_up_) {
+            ncu_due_ = NcuDue::Kept;
+            out.caught_up = finish_kept();
         }
         return out;
     }
@@ -709,7 +901,7 @@ public:
     }
 
     // The caller (the relay node, S4w-bc) runs what follows an accepted HELLO:
-    // headers first when the peer's best_cum_work wins, the pending re-offer.
+    // headers first when the peer's HELLO tip is not held here, the pending re-offer.
     HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours) {
         PathbHello theirs;
         const HelloCheck c = pathb_hello_receive(
@@ -728,7 +920,14 @@ public:
                 },
                 store_->b0(), cfg_.p.open_bins, &theirs);
         if (c.verdict == HelloVerdict::Accept) {
+            const bool fresh = peers_.count(peer) == 0;
             peers_[peer] = theirs.tail;
+            if (fresh) hf_round_.insert(peer);  // a new link: its next catch-up request is a round's first
+            if (fresh) joiner_->release_waits(std::nullopt);  // a new Path B peer: the pairs waiting on a P_r are tried
+            // the first catch-up round after the start opens at the first tail whose tip is not held here (the template
+            // gate); the tail's best_cum_work is not read
+            if (gate_applies() && first_round_ && !first_round_open_ && !holds_tip(theirs.tail.best_tip))
+                first_round_open_ = true;
             if (transport_ != nullptr && links_.count(peer) == 0)
                 links_[peer] = std::make_shared<PathbJoinLink>(peer, *transport_, cfg_.identity.chain_id, cfg_.p,
                                                                cfg_.buffers, frame_bytes_headers(), window_);
@@ -736,41 +935,220 @@ public:
             // hold (its fork may lie below what the node holds; the attempt's scope at the reply's L decides, 3.3a
             // (4), ruling 46 S4wa-1 (b)). An empty store at position 0 offers none: it catches up headers first
             // (ruling 39 P-S4w-6; the joiner path for a tip beyond what peers retain is S4w-bc's, with the prune step)
-            // A full node that pruned (its tree no longer reaches position 0) offers a tip it does not hold in the same
-            // way: a fork below what it holds has no header work its own records compute; the scope decides.
+            // A pruned full node (no joined x1) offers none at HELLO: its catch-up's empty reply from its root offers
+            // the peer's tip as a root-evidence pair. A restarted joined store (its x1 from its store) offers as a
+            // joined node does.
             const bool after_failure = load_failed_ && joiner_->a() == nullptr;
             const bool unheld = tree_->find(theirs.tail.best_tip) == nullptr;
-            const bool pruned = joined_ == nullptr && !load_failed_ && tree_->genesis().pos > 0;
+            const bool restarted_joined = joined_ == nullptr && !load_failed_ && tree_->genesis().pos > 0
+                                          && own_chain_.joined_x1().has_value();
             if (theirs.tail.best_tip != cfg_.identity.pool_id
-                && (after_failure || ((joined_ != nullptr || pruned) && unheld)))
+                && (after_failure || ((joined_ != nullptr || restarted_joined) && unheld)))
                 offer(theirs.tail.best_tip, peer, theirs.tail.best_cum_work);
         }
         return c;
     }
     bool has_pathb_peer() const noexcept { return !peers_.empty(); }
+    // A HELLO tip this node holds: position 0 (the pool identity) or a carrier placed in its tree. The catch-up
+    // trigger, its done test and the template gate read this, never a tail's best_cum_work.
+    bool holds_tip(const Hash32& tip) const { return tip == cfg_.identity.pool_id || tree_->find(tip) != nullptr; }
 
     // ---- the relay node's glue (pathb_relay_node.hpp) ----
-    // An empty store at position 0: the caller's headers-first catch-up from position 0 to
-    // `peer` got a reply with no header (n = 0: the peer serves nothing after position 0). The peer's HELLO tip becomes
-    // a join candidate with that peer as its server when this node holds position 0 only (no load failure, no adopted
-    // state, not poisoned) and the tip is not position 0, not held here and its claimed work wins fork choice against
-    // position 0. True: the pair was queued.
-    bool offer_empty_store_tip(std::uint64_t peer) {
-        if (poisoned_ || load_failed_ || joined_ != nullptr || tree_->best().pos != 0) return false;
+    // The caller's headers-first catch-up to `peer` got a reply with no header to a request from position 0 (the peer
+    // serves none of this node's chain), or (a store not caught up, the caller's test) a catch-up step stayed deferred
+    // on a P_r past its context's time. The peer's HELLO tip becomes a join candidate with that peer as its server (no
+    // load failure, no adopted state, not poisoned; K_NCU not read) when the tip is not position 0 and not held here;
+    // one pair per (tip, server) (P-52); rule (4) of the attempt decides whether it replaces the node's own chain.
+    // True: the pair was queued. `root_evidence`: a root-evidence pair (a pruned full node; its attempt checks E-78's
+    // condition at a fork at or above its root and below its base); a marked offer marks the pair if queued.
+    bool offer_empty_store_tip(std::uint64_t peer, bool root_evidence = false) {
+        if (poisoned_ || load_failed_ || joined_ != nullptr) return false;
         const auto it = peers_.find(peer);
         if (it == peers_.end()) return false;
         const HelloTail& t = it->second;
-        const CarrierNode& b = tree_->best();
-        if (t.best_tip == cfg_.identity.pool_id || tree_->find(t.best_tip) != nullptr) return false;
-        if (!fork_choice_prefers(ChainTip{t.best_cum_work, t.best_tip}, ChainTip{b.cum_work, b.id})) return false;
+        if (holds_tip(t.best_tip)) return false;
         const std::size_t before = joiner_->queue().size();
-        offer(t.best_tip, peer, t.best_cum_work);
+        offer(t.best_tip, peer, t.best_cum_work, root_evidence);
         return joiner_->queue().size() > before;
     }
+    // A full node that pruned: its tree's root above position 0, no joined x1 (a restarted joined store has one).
+    bool pruned_full_node() const {
+        return joined_ == nullptr && !load_failed_ && tree_->genesis().pos > 0 && !own_chain_.joined_x1();
+    }
+    // The peer's HELLO tip (none: no HELLO from it).
+    std::optional<Hash32> hello_tip(std::uint64_t peer) const {
+        const auto it = peers_.find(peer);
+        if (it == peers_.end()) return std::nullopt;
+        return it->second.best_tip;
+    }
+    // P-52: the (tip, server) pair lives: queued, or the open attempt's (taken from the queue, not yet applied). The
+    // caller's hand-over to the joiner is recorded, and holds, only while its pair lives (E-193).
+    bool pair_lives(const Hash32& tip, std::uint64_t server) const {
+        for (const AttemptQueue::Pair& q : joiner_->queue().pairs())
+            if (q.candidate == tip && q.server == server) return true;
+        const std::optional<AttemptQueue::Pair>& r = open_attempt();
+        return r && r->candidate == tip && r->server == server;
+    }
+    // An attempt open with a server that left: K_NCU's end is not evaluated before the attempt's own end (E-193).
+    bool attempt_server_gone() const {
+        const std::optional<AttemptQueue::Pair>& r = open_attempt();
+        return r && peers_.count(r->server) == 0;
+    }
+    // Caught up (node policy; K_NCU): a store that started empty and was not launched here is not caught up until
+    // every catch-up the caller started from a HELLO ended (its tip held, or its reply's own decision), a join adopts,
+    // or a join attempt completes and rule (4) keeps the node's chain; each also waits until the node holds no frame
+    // it received and has not judged, and no parked frame whose parent it holds (E-193: drain_done).
+    bool caught_up() const noexcept { return !not_caught_up_; }
+    // The first catch-up round after the start is in flight (the template gate's first clause).
+    bool first_round_open() const noexcept { return first_round_open_; }
+    // The caller's catch-ups ended: the record leaves the store (one batch).
+    void note_caught_up() {
+        if (!not_caught_up_) return;
+        not_caught_up_ = false;
+        first_round_ = first_round_open_ = false;
+        ncu_due_ = NcuDue::None;
+        reset_delivery();
+        if (kv_ == nullptr || poisoned_) return;
+        LaneBatch b;
+        b.del(store_keys::ncu(cfg_.record_chain));
+        if (!commit_lane_batch(*kv_, b)) poison(tree_->best().id);
+    }
+    // E-193's second half: the node holds no frame it received and has not judged (the caller's inbound frames, the
+    // released carriers not run yet, a RandomX failure's re-run) and no parked frame whose parent it holds.
+    bool drain_done() const {
+        if (!release_q_.empty() || !rx_failed_.empty()) return false;
+        for (const auto& [parent, peers] : deferred_.waiting_parents())
+            if (const CarrierNode* pn = tree_->find(parent); pn != nullptr && pn->verified) return false;
+        return !inbound_idle_ || inbound_idle_();
+    }
+    // The caller's inbound frames: true when it holds none it received and has not given to the node (unset: none).
+    void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
+    // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
+    void set_catchup_claim(std::function<bool()> f) { catchup_claim_ = std::move(f); }
+    // The caller's join deliveries: a frame answering one of the requests of the join attempt with this id arrived
+    // (unset: none).
+    void set_join_delivered(std::function<bool(std::uint64_t)> f) { join_delivered_ = std::move(f); }
+    // The template gate's final state (the KATs).
+    bool gate_held() const { return gate_holds(); }
+    // A completed join attempt that rule (4) did not take, or an adoption, at a store not caught up: K_NCU ends when
+    // the drain is done (finish_kept, finish_adopted).
+    bool kept_due() const noexcept { return ncu_due_ == NcuDue::Kept && not_caught_up_; }
+    bool adopt_due() const noexcept { return ncu_due_ == NcuDue::Adopted && not_caught_up_; }
+    bool finish_kept() {
+        if (!kept_due() || !drain_done()) return false;
+        note_caught_up();
+        return true;
+    }
+    bool finish_adopted() {
+        if (!adopt_due() || !drain_done()) return false;
+        note_caught_up();
+        return true;
+    }
+    // Not caught up, templates built: the gate open (gate_holds) with a HELLO tail's tip not held here (the caller logs
+    // it).
+    bool unverified_claims() const {
+        if (!gate_applies() || gate_holds()) return false;
+        for (const auto& [peer, t] : peers_)
+            if (!holds_tip(t.best_tip)) return true;
+        return false;
+    }
+    // The P_r ids queued join pairs wait on (a NotServed on an unresolved P_r), and their release: the id resolved,
+    // or (nullopt) every id.
+    std::vector<std::pair<Missing, Hash32>> join_waits() const { return joiner_->queue().waits(); }
+    std::size_t release_join_waits(const std::optional<Hash32>& id, const std::optional<Missing>& cause = std::nullopt) {
+        return joiner_->release_waits(id, cause);
+    }
+
     // A frame this node parked, by its digest, taken out of the deferred store to be run again; nullopt: not held.
     std::optional<ParkedFrame> take_parked(const Hash32& digest) {
         if (poisoned_) return std::nullopt;
         return deferred_.take(*tree_, digest);
+    }
+    // The relay's re-run gate (node-local; no verdict reads it): the Monero input a DEFER names is held now:
+    // MoneroBlock its P_r resolved, Seed its seed, MissingBlock the block, MissingWeights its weight inputs.
+    bool monero_input_held(Missing m, const Hash32& id) const {
+        switch (m) {
+            case Missing::MoneroBlock: return io_.resolve_pr && io_.resolve_pr(id).status == PrInfo::Status::Held;
+            case Missing::Seed: return io_.seed_of && io_.seed_of(id).has_value();
+            case Missing::MissingBlock: return io_.monero != nullptr && io_.monero->block(id).has_value();
+            case Missing::MissingWeights: return io_.monero != nullptr && io_.monero->weights_at(id).has_value();
+            default: return false;
+        }
+    }
+    // The follower holds the Monero block (with or without its weights).
+    bool monero_block_held(const Hash32& id) const { return io_.monero != nullptr && io_.monero->block(id).has_value(); }
+    // An object's origin height h = height(P_r) + 1 by its own P_r held with or without its weights (the seal sweep of
+    // parked objects); nullopt: P_r not held.
+    std::optional<std::uint64_t> held_origin(const Hash32& p_r) const {
+        const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(p_r) : PrInfo{};
+        if (pr.status == PrInfo::Status::Held) return pr.height + 1;
+        if (io_.monero != nullptr)
+            if (const std::optional<BranchBlock> b = io_.monero->block(p_r)) return b->height + 1;
+        return std::nullopt;
+    }
+    // The deferred store holds a frame of this digest; its cap (J_0).
+    bool parked_held(const Hash32& digest) const { return deferred_.holds(digest); }
+    // KATs: the source recorded with a parked frame (none: not parked).
+    std::optional<std::uint64_t> parked_src(const Hash32& digest) const {
+        const ParkedFrame* f = deferred_.get(digest);
+        return f != nullptr ? std::optional<std::uint64_t>(f->src) : std::nullopt;
+    }
+    std::uint64_t deferred_cap() const noexcept { return deferred_.cap(); }
+    // The digests of every frame the deferred store holds (the seal sweep of parked frames).
+    std::vector<Hash32> parked_digests() const { return deferred_.digests(); }
+    // The FC_GETCARRIER(parent) asks of ParentUnknown DEFERs sent since the start.
+    std::uint64_t parent_asks() const noexcept { return parent_asks_; }
+    // ... of them sent by reask_parents.
+    std::uint64_t parent_reasks() const noexcept { return parent_reasks_; }
+    // The latest time given to tick or on_headers (s); the ids the header pages asked, not placed yet.
+    std::uint64_t clock_now_s() const noexcept { return clock_s_; }
+    std::size_t bodies_asked_count() const noexcept { return bodies_asked_.size(); }
+    // The relay's maintenance tick, after tick(now_s): the lowest frame of a parked chain (its parent neither held nor
+    // parked) has FC_GETCARRIER(parent) sent while that parent is missing, once it was not asked within P-53 (an ask
+    // lost or not served, an ancestor the deferred store evicted), whether or not the best tip moves, while headers first
+    // is not live (headers_first_live); at most one ask
+    // per parent id per P-53, none for a parent the header path asked within P-53. The first ask goes to the sender of
+    // the chain's oldest frame while it is connected, else to another connected Path B peer (one that sent frames of that
+    // chain first); each repeat goes to the next connected peer in turn. `room(peer)`: the asks that peer may take now
+    // (the relay's asked-carrier record per peer); a peer without room is passed over, and with none left the ask waits
+    // for a later pass. Bound: at most P-47 asks per P-53 per node (the waiting keys; about 105 per second at the
+    // defaults), each a one-id FC_GETCARRIER to one peer.
+    void reask_parents(const std::function<std::size_t(std::uint64_t peer)>& room = nullptr) {
+        if (poisoned_ || deferred_.waiting_keys() == 0 || headers_first_live()) return;
+        const std::set<Hash32> parked = deferred_.ids();
+        std::set<Hash32> missing;
+        for (const auto& [parent, senders] : deferred_.waiting_parents()) {
+            if (tree_->find(parent) != nullptr || tree_->is_waiting(parent) || parked.count(parent) != 0) continue;
+            missing.insert(parent);
+            if (const auto a = parent_asked_.find(parent);
+                a != parent_asked_.end() && clock_s_ < a->second + cfg_.abandon_timeout_s)
+                continue;
+            if (const auto b = bodies_asked_.find(parent);
+                b != bodies_asked_.end() && clock_s_ < b->second + cfg_.abandon_timeout_s)
+                continue;  // asked by a header page within P-53
+            const std::optional<std::uint64_t> to = reask_target(parent, senders, room);
+            if (!to) continue;
+            parent_asked_[parent] = clock_s_;
+            GetCarrier q;
+            q.chain_id = cfg_.identity.chain_id;
+            q.ids = {parent};
+            q.want_bodies = true;
+            ++parent_asks_;
+            ++parent_reasks_;
+            send(*to, *encode_fc_getcarrier(q, cfg_.p));
+        }
+        for (auto it = reask_round_.begin(); it != reask_round_.end();)  // the rounds of parents no longer missing go
+            it = missing.count(it->first) == 0 ? reask_round_.erase(it) : std::next(it);
+    }
+    // A parked carrier frame's own P_r (its own receipt's), by digest; nullopt: no such frame held.
+    std::optional<Hash32> parked_own_pr(const Hash32& digest) const {
+        const ParkedFrame* f = deferred_.get(digest);
+        if (f == nullptr || f->frame.size() <= kFrameHeaderBytes) return std::nullopt;
+        CarrierBodyV3 c;
+        if (decode_carrier_body_v3(f->frame.data() + kFrameHeaderBytes, f->frame.size() - kFrameHeaderBytes,
+                                   CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c) != WireError::None)
+            return std::nullopt;
+        return c.own.blob.prev_id;
     }
     // Called between the replay steps of a join attempt (on the join worker).
     void set_join_step(std::function<void()> f) {
@@ -785,7 +1163,19 @@ public:
     // The parked frames marked for a re-walk (data they walked arrived), taken out of the deferred store.
     // The released carriers whose admission failed with a RandomX failure (drain_released): the caller runs them
     // again.
-    std::vector<ParkedFrame> take_rx_failed() { return std::exchange(rx_failed_, {}); }
+    std::vector<ParkedFrame> take_rx_failed() {
+        rx_failed_nk_.clear();
+        return std::exchange(rx_failed_, {});
+    }
+    // ... each with the seed not keyed when that was the failure.
+    std::vector<std::pair<ParkedFrame, std::optional<Hash32>>> take_rx_failed_seeded() {
+        std::vector<std::pair<ParkedFrame, std::optional<Hash32>>> out;
+        for (std::size_t i = 0; i < rx_failed_.size(); ++i)
+            out.emplace_back(std::move(rx_failed_[i]), i < rx_failed_nk_.size() ? rx_failed_nk_[i] : std::nullopt);
+        rx_failed_.clear();
+        rx_failed_nk_.clear();
+        return out;
+    }
     // The unsolicited released carriers placed by a drain (their first placement): the sender and the objects to
     // count in P-15 (the carrier and its carried bodies not pending here).
     struct PlacedRelease {
@@ -797,7 +1187,7 @@ public:
     // (drain_released; at most the release queue's length per drain) and the walked carriers a bind placed
     // (bind_walked_branch; at most the walked ids). The sender, the action, the row and verdict, the omissions and the
     // switch counts, for the relay's accounting of a received frame (the verdict by row, the omission log, the switch
-    // line).
+    // line), and the strike tokens and the frame's id, for the relay's tokens and bans of a received frame.
     struct DrainedResult {
         std::uint64_t peer = 0;
         NodeAction action = NodeAction::None;
@@ -806,6 +1196,10 @@ public:
         std::uint64_t omitted = 0;
         std::uint64_t repended = 0;
         std::uint64_t lost = 0;
+        std::uint32_t strike = 0;  // a STRIKE: its tokens
+        Hash32 id{};               // the frame's id (a STRIKE or BAN line names it)
+        Hash32 object{};  // a STRIKE or REFUSE: the id of the body it names (logs only)
+        std::uint64_t src = 0;  // the sender's source key recorded with the frame (0: none recorded)
     };
     std::vector<DrainedResult> take_drained() { return std::exchange(drained_, {}); }
     // The receipts the switches by the journal put back into the pending set (E11), in re-pend order, since the last
@@ -841,9 +1235,11 @@ public:
     struct WalkBind {
         std::vector<Hash32> placed;
         std::vector<std::uint64_t> banned;
+        std::vector<std::string> banned_why;  // one per entry of banned
         std::vector<std::uint64_t> struck;
         std::vector<Hash32> need_bodies;  // bound, carrying bodies, no body set held
         bool rx_failed = false;           // a Closure admission failed with RandomxFailure: the walk stopped there
+        std::optional<Hash32> rx_not_keyed;  // ... on a seed not keyed: the seed
     };
     WalkBind bind_walked_branch(const std::vector<Hash32>& ids) {
         WalkBind out;
@@ -869,6 +1265,10 @@ public:
                         if (hb.bind == HeaderBind::Mismatch) {
                             std::vector<std::uint64_t>& to = hb.word == AdmitVerdict::Ban ? out.banned : out.struck;
                             to.insert(to.end(), y->peers.begin(), y->peers.end());
+                            if (hb.word == AdmitVerdict::Ban)
+                                out.banned_why.resize(out.banned.size(), "walked header " + hex32(id).substr(0, 16) +
+                                                                                 ": bind mismatch at row R" +
+                                                                                 std::to_string(static_cast<int>(hb.row)));
                             headers_->refute(id, dg);
                             progress = true;
                         }
@@ -899,14 +1299,15 @@ public:
                     AdmitResult r;
                     try {
                         r = admit_frame_from(env(), servers[k], *frame, CarrierRole::Closure);
-                    } catch (const RandomxFailure&) {  // node-internal: the walk stops; what it found so far stays
+                    } catch (const RandomxFailure& e) {  // node-internal: the walk stops; what it found so far stays
                         out.rx_failed = true;
+                        if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) out.rx_not_keyed = nk->seed;
                         break;
                     }
                     if (r.verdict == AdmitVerdict::AdmitCarrier) {
                         const NodeEventResult sr = settle_carrier(servers[k], *frame, r, false);
                         drained_.push_back(DrainedResult{servers[k], sr.action, sr.admit.row, sr.admit.verdict, sr.omitted,
-                                                         sr.repended, sr.lost});
+                                                         sr.repended, sr.lost, sr.admit.strike, id});
                         if (tree_->find(id) != nullptr) {
                             out.placed.push_back(id);
                             progress = true;
@@ -915,6 +1316,10 @@ public:
                     }
                     if (!sets[k].empty() && (r.verdict == AdmitVerdict::Ban || r.verdict == AdmitVerdict::Strike)) {
                         (r.verdict == AdmitVerdict::Ban ? out.banned : out.struck).push_back(servers[k]);
+                        if (r.verdict == AdmitVerdict::Ban)
+                            out.banned_why.resize(out.banned.size(), "walked carrier " + hex32(id).substr(0, 16) +
+                                                                             ": body set refuted at row R" +
+                                                                             std::to_string(static_cast<int>(r.row)));
                         headers_->drop_body_set(servers[k], id);
                         progress = true;
                         break;
@@ -928,9 +1333,13 @@ public:
 
     void disconnect(std::uint64_t peer) {
         peers_.erase(peer);
+        hf_round_.erase(peer);
+        if (hp_win_ && hp_win_peer_ == peer) hp_win_.reset();  // its verified headers released below
+        hp_body_.erase(peer);
         headers_->release_peer(peer);
         deferred_.forget_peer(peer);
         header_req_.erase(peer);
+        paused_.erase(peer);
         timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
         for (auto it = assemblies_.begin(); it != assemblies_.end();) {
             if (it->first.first == peer) {
@@ -959,6 +1368,7 @@ public:
     }
 
     // ---- FC_CARRIER (E7) ----
+    using Arrival = PathbArrival;
     // The cheap rows and RandomX (on the verify workers), then the placement.
     struct CarrierTicket {
         std::uint64_t peer = 0;
@@ -967,14 +1377,21 @@ public:
         std::uint64_t generation = 0;
         bool relayed = true;
         bool solicited = false;  // a reply to this node's own request (kept if it parks)
+        Arrival arrival;         // its arrival (the template gate's delivery clock)
+        std::uint64_t src = 0;   // the sender's source key recorded at its enqueue (0: none; kept if it parks)
+        std::uint8_t key_fails = 0;  // the job's count of tip events with its seed's keying failed (kept if it parks)
     };
 
     CarrierTicket begin_carrier(std::uint64_t peer, std::span<const std::uint8_t> frame, bool relayed = true,
-                                bool solicited = false) {
+                                bool solicited = false, Arrival arrival = {}, std::uint64_t src = 0,
+                                std::uint8_t key_fails = 0) {
         CarrierTicket t;
         t.peer = peer;
+        t.src = src;
+        t.key_fails = key_fails;
         t.solicited = solicited;
         t.relayed = relayed;
+        t.arrival = arrival;
         t.generation = generation_;
         if (poisoned_) return t;  // the latch: nothing judged after the poison
         t.frame.assign(frame.begin(), frame.end());
@@ -988,13 +1405,39 @@ public:
         return t;
     }
 
+    // KATs only (no production caller): the next complete_carrier, whoever calls it, throws RandomxNotKeyed(seed)
+    // before any work. One-shot: cleared when it fires (it fires by throwing). Armed by a KAT under the node lock.
+    void test_fail_next_complete(const Hash32& seed) { test_fail_next_complete_ = seed; }
+
     // The placement on the owner executor: when the best chain changed since
     // the ticket's admission, its cheap rows run again (RandomX from the memo).
     NodeEventResult complete_carrier(CarrierTicket t) {
+        if (test_fail_next_complete_) {  // test_fail_next_complete: cleared as it fires
+            const Hash32 seed = *test_fail_next_complete_;
+            test_fail_next_complete_.reset();
+            throw RandomxNotKeyed("RandomX computed no hash: the seed is not keyed (test_fail_next_complete)", seed);
+        }
         if (poisoned_) return node_internal();
+        note_body_arrival(t);
         if (t.generation != generation_ && admitted(t.admit))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
-        return settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited);
+        NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited, t.src, t.key_fails);
+        if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
+            CarrierBodyV3 c;
+            if (out.admit.id != Hash32{})
+                out.object = out.admit.id;
+            else if (t.frame.size() > kFrameHeaderBytes
+                     && decode_carrier_body_v3(t.frame.data() + kFrameHeaderBytes, t.frame.size() - kFrameHeaderBytes,
+                                               CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c)
+                                == WireError::None)
+                out.object = out.admit.body == 0 ? receipt_id(c.own)
+                             : out.admit.body <= c.carried.size() ? receipt_id(c.carried[out.admit.body - 1])
+                                                                  : Hash32{};
+        }
+        return out;
+    }
+    static bool names_object(AdmitVerdict v) noexcept {
+        return v == AdmitVerdict::Strike || v == AdmitVerdict::Refuse || v == AdmitVerdict::Ban;
     }
 
     NodeEventResult on_carrier(std::uint64_t peer, std::span<const std::uint8_t> frame) {
@@ -1044,8 +1487,10 @@ public:
         PathbTemplate t;
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
-        if (started_empty_ && !cfg_.launch && peers_.empty() && tree_->best().pos == 0)
+        if (!cfg_.launch && peers_.empty() && ((started_empty_ && tree_->best().pos == 0) || not_caught_up_))
             return status(t, TemplateStatus::NoPathbPeer);
+        // not caught up (K_NCU): the template gate (gate_holds)
+        if (gate_holds()) return status(t, TemplateStatus::CatchingUp);
         const CarrierNode& tip = tree_->best();
         t.tip = tip.id;
         t.x = tip.pos + 1;
@@ -1103,8 +1548,11 @@ public:
     }
 
     // ---- the job (E3) ----
+    // The list is the template's (its tick's set, at t.tip): copied with its seq, never built here. No set, or a set
+    // at another tip: no job.
     std::optional<PathbJob> make_job(const PathbTemplate& t, const PathbSession& s) {
         if (t.status != TemplateStatus::Ok) return std::nullopt;
+        if (!t.carried || t.carried->tip != t.tip) return std::nullopt;
         const CarrierNode* tip = tree_->find(t.tip);
         if (tip == nullptr) return std::nullopt;
         PathbJob job;
@@ -1128,12 +1576,10 @@ public:
         r.side.payee = key_ref_identity(s.payee);
         r.side.t_origin = t.d;
         r.side.tip = t.tip;
-        job.carried = carried_list(t.x, t.h);
-        std::vector<Hash32> ids;
-        for (const ReceiptBodyV3& c : job.carried) ids.push_back(receipt_id(c));
-        const std::optional<Hash32> rr = tree_->next_receipts_root(t.tip, ids);
-        if (!rr) return std::nullopt;
-        r.side.receipts_root = *rr;
+        job.carried = t.carried->bodies;
+        job.carried_seq = t.carried->seq;
+        if (!t.carried->receipts_root) return std::nullopt;
+        r.side.receipts_root = *t.carried->receipts_root;
         r.side.window_root = t.window.window_root;
         r.side.mmr_root = t.window.mmr_root;
         r.side.fee_rate_bp = cfg_.owner_fee_bp;
@@ -1172,7 +1618,8 @@ public:
         } own_pow_reset{own_pow_};  // on every exit, a RandomxFailure among them
         NodeEventResult out;
         const CarrierNode* tip = tree_->find(job.tip);
-        if (tip != nullptr && job.tip == tree_->best().id && job.h >= tip->H) {
+        const bool on_best = tip != nullptr && job.tip == tree_->best().id && job.h >= tip->H;
+        if (on_best && job.carried_seq == carried_seq_) {
             CarrierBodyV3 c;
             c.own = r;
             c.carried = job.carried;
@@ -1187,6 +1634,10 @@ public:
             std::vector<std::uint8_t> body;
             encode_receipt_body_v3(r, body);
             out = on_receipt_body(kOwnPeer, body);
+            if (on_best) {  // the job's list is not the current one: a receipt (watched while pending)
+                ++demoted_.own;
+                if (out.action == NodeAction::Pending) demoted_watch_.insert(own_id);
+            }
         }
         return out;
     }
@@ -1350,6 +1801,7 @@ public:
     // join attempt runs (it reads A).
     struct PruneReport {
         PruneFloors floors;
+        bool floors_set = false;   // the floors computed (none while poisoned, after a load failure, during an attempt)
         std::uint64_t root = 0;    // the tree's lowest position after the step
         std::uint64_t first = 0;   // the store's first record after the step
         bool written = false;      // the prune batch committed
@@ -1378,6 +1830,7 @@ public:
         out.first = store_->first_record_pos();
         if (poisoned_ || load_failed_ || attempting_) return out;
         out.floors = prune_floors(now_s);
+        out.floors_set = true;
         const std::uint64_t held_first = std::max(out.first, head_.first_pos);
         const std::uint64_t root = std::max(out.floors.bodies, out.root);
         const std::uint64_t first = std::min(std::max(out.floors.records, held_first), root);
@@ -1410,9 +1863,21 @@ public:
             if (const std::optional<Hash32> id = store_->best_at(x))
                 if (const CarrierBodyV3* body = bodies_->get(*id)) (*pre)[x] = header_of(*body);
         pre->erase(pre->begin(), pre->lower_bound(first));
+        std::set<Hash32> side_gone;  // K_PSIDE rows of the carriers the re-root drops
         if (root > out.root)
             if (const std::optional<std::vector<Hash32>> gone = tree_->reroot(root, out.floors.sides))
-                for (const Hash32& id : *gone) bodies_->erase(id);
+                for (const Hash32& id : *gone) {
+                    bodies_->erase(id);
+                    side_gone.insert(id);
+                }
+        if (PathbKv* kv = store_kv()) {  // K_PSIDE at floors.sides (a failed scan: none this step)
+            LaneBatch sb;
+            if (side_prune_batch(*kv, cfg_.record_chain, out.floors.sides, side_gone, sb) && !sb.ops.empty() &&
+                !commit_lane_batch(*kv, sb)) {
+                poison(store_->best_tip());
+                return out;
+            }
+        }
         out.first = store_->drop_records_below(first);
         out.root = tree_->genesis().pos;
         if (const std::optional<Hash32> s = store_->best_at(std::max(out.floors.sides, out.first)))
@@ -1421,26 +1886,79 @@ public:
     }
 
     // ---- headers first (E11; the header path) ----
-    // A request FC_GETHEADERS(from, stop, max) to `peer` (one in flight per
-    // peer; its continuations go to the same peer). `from` is held: the fork.
+    // The owner of a header request: the catch-up of the peer, or a tip-header want; a context re-ask and a
+    // continuation page keep the owner of the request they continue. Only the owner acts on its outcome.
+    enum class HeaderOwner : std::uint8_t { None, CatchUp, Tip };
+    // A request FC_GETHEADERS(from, stop, max) to `peer`. One is in flight per peer, from its send until a frame of
+    // its reply arrives or the link drops; one without a frame within P-53 is retired and still in flight (no new
+    // request to the peer until its reply arrives, which then DROPs). Its continuations go to the same peer. `from`
+    // is held: the fork.
+    // A catch-up request to a peer whose comparison is paused resumes it: from its last checked header, to its
+    // `stop`, with its max (the arguments are not read).
     bool request_headers(std::uint64_t peer, const Hash32& from, const Hash32& stop, std::uint16_t max,
-                         std::uint64_t now_s) {
-        if (poisoned_ || header_req_.count(peer) != 0 || tree_->find(from) == nullptr) return false;
+                         std::uint64_t now_s, HeaderOwner owner = HeaderOwner::CatchUp) {
+        if (poisoned_ || header_req_.count(peer) != 0) return false;
         HeaderRequest r;
-        r.fork = from;
-        r.from = from;
-        r.stop = stop;
-        r.max = max;
+        r.owner = owner;
+        r.sent_s = now_s;
+        if (const auto pz = owner == HeaderOwner::CatchUp ? paused_.find(peer) : paused_.end(); pz != paused_.end()) {
+            r.fold = std::move(pz->second);
+            paused_.erase(pz);
+            r.fork = r.fold->seed;
+            r.from = r.fold->last;
+            r.stop = r.fold->stop;
+            r.max = r.fold->max;
+        } else {
+            const CarrierNode* seed = tree_->find(from);
+            if (seed == nullptr) return false;
+            r.fork = from;
+            r.from = from;
+            r.stop = stop;
+            r.max = max;
+            r.first = owner == HeaderOwner::CatchUp && hf_round_.erase(peer) != 0;
+            r.fold = new_fold(*seed, stop, max);
+        }
+        const GetHeaders q{cfg_.identity.chain_id, r.from, r.stop, r.max};
         header_req_[peer] = std::move(r);
         timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, now_s);
-        send(peer, encode_fc_getheaders(GetHeaders{cfg_.identity.chain_id, from, stop, max}));
+        send(peer, encode_fc_getheaders(q));
         return true;
+    }
+    // The caller's catch-up toward `peer` ended (its done test): its comparison ends; a page in flight is judged on
+    // arrival, and no next page is asked.
+    void end_comparison(std::uint64_t peer) {
+        paused_.erase(peer);
+        const auto it = header_req_.find(peer);
+        if (it != header_req_.end() && it->second.owner == HeaderOwner::CatchUp && it->second.fold)
+            it->second.fold->ended = true;
+    }
+    // The catch-up toward `peer` has a paused comparison (its next request resumes it).
+    bool comparison_paused(std::uint64_t peer) const { return paused_.count(peer) != 0; }
+    // A frame answering this node's FC_GETHEADERS to `peer` arrived (the caller pairs by link order; its handling may
+    // wait behind the node lock): the request is answered, its P-53 clock stops. A retired request stays retired.
+    void headers_arrived(std::uint64_t peer) {
+        const auto it = header_req_.find(peer);
+        if (it == header_req_.end() || it->second.retired || it->second.arrived) return;
+        it->second.arrived = true;
+        timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
+    }
+    // The header request in flight to `peer` (open or retired), if any.
+    struct HeaderSlot {
+        HeaderOwner owner = HeaderOwner::None;
+        Hash32 from{};  // the request's fork
+        Hash32 stop{};
+        bool retired = false;
+    };
+    std::optional<HeaderSlot> header_slot(std::uint64_t peer) const {
+        const auto it = header_req_.find(peer);
+        if (it == header_req_.end()) return std::nullopt;
+        return HeaderSlot{it->second.owner, it->second.fork, it->second.stop, it->second.retired};
     }
 
     struct HeadersOutcome {
         enum class Kind : std::uint8_t {
-            Unsolicited,  // no request in flight: DROP
-            OverBuffer,   // above the FC_HEADERS frame buffer: DROP (no token; the request stays open)
+            Unsolicited,  // no request in flight, or a frame that does not start at the open request's from: DROP
+            OverBuffer,   // above the FC_HEADERS frame buffer: DROP (no token; the request ends: one frame, one request)
             Undecodable,  // the frame does not decode: refuse + 1 strike (the request ends)
             NodeInternal, // the store poisoned: nothing judged
             Ban,          // a header failed its cheap rows or its PoW at d, or a P_r served bad: BAN the server
@@ -1449,45 +1967,108 @@ public:
             FetchBodies,  // heavier: FC_GETCARRIER of its bodies (same peer)
             JoinerPath,   // heavier, its fork below the journal base: the joiner path, no body fetched
             Defer,        // a P_r not resolved yet
+            Strike,       // a header failed S1.3 #6, #7 or #8: refuse + 1 strike (the request ends)
+            Retired,      // the reply to a request retired at P-53: DROP (no verdict, no token, nothing indexed)
+            Paused,       // a continuation answered with no header: the catch-up's comparison paused (no verdict)
         } kind = Kind::Unsolicited;
+        // the request this frame answered: its owner, fork and stop (None: no request consumed)
+        HeaderOwner owner = HeaderOwner::None;
         std::size_t indexed = 0;
         std::uint64_t fork_pos = 0;
+        bool offered = false;  // K::JoinerPath: the offer left a live pair (queued, or its attempt open)
         std::vector<Hash32> ids;
         // Defer on a P_r the node does not hold: that Monero block, and the request (from its fork to stop) to ask
         // again once it resolves
         Hash32 fetch{};
+        Missing cause = Missing::MoneroBlock;  // the input the request waits for (MissingWeights: the floor reading)
         Hash32 from{};
         Hash32 stop{};
+        Hash32 fetch_last{};  // FetchBodies: the last body asked (none asked: the page's tip)
+        std::string why;  // the deciding check, for the relay's log line
     };
 
-    HeadersOutcome on_headers(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+    // `arrival`: the frame's arrival at the caller's link (the template gate's delivery clock; unstamped: none).
+    HeadersOutcome on_headers(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s,
+                              Arrival arrival = {}) {
         HeadersOutcome out;
+        clock_s_ = std::max(clock_s_, now_s);
         if (poisoned_) {
             out.kind = HeadersOutcome::Kind::NodeInternal;
             return out;
         }
         const auto it = header_req_.find(peer);
         if (it == header_req_.end()) return out;
+        // the next FC_HEADERS of a peer answers the request in flight to it (one frame, one request)
+        if (it->second.retired) {  // its reply, whatever it holds: DROP, nothing judged; the slot frees
+            out.kind = HeadersOutcome::Kind::Retired;
+            out.owner = it->second.owner;
+            out.from = it->second.fork;
+            out.stop = it->second.stop;
+            out.why = "FC_HEADERS reply to a retired request (from " + hex32(it->second.from).substr(0, 16) +
+                      ", no frame within P-53)";
+            header_req_.erase(it);
+            return out;
+        }
         if (frame.size() > frame_bytes_headers()) {
             out.kind = HeadersOutcome::Kind::OverBuffer;
+            out.owner = it->second.owner;
+            out.from = it->second.fork;
+            out.stop = it->second.stop;
+            if (it->second.owner == HeaderOwner::CatchUp) end_first_round();
+            pause_fold(peer, it->second);
+            header_req_.erase(it);
+            timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
+            return out;
+        }
+        HeadersReply rep;
+        const bool decoded = decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok();
+        // a reply whose first header's parent is not the open request's `from` answers no request of this node: DROP
+        // (no verdict, no token); the open request and its P-53 clock stay
+        if (decoded && !rep.headers.empty() && rep.headers.front().own.side.tip != it->second.from) {
+            out.kind = HeadersOutcome::Kind::Unsolicited;
+            out.why = "FC_HEADERS reply to another request (first header's parent " +
+                      hex32(rep.headers.front().own.side.tip).substr(0, 16) + ", open request from " +
+                      hex32(it->second.from).substr(0, 16) + ")";
+            if (it->second.arrived) {  // the frame counted as its reply's arrival did not answer it: the clock again
+                it->second.arrived = false;
+                timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, it->second.sent_s);
+            }
             return out;
         }
         HeaderRequest req = std::move(it->second);
         header_req_.erase(it);
         timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
-        HeadersReply rep;
-        if (!decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok()) {
+        out.owner = req.owner;
+        out.from = req.fork;
+        out.stop = req.stop;
+        if (req.owner == HeaderOwner::CatchUp) end_first_round();  // the catch-up's reply ends its first round
+        if (!decoded) {
             out.kind = HeadersOutcome::Kind::Undecodable;
             headers_->release_peer(peer);
+            paused_.erase(peer);  // a token ends the peer's paused comparison (its pages' variants released)
             return out;
         }
-        // positions follow the hash links from the held fork (first_pos is a claim the links decide)
-        const CarrierNode* fork = tree_->find(req.fork);
-        if (fork == nullptr) {
+        // positions follow the hash links from the seed (first_pos is a claim the links decide); the fold carries the
+        // seed's state from the request's send (the seed need not stay held)
+        if (!req.fold || !req.fold->st) {
             out.kind = HeadersOutcome::Kind::Keep;
             return out;
         }
-        const std::size_t before = req.got.size();
+        HeaderFold& fo = *req.fold;
+        const std::uint64_t pos0 = fo.seed_pos + fo.n;  // the position of the last checked header
+        if (rep.headers.empty()) {
+            out.fork_pos = fo.f_pos;
+            // a continuation answered with no header decides nothing: the catch-up's comparison pauses
+            if (fo.n > 0 && req.owner == HeaderOwner::CatchUp && !fo.ended) {
+                out.kind = HeadersOutcome::Kind::Paused;
+                pause_fold(peer, req);
+                return out;
+            }
+            out.kind = HeadersOutcome::Kind::Keep;
+            return out;
+        }
+        std::vector<std::uint64_t> heights;
+        heights.reserve(rep.headers.size());
         for (const CarrierHeader& h : rep.headers) {
             const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(h.own.blob.prev_id) : PrInfo{};
             if (pr.status == PrInfo::Status::Missing) {
@@ -1495,22 +2076,24 @@ public:
                 out.fetch = h.own.blob.prev_id;
                 out.from = req.fork;
                 out.stop = req.stop;
+                pause_fold(peer, req);
                 return out;
             }
             if (pr.status == PrInfo::Status::BadServed) {
                 out.kind = HeadersOutcome::Kind::Ban;  // its earlier variants released as on every BAN
+                out.why = "FC_HEADERS: S1.3 #4 P_r " + hex32(h.own.blob.prev_id).substr(0, 16) + " served failing its branch PoW";
                 headers_->release_peer(peer);
+                paused_.erase(peer);  // a token ends the peer's paused comparison
                 return out;
             }
-            req.got.push_back(h);
-            req.heights.push_back(pr.height + 1);
+            heights.push_back(pr.height + 1);
         }
-        // the header path over the branch so far: link, monotone H, then pow_ok: #8 t_origin == d,
+        // the header path over this page from the carried state: link, monotone H, then pow_ok: #8 t_origin == d,
         // #7 header fields, then the PoW at d (last; a header hashed once, the memo)
         std::vector<CarrierAnnounce> ann;
-        for (std::size_t i = 0; i < req.got.size(); ++i) {
-            const CarrierHeader& h = req.got[i];
-            ann.push_back(CarrierAnnounce{receipt_id(h.own), h.own.side.tip, req.heights[i], h.own.side.receipts_root,
+        for (std::size_t i = 0; i < rep.headers.size(); ++i) {
+            const CarrierHeader& h = rep.headers[i];
+            ann.push_back(CarrierAnnounce{receipt_id(h.own), h.own.side.tip, heights[i], h.own.side.receipts_root,
                                           h.own.side.ballot});
         }
         std::size_t k = 0;
@@ -1518,82 +2101,221 @@ public:
         // DEFER), never a BAN
         std::optional<std::size_t> claim_fail;
         Basis claim_basis = Basis::Computed;
+        // a size rule the floor reading leaves undecided (P_r without its weights): DEFER on that P_r, never a BAN
+        std::optional<std::size_t> size_undecided;
+        // S1.3 #11 SeedMissing: DEFER (no token) until the seed is held, never a BAN
+        std::optional<std::size_t> seed_missing;
+        std::string pow_why;  // the check pow_ok refused on
+        int pow_row = 0;      // its S1.3 row (7, 8 or 11)
         const auto pow_ok = [&](const CarrierAnnounce& a, std::uint64_t d) {
             const std::size_t i = k++;
-            const CarrierHeader& h = req.got[i];
+            const CarrierHeader& h = rep.headers[i];
             if (h.own.side.t_origin != d) {
-                const Basis b = basis_of(claims_, RowClass::Retarget, a.parent, fork->pos + 1 + i);
+                const Basis b = basis_of(claims_, RowClass::Retarget, a.parent, pos0 + 1 + i);
                 if (is_claim_basis(b) && !claim_fail) {
                     claim_fail = i;
                     claim_basis = b;
                 }
+                pow_why = "S1.3 #8 t_origin " + std::to_string(h.own.side.t_origin) + " != d " + std::to_string(d);
+                pow_row = 8;
                 return false;
             }
             const PrInfo pr = io_.resolve_pr(h.own.blob.prev_id);
-            if (header_fields_verdict(header_fields(h.own, encoded_length(h.own), pr.in))) return false;
+            const HeaderFault hf = header_fields(h.own, encoded_length(h.own), pr.in);
+            if (hf == HeaderFault::SizeUndecided && !size_undecided) size_undecided = i;
+            if (header_fields_verdict(hf)) {
+                pow_why = "S1.3 #7 header fault " + std::to_string(static_cast<int>(hf));
+                pow_row = 7;
+                return false;
+            }
             const std::optional<Hash32> seed = io_.seed_of ? io_.seed_of(h.own.blob.prev_id) : std::nullopt;
-            return seed.has_value() && verify_memo(h.own.blob, d, *seed);
+            if (!seed) {
+                if (!seed_missing) seed_missing = i;
+                pow_why = "S1.3 #11 no seed for P_r " + hex32(h.own.blob.prev_id).substr(0, 16);
+                pow_row = 11;
+                return false;
+            }
+            if (!verify_memo(h.own.blob, d, *seed)) {
+                pow_why = "S1.3 #11 PoW below d " + std::to_string(d);
+                pow_row = 11;
+                return false;
+            }
+            return true;
         };
-        const std::optional<std::vector<SideHeader>> side = tree_->check_side_headers(req.fork, ann, pow_ok);
-        if (!side) {
-            out.kind = HeadersOutcome::Kind::Keep;
-            return out;
+        CarrierTree::SideFold st = *fo.st;
+        std::vector<SideHeader> side;
+        try {
+            side = tree_->step_side_headers(st, ann, pow_ok);
+        } catch (const RandomxFailure&) {
+            // node-internal (a local alarm, DEFER): the catch-up's comparison pauses, resumed from its last checked
+            // header on the P-53 clock
+            pause_fold(peer, req);
+            throw;
         }
-        for (std::size_t i = 0; i < side->size(); ++i) {
-            const SideHeader& sh = (*side)[i];
+        for (std::size_t i = 0; i < side.size(); ++i) {
+            const SideHeader& sh = side[i];
             if (sh.check != HeaderCheck::Passed) {
                 if (claim_fail && *claim_fail == i) {  // #8 on a claim: alarm + DEFER, no token, nothing indexed
                     alarm_.raise(RowId::R9, claim_basis, sh.id, Missing::ClaimAlarm);
                     out.kind = HeadersOutcome::Kind::Defer;
+                    pause_fold(peer, req);
                     return out;
                 }
-                out.kind = HeadersOutcome::Kind::Ban;  // BAN the server; no variant of it indexed, its earlier ones released
-                headers_->release_peer(peer);
+                if (size_undecided && *size_undecided == i) {  // the floor reading: DEFER until P_r's weights, no token
+                    out.kind = HeadersOutcome::Kind::Defer;
+                    out.fetch = rep.headers[i].own.blob.prev_id;
+                    out.cause = Missing::MissingWeights;
+                    out.from = req.fork;
+                    out.stop = req.stop;
+                    pause_fold(peer, req);
+                    return out;
+                }
+                if (seed_missing && *seed_missing == i) {  // S1.3 #11 SeedMissing: DEFER, no token; asked again when held
+                    out.kind = HeadersOutcome::Kind::Defer;
+                    out.fetch = rep.headers[i].own.blob.prev_id;
+                    out.cause = Missing::Seed;
+                    out.from = req.fork;
+                    out.stop = req.stop;
+                    pause_fold(peer, req);
+                    return out;
+                }
+                const Hash32 prev = i == 0 ? fo.last : ann[i - 1].id;
+                const bool checked = ann[i].parent == prev && k == i + 1;  // pow_ok ran on this header
+                const bool monotone = ann[i].parent == prev && k == i;     // h below the record H
+                if (monotone) {
+                    // #6 below the seed's record H alone (no header of the comparison raised the record above h) where
+                    // that record is a claim (a seed at x <= x1 of a joined store): alarm + DEFER, no token, nothing
+                    // indexed (per operator ruling); every other #6 failure STRIKE
+                    std::uint64_t own = fo.own_h;
+                    for (std::size_t j = 0; j < i; ++j) own = std::max(own, ann[j].h);
+                    const Basis hb = basis_of(claims_, RowClass::ForkRecord, req.fork, fo.seed_pos + 1);
+                    if (ann[i].h >= own && is_claim_basis(hb)) {
+                        alarm_.raise(RowId::R7, hb, sh.id, Missing::ClaimAlarm);
+                        out.kind = HeadersOutcome::Kind::Defer;
+                        pause_fold(peer, req);
+                        return out;
+                    }
+                }
+                // a link broken inside the reply (a header's parent not the id of the header before it): STRIKE (per
+                // operator ruling); S1.3 #6 monotone h >= H: STRIKE (per operator ruling); #7 header fields (major ==
+                // hf(h); timestamp >= median60(branch of P_r); the size verdict): "STRIKE"; #8 t_origin ==
+                // d_at(chain, pos(tip) + 1): "STRIKE"; #11 RandomX meets d: "BAN"
+                const bool link = ann[i].parent != prev;
+                out.kind = link || monotone || (checked && (pow_row == 7 || pow_row == 8)) ? HeadersOutcome::Kind::Strike
+                                                                                           : HeadersOutcome::Kind::Ban;
+                const std::string cause = ann[i].parent != prev ? "link (parent " + hex32(ann[i].parent).substr(0, 16) + " != " +
+                                                                          hex32(prev).substr(0, 16) + ")"
+                                          : checked           ? pow_why
+                                                              : "S1.3 #6 h " + std::to_string(ann[i].h) + " below H";
+                out.why = "FC_HEADERS header " + std::to_string(i) + " (" + hex32(sh.id).substr(0, 16) + ", pos " +
+                          std::to_string(pos0 + 1 + i) + "): " + cause;
+                headers_->release_peer(peer);  // no variant of the reply indexed, the server's earlier ones released
+                paused_.erase(peer);           // a token ends the peer's paused comparison
                 return out;
             }
-            out.ids.push_back(sh.id);
         }
+        // the page passed: the comparison carries it (its work, its record, F, the ids above F)
+        fo.st = std::move(st);
+        for (std::size_t i = 0; i < side.size(); ++i) {
+            const std::uint64_t pos = pos0 + 1 + i;
+            const Hash32& id = side[i].id;
+            fo.work = ::c2pool::xmr::native::u128_add(fo.work, U128{side[i].work, 0});
+            fo.own_h = std::max(fo.own_h, ann[i].h);
+            bool held = false;
+            if (!fo.fixed) {
+                const std::optional<Hash32> on_best = store_->best_at(pos);
+                held = on_best && *on_best == id;
+                if (held) {
+                    fo.f = id;
+                    fo.f_pos = pos;
+                } else {
+                    fo.fixed = true;
+                    fo.above_from = fo.f_pos;
+                    fo.keep_above = !deep_switch(fo.f_pos);  // ids above a deep F are not kept
+                }
+            }
+            if (!held && fo.keep_above) fo.above.push_back(id);
+            out.ids.push_back(id);
+        }
+        fo.n += side.size();
+        fo.last = side.back().id;
         // N-7: a variant enters the index only after the cheap rows and the PoW at d of the whole reply passed on this
         // path (path_ok passed explicitly)
-        for (std::size_t i = before; i < side->size(); ++i) {
-            headers_->add(peer, req.got[i], req.heights[i], /*path_ok=*/true);
+        std::size_t fresh = 0;  // variants this frame brought (a re-asked page's known ones are no delivery)
+        for (std::size_t i = 0; i < rep.headers.size(); ++i) {
+            const IndexAdd a = headers_->add(peer, rep.headers[i], heights[i], /*path_ok=*/true);
+            if (a == IndexAdd::Added || a == IndexAdd::Replaced) ++fresh;
             ++out.indexed;
         }
         deferred_.touch(out.ids);
+        // the decision over the comparison's work against the current best; F re-derived (read by deep_switch only)
         const CarrierNode& b = tree_->best();
-        const SideBranchDecision dec =
-                decide_side_branch(b.cum_work, b.id, fork->cum_work, *side, 0, std::numeric_limits<std::uint64_t>::max());
-        out.fork_pos = fork->pos;
-        if (dec.action == SideBranchAction::FetchBodies) {
-            // one depth measure: the journal base (never fork_depth against J); a joined node at or below its x1
-            if (deep_switch(fork->pos)) {
+        const bool wins = side_work_wins(b.cum_work, b.id, fo.work, fo.last);
+        const std::uint64_t f_pos = fold_fork_pos(fo);
+        out.fork_pos = f_pos;
+        if (wins && gate_applies()) {
+            // headers this node verified win against its best tip: a page or side-header delivery holds the template
+            // gate toward their tip (E-194 (v)); a frame that brought no new header is no delivery
+            hp_win_ = ChainTip{fo.work, fo.last};
+            hp_win_peer_ = peer;
+            if (fresh > 0) note_delivery(hp_page_, arrival);
+        }
+        if (wins) {
+            // one depth measure: the journal base at the fork point (never fork_depth against J); a joined node at or
+            // below its x1
+            if (deep_switch(f_pos)) {
                 out.kind = HeadersOutcome::Kind::JoinerPath;
-                offer(req.stop != Hash32{} ? req.stop : out.ids.back(), peer, U128{});  // the branch's tip with this server
+                const Hash32 cand = req.stop != Hash32{} ? req.stop : fo.last;  // the branch's tip with this server
+                out.offered = offer(cand, peer, U128{}) && pair_lives(cand, peer);  // a live pair after the offer
                 return out;
             }
             out.kind = HeadersOutcome::Kind::FetchBodies;
+            // the bodies this node neither holds nor has parked, at most the deferred store's free room (its cap less
+            // the parked frames and the bodies asked within P-53: an asked body is on its way to the store) and at least
+            // the first of them; the rest with a later page
+            for (auto a = bodies_asked_.begin(); a != bodies_asked_.end();)
+                a = tree_->find(a->first) != nullptr || now_s >= a->second + cfg_.abandon_timeout_s ? bodies_asked_.erase(a)
+                                                                                                   : std::next(a);
+            const std::uint64_t used = deferred_.size() + bodies_asked_.size();
+            const std::uint64_t room = deferred_.cap() > used ? deferred_.cap() - used : 0;
+            // the asked record's room for that server: a hard limit
+            const std::uint64_t rec = io_.ask_room ? io_.ask_room(peer) : std::numeric_limits<std::uint64_t>::max();
+            // F deep when fixed (the ids above it not kept) and not deep now (the base dropped): the win stands; the
+            // last id is named, the catch-up's next round pages the rest
+            const std::vector<Hash32> named = fo.keep_above ? std::vector<Hash32>{} : std::vector<Hash32>{fo.last};
+            const PageWant pw = page_want(fo.keep_above ? fo.above : named, room, rec, [&](const Hash32& id) {
+                return tree_->find(id) != nullptr || tree_->is_waiting(id);
+            });
+            const std::vector<Hash32>& want = pw.want;
+            for (const Hash32& id : want) bodies_asked_[id] = now_s;  // only the ids sent
+            // no record room: no id asked and no page in flight (the catch-up asks the headers again)
+            out.fetch_last = !want.empty() ? want.back() : (pw.record_full ? Hash32{} : fo.last);
             const std::size_t per = static_cast<std::size_t>(max_receipts_per_frame(cfg_.p.r_max));
-            for (std::size_t i = 0; i < out.ids.size(); i += per) {
+            for (std::size_t i = 0; i < want.size(); i += per) {
                 GetCarrier q;
                 q.chain_id = cfg_.identity.chain_id;
                 q.want_bodies = true;
-                for (std::size_t j = i; j < out.ids.size() && q.ids.size() < per; ++j) q.ids.push_back(out.ids[j]);
+                for (std::size_t j = i; j < want.size() && q.ids.size() < per; ++j) q.ids.push_back(want[j]);
                 if (const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, cfg_.p)) send(peer, *f);
             }
             return out;
         }
-        // a page that ends before `stop`: the next page from its last header, at the same server, while the request's
-        // max is not reached (the branch the request accumulates is at most max headers)
-        if (!rep.headers.empty() && out.ids.back() != req.stop && req.got.size() < req.max) {
-            out.kind = HeadersOutcome::Kind::Continue;
-            req.from = out.ids.back();
-            const GetHeaders q{cfg_.identity.chain_id, req.from, req.stop, req.max};
-            header_req_[peer] = std::move(req);
-            timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, now_s);
-            send(peer, encode_fc_getheaders(q));
+        // walked to `stop` without winning: the node's chain kept; the owner's end: no next page
+        if (fo.last == req.stop || fo.ended) {
+            out.kind = HeadersOutcome::Kind::Keep;
             return out;
         }
-        out.kind = HeadersOutcome::Kind::Keep;
+        // a page that decides nothing and ends before `stop`: the next page from its last header, at the same server,
+        // with the same max (max bounds one request, not the comparison)
+        out.kind = HeadersOutcome::Kind::Continue;
+        req.from = fo.last;
+        req.sent_s = now_s;
+        req.arrived = false;
+        req.first = false;
+        const GetHeaders q{cfg_.identity.chain_id, req.from, req.stop, req.max};
+        header_req_[peer] = std::move(req);
+        timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, now_s);
+        send(peer, encode_fc_getheaders(q));
         return out;
     }
 
@@ -1695,21 +2417,40 @@ public:
 
     // ---- timers ----
     // The requests with no next frame within P-53: non-service (no alarm, no
-    // token, no exclusion); a bucket request's server is abandoned for that at.
+    // token, no exclusion); a bucket request's server is abandoned for that at;
+    // a header request is retired (still in flight until its reply arrives or
+    // the link drops; the peer gets no new header request meanwhile).
     std::size_t tick(std::uint64_t now_s) {
         std::size_t n = 0;
+        clock_s_ = std::max(clock_s_, now_s);
+        for (auto a = parent_asked_.begin(); a != parent_asked_.end();)  // placed, or asked P-53 ago
+            a = tree_->find(a->first) != nullptr || clock_s_ >= a->second + cfg_.abandon_timeout_s ? parent_asked_.erase(a)
+                                                                                               : std::next(a);
         for (const Req& r : timers_.expired(now_s)) {
             ++n;
             if (r.kind == ReqKind::Headers) {
-                header_req_.erase(r.peer);
+                const auto it = header_req_.find(r.peer);
+                if (it == header_req_.end() || it->second.retired) continue;
+                it->second.retired = true;
+                pause_fold(r.peer, it->second);  // the catch-up's comparison resumes once the reply has arrived
+                if (it->second.owner == HeaderOwner::CatchUp) end_first_round();  // its P-53 ends the first round
                 continue;
             }
             const auto key = std::make_pair(r.peer, r.at);
             if (assemblies_.erase(key) != 0) abandoned_.insert(key);  // its later frames DROP (no assembly)
             closed_.insert(key);
         }
+        catchup_gate_tick(now_s);
         return n;
     }
+
+    // The template gate's clock (E-194): the caller's time (ms) and its node lock's busy total (ms), given before tick.
+    void gate_clock(std::uint64_t now_ms, std::uint64_t busy_ms) {
+        gate_now_ms_ = std::max(gate_now_ms_, now_ms);
+        gate_busy_ms_ = std::max(gate_busy_ms_, busy_ms);
+    }
+    // The template gate's hold after the first round: the header path delivers (E-194).
+    bool delivering() const { return delivery_hold(); }
 
     bool abandoned(std::uint64_t peer, const Hash32& at) const { return abandoned_.count(std::make_pair(peer, at)) != 0; }
 
@@ -1750,13 +2491,40 @@ private:
             return std::tie(a.peer, a.kind, a.at) < std::tie(b.peer, b.kind, b.at);
         }
     };
+    // A header comparison (headers first; E-197: max bounds one request, not the comparison): the verified state
+    // carried from page to page, and across the catch-up's requests to one peer. Its seed is its first request's held
+    // `from` (ruling 60's input).
+    struct HeaderFold {
+        Hash32 seed{};
+        std::uint64_t seed_pos = 0;
+        Hash32 stop{};
+        std::uint16_t max = 0;
+        std::optional<CarrierTree::SideFold> st;  // after the last checked header
+        std::uint64_t n = 0;                      // headers checked
+        Hash32 last{};                            // the last checked header (the seed before any)
+        std::uint64_t own_h = 0;                  // the greatest h among the checked headers
+        U128 work{};                              // cum_work(seed) + the d of every checked header
+        // F: the last header of the prefix, from the seed up, held on the best chain at its position (a seed off the
+        // best chain: the seed, read as its newest common ancestor with the best chain)
+        Hash32 f{};
+        std::uint64_t f_pos = 0;
+        bool fixed = false;                       // a header not held there (or a seed off the best chain) fixed F
+        bool keep_above = true;                   // the ids above F are kept (F not deep when fixed)
+        std::uint64_t above_from = 0;             // the position below above[0]
+        std::vector<Hash32> above;                // the checked ids above F
+        bool ended = false;                       // the caller's catch-up ended: no next page
+    };
     struct HeaderRequest {
         Hash32 fork{};  // the held carrier the branch forks from
         Hash32 from{};  // this page's from
         Hash32 stop{};
         std::uint16_t max = 0;
-        std::vector<CarrierHeader> got;      // the branch's headers so far, oldest first
-        std::vector<std::uint64_t> heights;  // h(y) of each
+        HeaderOwner owner = HeaderOwner::CatchUp;
+        std::uint64_t sent_s = 0;  // this page's send
+        bool arrived = false;      // a frame of its reply arrived: its P-53 clock stopped
+        bool retired = false;      // no frame within P-53: its reply DROPs when it arrives
+        bool first = false;        // a catch-up round's first request (the first after a link's first HELLO)
+        std::optional<HeaderFold> fold;  // the comparison this request carries
     };
     struct OwnPow {
         Hash32 id{};
@@ -1821,8 +2589,8 @@ private:
     }
 
     void learn_refs(const ReceiptBodyV3& r) {
-        (*refs_)[r.side.payee] = r.payee;
-        if (r.owner) (*refs_)[r.side.owner] = *r.owner;
+        (*refs_)[key_ref_identity(r.payee)] = r.payee;
+        if (r.owner) (*refs_)[key_ref_identity(*r.owner)] = *r.owner;
     }
     // The key references of a served bucket taken back into the store (each bound to its rows by the store).
     void learn_bucket_refs(const std::vector<XmrKeyRef>& refs) {
@@ -1964,9 +2732,11 @@ private:
         return out;
     }
 
-    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) the phase-1 start of a restart
-    // replay (the first position above the tree's root with H(x) > H(q0 - 1) - F - Fresh, q0 = max(base_pos + 1,
-    // L - J + 1)), P-04 = max(the backfill formula, J).
+    // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) = one position below the first
+    // position x with H(x) >= f(L) - Fresh, f(L) the P-37 floor at the anchor (max(b0, H(anchor - J - J_0) -
+    // 2 x (F + Fresh) + 1)), the anchor base_pos + 1 (the lowest best tip a switch of this session reaches), x searched
+    // in [the first record above genesis, q0 - 1], q0 = max(base_pos + 1, L - J + 1) (the store head's base);
+    // P-04 = max(the backfill formula, J).
     std::uint64_t own_body_horizon() const {
         const std::uint64_t tip = store_->tip_pos();
         const std::uint64_t J = store_->journal_depth();
@@ -1976,9 +2746,14 @@ private:
         const LaneView v = store_->view_at(store_->best_tip());
         const std::uint64_t lo = std::max(tree_->genesis().pos + 1, store_->first_record_pos());
         if (!v.ok() || q0 == 0 || q0 - 1 > tip || q0 - 1 < lo) return std::min(back, q0 > 0 ? q0 - 1 : 0);
-        const std::uint64_t span = cfg_.p.open_bins + cfg_.p.fresh_max;
-        const std::uint64_t hq = v.record(q0 - 1);
-        const std::uint64_t floor_h = hq > span ? hq - span : 0;
+        const std::uint64_t anchor = store_->base_pos() + 1;
+        const std::uint64_t j0 = admit_j0(cfg_.p);
+        const std::uint64_t dj = J > UINT64_MAX - j0 ? UINT64_MAX : J + j0;
+        const std::uint64_t at = anchor > dj ? anchor - dj : 0;
+        const std::uint64_t ha = v.record(std::max(at, lo));
+        const std::uint64_t span2 = 2 * (cfg_.p.open_bins + cfg_.p.fresh_max);
+        const std::uint64_t f = std::max(store_->b0(), (ha > span2 ? ha - span2 : 0) + 1);
+        const std::uint64_t floor_h = f > cfg_.p.fresh_max + 1 ? f - cfg_.p.fresh_max - 1 : 0;
         // H is monotone along the chain: the first x in [lo, q0 - 1] with H(x) > floor_h
         std::uint64_t a = lo, b = q0 - 1;
         while (a < b) {
@@ -1988,7 +2763,7 @@ private:
             else
                 a = m + 1;
         }
-        return std::min(a, back);
+        return std::min(a > 0 ? a - 1 : 0, back);
     }
 
     static ServeResult token(ServeResult r, FrameToken t) {
@@ -2143,6 +2918,16 @@ private:
         std::uint64_t store_base() const override { return n_->store_->base_pos(); }
         Hash32 tip() const override { return n_->store_->best_tip(); }
         std::uint64_t open_placements() const override { return open_bin_placements(*n_->store_); }
+        std::optional<WorkSeed> seed_at(const Hash32& id) const override {
+            const CarrierNode* c = n_->tree_->find(id);
+            std::optional<CarrierTree::SideFold> f = c ? n_->tree_->side_fold_at(id) : std::nullopt;
+            if (!f) return std::nullopt;
+            return WorkSeed{std::move(*f), c->cum_work};
+        }
+        std::optional<ChainTip> best() const override {
+            const CarrierNode& b = n_->tree_->best();
+            return ChainTip{b.cum_work, b.id};
+        }
         std::shared_ptr<const BoundWork> bound_work() const override {
             sync();
             return profile_;
@@ -2318,6 +3103,8 @@ private:
             switch (k) {
                 case RowClass::Retarget:  // a window that reads the claimed prefix or span
                     return x <= x1_ + n_->cfg_.p.retarget_span ? Basis::ClaimLeaf : Basis::Computed;
+                case RowClass::ForkRecord:  // a fork node at x <= x1 (per operator ruling)
+                    return x <= x1_ + 1 ? Basis::ClaimLeaf : Basis::Computed;
                 case RowClass::Coinbase:
                     if (x <= x1_) return Basis::NotComputed;
                     return n_->window_reads_claimed_now(tip) ? Basis::ClaimLeaf : Basis::Computed;
@@ -2365,13 +3152,15 @@ private:
     }
 
     // A (candidate, server) pair for the joiner (P-52; the server's link).
-    void offer(const Hash32& candidate, std::uint64_t peer, const U128& claimed) {
+    // True: the pair was offered (the server's link held).
+    bool offer(const Hash32& candidate, std::uint64_t peer, const U128& claimed, bool root_evidence = false) {
         const auto it = links_.find(peer);
-        if (it == links_.end()) return;
+        if (it == links_.end()) return false;
         U128 work = claimed;
         if (const auto pt = peers_.find(peer); pt != peers_.end() && pt->second.best_tip == candidate && work.lo == 0 && work.hi == 0)
             work = pt->second.best_cum_work;  // the server's claimed work for its HELLO tip
-        joiner_->offer(candidate, *it->second, work);
+        joiner_->offer(candidate, *it->second, work, root_evidence);
+        return true;
     }
 
     // The at header (id and digest) of a carrier this node placed.
@@ -2389,6 +3178,7 @@ private:
         written = false;
         JoinedState* js = joiner_->adopted();
         if (js == nullptr || !js->tree || !js->store) return false;
+        const bool ncu = not_caught_up_;
         joined_ = js;
         prefix_ = &js->prefix_headers;
         tree_ = &*js->tree;
@@ -2413,13 +3203,25 @@ private:
         own_prefix_.clear();
         pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap);
         repend_watch_.clear();  // the re-pended receipts left with the pending set
+        demoted_watch_.clear();
+        carried_void();         // the current list was built on the replaced state
+        amounts_.clear();
         deferred_ = DeferredCarriers(cfg_.waiting_cap ? cfg_.waiting_cap : waiting_cap_default());
-        header_req_.clear();
+        parent_asked_.clear();
+        reask_round_.clear();
+        hf_placed_s_ = 0;
+        for (auto& [p, r] : header_req_) {  // still in flight: retired (their replies DROP; no new request before them)
+            r.retired = true;
+            r.fold.reset();  // a comparison restarts against the adopted chain
+            timers_.done(Req{p, ReqKind::Headers, Hash32{}});
+        }
+        paused_.clear();
         assemblies_.clear();
         abandoned_.clear();
         closed_.clear();
         release_q_.clear();
         rx_failed_.clear();
+        rx_failed_nk_.clear();
         placed_released_.clear();
         drained_.clear();
         resumed_x1_.reset();
@@ -2430,6 +3232,12 @@ private:
         load_failed_ = false;
         poisoned_ = false;
         reask_pending_ = false;
+        // an adoption catches up once the drain is done (E-193); until then the adopted store keeps K_NCU
+        // (finish_adopted)
+        not_caught_up_ = ncu && !drain_done();
+        ncu_due_ = not_caught_up_ ? NcuDue::Adopted : NcuDue::None;
+        first_round_ = first_round_open_ = false;
+        reset_delivery();
         ++generation_;
         if (kv_ == nullptr) return true;
         LaneBatch b;
@@ -2437,8 +3245,10 @@ private:
         const std::optional<LaneBatch> ab = adoption_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, *ar_,
                                                            js->young ? 0 : js->x0 - 1, &js->prefix_headers);
         if (ab) b.ops.insert(b.ops.end(), ab->ops.begin(), ab->ops.end());
+        put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)
         if (!js->young) b.put(store_keys::blo(cfg_.record_chain), encode_blo(js->x1 + 1));
+        if (not_caught_up_) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());  // K_NCU until the drain
         for (const auto& [bin, at] : js->claimed)  // the leaves adopted as claims (K_BCLAIM)
             b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
         if (!cleared || !ab || !commit_lane_batch(*kv_, b)) {
@@ -2532,32 +3342,56 @@ private:
     }
 
     // ---- E3: the carried list ----
-    // Every pending receipt a carrier at x may carry: its origin bin open on the
-    // best chain at x - 1, h(r) <= h(c) + Fresh, not placed on the best chain,
-    // and its tip's branch judged by the S3b-4a walk (the ruling-40 boundary
+    // Every pending receipt a carrier on `tip` may carry: its origin bin open on
+    // the chain at tip, h(r) <= h(c) + Fresh, not placed on that chain, and its
+    // tip's branch judged by the S3b-4a walk from tip (the ruling-40 boundary
     // and the closure leave it out); the first R_MAX in the canonical order.
-    std::vector<ReceiptBodyV3> carried_list(std::uint64_t x, std::uint64_t h_c) {
-        std::vector<ReceiptBodyV3> out;
-        const CarrierNode& best = tree_->best();
-        const LaneView bv = store_->view_at(best.id);
-        if (!bv.ok()) return out;
-        const std::uint64_t H_parent = bv.record(bv.pos());
-        const AdmitEnv e = env();
-        const OwnChain chain(e, best.id);
-        ClosureWalk walk(e, chain);
-        std::vector<std::pair<CarriedKey, const PendingReceipt*>> ok;
-        for (const PendingReceipt* r : pending_.all()) {
-            if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
-            if (bv.placed_open(r->id)) continue;
-            const WalkResult w = walk.walk_tip(r->body.side.tip);
-            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
-            ok.emplace_back(CarriedKey{r->h, r->id}, r);
+    // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
+    // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
+    // relation is a strict total order and the m selected, in order, are the first m of a full sort.
+    // The set: the bodies, their ids and receipts_root = next_receipts_root(tip, ids) (a view at tip that is not ok:
+    // the empty list).
+    std::shared_ptr<CarriedSet> carried_build(const Hash32& tip, std::uint64_t h_c) {
+        std::shared_ptr<CarriedSet> out = std::make_shared<CarriedSet>();
+        out->tip = tip;
+        out->h_c = h_c;
+        ++carried_stats_.builds;
+        const LaneView bv = store_->view_at(tip);
+        if (bv.ok()) {
+            const std::uint64_t H_parent = bv.record(bv.pos());
+            const AdmitEnv e = env();
+            const OwnChain chain(e, tip);
+            ClosureWalk walk(e, chain);
+            struct Keyed {
+                std::uint64_t bin = 0;  // h(r)
+                Hash32 tb{};            // carried_tiebreak(id, tip)
+                const PendingReceipt* r = nullptr;
+            };
+            std::vector<Keyed> ok;
+            for (const PendingReceipt* r : pending_.all()) {
+                if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
+                if (bv.placed_open(r->id)) continue;
+                const WalkResult w = walk.walk_tip(r->body.side.tip, false);
+                carried_stats_.walked_copied += w.walked.size();
+                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+                ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r});
+            }
+            const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
+            std::partial_sort(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(m), ok.end(),
+                              [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; });
+            out->bodies.reserve(m);
+            for (std::size_t i = 0; i < m; ++i) out->bodies.push_back(ok[i].r->body);
         }
-        std::sort(ok.begin(), ok.end(),
-                  [&](const auto& a, const auto& b) { return carried_key_less(a.first, b.first, best.id); });
-        for (std::size_t i = 0; i < ok.size() && out.size() < cfg_.p.r_max; ++i) out.push_back(ok[i].second->body);
-        (void)x;
+        out->ids.reserve(out->bodies.size());
+        for (const ReceiptBodyV3& c : out->bodies) out->ids.push_back(receipt_id(c));
+        out->receipts_root = tree_->next_receipts_root(tip, out->ids);
         return out;
+    }
+
+    // The carried-list tiebreak of one eligible receipt (one per receipt per build).
+    Hash32 key_tiebreak(const Hash32& id, const Hash32& parent_id) {
+        ++carried_stats_.keyed;
+        return carried_tiebreak(id, parent_id);
     }
 
     // ---- E8: one receipt body ----
@@ -2572,6 +3406,7 @@ private:
             const CarrierNode* t = tree_->find(r.side.tip);
             PendingReceipt pr{out.admit.id, r, out.admit.store_placements.empty() ? 0 : out.admit.store_placements[0].bin,
                               t ? t->pos : 0, 0};
+            note_amount(r, pr.h);
             if (!pending_.add(std::move(pr))) {  // evicted at once (P-09): not held, not relayed
                 out.action = NodeAction::None;
                 return out;
@@ -2584,17 +3419,39 @@ private:
             return out;
         }
         out.action = out.admit.verdict == AdmitVerdict::Defer ? NodeAction::Parked : NodeAction::Verdict;
+        if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
+            ReceiptBodyV3 r;
+            if (out.admit.id != Hash32{})
+                out.object = out.admit.id;
+            else if (decode_receipt_body_v3(body.data(), body.size(), ReceiptLimits{cfg_.buffers.receipt}, r) == WireError::None)
+                out.object = receipt_id(r);
+        }
         return out;
+    }
+
+    // An admitted receipt body's R under its (tip, P_r) while its origin bin h is open (logs only).
+    void note_amount(const ReceiptBodyV3& r, std::uint64_t h) {
+        if (rests_on_claims()) return;
+        const std::uint64_t R = r.reward_total;
+        const auto [it, fresh] = amounts_.try_emplace(std::make_pair(r.side.tip, r.blob.prev_id), AmountKey{h, R, false});
+        if (!fresh && !it->second.multi && it->second.first != R) {
+            it->second.multi = true;
+            ++amount_counts_.multi_fee;
+        }
+        amount_counts_.r_min = amount_seen_ ? std::min(amount_counts_.r_min, R) : R;
+        amount_counts_.r_max = amount_seen_ ? std::max(amount_counts_.r_max, R) : R;
+        amount_seen_ = true;
     }
 
     // ---- E7: the placement and what follows it ----
     NodeEventResult settle_carrier(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r,
-                                   bool relayed, bool solicited = false) {
+                                   bool relayed, bool solicited = false, std::uint64_t src = 0,
+                                   std::uint8_t key_fails = 0) {
         ++settle_depth_;
         max_settle_depth_ = std::max(max_settle_depth_, settle_depth_);
         NodeEventResult out;
         try {
-            out = settle_once(peer, frame, r, relayed, solicited);
+            out = settle_once(peer, frame, r, relayed, solicited, src, key_fails);
         } catch (...) {
             --settle_depth_;
             throw;
@@ -2617,13 +3474,17 @@ private:
                 release_q_.pop_front();
                 try {
                     const std::uint64_t fresh = f.solicited ? 0 : carried_not_pending(f.frame);
-                    const NodeEventResult r = complete_carrier(begin_carrier(f.peer, f.frame, true, f.solicited));
+                    const NodeEventResult r =
+                            complete_carrier(begin_carrier(f.peer, f.frame, true, f.solicited, {}, f.src, f.key_fails));
                     drained_.push_back(DrainedResult{f.peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended,
-                                                     r.lost});
+                                                     r.lost, r.admit.strike, f.id, r.object, f.src});
                     if (!f.solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                                          r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
                         placed_released_.push_back(PlacedRelease{f.peer, 1 + fresh});  // its first placement (P-15)
-                } catch (const RandomxFailure&) {
+                } catch (const RandomxFailure& e) {
+                    const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e);
+                    rx_failed_nk_.resize(rx_failed_.size());
+                    rx_failed_nk_.push_back(nk ? std::optional<Hash32>(nk->seed) : std::nullopt);
                     rx_failed_.push_back(std::move(f));
                 }
             }
@@ -2637,12 +3498,12 @@ private:
     }
 
     NodeEventResult settle_once(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r,
-                                bool relayed, bool solicited = false) {
+                                bool relayed, bool solicited = false, std::uint64_t src = 0, std::uint8_t key_fails = 0) {
         NodeEventResult out;
         out.admit = r;
         if (r.verdict == AdmitVerdict::Defer) {
             out.action = NodeAction::Parked;
-            park(peer, frame, r, solicited);
+            park(peer, frame, r, solicited, src, key_fails);
             return out;
         }
         if (r.verdict != AdmitVerdict::AdmitCarrier) {
@@ -2651,6 +3512,11 @@ private:
         }
         for (const ReceiptBodyV3& b : r.carrier->carried) learn_refs(b);
         learn_refs(r.carrier->own);
+        if (r.store_placements.size() == r.carrier->carried.size() + 1) {  // the carried list, then the own body
+            for (std::size_t k = 0; k < r.carrier->carried.size(); ++k)
+                note_amount(r.carrier->carried[k], r.store_placements[k].bin);
+            note_amount(r.carrier->own, r.store_placements.back().bin);
+        }
         // a peer's carrier's omissions at its parent, counted at its first placement (a copy of a placed carrier: none)
         const std::uint64_t omitted = peer != kOwnPeer && tree_->find(r.id) == nullptr ? omissions_of(r) : 0;
         NodeStore ns{*store_, faults_};
@@ -2664,7 +3530,18 @@ private:
                 out.action = NodeAction::NodeInternal;
                 return out;
             case WriteOutcome::Duplicate: out.action = NodeAction::Verdict; return out;
-            case WriteOutcome::SideBranch: out.action = NodeAction::SideBranch; break;
+            case WriteOutcome::SideBranch: {
+                out.action = NodeAction::SideBranch;
+                if (PathbKv* kv = store_kv()) {  // K_PSIDE: the side carrier kept across a restart
+                    LaneBatch b;
+                    if (put_side(b, cfg_.record_chain, *tree_, *store_, *bodies_, r.id) && !commit_lane_batch(*kv, b)) {
+                        poison(r.id);
+                        out.action = NodeAction::NodeInternal;
+                        return out;
+                    }
+                }
+                break;
+            }
             case WriteOutcome::Extended: {
                 out.action = NodeAction::Placed;
                 ++generation_;
@@ -2688,6 +3565,7 @@ private:
                     switches_.last_lost = sr.lost;
                     switches_.repended += sr.repended;
                     switches_.lost += sr.lost;
+                    switches_.repend_skipped += sr.skipped;
                 }
                 out.action = sr.joiner ? NodeAction::JoinerPath
                                        : (sr.internal ? NodeAction::NodeInternal : NodeAction::Switched);
@@ -2697,8 +3575,13 @@ private:
                 break;
             }
         }
+        if (!rests_on_claims())  // the carried bodies of other payees, at the carrier's first placement (logs only)
+            for (const ReceiptBodyV3& b : r.carrier->carried)
+                if (b.side.payee != r.carrier->own.side.payee) ++amount_counts_.foreign_carried;
         headers_->placed(r.id);
         deferred_.purge(r.id);
+        parent_asked_.erase(r.id);
+        if (bodies_asked_.count(r.id) != 0) hf_placed_s_ = clock_s_;
         if ((relayed || peer == kOwnPeer) && !rests_on_claims())
             flood(frame, peer == kOwnPeer ? std::nullopt : std::optional<std::uint64_t>(peer));
         // the carriers that waited on this one (placed by the outermost event, drain_released)
@@ -2706,11 +3589,14 @@ private:
         return out;
     }
 
-    void park(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r, bool solicited = false) {
+    void park(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r, bool solicited = false,
+              std::uint64_t src = 0, std::uint8_t key_fails = 0) {
         if (!r.missing || *r.missing == Missing::CopyDeferred) return;
         ParkedFrame f;
         f.digest = r.digest == Hash32{} ? ::v37::sha256d(frame) : r.digest;
         f.peer = peer;
+        f.src = src;
+        f.key_fails = key_fails;
         f.frame = frame;
         f.solicited = solicited;
         f.cause = *r.missing;
@@ -2729,14 +3615,83 @@ private:
                 f.parent = c.own.side.tip;
             }
         }
-        (void)deferred_.park(*tree_, std::move(f));
-        if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer) {
+        if (placed_copy(f.id, frame)) return;  // a byte-identical copy of a placed carrier: not parked
+        if (*r.missing == Missing::ParentUnknown) {
+            // its parent was placed after this frame's admission: admitted again (drain_released), never dropped
+            if (const CarrierNode* pn = tree_->find(f.parent); pn != nullptr && pn->verified) {
+                release_q_.push_back(std::move(f));
+                return;
+            }
+        }
+        const bool stored = deferred_.park(*tree_, std::move(f));
+        // FC_GETCARRIER(parent) for a frame parked now (a copy held already asks nothing), whose parent is neither held,
+        // nor parked, nor asked within P-53, while headers first is not live
+        if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer && stored && !headers_first_live()
+            && (!io_.ask_room || io_.ask_room(peer) > 0) && parent_ask_due(r.fetch)) {  // the room before the record
             GetCarrier q;
             q.chain_id = cfg_.identity.chain_id;
             q.ids = {r.fetch};
             q.want_bodies = true;
+            ++parent_asks_;
             send(peer, *encode_fc_getcarrier(q, cfg_.p));
         }
+    }
+
+    // reask_parents' target, in turn over the asks of one parent: the connected senders of the chain's frames (the
+    // oldest frame's first; connected: a Path B peer past HELLO), then every other connected Path B peer; a peer
+    // without room is passed over (none with room: no ask now).
+    std::optional<std::uint64_t> reask_target(const Hash32& parent, const std::vector<std::uint64_t>& senders,
+                                              const std::function<std::size_t(std::uint64_t)>& room) {
+        std::vector<std::uint64_t> c;
+        for (const std::uint64_t p : senders)
+            if (peers_.count(p) != 0) c.push_back(p);
+        for (const auto& [p, t] : peers_)
+            if (std::find(c.begin(), c.end(), p) == c.end()) c.push_back(p);
+        if (c.empty()) return std::nullopt;
+        std::uint64_t& round = reask_round_[parent];
+        for (std::size_t i = 0; i < c.size(); ++i) {
+            const std::uint64_t p = c[(round + i) % c.size()];
+            if (room && room(p) == 0) continue;
+            round += i + 1;
+            return p;
+        }
+        return std::nullopt;
+    }
+
+    // A copy of a carrier the tree holds whose body bytes are those of its stored body (a copy with other bytes, such as
+    // another carried list, is parked and judged as any frame).
+    bool placed_copy(const Hash32& id, const std::vector<std::uint8_t>& frame) const {
+        if (frame.size() <= kFrameHeaderBytes || tree_->find(id) == nullptr) return false;
+        const CarrierBodyV3* c = bodies_->get(id);
+        if (c == nullptr) return false;
+        const std::optional<std::vector<std::uint8_t>> held = carrier_frame(*c, cfg_.p.r_max);
+        return held && held->size() == frame.size()
+               && std::equal(frame.begin() + kFrameHeaderBytes, frame.end(), held->begin() + kFrameHeaderBytes);
+    }
+
+    // Headers first is live (no parent ask, first or repeated, goes out): (a) a catch-up round's first request is in
+    // flight (sent, no frame of its reply arrived, not retired); or (b) while the deferred store is not full, a body a
+    // header page asked is in flight within P-53, or one was placed within P-53.
+    bool headers_first_live() const {
+        for (const auto& [p, r] : header_req_)
+            if (r.owner == HeaderOwner::CatchUp && r.first && !r.arrived && !r.retired) return true;
+        if (deferred_.size() >= deferred_.cap()) return false;
+        if (hf_placed_s_ != 0 && clock_s_ < hf_placed_s_ + cfg_.abandon_timeout_s) return true;
+        for (const auto& [id, t] : bodies_asked_)
+            if (clock_s_ < t + cfg_.abandon_timeout_s && tree_->find(id) == nullptr) return true;
+        return false;
+    }
+
+    // The parent ask of a ParentUnknown DEFER is due: `id` is not held, not parked (a frame of it waiting on its own
+    // parent or DEFERred on another cause), and not asked as a parent within P-53; the ask is recorded.
+    bool parent_ask_due(const Hash32& id) {
+        if (tree_->find(id) != nullptr || tree_->is_waiting(id) || deferred_.holds_id(id)) return false;
+        const auto [a, fresh] = parent_asked_.try_emplace(id, clock_s_);
+        if (!fresh) {
+            if (clock_s_ < a->second + cfg_.abandon_timeout_s) return false;
+            a->second = clock_s_;
+        }
+        return true;
     }
 
     // After every change of the store's best tip: variants below H(base_pos -
@@ -2763,18 +3718,63 @@ private:
         pending_.erase_if([&](const PendingReceipt& r) {
             const bool placed = v.placed_open(r.id);
             const bool gone = placed || !open_at(H, r.h, cfg_.p.open_bins);
-            if (gone && repend_watch_.erase(r.id) != 0) ++(placed ? switches_.carried : switches_.sealed_pending);
+            if (const auto wt = gone ? repend_watch_.find(r.id) : repend_watch_.end(); wt != repend_watch_.end()) {
+                ++(placed ? switches_.carried : switches_.sealed_pending);
+                if (placed) count_carry_bins(v, r, wt->second);
+                repend_watch_.erase(wt);
+            }
+            if (const auto dw = gone ? demoted_watch_.find(r.id) : demoted_watch_.end(); dw != demoted_watch_.end()) {
+                if (placed)
+                    ++(placed_live(v, r) ? demoted_.live : demoted_.dead);
+                else
+                    ++demoted_.sealed;
+                demoted_watch_.erase(dw);
+            }
             return gone;
         });
         for (auto it = repend_watch_.begin(); it != repend_watch_.end();) {  // evicted from the pending set meanwhile
-            if (pending_.holds(*it)) {
+            if (pending_.holds(it->first)) {
                 ++it;
                 continue;
             }
             ++switches_.evicted;
             it = repend_watch_.erase(it);
         }
+        for (auto it = demoted_watch_.begin(); it != demoted_watch_.end();) {  // evicted from the pending set meanwhile
+            if (pending_.holds(*it)) {
+                ++it;
+                continue;
+            }
+            ++demoted_.evicted;
+            it = demoted_watch_.erase(it);
+        }
+        for (auto it = amounts_.begin(); it != amounts_.end();)  // the keys whose origin bin sealed at the best tip
+            it = open_at(H, it->second.bin, cfg_.p.open_bins) ? std::next(it) : amounts_.erase(it);
         watch_own_carriers();
+    }
+
+    // A watched re-pended receipt carried on the best chain: H(q) - H_s, q its placing position (the tip's position if
+    // its placement is not found: an upper bound), H_s the record at the new tip at its switch (logs only).
+    void count_carry_bins(const LaneView& v, const PendingReceipt& r, std::uint64_t H_s) {
+        std::uint64_t q = v.pos();
+        for (const Placement* e : v.entries(r.h, v.pos()))
+            if (e->id == r.id) {
+                q = e->q;
+                break;
+            }
+        if (q < store_->first_record_pos()) q = v.pos();  // a record the store holds (the view throws below it)
+        const std::uint64_t Hq = v.record(q);
+        const std::uint64_t bins = Hq > H_s ? Hq - H_s : 0;
+        const std::size_t last = switches_.carry_bins.size() - 1;
+        ++switches_.carry_bins[bins < last ? static_cast<std::size_t>(bins) : last];
+        switches_.carry_bins_max = std::max(switches_.carry_bins_max, bins);
+    }
+
+    // A pending receipt placed on the best chain: its placement's #17 at placement (live); a placement not found: dead.
+    static bool placed_live(const LaneView& v, const PendingReceipt& r) {
+        for (const Placement* e : v.entries(r.h, v.pos()))
+            if (e->id == r.id) return e->live;
+        return false;
     }
 
     // Each watched own carrier: orphaned when the best chain no longer holds it at its position; confirmed (no longer
@@ -2795,7 +3795,7 @@ private:
     }
 
     // The receipts this node holds pending that a carrier with room for more (fewer than R_MAX carried) did not carry
-    // although the honest carried list at its parent holds them (E3, carried_list's predicate at the carrier's parent):
+    // although the honest carried list at its parent holds them (E3, carried_build's predicate at the carrier's parent):
     // the origin bin open there, h(r) <= h(c) + Fresh, not placed on the parent's chain, the tip's branch passing the
     // S3b-4a walk from it (on the chain, or placed within J_0); never a receipt whose tip is the carrier's parent: it
     // competes for the carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also
@@ -2827,7 +3827,8 @@ private:
                 chain.emplace(e, parent);
                 walk.emplace(e, *chain);
             }
-            const WalkResult w = walk->walk_tip(p->body.side.tip);
+            const WalkResult w = walk->walk_tip(p->body.side.tip, false);
+            carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
             known.push_back(p->id);
         }
@@ -2840,6 +3841,7 @@ private:
         bool internal = false;  // a store write failed: poisoned
         std::uint64_t repended = 0;
         std::uint64_t lost = 0;
+        std::uint64_t skipped = 0;  // not re-pended: P_r not held, or evicted at once (logs only)
     };
 
     SwitchResult switch_to_best(std::uint64_t peer) {
@@ -2874,10 +3876,12 @@ private:
             poison(new_tip);
             return out;
         }
+        std::vector<Hash32> added_ids;  // the new branch (K_PSIDE rows leave with the switch)
         {
             std::vector<const CarrierNode*> added;
             for (const CarrierNode* n = tree_->find(new_tip); n != nullptr && n->pos > fork; n = tree_->find(n->parent))
                 added.push_back(n);
+            for (const CarrierNode* a : added) added_ids.push_back(a->id);
             for (auto it = added.rbegin(); it != added.rend(); ++it)
                 if ((*it)->activation && !ar_->append(*(*it)->activation)) {
                     poison(new_tip);  // nothing committed
@@ -2886,8 +3890,9 @@ private:
                 }
         }
         if (PathbKv* kv = store_kv()) {
-            const LaneBatch b = switch_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, fork, old_pos, ar_before,
-                                             *ar_, std::move(lane));
+            LaneBatch b = switch_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, fork, old_pos, ar_before, *ar_,
+                                       std::move(lane));
+            side_moves(b, cfg_.record_chain, *tree_, *store_, *bodies_, undone, added_ids);  // the abandoned branch kept
             if (!commit_lane_batch(*kv, b)) {
                 poison(new_tip);
                 out.internal = true;
@@ -2909,7 +3914,10 @@ private:
                 const Hash32 rid = receipt_id(r);
                 if (nv.placed_open(rid) || pending_.holds(rid)) continue;
                 const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(r.blob.prev_id) : PrInfo{};
-                if (pr.status != PrInfo::Status::Held) continue;
+                if (pr.status != PrInfo::Status::Held) {
+                    ++out.skipped;
+                    continue;
+                }
                 const std::uint64_t h_r = pr.height + 1;
                 if (!open_at(H_new, h_r, cfg_.p.open_bins)) {
                     ++out.lost;  // its origin bin is sealed on the new branch: lost
@@ -2920,7 +3928,9 @@ private:
                 if (pending_.add(PendingReceipt{rid, r, h_r, t ? t->pos : 0, 0})) {
                     ++out.repended;
                     repended_out_.push_back(rid);  // relayed as FB_RECEIPTS v3 (take_repended)
-                    repend_watch_.insert(rid);
+                    repend_watch_[rid] = H_new;
+                } else {
+                    ++out.skipped;
                 }
             }
         }
@@ -2960,13 +3970,206 @@ private:
     BucketServeBudget budget_;
     PathbKv* kv_ = nullptr;
     StoreHead head_;
+    // The template gate's state: not caught up (K_NCU), not launched here.
+    bool gate_applies() const noexcept { return not_caught_up_ && !cfg_.launch; }
+    // The first round ends at its reply or at its request's P-53.
+    void end_first_round() {
+        if (!first_round_open_) return;
+        first_round_open_ = false;
+        first_round_ = false;
+    }
+    // A comparison seeded at the held `seed`: its state after the seed; F at the seed. A seed off the best chain fixes F
+    // at once (read as its newest common ancestor with the best chain); its checked ids are kept while F is not deep.
+    HeaderFold new_fold(const CarrierNode& seed, const Hash32& stop, std::uint16_t max) const {
+        HeaderFold f;
+        f.seed = seed.id;
+        f.seed_pos = seed.pos;
+        f.stop = stop;
+        f.max = max;
+        f.st = tree_->side_fold_at(seed.id);
+        f.last = seed.id;
+        f.work = seed.cum_work;
+        f.f = seed.id;
+        f.f_pos = seed.pos;
+        const std::optional<Hash32> on_best = store_->best_at(seed.pos);
+        if (!on_best || *on_best != seed.id) {
+            f.fixed = true;
+            f.above_from = seed.pos;
+            f.keep_above = !deep_switch(fold_fork_pos(f));  // ids above a deep F are not kept
+        }
+        return f;
+    }
+    // A request of the catch-up that ended without a decision: its comparison (one header checked or more) pauses for
+    // the catch-up's next request to that peer; any other request's comparison goes.
+    void pause_fold(std::uint64_t peer, HeaderRequest& r) {
+        if (r.owner == HeaderOwner::CatchUp && r.fold && r.fold->n > 0 && !r.fold->ended) paused_[peer] = std::move(*r.fold);
+        r.fold.reset();
+    }
+    // F re-derived against the current best chain: from F up, the kept ids while each is held on the best chain at its
+    // position; F off the best chain: its newest common ancestor with the best tip.
+    std::uint64_t fold_fork_pos(const HeaderFold& f) const {
+        Hash32 F = f.f;
+        std::uint64_t pos = f.f_pos;
+        const std::optional<Hash32> on_best = store_->best_at(pos);
+        if (on_best && *on_best == F) {
+            for (std::size_t i = 0; i < f.above.size() && pos == f.above_from + i; ++i) {
+                const std::optional<Hash32> next = store_->best_at(pos + 1);
+                if (!next || *next != f.above[i]) break;
+                F = f.above[i];
+                ++pos;
+            }
+        } else if (const std::optional<Hash32> fp = tree_->fork_point(F, tree_->best().id)) {
+            if (const CarrierNode* n = tree_->find(*fp)) pos = n->pos;
+        }
+        return pos;
+    }
+    // The template gate after the first round (E-194): the header path delivers toward a tip this node does not
+    // hold. A delivery is a frame answering one of the node's own requests that arrived within P-53: a body it asked
+    // by FetchBodies (toward any unheld tip: its headers were verified and won when it was asked), or a page or a
+    // side header whose verified headers win against the best tip and that brought a header the index did not hold
+    // (toward that tip only). The hold belongs to the catch-up, not to one page. P-53 is non-service as E-150 reads
+    // it: time counts from the frame's arrival in link order and leaves out the node's own processing (the node lock
+    // held, the caller's busy total); a re-ask is no delivery.
+    struct Delivery {
+        Arrival at;
+        bool live = false;  // within P-53 of `at`, by the last gate clock
+    };
+    bool delivery_hold() const {
+        if (!gate_applies()) return false;
+        const bool win = win_open();
+        if (hp_page_.live && win) return true;
+        for (const auto& [peer, d] : hp_body_)  // a body delivery: toward its server's HELLO tip, or the verified win
+            if (d.live && (win || peer_tip_unheld(peer))) return true;
+        return false;
+    }
+    bool peer_tip_unheld(std::uint64_t peer) const {
+        const auto it = peers_.find(peer);
+        return it != peers_.end() && !holds_tip(it->second.best_tip);
+    }
+    // The template gate at a store not caught up (F-D2 as amended; E-194 (v), (vi); E-196): it holds in the first
+    // round, while the header path delivers, while R-CU-1's drain clause is unmet (frames in hand), and, once R-CU-1's
+    // first conjunct is met (every HELLO catch-up ended by its done test or its reply's own decision, a completed
+    // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
+    // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and nothing in hand. A join
+    // attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
+    bool gate_holds() const {
+        if (!gate_applies()) return false;
+        if (first_round_open_ || delivery_hold()) return true;
+        if (!drain_done()) return true;             // frames in hand
+        if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
+        if (join_hold()) return true;               // a join attempt open, its server delivered in it
+        return !claim_open();                       // until K_NCU ends, but for a claim-only open catch-up
+    }
+    // E-194 (vii): a join attempt is open (its pair taken and not yet applied) and a frame answering one of its own
+    // requests arrived (the caller's mark); it ends with the attempt.
+    bool join_hold() const {
+        return gate_applies() && open_attempt().has_value() && join_delivered_ && join_delivered_(join_seq_);
+    }
+    // A HELLO catch-up not ended (open, or handed to the joiner) toward a tip the node does not hold: the caller's
+    // catch-ups (unset: a HELLO tail's tip not held).
+    bool claim_open() const { return catchup_claim_ ? catchup_claim_() : hello_unheld(); }
+    // The verified winning headers' tip: not held, still winning against the best tip.
+    bool win_open() const {
+        if (!hp_win_) return false;
+        const CarrierNode& b = tree_->best();
+        return tree_->find(hp_win_->id) == nullptr && fork_choice_prefers(*hp_win_, ChainTip{b.cum_work, b.id});
+    }
+    bool hello_unheld() const {
+        for (const auto& [peer, t] : peers_)
+            if (!holds_tip(t.best_tip)) return true;
+        return false;
+    }
+    void note_delivery(Delivery& d, const Arrival& a) {
+        if (!a.stamped || !gate_applies()) return;
+        if (!d.live || a.ms >= d.at.ms) d.at = a;
+        d.live = true;
+        expire(d);
+    }
+    // A body this node asked by FetchBodies arrived in reply (solicited, not held, not refuted at its cheap rows).
+    void note_body_arrival(const CarrierTicket& t) {
+        if (!t.solicited || !t.arrival.stamped || !gate_applies() || bodies_asked_.empty()) return;
+        if (t.admit.verdict == AdmitVerdict::Strike || t.admit.verdict == AdmitVerdict::Ban
+            || t.admit.verdict == AdmitVerdict::Drop)
+            return;
+        Hash32 id = t.admit.id;
+        if (id == Hash32{}) {
+            CarrierBodyV3 c;
+            if (t.frame.size() <= kFrameHeaderBytes
+                || decode_carrier_body_v3(t.frame.data() + kFrameHeaderBytes, t.frame.size() - kFrameHeaderBytes,
+                                          CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c)
+                           != WireError::None)
+                return;
+            id = receipt_id(c.own);
+        }
+        if (bodies_asked_.count(id) != 0 && tree_->find(id) == nullptr) note_delivery(hp_body_[t.peer], t.arrival);
+    }
+    // P-53 on the server's time: the time since the arrival less the node lock's busy time since then.
+    void expire(Delivery& d) const {
+        if (!d.live) return;
+        const std::uint64_t elapsed = gate_now_ms_ > d.at.ms ? gate_now_ms_ - d.at.ms : 0;
+        const std::uint64_t busy = gate_busy_ms_ > d.at.busy_ms ? gate_busy_ms_ - d.at.busy_ms : 0;
+        if (elapsed > busy && elapsed - busy >= cfg_.abandon_timeout_s * 1000) d.live = false;
+    }
+    void reset_delivery() {
+        hp_page_ = Delivery{};
+        hp_body_.clear();
+        hp_win_.reset();
+    }
+    // An open catch-up request (not retired) to any peer.
+    bool catchup_request_open() const {
+        for (const auto& [p, r] : header_req_)
+            if (r.owner == HeaderOwner::CatchUp && !r.retired) return true;
+        return false;
+    }
+    // The template gate's timers (P-53): an open first round with no catch-up request in flight ends; a delivery's
+    // hold ends at P-53 on the server's time.
+    void catchup_gate_tick(std::uint64_t now_s) {
+        if (first_round_open_ && !catchup_request_open()) {
+            if (first_round_s_ == 0) first_round_s_ = now_s;
+            if (now_s >= first_round_s_ + cfg_.abandon_timeout_s) end_first_round();
+        } else {
+            first_round_s_ = 0;
+        }
+        gate_now_ms_ = std::max(gate_now_ms_, now_s * 1000);
+        expire(hp_page_);
+        for (auto it = hp_body_.begin(); it != hp_body_.end();) {
+            expire(it->second);
+            it = it->second.live ? std::next(it) : hp_body_.erase(it);
+        }
+        if (hp_win_ && !win_open()) hp_win_.reset();
+    }
+
     bool started_empty_ = false;
+    bool not_caught_up_ = false;          // K_NCU
+    bool first_round_ = false;            // the first catch-up round after the start not run yet
+    bool first_round_open_ = false;       // ... and in flight (opened by a HELLO tail whose tip is not held)
+    std::uint64_t first_round_s_ = 0;     // since when it is open with no request in flight
+    enum class NcuDue : std::uint8_t { None, Kept, Adopted };
+    NcuDue ncu_due_ = NcuDue::None;       // a kept attempt or an adoption; K_NCU ends at its drain (E-193)
+    std::function<bool()> inbound_idle_;  // the caller's inbound frames all judged (E-193)
+    std::function<bool()> catchup_claim_;  // the caller's catch-ups: one not ended toward an unheld tip
+    std::function<bool(std::uint64_t)> join_delivered_;  // the caller's join deliveries, by attempt id (E-194 (vii))
+    std::optional<ChainTip> hp_win_;      // headers this node verified that win (their tip and work)
+    std::uint64_t hp_win_peer_ = 0;
+    Delivery hp_page_;                    // the last page or side-header delivery (E-194 (v))
+    std::map<std::uint64_t, Delivery> hp_body_;  // the last delivery of a body asked by FetchBodies, per server
+    std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
+    std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
     bool poisoned_ = false;
     StoreFaults faults_;
     std::uint64_t generation_ = 0;
     std::uint64_t verify_calls_ = 0;
     std::map<std::uint64_t, HelloTail> peers_;
     std::map<std::uint64_t, HeaderRequest> header_req_;
+    std::map<std::uint64_t, HeaderFold> paused_;  // the catch-up's paused comparison, by peer
+    std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)
+    std::map<Hash32, std::uint64_t> parent_asked_;  // parent asks of ParentUnknown DEFERs: their last ask time (s)
+    std::uint64_t parent_asks_ = 0;                 // parent asks sent
+    std::uint64_t parent_reasks_ = 0;               // ... of them by reask_parents
+    std::map<Hash32, std::uint64_t> reask_round_;   // reask_parents: asks of a missing parent sent past its sender
+    std::uint64_t clock_s_ = 0;                     // the latest time given to tick or on_headers (s)
+    std::set<std::uint64_t> hf_round_;              // links whose next catch-up request opens a round (first HELLO)
+    std::uint64_t hf_placed_s_ = 0;                 // the last placement of a body a header page asked (s)
     std::map<std::pair<std::uint64_t, Hash32>, BucketsAssembly> assemblies_;
     std::set<std::pair<std::uint64_t, Hash32>> abandoned_;
     std::set<std::pair<std::uint64_t, Hash32>> closed_;
@@ -2974,15 +4177,32 @@ private:
     std::set<std::uint64_t> hold_conns_;
     std::deque<ParkedFrame> release_q_;
     std::vector<ParkedFrame> rx_failed_;  // released carriers whose admission failed with a RandomX failure
+    std::vector<std::optional<Hash32>> rx_failed_nk_;  // ... the seed not keyed of each (when that was the failure)
+    std::optional<Hash32> test_fail_next_complete_;    // test_fail_next_complete (KATs only; one-shot)
     std::vector<PlacedRelease> placed_released_;  // unsolicited released carriers placed by a drain (P-15)
     std::vector<DrainedResult> drained_;          // the outcomes of the drained and walk-bound carriers (take_drained)
     std::vector<Hash32> repended_out_;  // re-pended by a switch, not yet taken for the relay (take_repended)
-    std::set<Hash32> repend_watch_;     // re-pended by a switch and still pending (at most the pending cap)
+    std::map<Hash32, std::uint64_t> repend_watch_;  // re-pended by a switch and still pending (at most the pending cap)
+                                                    // -> the record at the new tip at that switch
+    std::set<Hash32> demoted_watch_;  // own receipts of a job whose list was not current, still pending
+    DemotedCounts demoted_;
+    std::shared_ptr<const CarriedSet> carried_cur_;  // the current carried list (none: void)
+    std::uint64_t carried_seq_ = 0;                  // the seq of the current list; moved on by each change and void
+    std::uint64_t carried_h_ = 0;                    // h_c of the last tick
+    struct AmountKey {
+        std::uint64_t bin = 0;  // the origin bin
+        std::uint64_t first = 0;
+        bool multi = false;     // a second distinct R seen
+    };
+    std::map<std::pair<Hash32, Hash32>, AmountKey> amounts_;  // (tip, P_r) -> its admitted R (logs only)
+    AmountCounts amount_counts_;
+    bool amount_seen_ = false;
     std::map<Hash32, std::uint64_t> own_watch_;  // own carriers on the best chain at or above the journal base -> pos
     std::uint64_t own_carriers_ = 0;
     std::uint64_t own_orphaned_ = 0;
     WindowFlagCounts win_flags_;
     mutable std::uint64_t open_state_calls_ = 0;
+    CarriedStats carried_stats_;
     StatusSample sample_;                    // the status line's open state and liveness (status_sample)
     std::optional<std::uint64_t> sample_s_;  // when they were computed
     std::map<std::uint64_t, U128> jbelow_;      // a joined node: the bound work its prunes moved below the floor
@@ -3003,6 +4223,7 @@ private:
     bool load_failed_ = false;
     bool reask_pending_ = false;
     bool attempting_ = false;
+    std::uint64_t join_seq_ = 0;  // the id of the join attempt taken last (attempt_join, under the node lock)
     std::set<std::uint64_t> mismatched_;  // claimed bins a claim-leaf mismatch entered (E-72)
     JoinBuckets reask_jb_{cfg_.identity.height + 1, cfg_.p.open_bins, cfg_.bucket_policy.frame_bytes,
                           cfg_.identity.chain_id};

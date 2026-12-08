@@ -20,8 +20,12 @@
 #include <core/web_server.hpp>
 #include <impl/dash/config_pool.hpp>   // dash::SharechainConfig SHARE_PERIOD / TARGET_LOOKBEHIND
 #include <impl/ltc/config_pool.hpp>    // ltc::PoolConfig  SHARE_PERIOD / TARGET_LOOKBEHIND
+#include <c2pool/ltc/doge_topology_sync_state.hpp>
+#include <c2pool/ltc/mweb_topology_state.hpp>
 
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <fstream>   // folded merged-gating KAT (#912)
 #include <sstream>
 #include <vector>
@@ -64,6 +68,39 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
         << "poolshares must come from the live sharechain stats hook";
     EXPECT_GT(r["difficulty"].get<double>(), 0.0)
         << "difficulty must come from the live sharechain stats hook";
+}
+
+// #891 coin-side: the DASH path never fills m_cached_template, so getinfo
+// reported blocks=0 on a node synced to the mainnet tip (contabo :8082 /
+// :8087, 2026-10-30) while networkhashps was already live. blocks must fall
+// back to the coin-work summary height.
+TEST(WebHonestyRegression, GetInfoBlocksFallsBackToCoinWorkHeight) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = true;
+        cw.height = 2563570;
+        cw.network_difficulty = 97544222.37;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 2563570u)
+        << "blocks must come from the coin-work summary when no template is cached";
+}
+
+// An invalid (not yet sourced) coin-work summary must not leak its height.
+TEST(WebHonestyRegression, GetInfoBlocksIgnoresInvalidCoinWork) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = false;
+        cw.height = 12345;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 0u);
 }
 
 // Belt-and-braces: a nodeless interface with NO hooks still returns a
@@ -226,6 +263,100 @@ TEST(WebHonestyRegression, MinerStatsUnknownAddressIsHonestlyInactive) {
     EXPECT_EQ(r["orphan_shares"].get<uint64_t>(), 0u);
     EXPECT_EQ(r["doa_shares"].get<uint64_t>(), 0u);
     EXPECT_EQ(r["rejected_shares"].get<uint64_t>(), 0u);
+}
+
+// --- rest_miner_stats: windowed DOA, unknown-job submits kept apart ---------
+// Production 2026-10-26: after a hard reboot rigs flushed ~2600 results for job
+// ids the previous process had issued. Every one was counted stale, and the
+// miner page's cumulative doa_rate read "Error 10.90%, 2600 dead" long after
+// the burst while the sharechain had 0 dead. The window fields cover the last
+// 10 minutes and leave unknown-job submits out of the rate; the cumulative
+// fields keep their meaning.
+TEST(WebHonestyRegression, MinerStatsWindowedDoaLeavesOutUnknownJobs) {
+    using W = core::stratum::SubmitOutcomeWindow;
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+
+    core::stratum::WorkerInfo w;
+    w.username = "addr1.rig";
+    w.accepted = 21251;
+    w.stale = 2600 + 3;   // 2600 restart leftovers + 3 genuinely expired jobs
+    w.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 2600; ++i) w.submit_window->record(W::Outcome::UnknownJob);
+    for (int i = 0; i < 3; ++i)    w.submit_window->record(W::Outcome::Stale);
+    for (int i = 0; i < 197; ++i)  w.submit_window->record(W::Outcome::Accepted);
+    mi.register_stratum_worker("sess-1", w);
+
+    core::stratum::WorkerInfo w2;  // second rig on the same address
+    w2.username = "addr1.rig2";
+    w2.accepted = 100;
+    w2.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 100; ++i) w2.submit_window->record(W::Outcome::Accepted);
+    mi.register_stratum_worker("sess-2", w2);
+
+    json r = mi.rest_miner_stats("addr1");
+
+    // Cumulative fields: unchanged meaning (every submit whose job was not active).
+    EXPECT_EQ(r["dead_shares"].get<uint64_t>(), 2603u);
+    EXPECT_EQ(r["orphan_shares"].get<uint64_t>(), 2603u);
+    EXPECT_EQ(r["total_shares"].get<uint64_t>(), 21351u + 2603u);
+    EXPECT_EQ(r["unstale_shares"].get<uint64_t>(), 21351u);
+    EXPECT_EQ(r["doa_shares"].get<uint64_t>(), 0u);
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 2603.0 / (21351.0 + 2603.0));
+
+    // Window fields, summed over the address's sessions.
+    ASSERT_TRUE(r.contains("doa_rate_window")) << r.dump();
+    EXPECT_EQ(r["window_seconds"].get<int64_t>(), 600);
+    EXPECT_EQ(r["window_accepted_shares"].get<uint64_t>(), 297u);
+    EXPECT_EQ(r["window_dead_shares"].get<uint64_t>(), 3u);
+    EXPECT_EQ(r["window_unknown_job_shares"].get<uint64_t>(), 2600u);
+    EXPECT_EQ(r["unknown_job_shares"].get<uint64_t>(), 2600u);
+    EXPECT_DOUBLE_EQ(r["doa_rate_window"].get<double>(), 3.0 / 300.0)
+        << "unknown-job submits must not count as DOA";
+}
+
+// Outcomes older than the window roll off; the cumulative fields and the
+// since-connect unknown-job count do not.
+TEST(WebHonestyRegression, MinerStatsWindowRollsOffCumulativeStays) {
+    using W = core::stratum::SubmitOutcomeWindow;
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+
+    const auto old = std::chrono::steady_clock::now() - std::chrono::minutes(11);
+    core::stratum::WorkerInfo w;
+    w.username = "addr1";
+    w.accepted = 45;
+    w.stale = 55;
+    w.submit_window = std::make_shared<W>();
+    for (int i = 0; i < 50; ++i) w.submit_window->record(W::Outcome::UnknownJob, old);
+    for (int i = 0; i < 5; ++i)  w.submit_window->record(W::Outcome::Stale, old);
+    for (int i = 0; i < 45; ++i) w.submit_window->record(W::Outcome::Accepted, old);
+    mi.register_stratum_worker("sess-1", w);
+
+    json r = mi.rest_miner_stats("addr1");
+    ASSERT_TRUE(r.contains("doa_rate_window")) << r.dump();
+    EXPECT_EQ(r["window_accepted_shares"].get<uint64_t>(), 0u);
+    EXPECT_EQ(r["window_dead_shares"].get<uint64_t>(), 0u);
+    EXPECT_EQ(r["window_unknown_job_shares"].get<uint64_t>(), 0u);
+    EXPECT_DOUBLE_EQ(r["doa_rate_window"].get<double>(), 0.0);
+    EXPECT_EQ(r["unknown_job_shares"].get<uint64_t>(), 50u);
+    EXPECT_EQ(r["dead_shares"].get<uint64_t>(), 55u);
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 55.0 / 100.0);
+}
+
+// A registry entry without a window (not from a core stratum session) gets no
+// window fields rather than a made-up 0% -- the page then uses doa_rate.
+TEST(WebHonestyRegression, MinerStatsWithoutWindowOmitsWindowFields) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    core::stratum::WorkerInfo w;
+    w.username = "addr1";
+    w.accepted = 90;
+    w.stale = 10;
+    mi.register_stratum_worker("sess-1", w);
+
+    json r = mi.rest_miner_stats("addr1");
+    EXPECT_DOUBLE_EQ(r["doa_rate"].get<double>(), 0.1);
+    EXPECT_FALSE(r.contains("doa_rate_window"));
+    EXPECT_FALSE(r.contains("window_seconds"));
+    EXPECT_FALSE(r.contains("unknown_job_shares"));
 }
 
 // --- rest_stratum_security: signal not-instrumented, never a fake all-clear ---
@@ -1070,6 +1201,58 @@ TEST(WebGaugeParity, BestShareRecordIsRealNotSharechainAverage) {
     }
 }
 
+// /best_share shape: every leg keeps its fields and adds the network
+// difficulty in effect when its hash was found (network_difficulty_at_share,
+// 0 = unknown) and the basis of pct_of_block ("at_share" / "current");
+// network_difficulty stays the live value. Additive only: an older dashboard
+// reads the same keys as before.
+TEST(WebGaugeParity, BestShareLegsCarryTheDifficultyAtTheShare) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    mi.update_network_difficulty(2000.0, "test");
+    mi.record_share_difficulty(500.0, "minerA", "aa");
+    mi.record_best_pseudoshare(400.0, "minerA", "", "", "", "", "", "", 0, "", "", {});
+    mi.update_network_difficulty(1000.0, "test");
+
+    const json b = mi.rest_best_share();
+    ASSERT_TRUE(b.contains("network_difficulty"));
+    EXPECT_DOUBLE_EQ(b["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(b.contains(scope)) << scope;
+        const auto& e = b[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << scope << "." << key;
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 2000.0) << scope;
+        EXPECT_DOUBLE_EQ(e["pct_of_block"].get<double>(), 25.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "at_share") << scope;
+    }
+    ASSERT_TRUE(b.contains("merged"));
+    for (const char* scope : {"all_time", "round"}) {
+        const auto& e = b["merged"][scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "merged." << scope << "." << key;
+        // No aux chain: nothing to measure against, and it says so.
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 0.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "current") << scope;
+    }
+    EXPECT_TRUE(b["merged"].contains("network_difficulty"));
+
+    // /local_stats best_share serves the same legs with the same math.
+    const json ls = mi.rest_local_stats()["best_share"];
+    EXPECT_DOUBLE_EQ(ls["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(ls.contains(scope)) << "local_stats." << scope;
+        const auto& e = ls[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "local_stats." << scope << "." << key;
+        EXPECT_EQ(e["network_difficulty_at_share"], b[scope]["network_difficulty_at_share"]) << scope;
+        EXPECT_EQ(e["pct_of_block"], b[scope]["pct_of_block"]) << scope;
+        EXPECT_EQ(e["pct_basis"], b[scope]["pct_basis"]) << scope;
+    }
+}
+
 // (c) aps IS the non-stale rate; the gross rate is that grossed UP.
 TEST(WebGaugeParity, StaleRelationshipMatchesP2poolNotItsInverse) {
     MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
@@ -1656,6 +1839,33 @@ TEST(DashboardBestShare, RecordGatesOnHasBestNotAverage) {
            "it a syncing node renders the sharechain average as a 'Best Share'.";
 }
 
+// renderBestShare shows "best / difficulty" with the network difficulty in
+// effect when the share was found, for the parent and the merged row, and
+// marks a pct measured against the live difficulty (pct_basis "current" or
+// absent).
+TEST(DashboardBestShare, ShowsTheDifficultyAtTheShareAndMarksTheLiveBasis) {
+    const auto html = read_dashboard();
+    auto start = html.find("function renderBestShare(bs)");
+    ASSERT_NE(start, std::string::npos) << "renderBestShare not found";
+    auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+
+    EXPECT_NE(fn.find("network_difficulty_at_share"), std::string::npos)
+        << "the card must show the difficulty the share was measured against";
+    EXPECT_NE(fn.find("pct_basis === 'at_share'"), std::string::npos)
+        << "the card must tell an at-share pct from a live-difficulty one";
+    EXPECT_NE(fn.find("vs current difficulty"), std::string::npos)
+        << "a pct against the live difficulty must be marked";
+    EXPECT_NE(fn.find("shareNetDiff(bs.round, bs.network_difficulty)"), std::string::npos)
+        << "the parent row's divisor must be the round leg's at-share difficulty";
+    EXPECT_NE(fn.find("shareNetDiff(mr, bs.merged.network_difficulty)"), std::string::npos)
+        << "the merged row's divisor must be the merged round leg's at-share difficulty";
+    // The divisor is no longer the bare live value.
+    EXPECT_EQ(fn.find("format_difficulty(bs.network_difficulty))"), std::string::npos);
+    EXPECT_EQ(fn.find("format_difficulty(bs.merged.network_difficulty))"), std::string::npos);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // #948 — block_value_miner (NET of pool fee) vs block_value_payments (GROSS):
 // the two sibling fields used different conventions with nothing in the name
@@ -1845,6 +2055,24 @@ TEST(WebStaticMergedGating, MinerPageMergedBlocksSectionIsTopologyGated) {
            "merged blocks section on the miner page.";
 }
 
+// miner.html: the headline Error / Efficiency / DOA read the windowed rate
+// (doa_rate_window), falling back to the cumulative doa_rate only for a node
+// without it, and unknown-job submits (restart leftovers) are shown apart
+// instead of as dead shares. Production 2026-10-26: the cumulative rate showed
+// "Error 10.90%" for a burst that had ended.
+TEST(WebStaticMinerPage, HeadlineDoaUsesWindowedRateAndShowsUnknownJobsApart) {
+    const auto html = read_web_static("miner.html");
+    EXPECT_NE(html.find("stats.doa_rate_window"), std::string::npos)
+        << "the miner page does not read the windowed DOA rate";
+    EXPECT_EQ(html.find("stats.doa_rate * 100"), std::string::npos)
+        << "a headline still renders the cumulative doa_rate directly";
+    EXPECT_NE(html.find("stats.unknown_job_shares"), std::string::npos)
+        << "unknown-job submits are not taken out of the dead count";
+    EXPECT_NE(html.find("id=\"unknown_job_shares\""), std::string::npos)
+        << "no separate unknown-job count on the miner page";
+    EXPECT_NE(html.find("unknown job (previous session)"), std::string::npos);
+}
+
 // loading.html: the startup page must not hardcode LTC/DOGE SPV rows. The
 // parent row's label is currency_info-driven and both rows appear only when
 // the node reports SPV progress; the child row additionally requires a merged
@@ -1932,4 +2160,166 @@ TEST(WebHonestyRegression, V36CrossingSummaryLatchesWhenNodeProducesV36) {
     json r = mi.rest_global_stats();
     EXPECT_TRUE(r["v36_active"].get<bool>())
         << "/global_stats v36_active must follow the live latch to V36";
+}
+
+// ===========================================================================
+// Stratum session states on the Active-Miners table. All nodes are peers: a
+// rig may hold a failover connection to this node while it hashes on another.
+// Such a STANDBY connection must not read as a fault (no warning line, no
+// hashrate estimated from its authorize-time difficulty); only a STALLED
+// session (shared here, then stopped) is named as a warning.
+// ===========================================================================
+TEST(DashboardSessionStates, StandbyIsMutedAndOnlyStalledWarns) {
+    const auto html = read_dashboard();
+    // The table renders the per-worker state the API reports.
+    EXPECT_NE(html.find("var state = workerData.state || null;"), std::string::npos)
+        << "the miners table ignores /stratum_stats workers[].state";
+    // A standby connection never gets a hashrate estimated from difficulty.
+    EXPECT_NE(html.find("var noLiveRate = workerData.state === 'stalled' || workerData.state === 'standby';"),
+              std::string::npos);
+    EXPECT_NE(html.find("var estimatedHashrate = noLiveRate ? 0 : estimateHashrate(difficulty);"),
+              std::string::npos)
+        << "a connection that never submitted (or stopped) shows an invented hashrate";
+    // Header chips from /local_stats stratum_sessions.{hashing,standby,stalled}.
+    EXPECT_NE(html.find("id=\"miners_state_chips\""), std::string::npos);
+    EXPECT_NE(html.find("_ss.standby"), std::string::npos);
+    EXPECT_NE(html.find("_ss.stalled"), std::string::npos);
+    // The warning line names stalled workers only, never standby ones.
+    EXPECT_NE(html.find("return sw.state === 'stalled';"), std::string::npos)
+        << "the warning line still lists standby (failover) sessions as silent";
+    // Standby rows are collapsed behind one muted summary row.
+    EXPECT_NE(html.find("standby-summary"), std::string::npos);
+    EXPECT_NE(html.find("tr.row-standby td"), std::string::npos);
+    EXPECT_NE(html.find("tr.row-stalled"), std::string::npos);
+    // The column shows the last accepted share, not the stats poll time.
+    EXPECT_NE(html.find(">Last Share</th>"), std::string::npos);
+    EXPECT_EQ(html.find(">Last Seen</th>"), std::string::npos)
+        << "'Last Seen' was the stats poll time, which is always 'now' for a "
+           "connected session; it hid a stalled rig";
+}
+
+// ===========================================================================
+// Failback: a rig that failed over to this node and back keeps its session
+// here, receives work and submits nothing. The API reads it standby with
+// hashing_elsewhere (its payout address keeps getting shares minted by another
+// node). The table and the chips must show it muted as standby ("hashing
+// elsewhere"), never amber stalled, and never in the stalled warning line.
+// ===========================================================================
+TEST(DashboardSessionStates, FailbackReadsStandbyHashingElsewhere) {
+    const auto html = read_dashboard();
+    // Per worker: the API's mark is carried into the row.
+    EXPECT_NE(html.find("elsewhere: workerData.hashing_elsewhere === true,"), std::string::npos)
+        << "the miners table ignores /stratum_stats workers[].hashing_elsewhere";
+    EXPECT_NE(html.find("var standbyTitle = worker.elsewhere ? ELSEWHERE_TITLE : STANDBY_TITLE;"),
+              std::string::npos);
+    EXPECT_NE(html.find("var ELSEWHERE_TITLE = 'Hashing on another node:"), std::string::npos);
+    // The standby summary row names them.
+    EXPECT_NE(html.find("(nElsewhere === standbyWorkers.length ? 'hashing on another node '"),
+              std::string::npos);
+    // Chips from /local_stats stratum_sessions.standby_elsewhere.
+    EXPECT_NE(html.find("_ss.standby_elsewhere"), std::string::npos);
+    EXPECT_NE(html.find("' (hashing elsewhere)'"), std::string::npos)
+        << "the standby chip does not say the rigs hash on another node";
+    // The stalled warning still lists stalled only (failback rows are standby).
+    EXPECT_NE(html.find("return sw.state === 'stalled';"), std::string::npos);
+}
+
+// D-DOGE tip row: the DOGE row of /api/node_topology carries the embedded DOGE
+// header-chain tip, and a chain with no tip yet writes no height.
+TEST(DogeTopologySyncState, ReportsHeaderTipAndSynced) {
+    const auto r = c2pool::topology::doge_topology_sync_state(
+        /*blocks_connected=*/120, /*gate_depth=*/100, /*header_tip=*/5432100u);
+    EXPECT_TRUE(r.at("synced").get<bool>());
+    EXPECT_EQ(r.at("height").get<int>(), 5432100);
+}
+
+TEST(DogeTopologySyncState, NoTipWritesNoHeight) {
+    const auto r = c2pool::topology::doge_topology_sync_state(0, 100, 0u);
+    EXPECT_FALSE(r.at("synced").get<bool>());
+    EXPECT_FALSE(r.contains("height"));
+}
+
+// The DOGE hook is a lambda inside main(), so pin that it feeds the header tip.
+TEST(DogeTopologySyncState, MainLtcDogeHookFeedsHeaderTip) {
+    std::ifstream f(std::string(WEB_STATIC_DIR) + "/../src/c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto hook = src.find("if (msym == \"DOGE\") {");
+    ASSERT_NE(hook, std::string::npos);
+    const auto end = src.find("merged_broadcasters[cfg.chain_id]", hook);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(hook, end - hook);
+    EXPECT_NE(body.find("doge_topology_sync_state("), std::string::npos);
+    EXPECT_NE(body.find("doge_chain ? doge_chain->height() : 0u"), std::string::npos)
+        << "/api/node_topology DOGE row no longer reports the header tip";
+}
+
+// D-LTC MWEB flag, backend: the LTC row carries the template's MWEB state, and
+// a node with no template yet says nothing instead of claiming MWEB is off.
+TEST(LtcMwebTopologyState, ColdStartWritesNoFlag) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    json coins = json::array({json{{"coin", "LTC"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, mi.get_work_snapshot());
+    EXPECT_FALSE(coins[0].contains("mweb_active"));
+    EXPECT_FALSE(coins[0].contains("mweb_degraded"));
+}
+
+TEST(LtcMwebTopologyState, ReportsStateOnLtcRowOnly) {
+    MiningInterface::WorkSnapshot work;
+    work.subsidy = 625000000;
+    work.mweb_active = true;
+    work.degraded = true;
+    json coins = json::array({json{{"coin", "LTC"}}, json{{"coin", "DOGE"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_TRUE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_TRUE(coins[0].at("mweb_degraded").get<bool>());
+    EXPECT_FALSE(coins[1].contains("mweb_active"));
+    EXPECT_FALSE(coins[1].contains("mweb_degraded"));
+
+    work.mweb_active = false;
+    work.degraded = false;
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_FALSE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_FALSE(coins[0].at("mweb_degraded").get<bool>());
+}
+
+// The LTC topology hook is a lambda inside main(), so pin that it calls the
+// helper with the live snapshot.
+TEST(LtcMwebTopologyState, MainLtcTopologyHookFeedsTheFlag) {
+    std::ifstream f(std::string(WEB_STATIC_DIR) + "/../src/c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto hook = src.find("set_node_topology_fn(");
+    ASSERT_NE(hook, std::string::npos);
+    const auto end = src.find("set_sharechain_window_fn(", hook);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(hook, end - hook);
+    EXPECT_NE(body.find("add_mweb_topology_state(coins, work_mi->get_work_snapshot())"),
+              std::string::npos)
+        << "/api/node_topology no longer reports LTC MWEB state";
+}
+
+// D-LTC MWEB flag, frontend: the node card shows the state, gated on the field
+// being present so other coins and a cold start stay silent.
+TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+    const auto start = html.find("function renderNodeTopology(t)");
+    ASSERT_NE(start, std::string::npos);
+    const auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+    EXPECT_NE(fn.find("typeof c.mweb_active === 'boolean'"), std::string::npos)
+        << "the MWEB chip must be gated on the backend reporting it";
+    for (const char* label : {"MWEB active", "MWEB inactive", "MWEB degraded"})
+        EXPECT_NE(fn.find(label), std::string::npos) << "missing label: " << label;
+    EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
+        << "the MWEB chip is computed but never rendered";
 }

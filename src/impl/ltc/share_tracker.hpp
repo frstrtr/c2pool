@@ -24,12 +24,15 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <impl/nmc/coin/aux_id.hpp>          // nmc::coin::NMC_AUXPOW_CHAIN_ID (v37 bucket-2)
 #include "share_check.hpp"
 #include "config_pool.hpp"
+#include "head_retention.hpp"   // head GC: head_dead(), kHeadGcDepth, kHeadGcAge
 
 #include <core/target_utils.hpp>
 #include <core/coin_params.hpp>
 #include <core/uint256.hpp>
 #include <core/netaddress.hpp>
+#include <sharechain/merged_payout_hash_memo.hpp>
 #include <sharechain/weights_skiplist.hpp>
+#include <c2pool/merged/payout_source.hpp>  // PayoutOrigins (merged_payout_origins)
 #include <btclibs/base58.h>
 #include <btclibs/bech32.h>
 
@@ -40,6 +43,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -69,37 +73,119 @@ struct TailScore
     }
 };
 
+// p2pool think() Phase 4 (p2pool-merged-v36 data.py:2933-2947) sorts the
+// heads ascending as tuples ((score...), h) and takes the last (data.py:2956).
+// h is the share hash as an integer, so on a full tie of the score the
+// numerically larger hash wins. `hash` is that trailing element: uint256
+// operator< is CompareTo (arithmetic, most significant word first), the same
+// order as p2pool's ints. It decides only when the three p2pool keys tie.
 struct HeadScore
 {
-    // p2pool: (work - min(punish,1)*ata(target), -reason, -time_seen)
+    // p2pool: ((work - min(punish,1)*ata(target), -punish, -time_seen), h)
     // Sorted ascending, .back() = best. Standard < comparison.
-    uint288 adjusted_work;  // work - punishment_deduction
-    int32_t neg_reason{};   // -reason (higher = less punished = better)
+    uint288 adjusted_work;  // work - min(punish,1)*ata(target)
+    int32_t neg_reason{};   // -punish (a block solution is -(-1) = +1: better)
     int64_t neg_time_seen{}; // -time_seen (higher = seen earlier = better)
+    uint256 hash;           // p2pool's trailing h: larger wins a full tie
 
     friend bool operator<(const HeadScore& a, const HeadScore& b)
     {
         if (a.adjusted_work < b.adjusted_work) return true;
         if (b.adjusted_work < a.adjusted_work) return false;
-        return std::tie(a.neg_reason, a.neg_time_seen) < std::tie(b.neg_reason, b.neg_time_seen);
+        if (std::tie(a.neg_reason, a.neg_time_seen) != std::tie(b.neg_reason, b.neg_time_seen))
+            return std::tie(a.neg_reason, a.neg_time_seen) < std::tie(b.neg_reason, b.neg_time_seen);
+        return a.hash < b.hash;
     }
 };
 
 struct TraditionalScore
 {
-    // p2pool: (work, -time_seen, -reason)
+    // p2pool: ((work, -time_seen, -punish), h)
     // No is_local. Sorted ascending, .back() = best.
     uint288 work;
     int64_t neg_time_seen{};
     int32_t neg_reason{};
+    uint256 hash;           // p2pool's trailing h
 
     friend bool operator<(const TraditionalScore& a, const TraditionalScore& b)
     {
         if (a.work < b.work) return true;
         if (b.work < a.work) return false;
-        return std::tie(a.neg_time_seen, a.neg_reason) < std::tie(b.neg_time_seen, b.neg_reason);
+        if (std::tie(a.neg_time_seen, a.neg_reason) != std::tie(b.neg_time_seen, b.neg_reason))
+            return std::tie(a.neg_time_seen, a.neg_reason) < std::tie(b.neg_time_seen, b.neg_reason);
+        return a.hash < b.hash;
     }
 };
+
+/// p2pool Share.should_punish_reason as head scoring sees it
+/// (p2pool-merged-v36 data.py:1690-1696). A block solution (the share's PoW
+/// hash at or below its header's block target: is_block_solution) is -1,
+/// checked FIRST, before naughty. A naughty share is 1 and a descendant of
+/// one its naughty depth (> 1). Anything else is 0. Phase 5 walks back only
+/// while the punish is > 0, so a block-solution head is never walked back.
+///
+/// LTC: p2pool tests self.pow_hash <= self.header['bits'].target, and
+/// self.header is the share's PARENT (LTC) block header (data.py:1432
+/// header = dict(min_header, merkle_root=...), pow_hash data.py:1440). A
+/// merged-only (DOGE) solution, meeting the aux target but not the LTC one,
+/// is therefore 0 here, as in p2pool. ShareIndex::is_block_solution is
+/// exactly the LTC test (pow_hash <= bits_to_target(m_min_header.m_bits));
+/// merged finds go to m_on_merged_block_check and never set it. p2pool's
+/// VERSION < 34 tx-size punish after these lines is not ported (pre-V34
+/// shares are not part of the current LTC share chain).
+inline int32_t head_punish_reason(bool is_block_solution, int32_t naughty)
+{
+    if (is_block_solution) return -1;
+    if (naughty > 0) return naughty;
+    return 0;
+}
+
+/// The block-solution credit (head_punish_reason's -1) is granted only for a
+/// share whose header bits ARE the network target for its parent block:
+/// expected_bits is that target as our coin header chain computes it
+/// (HeaderChain::expected_bits_after), nullopt when the parent is unknown,
+/// off our best chain, more than BLOCK_CREDIT_MAX_PARENT_DEPTH below our tip,
+/// or the retarget window is incomplete. p2pool takes the
+/// share's own header bits on trust (data.py:1691), so a share claiming an
+/// easy block target would win every same-parent race and tie a one-share-
+/// longer branch; here it gets no credit and scores as a plain share.
+inline bool block_solution_credit(bool is_block_solution, uint32_t header_bits,
+                                  std::optional<uint32_t> expected_bits)
+{
+    return is_block_solution && expected_bits.has_value() && *expected_bits == header_bits;
+}
+
+/// How far below our LTC header-chain tip a block-solution share's parent
+/// may be and still be credited (0: the parent is the tip). Share
+/// verification never checks a share's header previous_block, and an old
+/// best-chain parent answers its own historic bits, possibly far easier
+/// than today's (genesis-era bits with a header chain from genesis): an
+/// unbounded oracle would credit any share naming an old parent. A real
+/// solution's parent is the tip when it is mined, one below once its block
+/// connects; 6 blocks (~15 min) also covers a late share or a lagging
+/// header chain. The coin-side oracle (main_ltc) applies it.
+inline constexpr uint32_t BLOCK_CREDIT_MAX_PARENT_DEPTH = 6;
+
+/// p2pool Phase 4 head key. work is the verified work up to the head's 5th
+/// parent; attempts is ata(target) of the head itself (its index `work`).
+/// work - min(punish,1)*attempts: a punished head (punish > 0) is one share
+/// behind, a block solution (punish -1) one share ahead.
+inline HeadScore make_head_score(const uint288& work, const uint288& attempts,
+                                 int32_t punish, int64_t time_seen, const uint256& hash)
+{
+    uint288 adjusted = work;
+    if (punish > 0) adjusted = adjusted - attempts;
+    else if (punish < 0) adjusted = adjusted + attempts;
+    return {adjusted, -punish, -time_seen, hash};
+}
+
+/// p2pool Phase 4 traditional key: ((work, -time_seen, -punish), h).
+/// punish_aggressively = traditional_sort[-1][0][2] (data.py:2947).
+inline TraditionalScore make_traditional_score(const uint288& work, int32_t punish,
+                                               int64_t time_seen, const uint256& hash)
+{
+    return {work, -time_seen, -punish, hash};
+}
 
 template <typename ScoreT>
 struct DecoratedData
@@ -165,6 +251,14 @@ struct TrackerThinkResult
     // Top-5 scored heads from Phase 4 — used by clean_tracker() to protect
     // the best chains from head pruning (p2pool node.py:363).
     std::vector<uint256> top5_heads;
+    // Head GC (c2pool, local only): the Phase-4 heads that are dead
+    // (head_dead), with the figures clean_tracker logs when it removes one.
+    struct DeadHead {
+        double work_below{0};   // work(R's N-th parent) − work(h), in that parent's own share work
+        int64_t age_ts{0};      // min(now, R.ts) − h.ts
+        int64_t age_seen{0};    // now − h.time_seen
+    };
+    std::map<uint256, DeadHead> dead_heads;
 };
 
 struct CumulativeWeights
@@ -172,6 +266,34 @@ struct CumulativeWeights
     std::map<std::vector<unsigned char>, uint288> weights;
     uint288 total_weight;
     uint288 total_donation_weight;
+};
+
+/// The PPLNS weights a merged (aux) chain's payouts are split by, with each
+/// key resolved to its merged script. Taken under the tracker lock
+/// (ShareTracker::get_merged_payout_weights); the amounts for ANY coinbase
+/// value then follow from them alone (ShareTracker::merged_payouts_from_weights),
+/// exactly as get_merged_expected_payouts computes them.
+struct MergedPayoutWeights
+{
+    uint256 best;
+    uint32_t chain_id{0};
+    int32_t chain_len{0};      // min(height(best), real_chain_length)
+    uint288 total_weight;
+    uint288 donation_weight;
+    // (merged script, summed weight of the keys resolving to it), by script.
+    std::vector<std::pair<std::vector<unsigned char>, uint288>> resolved;
+    uint288 accepted_total;    // sum of the resolved weights
+
+    // Where each resolved script's weight came from, one entry per weight key
+    // (display only: the amounts never read it). Their weights sum to the
+    // script's resolved weight.
+    struct Source {
+        std::vector<unsigned char> script;   // the merged payout script (as in resolved)
+        std::vector<unsigned char> parent;   // the parent (LTC) payout script of the shares
+        bool explicit_address{false};        // the shares' merged address (Tier 1 / 1.5), else derived from parent
+        uint288 weight;
+    };
+    std::vector<Source> sources;
 };
 
 // ── Dense PPLNS Ring Buffer ──────────────────────────────────────────────
@@ -392,6 +514,15 @@ public:
     // Callback fired when a verified share meets a merged chain target (DOGE block)
     // Args: share_hash, pow_hash (for target comparison by caller)
     std::function<void(const uint256&, const uint256&)> m_on_merged_block_check;
+    // Head scoring's block-solution credit: the bits a block on top of
+    // `prev_block` at `block_time` must carry, from the coin header chain
+    // (HeaderChain::expected_bits_after); nullopt when unknown. Unset (tests,
+    // tools, a node with no header chain: --no-embedded-ltc) =>
+    // no block-solution credit at all. Head selection only, never validity:
+    // a share's header bits are self-declared, nothing in share verification
+    // binds them to the LTC network.
+    std::function<std::optional<uint32_t>(const uint256& prev_block, int64_t block_time)>
+        m_expected_block_bits;
     // Callback fired for every verified share with its difficulty + miner script.
     // Used to track best share difficulty for dashboard display.
     std::function<void(double difficulty, const std::string& miner)> m_on_share_difficulty;
@@ -430,6 +561,34 @@ public:
         LOG_INFO << "[BLOCK-SCAN] Scanned " << scanned << "/" << max_shares
                  << " shares: " << found_ltc << " LTC block(s), "
                  << no_pow << " without cached pow_hash";
+    }
+
+    // Block detection for a share attempt_verify has just verified: its PoW
+    // hash against the BLOCK target of its own header (min_header.m_bits from
+    // GBT — far harder than the share target), the test p2pool's
+    // should_punish_reason makes (data.py:1691). Sets the index flag, which
+    // think() head scoring reads (head_punish_reason -1, credited only with
+    // header bits at the network target: block_solution_credit), whether or
+    // not a found-block hook is bound; the hook, when bound, fires as p2pool's
+    // tracker.verified.added watcher (node.py:289) — detects blocks from ANY
+    // pool participant. Merged (DOGE) targets are not tested here.
+    // Returns whether the share is a block solution.
+    bool mark_block_solution(const uint256& share_hash, const uint256& pow_hash)
+    {
+        if (pow_hash.IsNull() || !chain.contains(share_hash))
+            return false;
+        bool is_block = false;
+        chain.get_share(share_hash).invoke([&](auto* s) {
+            uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
+            is_block = !block_target.IsNull() && pow_hash <= block_target;
+        });
+        if (!is_block)
+            return false;
+        if (auto* idx = chain.get_index(share_hash))
+            idx->is_block_solution = true;
+        if (m_on_block_found)
+            m_on_block_found(share_hash);
+        return true;
     }
 
     ShareTracker() {
@@ -586,31 +745,26 @@ public:
         if (m_on_share_verified)
             m_on_share_verified(share_hash);
 
-        // Block detection: derive from the share's PoW hash vs the BLOCK target
-        // (min_header.m_bits from GBT — far harder than the share target), not
-        // from a cross-thread flag. Matches p2pool's tracker.verified.added
-        // watcher (node.py:289) — detects blocks from ANY pool participant.
-        if (m_on_block_found && !pow_hash.IsNull()) {
-            bool is_block = false;
-            share_var.invoke([&](auto* s) {
-                uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
-                is_block = !block_target.IsNull() && pow_hash <= block_target;
-            });
-            if (is_block) {
-                if (idx) idx->is_block_solution = true;
-                m_on_block_found(share_hash);
-            }
-        }
+        // Block detection: derive from the share's PoW hash vs the BLOCK target,
+        // not from a cross-thread flag. Sets the index flag head scoring reads
+        // with or without a found-block hook bound (mark_block_solution).
+        mark_block_solution(share_hash, pow_hash);
 
         // Report share difficulty for best-share dashboard tracking
         if (m_on_share_difficulty) {
             share_var.invoke([&](auto* s) {
                 double diff = chain::target_to_difficulty(chain::bits_to_target(s->m_bits));
-                std::string miner;
-                if constexpr (requires { s->m_pubkey_hash; })
-                    miner = s->m_pubkey_hash.GetHex();
-                else if constexpr (requires { s->m_address; })
-                    miner = HexStr(s->m_address.m_data);
+                // Payout address, so the hashrate ring (keyed by address in
+                // /pplns/current and /pplns/miner) matches. Raw bytes only
+                // when the script has no address form.
+                std::string miner = core::script_to_address(
+                    get_share_script(s), /*is_litecoin=*/true, PoolConfig::is_testnet);
+                if (miner.empty()) {
+                    if constexpr (requires { s->m_pubkey_hash; })
+                        miner = s->m_pubkey_hash.GetHex();
+                    else if constexpr (requires { s->m_address; })
+                        miner = HexStr(s->m_address.m_data);
+                }
                 m_on_share_difficulty(diff, miner);
             });
         }
@@ -719,6 +873,27 @@ public:
         return {static_cast<int32_t>(PoolConfig::chain_length()), score_res};
     }
 
+    /// Is `possible_child` equal to `item` or a descendant of it? The same
+    /// answer as chain.is_child_of(item, possible_child) on a consistent share
+    /// forest (one parent per share, no cycles, lines shorter than get_last's
+    /// 100,000-step guard; an LTC chain is pruned to 2*CHAIN_LENGTH+10): walk
+    /// from `possible_child` along the parent links; reaching `item` (also when
+    /// `item` is the segment's missing parent, as is_child_of counts it) is
+    /// true, running off the chain is false. Costs the distance walked instead
+    /// of is_child_of's four full-chain walks (get_height and get_last of both
+    /// ends) (KAT: supersede_hint_equivalence_test.cpp, every pair of a forest).
+    bool descends_from(const uint256& item, const uint256& possible_child)
+    {
+        uint256 cur = possible_child;
+        const size_t guard = chain.size() + 1;   // a consistent forest never needs more
+        for (size_t steps = 0; steps <= guard; ++steps) {
+            if (cur == item) return true;
+            if (cur.IsNull() || !chain.contains(cur)) return false;
+            cur = chain.get_index(cur)->tail;
+        }
+        return false;
+    }
+
     // -- Restart-reorg supersede detector (see SupersedeHint) --
     // Returns an ACTIVE hint iff a genuine competing fork exists whose RECEIVED
     // cumulative work is STRICTLY greater than the incumbent best's VERIFIED
@@ -727,7 +902,7 @@ public:
     // before think(). Guardrails baked in here:
     //   * strictly-greater only (incumbent_work < challenger_work) — a tie or
     //     lower-work fork can never trigger;
-    //   * genuine-fork only (is_child_of(incumbent, head) skips extensions of
+    //   * genuine-fork only (descends_from(incumbent, head) skips extensions of
     //     our own chain, so freshly-mined-but-unverified local shares that merely
     //     extend the best head never masquerade as a challenger);
     //   * verified-height < CHAIN_LENGTH only — once the challenger is full-length
@@ -746,18 +921,31 @@ public:
         uint256 best_ch;
         uint288 best_ch_work;
         bool found = false;
+        // Cheapest filters first, the descendant check LAST (X1 A2, ported
+        // from DASH). It used to be chain.is_child_of, four chain walks per
+        // head; descends_from gives the same answer walking only from the head
+        // back. Every filter is a `continue` whose only side effect is
+        // value-transparent memoisation (the TrackerView height/work memo), so
+        // their order does not change the candidate set; the argmax runs over
+        // the candidates in the same head order with the same strict `>`, so
+        // the hint is identical. The work pre-check cannot change the result
+        // either: the hint only goes active for a candidate with STRICTLY more
+        // work than the incumbent, and every such candidate is kept (KAT:
+        // supersede_hint_equivalence_test.cpp).
         for (auto& [head, tail] : chain.get_heads())
         {
             if (head == incumbent_best) continue;
             if (!chain.contains(head)) continue;
-            // Extension of our own best chain (not a fork) — the ordinary
-            // budgeted Phase-2 verifies it; never treat it as a challenger.
-            try { if (chain.is_child_of(incumbent_best, head)) continue; }
-            catch (...) { /* concurrent trim — treat as fork candidate */ }
-            // Already a full-length verified chain — Phase-3 scoring handles it.
-            if (verified.get_acc_height(head) >= CL) continue;
             uint288 w;
             try { w = chain.get_work(head); } catch (...) { continue; }
+            // Cannot out-work the incumbent: can never be the active target.
+            if (!(incumbent_work < w)) continue;
+            // Already a full-length verified chain — Phase-3 scoring handles it.
+            if (verified.get_acc_height(head) >= CL) continue;
+            // Extension of our own best chain (not a fork) — the ordinary
+            // budgeted Phase-2 verifies it; never treat it as a challenger.
+            try { if (descends_from(incumbent_best, head)) continue; }
+            catch (...) { /* defensive: treat as fork candidate (as before) */ }
             if (!found || w > best_ch_work) { best_ch_work = w; best_ch = head; found = true; }
         }
 
@@ -1456,6 +1644,26 @@ public:
             }
         }
 
+        // The block-solution credit of a share, checked against the network
+        // target once per think() cycle (Phase 4 heads, Phase 5 walk-back).
+        std::map<uint256, bool> block_credit_cache;
+        auto block_credit_of = [&](const uint256& h, const auto* idx) -> bool {
+            if (!idx || !idx->is_block_solution || !m_expected_block_bits) return false;
+            auto it = block_credit_cache.find(h);
+            if (it != block_credit_cache.end()) return it->second;
+            uint256 prev_block;
+            uint32_t bits = 0, ts = 0;
+            chain.get_share(h).invoke([&](auto* obj) {
+                prev_block = obj->m_min_header.m_previous_block;
+                bits = obj->m_min_header.m_bits;
+                ts = obj->m_min_header.m_timestamp;
+            });
+            const bool ok = block_solution_credit(true, bits,
+                m_expected_block_bits(prev_block, static_cast<int64_t>(ts)));
+            block_credit_cache.emplace(h, ok);
+            return ok;
+        };
+
         // Phase 4: Score heads within the best tail — pick the best head
         std::vector<DecoratedData<HeadScore>> decorated_heads;
         std::vector<DecoratedData<TraditionalScore>> traditional_sort;
@@ -1482,30 +1690,22 @@ public:
                     if (!head_idx) continue;
                     int64_t ts = head_idx->time_seen;
 
-                    // Punish heads: naughty (invalid block) only.
-                    // F10/(b): the non-canonical 95%-version-obsolescence punish
-                    // is dropped — canonical Phase-4 head-scoring punishes only
-                    // naughty heads. The version gate is the check() 60% weighted
-                    // switch rule (share_check), not head-scoring.
-                    int32_t reason = 0;
-                    {
-                        auto* idx = chain.get_index(hh);
-                        if (idx && idx->naughty > 0)
-                            reason = idx->naughty;
-                    }
+                    // p2pool should_punish_reason (head_punish_reason): a
+                    // block solution is -1, ahead of a naughty head (> 0), but
+                    // only with header bits bound to the network target
+                    // (block_credit_of). F10/(b): the non-canonical
+                    // 95%-version-obsolescence punish is dropped — the version
+                    // gate is the check() 60% weighted switch rule
+                    // (share_check), not head-scoring.
+                    const int32_t reason =
+                        head_punish_reason(block_credit_of(hh, head_idx), head_idx->naughty);
 
-                    // p2pool: sort key = (work - min(punish,1)*ata(target), -reason, -time_seen)
+                    // p2pool: sort key = ((work - min(punish,1)*ata(target), -punish, -time_seen), h)
                     // peer_addr is None is COMMENTED OUT in p2pool — no is_local dimension.
-                    // Punishment deducted from work: a punished share is mathematically behind.
-                    uint288 adjusted_work = work_score;
-                    if (reason > 0) {
-                        // Deduct one share's worth of attempts (min(reason,1) * ata(target))
-                        auto* share_idx = chain.get_index(hh);
-                        if (share_idx)
-                            adjusted_work = adjusted_work - share_idx->work;
-                    }
-                    decorated_heads.push_back({{adjusted_work, -reason, -ts}, hh});
-                    traditional_sort.push_back({{work_score, -ts, -reason}, hh});
+                    decorated_heads.push_back(
+                        {make_head_score(work_score, head_idx->work, reason, ts, hh), hh});
+                    traditional_sort.push_back(
+                        {make_traditional_score(work_score, reason, ts, hh), hh});
                 } catch (const std::exception&) {
                     // Chain concurrently modified — skip this head, retry next cycle
                 }
@@ -1514,11 +1714,14 @@ public:
             std::sort(traditional_sort.begin(), traditional_sort.end());
         }
 
-        // p2pool: self.punish = punish value from Phase 5 (walk-back result)
+        // p2pool data.py:2947: punish_aggressively = traditional_sort[-1][0][2]
+        // (-punish of the traditional best: truthy for naughty or block solution)
         bool punish_aggressively = !traditional_sort.empty() && traditional_sort.back().score.neg_reason != 0;
 
-        // Phase 5: Determine best share — p2pool data.py:2142-2166
+        // Phase 5: Determine best share — p2pool-merged-v36 data.py:2956-2981
         // Walk back through punished shares, then find best non-naughty descendent.
+        // punish = should_punish_reason (head_punish_reason): a block-solution
+        // head (-1) is never walked back (data.py:2962 `while punish > 0`).
         uint256 best;
         int32_t punish_val = 0;
         if (!decorated_heads.empty())
@@ -1528,10 +1731,15 @@ public:
         {
             // Check if best share should be punished
             auto* best_idx = chain.get_index(best);
-            if (best_idx && best_idx->naughty > 0)
+            auto punish_of = [&](const uint256& h) -> int32_t {
+                auto* idx = chain.get_index(h);
+                if (!idx) return 0;
+                return head_punish_reason(block_credit_of(h, idx), idx->naughty);
+            };
+            if (punish_of(best) > 0)
             {
-                // Walk back through punished shares
-                while (best_idx && best_idx->naughty > 0)
+                // Walk back through punished shares (p2pool: while punish > 0)
+                while (punish_of(best) > 0)
                 {
                     uint256 prev;
                     chain.get_share(best).invoke([&](auto* obj) {
@@ -1541,8 +1749,11 @@ public:
                     best = prev;
                     best_idx = chain.get_index(best);
 
-                    // p2pool: if not punish, find best descendent
-                    if (best_idx && best_idx->naughty == 0)
+                    // p2pool: `if not punish:` find best descendent
+                    // (data.py:2967). Only punish == 0 descends: a block
+                    // solution (-1) is truthy in Python, so the walk stops
+                    // AT a block-solving ancestor without descending.
+                    if (best_idx && punish_of(best) == 0)
                     {
                         // Find deepest non-naughty child via reverse map
                         std::function<std::pair<int,uint256>(const uint256&, int)> best_desc;
@@ -1568,7 +1779,63 @@ public:
                     }
                 }
             }
-            punish_val = (best_idx && best_idx->naughty > 0) ? best_idx->naughty : 0;
+            punish_val = punish_of(best);
+        }
+
+        // Head GC (c2pool, a deliberate divergence from p2pool's head
+        // retention, local only; DESIGN-LTC-HEAD-GC.md rule v3). R is the
+        // top-scored head before the walk-back. A head of decorated_heads is
+        // dead when it has less work than R's N-th parent and is older than T
+        // by consensus time and by receipt (head_dead). Cached TrackerView
+        // works: one per decorated head, and R's N-th parent via the skip list.
+        std::map<uint256, TrackerThinkResult::DeadHead> dead_heads;
+        if (decorated_heads.size() > 1)
+        {
+            try {
+                const uint256 R = decorated_heads.back().hash;
+                const int64_t now = now_seconds();
+                auto ts_of = [&](const uint256& h) -> int64_t {
+                    int64_t ts = 0;
+                    chain.get_share(h).invoke([&](auto* obj) { ts = obj->m_timestamp; });
+                    return ts;
+                };
+                std::optional<uint288> nth_work;
+                double nth_unit = 0;
+                if (verified.get_acc_height(R) >= kHeadGcDepth) {
+                    const uint256 nth = verified.get_nth_parent_via_skip(R, kHeadGcDepth);
+                    if (!nth.IsNull() && verified.contains(nth)) {
+                        nth_work = verified.get_work(nth);
+                        if (auto* nidx = chain.get_index(nth))
+                            nth_unit = nidx->work.getdouble();
+                    }
+                }
+                if (nth_work) {
+                    const int64_t ref_ts = ts_of(R);
+                    for (size_t i = 0; i < decorated_heads.size(); ++i) {
+                        const uint256& h = decorated_heads[i].hash;
+                        auto* hidx = chain.get_index(h);
+                        if (!hidx) continue;
+                        HeadGcDeadInput in;
+                        in.is_reference = (h == R);
+                        in.is_best = (h == best);
+                        in.nth_parent_work = nth_work;
+                        in.head_work = verified.get_work(h);
+                        in.now = now;
+                        in.ref_timestamp = ref_ts;
+                        in.head_timestamp = ts_of(h);
+                        in.head_time_seen = hidx->time_seen;
+                        if (!head_dead(in)) continue;
+                        TrackerThinkResult::DeadHead d;
+                        d.work_below = nth_unit > 0
+                            ? (*nth_work - in.head_work).getdouble() / nth_unit : 0;
+                        d.age_ts = std::min(now, ref_ts) - in.head_timestamp;
+                        d.age_seen = now - in.head_time_seen;
+                        dead_heads.emplace(h, d);
+                    }
+                }
+            } catch (const std::exception&) {
+                dead_heads.clear();   // the chain changed under the scoring: no GC this cycle
+            }
         }
 
         // Phase 6: Compute cutoffs for desired shares filtering
@@ -1614,7 +1881,8 @@ public:
                 top5.push_back(decorated_heads[i].hash);
         }
 
-        return {best, desired_result, bad_peer_addresses, punish_aggressively, std::move(top5)};
+        return {best, desired_result, bad_peer_addresses, punish_aggressively, std::move(top5),
+                std::move(dead_heads)};
     }
 
     // -- Pool hashrate estimation --
@@ -2028,8 +2296,15 @@ public:
         if (start.IsNull())
             return {};
 
-        ensure_weights_skiplist();
-        auto sl_result = m_weights_skiplist->query(start, max_shares, desired_weight);
+        // The lock covers the lazy skip list only; its own mutex serializes
+        // the walk (see m_weights_cache_mutex).
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            ensure_weights_skiplist();
+            sl = &*m_weights_skiplist;
+        }
+        auto sl_result = sl->query(start, max_shares, desired_weight);
         return CumulativeWeights{
             std::move(sl_result.weights),
             sl_result.total_weight,
@@ -2051,6 +2326,9 @@ public:
     {
         if (start.IsNull())
             return {};
+
+        // The result cache below is read here and written at the end.
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
 
         // Cache: keyed by (start_hash, max_shares, desired_weight).
         // Same inputs always produce same outputs (deterministic walk).
@@ -2506,21 +2784,26 @@ public:
     // weights for V36-signaling shares.  Uses O(log n) skip list.
     CumulativeWeights get_merged_cumulative_weights(
         const uint256& start, int32_t max_shares,
-        const uint288& desired_weight, uint32_t target_chain_id)
+        const uint288& desired_weight, uint32_t target_chain_id,
+        bool log_breakdown = true)
     {
         if (start.IsNull())
             return {};
 
-        auto& sl = ensure_merged_skiplist(target_chain_id);
-        auto result = sl.query(start, max_shares, desired_weight);
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            sl = &ensure_merged_skiplist(target_chain_id);
+        }
+        auto result = sl->query(start, max_shares, desired_weight);
 
         // [DOGE-PPLNS] Per-address breakdown — shows whether autoconverted
-        // addresses appear in merged PPLNS weights.  Log once per new height.
-        {
-            static int32_t s_last_doge_height = -1;
+        // addresses appear in merged PPLNS weights.  Log once per new height
+        // (not for the share check: log_breakdown false).
+        if (log_breakdown) {
+            static std::atomic<int32_t> s_last_doge_height{-1};
             auto h = chain.get_height(start);
-            if (h != s_last_doge_height) {
-                s_last_doge_height = h;
+            if (s_last_doge_height.exchange(h) != h) {
                 auto to_dec = [](const uint288& val) -> std::string {
                     if (val.IsNull()) return "0";
                     uint288 tmp = val; std::string r;
@@ -2584,8 +2867,13 @@ public:
         if (start.IsNull())
             return {};
 
-        ensure_v36_skiplist();
-        auto result = m_v36_weights_skiplist->query(start, max_shares, desired_weight);
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            ensure_v36_skiplist();
+            sl = &*m_v36_weights_skiplist;
+        }
+        auto result = sl->query(start, max_shares, desired_weight);
         return {std::move(result.weights), result.total_weight, result.total_donation_weight};
     }
 
@@ -2596,9 +2884,15 @@ public:
     // p2pool MergedWeightsSkipList.get_delta (data.py:1864).
     //
     //   chain_id == nullopt : hash / v36 path — no merged-address resolution.
-    //   chain_id has value  : per-chain path — Tier 1 explicit merged_addresses,
-    //                         Tier 1.5 retroactive miner→merged lookup (normalize
-    //                         used only as a lookup PROBE), else the default key.
+    //   chain_id has value  : per-chain path, by the share's version
+    //                         (share_check.hpp, above MERGED_KEY_PREFIX):
+    //                         V36  — Tier 1 explicit merged_addresses, Tier 1.5
+    //                                retroactive miner→merged lookup (normalize
+    //                                used only as a lookup PROBE), else the
+    //                                default key;
+    //                         3601 — Tier 1, else the default key (its own
+    //                                parent script). Never another share's
+    //                                address.
     //
     // Pre-V36 shares count toward window sizing but contribute zero weight
     // (p2pool returns (1, {}, 0, 0)); total_weight/donation are only set once a
@@ -2629,29 +2923,34 @@ public:
                 {
                     if (entry.m_chain_id == *chain_id)
                     {
-                        weight_key = make_merged_key(entry.m_script.m_data);
+                        weight_key = make_merged_key(entry.m_script.m_data, parent_script);
                         break;
                     }
                 }
-                // Tier 1.5: retroactive lookup of the same miner's explicit merged
+                // Tier 1.5 (V36 shares): retroactive lookup of the same miner's explicit merged
                 // address from their other shares.  Try the raw parent script, then
                 // its normalized P2PKH form (normalize is a lookup PROBE only here).
-                if (weight_key.empty())
+                if constexpr (ShareT::version < FLAG_DAY_SHARE_VERSION)
                 {
-                    auto table_it = m_miner_merged_addr.find(*chain_id);
-                    if (table_it != m_miner_merged_addr.end())
+                    if (weight_key.empty())
                     {
-                        auto miner_it = table_it->second.find(parent_script);
-                        if (miner_it == table_it->second.end())
+                        auto table_it = m_miner_merged_addr.find(*chain_id);
+                        if (table_it != m_miner_merged_addr.end())
                         {
-                            auto norm = normalize_script_for_merged(parent_script);
-                            if (!norm.empty() && norm != parent_script)
-                                miner_it = table_it->second.find(norm);
+                            auto miner_it = table_it->second.find(parent_script);
+                            if (miner_it == table_it->second.end())
+                            {
+                                auto norm = normalize_script_for_merged(parent_script);
+                                if (!norm.empty() && norm != parent_script)
+                                    miner_it = table_it->second.find(norm);
+                            }
+                            if (miner_it != table_it->second.end())
+                                weight_key = make_merged_key(miner_it->second, parent_script);
                         }
-                        if (miner_it != table_it->second.end())
-                            weight_key = make_merged_key(miner_it->second);
                     }
                 }
+                // 3601 shares: no Tier 1.5 — the share's own parent script
+                // (the default key below).
             }
         }
 
@@ -2687,16 +2986,106 @@ public:
         return delta;
     }
 
+    // True when merged_weights_delta(obj, chain_id) may key the share through
+    // the Tier 1.5 table (m_miner_merged_addr): a V36 share with a weight key
+    // and no merged address of its own for the chain. Whether it does, and to
+    // which script, depends on the table this node built (first seen, and
+    // after a restart only from the reloaded shares), so a window holding
+    // such a share has no node-independent merged coinbase. Reads the share
+    // alone, never the table.
+    template <class ShareT>
+    static bool merged_key_may_be_node_local(ShareT* obj, uint32_t chain_id)
+    {
+        if constexpr (requires { obj->m_merged_addresses; }) {
+            if constexpr (ShareT::version < FLAG_DAY_SHARE_VERSION) {
+                if (obj->m_desired_version < 36 || get_share_script(obj).empty())
+                    return false;
+                for (const auto& entry : obj->m_merged_addresses)
+                    if (entry.m_chain_id == chain_id)
+                        return false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The shares of the merged window at best_share_hash (the chain_len
+    // shares get_merged_payout_weights walks) whose key for chain_id may be
+    // node-local (merged_key_may_be_node_local). Same locking as
+    // get_merged_cumulative_weights.
+    uint64_t count_merged_node_local_keys(const uint256& best_share_hash, uint32_t chain_id)
+    {
+        if (best_share_hash.IsNull() || !chain.contains(best_share_hash))
+            return 0;
+        const int32_t chain_len = std::min(chain.get_height(best_share_hash),
+                                           static_cast<int32_t>(PoolConfig::real_chain_length()));
+        if (chain_len <= 0)
+            return 0;
+        uint288 unlimited_weight;
+        unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            sl = &ensure_merged_node_local_skiplist(chain_id);
+        }
+        return sl->query(best_share_hash, chain_len, unlimited_weight).total_weight.GetLow64();
+    }
+
     // -- compute_merged_payout_hash --
     // Deterministic hash of V36-only PPLNS weight distribution.
     // Committed into V36 shares so peers can verify that the share creator's
     // merged mining payouts match the expected distribution.
     //
+    // Memoized: the result is a pure function of (prev_share_hash, chain_len,
+    // PoolConfig::is_testnet), chain_len = min(get_height(prev), REAL_CHAIN_LENGTH)
+    // (sharechain/merged_payout_hash_memo.hpp lists what the computation
+    // reads). block_target is not read.
+    //
+    // Invariants the memo relies on:
+    //   - the hash path reads only the share fields and the walk (chain_id =
+    //     nullopt: never the Tier-1.5 m_miner_merged_addr table, never the
+    //     verified set);
+    //   - the caller holds the tracker lock, shared or exclusive, for the
+    //     whole call; the chain is only changed under the exclusive lock.
+    // chain_len is derived once here and the hash is computed for that
+    // chain_len, so the stored value is the one for the key.
+    uint256 compute_merged_payout_hash(
+        const uint256& prev_share_hash, const uint256& block_target)
+    {
+        if (prev_share_hash.IsNull() || !chain.contains(prev_share_hash))
+            return uint256{};
+        // has_depth(h, n) == !(n > get_height(h)), so this is
+        // min(get_height(prev), rcl), walking at most rcl shares when the
+        // chain is that deep. prev is present: chain_len >= 1.
+        const uint32_t rcl = PoolConfig::real_chain_length();
+        const int32_t chain_len = chain.has_depth(prev_share_hash, rcl)
+            ? static_cast<int32_t>(rcl)
+            : chain.get_height(prev_share_hash);
+        if (!m_merged_payout_hash_memo_on.load(std::memory_order_relaxed))
+            return compute_merged_payout_hash_at(prev_share_hash, chain_len);
+        const chain::MergedPayoutHashMemo::Key key{prev_share_hash, chain_len, PoolConfig::is_testnet};
+        if (auto hit = m_merged_payout_hash_memo.find(key))
+            return *hit;
+        const uint256 result = compute_merged_payout_hash_at(prev_share_hash, chain_len);
+        m_merged_payout_hash_memo.insert(key, result);
+        return result;
+    }
+
+    // Test-only: the memo off (every call computes), and the memo itself.
+    void set_merged_payout_hash_memo_for_test(bool on)
+    {
+        m_merged_payout_hash_memo_on.store(on, std::memory_order_relaxed);
+        m_merged_payout_hash_memo.clear();
+    }
+    chain::MergedPayoutHashMemo& merged_payout_hash_memo_for_test() { return m_merged_payout_hash_memo; }
+
+    // The computation, uncached (chain_len from get_height, the form before
+    // the memo; the KATs compare the memo with it).
     // Format: sorted "addr_hex:weight|...|T:total|D:donation" → SHA256d
     // Returns zero uint256 if no V36 shares in window.
     //
     // Python ref: p2pool/data.py compute_merged_payout_hash()
-    uint256 compute_merged_payout_hash(
+    uint256 compute_merged_payout_hash_uncached(
         const uint256& prev_share_hash, const uint256& block_target)
     {
         if (prev_share_hash.IsNull())
@@ -2712,7 +3101,16 @@ public:
         auto height = chain.get_height(prev_share_hash);
         if (height == 0)
             return uint256{};
+        return compute_merged_payout_hash_at(
+            prev_share_hash, std::min(height, static_cast<int32_t>(PoolConfig::real_chain_length())));
+    }
 
+    // The hash of the merged PPLNS weights of the first chain_len shares of
+    // the walk from prev_share_hash (present, chain_len >= 1, at most its
+    // height). Both compute_merged_payout_hash and the uncached form above
+    // call it.
+    uint256 compute_merged_payout_hash_at(const uint256& prev_share_hash, int32_t chain_len)
+    {
         // No chain depth guard — p2pool computes merged_payout_hash for ANY
         // height > 0 using chain_length = min(height, REAL_CHAIN_LENGTH).
         // The previous guard (height < CHAIN_LENGTH → return zero) caused
@@ -2722,9 +3120,6 @@ public:
         // Unlimited desired_weight — V36 exponential decay handles windowing.
         uint288 unlimited_weight;
         unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-        auto chain_len = std::min(height,
-                                  static_cast<int32_t>(PoolConfig::real_chain_length()));
-
         // Walk RAW chain (not verified) — matches p2pool's compute_merged_payout_hash
         // which uses tracker (raw). Using verified chain causes hash mismatch when
         // the verified chain is shorter (during sync or with missing ancestors).
@@ -2808,9 +3203,11 @@ public:
         // Per-address merged PPLNS breakdown — log once per new chain height
         // for death valley comparison between p2pool and c2pool.
         {
-            static int32_t s_last_log_height = -1;
-            if (height != s_last_log_height) {
-                s_last_log_height = height;
+            // The chain height labels these lines and gates them (once per
+            // new height); the hash above reads chain_len only.
+            const int32_t height = chain.get_height(prev_share_hash);
+            static std::atomic<int32_t> s_last_log_height{-1};
+            if (s_last_log_height.exchange(height) != height) {
                 LOG_INFO << "[MERGED-PPLNS] height=" << height
                          << " chain_len=" << chain_len
                          << " addrs=" << sorted_by_script.size()
@@ -2888,29 +3285,105 @@ public:
     //   per_miner = miners_reward * w // accepted_total
     //   rounding_remainder = miners_reward - sum(per_miner)
     //   final_donation = donation_amount + rounding_remainder
-    // [v36-audit C4] NODE-LOCAL / NON-CONSENSUS. Despite the name, this derives
-    // THIS node's intended DOGE aux-coinbase payout split from PPLNS weights to
-    // build the block submitted to dogecoind. Sole caller = the MM payout_provider
-    // (c2pool_refactored.cpp); never invoked from share verification. Peers validate
-    // the merged commitment via the AuxPoW merkle proof, NOT by re-deriving these
-    // outputs, so output ordering is node-local (dogecoind accepts any valid order).
+    // The DOGE aux-coinbase payout split this node mints (the MM
+    // payout_provider). It is consensus: peers rebuild the merged coinbase
+    // from the same weights and split (merged_payouts_from_weights, in
+    // share_check.hpp verify_merged_coinbase_commitment) and refuse a share
+    // whose merged block commits to another, so a change to the split, the
+    // key resolution or the output order splits the share chain.
     std::map<std::vector<unsigned char>, uint64_t>
     get_merged_expected_payouts(const uint256& best_share_hash,
                                 const uint256& block_target,
                                 uint64_t subsidy,
                                 uint32_t chain_id,
-                                const std::vector<unsigned char>& donation_script,
-                                const std::vector<unsigned char>& operator_ltc_script = {},
-                                const std::vector<unsigned char>& operator_merged_script = {})
+                                const std::vector<unsigned char>& donation_script)
     {
-        auto chain_len = std::min(chain.get_height(best_share_hash),
-                                  static_cast<int32_t>(PoolConfig::real_chain_length()));
+        (void)block_target;
+        return merged_payouts_from_weights(get_merged_payout_weights(best_share_hash, chain_id),
+                                           subsidy, donation_script);
+    }
+
+    // The tracker half of get_merged_expected_payouts: the PPLNS weights from
+    // best_share_hash, keys resolved to merged scripts exactly as p2pool's
+    // build_canonical_merged_coinbase does (no node-local redirect: peers
+    // rebuild this coinbase from the share chain alone). Needs the tracker;
+    // the amounts do not (merged_payouts_from_weights).
+    MergedPayoutWeights
+    get_merged_payout_weights(const uint256& best_share_hash, uint32_t chain_id,
+                              bool log_breakdown = true)
+    {
+        MergedPayoutWeights out;
+        out.best = best_share_hash;
+        out.chain_id = chain_id;
+        out.chain_len = std::min(chain.get_height(best_share_hash),
+                                 static_cast<int32_t>(PoolConfig::real_chain_length()));
         // Unlimited desired_weight — exponential decay handles windowing.
         uint288 unlimited_weight;
         unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 
         auto [weights, total_weight, donation_weight] =
-            get_merged_cumulative_weights(best_share_hash, chain_len, unlimited_weight, chain_id);
+            get_merged_cumulative_weights(best_share_hash, out.chain_len, unlimited_weight, chain_id,
+                                          log_breakdown);
+        out.total_weight = total_weight;
+        out.donation_weight = donation_weight;
+
+        // p2pool data.py:220-269: accepted_total_weight is the sum of ONLY
+        // convertible weights (after filtering unconvertible P2WSH/P2TR).
+        // NOT total_weight - donation_weight (which includes unconvertible).
+        // First pass: resolve scripts and compute accepted_total.
+        // Keys resolving to the same merged script (a miner's P2PKH and P2WPKH
+        // shares, an explicit merged address equal to an autoconverted one)
+        // are summed BEFORE the split, as p2pool's
+        // build_canonical_merged_coinbase does (script_weights): one
+        // floor(miners_reward * sum / accepted) per script, not a sum of
+        // per-key floors. V36 peers re-derive this coinbase and compare.
+        std::map<std::vector<unsigned char>, uint288> script_weights;
+        out.sources.reserve(weights.size());
+        for (const auto& [key, weight] : weights) {
+            std::vector<unsigned char> script = resolve_merged_payout_script(key);
+            if (script.empty()) continue;  // Unconvertible (P2WSH, P2TR) — skip
+            script_weights[script] = script_weights[script] + weight;
+            out.accepted_total = out.accepted_total + weight;
+            const bool expl = is_merged_key(key);
+            out.sources.push_back({script, expl ? merged_key_parent(key) : key, expl, weight});
+        }
+        for (auto& [script, weight] : script_weights)
+            out.resolved.emplace_back(script, weight);
+        return out;
+    }
+
+    // For each merged payout script, the parent scripts whose shares it is
+    // paid for and how (explicit merged address or derived from the parent
+    // key), with each one's fraction of the script's weight: from the same
+    // weights as the amounts (merged_payouts_from_weights), no walk. The
+    // donation script's own share (donation weight + rounding) has no source.
+    static c2pool::merged::PayoutOrigins
+    merged_payout_origins(const MergedPayoutWeights& w)
+    {
+        c2pool::merged::PayoutOrigins out;
+        out.reserve(w.sources.size());
+        for (const auto& src : w.sources) {
+            const auto it = std::lower_bound(
+                w.resolved.begin(), w.resolved.end(), src.script,
+                [](const auto& e, const std::vector<unsigned char>& s) { return e.first < s; });
+            double fraction = 0;
+            if (it != w.resolved.end() && it->first == src.script && !it->second.IsNull())
+                fraction = static_cast<double>((src.weight * 1000000000u / it->second).GetLow64()) / 1e9;
+            out.push_back({src.script, src.parent, src.explicit_address, fraction});
+        }
+        return out;
+    }
+
+    // The amounts half of get_merged_expected_payouts: a pure function of the
+    // weights and the coinbase value (no tracker access).
+    static std::map<std::vector<unsigned char>, uint64_t>
+    merged_payouts_from_weights(const MergedPayoutWeights& w,
+                                uint64_t subsidy,
+                                const std::vector<unsigned char>& donation_script)
+    {
+        const uint288& total_weight = w.total_weight;
+        const uint288& donation_weight = w.donation_weight;
+        const uint288& accepted_total = w.accepted_total;
 
         std::map<std::vector<unsigned char>, uint64_t> result;
 
@@ -2929,37 +3402,15 @@ public:
         // finder_fee = 0 (CANONICAL_MERGED_FINDER_FEE_PER_MILLE = 0 in p2pool)
         uint64_t miners_reward = subsidy - donation_amount;
 
-        // p2pool data.py:220-269: accepted_total_weight is the sum of ONLY
-        // convertible weights (after filtering unconvertible P2WSH/P2TR).
-        // NOT total_weight - donation_weight (which includes unconvertible).
-        // First pass: resolve scripts and compute accepted_total
-        struct ResolvedEntry {
-            std::vector<unsigned char> script;
-            uint288 weight;
-        };
-        std::vector<ResolvedEntry> resolved;
-        uint288 accepted_total;
-        for (const auto& [key, weight] : weights) {
-            std::vector<unsigned char> script;
-            if (!operator_ltc_script.empty() && !operator_merged_script.empty() && key == operator_ltc_script) {
-                script = operator_merged_script;
-            } else {
-                script = resolve_merged_payout_script(key);
-            }
-            if (script.empty()) continue;  // Unconvertible (P2WSH, P2TR) — skip
-            resolved.push_back({std::move(script), weight});
-            accepted_total = accepted_total + weight;
-        }
-
         // Second pass: distribute miners_reward proportionally (uint288 arithmetic)
         uint64_t total_distributed = 0;
         uint288 miners_reward288(miners_reward);
-        for (const auto& entry : resolved) {
+        for (const auto& [script, weight] : w.resolved) {
             uint64_t amount = !accepted_total.IsNull()
-                ? (miners_reward288 * entry.weight / accepted_total).GetLow64()
+                ? (miners_reward288 * weight / accepted_total).GetLow64()
                 : 0;
             if (amount > 0) {
-                result[entry.script] += amount;
+                result[script] += amount;
                 total_distributed += amount;
             }
         }
@@ -2990,6 +3441,21 @@ public:
         return result;
     }
 
+    // merged_payouts_from_weights as the merged coinbase takes them: the
+    // outputs of at least 1 satoshi, sorted by (script, amount).
+    static std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
+    merged_payout_outputs(const MergedPayoutWeights& w,
+                          uint64_t subsidy,
+                          const std::vector<unsigned char>& donation_script)
+    {
+        std::vector<std::pair<std::vector<unsigned char>, uint64_t>> out;
+        for (auto& [script, amount] : merged_payouts_from_weights(w, subsidy, donation_script))
+            if (amount >= 1)
+                out.emplace_back(script, amount);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
     // F10/(b): should_punish_version (the 95%-obsolescence punish) was removed.
     // It was non-canonical — canonical p2pool check() has no 95% obsolescence
     // rule; the count-based AutoRatchet plus the 60% weighted switch rule
@@ -3004,6 +3470,39 @@ private:
     std::optional<chain::WeightsSkipList> m_weights_skiplist;
     std::optional<chain::WeightsSkipList> m_v36_weights_skiplist;
     std::unordered_map<uint32_t, chain::WeightsSkipList> m_merged_skiplists;
+    // Per chain: total_weight 1 for each share merged_key_may_be_node_local.
+    // Its deltas read the share alone, so a new Tier 1.5 mapping leaves it as
+    // it is (only removal forgets).
+    std::unordered_map<uint32_t, chain::WeightsSkipList> m_merged_node_local_skiplists;
+
+    // -- Lock for the lazily-filled weight caches --
+    // The skip lists above and the decayed-walk result cache below are memo
+    // caches that READERS fill: get_cumulative_weights,
+    // get_v36_decayed_cumulative_weights, get_merged_cumulative_weights and
+    // get_v36_merged_weights (with everything built on them: the merged payout
+    // weights, compute_merged_payout_hash's per-chain log, the expected
+    // payouts) are called under the SHARED tracker lock (read_tracker), so two
+    // threads can fill the same cache at once -- the merged-mining RPC thread
+    // rebuilding the merged block and the IO thread caching the tip payouts,
+    // both in get_merged_payout_weights (SIGSEGV in WeightsSkipList::query on
+    // the LTC+DOGE canary, 2026-11-06). Every access to these caches holds
+    // m_weights_cache_mutex; writers (forget on removal, the skip-list reset
+    // on a new merged address, the cache priming) take it as well. A walk
+    // (WeightsSkipList::query) runs under the skip list's OWN mutex only, so
+    // a cold walk of one skip list does not hold up a warm query of another:
+    // the reader takes the skip list's address under m_weights_cache_mutex
+    // and keeps it valid by holding the tracker lock, because a skip list is
+    // only ever dropped (try_register_merged_addr, under add) while the
+    // tracker lock is held exclusively. The decayed cache's walk stays under
+    // m_weights_cache_mutex (one entry, read at the top, written at the end).
+    // Lock order: tracker lock -> m_weights_cache_mutex -> the skip list's own
+    // mutex. The skip lists' delta / previous callbacks read the chain only
+    // and never take it; no function holding it calls another that does.
+    mutable std::mutex m_weights_cache_mutex;
+
+    // -- compute_merged_payout_hash memo (own leaf lock, see the header) --
+    chain::MergedPayoutHashMemo m_merged_payout_hash_memo;
+    std::atomic<bool> m_merged_payout_hash_memo_on{true};
 
     // -- Retroactive merged address lookup table --
     // Maps (chain_id) → (parent_script → explicit_merged_script).
@@ -3022,6 +3521,8 @@ private:
     {
         if constexpr (requires { share->m_merged_addresses; })
         {
+            // V36 shares only: a 3601 share neither feeds nor uses Tier 1.5.
+            if constexpr (ShareT::version >= FLAG_DAY_SHARE_VERSION) return;
             if (share->m_desired_version < 36) return;
             if (share->m_merged_addresses.empty()) return;
             auto parent_script = get_share_script(share);
@@ -3047,7 +3548,10 @@ private:
                 {
                     // New mapping — stale skip list entries used auto-convert
                     // for this miner; recreate to use the explicit address.
-                    m_merged_skiplists.erase(entry.m_chain_id);
+                    {
+                        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+                        m_merged_skiplists.erase(entry.m_chain_id);
+                    }
                     auto to_hex_short = [](const std::vector<unsigned char>& s, size_t n = 20) {
                         static const char* H = "0123456789abcdef";
                         std::string r; for (size_t i = 0; i < std::min(s.size(), n); ++i) { r += H[s[i]>>4]; r += H[s[i]&0xf]; }
@@ -3138,11 +3642,38 @@ private:
         return new_it->second;
     }
 
+    chain::WeightsSkipList& ensure_merged_node_local_skiplist(uint32_t chain_id)
+    {
+        auto it = m_merged_node_local_skiplists.find(chain_id);
+        if (it != m_merged_node_local_skiplists.end())
+            return it->second;
+
+        auto [new_it, _] = m_merged_node_local_skiplists.emplace(
+            chain_id,
+            chain::WeightsSkipList(
+                [this, chain_id](const uint256& hash) -> chain::WeightsDelta {
+                    chain::WeightsDelta delta;
+                    if (!chain.contains(hash)) return delta;
+                    delta.share_count = 1;
+                    chain.get_share(hash).invoke([&](auto* obj) {
+                        if (merged_key_may_be_node_local(obj, chain_id))
+                            delta.total_weight = uint288(1);
+                    });
+                    return delta;
+                },
+                make_previous_fn()
+            )
+        );
+        return new_it->second;
+    }
+
     void invalidate_weight_caches(const uint256& hash)
     {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         if (m_weights_skiplist) m_weights_skiplist->forget(hash);
         if (m_v36_weights_skiplist) m_v36_weights_skiplist->forget(hash);
         for (auto& [_, sl] : m_merged_skiplists) sl.forget(hash);
+        for (auto& [_, sl] : m_merged_node_local_skiplists) sl.forget(hash);
         m_decayed_cache_valid = false; // chain changed — decayed cache stale
     }
 
@@ -3157,6 +3688,7 @@ private:
     // an approximation — it produces identical CumulativeWeights.
     void prime_pplns_cache(const uint256& start, int32_t max_shares,
                            const CumulativeWeights& weights) {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         m_decayed_cache_start = start;
         m_decayed_cache_shares = max_shares;
         // Verification always uses unlimited desired_weight

@@ -52,6 +52,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The LTC canonical, p2pool-merged-v36 p2p.py:295, compares
     // `host == 127.0.0.1`, and so does the Actual generation
@@ -112,6 +116,7 @@ void Legacy::HANDLER(shares)
 {
     try {
         ltc::HandleSharesData result; //share, txs
+        std::string misfit;   // a share whose type number does not fit its timestamp
 
         for (auto wrappedshare : msg->m_shares)
         {
@@ -126,6 +131,8 @@ void Legacy::HANDLER(shares)
                             << ") from " << peer->addr().to_string() << ": " << e.what();
                 continue;
             }
+            if (drop_misfit_share(share, misfit))
+                continue;
 
             std::vector<coin::MutableTransaction> txs;
             share.ACTION
@@ -149,6 +156,7 @@ void Legacy::HANDLER(shares)
         }
 
         processing_shares(result, peer->addr());
+        drop_misfit_sender(peer, misfit);
     } catch (const std::exception& e) {
         LOG_ERROR << "[Pool] shares handler exception: " << e.what();
     }
@@ -170,7 +178,12 @@ void Legacy::HANDLER(sharereq)
         }
     }
 
-    auto shares = handle_get_share(msg->m_hashes, msg->m_parents, msg->m_stops, peer->addr());
+    bool busy = false;
+    auto shares = handle_get_share(msg->m_hashes, msg->m_parents, msg->m_stops, peer->addr(), &busy);
+    // think() holds the tracker: the request waits for it briefly, without
+    // blocking the io thread, and is answered by retry_deferred_sharereqs.
+    if (busy && defer_sharereq(peer, msg->m_id, msg->m_hashes, msg->m_parents, msg->m_stops))
+        return;
 
     // Debug: log what we're returning
     {
@@ -223,6 +236,7 @@ void Legacy::HANDLER(sharereply)
     // swallow discarded the whole reply with no free anywhere. A slow peer
     // therefore leaked every byte it eventually sent.
     ltc::ShareReplyData result;
+    std::string misfit;   // a share whose type number does not fit its timestamp
     if (msg->m_result == ShareReplyResult::good)
     {
         auto& owned = result.owned();
@@ -233,6 +247,8 @@ void Legacy::HANDLER(sharereply)
             try
             {
                 auto share = ltc::load_share(rshare, peer->addr());
+                if (drop_misfit_share(share, misfit))
+                    continue;
                 owned.m_items.push_back(share);
                 owned.m_raw_items.push_back(rshare);
             }
@@ -246,6 +262,7 @@ void Legacy::HANDLER(sharereply)
     }
     // Resolve the async request that originally sent the sharereq
     got_share_reply(msg->m_id, result);
+    drop_misfit_sender(peer, misfit);
 }
 
 void Legacy::HANDLER(bestblock)
@@ -301,16 +318,15 @@ void Legacy::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            // p2pool parity: charge the packed size and drop the peer over cap.
-            // Nothing but this peer's own forget_tx ever erased from the map, so
-            // without the charge one peer could grow it without limit.
+            // p2pool p2p.py: the entry is charged its packed size with witness
+            // plus 100 bytes; a peer whose set reaches the cap is disconnected.
             peer->remember_tx(tx_hash, it->second,
                               static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                             << " exceeded remembered_txs cap ("
-                            << peer->m_remembered_txs_size << " > "
+                            << peer->m_remembered_txs_size << " >= "
                             << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                             << " bytes) — disconnecting";
                 close_connection(peer->addr());
@@ -341,7 +357,7 @@ void Legacy::HANDLER(remember_tx)
         {
             LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                         << " exceeded remembered_txs cap ("
-                        << peer->m_remembered_txs_size << " > "
+                        << peer->m_remembered_txs_size << " >= "
                         << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                         << " bytes) — disconnecting";
             close_connection(peer->addr());

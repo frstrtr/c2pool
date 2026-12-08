@@ -10,6 +10,8 @@ std::string parse_net_error(const boost::system::error_code& ec)
     {
     case boost::asio::error::eof:
         return "EOF, socket disconnected";
+    case boost::asio::error::timed_out:
+        return link::TIMED_OUT_TEXT;
     default:
         return ec.message();
     }

@@ -70,7 +70,15 @@ tip_advance_from_chain(const HeaderChain& chain,
     t.prev_height          = tip->height;
     t.prev_hash            = tip->hash;
     t.bits_for_next        = bits_for_next;
-    t.mtp_at_tip           = chain.median_time_past();
+    // The MTP of THIS tip, read for its hash (the chain may extend between the
+    // two reads; the MTP still matches prev_hash). nullopt while the 11-header
+    // window is incomplete, or if a reorg moved the tip off the best chain in
+    // between: keep the tip-window median for the lock-time cutoff and MNHF,
+    // and mark the window incomplete so the template carries no mintime floor
+    // (the next tip advance corrects it).
+    const auto mtp = chain.median_time_past_at(tip->hash);
+    t.mtp_at_tip           = mtp ? *mtp : chain.median_time_past();
+    t.mtp_window_complete  = mtp.has_value();
     t.address_version      = address_version;
     t.address_p2sh_version = address_p2sh_version;
     // curtime/version left 0 => build_embedded_workdata()'s SAFE-ADDITIVE defaults.
@@ -78,7 +86,9 @@ tip_advance_from_chain(const HeaderChain& chain,
 }
 
 // Subscribe the HeaderChain to Node::new_headers: every batch of headers off
-// the wire is fed to add_headers (X11 PoW + DarkGravityWave validated). Returns
+// the wire is fed to add_headers as one headers message (the work floor over
+// the message, then the anchor, X11 PoW, DGW and time rules per
+// header; a header below the work floor is dropped, not misbehaviour). Returns
 // the subscription handle so the caller controls teardown. The tip-advance
 // republish is driven by HeaderChain::set_on_tip_changed (wired by the caller,
 // so it can also fold the #739 idle-notify) — NOT here, so a batch that does

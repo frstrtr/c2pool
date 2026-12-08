@@ -69,6 +69,25 @@ int run_share_broadcast_gate_checks();
 // fold-in: its own TU, run from this already-allowlisted executable.
 int run_legacy_addrme_self_probe_checks();
 
+// #1716 part B self-connection ban KATs (self_connection_ban_test.cpp). Same
+// fold-in: its own TU, run from this already-allowlisted executable.
+int run_self_connection_ban_checks();
+
+// v35 CashAddr gentx fix KATs (v35_address_kat_test.cpp, v35_gentx_kat_test.cpp)
+// and the sharechain dialer KAT (pool_dialer_redial_test.cpp). Same fold-in.
+int run_v35_address_kat_checks();
+int run_v35_gentx_kat_checks();
+int run_pool_dialer_redial_checks();
+// Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
+// its own TU, run from this already-allowlisted executable.
+int run_stratum_worker_rtt_checks();
+// #925 part (b): skip addrme when the listener is not bound (listen_port_guard_test.cpp).
+int run_listen_port_guard_checks();
+int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
+int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
+int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
+int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
+
 int main() {
     boost::asio::io_context ioc;
     TestConfig config;
@@ -171,6 +190,29 @@ int main() {
 
     // #1716: Legacy/Actual addrme self-probe over a real loopback socket.
     failures += run_legacy_addrme_self_probe_checks();
+
+    // #1716 part B: ban the host behind a self-connection, as canonical does.
+    failures += run_self_connection_ban_checks();
+
+    // v35 share address rule (no decoder registered), real-share gentx, own shares.
+    failures += run_v35_address_kat_checks();
+    failures += run_v35_gentx_kat_checks();
+
+    // Sharechain dialer: connect_failed + pinned addnode redial.
+    failures += run_pool_dialer_redial_checks();
+    // Stratum latency refresh: a submit-time RTT replaces the authorize one.
+    failures += run_stratum_worker_rtt_checks();
+    failures += run_dashboard_feeds_checks();
+    failures += run_coin_dial_in_flight_checks();
+
+    // Per-peer remembered-tx cap: both handlers and the send side.
+    failures += run_remembered_txs_cap_checks();
+
+    // One link per peer node: keep rule, dial records, unanswered-end hold.
+    failures += run_one_link_per_peer_checks();
+
+    // #925 part (b): a failed listen() must not drop every handshake.
+    failures += run_listen_port_guard_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

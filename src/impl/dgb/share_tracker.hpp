@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <c2pool/merged/aux_p2sh_split.hpp>
+#include <core/merged_chain_addr.hpp>
+#include <c2pool/merged/merged_donation.hpp>
 #include <cstdint>
 
 // Portable 128-bit multiply-shift: (a * b) >> shift
@@ -26,6 +29,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <impl/nmc/coin/aux_id.hpp>          // nmc::coin::NMC_AUXPOW_CHAIN_ID (v37 bucket-2)
 #include "share_check.hpp"
 #include "think_p1_walk_bounds.hpp"  // SSOT: think_p1_walk_count / think_p1_in_pruning_zone
+#include "think_p6_desired_cutoff.hpp"  // SSOT: dormant-chain revive (ReviveState, think_p6_revive_*)
 #include "coin/naughty_propagation.hpp"  // SSOT: propagate_naughty_from_parent (data.py:543-549)
 #include <impl/dgb/coin/desired_version_tally.hpp>  // SSOT: accumulate_version_weights / accumulate_version_counts (#429 follow-on)
 #include <impl/dgb/coin/share_weight_decay.hpp>  // SSOT: weight-decay constants/half_life/decay_per_share (#450 rewire)
@@ -39,6 +43,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <core/uint256.hpp>
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
 #include <core/netaddress.hpp>
+#include <sharechain/merged_payout_hash_memo.hpp>
 #include <sharechain/weights_skiplist.hpp>
 #include <btclibs/base58.h>
 #include <btclibs/bech32.h>
@@ -50,6 +55,7 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -1486,10 +1492,24 @@ public:
         // This prevents requesting shares from stale/pruned chain tails that
         // peers no longer have. Without this, we hammer peers with unanswerable
         // requests and they eventually drop us.
+        // Dormant-chain revive (think_p6_desired_cutoff.hpp): while no head has
+        // ever verified here, a parent the cutoff drops is still requested,
+        // bounded per think and in total; ends for good once a best exists.
+        const bool revive = think_p6_revive_armed(m_revive, !best.IsNull() && chain.contains(best),
+                                                  verified.size());
+        int revive_this_think = 0;
         std::vector<std::pair<NetService, uint256>> desired_result;
         for (auto& d : desired) {
             if (d.max_timestamp >= timestamp_cutoff) {
                 desired_result.emplace_back(d.peer, d.hash);
+            } else if (think_p6_revive_take(m_revive, revive, revive_this_think)) {
+                desired_result.emplace_back(d.peer, d.hash);
+                LOG_INFO << "[REVIVE] requesting parent " << d.hash.GetHex().substr(0, 16)
+                         << " of a dormant chain (head ts=" << d.max_timestamp << ", "
+                         << ((timestamp_cutoff + 24u * 60u * 60u > d.max_timestamp)
+                                 ? (timestamp_cutoff + 24u * 60u * 60u - d.max_timestamp) / 86400u : 0u)
+                         << " d old); "
+                         << m_revive.requests_left << " revive requests left";
             } else {
                 static int filter_log = 0;
                 if (filter_log++ % 10 == 0)
@@ -1584,10 +1604,16 @@ public:
         uint32_t bits;
     };
 
+    // `share_version`: the version of the share being made. The emergency
+    // time-based decay (Step 3) is a V36 rule (p2pool-merged-v36, gated on
+    // v36_active); a V35 share's max target is the previous share's max
+    // target +-10% with no decay (the python V35 network, data.py
+    // generate_transaction), whatever the gap since the previous share.
     ShareTarget compute_share_target(
         const uint256& prev_share_hash,
         uint32_t desired_timestamp,
-        const uint256& desired_target)
+        const uint256& desired_target,
+        int64_t share_version)
     {
         // MAX_TARGET: network-specific share difficulty floor
         // Mainnet: 2^236 - 1, Testnet: 2^256/20 - 1  (from PoolConfig)
@@ -1723,7 +1749,7 @@ public:
             prev_max_target = chain::bits_to_target(obj->m_max_bits);
         });
 
-        // Step 3: Emergency time-based decay (death spiral prevention)
+        // Step 3: Emergency time-based decay (death spiral prevention), V36 only
         // Phase 1b from p2pool-v36: doubles target every SHARE_PERIOD * 10
         // seconds past the threshold of SHARE_PERIOD * 20 seconds since last share.
         uint256 clamp_ref_target = prev_max_target;
@@ -1732,7 +1758,7 @@ public:
             prev_ts = obj->m_timestamp;
         });
 
-        if (prev_ts > 0 && desired_timestamp > prev_ts)
+        if (core::version_gate::is_v36_active(share_version) && prev_ts > 0 && desired_timestamp > prev_ts)
         {
             auto time_since_share = desired_timestamp - prev_ts;
             auto emergency_threshold = PoolConfig::share_period() * 20;
@@ -1914,8 +1940,15 @@ public:
         if (start.IsNull())
             return {};
 
-        ensure_weights_skiplist();
-        auto sl_result = m_weights_skiplist->query(start, max_shares, desired_weight);
+        // The lock covers the lazy skip list only; its own mutex serializes
+        // the walk (see m_weights_cache_mutex).
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            ensure_weights_skiplist();
+            sl = &*m_weights_skiplist;
+        }
+        auto sl_result = sl->query(start, max_shares, desired_weight);
         return CumulativeWeights{
             std::move(sl_result.weights),
             sl_result.total_weight,
@@ -1937,6 +1970,9 @@ public:
     {
         if (start.IsNull())
             return {};
+
+        // The result cache below is read here and written at the end.
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
 
         // Cache: keyed by (start_hash, max_shares, desired_weight).
         // Same inputs always produce same outputs (deterministic walk).
@@ -2238,7 +2274,12 @@ public:
                 uint64_t amount = (uint288(subsidy) * uint288(199) * weight / (uint288(200) * total_weight)).GetLow64();
                 if (amount > 0)
                 {
-                    result[script] = static_cast<double>(amount);
+                    // V35 weights are keyed by address string: shown by script.
+                    std::vector<unsigned char> out = script;
+                    if (is_v35_weight_key(script))
+                        out = v35_address_to_script(v35_key_address(script),
+                                                    v35_address_net(PoolConfig::is_testnet)).value_or(script);
+                    result[out] += static_cast<double>(amount);
                     sum += amount;
                 }
             }
@@ -2398,23 +2439,64 @@ public:
     // -- Merged mining: per-chain PPLNS weights --
     // For a specific aux chain_id, walk the share chain and accumulate PPLNS
     // weights for V36-signaling shares.  Uses O(log n) skip list.
+    // The V35 parent-key rule for the node's own merged payouts (operator
+    // 2026-11-29: "while DGB is on V35"; merged_weights_delta
+    // pre_v36_parent_key). Startup only, before any payout is read (main_dgb,
+    // with --merged): `active` (optional) says whether the node still mints
+    // V35 (DgbVersionPolicy::mint_version_peek < 36) and is read once per
+    // payout; once it mints V36 the payouts are p2pool's, vote-36 weights
+    // only. A repeated call with the same `on` changes nothing.
+    void set_pre_v36_parent_key_payouts(bool on, std::function<bool()> active = {})
+    {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+        m_pre_v36_parent_key_active = std::move(active);
+        if (m_pre_v36_parent_key.load() == on)
+            return;
+        m_pre_v36_parent_key.store(on);
+        m_merged_payout_skiplists.clear();
+    }
+    bool pre_v36_parent_key_payouts() const { return m_pre_v36_parent_key.load(); }
+    // Whether the node's own merged payouts take the rule now: on, and the
+    // node still mints V35.
+    bool pre_v36_parent_key_rule_now()
+    {
+        if (!m_pre_v36_parent_key.load())
+            return false;
+        std::function<bool()> active;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            active = m_pre_v36_parent_key_active;
+        }
+        return !active || active();
+    }
+
+    // `for_payouts`: the payout skiplists, which carry the V35 parent-key rule
+    // (its caller decided the rule applies now: pre_v36_parent_key_rule_now);
+    // otherwise (the V36 merged commitment check, the rule off) the per-chain
+    // ones, p2pool's.
     CumulativeWeights get_merged_cumulative_weights(
         const uint256& start, int32_t max_shares,
-        const uint288& desired_weight, uint32_t target_chain_id)
+        const uint288& desired_weight, uint32_t target_chain_id, bool for_payouts = false)
     {
         if (start.IsNull())
             return {};
 
-        auto& sl = ensure_merged_skiplist(target_chain_id);
-        auto result = sl.query(start, max_shares, desired_weight);
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            sl = for_payouts ? &ensure_merged_payout_skiplist(target_chain_id)
+                             : &ensure_merged_skiplist(target_chain_id);
+        }
+        auto result = sl->query(start, max_shares, desired_weight);
 
         // [DOGE-PPLNS] Per-address breakdown — shows whether autoconverted
-        // addresses appear in merged PPLNS weights.  Log once per new height.
+        // addresses appear in merged PPLNS weights.  Log once per new height,
+        // labelled with the weights read (the payout ones with the V35
+        // parent-key rule, else the consensus ones).
         {
-            static int32_t s_last_doge_height = -1;
+            static std::atomic<int32_t> s_last_doge_height{-1};
             auto h = chain.get_height(start);
-            if (h != s_last_doge_height) {
-                s_last_doge_height = h;
+            if (s_last_doge_height.exchange(h) != h) {
                 auto to_dec = [](const uint288& val) -> std::string {
                     if (val.IsNull()) return "0";
                     uint288 tmp = val; std::string r;
@@ -2444,9 +2526,11 @@ public:
                     if (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14) return "P2WPKH-RAW";
                     if (s.size() == 34 && s[0] == 0x00 && s[1] == 0x20) return "P2WSH-RAW";
                     if (s.size() == 34 && s[0] == 0x51 && s[1] == 0x20) return "P2TR-RAW";
+                    if (c2pool::merged::p2sh_split_detail::is_tagged(s)) return "P2SH-V35";
                     return "OTHER";
                 };
                 LOG_INFO << "[DOGE-PPLNS] chain_id=" << target_chain_id
+                         << " weights=" << (for_payouts ? "payout(V35 parent key)" : "consensus")
                          << " height=" << h
                          << " max_shares=" << max_shares
                          << " addrs=" << result.weights.size()
@@ -2478,8 +2562,13 @@ public:
         if (start.IsNull())
             return {};
 
-        ensure_v36_skiplist();
-        auto result = m_v36_weights_skiplist->query(start, max_shares, desired_weight);
+        chain::WeightsSkipList* sl = nullptr;
+        {
+            std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+            ensure_v36_skiplist();
+            sl = &*m_v36_weights_skiplist;
+        }
+        auto result = sl->query(start, max_shares, desired_weight);
         return {std::move(result.weights), result.total_weight, result.total_donation_weight};
     }
 
@@ -2497,13 +2586,49 @@ public:
     // Pre-V36 shares count toward window sizing but contribute zero weight
     // (p2pool returns (1, {}, 0, 0)); total_weight/donation are only set once a
     // weight key resolves, so unconvertible scripts never inflate the denominator.
+    //
+    // `pre_v36_parent_key` (the payout skiplists only, operator rule
+    // 2026-11-29, as BTC/NMC): while DGB is on V35 a share voting 35 earns
+    // merged weight at its own parent key (the raw parent script: a P2PKH paid
+    // as is, a P2WPKH as the P2PKH of its hash, a P2SH split by the caller's
+    // resolver), never at a merged address (it carries none; a named address
+    // counts from V36, so no Tier 1 / 1.5). Node-local: the hash path and the
+    // per-chain skiplists the V36 commitment check reads keep p2pool's rule.
     template <class ShareT>
-    chain::WeightsDelta merged_weights_delta(ShareT* obj, std::optional<uint32_t> chain_id)
+    chain::WeightsDelta merged_weights_delta(ShareT* obj, std::optional<uint32_t> chain_id,
+                                             bool pre_v36_parent_key = false)
     {
         chain::WeightsDelta delta;
         delta.share_count = 1;
-        if (obj->m_desired_version < 36)
+        if (obj->m_desired_version < 36) {
+            if (!chain_id.has_value() || !pre_v36_parent_key)
+                return delta;
+            auto key = get_share_script(obj);
+            // A P2SH key is tagged (the split placeholder, aux_p2sh_split.hpp):
+            // split by the caller's resolver, else the donation's
+            // (get_merged_expected_payouts), never paid through; a vote-36
+            // share's raw P2SH key keeps p2pool's path. A key the merged chain
+            // cannot pay (P2WSH, P2TR, a malformed or unknown script: operator
+            // 2026-11-29) is the donation's, not spread over the others: it is
+            // keyed by the merged donation script itself. A vote-36 share's
+            // keeps p2pool's (skipped, pro rata).
+            if (c2pool::merged::is_merged_donation_output(key)) {
+                // The donation's own key (a donate pick): the merged
+                // donation, never split half to the owner.
+                key = c2pool::merged::merged_donation_script();
+            } else if (c2pool::merged::is_p2sh_script(key)) {
+                std::vector<unsigned char> tagged = c2pool::merged::p2sh_split_detail::tag();
+                tagged.insert(tagged.end(), key.begin(), key.end());
+                key = std::move(tagged);
+            } else if (key.empty() || normalize_script_for_merged(key).empty()) {
+                key = c2pool::merged::merged_donation_script();
+            }
+            const auto att = chain::target_to_average_attempts(chain::bits_to_target(obj->m_bits));
+            delta.total_weight = att * 65535;
+            delta.total_donation_weight = att * static_cast<uint32_t>(obj->m_donation);
+            delta.weights[key] = att * static_cast<uint32_t>(65535 - obj->m_donation);
             return delta;
+        }
 
         auto target = chain::bits_to_target(obj->m_bits);
         auto att = chain::target_to_average_attempts(target);
@@ -2571,12 +2696,12 @@ public:
     // Per-hash wrapper: the boilerplate shared by every merged-weight skiplist
     // lambda — bounds-check the raw chain, then dispatch to merged_weights_delta.
     chain::WeightsDelta merged_weights_delta_for_hash(
-        const uint256& hash, std::optional<uint32_t> chain_id)
+        const uint256& hash, std::optional<uint32_t> chain_id, bool pre_v36_parent_key = false)
     {
         chain::WeightsDelta delta;
         if (!chain.contains(hash)) return delta;
         chain.get_share(hash).invoke([&](auto* obj) {
-            delta = merged_weights_delta(obj, chain_id);
+            delta = merged_weights_delta(obj, chain_id, pre_v36_parent_key);
         });
         return delta;
     }
@@ -2586,11 +2711,56 @@ public:
     // Committed into V36 shares so peers can verify that the share creator's
     // merged mining payouts match the expected distribution.
     //
+    // Memoized: the result is a pure function of (prev_share_hash, chain_len,
+    // PoolConfig::is_testnet), chain_len = min(get_height(prev), REAL_CHAIN_LENGTH)
+    // (sharechain/merged_payout_hash_memo.hpp lists what the computation
+    // reads). block_target is not read.
+    //
+    // Invariants the memo relies on:
+    //   - the hash path reads only the share fields and the walk (chain_id =
+    //     nullopt: never the Tier-1.5 m_miner_merged_addr table, never the
+    //     verified set);
+    //   - the caller holds the tracker lock, shared or exclusive, for the
+    //     whole call; the chain is only changed under the exclusive lock.
+    // chain_len is derived once here and the hash is computed for that
+    // chain_len, so the stored value is the one for the key.
+    uint256 compute_merged_payout_hash(
+        const uint256& prev_share_hash, const uint256& block_target)
+    {
+        if (prev_share_hash.IsNull() || !chain.contains(prev_share_hash))
+            return uint256{};
+        // has_depth(h, n) == !(n > get_height(h)), so this is
+        // min(get_height(prev), rcl), walking at most rcl shares when the
+        // chain is that deep. prev is present: chain_len >= 1.
+        const uint32_t rcl = PoolConfig::real_chain_length();
+        const int32_t chain_len = chain.has_depth(prev_share_hash, rcl)
+            ? static_cast<int32_t>(rcl)
+            : chain.get_height(prev_share_hash);
+        if (!m_merged_payout_hash_memo_on.load(std::memory_order_relaxed))
+            return compute_merged_payout_hash_at(prev_share_hash, chain_len);
+        const chain::MergedPayoutHashMemo::Key key{prev_share_hash, chain_len, PoolConfig::is_testnet};
+        if (auto hit = m_merged_payout_hash_memo.find(key))
+            return *hit;
+        const uint256 result = compute_merged_payout_hash_at(prev_share_hash, chain_len);
+        m_merged_payout_hash_memo.insert(key, result);
+        return result;
+    }
+
+    // Test-only: the memo off (every call computes), and the memo itself.
+    void set_merged_payout_hash_memo_for_test(bool on)
+    {
+        m_merged_payout_hash_memo_on.store(on, std::memory_order_relaxed);
+        m_merged_payout_hash_memo.clear();
+    }
+    chain::MergedPayoutHashMemo& merged_payout_hash_memo_for_test() { return m_merged_payout_hash_memo; }
+
+    // The computation, uncached (chain_len from get_height, the form before
+    // the memo; the KATs compare the memo with it).
     // Format: sorted "addr_hex:weight|...|T:total|D:donation" → SHA256d
     // Returns zero uint256 if no V36 shares in window.
     //
     // Python ref: p2pool/data.py compute_merged_payout_hash()
-    uint256 compute_merged_payout_hash(
+    uint256 compute_merged_payout_hash_uncached(
         const uint256& prev_share_hash, const uint256& block_target)
     {
         if (prev_share_hash.IsNull())
@@ -2606,7 +2776,16 @@ public:
         auto height = chain.get_height(prev_share_hash);
         if (height == 0)
             return uint256{};
+        return compute_merged_payout_hash_at(
+            prev_share_hash, std::min(height, static_cast<int32_t>(PoolConfig::real_chain_length())));
+    }
 
+    // The hash of the merged PPLNS weights of the first chain_len shares of
+    // the walk from prev_share_hash (present, chain_len >= 1, at most its
+    // height). Both compute_merged_payout_hash and the uncached form above
+    // call it.
+    uint256 compute_merged_payout_hash_at(const uint256& prev_share_hash, int32_t chain_len)
+    {
         // No chain depth guard — p2pool computes merged_payout_hash for ANY
         // height > 0 using chain_length = min(height, REAL_CHAIN_LENGTH).
         // The previous guard (height < CHAIN_LENGTH → return zero) caused
@@ -2616,9 +2795,6 @@ public:
         // Unlimited desired_weight — V36 exponential decay handles windowing.
         uint288 unlimited_weight;
         unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-        auto chain_len = std::min(height,
-                                  static_cast<int32_t>(PoolConfig::real_chain_length()));
-
         // Walk RAW chain (not verified) — matches p2pool's compute_merged_payout_hash
         // which uses tracker (raw). Using verified chain causes hash mismatch when
         // the verified chain is shorter (during sync or with missing ancestors).
@@ -2702,9 +2878,11 @@ public:
         // Per-address merged PPLNS breakdown — log once per new chain height
         // for death valley comparison between p2pool and c2pool.
         {
-            static int32_t s_last_log_height = -1;
-            if (height != s_last_log_height) {
-                s_last_log_height = height;
+            // The chain height labels these lines and gates them (once per
+            // new height); the hash above reads chain_len only.
+            const int32_t height = chain.get_height(prev_share_hash);
+            static std::atomic<int32_t> s_last_log_height{-1};
+            if (s_last_log_height.exchange(height) != height) {
                 LOG_INFO << "[MERGED-PPLNS] height=" << height
                          << " chain_len=" << chain_len
                          << " addrs=" << sorted_by_script.size()
@@ -2741,11 +2919,16 @@ public:
                     if (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14) return "P2WPKH-RAW";
                     if (s.size() == 34 && s[0] == 0x00 && s[1] == 0x20) return "P2WSH-RAW";
                     if (s.size() == 34 && s[0] == 0x51 && s[1] == 0x20) return "P2TR-RAW";
+                    if (c2pool::merged::p2sh_split_detail::is_tagged(s)) return "P2SH-V35";
                     return "OTHER";
                 };
                 for (const auto& aux : kAuxPayoutChains) {
+                    // What the node's own aux coinbase pays (the payout weights).
+                    if (aux.chain_id != core::merged_addr::kDogeChainId)
+                        continue;   // DGB merges DOGE only
                     auto aux_result = get_merged_cumulative_weights(
-                        prev_share_hash, chain_len, aux_unlimited, aux.chain_id);
+                        prev_share_hash, chain_len, aux_unlimited, aux.chain_id,
+                        /*for_payouts=*/pre_v36_parent_key_rule_now());
                     auto aux_miner_w = aux_result.total_weight - aux_result.total_donation_weight;
                     LOG_INFO << "[" << aux.name << "-PAYOUT] height=" << height
                              << " chain_id=" << aux.chain_id
@@ -2788,6 +2971,11 @@ public:
     // (c2pool_refactored.cpp); never invoked from share verification. Peers validate
     // the merged commitment via the AuxPoW merkle proof, NOT by re-deriving these
     // outputs, so output ordering is node-local (dogecoind accepts any valid order).
+    //
+    // `resolve` (optional, node-local): maps a weight key to the script its
+    // amount is paid to instead of resolve_merged_payout_script (an empty
+    // result still means unconvertible). Only the key -> script mapping
+    // changes; the arithmetic below is the same for every caller.
     std::map<std::vector<unsigned char>, uint64_t>
     get_merged_expected_payouts(const uint256& best_share_hash,
                                 const uint256& block_target,
@@ -2795,7 +2983,10 @@ public:
                                 uint32_t chain_id,
                                 const std::vector<unsigned char>& donation_script,
                                 const std::vector<unsigned char>& operator_ltc_script = {},
-                                const std::vector<unsigned char>& operator_merged_script = {})
+                                const std::vector<unsigned char>& operator_merged_script = {},
+                                const std::function<std::vector<unsigned char>(const std::vector<unsigned char>&)>&
+                                    resolve = {},
+                                const std::function<bool(const std::vector<unsigned char>&)>& donation_sink = {})
     {
         auto chain_len = std::min(chain.get_height(best_share_hash),
                                   static_cast<int32_t>(PoolConfig::real_chain_length()));
@@ -2803,8 +2994,11 @@ public:
         uint288 unlimited_weight;
         unlimited_weight.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 
+        // The rule, decided once for this payout (on, and the node mints V35).
+        const bool pre_v36_rule = pre_v36_parent_key_rule_now();
         auto [weights, total_weight, donation_weight] =
-            get_merged_cumulative_weights(best_share_hash, chain_len, unlimited_weight, chain_id);
+            get_merged_cumulative_weights(best_share_hash, chain_len, unlimited_weight, chain_id,
+                                          /*for_payouts=*/pre_v36_rule);
 
         std::map<std::vector<unsigned char>, uint64_t> result;
 
@@ -2837,6 +3031,13 @@ public:
             std::vector<unsigned char> script;
             if (!operator_ltc_script.empty() && !operator_merged_script.empty() && key == operator_ltc_script) {
                 script = operator_merged_script;
+            } else if (resolve) {
+                script = resolve(key);
+            } else if (c2pool::merged::p2sh_split_detail::is_tagged(key)) {
+                // A vote-35 P2SH key (the V35 parent-key rule) is never paid
+                // through as the merged chain's P2SH of the same hash: without
+                // the caller's split resolver its amount is the donation's.
+                script = donation_script;
             } else {
                 script = resolve_merged_payout_script(key);
             }
@@ -2864,8 +3065,21 @@ public:
         uint64_t remainder = (total_distributed <= miners_reward) ? (miners_reward - total_distributed) : 0;
         uint64_t final_donation = donation_amount + remainder;
 
+        // `donation_sink` (optional, node-local): an entry the caller routes at
+        // least partly to the donation afterwards (the DOGE P2SH split sends
+        // a - floor(a/2) >= 1 of an amount a >= 1 there). With such an entry the
+        // >= 1 sat donation is guaranteed after the caller's step, so the
+        // deduction below is skipped and the split sees the whole amount.
+        bool sink_pays_donation = false;
+        if (donation_sink)
+            for (const auto& [scr, amt] : result)
+                if (amt >= 1 && donation_sink(scr)) {
+                    sink_pays_donation = true;
+                    break;
+                }
+
         // V36 CONSENSUS RULE: Donation must be >= 1 satoshi
-        if (final_donation < 1 && static_cast<int64_t>(subsidy) > 0 && !result.empty()) {
+        if (final_donation < 1 && static_cast<int64_t>(subsidy) > 0 && !result.empty() && !sink_pays_donation) {
             // Deduct from largest miner (deterministic tiebreak by script)
             auto largest = std::max_element(result.begin(), result.end(),
                 [](const auto& a, const auto& b) {
@@ -2892,13 +3106,53 @@ public:
     // punish/score-down shares canonical accepts, breaking the #81 zero-
     // divergence gate. Head-scoring (Phase 4) now punishes only naughty heads.
 
+public:
+    /// Dormant-chain revive state (think() Phase 6, think_p6_desired_cutoff.hpp).
+    const ReviveState& revive_state() const { return m_revive; }
+
 private:
+    ReviveState m_revive;
     std::vector<stale_callback_t> m_stale_callbacks;
 
     // -- Skip list caches for O(log n) weight queries --
     std::optional<chain::WeightsSkipList> m_weights_skiplist;
     std::optional<chain::WeightsSkipList> m_v36_weights_skiplist;
     std::unordered_map<uint32_t, chain::WeightsSkipList> m_merged_skiplists;
+    // The node's own merged payouts (get_merged_expected_payouts) with the V35
+    // parent-key rule (merged_weights_delta pre_v36_parent_key); invalidated
+    // with m_merged_skiplists.
+    std::unordered_map<uint32_t, chain::WeightsSkipList> m_merged_payout_skiplists;
+    std::atomic<bool> m_pre_v36_parent_key{false};
+    std::function<bool()> m_pre_v36_parent_key_active;   // under m_weights_cache_mutex
+
+    // -- Lock for the lazily-filled weight caches --
+    // The skip lists above and the decayed-walk result cache below are memo
+    // caches that READERS fill: get_cumulative_weights,
+    // get_v36_decayed_cumulative_weights, get_merged_cumulative_weights and
+    // get_v36_merged_weights (with everything built on them: the merged payout
+    // weights, compute_merged_payout_hash's per-chain log, the expected
+    // payouts) are called under the SHARED tracker lock (read_tracker), so two
+    // threads can fill the same cache at once -- the merged-mining RPC thread
+    // rebuilding the merged block and the IO thread caching the tip payouts,
+    // both in get_merged_payout_weights (SIGSEGV in WeightsSkipList::query on
+    // the LTC+DOGE canary, 2026-11-06). Every access to these caches holds
+    // m_weights_cache_mutex; writers (forget on removal, the skip-list reset
+    // on a new merged address, the cache priming) take it as well. A walk
+    // (WeightsSkipList::query) runs under the skip list's OWN mutex only, so
+    // a cold walk of one skip list does not hold up a warm query of another:
+    // the reader takes the skip list's address under m_weights_cache_mutex
+    // and keeps it valid by holding the tracker lock, because a skip list is
+    // only ever dropped (try_register_merged_addr, under add) while the
+    // tracker lock is held exclusively. The decayed cache's walk stays under
+    // m_weights_cache_mutex (one entry, read at the top, written at the end).
+    // Lock order: tracker lock -> m_weights_cache_mutex -> the skip list's own
+    // mutex. The skip lists' delta / previous callbacks read the chain only
+    // and never take it; no function holding it calls another that does.
+    mutable std::mutex m_weights_cache_mutex;
+
+    // -- compute_merged_payout_hash memo (own leaf lock, see the header) --
+    chain::MergedPayoutHashMemo m_merged_payout_hash_memo;
+    std::atomic<bool> m_merged_payout_hash_memo_on{true};
 
     // -- Retroactive merged address lookup table --
     // Maps (chain_id) → (parent_script → explicit_merged_script).
@@ -2942,7 +3196,11 @@ private:
                 {
                     // New mapping — stale skip list entries used auto-convert
                     // for this miner; recreate to use the explicit address.
-                    m_merged_skiplists.erase(entry.m_chain_id);
+                    {
+                        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
+                        m_merged_skiplists.erase(entry.m_chain_id);
+                        m_merged_payout_skiplists.erase(entry.m_chain_id);
+                    }
                     auto to_hex_short = [](const std::vector<unsigned char>& s, size_t n = 20) {
                         static const char* H = "0123456789abcdef";
                         std::string r; for (size_t i = 0; i < std::min(s.size(), n); ++i) { r += H[s[i]>>4]; r += H[s[i]&0xf]; }
@@ -2992,7 +3250,8 @@ private:
                     auto att = chain::target_to_average_attempts(target);
                     delta.total_weight = att * 65535;
                     delta.total_donation_weight = att * static_cast<uint32_t>(obj->m_donation);
-                    auto addr_bytes = get_share_script(obj);
+                    // V34/V35 by address string (python share.address), V36 by script.
+                    auto addr_bytes = get_share_weight_key(obj);
                     delta.weights[addr_bytes] = att * static_cast<uint32_t>(65535 - obj->m_donation);
                 });
                 return delta;
@@ -3033,11 +3292,28 @@ private:
         return new_it->second;
     }
 
+    chain::WeightsSkipList& ensure_merged_payout_skiplist(uint32_t chain_id)
+    {
+        auto it = m_merged_payout_skiplists.find(chain_id);
+        if (it != m_merged_payout_skiplists.end())
+            return it->second;
+        auto [new_it, _] = m_merged_payout_skiplists.emplace(
+            chain_id,
+            chain::WeightsSkipList(
+                [this, chain_id](const uint256& hash) -> chain::WeightsDelta {
+                    return merged_weights_delta_for_hash(hash, chain_id, /*pre_v36_parent_key=*/true);
+                },
+                make_previous_fn()));
+        return new_it->second;
+    }
+
     void invalidate_weight_caches(const uint256& hash)
     {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         if (m_weights_skiplist) m_weights_skiplist->forget(hash);
         if (m_v36_weights_skiplist) m_v36_weights_skiplist->forget(hash);
         for (auto& [_, sl] : m_merged_skiplists) sl.forget(hash);
+        for (auto& [_, sl] : m_merged_payout_skiplists) sl.forget(hash);
         m_decayed_cache_valid = false; // chain changed — decayed cache stale
     }
 
@@ -3052,6 +3328,7 @@ private:
     // an approximation — it produces identical CumulativeWeights.
     void prime_pplns_cache(const uint256& start, int32_t max_shares,
                            const CumulativeWeights& weights) {
+        std::lock_guard<std::mutex> cache_lock(m_weights_cache_mutex);
         m_decayed_cache_start = start;
         m_decayed_cache_shares = max_shares;
         // Verification always uses unlimited desired_weight

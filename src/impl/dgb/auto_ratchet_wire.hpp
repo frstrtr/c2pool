@@ -30,7 +30,14 @@
 // 60%-by-work accept gate (#249/#289) — this seam adds no new policy, it only
 // pins the constants and hands callers the {mint, vote} version pair.
 
+#include <atomic>
 #include "auto_ratchet.hpp"
+#include <utility>
+#include <system_error>
+#include <string>
+#include <mutex>
+#include <memory>
+#include <filesystem>
 
 namespace dgb
 {
@@ -59,5 +66,77 @@ inline std::pair<int64_t, int64_t> dgb_select_mint_versions(
 {
     return ratchet.get_share_version(tracker, best_share_hash);
 }
+
+// The share version policy of c2pool-dgb. Operator decision (2026-11-27):
+// hold DGB at V35 until a flag day. The live DGB network is python V35 only
+// (SUCCESSOR None): a V36 share there "can't follow" a V35 one
+// (PeerMisbehavingError, data.py), so the ratchet must never switch by itself
+// once c2pool shares reach its 95% window.
+//   Held (the default): mint V35 and vote 35, as python does (VOTING_VERSION
+//     35, so its peers log no "unsupported share implementation" majority);
+//     no AutoRatchet, so no v36_ratchet.json is read or written. A file left
+//     by an earlier build is logged and ignored.
+//   Opt-in (--v36-ratchet / sharechain.v36_ratchet): the AutoRatchet, as
+//     before (mint the baseline, vote 36, switch at the activation window).
+class DgbVersionPolicy
+{
+public:
+    DgbVersionPolicy(bool v36_ratchet, const std::string& state_file_path)
+        : state_file_(state_file_path)
+    {
+        if (v36_ratchet) {
+            ratchet_ = std::make_unique<AutoRatchet>(state_file_path, DGB_TARGET_VERSION, DGB_BASE_VERSION);
+            return;
+        }
+        std::error_code ec;
+        stale_state_file_ = !state_file_path.empty() && std::filesystem::exists(state_file_path, ec);
+    }
+
+    bool ratchet_enabled() const { return ratchet_ != nullptr; }
+    /// Held, and a persisted ratchet state file exists (ignored).
+    bool stale_state_file_ignored() const { return stale_state_file_; }
+    const std::string& state_file() const { return state_file_; }
+    AutoRatchet* ratchet() { return ratchet_.get(); }
+
+    /// The share version the node mints now, without stepping the ratchet:
+    /// held, V35; with the ratchet, the version the last job's select minted
+    /// (a CONFIRMED ratchet the network votes below 50% for still mints its
+    /// base), and before the first job its target once ACTIVATED / CONFIRMED,
+    /// else its base. The V35 parent-key DOGE rule is on only while this is
+    /// below 36.
+    int64_t mint_version_peek()
+    {
+        if (!ratchet_)
+            return DGB_BASE_VERSION;
+        if (const int64_t minted = last_minted_.load(); minted > 0)
+            return minted;
+        std::lock_guard<std::mutex> l(mu_);
+        const auto st = ratchet_->state();
+        return (st == RatchetState::ACTIVATED || st == RatchetState::CONFIRMED) ? DGB_TARGET_VERSION
+                                                                                 : DGB_BASE_VERSION;
+    }
+
+    /// The {mint, vote} pair for the next job.
+    std::pair<int64_t, int64_t> select(ShareTracker& tracker, const uint256& best_share_hash)
+    {
+        if (!ratchet_)
+            return {DGB_BASE_VERSION, DGB_BASE_VERSION};
+        std::lock_guard<std::mutex> l(mu_);
+        const auto versions = dgb_select_mint_versions(*ratchet_, tracker, best_share_hash);
+        // Only a job's mint counts: a call with no best share in the chain
+        // (the ratchet's bootstrap answer) leaves the peek on the state, so
+        // an ACTIVATED node is never read as minting V35 before its first job.
+        if (!best_share_hash.IsNull() && tracker.chain.contains(best_share_hash))
+            last_minted_.store(versions.first);
+        return versions;
+    }
+
+private:
+    std::string state_file_;
+    std::unique_ptr<AutoRatchet> ratchet_;
+    std::atomic<int64_t> last_minted_{0};   // the last select's mint version (0: none yet)
+    std::mutex mu_;
+    bool stale_state_file_ = false;
+};
 
 } // namespace dgb

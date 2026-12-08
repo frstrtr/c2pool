@@ -68,6 +68,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -76,11 +77,19 @@
 #include "pathb_admit.hpp"
 #include "pathb_bucket_wire.hpp"
 #include "pathb_emission.hpp"  // kHf16
+#include "pathb_headers_first.hpp"  // side_work_wins
 #include "pathb_joiner.hpp"
 
 namespace c2pool::xmr::pathb {
 
 using ::c2pool::xmr::native::U128;
+
+// A RandomX failure on a seed the node's verifier has not keyed: node-internal, with the seed (its keying request is
+// posted; the work waiting on it is released when it is keyed).
+struct RandomxNotKeyed : RandomxFailure {
+    Hash32 seed{};
+    RandomxNotKeyed(const std::string& what, const Hash32& s) : RandomxFailure(what), seed(s) {}
+};
 
 // ---------------------------------------------------------------------------
 // Bound work (E-77 as ruling 45 amends it): Monero height h(c) -> the sum of
@@ -322,6 +331,12 @@ inline std::uint64_t open_bin_placements(const BinStore& store) {
 // ---------------------------------------------------------------------------
 // The adopted state A as an attempt sees it (3.3a (4), (6)).
 // ---------------------------------------------------------------------------
+// The work state of A at a held id (E-78's condition): the header path's fold state there and its cum_work.
+struct WorkSeed {
+    CarrierTree::SideFold fold;
+    U128 cum_work{};
+};
+
 class AdoptedChain {
 public:
     virtual ~AdoptedChain() = default;
@@ -338,6 +353,11 @@ public:
     virtual Hash32 tip() const = 0;
     // the open-bin placements of A's best chain (the lost count when A is replaced)
     virtual std::uint64_t open_placements() const = 0;
+    // E-78's condition from A's own records (a root-evidence pair at a full node): the state after `id` (its retarget
+    // window, record and id) and its cum_work, by value; nullopt: A does not compute it (a joined A).
+    virtual std::optional<WorkSeed> seed_at(const Hash32&) const { return std::nullopt; }
+    // A's best tip (cum_work, id); nullopt: not given.
+    virtual std::optional<ChainTip> best() const { return std::nullopt; }
 };
 
 class JoinedState;
@@ -351,6 +371,8 @@ class JoinedState;
 //              of the span carriers at x <= x1, bound by the first computed #9)
 //     Retarget ClaimSpan for x <= x1 + N_rt (a d_at window holding the
 //              retarget prefix or a span carrier at x <= x1)
+//     ForkRecord ClaimSpan for x <= x1 + 1 (the record H of a fork node at
+//              x <= x1)
 //     Coinbase NotComputed for tips below x1; ClaimSpan at x1 and where the
 //              window reads a leaf adopted at an at header (c_x0; c_L before L)
 //     Roots    NotComputed for tips below x1; else ClaimSpan (c_x0's peaks)
@@ -361,8 +383,10 @@ class JoinedState;
 //              where the window at the tip reads a bin open at f (H(t) <
 //              H(f) + F + Fresh) or a bin sealed at the tip that no carrier of
 //              the branch serves (placements below x0 are claims, none held)
-//   after L: Coinbase ClaimLeaf where the window reads an adopted leaf, Roots
-//     ClaimLeaf (the mmr_root commits the adopted leaves), Computed otherwise.
+//   after L: Retarget ClaimLeaf for x <= x1 + N_rt, ForkRecord ClaimLeaf for
+//     x <= x1 + 1, Coinbase ClaimLeaf where the window reads an adopted leaf,
+//     Roots ClaimLeaf (the mmr_root commits the adopted leaves), Computed
+//     otherwise.
 //   The young chain: Computed everywhere.
 //   judge_copy: during the replay the attempt's server only; after L every
 //   peer. leaf_servable: no adopted leaf, nothing before the first computed
@@ -490,8 +514,8 @@ public:
 
     // The references a body brings (its payee and owner keys).
     void learn_refs(const ReceiptBodyV3& r) {
-        refs.emplace(r.side.payee, r.payee);
-        if (r.owner && !(r.side.owner == kZeroHash)) refs.emplace(r.side.owner, *r.owner);
+        refs.emplace(key_ref_identity(r.payee), r.payee);
+        if (r.owner && !(r.side.owner == kZeroHash)) refs.emplace(key_ref_identity(*r.owner), *r.owner);
     }
 
     // The window at a tip at hf 16 reads a leaf adopted from a served bucket.
@@ -631,6 +655,9 @@ inline Basis JoinClaims::base_basis(RowClass k, const Hash32& tip, std::uint64_t
             if (replay && s.x0 > 1 && x <= s.x0 - 1) return Basis::NotComputed;
             // a window that reads the claimed prefix or span: a claim (after L, a mismatch is ClaimLeaf, never a BAN)
             if (x <= x1 + s.inputs().p.retarget_span) return replay ? Basis::ClaimSpan : Basis::ClaimLeaf;
+            return Basis::Computed;
+        case RowClass::ForkRecord:  // a fork node at x <= x1: its record H rests on the span (per operator ruling)
+            if (x <= x1 + 1) return replay ? Basis::ClaimSpan : Basis::ClaimLeaf;
             return Basis::Computed;
         case RowClass::Coinbase:
             if (x <= x1) return Basis::NotComputed;  // a tip below x1 (D35)
@@ -867,7 +894,13 @@ inline ReaskReplay reask_replay(std::uint64_t seal_pos, std::uint64_t base_pos) 
 // Each pair is attempted once; a non-service re-queues it at the end; an
 // alarm, a contradiction or an unplaceable span carrier excludes the server
 // with all its pairs in this join; a pair lives while its server is
-// connected. Neither claimed work nor the tip id orders.
+// connected. Neither claimed work nor the tip id orders. A pair whose attempt
+// ended NotServed on a Monero input it could not resolve (a P_r, or the
+// weights of a held block) waits, queued, until that input moves
+// (release_waits: the id and its cause, or every id at a new peer). A pair
+// whose attempt ended NotServed on a side-headers reply with no header waits,
+// queued, until its server offers a new candidate (then it is queued after
+// that candidate's pair).
 // ---------------------------------------------------------------------------
 class AttemptQueue {
 public:
@@ -877,23 +910,74 @@ public:
         U128 claimed_work{};  // the HELLO claim (orders nothing)
         std::uint64_t seq = 0;
         bool young = false;   // the pair runs the young path (the ruling-47 fallback; not attempt state)
+        std::optional<Hash32> waits_on;  // a Monero input the pair's last attempt could not resolve (NotServed)
+        Missing waits_cause = Missing::MoneroBlock;  // its cause: MoneroBlock (a P_r), MissingWeights (a held block's)
+        bool waits_offer = false;  // its last attempt: no side header served; it waits for a new candidate of its server
+        bool root_evidence = false;  // a root-evidence pair: its attempt checks E-78's condition (W); never cleared
+        bool attempted = false;      // an attempt of this pair ran (re-queued after it)
     };
 
-    void offer(const Hash32& candidate, std::uint64_t server, const U128& claimed_work = {}) {
+    // `root_evidence`: a marked offer; one that finds its pair queued and not yet attempted marks it.
+    void offer(const Hash32& candidate, std::uint64_t server, const U128& claimed_work = {}, bool root_evidence = false) {
         if (excluded_.count(server) != 0) return;
         const Key k{candidate, server};
-        if (known_.count(k) != 0) return;  // queued, or attempted once
+        if (known_.count(k) != 0) {  // queued, or attempted once
+            if (root_evidence)
+                for (Pair& q : q_)
+                    if (q.candidate == candidate && q.server == server && !q.attempted) q.root_evidence = true;
+            return;
+        }
         known_.insert(k);
-        q_.push_back(Pair{candidate, server, claimed_work, ++seq_});
+        Pair np{candidate, server, claimed_work, ++seq_};
+        np.root_evidence = root_evidence;
+        q_.push_back(np);
+        // the server's pairs waiting for a new candidate: queued again, after it
+        std::vector<Pair> moved;
+        for (auto it = q_.begin(); it != q_.end();) {
+            if (it->server == server && it->waits_offer) {
+                moved.push_back(*it);
+                moved.back().waits_offer = false;
+                it = q_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        q_.insert(q_.end(), moved.begin(), moved.end());
     }
 
-    // The next pair (removed from the queue).
+    // The next pair not waiting on a P_r or a new candidate (removed from the queue).
     std::optional<Pair> next() {
-        if (q_.empty()) return std::nullopt;
-        const auto pick = q_.begin();
+        const auto pick =
+                std::find_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; });
+        if (pick == q_.end()) return std::nullopt;
         Pair p = *pick;
         q_.erase(pick);
         return p;
+    }
+    // The pairs that may be attempted now (not waiting on a P_r or a new candidate).
+    std::size_t ready() const {
+        return static_cast<std::size_t>(
+                std::count_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on && !p.waits_offer; }));
+    }
+    // The (cause, id) inputs pairs wait on.
+    std::vector<std::pair<Missing, Hash32>> waits() const {
+        std::vector<std::pair<Missing, Hash32>> v;
+        for (const Pair& p : q_) {
+            if (!p.waits_on) continue;
+            const std::pair<Missing, Hash32> k{p.waits_cause, *p.waits_on};
+            if (std::find(v.begin(), v.end(), k) == v.end()) v.push_back(k);
+        }
+        return v;
+    }
+    // The pairs waiting on `id` (nullopt: on any id) for `cause` (nullopt: any) may be attempted again; their count.
+    std::size_t release_waits(const std::optional<Hash32>& id, const std::optional<Missing>& cause = std::nullopt) {
+        std::size_t n = 0;
+        for (Pair& p : q_)
+            if (p.waits_on && (!id || *p.waits_on == *id) && (!cause || p.waits_cause == *cause)) {
+                p.waits_on.reset();
+                ++n;
+            }
+        return n;
     }
 
     void requeue(const Pair& p) {
@@ -971,12 +1055,17 @@ struct AttemptReport {
     std::uint32_t strike = 0;              // tokens of computed rows on the server's own bytes
     std::uint64_t alarms = 0;              // local alarms raised (claims, node-internal)
     std::string what;                      // a short reason
+    std::optional<Hash32> not_keyed;       // NodeInternal on a seed not keyed: the seed
     SpanBounds span;
     std::shared_ptr<const BoundWork> a_profile;  // A's bound work, read when the attempt took its L
     bool a_profile_read = false;
     bool force_young = false;              // ruling 47: the next attempt of this pair runs the young path
     std::uint32_t side_needs = 0;          // side branches forking at a prefix node below the root whose state (S(f),
                                            // or bins sealed on the branch) the attempt took from the server
+    std::optional<Hash32> unresolved_pr;   // NotServed on a Monero input not resolved: its id (the pair waits on it)
+    Missing unresolved_cause = Missing::MoneroBlock;  // its cause: MoneroBlock (a P_r), MissingWeights (a held block's)
+    bool side_unserved = false;            // NotServed on a side-headers reply with no header: the pair waits for a
+                                           // new candidate of its server
     std::unique_ptr<JoinedState> state;    // Completed: the attempt's state
 };
 
@@ -1032,6 +1121,8 @@ public:
     void set_known(std::function<bool(const Hash32&)> f) { known_ = std::move(f); }
     // The pair's young mark (the ruling-47 fallback): the whole chain [1, L] in full, no claim.
     void set_force_young(bool y) noexcept { force_young_ = y; }
+    // The pair's root-evidence mark: a fork at or above A's root and below its base needs E-78's condition (W).
+    void set_root_evidence(bool r) noexcept { root_evidence_ = r; }
 
 private:
     // ---- the result ----
@@ -1152,7 +1243,12 @@ private:
     std::optional<std::uint64_t> h_of(const ReceiptBodyV3& r) {
         std::uint64_t h = join_detail::height_of(in_, r);
         if (h == 0 && in_.fetch_context && in_.fetch_context(r.blob.prev_id, timeout_)) h = join_detail::height_of(in_, r);
-        if (h == 0) return std::nullopt;
+        if (h == 0) {
+            rep_.unresolved_pr = r.blob.prev_id;  // the attempt ends NotServed on it: the pair waits on it
+            rep_.unresolved_cause = Missing::MoneroBlock;
+            return std::nullopt;
+        }
+        rep_.unresolved_pr.reset();
         return h;
     }
     const CarrierHeader* header_at(std::uint64_t x) const {
@@ -1256,9 +1352,96 @@ private:
             const std::uint64_t f = a_->pos_of(id).value_or(x);
             const std::optional<std::uint64_t> ax1 = a_->joined_x1();
             const bool deep = (ax1 && f <= *ax1) || f < a_->store_base();
-            return deep ? true : fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
+            if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
+            // a root-evidence pair at a full node (no x1), the fork held (at or above A's root) below its base: W
+            if (root_evidence_ && !ax1) return w_condition(id, f);
+            return true;
         }
         scope_lo_ = lo;
+        return true;
+    }
+    // W: E-78's condition over the branch the attempt holds from f up to L, from A's own records at f; each header
+    // with the header path's rows at d (#6 h against the record, #8 t_origin == d, #7 the header fields against P_r's
+    // branch, #11 the PoW at d); the work against A's best read after the last hash (the header path's tie rule).
+    // Wins: in scope. Does not win, or a row fails: OutOfScope. An input it cannot decide (P_r's weights, the seed):
+    // NotServed on that input.
+    bool w_condition(const Hash32& f_id, std::uint64_t f) {
+        std::optional<WorkSeed> seed = a_->seed_at(f_id);
+        if (!seed) {  // an input W cannot decide: non-service
+            rep_.unresolved_pr.reset();
+            return fail(AttemptEnd::NotServed, "E-78's condition: no work state at the fork");
+        }
+        CarrierTree::SideFold st = std::move(seed->fold);
+        std::vector<CarrierAnnounce> ann;
+        std::vector<const CarrierHeader*> hs;
+        for (std::uint64_t x = f + 1; x <= rep_.L; ++x) {
+            const CarrierHeader* h = header_at(x);
+            if (h == nullptr) return fail(AttemptEnd::OutOfScope, "E-78's condition: a header from the fork up not held");
+            const std::uint64_t hh = join_detail::height_of(in_, h->own);
+            if (hh == 0) {
+                rep_.unresolved_pr = h->own.blob.prev_id;
+                rep_.unresolved_cause = Missing::MoneroBlock;
+                return fail(AttemptEnd::NotServed, "E-78's condition: a header's P_r not resolved");
+            }
+            ann.push_back(CarrierAnnounce{receipt_id(h->own), h->own.side.tip, hh, h->own.side.receipts_root,
+                                          h->own.side.ballot});
+            hs.push_back(h);
+        }
+        std::size_t k = 0;
+        std::optional<Missing> undecided;
+        Hash32 undecided_pr{};
+        std::string why;
+        const auto rows = [&](const CarrierAnnounce&, std::uint64_t d) {
+            const CarrierHeader& h = *hs[k++];
+            if (h.own.side.t_origin != d) {
+                why = "#8 t_origin " + std::to_string(h.own.side.t_origin) + " != d " + std::to_string(d);
+                return false;
+            }
+            const PrInfo pr = in_.resolve_pr ? in_.resolve_pr(h.own.blob.prev_id) : PrInfo{};
+            const HeaderFault hf = header_fields(h.own, encoded_length(h.own), pr.in);
+            if (hf == HeaderFault::SizeUndecided) {
+                undecided = Missing::MissingWeights;
+                undecided_pr = h.own.blob.prev_id;
+                return false;
+            }
+            if (header_fields_verdict(hf)) {
+                why = "#7 header fault " + std::to_string(static_cast<int>(hf));
+                return false;
+            }
+            const std::optional<Hash32> sd = in_.seed_of ? in_.seed_of(h.own.blob.prev_id) : std::nullopt;
+            if (!sd) {
+                undecided = Missing::Seed;
+                undecided_pr = h.own.blob.prev_id;
+                return false;
+            }
+            if (!join_detail::header_path_ok(in_, h)) {  // the PoW at t_origin == d
+                why = "#11 PoW below d " + std::to_string(d);
+                return false;
+            }
+            return true;
+        };
+        const std::vector<SideHeader> side = CarrierTree::step_side_headers(st, ann, rows);
+        U128 work = seed->cum_work;
+        for (std::size_t i = 0; i < side.size(); ++i) {
+            if (side[i].check != HeaderCheck::Passed) {
+                if (undecided && k == i + 1) {
+                    rep_.unresolved_pr = undecided_pr;
+                    rep_.unresolved_cause = *undecided;
+                    return fail(AttemptEnd::NotServed, "E-78's condition: an input not held");
+                }
+                if (why.empty() || k != i + 1) why = ann[i].parent != (i == 0 ? f_id : ann[i - 1].id) ? "the link" : "#6 h below the record";
+                return fail(AttemptEnd::OutOfScope, "E-78's condition: header " + std::to_string(f + 1 + i) + ": " + why);
+            }
+            work = ::c2pool::xmr::native::u128_add(work, U128{side[i].work, 0});
+        }
+        const std::optional<ChainTip> b = a_->best();  // read after the last hash
+        if (!b) {  // an input W cannot decide: non-service
+            rep_.unresolved_pr.reset();
+            return fail(AttemptEnd::NotServed, "E-78's condition: no best tip of A");
+        }
+        const Hash32 last = ann.empty() ? f_id : ann.back().id;
+        if (!side_work_wins(b->cum_work, b->id, work, last))
+            return fail(AttemptEnd::OutOfScope, "E-78's condition: the branch's work from the fork does not win");
         return true;
     }
     bool in_scope() {
@@ -1657,6 +1840,9 @@ private:
             CarrierRole role;
         };
         std::vector<Item> stack{Item{c0, role0}};
+        // the Monero input a context fetch just resolved for one item: the same item deferring on it again ends the
+        // attempt (no second fetch, no re-admission loop)
+        std::optional<std::tuple<Hash32, Missing, Hash32>> fetched;
         while (!stack.empty()) {
             const Item it = stack.back();
             const Hash32 id = receipt_id(it.c.own);
@@ -1749,10 +1935,25 @@ private:
                 case Missing::MoneroBlock:
                 case Missing::Seed:
                 case Missing::MissingBlock:
-                case Missing::MissingWeights:
+                case Missing::MissingWeights: {
+                    // the weights of a block the follower holds (a band DEFER on the floor): no context to fetch; the
+                    // pair waits on a RowWeights record
+                    if (*r.missing == Missing::MissingWeights && in_.monero != nullptr && in_.monero->block(r.fetch)) {
+                        rep_.unresolved_pr = r.fetch;
+                        rep_.unresolved_cause = Missing::MissingWeights;
+                        return fail(AttemptEnd::NotServed, "the weights of a held Monero block, not recorded");
+                    }
+                    const std::tuple<Hash32, Missing, Hash32> k{id, *r.missing, r.fetch};
+                    if (fetched && *fetched == k) {
+                        rep_.unresolved_pr = r.fetch;
+                        rep_.unresolved_cause = *r.missing;
+                        return fail(AttemptEnd::NotServed, "a fetched Monero input that did not resolve the DEFER");
+                    }
                     if (!in_.fetch_context || !in_.fetch_context(r.fetch, timeout_))
                         return fail(AttemptEnd::NotServed, "data any peer may serve, not resolved");
+                    fetched = k;
                     break;
+                }
                 case Missing::MissingBucket:
                     if (!fetch_below(r.fetch_bin)) return false;
                     break;
@@ -1766,7 +1967,12 @@ private:
     bool fetch_side_headers(const Hash32& id) {
         JoinedState& s = *st_;
         const ChainHeaders r = link_.headers(id, header_page(), timeout_);
-        if (r.status != LinkStatus::Served || r.headers.empty()) return fail(AttemptEnd::NotServed, "side headers not served");
+        if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "side headers not served");
+        // a reply with no header: NotServed, the pair waits for a new candidate of its server
+        if (r.headers.empty()) {
+            rep_.side_unserved = true;
+            return fail(AttemptEnd::NotServed, "side headers: the server holds no such branch");
+        }
         bool fresh = false;
         for (const CarrierHeader& h : r.headers) {
             const Hash32 hid = receipt_id(h.own);
@@ -1842,6 +2048,7 @@ private:
     std::uint64_t x0_ = 0;
     std::uint64_t pow_lo_ = 0;    // the lowest position (5)-checked so far (0 = none)
     bool force_young_ = false;    // the young path forced by the pair's mark (the ruling-47 fallback)
+    bool root_evidence_ = false;  // a root-evidence pair (W at a full node's fork below its base)
     std::optional<std::pair<Hash32, std::uint64_t>> named_;  // the page named to the link and not yet taken
     bool scope_done_ = false;     // the fork with A's best chain met (in scope: deep)
     std::uint64_t scope_lo_ = 0;  // the lowest position the scope scan has read (0: none)
@@ -1885,9 +2092,9 @@ public:
 
     // A server offers its best tip (HELLO; a trigger of 3.1): the pair is
     // queued in the order of first offer. A trigger never discards A.
-    void offer(const Hash32& candidate, JoinLink& server, const U128& claimed_work = {}) {
+    void offer(const Hash32& candidate, JoinLink& server, const U128& claimed_work = {}, bool root_evidence = false) {
         links_[server.peer()] = &server;
-        queue_.offer(candidate, server.peer(), claimed_work);
+        queue_.offer(candidate, server.peer(), claimed_work, root_evidence);
     }
     void disconnect(std::uint64_t server) {
         links_.erase(server);
@@ -1905,6 +2112,13 @@ public:
     bool rests_on_claims() const noexcept { return a() == nullptr; }
 
     const AttemptQueue& queue() const noexcept { return queue_; }
+    // The pair of the attempt taken from the queue and not yet applied (P-52: it lives); nullopt: none.
+    const std::optional<AttemptQueue::Pair>& running() const noexcept { return running_; }
+    // The attempt taken from the queue is not applied (the caller's store is poisoned): its pair no longer open.
+    void drop_running() noexcept { running_.reset(); }
+    std::size_t release_waits(const std::optional<Hash32>& id, const std::optional<Missing>& cause = std::nullopt) {
+        return queue_.release_waits(id, cause);
+    }
     const SwitchReport& last_switch() const noexcept { return switch_; }
 
     // Observes the attempt state while it runs (the caller's work between
@@ -1930,9 +2144,11 @@ public:
             if (!p) return std::nullopt;
             const auto li = links_.find(p->server);
             if (li == links_.end()) continue;
+            running_ = *p;
             JoinAttempt att(in_, *li->second, timeout_, a(), on_step_);
             att.set_known([this](const Hash32& tip) { return known_.count(tip) != 0; });
             att.set_force_young(p->young);
+            att.set_root_evidence(p->root_evidence);
             try {
                 return Attempted{*p, att.run(p->candidate)};
             } catch (const RandomxFailure& e) {  // node-internal: the attempt ends; no token; the pair stays queued
@@ -1942,12 +2158,14 @@ public:
                 rep.candidate = p->candidate;
                 rep.alarms = 1;
                 rep.what = e.what();
+                if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) rep.not_keyed = nk->seed;
                 return Attempted{*p, std::move(rep)};
             }
         }
     }
     AttemptReport apply(Attempted&& t) {
         const std::optional<AttemptQueue::Pair> p = t.pair;
+        running_.reset();
         AttemptReport rep = std::move(t.report);
         switch_ = SwitchReport{};
         switch (rep.end) {
@@ -1955,11 +2173,20 @@ public:
             case AttemptEnd::NotServed: {
                 // ruling 47: the pair's next attempt runs the young path (the mark rides the queue)
                 AttemptQueue::Pair q = *p;
+                q.attempted = true;
                 q.young = q.young || rep.force_young;
+                q.waits_on = rep.unresolved_pr;  // re-attempted once that input moves (release_waits)
+                q.waits_cause = rep.unresolved_cause;
+                q.waits_offer = rep.side_unserved;  // re-attempted once its server offers a new candidate
                 queue_.requeue(q);
                 break;
             }
-            case AttemptEnd::NodeInternal: queue_.requeue(*p); break;
+            case AttemptEnd::NodeInternal: {
+                AttemptQueue::Pair q = *p;
+                q.attempted = true;
+                queue_.requeue(q);
+                break;
+            }
             case AttemptEnd::Alarm:
             case AttemptEnd::Contradiction:
             case AttemptEnd::Unplaceable:
@@ -1999,6 +2226,7 @@ private:
     std::unique_ptr<JoinedState> adopted_;
     const AdoptedChain* own_ = nullptr;
     std::set<Hash32> known_;
+    std::optional<AttemptQueue::Pair> running_;
     SwitchReport switch_;
     std::function<void(JoinedState&, std::uint64_t)> on_step_;
 };

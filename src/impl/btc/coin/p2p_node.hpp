@@ -7,6 +7,7 @@
 #include "compact_blocks.hpp"
 #include "mempool.hpp"
 #include "idle_progress_gate.hpp"
+#include "bip339.hpp"
 
 #include <memory>
 
@@ -84,8 +85,12 @@ private:
     bool m_peer_supports_cmpct{false};
     uint64_t m_peer_cmpct_version{0};
     bool m_peer_wants_cmpct_announce{false};
-    // BIP 339 wtxidrelay state
+    // BIP 339 wtxidrelay state: the peer's (before its verack) and ours
     bool m_peer_wtxidrelay{false};
+    bool m_wtxidrelay_sent{false};
+    // Sees each BIP 339 handshake message and getdata this driver sends
+    // (tests: a driver without a connection writes nowhere).
+    std::function<void(const std::string& command, const std::vector<inventory_type>& invs)> m_write_observer;
     // Peer metadata from version message
     uint64_t m_peer_services{0};
     uint32_t m_peer_version{0};          // protocol version (e.g. 70016)
@@ -119,6 +124,15 @@ private:
     // Raw block parser: if set, re-parses DOGE AuxPoW full blocks from raw P2P bytes.
     using RawBlockParser = std::function<BlockType(const uint8_t*, size_t)>;
     RawBlockParser m_raw_block_parser;
+    // Fetch filter for announced items: consulted before the getdata for an
+    // announced block (inv, BIP 130 headers announcement) or transaction
+    // (inv); false skips that item. Unset: every announced item is fetched.
+    using FetchFilter = std::function<bool(const uint256& hash, bool is_block)>;
+    FetchFilter m_fetch_filter;
+    // Called with the entry count of every headers message, an empty one
+    // included (new_headers fires only for a non-empty one). Unset: nothing.
+    using HeadersMessageCallback = std::function<void(size_t count)>;
+    HeadersMessageCallback m_on_headers_message;
 
 public:
     NodeP2P(io::io_context* context, btc::interfaces::Node* coin, config_t* config,
@@ -151,6 +165,8 @@ public:
     {
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_peer_wtxidrelay = false;   // BIP 339 is negotiated per connection
+        m_wtxidrelay_sent = false;
         m_idle_gate.reset();   // fresh Connection -> fresh progress high-water mark
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
 
@@ -188,6 +204,8 @@ public:
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_peer_wtxidrelay = false;
+        m_wtxidrelay_sent = false;
         m_idle_gate.reset();
         m_peer.reset();
     }
@@ -214,6 +232,17 @@ public:
     void set_idle_eviction_enabled(bool enabled) { m_eviction_enabled = enabled; }
 
     /// Send BIP 35 mempool request — ask peer to announce all mempool txs via inv.
+    /// Write `msg` to the connection (none: nowhere), after the write
+    /// observer saw its command and, for a getdata, its inventory.
+    void send_message(std::unique_ptr<RawMessage>& msg, const char* command,
+                      const std::vector<inventory_type>& invs = {})
+    {
+        if (m_write_observer)
+            m_write_observer(command, invs);
+        if (m_peer)
+            m_peer->write(msg);
+    }
+
     void send_mempool() {
         if (!m_peer) return;
         auto msg = message_mempool::make_raw();
@@ -307,6 +336,14 @@ public:
     /// Set custom raw block parser (for DOGE AuxPoW full blocks).
     void set_raw_block_parser(RawBlockParser p) { m_raw_block_parser = std::move(p); }
 
+    /// Set the fetch filter for announced blocks and transactions (unset by
+    /// default: every announced item is fetched).
+    void set_fetch_filter(FetchFilter f) { m_fetch_filter = std::move(f); }
+
+    /// Set the callback for every headers message's entry count (unset by
+    /// default).
+    void set_on_headers_message(HeadersMessageCallback cb) { m_on_headers_message = std::move(cb); }
+
     /// Send getaddr to request peer addresses.
     void send_getaddr()
     {
@@ -338,6 +375,35 @@ public:
         }
     }
 
+    /// Request a transaction via getdata (MSG_WITNESS_TX, BIP 144) by its
+    /// txid: for an id a peer announced by txid (MSG_TX).
+    void request_tx(const uint256& txid)
+    {
+        const std::vector<inventory_type> invs{inventory_type(inventory_type::witness_tx, txid)};
+        auto msg = message_getdata::make_raw(invs);
+        send_message(msg, "getdata", invs);
+    }
+
+    /// Request transactions by wtxid (getdata MSG_WTX, BIP 339): for ids a
+    /// wtxidrelay peer announced (MSG_WTX).
+    void request_wtx(const std::vector<uint256>& wtxids)
+    {
+        if (wtxids.empty())
+            return;
+        std::vector<inventory_type> v;
+        v.reserve(wtxids.size());
+        for (const auto& h : wtxids)
+            v.emplace_back(inventory_type::wtx, h);
+        auto msg = message_getdata::make_raw(v);
+        send_message(msg, "getdata", v);
+    }
+
+    /// Tests: sees each BIP 339 handshake message and getdata sent.
+    void set_write_observer(std::function<void(const std::string&, const std::vector<inventory_type>&)> f)
+    {
+        m_write_observer = std::move(f);
+    }
+
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     /// Works for any block regardless of MWEB support.
     void request_block(const uint256& block_hash)
@@ -351,7 +417,10 @@ public:
 
     /// Whether this peer supports compact blocks (BIP 152).
     bool supports_compact_blocks() const { return m_peer_supports_cmpct; }
+    /// The peer sent wtxidrelay (before its verack).
     bool peer_wtxidrelay() const { return m_peer_wtxidrelay; }
+    /// BIP 339 negotiated: both sides sent wtxidrelay before verack.
+    bool wtxidrelay_negotiated() const { return m_peer_wtxidrelay && m_wtxidrelay_sent; }
     /// Peer's service flags from version message (for NODE_BLOOM check etc.)
     uint64_t peer_services() const { return m_peer_services; }
     /// Check if peer supports NODE_BLOOM (required for BIP 35 mempool).
@@ -360,6 +429,9 @@ public:
     /// Peer metadata accessors
     uint32_t peer_version() const { return m_peer_version; }
     const std::string& peer_subver() const { return m_peer_subver; }
+    /// The address this connection dials (display: the dashboard's peer row).
+    std::string peer_address() const { return m_target_addr.to_string(); }
+    const NetService& peer_service() const { return m_target_addr; }
     uint32_t peer_start_height() const { return m_peer_start_height; }
     int64_t peer_uptime_sec() const {
         return std::chrono::duration_cast<std::chrono::seconds>(
@@ -469,6 +541,11 @@ public:
     //[x][x][x] void handle_message_headers(std::shared_ptr<coind::messages::message_headers> msg, CoindProtocol* protocol); //
 
 private:
+    bool wants_fetch(const uint256& hash, bool is_block) const
+    {
+        return !m_fetch_filter || m_fetch_filter(hash, is_block);
+    }
+
     void ensure_timeout_timer()
     {
         if (!m_timeout_timer)
@@ -566,24 +643,32 @@ private:
         // Notify header chain of peer's tip height for fast-sync scrypt skip.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
+        // BIP 339: wtxidrelay before our verack, to a peer at 70016 or above.
+        if (bip339::send_wtxidrelay(msg->m_version)) {
+            auto wtxidrelay_msg = message_wtxidrelay::make_raw();
+            send_message(wtxidrelay_msg, "wtxidrelay");
+            m_wtxidrelay_sent = true;
+        }
         auto verack_msg = message_verack::make_raw();
-        m_peer->write(verack_msg);
+        send_message(verack_msg, "verack");
     }
 
     ADD_P2P_HANDLER(verack)
     {
-        m_peer->init_requests(
-            [&](uint256 hash)
-            {
-                auto getdata_msg = message_getdata::make_raw({inventory_type(inventory_type::block, hash)});
-                m_peer->write(getdata_msg);
-            },
-            [&](uint256 hash)
-            {
-                auto getheaders_msg = message_getheaders::make_raw(1, {}, hash);
-                m_peer->write(getheaders_msg);
-            }
-        );
+        if (m_peer) {
+            m_peer->init_requests(
+                [&](uint256 hash)
+                {
+                    auto getdata_msg = message_getdata::make_raw({inventory_type(inventory_type::block, hash)});
+                    m_peer->write(getdata_msg);
+                },
+                [&](uint256 hash)
+                {
+                    auto getheaders_msg = message_getheaders::make_raw(1, {}, hash);
+                    m_peer->write(getheaders_msg);
+                }
+            );
+        }
 
         m_handshake_complete = true;
         m_idle_gate.reset();
@@ -603,12 +688,12 @@ private:
 
         // BIP 130: request header-first block announcements
         // DOGE Core may not fully support BIP 130 — skip to avoid misbehaving score
-        if (!is_doge) {
+        if (!is_doge && m_peer) {
             auto msg_sendheaders = message_sendheaders::make_raw();
             m_peer->write(msg_sendheaders);
         }
         // BIP 152: compact blocks — DOGE doesn't support segwit compact blocks (v2)
-        if (!is_doge) {
+        if (!is_doge && m_peer) {
             auto msg_cmpct = message_sendcmpct::make_raw(false, 2);
             m_peer->write(msg_cmpct);
         }
@@ -661,11 +746,13 @@ private:
         for (auto& inv : msg->m_invs)
         {
             auto btype = inv.base_type();
-            // BIP 339: MSG_WTX (type 5) uses wtxid instead of txid.
-            // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
-            // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
+            // BIP 339: an MSG_WTX (type 5) inv carries a wtxid; once
+            // wtxidrelay is negotiated it is asked for with getdata MSG_WTX.
+            // One from a peer that did not negotiate it is ignored.
             if (inv.m_type == inventory_type::wtx) {
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (bip339::ask_for(true, wtxidrelay_negotiated()) == bip339::TxAsk::wtx_by_wtxid
+                    && wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::wtx, inv.m_hash));
                 continue;
             }
 
@@ -675,16 +762,20 @@ private:
                 // Always request with witness (MSG_WITNESS_TX) so segwit
                 // transactions arrive with their witness data intact.
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
-                // fail CheckQueue when included in blocks.
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                // fail CheckQueue when included in blocks. A wtxidrelay
+                // peer's MSG_TX inv is ignored (BIP 339).
+                if (bip339::ask_for(false, wtxidrelay_negotiated()) == bip339::TxAsk::witness_tx_by_txid
+                    && wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
                 // BTC advertises NODE_WITNESS — getdata for blocks must use
                 // MSG_WITNESS_BLOCK (0x40000002) per BIP 144, otherwise the
                 // peer drops witness data on the wire.
-                vinv.push_back(inventory_type(
-                    inventory_type::witness_block, inv.m_hash));
+                if (wants_fetch(inv.m_hash, true))
+                    vinv.push_back(inventory_type(
+                        inventory_type::witness_block, inv.m_hash));
                 break;
             case inventory_type::filtered_block:
             case inventory_type::cmpct_block:
@@ -700,7 +791,7 @@ private:
         if (!vinv.empty())
         {
             auto msg_getdata = message_getdata::make_raw(vinv);
-            m_peer->write(msg_getdata);
+            send_message(msg_getdata, "getdata", vinv);
         }
     }
 
@@ -776,6 +867,9 @@ private:
             }
         }
 
+        if (m_on_headers_message)
+            m_on_headers_message(vheaders.size());
+
         if (!vheaders.empty()) {
             m_coin->new_headers.happened(vheaders);
 
@@ -787,6 +881,8 @@ private:
                 for (auto& hdr : vheaders) {
                     auto packed = pack(hdr);
                     auto bhash = Hash(packed.get_span());
+                    if (!wants_fetch(bhash, true))
+                        continue;
                     auto getdata_msg = message_getdata::make_raw(
                         {inventory_type(inventory_type::witness_block, bhash)});
                     m_peer->write(getdata_msg);
@@ -1068,7 +1164,12 @@ private:
 
     ADD_P2P_HANDLER(wtxidrelay)
     {
-        // BIP 339: Peer wants wtxid-based tx relay
+        // BIP 339: the peer wants wtxid-based tx relay. Only before its
+        // verack; one after is ignored.
+        if (m_handshake_complete) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] wtxidrelay after verack: ignored";
+            return;
+        }
         m_peer_wtxidrelay = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] Peer supports wtxidrelay (BIP 339)";
     }

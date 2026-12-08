@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,8 +31,15 @@ public:
     /**
      * @brief Construct sharechain storage for a specific network
      * @param network_name Name of the network (mainnet/testnet)
+     *
+     * A sharechain DB another c2pool holds (the same --data-dir) is waited
+     * for, `lock_attempts` opens `lock_wait` apart (a restart overlapping the
+     * process it replaces); still held, the process exits with an error: a
+     * node without its sharechain store would lose every share it records.
+     * Any other open failure leaves the node without persistence, as before.
      */
-    explicit SharechainStorage(const std::string& network_name);
+    explicit SharechainStorage(const std::string& network_name, int lock_attempts = 5,
+                               std::chrono::milliseconds lock_wait = std::chrono::seconds(2));
     
     /**
      * @brief Destructor with cleanup
@@ -161,6 +169,9 @@ public:
     /// Batch-mark shares as verified in LevelDB metadata.
     bool mark_shares_verified(const std::vector<uint256>& hashes);
 
+    /// Batch-clear the verified flag in LevelDB metadata (shares are kept).
+    bool mark_shares_unverified(const std::vector<uint256>& hashes);
+
     /// Batch-mark verified + persist pow_hash in one write.
     bool mark_shares_verified_with_pow(const std::vector<std::pair<uint256, uint256>>& hash_pow_pairs);
 
@@ -190,6 +201,11 @@ public:
      * @return Vector of share hashes
      */
     std::vector<uint256> get_shares_by_height_range(uint64_t start_height, uint64_t end_height);
+
+    /// Every stored share as its own index record names it (hash, absheight,
+    /// verified), sorted by (absheight, hash) — read from the index records,
+    /// not the height index. See core::SharechainLevelDBStore::scan_share_index.
+    bool scan_share_index(std::vector<core::SharechainLevelDBStore::IndexEntry>& out);
     
     /**
      * @brief Schedule periodic maintenance tasks

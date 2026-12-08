@@ -1719,7 +1719,8 @@ void contract() {
             check(nc.verdict == AdmitVerdict::AdmitPending && m.keys.computations() == 0,
                   "extension point: a NotComputed #12 is not run (key-cache counter 0)");
             dv.only_tip.reset();
-            // row 31 (Live) on a claim basis: a dead placement -> ClaimAlarm; a live one is placed
+            // row 31 (Live) on a claim basis: a dead placement is placed with weight 0, as with claims == nullptr
+            // (ruling 62); a live one is placed
             {
                 std::uint64_t tp = 59;
                 while (tp % 12 != 11) --tp;
@@ -1733,11 +1734,12 @@ void contract() {
                 const std::size_t al = m.alarm.count();
                 const pb::AdmitResult d1 = admit(m, cd), l1 = admit(m, cl);
                 check(d0.verdict == AdmitVerdict::AdmitCarrier && d0.placements.size() == 1 && !d0.placements[0].live
-                              && deferred(d1, Missing::ClaimAlarm) && d1.row == RowId::R31 && d1.alarm && d1.strike == 0
-                              && m.alarm.count() == al + 1 && m.alarm.last()->basis == pb::Basis::ClaimSpan
+                              && d1.verdict == AdmitVerdict::AdmitCarrier && d1.placements.size() == 1 && !d1.placements[0].live
+                              && d1.placements[0].id == d0.placements[0].id && !d1.alarm && d1.strike == 0
+                              && m.alarm.count() == al
                               && l1.verdict == AdmitVerdict::AdmitCarrier && l1.placements.size() == 1 && l1.placements[0].live,
-                      "extension point: row 31 on a ClaimSpan basis: a dead placement -> DEFER + local alarm, 0 tokens "
-                      "(claims == nullptr: placed with weight 0); a live one placed (" + desc(d1) + ")");
+                      "extension point: row 31 on a ClaimSpan basis: a dead placement is placed with weight 0, no alarm, "
+                      "0 tokens (as with claims == nullptr; ruling 62); a live one placed (" + desc(d1) + ")");
             }
             // row 17 (Walk) on a claim basis: a walk that does not pass -> ClaimAlarm
             {
@@ -1954,6 +1956,52 @@ void p49() {
 }
 
 // ---------------------------------------------------------------------------
+// Rows 5 / 19 with 8 / 23: P_r held on resolve_pr_on_branch, a main row 30 below P_r neither held nor seeded
+// ---------------------------------------------------------------------------
+void median_short() {
+    run_part("rows 5 / 19 median", [] {
+        KatNet net;
+        KatNode n(net, kJ0);
+        const std::vector<pb::Hash32> chain = pipeline_chain(n, 12);
+        if (chain.empty()) return;  // the harness printed its FAIL line
+        const pb::Hash32 L = chain.back();
+        const std::uint64_t hc = h_pos(13);
+        const pb::Hash32 p_r = mon_block(hc - 1);
+        KatMoneroRows holed = net.rows;
+        const std::size_t erased = holed.rows.erase(mon_block(hc - 31));
+        const pb::FollowerBranchView hv(holed), fv(net.rows);
+        const auto on_branch = [](const pb::FollowerBranchView& v, const KatMoneroRows& rows) {
+            return [vp = &v, rp = &rows](const pb::Hash32& id) {
+                return pb::resolve_pr_on_branch(*vp, *rp, id, [vp](const pb::Hash32& x) -> std::optional<std::uint8_t> {
+                    return vp->block(x) ? std::optional<std::uint8_t>(16) : std::nullopt;
+                });
+            };
+        };
+        const pb::PrInfo ph = on_branch(hv, holed)(p_r), pf = on_branch(fv, net.rows)(p_r);
+        check(erased == 1 && ph.status == pb::PrInfo::Status::Held && !ph.in.median60.has_value()
+                      && pf.status == pb::PrInfo::Status::Held && pf.in.median60.has_value() && ph.height == pf.height,
+              "row 5: P_r held, its parent 30 below not held -> Held, no median; held -> median60");
+        pb::AdmitEnv eh = n.env();
+        eh.resolve_pr = on_branch(hv, holed);
+        pb::AdmitEnv ef = n.env();
+        ef.resolve_pr = on_branch(fv, net.rows);
+        const Tweak low = [&](pb::ReceiptBodyV3& r) { r.blob.timestamp = mon_ts(hc - 41); };
+        const std::vector<std::uint8_t> f = frame_of(carrier_on(n, L, hc, {}, 1, 9950, low));
+        const pb::AdmitResult ch = pb::admit_carrier(eh, f, CarrierRole::Frame);
+        const pb::AdmitResult cf = pb::admit_carrier(ef, f, CarrierRole::Frame);
+        check(ch.row != RowId::R5 && ch.row != RowId::R8 && ch.strike == 0,
+              "row 5 / 8: no median -> judged on (" + desc(ch) + ")");
+        check(is(cf, AdmitVerdict::Strike, RowId::R8), "row 8: timestamp below median60 -> STRIKE (" + desc(cf) + ")");
+        const std::vector<std::uint8_t> rb = bytes_of(body_on(n, L, hc, 2, 9951, low));
+        const pb::AdmitResult rh = pb::admit_receipt(eh, rb, pb::Role::Pending);
+        const pb::AdmitResult rf = pb::admit_receipt(ef, rb, pb::Role::Pending);
+        check(rh.row != RowId::R19 && rh.row != RowId::R23 && rh.strike == 0,
+              "row 19 / 23: no median -> judged on (" + desc(rh) + ")");
+        check(is(rf, AdmitVerdict::Strike, RowId::R23), "row 23: timestamp below median60 -> STRIKE (" + desc(rf) + ")");
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Rows 18, 19, the window inputs on P_t's branch, the bucket fetch
 // ---------------------------------------------------------------------------
 void rows_more() {
@@ -1982,9 +2030,33 @@ void rows_more() {
         if (side.empty()) return;  // the harness printed its FAIL line
         const pb::Hash32 sp = side.back();  // position 58 on the side branch
         const pb::ReceiptBodyV3 rs = body_on(m, side[25], m.node(side[25]).h + 1, 12, 9804);
-        const pb::AdmitResult a = admit(m, carrier_on(m, sp, m.node(sp).H, {rs}, 1, 9805));
-        check(deferred(a, Missing::EpochGrace) && a.strike == 0,
-              "row 3 / 18: x > f + GRACE -> DEFER although t's branch is held (" + desc(a) + ")");
+        const pb::CarrierBodyV3 cs = carrier_on(m, sp, m.node(sp).H, {rs}, 1, 9805);
+        const pb::AdmitResult a = admit(m, cs);
+        check(is(a, AdmitVerdict::Defer, RowId::R3) && deferred(a, Missing::EpochGrace) && a.strike == 0,
+              "row 3: x > f + GRACE -> DEFER EpochGrace, strike 0 (" + desc(a) + ")");
+        // the receipt on side[25] unsolicited: x 57, f 30
+        const pb::AdmitResult u = pb::admit_receipt(m.env(), bytes_of(rs), pb::Role::Pending);
+        check(is(u, AdmitVerdict::Defer, RowId::R18) && deferred(u, Missing::EpochGrace) && u.strike == 0
+                      && u.peer_tokens.empty() && u.fetch == pb::Hash32{},
+              "row 18: unsolicited, x > f + GRACE -> DEFER EpochGrace, strike 0, no fetch (" + desc(u) + ")");
+        // w: the side branch made heavier (to 62), its best
+        KatNode w(m);
+        const std::vector<pb::Hash32> ext = scaffold_chain(w, sp, 4, 0x27, h_pos, 3);
+        if (ext.empty()) return;  // the harness printed its FAIL line
+        pb::LaneBatch wb;  // the switch place_admitted leaves to its caller (SwitchToCaller)
+        const bool bests = w.tree.best().id == ext.back() && w.store.switch_best(ext.back(), &wb) == pb::SwitchVerdict::Switched
+                           && w.store.best_tip() == ext.back() && m.store.best_tip() == L;
+        const pb::AdmitResult aw = admit(w, cs);
+        check(bests && aw.verdict == AdmitVerdict::AdmitCarrier && aw.strike == 0,
+              "row 3: the same frame, best on the side branch at 62 -> CARRIER (" + desc(aw) + ")");
+        // c on L (60) carrying the receipt on side[25]: w.f 30, x 57
+        const pb::CarrierBodyV3 cx = carrier_on(m, L, hc, {rs}, 1, 9807);
+        const pb::AdmitResult ax = admit(m, cx), awx = admit(w, cx);
+        check(is(ax, AdmitVerdict::Defer, RowId::R18) && deferred(ax, Missing::EpochGrace) && ax.body == 1
+                      && ax.strike == 0 && ax.peer_tokens.empty(),
+              "row 18: carried, x > f + GRACE -> DEFER EpochGrace, strike 0 (" + desc(ax) + ")");
+        check(is(awx, AdmitVerdict::Defer, RowId::R3) && deferred(awx, Missing::EpochGrace) && awx.strike == 0,
+              "row 3: the same frame, best on the side branch at 62 -> DEFER EpochGrace, strike 0 (" + desc(awx) + ")");
         // CLAIMED below a joiner's p0 (an AR seeded by seed_joiner)
         KatNode j(n);
         j.ar.seed_joiner(j.node(L).rs, j.node(L).pos + 1);
@@ -2180,6 +2252,97 @@ void smoke() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// The coinbase-internal count: rows 10, 26 and 27 with NodeInternal; row 12 not
+// ---------------------------------------------------------------------------
+void coinbase_internal() {
+    run_part("coinbase-internal count", [] {
+        KatNet net;
+        KatNode n(net, kJ0);
+        const std::vector<pb::Hash32> chain = pipeline_chain(n, 60);
+        if (chain.empty()) return;  // the harness printed its FAIL line
+        const pb::Hash32 L = chain.back();  // position 60
+        const pb::Hash32 T = chain[58];     // position 59
+        const std::uint64_t hL = n.node(L).h;
+        const std::uint64_t hc = h_pos(61);
+        check(n.alarm.count() == 0 && pb::coinbase_internal_count(n.alarm) == 0, "coinbase-internal: 0 on the pipeline chain");
+        // window(tip, 16) with W + 1 in the cache: the coinbase row's node-internal outcome
+        const auto bad_window = [&](const pb::Hash32& tip) {
+            n.windows = pb::WindowCache{};
+            (void)n.windows.get(tip, 16, [&] {
+                pb::TipWindow w = pb::evaluate_window_at(n.store, tip, n.prev_of(tip), n.mon, 16, net.author_id);
+                pb::Window bad = *w.window;
+                bad.W += pb::Work(1);
+                w.window = std::make_shared<const pb::Window>(bad);
+                return w;
+            });
+        };
+        // row 10: the own body of a carrier on L
+        {
+            const pb::CarrierBodyV3 c = carrier_on(n, L, hc, {}, 1, 6000);
+            bad_window(L);
+            const std::uint64_t rx0 = n.rx_calls;
+            const pb::AdmitResult a = admit(n, c);
+            n.windows = pb::WindowCache{};
+            check(is(a, AdmitVerdict::Defer, RowId::R10) && a.missing == Missing::NodeInternal && a.alarm && a.strike == 0
+                          && n.rx_calls == rx0 && n.alarm.count_of(RowId::R10, Missing::NodeInternal) == 1
+                          && pb::coinbase_internal_count(n.alarm) == 1,
+                  "coinbase-internal: row 10 node-internal (the own body) -> 1 (" + desc(a) + ")");
+        }
+        // row 26: a pending receipt on L
+        {
+            const pb::ReceiptBodyV3 r = body_on(n, L, hL + 1, 18, 6010);
+            bad_window(L);
+            const pb::AdmitResult a = pb::admit_receipt(n.env(), bytes_of(r), pb::Role::Pending);
+            n.windows = pb::WindowCache{};
+            check(is(a, AdmitVerdict::Defer, RowId::R26) && a.missing == Missing::NodeInternal && a.alarm && a.strike == 0
+                          && n.alarm.count_of(RowId::R26, Missing::NodeInternal) == 1
+                          && pb::coinbase_internal_count(n.alarm) == 2,
+                  "coinbase-internal: row 26 node-internal (a pending receipt) -> 2 (" + desc(a) + ")");
+        }
+        // row 26: a carried body on T in a carrier on L
+        {
+            const pb::ReceiptBodyV3 r = body_on(n, T, n.node(T).h + 1, 19, 6020);
+            const pb::CarrierBodyV3 c = carrier_on(n, L, hc, {r}, 1, 6021);
+            bad_window(T);
+            const pb::AdmitResult a = admit(n, c);
+            n.windows = pb::WindowCache{};
+            check(is(a, AdmitVerdict::Defer, RowId::R26) && a.missing == Missing::NodeInternal && a.alarm && a.body == 1
+                          && n.alarm.count_of(RowId::R26, Missing::NodeInternal) == 2
+                          && pb::coinbase_internal_count(n.alarm) == 3,
+                  "coinbase-internal: row 26 node-internal (a carried body) -> 3 (" + desc(a) + ")");
+        }
+        // control: the row-12 events (RandomX false: BAN; the seed missing: DEFER) do not count
+        {
+            const std::uint64_t ci = pb::coinbase_internal_count(n.alarm);
+            const pb::CarrierBodyV3 c = carrier_on(n, L, hc, {}, 1, 6030);
+            n.bad_pow.insert(pb::receipt_id(c.own));
+            const pb::AdmitResult a = admit(n, c);
+            n.bad_pow.clear();
+            n.no_seed.insert(c.own.blob.prev_id);
+            const pb::AdmitResult b = admit(n, c);
+            n.no_seed.clear();
+            check(is(a, AdmitVerdict::Ban, RowId::R12) && is(b, AdmitVerdict::Defer, RowId::R12) && b.missing == Missing::Seed
+                          && pb::coinbase_internal_count(n.alarm) == ci,
+                  "coinbase-internal: the row-12 events (RandomX BAN, seed DEFER) do not count");
+        }
+        // the rows of the count on a sink: 10, 26, 27 with NodeInternal; row 12 and a claim alarm not
+        {
+            pb::AlarmSink s;
+            s.raise(RowId::R12, pb::Basis::Computed, pb::Hash32{}, Missing::NodeInternal);
+            check(s.count_of(RowId::R12, Missing::NodeInternal) == 1 && pb::coinbase_internal_count(s) == 0,
+                  "coinbase-internal: a row-12 node-internal alarm -> 0");
+            s.raise(RowId::R10, pb::Basis::Computed, pb::Hash32{}, Missing::NodeInternal);
+            s.raise(RowId::R26, pb::Basis::Computed, pb::Hash32{}, Missing::NodeInternal);
+            s.raise(RowId::R27, pb::Basis::Computed, pb::Hash32{}, Missing::NodeInternal);
+            s.raise(RowId::R10, pb::Basis::ClaimSpan, pb::Hash32{}, Missing::ClaimAlarm);
+            s.raise(RowId::R29, pb::Basis::Computed, pb::Hash32{}, Missing::NodeInternal);
+            check(s.count() == 6 && pb::coinbase_internal_count(s) == 3,
+                  "coinbase-internal: rows 10, 26, 27 node-internal -> 3; row 12, row 29, a claim alarm -> 0");
+        }
+    });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2197,6 +2360,8 @@ int main(int argc, char** argv) {
     run("contract", contract);
     run("p49", p49);
     run("rows_more", rows_more);
+    run("median_short", median_short);
     run("deep_walk", deep_walk);
+    run("coinbase_internal", coinbase_internal);
     return finish("v37_xmr_pathb_admit_kat");
 }

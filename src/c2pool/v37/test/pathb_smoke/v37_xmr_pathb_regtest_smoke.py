@@ -57,6 +57,16 @@
 #             (--pathb-regtest-k30 2,4,8: G of its own) and a kind-2
 #             deployment file naming epoch 1, which the build lacks: HOLD at
 #             fixed - 1; the job counter stops; no strike
+# After the parts (checks "lines", every run of the daemon under test):
+#   every status block has one `  time: t=<unix ms>` line before the next
+#   block; t rises within a run and lies within the rig's run; every
+#   `relay: caught up (` line is a known form ending ` at pos <n>
+#   t=<unix ms>`, t within the rig's run and at most the next block's t
+#   (at least one such line when the part pool ran); every status block has
+#   one `  roots: tip=` line, the tip of the last `template <n>: tip=` line
+#   before it (`-` when window_root and mmr_root are `-`); every polled
+#   /xmr/pathb answer carries roots_tip (64 hex, empty when window_root is
+#   empty), the tip of a `template <n>: tip=` line of its node
 # Inputs: --daemon (the c2pool-v37-xmr under test); XMR_REGTEST_MONEROD,
 # XMR_REGTEST_WALLET_RPC (default: beside monerod), XMR_PATHB_SMOKE_OLD_BINARY
 # (the old binary; the part "old" needs it). A missing monerod, wallet-rpc
@@ -108,10 +118,19 @@ RELAY_RE = re.compile(r"^  relay: peers in=(\d+) out=(\d+) ready=(\d+) \| hello 
 JOIN_RE = re.compile(r"\| join tickets=(\d+) attempts=(\d+) strikes=(\d+)")
 OWN_RE = re.compile(r"own receipts=(\d+) \(carrier (\d+), pending (\d+)")
 REPEND_RE = re.compile(r"relay: re-pend offer (\d+) receipt\(s\) to (\d+) peer\(s\):((?: [0-9a-f]{12})*)")
+PEND_RE = re.compile(r"^  verdicts: .*R30/pending=(\d+)", re.M)
+SWACC_RE = re.compile(r"switches: re-pended=(\d+) carried=(\d+) sealed-pending=(\d+) evicted=(\d+) watched=(\d+) lost=(\d+)")
 FOLLOW_RE = re.compile(r"^\[follow-only\] follow h=(\d+) id=([0-9a-f]{64}) prev=([0-9a-f]{64}) "
                        r"event=(extend|reorg|orphan) depth=(\d+) tip=(\d+)")
 TEMPLATE_RE = re.compile(r"^\[follow-only\] template h=(\d+) (.*)$")
 WIRE_RE = re.compile(r"wire RPC to monerod: TOTAL=(\d+)")
+TIME_RE = re.compile(r"^  time: t=(\d+)$")
+ROOTS_RE = re.compile(r"^  roots: tip=([0-9a-f]{16}|-)$")
+TPL_TIP_RE = re.compile(r"^template \d+: tip=([0-9a-f]{16}) ")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CAUGHT_RE = re.compile(r"^  relay: caught up \((.*)\) at pos (\d+) t=(\d+)$")
+CAUGHT_FORMS = ("the catch-up from every HELLO peer ended by its done test",
+                "a join attempt completed; rule (4) kept the node's chain")
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +331,7 @@ class WebPoller:
         self.last = {}      # name -> last answer
         self.pend = {}      # name -> every pending receipt id (12 hex digits) seen since clear_pending
         self.hist = {}      # name -> [(monotonic time, switches, set(pending ids))] since clear_pending
+        self.roots = {}     # name -> answers, answers without roots_tip, malformed, roots tips (16 hex), off best_tip
         self.lock = threading.Lock()
         self.stop_ev = threading.Event()
         self.t = threading.Thread(target=self._run, daemon=True)
@@ -346,6 +366,16 @@ class WebPoller:
                         (time.monotonic(), int(pb.get("switches", -1)), set(pb.get("pending_ids", []))))
                     self.seen.setdefault(name, {}).setdefault(tip, set()).add(
                         (pb.get("window_root", ""), sum(amounts), amounts))
+                    r = self.roots.setdefault(name, {"n": 0, "absent": 0, "bad": 0, "tips": set(), "other": 0})
+                    r["n"] += 1
+                    rt = pb.get("roots_tip")
+                    if rt is None:
+                        r["absent"] += 1
+                    elif (rt == "") != (pb.get("window_root", "") == "") or (rt and not HEX64_RE.match(rt)):
+                        r["bad"] += 1
+                    elif rt:
+                        r["tips"].add(rt[:16])
+                        r["other"] += 1 if rt != tip else 0
             self.stop_ev.wait(0.4)
 
     def get(self, name):
@@ -364,6 +394,10 @@ class WebPoller:
     def pending_seen(self, name):
         with self.lock:
             return set(self.pend.get(name, set()))
+
+    def roots_seen(self):
+        with self.lock:
+            return {n: dict(v, tips=set(v["tips"])) for n, v in self.roots.items()}
 
     def views_at(self, name, tip):
         with self.lock:
@@ -444,6 +478,7 @@ class Rig:
         self.nodes = {}
         self.runs = {}
         self.found = []
+        self.t0_ms = int(time.time() * 1000)
 
     # ---- processes ----
     def start(self, name, argv, cwd=None, nice=True):
@@ -896,6 +931,10 @@ class Rig:
             own0 = OWN_RE.findall(self.nodes["C"].text())
             c_carriers0 = int(own0[-1][1]) if own0 else 0
             offers0 = {n: len(REPEND_RE.findall(self.nodes[n].text())) for n in "ABC"}
+            acc0 = {n: SWACC_RE.findall(self.nodes[n].text()) for n in "ABC"}
+            acc0 = {n: tuple(int(x) for x in v[-1]) if v else (0, 0, 0, 0, 0, 0) for n, v in acc0.items()}
+            pend0 = {n: PEND_RE.findall(self.nodes[n].text()) for n in "ABC"}
+            pend0 = {n: int(v[-1]) if v else 0 for n, v in pend0.items()}
             wsw0 = {n: int((self.web.get(n) or {}).get("pathb", {}).get("switches", -1)) for n in "ABC"}
             self.web.clear_pending()
             os.kill(self.nodes["C"].pid, signal.SIGUSR1)
@@ -976,12 +1015,26 @@ class Rig:
             # be held after the switch by a peer that did not hold it before
             fresh = {m: ids - before[m] for m in after}
             proven = set().union(*[after[m] & fresh[m] for m in after]) if after else set()
-            self.res.check("partition", t_sw is not None and bool(ids) and proven == ids and any(k >= 1 for _, k in sent),
+            # or by the accounting: the offer reached a peer, a peer admitted receipts as pending (its R30/pending
+            # count rose), and every receipt the switching node re-pended since the attempt began ends carried,
+            # sealed-pending, evicted or watched, at least the named ones carried (a peer's pending set is a transient a
+            # sampled view can miss when a carrier carries the receipts between two samples)
+            acc1 = SWACC_RE.findall(self.nodes[n].text())
+            acc1 = tuple(int(x) for x in acc1[-1]) if acc1 else acc0[n]
+            d = [acc1[k] - acc0[n][k] for k in range(6)]
+            pend1 = {m: PEND_RE.findall(self.nodes[m].text()) for m in "ABC" if m != n}
+            pend_up = {m: (int(v[-1]) if v else 0) - pend0[m] for m, v in pend1.items()}
+            accounted = (bool(ids) and d[0] >= len(ids) and d[0] == d[1] + d[2] + d[3] + d[4] and d[1] >= len(ids)
+                         and any(k >= 1 for k in pend_up.values()))
+            reached = any(k >= 1 for _, k in sent)
+            self.res.check("partition", t_sw is not None and bool(ids) and reached and (proven == ids or accounted),
                            "%s relayed its re-pended receipts: offers (receipts, peers) %s; %d named; held pending after "
-                           "the switch by a peer that did not hold it before: %s; all: %s" %
+                           "the switch by a peer that did not hold it before: %s; all: %s; accounting since the attempt "
+                           "(re-pended, carried, sealed-pending, evicted, watched, lost) %s, peers' R30/pending up %s: %s" %
                            (n, sent, len(ids),
                             ", ".join("%s %d of %d" % (m, len(after[m] & fresh[m]), len(fresh[m])) for m in sorted(after)),
-                            "%d of %d" % (len(proven), len(ids))))
+                            "%d of %d" % (len(proven), len(ids)), tuple(d), pend_up,
+                            "re-pended = carried + sealed-pending + evicted + watched" if accounted else "not accounted"))
             own_n = OWN_RE.findall(self.nodes[n].text())
             self.res.check("partition", "carried" in seen,
                            "%s: none of its re-pended receipts pending in a view published after the switch (carried)"
@@ -1186,14 +1239,6 @@ class Rig:
                        "start line: %s" % (sl[0] if sl else first))
         lp = listening_ports(p.pid)
         self.res.check("fo", not lp, "D (pid %d) listens on no TCP port: %s" % (p.pid, lp))
-        if port_free(3333):
-            try:
-                c = socket.create_connection(("127.0.0.1", 3333), timeout=2)
-                c.close()
-                refused = False
-            except OSError:
-                refused = True
-            self.res.check("fo", refused, "the default stratum port 127.0.0.1:3333 refuses a connect")
         pdb = [os.path.join(dp, x) for dp, ds, _ in os.walk(os.path.join(self.work, "nodeD")) for x in ds
                if x == "pathb_db"]
         self.res.check("fo", not pdb, "no pathb_db directory under nodeD: %s" % pdb)
@@ -1477,6 +1522,109 @@ class Rig:
         p.stop()
         self.no_booking("hold", ["K"])
 
+    # ---- the lines of every run of the daemon under test (after the parts) ----
+    def part_lines(self):
+        t1 = int(time.time() * 1000) + 1
+        runs = [p for p in self.procs if self.a.daemon_run in p.argv]
+        if not runs:
+            return
+        blocks = timed = cut = 0
+        bad_time, bad_rise, bad_caught, caught = [], [], [], []
+        for p in runs:
+            lines = p.text().splitlines()
+            name = os.path.basename(p.logpath)
+            idx = [i for i, l in enumerate(lines) if l.startswith("status: up=")]
+            ts = []     # (line index, t) of each block's time line
+            for k, i in enumerate(idx):
+                end = idx[k + 1] if k + 1 < len(idx) else len(lines)
+                tl = [m for m in (TIME_RE.match(l) for l in lines[i + 1:end]) if m]
+                blocks += 1
+                if len(tl) == 1:
+                    ts.append((i, int(tl[0].group(1))))
+                elif k + 1 == len(idx) and end == i + 1:
+                    cut += 1    # the run's last line: a block cut by the stop
+                else:
+                    bad_time.append("%s line %d: %d time lines" % (name, i + 1, len(tl)))
+            timed += len(ts)
+            for (i0, t0), (i1, t1_) in zip(ts, ts[1:]):
+                if t1_ <= t0:
+                    bad_rise.append("%s lines %d, %d: t %d -> %d" % (name, i0 + 1, i1 + 1, t0, t1_))
+            bad_rise += ["%s line %d: t %d" % (name, i + 1, t) for i, t in ts if not self.t0_ms <= t <= t1]
+            for i, l in enumerate(lines):
+                if "relay: caught up (" not in l:
+                    continue
+                m = CAUGHT_RE.match(l)
+                if not m or m.group(1) not in CAUGHT_FORMS:
+                    bad_caught.append("%s line %d: %s" % (name, i + 1, l.strip()[:160]))
+                    continue
+                t = int(m.group(3))
+                nxt = next((tb for j, tb in ts if j > i), None)
+                if not self.t0_ms <= t <= t1 or (nxt is not None and t > nxt):
+                    bad_caught.append("%s line %d: t %d, the next block's t %s" % (name, i + 1, t, nxt))
+                caught.append((name, CAUGHT_FORMS.index(m.group(1)), int(m.group(2)), t))
+        rblocks = rcut = rother = 0
+        bad_roots, tpl_tips = [], {}
+        for p in runs:
+            lines = p.text().splitlines()
+            name = os.path.basename(p.logpath)
+            tips = tpl_tips.setdefault(p.name, set())
+            idx = [i for i, l in enumerate(lines) if l.startswith("status: up=")]
+            last_tpl, prev = None, 0
+            for k, i in enumerate(idx):
+                for m in (TPL_TIP_RE.match(l) for l in lines[prev:i]):
+                    if m:
+                        last_tpl = m.group(1)
+                        tips.add(last_tpl)
+                prev = i
+                end = idx[k + 1] if k + 1 < len(idx) else len(lines)
+                rl = [m for m in (ROOTS_RE.match(l) for l in lines[i + 1:end]) if m]
+                st = STATUS_RE.match(lines[i])
+                rblocks += 1
+                if len(rl) != 1:
+                    if not rl and k + 1 == len(idx) and end <= i + 2:
+                        rcut += 1   # the run's last lines: a block cut by the stop
+                    else:
+                        bad_roots.append("%s line %d: %d roots lines" % (name, i + 1, len(rl)))
+                    continue
+                tip = rl[0].group(1)
+                want = "-" if not st or st.group(8) == "-" else last_tpl
+                if not st or tip != want or (tip == "-") != (st.group(9) == "-"):
+                    bad_roots.append("%s line %d: roots tip %s, the last template's %s, window_root %s" %
+                                     (name, i + 1, tip, want, st.group(8) if st else "?"))
+                elif tip != "-" and tip != st.group(4):
+                    rother += 1
+            tips.update(m.group(1) for m in (TPL_TIP_RE.match(l) for l in lines[prev:]) if m)
+        wv = self.web.roots_seen()
+        wn = sum(v["n"] for v in wv.values())
+        wabsent = sum(v["absent"] for v in wv.values())
+        wbad = sum(v["bad"] for v in wv.values())
+        wother = sum(v["other"] for v in wv.values())
+        wunknown = sorted("%s:%s" % (n, t) for n, v in wv.items() for t in v["tips"] - tpl_tips.get(n, set()))
+        for x in caught:
+            self.res.note("lines", "caught up: %s form %d pos %d t %d" % x)
+        self.res.check("lines", blocks > 0 and timed + cut == blocks and not bad_time,
+                       "every status block of the daemon's %d runs has one `  time: t=` line before the next block "
+                       "(blocks %d, timed %d, cut by a stop %d)%s" % (len(runs), blocks, timed, cut,
+                                                                      (": " + "; ".join(bad_time[:4])) if bad_time else ""))
+        self.res.check("lines", timed > 0 and not bad_rise,
+                       "t (unix ms) rises within each run and lies within the rig's run [%d, %d]%s" %
+                       (self.t0_ms, t1, (": " + "; ".join(bad_rise[:4])) if bad_rise else ""))
+        self.res.check("lines", not bad_caught and (caught or "pool" not in self.a.parts),
+                       "caught-up lines %d (done test %d, join attempt %d), each ending ` at pos <n> t=<unix ms>`, t "
+                       "within the rig's run and at most the next block's t%s" %
+                       (len(caught), sum(1 for x in caught if x[1] == 0), sum(1 for x in caught if x[1] == 1),
+                        (": " + "; ".join(bad_caught[:4])) if bad_caught else ""))
+        self.res.check("lines", rblocks > 0 and not bad_roots,
+                       "every status block has one `  roots: tip=` line, the tip of the last `template <n>: tip=` line "
+                       "before it, `-` when window_root and mmr_root are `-` (blocks %d, cut by a stop %d, on another "
+                       "tip than id= %d)%s" % (rblocks, rcut, rother,
+                                               (": " + "; ".join(bad_roots[:4])) if bad_roots else ""))
+        self.res.check("lines", (wn > 0 or "pool" not in self.a.parts) and not wabsent and not wbad and not wunknown,
+                       "every /xmr/pathb answer carries roots_tip (64 hex; empty when window_root is empty), the tip of "
+                       "a `template <n>: tip=` line of its node (answers %d, without roots_tip %d, malformed %d, not a "
+                       "template tip %d, on another tip than best_tip.id %d)%s" %
+                       (wn, wabsent, wbad, len(wunknown), wother, (": " + "; ".join(wunknown[:4])) if wunknown else ""))
+
     # ---- the run ----
     def run(self):
         parts = self.a.parts
@@ -1587,9 +1735,13 @@ def main():
         rig.res.check("rig", False, "%s: %s" % (type(e).__name__, e))
     finally:
         rig.stop_all()
+    try:
+        rig.part_lines()
+    except Exception as e:
+        rig.res.check("lines", False, "%s: %s" % (type(e).__name__, e))
     fails = [x for x in rig.res.items if not x[1]]
     print("=" * 72)
-    for part in PARTS_ALL + ["rig"]:
+    for part in PARTS_ALL + ["lines", "rig"]:
         its = [x for x in rig.res.items if x[0] == part]
         if its:
             print("%-10s %s (%d checks)" % (part, "PASS" if all(x[1] for x in its) else "FAIL", len(its)))

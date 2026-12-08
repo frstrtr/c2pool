@@ -49,6 +49,36 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
+    # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
+    # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
+    target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # Header rules on the mainnet anchored root (real 955701 header accepted,
+    # PoW / genesis-child / MTP / future-time rejections): rides the allowlisted
+    # bch_asert_kat_test; its main() calls run_seed_time_asert_checks().
+    target_sources(bch_asert_kat_test PRIVATE seed_time_asert_kat_test.cpp)
+    # Header rules on the anchored root + the stored-chain check (store kept
+    # only when it is this chain's; otherwise moved aside as .bad-<time>).
+    target_sources(bch_asert_kat_test PRIVATE header_store_kat_test.cpp)
+    # Header target range, per-header work and stored-chain re-verification
+    # (genesis-rooted mainnet and regtest params).
+    target_sources(bch_asert_kat_test PRIVATE header_work_kat_test.cpp)
+    # A share's block is broadcast only when the network can accept it after
+    # its parent (found_block_sink.hpp).
+    target_sources(bch_asert_kat_test PRIVATE found_block_sink_kat_test.cpp)
+    # A chain of headers with too little work is not stored
+    # (core/coin/header_work_floor.hpp), and the time rules hold on a branch.
+    target_sources(bch_asert_kat_test PRIVATE header_floor_kat_test.cpp)
+    # The sharechain explorer / share page / stats views (bch::dashboard,
+    # dashboard_sharechain.hpp): checks run from the pplns test's main, so the
+    # target CI already builds and runs covers them.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_sharechain_test.cpp)
+    # The dashboard start on a bound port keeps the WebServer the node and work
+    # source hooks hold (bch::start_dashboard), plus a source check of
+    # pool_entrypoint.hpp: same executable, same CI coverage.
+    target_sources(bch_dashboard_pplns_current_test PRIVATE dashboard_start_test.cpp)
+    target_compile_definitions(bch_dashboard_pplns_current_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../pool_entrypoint.hpp")
 
     # #1131 source-structural KAT (BCH-lane mirror of dash/btc/ltc): the think-P1
     # bad-share removal must borrow from `verified` (owns_data=false) so only the
@@ -59,6 +89,16 @@ if(BUILD_TESTING)
     target_compile_definitions(bch_share_remove_owns_data_test PRIVATE
         BCH_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
     add_test(NAME bch_share_remove_owns_data_test COMMAND bch_share_remove_owns_data_test)
+
+    # BIP34 height-push KAT: build_bip34_height_push == BCHN `CScript() << h`
+    # (OP_0 / OP_1..OP_16 / minimal push) for 0,1,16,17,0x7f,0x80,21M + the
+    # validator's OP_n acceptance and non-canonical rejection. Reads
+    # work_source.cpp to pin that stratum calls the one consensus encoder.
+    add_executable(bch_bip34_height_push_kat_test bip34_height_push_kat_test.cpp)
+    target_include_directories(bch_bip34_height_push_kat_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_definitions(bch_bip34_height_push_kat_test PRIVATE
+        BCH_WORK_SOURCE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../stratum/work_source.cpp")
+    add_test(NAME bch_bip34_height_push_kat_test COMMAND bch_bip34_height_push_kat_test)
 
     # Restart-reorg SupersedeHint behavioral KAT (BCH-lane mirror of the
     # dash/btc/dgb/ltc KATs): drives the REAL bch::ShareTracker accounting —
@@ -216,6 +256,14 @@ if(BUILD_TESTING)
         btclibs)
     add_test(NAME bch_embedded_daemon_assembly_test COMMAND bch_embedded_daemon_assembly_test)
 
+    # Cold-start KATs (bch.voidbind 2026-11-29) ride this allowlisted target
+    # (no new executable, no build.yml change): the pool-mode header origin at
+    # the BCHN anchor, the tip-follow / backfill body policy, and the restart
+    # reload of headers + ABLA cursor; main() calls run_cold_start_*_checks().
+    target_sources(bch_embedded_daemon_assembly_test PRIVATE
+        cold_start_origin_kat_test.cpp
+        cold_start_restart_kat_test.cpp)
+
     # M5 embedded-daemon body tests (#156): EmbeddedDaemon / EmbeddedCoinNode /
     # CoinNode-seam coverage that was authored alongside the body but never wired
     # into CMake -> it built locally yet never ran in CI (authored-but-unrun =
@@ -282,16 +330,91 @@ if(BUILD_TESTING)
     # via run_legacy_addrme_self_probe_checks(); no new executable, no build.yml
     # change, no "Not Run" (#769) or NOT_BUILT (#143) trap.
     target_sources(bch_embedded_block_broadcast_test PRIVATE legacy_addrme_self_probe_test.cpp)
+    # #1716 part B self-connection ban KAT (self_connection_ban_test.cpp) rides the
+    # same EXISTING allowlisted target. It drives the real bch::NodeImpl
+    # handle_version, which this target already compiles (node.cpp). Invoked
+    # from main() via run_self_connection_ban_checks(); no new executable.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE self_connection_ban_test.cpp)
+    # #925 part (b) addrme listen-port guard KAT (listen_port_guard_test.cpp)
+    # rides the same EXISTING allowlisted target. It builds a real bch::Node and
+    # drives the real NodeImpl::handle_version after a failed core::Server
+    # listen(); it needs the two config TUs the dialer KAT already adds below.
+    # Invoked from main() via run_listen_port_guard_checks(); no new executable.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE listen_port_guard_test.cpp)
+    # One link per peer node (one_link_per_peer_test.cpp) rides the same EXISTING
+    # allowlisted target: it drives the real bch::Node (node.cpp +
+    # protocol_legacy.cpp, already compiled here). Invoked from main() via
+    # run_one_link_per_peer_checks(); no new executable.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE one_link_per_peer_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
+    # v35 CashAddr gentx fix KATs ride the same EXISTING allowlisted target (no
+    # new executable, no build.yml change):
+    #   v35_address_kat_test.cpp  address -> script vectors from the python rule,
+    #                             run with no CashAddr decoder registered; the
+    #                             address our own v35 shares carry
+    #   v35_gentx_kat_test.cpp    the real public share 0000...24caa7c3 with its
+    #                             4,319-share window (gentx == public gentx.raw),
+    #                             one script under three strings, own-share verify
+    target_sources(bch_embedded_block_broadcast_test PRIVATE
+        v35_address_kat_test.cpp
+        v35_gentx_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_V35_KAT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/v35_real_share")
+    # Sharechain dialer KAT (pool_dialer_redial_test.cpp): connect_failed() and
+    # pinned --sharechain-addnode redial with back-off, rig-free and over a real
+    # refused dial. It builds a real bch::Config, hence the two config TUs.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE
+        pool_dialer_redial_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/bch/config_coin.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/bch/config_pool.cpp)
+    # Its teardown source-order guard reads the entrypoint and main_bch.cpp.
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp"
+        BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp")
+    # Stratum latency refresh KAT (stratum_worker_rtt_test.cpp, BCH half of the
+    # DASH fix in #2033) rides the same EXISTING allowlisted target: it drives
+    # the real BCHWorkSource worker registry, which this target already compiles
+    # (stratum/work_source.cpp). Invoked from main() via
+    # run_stratum_worker_rtt_checks(); no new executable, no build.yml change.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE stratum_worker_rtt_test.cpp)
+    # Dashboard feeds KAT (bch.voidbind 2026-11-29): pool_hash_rate from the
+    # share chain, embedded_peers = a completed handshake, /api/coin_peers
+    # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
+    # Coin P2P driver: one dial in flight; a dropped driver never dials again
+    # (loopback sockets; main() calls run_coin_dial_in_flight_checks()).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE coin_dial_in_flight_test.cpp)
+    # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
+    # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
+    target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,
     # no GTest); run_template_topology_spend_checks() is invoked from the
     # roundtrip test's main (no new executable / no #143 NOT_BUILT trap).
+    # work_source_authorize_refusal_test.cpp (v35 login refusal) rides the same
+    # target; it needs the BCHWorkSource this target already links.
+    # stratum_merkle_branch_test.cpp (stratum branch fold == block merkle root,
+    # N = 0..9 and 33, through BCHWorkSource and a won block) rides it too, as
+    # does ctor_real_block_kat_test.cpp (TemplateBuilder CTOR order and the
+    # fold vs real mainnet block 957699).
     add_executable(bch_g2_block_assembly_roundtrip_test
         g2_block_assembly_roundtrip_test.cpp
+        ctor_real_block_kat_test.cpp
+        stratum_merkle_branch_test.cpp
         template_topology_spend_test.cpp
+        work_source_authorize_refusal_test.cpp
+        stratum_ibd_gate_test.cpp
+        share_payout_kat_test.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/bch/coin/transaction.cpp)
     target_include_directories(bch_g2_block_assembly_roundtrip_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # stratum_ibd_gate_test.cpp (no jobs during header IBD) checks that the
+    # pool entrypoint turns the hold on.
+    target_compile_definitions(bch_g2_block_assembly_roundtrip_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     target_link_libraries(bch_g2_block_assembly_roundtrip_test PRIVATE
         core pool sharechain
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage c2pool_difficulty

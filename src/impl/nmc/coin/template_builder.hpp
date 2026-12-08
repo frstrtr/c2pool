@@ -59,12 +59,13 @@ namespace coin {
 /// Subsidy drops to 0 after 64 halvings (never in practice).
 /// Reference: ref/namecoin / Bitcoin validation.cpp GetBlockSubsidy() -
 /// Namecoin inherits Bitcoin's GetBlockSubsidy verbatim.
-inline uint64_t get_block_subsidy(uint32_t height) {
+/// `halving_interval`: consensus.nSubsidyHalvingInterval (210000; 150 on
+/// regtest, NMCChainParams::subsidy_halving_interval).
+inline uint64_t get_block_subsidy(uint32_t height, uint32_t halving_interval = 210'000u) {
     static constexpr uint64_t COIN            = 100'000'000ULL;   // satoshis per NMC
     static constexpr uint64_t INITIAL_SUBSIDY = 50ULL * COIN;     // 50 NMC
-    static constexpr uint32_t HALVING_INTERVAL = 210'000u;
 
-    int halvings = static_cast<int>(height / HALVING_INTERVAL);
+    int halvings = static_cast<int>(height / halving_interval);
     if (halvings >= 64) return 0;
     return INITIAL_SUBSIDY >> halvings;
 }
@@ -174,14 +175,14 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 /// modification.
 ///
 /// JSON fields produced:
-///   version           - derived from chain tip (BIP9 base 0x20000000 + signaling bits)
+///   version           - base version 4 | aux chain id << 16 (no AuxPoW flag)
 ///   previousblockhash - SHA256d hex of tip header (big-endian display)
 ///   bits              - compact target for next block as 8-char hex
 ///   height            - next block height
 ///   curtime           - current wall-clock timestamp
 ///   coinbasevalue     - miner subsidy + included fees in satoshis
 ///   transactions      - array with "data" (hex) and "txid" per tx
-///   rules             - ["segwit"]
+///   rules             - ["segwit"] from the params' segwit height, else []
 ///   coinbaseflags     - "" (empty)
 ///   sigoplimit        - 80000
 ///   sizelimit         - 4000000
@@ -189,13 +190,23 @@ inline bool underfill_guard_trips(uint64_t selected_bytes,
 ///   mintime           - tip.timestamp + 1
 class TemplateBuilder {
 public:
-    // BIP9 base version - modern blocks use 0x20000000 as the base with
-    // optional version-bit signaling. We derive the actual version from the
-    // chain tip so we automatically mirror whatever signaling bits the network
-    // is using.
-    static constexpr uint32_t BIP9_BASE_VERSION = 0x20000000u;
+    // Block version, as namecoin-core's CreateNewBlock sets it
+    // (src/node/miner.cpp: pblock->SetBaseVersion(4, nChainId)): base
+    // version 4 in the low byte, the AuxPoW chain id from bit 16
+    // (src/primitives/pureheader.cpp SetBaseVersion). The AuxPoW flag 0x100
+    // is not part of the template: the merged-mining manager sets it on the
+    // aux header it builds. A BIP9 version (0x20000000 | bits) must not be
+    // used: Namecoin reads it as chain id 0x2000 and base version 0, which
+    // CheckProofOfWork ("block does not have our chain ID") and
+    // ContextualCheckBlockHeader ("bad-version") reject.
+    static constexpr uint32_t BASE_VERSION      = 4u;
+    static constexpr uint32_t VERSION_AUXPOW    = 0x100u;
     static constexpr uint32_t MAX_BLOCK_WEIGHT  = 4'000'000u;
     static constexpr uint32_t COINBASE_RESERVE  = 2'000u;   // weight reserved for coinbase tx
+
+    static constexpr uint32_t version_for_chain(int32_t aux_chain_id) {
+        return BASE_VERSION | (static_cast<uint32_t>(aux_chain_id) << 16);
+    }
 
     /// Build a WorkData template from the current chain tip + mempool.
     /// Returns std::nullopt if the chain has no tip yet (not synced to genesis).
@@ -245,13 +256,11 @@ public:
                      << " (chain too short for retarget)";
         }
 
-        // Block version
-        uint32_t block_version = static_cast<uint32_t>(tip.header.m_version);
-        if (block_version < BIP9_BASE_VERSION)
-            block_version = BIP9_BASE_VERSION;
+        // Block version: not the tip's (see version_for_chain above).
+        const uint32_t block_version = version_for_chain(chain.params().aux_chain_id);
 
         // Subsidy
-        uint64_t subsidy = get_block_subsidy(next_h);
+        uint64_t subsidy = get_block_subsidy(next_h, chain.params().subsidy_halving_interval);
 
         // Transactions from mempool (fee-sorted when UTXO available)
         auto [selected_txs, total_fees] =
@@ -322,8 +331,12 @@ public:
         data["curtime"]           = static_cast<int64_t>(now_ts);
         data["coinbasevalue"]     = static_cast<int64_t>(coinbasevalue);
         data["transactions"]      = std::move(tx_array);
-        // Namecoin shares Bitcoin's rule set (segwit; no MWEB).
-        data["rules"]             = nlohmann::json::array({"segwit"});
+        // The segwit rule from its activation height (the params'
+        // SegwitHeight), as getblocktemplate names it; the merged-mining
+        // manager then commits the witness (aux_witness_commitment). No MWEB.
+        data["rules"]             = chain.params().is_segwit_active(static_cast<int32_t>(next_h))
+                                        ? nlohmann::json::array({"segwit"})
+                                        : nlohmann::json::array();
         data["coinbaseflags"]     = "";
         data["sigoplimit"]        = 80000;
         data["sizelimit"]         = 4'000'000;

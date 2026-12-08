@@ -38,6 +38,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -557,6 +561,40 @@ TEST(DashCoinStateMaintainer, ReorgWipeZerosSmlCurrencyHashAndHeight) {
     EXPECT_EQ(st.sml_current_hash(), uint256::ZERO);
 }
 
+// The reorg wipe and the full snapshot after it keep the quorum manager's
+// retained (recently rotated-out) quorums that isdlock pass 2 verifies with.
+TEST(DashCoinStateMaintainer, ReorgWipeAndSnapshotKeepRetainedQuorums) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x54), 1518654,
+                                   111'000'000LL, sml_entry(0x40)));
+    ASSERT_TRUE(st.have_sml());
+
+    // Seed a retired entry directly: one rotated quorum in, then out.
+    constexpr uint8_t kIs = 103;
+    uint256 qh;
+    qh.data()[0] = 0xA0;
+    qh.data()[31] = 0x5a;
+    dash::coin::vendor::CFinalCommitment c;
+    c.llmqType = kIs;
+    c.quorumHash = qh;
+    dash::coin::vendor::QuorumTail in;
+    in.newQuorums.push_back(c);
+    st.qmgr().apply(in);
+    dash::coin::vendor::QuorumTail out;
+    out.deletedQuorums.emplace_back(kIs, qh);
+    st.qmgr().apply(out);
+    ASSERT_EQ(st.qmgr().retired_entries().size(), 1u);
+
+    m.on_sml_reorg();
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the reorg wipe emptied the retained set";
+
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x56), 1518656,
+                                   111'000'000LL, sml_entry(0x42)));
+    ASSERT_TRUE(st.have_sml()) << "the cold snapshot re-establishes the SML";
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the ZERO-base snapshot emptied the retained set";
+}
+
 // The payee-desync / apply-gap path (on_block_connected -> wipe) is a PAYEE
 // wipe, not an SML wipe. It must leave the SML currency hash UNTOUCHED — the
 // SML axis stays valid and its hash keeps describing it accurately, so the
@@ -795,6 +833,77 @@ TEST(DashCoinStateMaintainer, DiffPhaseReRequestFiresBoundedThenDefersToDemote) 
     // boundary) — it never promoted into a dmn-stale serve. The clamped re-ask
     // only tries to heal the stall sooner; the demote gate is untouched.
     EXPECT_TRUE(m.tip_body_pending());
+}
+
+// Orphan h=2584571 (mainnet 2026-12-07): the tip-change getmnlistd got no
+// answer and the mempool was quiet, so no maintainer event ran the re-ask
+// check; it fired 27 s late, and the rigs hashed on the old tip meanwhile.
+// on_clock_tick() (main_dash: once a second) must fire the same re-ask at the
+// configured ~4 s with NO mempool, mnlistdiff or tip events at all.
+TEST(DashCoinStateMaintainer, ClockTickFiresSmlReRequestWithoutAnyEvent) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_body_first_serve_tip(true);
+    m.set_tip_body_overdue_secs(30);
+
+    int64_t now = 2000;
+    m.set_now_fn([&now]() { return now; });
+
+    std::vector<std::pair<uint256, uint256>> reqs;
+    std::vector<int64_t> req_times;
+    m.set_on_sml_rerequest(
+        [&reqs, &req_times, &now](const uint256& base, const uint256& target) {
+            reqs.emplace_back(base, target);
+            req_times.push_back(now);
+        });
+
+    arm_cp_and_payee_at(st, PREV_HASH, H - 1);
+    st.set_have_sml(true);
+    st.set_sml_current_hash(raw256(0xCD));
+    m.on_new_tip(H - 1, PREV_HASH, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    ASSERT_TRUE(m.tip_body_pending()) << "SML one behind the tip holds it pending";
+
+    // Only the clock from here on: no on_mempool_tx, on_mnlistdiff or
+    // on_new_tip call, exactly the quiet-mempool case of 2026-12-07.
+    for (now = 2001; now <= 2010; ++now) m.on_clock_tick();
+
+    ASSERT_EQ(reqs.size(), 1u)
+        << "one re-ask inside the first 10 s, driven by the tick alone";
+    EXPECT_GE(req_times[0], 2004) << "not before min_quiet (4 s)";
+    EXPECT_LE(req_times[0], 2006) << "within a tick or two of min_quiet";
+    EXPECT_EQ(reqs[0].first,  raw256(0xCD)) << "base = where the SML is";
+    EXPECT_EQ(reqs[0].second, PREV_HASH)    << "target = the header tip";
+}
+
+// main_dash.cpp must actually run the tick and the second tip ask; the unit
+// KATs above prove nothing if the wiring is dropped. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashWiresClockTickAndSecondTipAsk) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto tick   = code.find("maintainer->on_clock_tick()");
+    const auto rearm  = code.find("maint_clock_timer.async_wait(*maint_clock_tick)");
+    ASSERT_NE(tick, std::string::npos) << "the 1 s maintainer tick is not wired";
+    ASSERT_NE(rearm, std::string::npos) << "the maintainer tick is never armed";
+    EXPECT_NE(code.find("maint_clock_timer.expires_after(std::chrono::seconds(1))"),
+              std::string::npos)
+        << "the maintainer tick must re-arm every 1 s";
+    // The handler re-arms BEFORE it ticks, so an exception from the tick
+    // cannot stop the clock (the first async_wait is the one in the handler).
+    EXPECT_LT(rearm, tick) << "re-arm the timer before calling on_clock_tick()";
+    // The second tip ask only at the live tip (not during header catch-up).
+    EXPECT_NE(code.find("if (hc->is_synced())\n"
+                        "                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip)"),
+              std::string::npos)
+        << "the tip-change path must ask a second peer, and only when synced";
 }
 
 // H-7 base-continuity: once the SML is current at block A, an INCREMENTAL diff
@@ -1295,11 +1404,156 @@ static BlockType make_cbtx_block(uint32_t height, int64_t credit_pool,
     cb.creditPoolBalance = credit_pool;
     BlockType blk;
     blk.m_txs.push_back(make_spend(raw256(0x90), 0, 500000000, height));
+    blk.m_txs[0].version = 3;   // special version: a typed v1 coinbase is bad-txns-type
     blk.m_txs[0].type = 5;                                    // CbTx
     blk.m_txs[0].extra_payload = dash::coin::encode_cbtx(cb);
     blk.m_txs[0].vout[0].scriptPubKey.m_data = payee_script;  // pays projected MN
     bind_block(blk);
     return blk;
+}
+
+// S4: a CbTx block whose coinbase commits a ChainLock at (height-1-cl_diff).
+static BlockType make_cbtx_block_cl(uint32_t height, int64_t credit_pool,
+                                    uint32_t cl_diff, uint8_t sig_byte) {
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = static_cast<int32_t>(height);
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    BlockType blk;
+    blk.m_txs.push_back(make_spend(raw256(0x91), 0, 500000000, height));
+    blk.m_txs[0].version = 3;
+    blk.m_txs[0].type = 5;
+    blk.m_txs[0].extra_payload = dash::coin::encode_cbtx(cb);
+    bind_block(blk);
+    return blk;
+}
+
+// (S4 B6) Every ChainLock adoption is mirrored into the read-only
+// core::obs::best_chainlock() store (served by /api/tx-inject/ledger and
+// getblockchaininfo): a BLS-verified clsig with its block hash; a refused or
+// stale clsig changes nothing; a chain-committed cbTx adoption with the hash
+// the current chain holds at that height, or a null hash when no height index
+// is wired (never a guessed one).
+TEST(DashCoinStateMaintainer, OnNewChainlockPublishesBestChainLock) {
+    auto& obs = core::obs::best_chainlock();
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);
+        const uint256 bh = raw256(0xC1);
+        std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+        m.on_new_chainlock(1500000, bh, sig);   // no verifier: fail closed
+        EXPECT_FALSE(obs.snapshot().has_value()) << "nothing adopted, nothing published";
+        m.set_chainlock_verify_fn(
+            [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return false; });
+        m.on_new_chainlock(1500000, bh, sig);
+        EXPECT_FALSE(obs.snapshot().has_value()) << "a refused clsig publishes nothing";
+
+        m.set_chainlock_verify_fn(
+            [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+        m.on_new_chainlock(1500000, bh, sig);
+        auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, 1500000);
+        EXPECT_EQ(s->blockhash, bh);
+        EXPECT_EQ(s->provenance, "bls-verified");
+        EXPECT_NE(s->updated_at, 0);
+
+        m.on_new_chainlock(1499999, raw256(0xC2), sig);   // stale: not adopted
+        s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, 1500000);
+        EXPECT_EQ(s->blockhash, bh);
+    }
+
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);
+        constexpr uint32_t diff = 2;
+        const int32_t best_h = static_cast<int32_t>(H) - 1 - static_cast<int32_t>(diff);
+        const uint256 at = raw256(0xC3);
+        m.set_chain_hash_at_height_fn([best_h, at](uint32_t h) -> std::optional<uint256> {
+            if (h == static_cast<uint32_t>(best_h)) return at;
+            return std::nullopt;
+        });
+        m.on_block_connected(make_cbtx_block_cl(H, 1'000LL, diff, 0x44), H);
+        ASSERT_EQ(st.best_cl_height(), best_h);
+        EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::ChainCommitted);
+        const auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, best_h);
+        EXPECT_EQ(s->blockhash, at) << "the hash the current chain holds at that height";
+        EXPECT_EQ(s->provenance, "chain-committed");
+    }
+
+    obs.reset();
+    {
+        NodeCoinState st;
+        CoinStateMaintainer m(st);   // no height index wired
+        m.on_block_connected(make_cbtx_block_cl(H, 1'000LL, 2, 0x45), H);
+        ASSERT_EQ(st.best_cl_height(), static_cast<int32_t>(H) - 3);
+        const auto s = obs.snapshot();
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->height, static_cast<int32_t>(H) - 3);
+        EXPECT_TRUE(s->blockhash.IsNull()) << "unknown hash stays null";
+        EXPECT_EQ(s->provenance, "chain-committed");
+    }
+    obs.reset();
+}
+
+// The external-collateral proof (Mempool::prove_chain_coin) remembers the
+// spends of recent connected blocks. A block the live lane refuses (dashd
+// rejects it) never feeds it, and on_sml_reorg forgets the blocks the switched
+// chain no longer holds — otherwise a ProRegTx naming such an outpoint is
+// dropped for up to kRecentSpentBlocks blocks.
+TEST(DashCoinStateMaintainer, RefusedAndReorgedBlocksLeaveTheRecentSpentRing) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.on_mn_list_update(single_mn_coll(p2pkh_script(0x30), raw256(0x55), 3));
+    m.on_new_tip(H - 1, PREV_HASH, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER, CURTIME, VERSION);
+    std::map<uint32_t, uint256> active;
+    m.set_chain_hash_at_height_fn([&active](uint32_t h) -> std::optional<uint256> {
+        auto it = active.find(h);
+        if (it == active.end()) return std::nullopt;
+        return it->second;
+    });
+    auto header_hash = [](const BlockType& b) {
+        auto packed = ::pack(static_cast<const bitcoin_family::coin::BlockHeaderType&>(b));
+        return dash::crypto::hash_x11(packed.get_span());
+    };
+    auto proof = [&st](uint8_t tag) {
+        Coin coin;
+        return st.mempool().prove_chain_coin(Outpoint(raw256(tag), 0), coin);
+    };
+
+    BlockType good = make_cbtx_block(H, 123'456'789LL, p2pkh_script(0x30));
+    good.m_txs.push_back(make_spend(raw256(0x61), 0, 1000, 7));
+    bind_block(good);
+    m.on_block_connected(good, H);
+    active[H] = header_hash(good);
+    ASSERT_EQ(st.mnstates().last_applied_height(), H);
+    EXPECT_EQ(proof(0x61), Mempool::CoinProof::Absent);
+
+    BlockType bad = make_cbtx_block(H + 1, 123'456'789LL, p2pkh_script(0x30));
+    MutableTransaction neg = make_spend(raw256(0x62), 0, 1000, 8);
+    neg.version = 0xFFFF;                     // nVersion -1: bad-txns-version
+    bad.m_txs.push_back(neg);
+    bind_block(bad);
+    m.on_block_connected(bad, H + 1);
+    EXPECT_EQ(st.mnstates().last_applied_height(), H) << "the live lane refuses it";
+    EXPECT_EQ(proof(0x62), Mempool::CoinProof::Unknown)
+        << "a refused block's spends are not chain spends";
+
+    m.on_sml_reorg();                         // H is still on the chain
+    EXPECT_EQ(proof(0x61), Mempool::CoinProof::Absent);
+
+    active[H] = raw256(0x99);                 // the reorg disconnected H
+    m.on_sml_reorg();
+    EXPECT_EQ(proof(0x61), Mempool::CoinProof::Unknown);
+    EXPECT_EQ(st.mempool().recent_chain_spend_blocks(), 0u);
 }
 
 TEST(DashCoinStateMaintainer, TipBodyArrivalFiresStateDirtyWithoutTemplateRequest) {

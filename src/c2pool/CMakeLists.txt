@@ -101,7 +101,7 @@ target_link_libraries(c2pool_node_enhanced INTERFACE
 # a header on every build; copy_if_different keeps its mtime stable when the
 # version is unchanged, so a no-op rebuild does not relink. Each c2pool-* target
 # depends on this target and gets the generated header on its include path; the
-# five mains + bch/pool_entrypoint.hpp include it under an __has_include guard,
+# coin mains + bch/pool_entrypoint.hpp include it under an __has_include guard,
 # so their existing `#ifdef C2POOL_VERSION` blocks work unchanged.
 set(C2POOL_VERSION_HEADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_custom_target(c2pool_version_header
@@ -147,6 +147,13 @@ target_link_libraries(c2pool
     ${Boost_LIBRARIES}
 )
 target_link_libraries(c2pool c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
+target_link_libraries(c2pool core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# Script verification (core_script_verify -> btclibs_script, the vendored
+# Bitcoin Core interpreter) is linked into no binary yet. Build it with this
+# target anyway: the Windows and macOS CI jobs build only `c2pool`, and this is
+# how they compile the interpreter against their own libsecp256k1. Build order
+# only; the c2pool binary is unchanged.
+add_dependencies(c2pool core_script_verify)
 
 # Enhanced version with explicit name (for backward compatibility)
 add_executable(c2pool_enhanced main_ltc.cpp)
@@ -163,6 +170,7 @@ target_link_libraries(c2pool_enhanced
     ${Boost_LIBRARIES}
 )
 target_link_libraries(c2pool_enhanced c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
+target_link_libraries(c2pool_enhanced core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
 
 # c2pool-ltc: LTC (+ embedded DOGE aux merged-mining) reference entrypoint.
 # The coin-matrix / release presence gate keys on src/c2pool/main_ltc.cpp
@@ -185,6 +193,13 @@ target_link_libraries(c2pool-ltc
     ${Boost_LIBRARIES}
 )
 target_link_libraries(c2pool-ltc c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
+target_link_libraries(c2pool-ltc core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# core_script_verify: the LTC and DOGE pools check the scripts of the txs
+# they admit (Mempool::set_script_flags with core::coin::verify_tx_scripts).
+target_link_libraries(c2pool-ltc core_script_verify)
+# c2pool and c2pool_enhanced build main_ltc.cpp too.
+target_link_libraries(c2pool core_script_verify)
+target_link_libraries(c2pool_enhanced core_script_verify)
 
 # c2pool-btc: BTC SPV embedded p2pool — Phase B0 scaffold (stub entry).
 # Library `btc` is a clone of `ltc` with namespace renamed and CMake targets
@@ -374,11 +389,34 @@ target_link_libraries(c2pool-dash
                        # view (dashcore interpreter vendored as a hidden-visibility
                        # .so exporting only the c2pool_dash_* C API;
                        # --embedded-fold-checkscripts, default-OFF => dormant).
+    core_utxo          # S2: dumptxoutset pin / import / open of the full UTXO set
     btclibs
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
 )
+# A BLS-dark c2pool-dash must not finish its build silently (#1671): the
+# configure-time STATUS line in the root CMakeLists scrolls away long before
+# the link, so repeat it as the last line of the c2pool-dash build.
+if(NOT C2POOL_DASH_BLS_AVAILABLE AND NOT C2POOL_DASH_ALLOW_NO_BLS)
+    # The target itself fails (other targets build): a bls=stub c2pool-dash
+    # refuses a daemonless --run, so building one by accident only produces a
+    # node that will not start. Opt out explicitly for a dashd-attached node or
+    # CI's stub-honesty gate.
+    add_custom_target(c2pool_dash_requires_bls
+        COMMAND ${CMAKE_COMMAND} -E echo
+            "ERROR: c2pool-dash needs dashbls. Build it once with scripts/build_dashbls.sh $HOME/.c2pool-deps/dashbls (picked up automatically on a fresh configure) or configure with -DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT=<prefix>; see README: Dash: build with BLS. Only for a dashd-attached node or CI: -DC2POOL_DASH_ALLOW_NO_BLS=ON."
+        COMMAND ${CMAKE_COMMAND} -E false
+        VERBATIM)
+    add_dependencies(c2pool-dash c2pool_dash_requires_bls)
+    message(STATUS "c2pool-dash: dashbls not linked (C2POOL_DASH_BLS=${C2POOL_DASH_BLS}) and C2POOL_DASH_ALLOW_NO_BLS=OFF -- building the c2pool-dash target will FAIL (other targets are unaffected)")
+endif()
+if(NOT C2POOL_DASH_BLS_AVAILABLE)
+    add_custom_command(TARGET c2pool-dash POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo
+                "WARNING: c2pool-dash was built WITHOUT dashbls (bls=stub). A daemonless c2pool-dash --run refuses to start on this binary. Rebuild with -DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT=<prefix> (scripts/build_dashbls.sh; README: Dash: build with BLS)."
+        VERBATIM)
+endif()
 
 # c2pool-bip110: Bitcoin Knots BLAKE2b hard fork (BIP-110) — M1 EMBEDDED lane.
 # BIP-110 swaps Bitcoin's SHA256d PoW for the BLAKE2b commitment pipeline
@@ -431,6 +469,13 @@ target_link_libraries(c2pool-bip110
     ${SECP256K1_LIBRARIES}
     Threads::Threads
 )
+
+# Linux release packages (release.yml, linux job): each of these six binaries
+# ships at the root of its tarball with its shared-library closure in lib/, so
+# the loader must look in $ORIGIN/lib (cmake/LinuxPackageRunpath.cmake).
+foreach (_pkg_exe c2pool-ltc c2pool-btc c2pool-dgb c2pool-bch c2pool-dash c2pool-bip110)
+    c2pool_linux_package_runpath(${_pkg_exe} "$ORIGIN/lib")
+endforeach()
 
 # Dashboard assets: the shared coin-generic WebServer serves the web-static/
 # frontend from a CWD-relative "web-static" dir (core::WebServer::set_dashboard_dir,
@@ -491,8 +536,23 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # child ordering, fail-closed exclusion of an unpriced-parent child and an
 # over-weight tx, coinbasevalue == subsidy + Σ(fees) to the satoshi, and the
 # txid-merkle / witness-commitment SSOT. A failure is a money-path defect.
+# Also (7) the stratum latency refresh on Bip110WorkSource's worker registry,
+# which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
+# into this EXISTING allowlisted target rather than a new add_executable -- a new
+# one would silently report "Not Run" (see merged PR #868).
+# Also (17) the work a miner gets on an EMPTY share chain with mempool serving
+# on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
+# PPLNS producer; with a priced tx the sharechain job is mineable and
+# coinbase-only.
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
+    bip110_relay_template_kat.cpp
+    bip110_template_finality_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1)
 target_link_libraries(bip110_m3_serving_kat
@@ -510,8 +570,10 @@ target_link_libraries(bip110_m3_serving_kat
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
+    Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
+
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover
@@ -751,6 +813,37 @@ target_link_libraries(coin_peer_rearm_kat core ltc)
 target_link_libraries(coin_peer_rearm_kat c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
 target_link_libraries(coin_peer_rearm_kat nlohmann_json::nlohmann_json)
 add_test(NAME coin_peer_rearm_kat COMMAND coin_peer_rearm_kat)
+
+# ── KAT: DNS seed rounds never block the io_context (field freeze, 2026-11-15) ──
+# A getaddrinfo() interposer serves slow, NXDOMAIN and hung fake seeds; a 100 ms
+# timer must keep its cadence while every coin's peer manager resolves them from
+# start() in an io handler, from the emergency re-arm (60 s floor), and before
+# the loop runs; a round in flight at stop() or destruction is never delivered
+# (mode stop; its destroy legs need ASan to show a failure). Linux only: the
+# interposer needs ELF symbol preemption and dlsym(RTLD_NEXT).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(coin_peer_dns_offthread_kat coin_peer_dns_offthread_kat.cpp)
+    target_link_libraries(coin_peer_dns_offthread_kat core ltc)
+    target_link_libraries(coin_peer_dns_offthread_kat c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    target_link_libraries(coin_peer_dns_offthread_kat nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+    foreach(mode start emergency preloop stop)
+        add_test(NAME coin_peer_dns_offthread_${mode} COMMAND coin_peer_dns_offthread_kat ${mode})
+        set_tests_properties(coin_peer_dns_offthread_${mode} PROPERTIES TIMEOUT 600)
+    endforeach()
+endif()
+
+# ── KAT: LTC/DOGE coin-daemon net identity incl. --regtest (G3a node-in-the-loop) ──
+# ltc_doge_chain_net.hpp is pure policy (standard library only) -> links nothing.
+add_executable(ltc_doge_regtest_net_kat ltc_doge_regtest_net_kat.cpp)
+target_include_directories(ltc_doge_regtest_net_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ltc_doge_regtest_net_kat PRIVATE MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp")
+add_test(NAME ltc_doge_regtest_net_kat COMMAND ltc_doge_regtest_net_kat)
+# Behaviour: c2pool-ltc --regtest --help exits 0 (the real argument loop).
+if(UNIX)
+  add_test(NAME ltc_regtest_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_regtest_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant

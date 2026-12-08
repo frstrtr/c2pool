@@ -9,6 +9,7 @@
 #include "idle_progress_gate.hpp"
 #include "local_addr.hpp"        // LocalAddrTable, SelfNonceRegistry (self-advertise)
 
+#include <chrono>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -120,13 +121,31 @@ private:
     bool m_eviction_enabled{true};
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
     bool m_peer_supports_cmpct{false};
     uint64_t m_peer_cmpct_version{0};
     bool m_peer_wants_cmpct_announce{false};
-    // BIP 339 wtxidrelay state
+    // BIP 339 wtxidrelay state: we sent wtxidrelay (to a 70016 peer, before
+    // verack); the peer sent its own before its verack.
+    bool m_sent_wtxidrelay{false};
     bool m_peer_wtxidrelay{false};
     // Peer metadata from version message
     uint64_t m_peer_services{0};
@@ -215,6 +234,21 @@ private:
     // Raw block parser: if set, re-parses DOGE AuxPoW full blocks from raw P2P bytes.
     using RawBlockParser = std::function<BlockType(const uint8_t*, size_t)>;
     RawBlockParser m_raw_block_parser;
+    // Fetch filter for announced items: consulted before the getdata for an
+    // announced block (inv, BIP 130 headers announcement) or transaction
+    // (inv); false skips that item. Unset: every announced item is fetched.
+    using FetchFilter = std::function<bool(const uint256& hash, bool is_block)>;
+    FetchFilter m_fetch_filter;
+    // Called with the entry count of every headers message, an empty one
+    // included (new_headers fires only for a non-empty one). Unset: nothing.
+    using HeadersMessageCallback = std::function<void(size_t count)>;
+    HeadersMessageCallback m_on_headers_message;
+    // A block's hash as the getdata / getblocktxn / served-block paths and the
+    // fetch filter use it. Unset: SHA256d of the serialized header. The coin
+    // peer pool sets the BIP-110 block identity (bip110::coin::block_hash,
+    // BLAKE2b for a v2 header), the hash fork peers key blocks by.
+    using HeaderHashFn = std::function<uint256(const BlockHeaderType&)>;
+    HeaderHashFn m_header_hash;
 
 public:
     NodeP2P(io::io_context* context, bip110::interfaces::Node* coin, config_t* config,
@@ -225,28 +259,57 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0
+            && std::chrono::steady_clock::now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+    }
+
+    /// Tests: the reconnect tick (default 30 s). Before connect().
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    bool stopped() const { return m_stopped; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_sent_wtxidrelay = false;
+        m_peer_wtxidrelay = false;
         m_getaddr_sent = false;   // fresh Connection -> re-arm the one-shot getaddr
         m_self_addr_sent = false; // fresh Connection -> re-announce our self-addr
         m_connected_at = std::chrono::steady_clock::now();  // stamp THIS connection
@@ -319,6 +382,9 @@ public:
     // the driver/reconnect loop owns the actual retry (no retry-storm).
     void connect_failed(const NetService& addr) override
     {
+        dial_ended();
+        // Reported for a stopped driver too: the scorer counts the attempt
+        // (a dead peer pruned mid-dial is not redrawn as untried).
         if (m_on_dial_failed)
             m_on_dial_failed(addr);
     }
@@ -458,6 +524,26 @@ public:
     /// Set custom raw block parser (for DOGE AuxPoW full blocks).
     void set_raw_block_parser(RawBlockParser p) { m_raw_block_parser = std::move(p); }
 
+    /// Set the fetch filter for announced blocks and transactions (unset by
+    /// default: every announced item is fetched).
+    void set_fetch_filter(FetchFilter f) { m_fetch_filter = std::move(f); }
+
+    /// Set the callback for every headers message's entry count (unset by
+    /// default).
+    void set_on_headers_message(HeadersMessageCallback cb) { m_on_headers_message = std::move(cb); }
+
+    /// Set the block hash function (unset by default: SHA256d of the header).
+    void set_header_hash_fn(HeaderHashFn fn) { m_header_hash = std::move(fn); }
+
+    /// A block's hash as this driver requests, serves and filters blocks by.
+    uint256 header_hash(const BlockHeaderType& header) const
+    {
+        if (m_header_hash)
+            return m_header_hash(header);
+        auto packed = pack(header);
+        return Hash(packed.get_span());
+    }
+
     /// Send getaddr to request peer addresses.
     void send_getaddr()
     {
@@ -534,6 +620,22 @@ public:
         m_peer->write(msg);
     }
 
+    /// One transaction by its txid (getdata MSG_WITNESS_TX, as above).
+    void request_tx(const uint256& txid) { request_tx(std::vector<uint256>{txid}); }
+
+    /// Transactions by their wtxids (getdata MSG_WTX, BIP 339), of a peer
+    /// that negotiated wtxidrelay (wtxidrelay_negotiated()).
+    void request_wtx(const std::vector<uint256>& wtxids)
+    {
+        if (!m_peer || wtxids.empty()) return;
+        std::vector<inventory_type> vinv;
+        vinv.reserve(wtxids.size());
+        for (const auto& h : wtxids)
+            vinv.emplace_back(inventory_type::wtx, h);
+        auto msg = message_getdata::make_raw(vinv);
+        m_peer->write(msg);
+    }
+
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     /// Works for any block regardless of MWEB support.
     void request_block(const uint256& block_hash)
@@ -548,6 +650,11 @@ public:
     /// Whether this peer supports compact blocks (BIP 152).
     bool supports_compact_blocks() const { return m_peer_supports_cmpct; }
     bool peer_wtxidrelay() const { return m_peer_wtxidrelay; }
+    /// BIP 339 negotiated: both sides sent wtxidrelay before verack, so the
+    /// peer announces transactions by wtxid (MSG_WTX) only.
+    bool wtxidrelay_negotiated() const { return m_sent_wtxidrelay && m_peer_wtxidrelay; }
+    /// The peer advertises NODE_WITNESS (its version's services).
+    bool peer_has_witness() const { return (m_peer_services & SVC_NODE_WITNESS) != 0; }
     /// Peer's service flags from version message (for NODE_BLOOM check etc.)
     uint64_t peer_services() const { return m_peer_services; }
     /// Check if peer supports NODE_BLOOM (required for BIP 35 mempool).
@@ -603,8 +710,7 @@ public:
                 auto rmsg = message_cmpctblock::make_raw(cb);
                 m_peer->write(rmsg);
 
-                auto packed_hdr = pack(static_cast<BlockHeaderType&>(block));
-                auto blockhash = Hash(packed_hdr.get_span());
+                auto blockhash = header_hash(static_cast<BlockHeaderType&>(block));
 
                 // Cache the full block so we can serve getblocktxn requests.
                 m_sent_cmpct_block = std::move(block);
@@ -661,8 +767,7 @@ public:
             PackStream hp(block_bytes);
             BlockHeaderType hdr;
             hp >> hdr;
-            auto packed_hdr = pack(hdr);
-            m_served_block_hash = Hash(packed_hdr.get_span());
+            m_served_block_hash = header_hash(hdr);
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_chain_label
                         << "] cache_served_block: header hash failed: " << e.what();
@@ -680,6 +785,11 @@ public:
     //[x][x][x] void handle_message_headers(std::shared_ptr<coind::messages::message_headers> msg, CoindProtocol* protocol); //
 
 private:
+    bool wants_fetch(const uint256& hash, bool is_block) const
+    {
+        return !m_fetch_filter || m_fetch_filter(hash, is_block);
+    }
+
     void ensure_timeout_timer()
     {
         if (!m_timeout_timer)
@@ -690,6 +800,19 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = std::chrono::steady_clock::now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()
@@ -807,6 +930,12 @@ private:
         // Notify header chain of peer's tip height for fast-sync scrypt skip.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
+        // BIP 339: wtxidrelay before verack, to a peer of version 70016 or later.
+        if (msg->m_version >= 70016) {
+            auto wtxidrelay_msg = message_wtxidrelay::make_raw();
+            m_peer->write(wtxidrelay_msg);
+            m_sent_wtxidrelay = true;
+        }
         auto verack_msg = message_verack::make_raw();
         m_peer->write(verack_msg);
     }
@@ -945,11 +1074,19 @@ private:
         for (auto& inv : msg->m_invs)
         {
             auto btype = inv.base_type();
-            // BIP 339: MSG_WTX (type 5) uses wtxid instead of txid.
-            // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
-            // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
+            // BIP 339 (Bitcoin Core net_processing): with wtxidrelay
+            // negotiated a peer announces by wtxid (MSG_WTX) only, without it
+            // by txid (MSG_TX) only; an announcement of the other kind is
+            // ignored.
+            if (inv.m_type == inventory_type::wtx || btype == inventory_type::tx) {
+                if ((inv.m_type == inventory_type::wtx) != wtxidrelay_negotiated())
+                    continue;
+            }
+            // A MSG_WTX announcement is fetched with a MSG_WTX getdata (the
+            // wtxid; a MSG_WITNESS_TX getdata looks the hash up as a txid).
             if (inv.m_type == inventory_type::wtx) {
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::wtx, inv.m_hash));
                 continue;
             }
 
@@ -960,15 +1097,17 @@ private:
                 // transactions arrive with their witness data intact.
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
-                vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                if (wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
                 // BTC advertises NODE_WITNESS — getdata for blocks must use
                 // MSG_WITNESS_BLOCK (0x40000002) per BIP 144, otherwise the
                 // peer drops witness data on the wire.
-                vinv.push_back(inventory_type(
-                    inventory_type::witness_block, inv.m_hash));
+                if (wants_fetch(inv.m_hash, true))
+                    vinv.push_back(inventory_type(
+                        inventory_type::witness_block, inv.m_hash));
                 break;
             case inventory_type::filtered_block:
             case inventory_type::cmpct_block:
@@ -1013,8 +1152,7 @@ private:
         }
 
         auto header = static_cast<BlockHeaderType>(block);
-        auto packed_header = pack(header);
-        auto blockhash = Hash(packed_header.get_span());
+        auto blockhash = header_hash(header);
         // ReplyMatcher may throw if nobody registered a pending request for
         // this block (e.g., unsolicited block or getdata-triggered response).
         // Catch to ensure full_block event always fires.
@@ -1051,14 +1189,16 @@ private:
             for (auto block : msg->m_headers)
             {
                 auto header = (BlockHeaderType)block;
-                auto packed_header = pack(header);
-                auto blockhash = Hash(packed_header.get_span());
+                auto blockhash = header_hash(header);
                 try {
                     m_peer->get_header(blockhash, header);
                 } catch (const std::invalid_argument&) {}
                 vheaders.push_back(header);
             }
         }
+
+        if (m_on_headers_message)
+            m_on_headers_message(vheaders.size());
 
         if (!vheaders.empty()) {
             m_coin->new_headers.happened(vheaders);
@@ -1069,8 +1209,9 @@ private:
             // LTC's MSG_MWEB_BLOCK (0x60000002) would be rejected by bitcoind.
             if (vheaders.size() <= 3 && m_peer) {
                 for (auto& hdr : vheaders) {
-                    auto packed = pack(hdr);
-                    auto bhash = Hash(packed.get_span());
+                    auto bhash = header_hash(hdr);
+                    if (!wants_fetch(bhash, true))
+                        continue;
                     auto getdata_msg = message_getdata::make_raw(
                         {inventory_type(inventory_type::witness_block, bhash)});
                     m_peer->write(getdata_msg);
@@ -1194,8 +1335,7 @@ private:
     ADD_P2P_HANDLER(cmpctblock)
     {
         auto& cb = msg->m_compact_block;
-        auto packed_hdr = pack(cb.header);
-        auto blockhash = Hash(packed_hdr.get_span());
+        auto blockhash = header_hash(cb.header);
 
         LOG_INFO << "[" << m_chain_label << "] Received compact block "
                  << blockhash.GetHex()
@@ -1352,8 +1492,7 @@ private:
         }
 
         // Build and deliver the full block
-        auto packed_hdr = pack(cb.header);
-        auto blockhash = Hash(packed_hdr.get_span());
+        auto blockhash = header_hash(cb.header);
 
         BlockType block;
         static_cast<BlockHeaderType&>(block) = cb.header;
@@ -1386,7 +1525,9 @@ private:
 
     ADD_P2P_HANDLER(wtxidrelay)
     {
-        // BIP 339: Peer wants wtxid-based tx relay
+        // BIP 339: the peer's wtxidrelay counts before its verack only.
+        if (m_handshake_complete)
+            return;
         m_peer_wtxidrelay = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] Peer supports wtxidrelay (BIP 339)";
     }

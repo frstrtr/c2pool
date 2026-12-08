@@ -19,6 +19,15 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: dgb-phase-b-smoke-${{ github.ref }}-${{ github.workflow == 'DGB Phase-B smoke — per-coin pillar gtests' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -56,6 +65,11 @@ jobs:
           else
             echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
           fi
+
+      # ccache for the gate script's cmake configure (self-hosted only; a
+      # runner without ccache builds as before).
+      - name: ccache launcher (when installed)
+        uses: ./.github/actions/ccache-launcher
 
       - name: Check DGB Phase-B source presence
         id: presence
@@ -111,6 +125,12 @@ jobs:
         env:
           BUILD_DIR: ${{ github.workspace }}/build_dgb_smoke
         run: bash tests/gates/dgb_phase_b_smoke.sh
+
+      - name: ccache hits and misses for this job
+        if: always()
+        uses: ./.github/actions/ccache-launcher
+        with:
+          report: 'true'
 
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.

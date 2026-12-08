@@ -36,12 +36,14 @@
 //                reach its ticket (FC_HEADERS in request order, FC_CARRIER by
 //                the asked ids, FC_BUCKETS by (peer, at)); a ticket of a
 //                disconnected peer gets no frame
-//   after HELLO  headers first from the best tip when the peer's
-//                best_cum_work wins fork choice, again while the peer's tip is
-//                not held and still wins; the pending set re-offered (FB_RECEIPTS,
-//                at most 1 + R_MAX bodies a frame); a node at position 0 whose
-//                catch-up from position 0 got a reply with no header offers
-//                the peer's HELLO tip to the joiner
+//   after HELLO  headers first from the best tip when the peer's HELLO tip is
+//                not held (the node's own header work at the reply fetches or
+//                keeps; best_cum_work is not read), again while it is not held
+//                and no reply ended it; the pending set re-offered (FB_RECEIPTS,
+//                at most 1 + R_MAX bodies a frame); a store (not joined, not
+//                load-failed) whose catch-up got a reply with no header to a
+//                request from position 0 offers the peer's HELLO tip to the
+//                joiner
 //   buckets      a DEFER naming a missing bucket: FC_GETBUCKETS at the named
 //                carrier, one peer at a time (one assembly per (peer, at)); the
 //                parked frames run again when a bin arrives, when a request
@@ -83,6 +85,7 @@
 #include "c2pool/v37/xmr/relay/xmr_relay_peerbook.hpp"  // PeerBook, dup_link_rule
 #include "c2pool/v37/xmr/relay/xmr_relay_wire.hpp"      // FB_GETCTX / FB_CTX, FB_PING / FB_PONG, FB_GETADDR / FB_ADDR
 #include "impl/xmr/wire/xmr_carrier_dos_budget.hpp"     // CarrierDosBudget
+#include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"     // FrameMeter, AskedRecord, RelayRecord
 
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_node.hpp"
@@ -93,11 +96,13 @@ namespace rly = ::c2pool::v37n::xmr::relay;
 
 // ---------------------------------------------------------------------------
 // The relay's clock: the transport timers only (keepalive, silence, HELLO
-// timeout, bans, the parked retry, the join waits, the peer book's times).
+// timeout, bans, the parked retry, the join waits, the peer book's times) and
+// the log lines' wall time.
 // ---------------------------------------------------------------------------
 struct RelayClock {
     std::function<std::uint64_t()> mono_ms;  // monotonic, milliseconds
     std::function<std::uint64_t()> wall_s;   // unix seconds (the peer book)
+    std::function<std::uint64_t()> wall_ms;  // unix milliseconds, log lines only (t=); unset: wall_s() * 1000
     static RelayClock system() {
         RelayClock c;
         c.mono_ms = [] {
@@ -110,6 +115,11 @@ struct RelayClock {
                     std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
                             .count());
         };
+        c.wall_ms = [] {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                      std::chrono::system_clock::now().time_since_epoch())
+                                                      .count());
+        };
         return c;
     }
 };
@@ -117,6 +127,9 @@ struct RelayClock {
 // P-40 (policy, ruling 23): the peers whose HELLO tails name the candidates before a join (two independent best-tip
 // claims); flag --join-min-peers.
 inline constexpr std::size_t kJoinMinPeersDefault = 2;
+// --relay-park-retry-ms: its bounds (ms)
+inline constexpr std::uint32_t kParkRetryMsMin = 100;
+inline constexpr std::uint32_t kParkRetryMsMax = 2000;
 
 // ---------------------------------------------------------------------------
 // Options (the generic transport values of the old relay node, kept)
@@ -155,6 +168,15 @@ struct PathbRelayOptions {
     std::size_t verify_threads = 1;
     std::size_t verify_queue_max = 4096;
     std::size_t parked_max = kRuledLaneParams.open_bins * (1 + kRuledLaneParams.r_max);  // --relay-parked-max
+    std::uint32_t park_retry_ms = 500;  // --relay-park-retry-ms: a parked job's wait before its next try
+    // the frame meter (0: relay_frame_meter_default): --relay-frame-rate-x (the multiple of the live rate),
+    // --relay-frame-burst, --relay-frame-start, --relay-frame-keys
+    std::uint64_t frame_rate_x = 0;
+    std::uint64_t frame_burst = 0;
+    std::uint64_t frame_start = 0;
+    std::size_t frame_keys = 0;
+    // the relay's own asks kept per peer (--relay-own-asks-max; 0: master's own bound, kAskedMax)
+    std::size_t relay_own_asks_max = 0;
     // liveness (0: no PING sent or answered, no silence timeout)
     std::uint32_t keepalive_ms = 5000;
     std::uint32_t silence_timeout_ms = 25000;
@@ -212,6 +234,21 @@ inline RelayBudget relay_budget_default(std::size_t verify_workers, std::size_t 
 // P-21: the solicited credit's refill.
 inline constexpr std::uint32_t kSolicitedRefillPerS = 8;
 
+// The frame meter's multiple of the live rate (--relay-frame-rate-x).
+inline constexpr std::uint64_t kFrameRateX = 3;
+// The frame meter's defaults: rate = rate_x x (1 + R_MAX) / T; start = ceil(P-09 / (1 + R_MAX));
+// burst = 2 x start + J_0 + P-47; keys = the RandomX budget's retention.
+inline FrameMeterPolicy relay_frame_meter_default(std::uint64_t rate_x = kFrameRateX, const LaneParams& p = kRuledLaneParams) {
+    const std::uint64_t per = 1 + p.r_max;
+    const std::uint64_t start = (relay_horizons(p).pending_cap + per - 1) / per;
+    FrameMeterPolicy f;
+    f.rate = static_cast<double>(rate_x * per) / static_cast<double>(p.carrier_interval_s);
+    f.start = static_cast<double>(start);
+    f.burst = static_cast<double>(2 * start + journal_j0(p, kSealDepth) + waiting_cap_default());
+    f.keys = ::c2pool::xmr::DosPolicy{}.retain_max;
+    return f;
+}
+
 struct PathbRelayStats {
     std::atomic<std::uint64_t> hello_sent{0}, hello_ok{0}, hello_rejected{0}, hello_closed{0}, hello_timeout{0};
     std::atomic<std::uint64_t> hello_tag_mismatch{0}, hello_rules_mismatch{0}, hello_old_version{0};
@@ -219,11 +256,24 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> strikes{0}, bans{0}, drops{0}, addr_bans{0}, banned_src_dropped{0};
     std::atomic<std::uint64_t> queue_dropped{0}, rx_deferred{0}, verify_threads{0};
     std::atomic<std::uint64_t> flood_frames{0}, reoffer_frames{0}, catchup_requests{0}, empty_store_offers{0};
+    std::atomic<std::uint64_t> root_evidence_offers{0};  // root-evidence pairs queued (a pruned full node's root reply)
     std::atomic<std::uint64_t> bucket_requests{0}, parked_reruns{0}, rewalks{0}, solicited_jobs{0};
     std::atomic<std::uint64_t> owner_queue_hwm{0}, owner_waits{0};  // the owner's event queue: high-water mark; reader waits
     std::atomic<std::uint64_t> stale_events{0}, reoffer_paused{0}, p15_drops{0}, p15_counted{0}, rx_failures{0};
+    // the frame meter: unsolicited carrier frames charged; frames over a bucket (dropped and counted); the relay's own
+    // asks not sent again while recorded
+    std::atomic<std::uint64_t> frame_carrier_charged{0}, frame_dropped{0}, relay_asks_withheld{0};
+    // RandomX on a seed not keyed (no alarm): the jobs held by seed, run again when it is keyed, evicted at the cap
+    std::atomic<std::uint64_t> rx_not_keyed{0}, seed_held_released{0}, seed_held_evicted{0}, seed_key_failed{0};
+    // held jobs dropped at their second tip event with their seed's keying failed and the seed not keyed (no strike, no
+    // ban); the steps of the keying releases (one pass over the sources' lists each)
+    std::atomic<std::uint64_t> seed_held_expired{0}, seed_release_steps{0};
     std::atomic<std::uint64_t> tip_header_requests{0}, body_set_requests{0}, body_sets{0}, walk_placed{0};
     std::atomic<std::uint64_t> headers_ctx_deferred{0}, headers_ctx_reasks{0};  // header replies deferred on a P_r; asked again
+    // replies to header requests retired at P-53, DROPped; header requests merged with an equal one in flight or waiting
+    std::atomic<std::uint64_t> headers_retired_dropped{0}, header_wants_merged{0};
+    // tip-header requests waiting or deferred that left at their peer's bound (P-47): their objects gone; the oldest
+    std::atomic<std::uint64_t> header_wants_reclaimed{0}, header_wants_dropped{0};
     std::atomic<std::uint64_t> join_tickets{0}, join_attempts{0}, join_strikes{0}, join_waits{0};
     // join attempts that took a side branch's state from the server (a span on a side branch forking at a prefix node
     // below the root); of them: completed, not served
@@ -232,6 +282,12 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> reoffer_done{0}, reoffer_last_ms{0}, reoffer_max_ms{0};  // re-offers finished; their time
     std::atomic<std::uint64_t> repend_offers{0}, repend_offered{0};  // switches whose re-pended receipts were relayed; receipts
     std::atomic<std::uint64_t> parked_receipts_sealed{0};  // parked receipts dropped (no strike) as their origin bin sealed
+    std::atomic<std::uint64_t> parked_frames_sealed{0};    // parked carrier frames dropped (no strike) at their own bin's seal
+    std::atomic<std::uint64_t> ctx_held{0};  // Monero-input DEFERs on a block the follower holds: no context asked
+    // the catch-up's locator steps; a store not caught up: its peers' tips offered to the joiner after a catch-up step
+    // stayed deferred on a P_r past kCtxTtlMs; join pairs released (their P_r resolved, a new peer, a want re-made);
+    // when it caught up (ms; 0: not since start)
+    std::atomic<std::uint64_t> catchup_steps{0}, catchup_join_offers{0}, join_releases{0}, caught_up_at_ms{0};
     std::atomic<std::uint64_t> receipts_parked{0}, parked_receipt_drops{0};  // DEFERred receipts parked; dropped over P-09
     // links dropped for a full send queue at a relay send: while the peer's re-offer pages; otherwise (live traffic)
     std::atomic<std::uint64_t> reoffer_queue_full{0}, live_queue_full{0};
@@ -239,6 +295,7 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> ping_tx{0}, ping_rx{0}, pong_tx{0}, pong_rx{0}, silent_drops{0}, ka_legacy{0}, ka_rearm{0};
     std::atomic<std::uint64_t> ctx_wanted{0}, ctx_asked{0}, ctx_rx{0}, ctx_resolved{0}, ctx_bad{0}, ctx_unknown_rx{0};
     std::atomic<std::uint64_t> ctx_over_cap{0};  // context blocks over P-13, dropped before hashing
+    std::atomic<std::uint64_t> parked_index_pruned{0};  // prunes of the park index (frames that left the deferred store)
     std::atomic<std::uint64_t> ctx_gave_up{0}, ctx_served{0}, ctx_unknown_tx{0}, ctx_forged{0}, ctx_deferred{0}, ctx_unchecked{0};
     std::atomic<std::uint64_t> getaddr_tx{0}, getaddr_rx{0}, getaddr_throttled{0}, addr_tx{0}, addr_rx{0}, addr_unsolicited{0};
     std::atomic<std::uint64_t> addr_learned{0}, addr_ignored{0}, disc_dialed{0}, disc_dial_ok{0}, disc_dup_dropped{0};
@@ -302,17 +359,34 @@ struct PathbCtxSource {
 // ---------------------------------------------------------------------------
 class RelayNodeLock {
 public:
+    // The clock (ms) of the busy total (unset: none kept).
+    void set_clock(std::function<std::uint64_t()> c) { clock_ = std::move(c); }
     void lock() {
         std::unique_lock<std::mutex> l(m_);
         const std::uint64_t t = next_++;
         cv_.wait(l, [&] { return serving_ == t; });
+        held_ = true;
+        if (clock_) since_ = clock_();
     }
     void unlock() {
         {
             std::lock_guard<std::mutex> l(m_);
+            if (held_ && clock_) {
+                const std::uint64_t n = clock_();
+                busy_ += n > since_ ? n - since_ : 0;
+            }
+            held_ = false;
             ++serving_;
         }
         cv_.notify_all();
+    }
+    // The node's own processing: the time the lock was held (ms), the hold in progress included (the template gate's
+    // delivery clock leaves it out, E-194).
+    std::uint64_t busy_ms() {
+        std::lock_guard<std::mutex> l(m_);
+        if (!held_ || !clock_) return busy_;
+        const std::uint64_t n = clock_();
+        return busy_ + (n > since_ ? n - since_ : 0);
     }
 
 private:
@@ -320,6 +394,10 @@ private:
     std::condition_variable cv_;
     std::uint64_t next_ = 0;
     std::uint64_t serving_ = 0;
+    std::function<std::uint64_t()> clock_;
+    bool held_ = false;
+    std::uint64_t since_ = 0;
+    std::uint64_t busy_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -333,6 +411,7 @@ public:
     PathbRelayNode(PathbRelayOptions o, RelayLinks& links, RelayClock clock = RelayClock::system(), LogFn log = {})
         : o_(std::move(o)), links_(links), clock_(std::move(clock)), log_(std::move(log)), budget_(budget_of(o_)),
           dos_(budget_.dos), port_(*this) {
+        lock_.set_clock([this] { return now_ms(); });
         solicited_ = static_cast<double>(o_.solicited_credits);
         std::random_device rd;
         do {
@@ -349,6 +428,7 @@ public:
     PathbNodeIo bind_io(PathbNodeIo io) {
         PathbNodeIo out = std::move(io);
         out.send = [this](std::uint64_t peer, const std::vector<std::uint8_t>& f) { node_send(peer, f); };
+        out.ask_room = [this](std::uint64_t peer) { return ask_room(peer); };
         out.flood = [this](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) { node_flood(f, except); };
         out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) { return fetch_context(id, timeout_s); };
         auto rx = std::move(out.verify);
@@ -364,8 +444,19 @@ public:
     // The node this relay serves, built with bind_io's I/O. Before start().
     void attach(PathbNode& n) {
         node_ = &n;
+        {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            // 2 x the node's deferred cap (2 x P-47 by default)
+            asked_.set_max(2 * static_cast<std::size_t>(n.deferred_cap()));
+        }
         n.set_join_transport(&port_);
         n.set_join_step([this] { const JoinRelease r(*this); });
+        n.set_inbound_idle([this] { return inbound_idle(); });
+        n.set_catchup_claim([this] { return catchup_claim_open(); });
+        n.set_join_delivered([this](std::uint64_t a) {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            return a != 0 && join_mark_ == a;
+        });
         const PathbNodeConfig& c = n.config();
         chain_id_ = c.identity.chain_id;
         p_ = c.p;
@@ -406,6 +497,20 @@ public:
         if (node_ == nullptr) {
             why = "relay: no node attached";
             return false;
+        }
+        if (o_.park_retry_ms < kParkRetryMsMin || o_.park_retry_ms > kParkRetryMsMax) {
+            why = "relay: park retry " + std::to_string(o_.park_retry_ms) + " ms outside " + std::to_string(kParkRetryMsMin) +
+                  " .. " + std::to_string(kParkRetryMsMax) + " ms";
+            return false;
+        }
+        {
+            FrameMeterPolicy f = relay_frame_meter_default(o_.frame_rate_x != 0 ? o_.frame_rate_x : kFrameRateX);
+            if (o_.frame_burst != 0) f.burst = static_cast<double>(o_.frame_burst);
+            if (o_.frame_start != 0) f.start = static_cast<double>(o_.frame_start);
+            if (o_.frame_keys != 0) f.keys = o_.frame_keys;
+            meter_.set_policy(f);
+            std::lock_guard<std::mutex> lk(kmtx_);
+            relay_asked_.set_max(o_.relay_own_asks_max != 0 ? o_.relay_own_asks_max : kAskedMax);
         }
         if (o_.send_queue_bytes < 2 * (headers_frame_ + 4)) {
             why = "relay: send queue " + std::to_string(o_.send_queue_bytes) + " B below two FC_HEADERS frames with their "
@@ -517,7 +622,7 @@ public:
                 }
             }
             if (link.out_host.empty()) link.remote_ip = links_.remote_ip(p);
-            post_from(p, [this, p, f, link] { handle_hello(p, f, link); });
+            post_from(p, [this, p, f, link] { handle_hello(p, f, link); }, [this, p, f, link] { hello_gone(p, f, link); });
             return;
         }
         bool ok = false, posted = false;
@@ -551,6 +656,18 @@ public:
             else
                 post_from(p, std::move(fn));
         };
+        // a frame the node judges: received and not judged until its event runs (E-193)
+        const auto judge = [&](std::function<void()> fn) {
+            if (owner) {
+                fn();
+                return;
+            }
+            ++rx_events_;
+            post_from(p, [this, fn = std::move(fn)] {
+                --rx_events_;
+                fn();
+            }, [this] { --rx_events_; });
+        };
         const std::uint8_t op = f[0];
         switch (op) {
             case kOpFbPing:
@@ -567,9 +684,10 @@ public:
                 on_addr(p, f);
                 return;
             case kOpFbGetCtx: run([this, p, f] { serve_getctx(p, f); }); return;
-            case kOpFbCtx: run([this, p, f] { on_ctx(p, f); }); return;
+            case kOpFbCtx: judge([this, p, f] { on_ctx(p, f); }); return;
             case kOpFbReceipts:
                 if (f.size() > 1 && f[1] != kFrameVersion2) break;  // the old receipts v2 frame: unknown
+                if (!meter_take(p)) return;  // the frame meter: one unit per wire frame, over the bucket dropped
                 on_receipts_frame(p, f);
                 return;
             case kOpFcCarrier: {
@@ -580,19 +698,27 @@ public:
                 }
                 const CarrierReply k = carrier_reply(p, f);
                 if (k == CarrierReply::BodySet) {
-                    run([this, p, f] { handle_body_set(p, f); });
+                    judge([this, p, f] { handle_body_set(p, f); });
                     return;
                 }
-                enqueue_job(Job{Job::Kind::Carrier, p, src_of(p), f, 0, k == CarrierReply::Solicited});
+                if (k == CarrierReply::None) {  // the frame meter: an unsolicited carrier frame, one unit
+                    st_.frame_carrier_charged++;
+                    if (!meter_take(p)) return;
+                }
+                Job j{Job::Kind::Carrier, p, src_of(p), f, 0, k == CarrierReply::Solicited};
+                if (j.solicited) j.arrival = arrival_now();  // a reply to the node's own request: its arrival (E-194)
+                enqueue_job(std::move(j));
                 return;
             }
-            case kOpFcHeaders:
-                if (route_reply(p, f)) return;
-                run([this, p, f] { handle_headers(p, f); });
+            case kOpFcHeaders: {
+                bool node_reply = false;  // the frame answers this node's own request in link order
+                if (route_reply(p, f, &node_reply)) return;
+                judge([this, p, f, node_reply] { handle_headers(p, f, node_reply); });
                 return;
+            }
             case kOpFcBuckets:
                 if (route_reply(p, f)) return;
-                run([this, p, f] { handle_buckets(p, f); });
+                judge([this, p, f] { handle_buckets(p, f); });
                 return;
             case kOpFcGetCarrier:
             case kOpFcGetHeaders:
@@ -614,14 +740,23 @@ public:
             return;
         }
         std::uint64_t src = 0;
+        bool had = false;
         {
             std::lock_guard<std::mutex> lk(pmtx_);
             const auto it = peers_.find(p);
-            if (it != peers_.end()) src = it->second.src;
-            peers_.erase(p);
+            if (it != peers_.end()) {  // the record's remover counts the link down (and releases its source below)
+                src = it->second.src;
+                had = true;
+                peers_.erase(it);
+                meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+            }
             up_done_.erase(p);
         }
-        on_peer_down(p, src != 0 ? src : p);
+        {
+            std::lock_guard<std::mutex> lk(nkmtx_);
+            fold_wait_.erase(p);
+        }
+        on_peer_down(p, had ? src : p, had);
     }
 
     // ---- manual mode (o_.threads false; the KATs) ----
@@ -646,14 +781,17 @@ public:
                 std::lock_guard<std::mutex> lk(vmtx_);
                 due_parked_locked();
                 jobs.swap(vq_);
+                vbusy_ += jobs.size();
             }
             for (Job& j : jobs) {
                 run_job(std::move(j));
+                --vbusy_;
                 ++n;
                 any = true;
             }
             if (!any) break;
         }
+        recheck_caught_up();
         return n;
     }
     // One join step: the next pair's attempt (the node lock held, released at its waits), then its outcome applied.
@@ -673,6 +811,7 @@ public:
         drive_ctx();
         node_tick();
         sweep_sealed_receipts();
+        sweep_sealed_frames();
         rerun_due_receipts();
         reoffer_pump_all();
         rx_tick();
@@ -698,10 +837,22 @@ public:
         o_.book_save(book_.records());
         st_.disc_saves++;
     }
-    // Parks a carrier frame of `peer` in the verify parked list with no retry time (the parked-cap KAT).
-    std::size_t test_park(std::uint64_t peer, const std::vector<std::uint8_t>& frame) {
+    // The node lock held while `during` runs (the KATs: a pass of the node's own, its frames arriving meanwhile).
+    void test_hold_node(const std::function<void()>& during) {
+        const NodeGuard g(*this);
+        during();
+    }
+    // The node lock's busy total (ms).
+    std::uint64_t node_busy_ms() { return lock_.busy_ms(); }
+    // The KATs: a due end of K_NCU is tried only at the tick (the window between the last judged frame and its end).
+    void test_defer_ends(bool on) { defer_ends_ = on; }
+    // Parks a carrier frame of `peer` in the verify parked list, run again at `not_before_ms` (default: never; the
+    // parked-cap KAT); `key_fails`: the job's count.
+    std::size_t test_park(std::uint64_t peer, const std::vector<std::uint8_t>& frame,
+                          std::uint64_t not_before_ms = UINT64_MAX, std::uint8_t key_fails = 0) {
         Job j{Job::Kind::Carrier, peer, peer, frame, 0};
-        park_job(std::move(j), UINT64_MAX);
+        j.key_fails = key_fails;
+        park_job(std::move(j), not_before_ms);
         return parked_size();
     }
     bool parked_has(const std::vector<std::uint8_t>& frame) const {
@@ -709,6 +860,136 @@ public:
         for (const Job& j : parked_)
             if (j.frame == frame) return true;
         return false;
+    }
+    // The jobs held for a seed's keying (`seed`: for that seed only).
+    std::size_t seed_held(const std::optional<Hash32>& seed = std::nullopt) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        if (!seed) return seed_held_n_;
+        const auto it = seed_held_.find(*seed);
+        return it == seed_held_.end() ? 0 : it->second.size();
+    }
+    // Whether the node verifier holds a seed keyed now (main: the node verifier's residency). Before start().
+    void set_seed_resident(std::function<bool(const Hash32&)> f) { seed_resident_ = std::move(f); }
+    // The node verifier keyed `seed` (the keying worker, any thread): the jobs held for it run again now; a join
+    // attempt and a catch-up comparison that stopped on it go on (on the owner).
+    void on_seed_keyed(const Hash32& seed) {
+        std::size_t n = 0;
+        {
+            std::lock_guard<std::mutex> lk(vmtx_);
+            n = release_seed_held_locked(seed);
+        }
+        st_.seed_held_released += n;
+        if (n > 0) vcv_.notify_all();
+        post([this, seed] { resume_on_seed(seed); });
+    }
+    // The keying of `seed` failed (the keying worker, any thread): the RandomX alarm; the seed recorded until the next
+    // Monero tip event (on_monero_tip), whose release counts it for the jobs held on it and asks for the seed again.
+    void on_seed_key_failed(const Hash32& seed) {
+        st_.seed_key_failed++;
+        {
+            std::lock_guard<std::mutex> lk(vmtx_);
+            key_failed_.insert(seed);
+        }
+        rx_alarm("keying", "the seed " + hex_short(seed) + " could not be keyed");
+    }
+    // KATs (the recorded source): the run_effects sites fed with stored frames of the node (rx_retry, rx_rerun,
+    // rx_not_keyed) and drained results; the placement re-hold; re-run of parked digests; the source recorded with a
+    // queued, parked or held job of `frame` (none: no such job); a source's RandomX tokens now.
+    void test_effects(std::vector<ParkedFrame> retry, std::vector<ParkedFrame> rerun,
+                      std::vector<std::pair<ParkedFrame, Hash32>> not_keyed, std::vector<PathbNode::DrainedResult> pens) {
+        Effects fx;
+        fx.rx_retry = std::move(retry);
+        fx.rx_rerun = std::move(rerun);
+        fx.rx_not_keyed = std::move(not_keyed);
+        fx.penalties = std::move(pens);
+        run_effects(fx);
+    }
+    void test_rehold_placement(std::uint64_t peer, std::uint64_t src, const std::vector<std::uint8_t>& frame,
+                               const std::optional<Hash32>& nk, std::uint8_t key_fails = 0) {
+        rehold_placement_(peer, src, frame, false, PathbNode::Arrival{}, nk, key_fails);
+    }
+    void test_rerun_digests(const std::vector<Hash32>& ds) { rerun_digests(ds, false); }
+    bool test_apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken, std::uint64_t src) {
+        return apply_result(peer, r, token_taken, src);
+    }
+    std::optional<std::uint64_t> test_job_src(const std::vector<std::uint8_t>& frame) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (const Job& j : vq_)
+            if (j.frame == frame) return j.src;
+        for (const Job& j : parked_)
+            if (j.frame == frame) return j.src;
+        for (const auto& [s, dq] : seed_held_)
+            for (const SeedHeld& h : dq)
+                if (h.job.frame == frame) return h.job.src;
+        return std::nullopt;
+    }
+    double test_src_tokens(std::uint64_t src) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        ::c2pool::xmr::TokenBucket b = dos_.state(src).rx;  // a copy: level() refills
+        return b.level(now_ns());
+    }
+    bool test_src_known(std::uint64_t src) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        return dos_.known(src);
+    }
+    // KATs: a carrier frame of `peer` held for `seed` as a job failed on it (`key_fails`: its count); whether a frame
+    // is held.
+    void test_hold(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const Hash32& seed,
+                   std::uint8_t key_fails = 0) {
+        Job j{Job::Kind::Carrier, peer, src_of(peer), frame, 0};
+        j.key_fails = key_fails;
+        hold_by_seed(std::move(j), seed);
+    }
+    bool seed_held_has(const std::vector<std::uint8_t>& frame) const {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (const auto& [s, dq] : seed_held_)
+            for (const SeedHeld& h : dq)
+                if (h.job.frame == frame) return true;
+        return false;
+    }
+    // KATs: the join gate (the next attempt allowed now).
+    bool join_gate_open() const { return now_ms() >= join_not_before_ms_.load(); }
+    // KATs: the catch-up comparisons stopped on a seed not keyed (one per link).
+    std::size_t fold_waits() {
+        std::lock_guard<std::mutex> lk(nkmtx_);
+        return fold_wait_.size();
+    }
+    void resume_on_seed(const Hash32& seed) {
+        bool join = false;
+        std::vector<std::uint64_t> peers;
+        {
+            std::lock_guard<std::mutex> lk(nkmtx_);
+            if (join_wait_seed_ && *join_wait_seed_ == seed) {
+                join_wait_seed_.reset();
+                join = true;
+            }
+            for (auto it = fold_wait_.begin(); it != fold_wait_.end();) {
+                if (it->second != seed) {
+                    ++it;
+                    continue;
+                }
+                peers.push_back(it->first);
+                it = fold_wait_.erase(it);
+            }
+        }
+        if (!peers.empty()) {
+            const NodeGuard g(*this);
+            std::lock_guard<std::mutex> lk(cumtx_);
+            for (const std::uint64_t p : peers) {
+                const auto it = catchup_.find(p);
+                if (it == catchup_.end()) continue;
+                it->second.asked_ms = 0;  // a page in flight or a request still open: the tick asks once they end
+                if (it->second.fetch_tip == Hash32{}) catchup_ask_locked(p, it->second);
+            }
+        }
+        if (join) {
+            join_not_before_ms_ = 0;
+            signal_join();
+        }
+    }
+    // After a wait on `seed` was recorded: the seed keyed meanwhile resumes it now.
+    void resume_if_keyed(const Hash32& seed) {
+        if (seed_resident_ && seed_resident_(seed)) post([this, seed] { resume_on_seed(seed); });
     }
 
     const PathbRelayStats& stats() const noexcept { return st_; }
@@ -743,6 +1024,89 @@ public:
         if (it == ctx_want_.end()) return std::nullopt;
         return it->second.bound;
     }
+    // The carrier ids of this node's own FC_GETCARRIER kept for `peer` (its replies count as solicited).
+    std::size_t asked_carriers_of(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.size(peer);
+    }
+    // The relay's own asks kept for `peer`; the clears of that record; the node's asks recorded past the bound.
+    std::size_t relay_asked_of(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return relay_asked_.size(peer);
+    }
+    std::uint64_t relay_clears() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return relay_asked_.clears();
+    }
+    std::uint64_t asked_over() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.over();
+    }
+    std::size_t asked_max() const {  // the asked record's capacity (2 x the node's deferred cap)
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.max();
+    }
+    // The frame meter: its counts; a key's level now.
+    FrameMeter::Stats frame_stats() const { return meter_.stats(); }
+    std::optional<double> frame_level(std::uint64_t key) const {
+        return meter_.level(key, static_cast<std::uint64_t>(now_ns()));
+    }
+    std::size_t frame_keys() const { return meter_.keys(); }
+    std::uint32_t frame_live(std::uint64_t key) const { return meter_.live_links(key); }
+    void set_test_up_mid(std::function<void(std::uint64_t)> f) { test_up_mid_ = std::move(f); }
+    // KATs: a node ask of `ids` to `peer` (through node_send); the relay's own asks; the class of a carrier frame of
+    // `peer` (0 none, 1 solicited, 2 body set); the asked record's room for `peer`; a parked receipt's asks (`key`,
+    // parked on `m` and `fetch` as the relay parks a receipt job, then its asks: the same path a run of it takes).
+    void test_node_ask(std::uint64_t peer, const std::vector<Hash32>& ids) {
+        GetCarrier q;
+        q.chain_id = chain_id_;
+        q.ids = ids;
+        q.want_bodies = true;
+        const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_);
+        if (!f) return;
+        const NodeGuard g(*this);
+        node_send(peer, *f);
+    }
+    void test_request_carrier(std::uint64_t peer, const Hash32& id) {
+        const NodeGuard g(*this);
+        request_carrier(peer, id);
+    }
+    void test_request_body_set(std::uint64_t peer, const Hash32& id) {
+        const NodeGuard g(*this);
+        request_body_set(peer, id, std::nullopt);
+    }
+    int test_carrier_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f) {
+        const CarrierReply k = carrier_reply(peer, f);
+        return k == CarrierReply::None ? 0 : k == CarrierReply::Solicited ? 1 : 2;
+    }
+    void test_asked_add(std::uint64_t peer, const std::vector<Hash32>& ids) {  // recorded at the node's time, not sent
+        const NodeGuard g(*this);
+        const std::uint64_t now = node_->clock_now_s();
+        std::lock_guard<std::mutex> lk(kmtx_);
+        (void)asked_.record(peer, ids, now, now, abandon_s_);
+    }
+    std::size_t test_ask_room(std::uint64_t peer) {
+        const NodeGuard g(*this);
+        return ask_room(peer);
+    }
+    void test_receipt_asks(std::uint64_t peer, const Hash32& key, const std::vector<std::uint8_t>& frame, Missing m,
+                           const Hash32& fetch, std::uint8_t key_fails = 0) {
+        NodeEventResult r;
+        r.action = NodeAction::Parked;
+        r.admit.missing = m;
+        r.admit.fetch = fetch;
+        Effects fx;
+        {
+            const NodeGuard g(*this);
+            if (parked_receipts_.count(key) == 0) {
+                Job j{Job::Kind::Receipt, peer, src_of(peer), frame, 0, false, false};
+                j.key_fails = key_fails;
+                park_receipt_locked(key, {}, j);
+            }
+            after_result_locked(peer, r, std::nullopt, fx, true, false, key);
+        }
+        run_effects(fx);
+    }
     std::uint64_t node_nonce() const noexcept { return nonce_; }
     const std::set<std::string>& self_keys() const noexcept { return self_keys_; }
     RelayLinks& links() noexcept { return links_; }
@@ -776,14 +1140,25 @@ public:
         for (const auto& [p, s] : peers_) n += s.inbound ? 0 : 1;
         return n;
     }
-    // The follower's main chain moved (a new tip or a backlog refresh): the frames parked on a Monero input (P_r, its
-    // weights, its seed) run again.
+    // The follower's main chain moved, or a RowWeights record was written: the frames parked on a Monero input (P_r,
+    // its weights, its seed) whose input the follower holds now run again (each (cause, id) checked once).
     void on_monero_tip() {
         if (t_node_held == this) {  // the node lock is not re-entrant: run it after the holder lets go
             post([this] { on_monero_tip(); });
             return;
         }
-        rerun_parked(std::vector<Missing>{Missing::Seed, Missing::MoneroBlock, Missing::MissingBlock, Missing::MissingWeights});
+        std::size_t n = 0, expired = 0;
+        {  // every job held for a seed runs once: keyed now, it runs; not keyed, it is held again and its seed asked; a
+           // job at its second tip event with its seed's keying failed and the seed not keyed is dropped
+            std::lock_guard<std::mutex> lk(vmtx_);
+            n = release_all_seed_held_locked(expired);
+        }
+        st_.seed_held_released += n;
+        if (expired > 0)
+            log("relay: tip event: " + std::to_string(expired) +
+                " held job(s) dropped: their seed's keying failed at 2 tip events (no strike, no ban)");
+        if (n > 0) vcv_.notify_all();
+        rerun_ready_ctx(std::nullopt);
     }
     // A peer's re-offer queue: the ids queued, and whether each is queued once.
     std::size_t reoffer_queued(std::uint64_t p) {
@@ -823,7 +1198,15 @@ public:
         const NodeGuard g(*this);
         std::size_t n = 0;
         for (const auto& [cause, ds] : parked_by_cause_) n += ds.size();
+        for (const auto& [key, ds] : parked_ctx_) n += ds.size();
         return n;
+    }
+    // The digests indexed on a Monero input (cause, id).
+    std::size_t parked_ctx_size(Missing m, const Hash32& id) { return parked_ctx_digests(m, id).size(); }
+    std::set<Hash32> parked_ctx_digests(Missing m, const Hash32& id) {
+        const NodeGuard g(*this);
+        const auto it = parked_ctx_.find(std::make_pair(m, id));
+        return it == parked_ctx_.end() ? std::set<Hash32>{} : it->second;
     }
     std::size_t strike_entries() const {
         std::lock_guard<std::mutex> lk(vmtx_);
@@ -846,6 +1229,73 @@ public:
     }
     // KAT hook: the frames parked for `m` run again, as when the cause resolves.
     void test_rerun(Missing m) { rerun_parked(m); }
+    // KAT hooks: a tip-header request to `peer` as a TipUnknown admission asks it (from zero: the best chain at
+    // pos(best) - J_0); the peers with a catch-up entry; the header requests waiting for `peer`'s slot.
+    void test_tip_headers(std::uint64_t peer, const Hash32& from, const Hash32& stop) {
+        const NodeGuard g(*this);
+        request_tip_headers(peer, from, stop, std::nullopt);
+    }
+    std::size_t catchup_peers() const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        return catchup_.size();
+    }
+    std::size_t header_waiting(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        const auto it = header_wants_.find(peer);
+        return it == header_wants_.end() ? 0 : it->second.size();
+    }
+    // KAT hook: the waiting header requests of `peer` under `owner`.
+    std::size_t header_waiting(std::uint64_t peer, PathbNode::HeaderOwner owner) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        const auto it = header_wants_.find(peer);
+        if (it == header_wants_.end()) return 0;
+        return static_cast<std::size_t>(
+                std::count_if(it->second.begin(), it->second.end(), [&](const HdrWant& w) { return w.owner == owner; }));
+    }
+    // KAT hook: the parked objects the waiting header requests of `peer` carry.
+    std::size_t header_waiting_objects(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        const auto it = header_wants_.find(peer);
+        std::size_t n = 0;
+        if (it != header_wants_.end())
+            for (const HdrWant& w : it->second) n += w.objs.ids.size();
+        return n;
+    }
+    // KAT hooks: a header request of `peer` deferred on the P_r `fetch` (under `owner`, for `object`); the deferrals of
+    // `peer` (of `owner`).
+    void test_defer_headers(std::uint64_t peer, PathbNode::HeaderOwner owner, const Hash32& from, const Hash32& stop,
+                            const Hash32& fetch, const std::optional<Hash32>& object = std::nullopt) {
+        const NodeGuard g(*this);
+        std::lock_guard<std::mutex> lk(cumtx_);
+        HdrOnCtx w;
+        w.owner = owner;
+        w.from = from;
+        w.stop = stop;
+        w.fetch = fetch;
+        if (object) w.objs.add(*object);
+        note_ctx_locked(peer, w);
+    }
+    std::size_t header_deferred(std::uint64_t peer, PathbNode::HeaderOwner owner) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        const auto it = headers_on_ctx_.find(peer);
+        if (it == headers_on_ctx_.end()) return 0;
+        return static_cast<std::size_t>(
+                std::count_if(it->second.begin(), it->second.end(), [&](const HdrOnCtx& e) { return e.owner == owner; }));
+    }
+    // KAT hooks: the catch-up entry of `peer` (its page in flight and its last ask); the join attempts' transport.
+    struct CatchupView {
+        Hash32 fetch_tip{};
+        std::uint64_t fetch_ms = 0;
+        std::uint64_t asked_ms = 0;
+        std::uint32_t step = 0;
+    };
+    std::optional<CatchupView> catchup_view(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        const auto it = catchup_.find(peer);
+        if (it == catchup_.end()) return std::nullopt;
+        return CatchupView{it->second.fetch_tip, it->second.fetch_ms, it->second.asked_ms, it->second.step};
+    }
+    JoinTransport& test_join_transport() { return port_; }
     // P-50: the claim-leaf alarm buckets held.
     std::size_t claim_entries() const {
         std::lock_guard<std::mutex> lk(vmtx_);
@@ -993,6 +1443,7 @@ private:
         std::string host;
         std::uint16_t port = 0;
         std::uint64_t pid = 0;
+        std::uint64_t gone_ms = 0;  // its link left the link table before its down event ran (0: not seen)
         std::uint64_t next_try_ms = 0;
         int backoff_s = 1;
         std::uint32_t prehello_fails = 0;
@@ -1015,6 +1466,15 @@ private:
         const std::uint32_t sh = std::min<std::uint32_t>(t.prehello_fails - 1, 6);
         return std::min(cap, 1 << sh);
     }
+    // A dial target whose link is gone: redialed after the pre-HELLO backoff (tmtx_ held).
+    void release_target_locked(Target& t) {
+        t.pid = 0;
+        t.gone_ms = 0;
+        if (o_.discovery && !t.hello_seen) book_.mark_failed(t.host, t.port, clock_.wall_s());
+        t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
+        t.hello_seen = false;
+        t.hello_timed_out = false;
+    }
     struct Job {
         enum class Kind : std::uint8_t { Carrier, Receipt } kind = Kind::Carrier;
         std::uint64_t peer = 0;
@@ -1026,10 +1486,12 @@ private:
         // a parked receipt's asks: (peer, cause, object), each made once while the receipt is parked or runs again
         std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked;
         std::uint64_t origin_h = 0;  // a parked receipt's origin height h(r) (0: its P_r not held yet)
+        PathbNode::Arrival arrival{};  // a reply to the node's own FC_GETCARRIER: its arrival (E-194)
+        std::uint8_t key_fails = 0;    // tip events that found it held with its seed's keying failed, the seed not keyed
     };
-    static constexpr std::uint64_t kParkRetryMs = 500;  // a job with no token waits this long before its next try
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
-    static constexpr std::size_t kAskedMax = 256;       // asked carrier ids kept per peer
+    static constexpr std::uint8_t kSeedKeyFailsMax = 2;  // a held job's count at which it is dropped
+    static constexpr std::size_t kAskedMax = 256;       // the relay record's size (master's bound for the relay's asks)
     struct Ticket {
         std::uint64_t peer = 0;
         std::uint8_t op = 0;             // the reply opcode
@@ -1039,6 +1501,7 @@ private:
         std::vector<std::vector<std::uint8_t>> frames;
         std::uint64_t last_ms = 0;       // the send, then each frame
         bool closed = false;             // the peer disconnected
+        std::uint64_t attempt = 0;       // the open join attempt's id at the send (0: none)
     };
     struct HdrWait {
         bool node = true;                // a request of the node (else a ticket's)
@@ -1047,10 +1510,52 @@ private:
     };
     struct Catchup {
         Hash32 tip{};
-        U128 work{};
         bool from_pos0 = false;          // the last request asked from position 0
+        bool from_root = false;          // ... from the lowest position the node holds (no step below it)
+        std::uint32_t step = 0;          // the locator step of `from`: the best tip, then pos - 1, pos - 2, pos - 4, ...
         Hash32 asked_best{};
         std::uint64_t asked_ms = 0;
+        Hash32 fetch_tip{};              // the last FetchBodies page's tip, while its bodies are in flight
+        Hash32 fetch_best{};             // the best tip at the page's last progress
+        std::uint64_t fetch_ms = 0;      // ... and its time
+    };
+    // A header request waiting for its peer's slot (one in flight per peer), served oldest first when the slot frees.
+    // The parked objects (frame digests, receipt keys) waiting on a tip-header entry, in the order they came.
+    struct TipObjects {
+        std::set<Hash32> ids;
+        std::deque<Hash32> order;
+        bool tied = false;  // an object came (an entry made with none is not tied)
+        void add(const Hash32& o) {
+            tied = true;
+            if (ids.insert(o).second) order.push_back(o);
+        }
+        void add(const TipObjects& t) {
+            tied = tied || t.tied;
+            for (const Hash32& o : t.order) add(o);
+        }
+    };
+    struct HdrWant {
+        PathbNode::HeaderOwner owner = PathbNode::HeaderOwner::Tip;
+        Hash32 from{};
+        Hash32 stop{};
+        TipObjects objs;  // the parked objects waiting on it
+    };
+    // The tip-header request in flight to a peer and the objects it serves (its deferral takes them).
+    struct HdrSent {
+        Hash32 from{};
+        Hash32 stop{};
+        TipObjects objs;
+    };
+    // A catch-up or headers-first request deferred on a P_r: asked again once that P_r resolves, under its owner.
+    struct HdrOnCtx {
+        PathbNode::HeaderOwner owner = PathbNode::HeaderOwner::CatchUp;
+        Hash32 from{};
+        Hash32 stop{};
+        Hash32 fetch{};               // the P_r
+        Missing cause = Missing::MoneroBlock;  // its input: the block resolved, or (the floor reading) its weights
+        std::uint64_t since_ms = 0;   // the first DEFER on this P_r
+        bool offered = false;         // the peer's tip offered to the joiner for it (a store not caught up)
+        TipObjects objs;              // a tip request's: the parked objects waiting on it
     };
     struct CtxWant {
         std::uint64_t from = 0;
@@ -1061,7 +1566,6 @@ private:
         std::uint32_t rounds = 0;
         std::uint64_t since_ms = 0;
         std::uint64_t last_ask_ms = 0;
-        std::uint64_t local_ms = 0;
         bool have_proof = false;
         rly::BlockCtx proof{};
         std::vector<std::uint8_t> blob;
@@ -1069,7 +1573,7 @@ private:
         bool defer_noted = false;
     };
     static constexpr std::uint64_t kCtxTtlMs = 10 * 60 * 1000;  // a want is given up after this
-    static constexpr std::uint64_t kCtxLocalMs = 10 * 1000;     // an own-source lookup per want at most this often
+    static constexpr std::uint64_t kCtxLocalMs = 10 * 1000;     // an own-source lookup per id at most this often
     static constexpr std::size_t kCtxPowKeep = 256;
     static constexpr int kUpGateWaitMs = 2000;
 
@@ -1132,6 +1636,11 @@ private:
     static unsigned long long ull(const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); }
     std::uint64_t now_ms() const { return clock_.mono_ms(); }
     std::int64_t now_ns() const { return static_cast<std::int64_t>(now_ms()) * 1000000; }
+    std::uint64_t wall_ms() const { return clock_.wall_ms ? clock_.wall_ms() : clock_.wall_s() * 1000; }
+    // Under the node lock: the caught-up lines' end, " at pos <best position> t=<unix ms>".
+    std::string at_pos_t_locked() const {
+        return " at pos " + std::to_string(node_->tree().best().pos) + " t=" + std::to_string(wall_ms());
+    }
     void log(const std::string& s) const {
         if (log_) log_(s);
     }
@@ -1159,12 +1668,13 @@ private:
     // previous one has run (the link's TCP flow control engages). The readers' events are bounded by the link
     // count; the workers' posts (a carrier's completion, the join outcome, a link's down, our HELLO) are outside
     // this gate, bounded by the verify queue and the link count. An event whose peer is gone when it runs is
-    // skipped.
-    void post_from(std::uint64_t p, std::function<void()> fn) {
+    // skipped (`gone` runs instead, when given).
+    void post_from(std::uint64_t p, std::function<void()> fn, std::function<void()> gone = {}) {
         if (!o_.threads) {
-            post([this, p, f = std::move(fn)] {
+            post([this, p, f = std::move(fn), g = std::move(gone)] {
                 if (!peer_known(p)) {  // its link went down while the event waited
                     st_.stale_events++;
+                    if (g) g();
                     return;
                 }
                 f();
@@ -1179,7 +1689,7 @@ private:
             }
             if (!running_) return;
             inflight_.insert(p);
-            events_.push_back([this, p, f = std::move(fn)] {
+            events_.push_back([this, p, f = std::move(fn), g = std::move(gone)] {
                 struct Done {
                     PathbRelayNode* r;
                     std::uint64_t p;
@@ -1193,6 +1703,7 @@ private:
                 } done{this, p};
                 if (!peer_known(p)) {  // its link went down while the event waited
                     st_.stale_events++;
+                    if (g) g();
                     return;
                 }
                 f();
@@ -1216,6 +1727,8 @@ private:
                 events_.pop_front();
             }
             fn();
+            fn = nullptr;
+            recheck_caught_up();
         }
     }
     void maint_loop() {
@@ -1248,6 +1761,8 @@ private:
         const auto it = peers_.find(p);
         return it != peers_.end() && it->second.src != 0 ? it->second.src : p;
     }
+    // The source recorded with a job or a stored frame (`src`); 0 (none recorded): the link's source now.
+    std::uint64_t recorded_src(std::uint64_t p, std::uint64_t src) const { return src != 0 ? src : src_of(p); }
     bool src_banned(std::uint64_t src) {
         {
             std::lock_guard<std::mutex> lk(vmtx_);
@@ -1298,15 +1813,29 @@ private:
                 s.out_port = dial_port_;
             }
             peers_[p] = s;
+            meter_.link_up(s.src, static_cast<std::uint64_t>(now_ns()));
             if (inbound) {
                 std::size_t n_in = 0;
                 for (const auto& [q, ps] : peers_) n_in += ps.inbound ? 1 : 0;
                 over = n_in > o_.max_inbound;
             }
         }
-        if (!links_.has_peer(p)) {  // the link ended before this ran: no down event follows
-            std::lock_guard<std::mutex> lk(pmtx_);
-            peers_.erase(p);
+        if (test_up_mid_) test_up_mid_(p);  // KATs: a down event between this record and the link test below
+        if (!links_.has_peer(p)) {  // the link ended: its down event ran already, or none follows
+            bool had = false;
+            std::uint64_t src = 0;
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                // the record's remover counts the link down: a down event that ran meanwhile removed it and did so
+                const auto it = peers_.find(p);
+                had = it != peers_.end();
+                if (had) {
+                    src = it->second.src;
+                    peers_.erase(it);
+                    meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+                }
+            }
+            if (had) release_src_(src);
             return;
         }
         if (over) {
@@ -1316,15 +1845,21 @@ private:
         }
         post([this, p] { send_our_hello(p); });
     }
-    void on_peer_down(std::uint64_t p, std::uint64_t src) {
+    // A removed record's source: its budget state forgotten (a link id) or released (an address key's last link).
+    void release_src_(std::uint64_t src) {
+        const bool addr = ::c2pool::v37n::net::is_addr_key(src);
+        const bool last = !addr || links_.conns_from(src) == 0;
+        std::lock_guard<std::mutex> lk(vmtx_);
+        if (!addr)
+            dos_.forget(src);
+        else if (last)
+            dos_.release(src, now_ns());
+    }
+    // `had`: this down event removed the peer's record (the meter counted the link down there).
+    void on_peer_down(std::uint64_t p, std::uint64_t src, bool had) {
+        if (had) release_src_(src);
         {
-            const bool addr = ::c2pool::v37n::net::is_addr_key(src);
-            const bool last = !addr || links_.conns_from(src) == 0;
             std::lock_guard<std::mutex> lk(vmtx_);
-            if (!addr)
-                dos_.forget(src);
-            else if (last)
-                dos_.release(src, now_ns());
             strikes_by_peer_.erase(p);
             valid_.erase(p);
             claim_budget_.forget(p);
@@ -1337,25 +1872,27 @@ private:
         }
         {
             std::lock_guard<std::mutex> lk(cumtx_);
-            catchup_.erase(p);
             header_wants_.erase(p);
             headers_on_ctx_.erase(p);
+            hdr_sent_.erase(p);
         }
         {
             std::lock_guard<std::mutex> lk(tmtx_);
             for (Target& t : targets_)
-                if (t.pid == p) {
-                    t.pid = 0;
-                    if (o_.discovery && !t.hello_seen) book_.mark_failed(t.host, t.port, clock_.wall_s());
-                    t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
-                    t.hello_seen = false;
-                    t.hello_timed_out = false;
-                }
+                if (t.pid == p) release_target_locked(t);
         }
         post([this, p] {
             const NodeGuard g(*this);
             node_->disconnect(p);
             strip_gone_peer_asks_locked(p);
+            // a departure: the peer's catch-up and hand-over leave the count together with its HELLO, and K_NCU's end
+            // is evaluated (E-193)
+            {
+                std::lock_guard<std::mutex> lk(cumtx_);
+                catchup_.erase(p);
+                handed_over_.erase(p);
+                caught_up_locked();
+            }
             std::lock_guard<std::mutex> lk(omtx_);
             omissions_.erase(p);
         });
@@ -1412,20 +1949,24 @@ private:
         if (t == FrameToken::Drop) st_.drops++;
     }
     // STRIKE: `n` tokens of the sender's budget (`taken`: one of them was taken already, before RandomX).
-    void strike(std::uint64_t p, std::uint32_t n, bool taken) {
+    void strike(std::uint64_t p, std::uint32_t n, bool taken) { strike(p, src_of(p), n, taken); }
+    // ... with the source recorded with a job (a job's verdict): the tokens come from the sender's source after its
+    // link is gone.
+    void strike(std::uint64_t p, std::uint64_t src, std::uint32_t n, bool taken) {
         if (n == 0) return;
         st_.strikes += n;
-        const std::uint64_t src = src_of(p);
         const bool known = peer_known(p);
         std::lock_guard<std::mutex> lk(vmtx_);
         if (known) strikes_by_peer_[p] += n;  // a peer whose link is gone keeps no entry
         for (std::uint32_t k = taken ? 1 : 0; k < n; ++k) (void)dos_.grant_randomx(src, now_ns());
     }
-    // BAN: the sender's address banned for ban_seconds (no address: the link dropped).
-    void ban(std::uint64_t p) {
+    // BAN: the sender's address banned for ban_seconds (no address: the link dropped); the line names the check.
+    void ban(std::uint64_t p, const std::string& why) { ban(p, src_of(p), why); }
+    // ... with the source recorded with a job (a job's verdict): it names the sender's address after its link is gone.
+    void ban(std::uint64_t p, std::uint64_t src, const std::string& why) {
         st_.bans++;
-        log("relay: peer " + std::to_string(p) + " BANNED");
-        defer_drop(p, src_of(p), true);
+        log("relay: peer " + std::to_string(p) + " BANNED: " + (why.empty() ? std::string("(no reason given)") : why));
+        defer_drop(p, src, true);
     }
     // The job's token back: the solicited credit, or the source's token (a valid object, or no RandomX spent).
     void refund(const Job& j) {
@@ -1491,8 +2032,11 @@ private:
                 if (vq_.empty()) continue;
                 j = std::move(vq_.front());
                 vq_.pop_front();
+                ++vbusy_;
             }
             run_job(std::move(j));
+            --vbusy_;
+            recheck_caught_up();
         }
     }
     // One job: the sender's token, then the admission under the node lock; the token goes back unless the outcome
@@ -1518,13 +2062,15 @@ private:
         if (granted && j.solicited) st_.solicited_jobs++;
         if (!granted) {
             st_.rx_deferred++;
-            park_job(std::move(j), now_ms() + kParkRetryMs);
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
             return;
         }
         if (j.kind == Job::Kind::Carrier) {
             PathbNode::CarrierTicket t;
             std::uint64_t fresh = 0;
             bool rx_fail = false;
+            std::string rx_why;
+            std::optional<Hash32> nk;
             {
                 const NodeGuard g(*this);
                 if (!running_) {
@@ -1533,13 +2079,16 @@ private:
                 }
                 if (!j.solicited) fresh = new_carried(j.frame);
                 try {
-                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited);
-                } catch (const RandomxFailure&) {
+                    t = node_->begin_carrier(j.peer, j.frame, true, j.solicited, j.arrival, j.src, j.key_fails);
+                } catch (const RandomxFailure& e) {
                     rx_fail = true;
+                    rx_why = e.what();
+                    nk = not_keyed_seed(e);
                 }
             }
             if (rx_fail) {
-                rx_failed(std::move(j), "carrier");
+                if (nk) not_keyed(std::move(j), *nk);
+                else rx_failed(std::move(j), "carrier", rx_why);
                 return;
             }
             // the token stays spent for a STRIKE or a BAN (begin_carrier's verdict is final for both); a solicited
@@ -1548,12 +2097,18 @@ private:
             if (!kept) refund(j);
             const bool taken = kept && !j.solicited;
             const bool solicited = j.solicited;
-            post([this, t = std::move(t), taken, solicited, fresh]() mutable { complete_job(std::move(t), taken, solicited, fresh); });
+            ++rx_events_;  // not judged until its placement runs (E-193)
+            post([this, t = std::move(t), src = j.src, taken, solicited, fresh]() mutable {
+                --rx_events_;
+                complete_job(std::move(t), src, taken, solicited, fresh);
+            });
             return;
         }
         std::vector<NodeEventResult> rs;
         Effects fx;
         bool rx_fail = false;
+        std::string rx_why;
+        std::optional<Hash32> nk;
         std::uint64_t fresh = 0;
         {
             const NodeGuard g(*this);
@@ -1563,8 +2118,10 @@ private:
             }
             try {
                 rs = node_->on_receipts(j.peer, j.frame);
-            } catch (const RandomxFailure&) {
+            } catch (const RandomxFailure& e) {
                 rx_fail = true;
+                rx_why = e.what();
+                nk = not_keyed_seed(e);
             }
             if (!rx_fail)
                 for (const NodeEventResult& r : rs) {
@@ -1582,46 +2139,65 @@ private:
                 }
         }
         if (rx_fail) {
-            rx_failed(std::move(j), "receipt");
+            if (nk) not_keyed(std::move(j), *nk);
+            else rx_failed(std::move(j), "receipt", rx_why);
             return;
         }
         if (!j.solicited && fresh > 0) valid_count(j.peer, fresh);  // its first placement, a re-run or not
         bool kept = false;
-        for (const NodeEventResult& r : rs) kept = apply_result(j.peer, r, !kept) || kept;
+        for (const NodeEventResult& r : rs) kept = apply_result(j.peer, r, !kept, j.src) || kept;
         if (!kept) refund(j);
         run_effects(fx);
     }
     // The placement on the owner. The carriers it releases whose admission fails with a RandomX failure come back
     // from the node (take_rx_failed) and are parked and run again; the placed carrier keeps its result and effects.
-    // A RandomX failure of this frame's own re-admission parks this frame (its solicited state kept).
-    void complete_job(PathbNode::CarrierTicket t, bool token_kept, bool solicited = false, std::uint64_t fresh = 0) {
+    // A RandomX failure of this frame's own re-admission parks this frame (its solicited state kept). src: the source
+    // recorded with the job (its verdict's BAN).
+    void complete_job(PathbNode::CarrierTicket t, std::uint64_t src, bool token_kept, bool solicited = false,
+                      std::uint64_t fresh = 0) {
         const std::uint64_t peer = t.peer;
         const Hash32 digest = ::v37::sha256d(t.frame);
         std::vector<std::uint8_t> frame = t.frame;
+        const PathbNode::Arrival arrival = t.arrival;
+        const std::uint8_t key_fails = t.key_fails;
         NodeEventResult r;
         Effects fx;
         bool rx_fail = false;
+        std::string rx_why;
+        std::optional<Hash32> nk;
         {
             const NodeGuard g(*this);
             try {
                 r = node_->complete_carrier(std::move(t));
-            } catch (const RandomxFailure&) {
+            } catch (const RandomxFailure& e) {
                 rx_fail = true;
+                rx_why = e.what();
+                nk = not_keyed_seed(e);
             }
             if (!rx_fail) after_result_locked(peer, r, digest, fx, !solicited);
             take_rx_failed_locked(fx);
         }
         if (rx_fail) {
-            rx_alarm("carrier placement");
-            park_job(Job{Job::Kind::Carrier, peer, src_of(peer), std::move(frame), 0, solicited, true}, now_ms() + kParkRetryMs);
+            if (!nk) rx_alarm("carrier placement", rx_why);
+            rehold_placement_(peer, src, std::move(frame), solicited, arrival, nk, key_fails);
             run_effects(fx);
             return;
         }
         if (!solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                            r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
             valid_count(peer, 1 + fresh);  // its first placement, a re-run or not: its own body and its new carried ones
-        (void)apply_result(peer, r, token_kept);
+        (void)apply_result(peer, r, token_kept, src);
         run_effects(fx);
+    }
+    // A carrier whose placement failed with a RandomX failure: held by its seed (not keyed) or parked, with the source
+    // recorded with its job and its count.
+    void rehold_placement_(std::uint64_t peer, std::uint64_t src, std::vector<std::uint8_t> frame, bool solicited,
+                           const PathbNode::Arrival& arrival, const std::optional<Hash32>& nk, std::uint8_t key_fails) {
+        Job j{Job::Kind::Carrier, peer, src, std::move(frame), 0, solicited, true};
+        j.arrival = arrival;
+        j.key_fails = key_fails;
+        if (nk) hold_by_seed(std::move(j), *nk);
+        else park_job(std::move(j), now_ms() + o_.park_retry_ms);
     }
     // A RandomX failure (RandomxFailure from the hash) inside an admission: node-internal, a local alarm; the token
     // goes back and the frame is parked and run again; no strike, no ban.
@@ -1639,18 +2215,123 @@ private:
         log("relay: peer " + std::to_string(p) + ": claim-leaf alarm budget empty (P-50) -> link dropped, no ban");
         defer_drop(p, src_of(p), false);
     }
-    void rx_failed(Job j, const char* where) {
-        rx_alarm(where);
+    void rx_failed(Job j, const char* where, const std::string& why) {
+        rx_alarm(where, why);
         refund(j);
         j.rerun = true;  // run again (not gated again; counted at its first placement)
-        park_job(std::move(j), now_ms() + kParkRetryMs);
+        park_job(std::move(j), now_ms() + o_.park_retry_ms);
     }
-    // The alarm: every failure counted; a log line when RandomX starts failing and one when a hash is computed again
-    // (rx_tick).
-    void rx_alarm(const std::string& where) {
+    // ... on a seed not keyed: no alarm; the token goes back; the job held by its seed.
+    void not_keyed(Job j, const Hash32& seed) {
+        refund(j);
+        j.rerun = true;
+        hold_by_seed(std::move(j), seed);
+    }
+    static std::optional<Hash32> not_keyed_seed(const RandomxFailure& e) {
+        if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) return nk->seed;
+        return std::nullopt;
+    }
+    // The jobs waiting for a seed's keying, by seed, under one cap for the whole set (parked_max); when it is full the
+    // source with the most jobs loses its oldest. They run again when their seed is keyed (on_seed_keyed), at once
+    // when it is keyed already (read under vmtx_, which on_seed_keyed takes after the keying is installed), and all
+    // of them at each Monero tip event (on_monero_tip); a job is dropped at the second tip event in its life that finds
+    // its seed's keying failed since the previous event and the seed not keyed (no strike, no ban).
+    void hold_by_seed(Job j, const Hash32& seed) {
+        st_.rx_not_keyed++;
+        {
+            std::lock_guard<std::mutex> lk(vmtx_);
+            if (seed_resident_ && seed_resident_(seed)) {  // keyed meanwhile: runs now
+                vq_.push_back(std::move(j));
+            } else if (o_.parked_max == 0) {
+                st_.queue_dropped++;
+                return;
+            } else {
+                if (seed_held_n_ >= o_.parked_max) evict_seed_held_locked();
+                const std::uint64_t q = ++seed_seq_;
+                seed_src_[j.src].emplace_back(q, seed);
+                seed_held_[seed].push_back(SeedHeld{q, std::move(j)});
+                ++seed_held_n_;
+                return;
+            }
+        }
+        vcv_.notify_one();
+    }
+    void evict_seed_held_locked() {
+        auto top = seed_src_.end();
+        for (auto it = seed_src_.begin(); it != seed_src_.end(); ++it)
+            if (top == seed_src_.end() || it->second.size() > top->second.size()) top = it;
+        if (top == seed_src_.end()) return;
+        const auto [q, seed] = top->second.front();
+        top->second.pop_front();
+        if (top->second.empty()) seed_src_.erase(top);
+        const auto s = seed_held_.find(seed);
+        if (s != seed_held_.end()) {
+            for (auto it = s->second.begin(); it != s->second.end(); ++it)
+                if (it->seq == q) {
+                    s->second.erase(it);
+                    break;
+                }
+            if (s->second.empty()) seed_held_.erase(s);
+        }
+        --seed_held_n_;
+        st_.seed_held_evicted++;
+        st_.queue_dropped++;
+    }
+    // Into the verify queue: every job held for any seed. A seed in key_failed_ (its keying failed since the last tip
+    // event) that is not keyed now counts one for each of its jobs; a job at kSeedKeyFailsMax is dropped (`expired`;
+    // no strike, no ban). key_failed_ is cleared.
+    std::size_t release_all_seed_held_locked(std::size_t& expired) {
+        std::size_t n = 0;
+        for (auto& [s, dq] : seed_held_) {
+            const bool counted = key_failed_.count(s) != 0 && !(seed_resident_ && seed_resident_(s));
+            for (SeedHeld& h : dq) {
+                if (counted && ++h.job.key_fails >= kSeedKeyFailsMax) {
+                    ++expired;
+                    continue;
+                }
+                vq_.push_front(std::move(h.job));
+                ++n;
+            }
+        }
+        seed_held_.clear();
+        seed_src_.clear();
+        seed_held_n_ = 0;
+        key_failed_.clear();
+        st_.seed_held_expired += expired;
+        st_.queue_dropped += expired;
+        return n;
+    }
+    // Into the verify queue: every job held for `seed`, in order; then one pass over the sources' lists takes out the
+    // entries of `seed` (a source left with none is erased); its steps counted in seed_release_steps.
+    std::size_t release_seed_held_locked(const Hash32& seed) {
+        const auto s = seed_held_.find(seed);
+        if (s == seed_held_.end()) return 0;
+        std::size_t n = 0;
+        for (SeedHeld& h : s->second) {
+            vq_.push_front(std::move(h.job));
+            ++n;
+        }
+        seed_held_.erase(s);
+        seed_held_n_ -= n;
+        std::uint64_t steps = 0;
+        for (auto src = seed_src_.begin(); src != seed_src_.end();) {
+            auto& l = src->second;
+            steps += 1 + l.size();
+            l.erase(std::remove_if(l.begin(), l.end(),
+                                   [&seed](const std::pair<std::uint64_t, Hash32>& e) { return e.second == seed; }),
+                    l.end());
+            src = l.empty() ? seed_src_.erase(src) : std::next(src);
+        }
+        st_.seed_release_steps += steps;
+        return n;
+    }
+    // The alarm: every failure counted; a log line when RandomX starts failing (where, and the failure's reason) and
+    // one when a hash is computed again (rx_tick).
+    void rx_alarm(const std::string& where, const std::string& why = {}) {
         st_.rx_failures++;
         rx_mark_ = rx_ok_.load();
-        if (!rx_failing_.exchange(true)) log("relay: RandomX failing (" + where + "): frames parked and run again");
+        if (!rx_failing_.exchange(true))
+            log("relay: RandomX failing (" + where + (why.empty() ? "" : ": " + why) + "): frames parked and run again");
     }
     void rx_tick() {
         if (rx_failing_.load() && rx_ok_.load() > rx_mark_.load() && rx_failing_.exchange(false))
@@ -1692,6 +2373,13 @@ private:
         std::lock_guard<std::mutex> lk(vmtx_);
         valid_.erase(p);
     }
+    // A catch-up wait recorded for a link that went down meanwhile does not stay (the link-down handler erases the
+    // others).
+    void fold_wait_gone(std::uint64_t p) {
+        if (peer_known(p)) return;
+        std::lock_guard<std::mutex> lk(nkmtx_);
+        fold_wait_.erase(p);
+    }
     // An omission entry made for a link that went down meanwhile does not stay (a carrier run again after its link's
     // down: a RandomX park, a parked frame's re-run, a queued verify job); the total keeps the count. The link-down
     // handler erases the others, so the log holds only links that are up.
@@ -1728,18 +2416,51 @@ private:
         // (a Monero block, the peer that sent the object, the want's class: Carrier for a carrier, Receipt for a receipt)
         std::vector<std::tuple<Hash32, std::uint64_t, CtxClass>> ctx;
         std::vector<std::uint64_t> bans;                    // servers of refuted walked variants or body sets
+        std::vector<std::string> bans_why;                  // one per entry of bans
         std::vector<std::uint64_t> strikes;                 // servers of walked body sets struck once
         std::vector<ParkedFrame> rx_retry;                  // frames whose admission failed with a RandomX failure
         std::vector<ParkedFrame> rx_rerun;                  // frames to run again after a counted RandomX failure
+        std::vector<std::pair<ParkedFrame, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
+        std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
+        std::vector<PathbNode::DrainedResult> penalties;    // the STRIKE and BAN verdicts of the drained carriers
     };
     // Under the node lock: the released carriers whose admission failed with a RandomX failure, to park; the carriers
-    // the node placed on its own (a drain's released carriers, a bind's walked carriers), counted as received frames are.
+    // the node placed on its own (a drain's released carriers, a bind's walked carriers), counted as received frames are,
+    // and their STRIKE and BAN verdicts charged to their senders as a received frame's are (run_effects).
     void take_rx_failed_locked(Effects& fx) {
-        for (ParkedFrame& f : node_->take_rx_failed()) fx.rx_retry.push_back(std::move(f));
+        for (auto& [f, nk] : node_->take_rx_failed_seeded()) {
+            if (nk) fx.rx_not_keyed.emplace_back(std::move(f), *nk);
+            else fx.rx_retry.push_back(std::move(f));
+        }
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
-        for (const PathbNode::DrainedResult& d : node_->take_drained())
+        for (const PathbNode::DrainedResult& d : node_->take_drained()) {
             account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost);
+            if (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Refuse)
+                fx.lines.push_back("relay: peer " + std::to_string(d.peer) +
+                                   (d.verdict == AdmitVerdict::Strike ? " STRIKE: " : " REFUSE: ") +
+                                   admission_text(d.row, d.object));
+            if (d.peer != 0 && d.peer != PathbNode::kOwnPeer &&
+                (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Ban))
+                fx.penalties.push_back(d);
+        }
+    }
+    // After the node lock: a drained carrier's STRIKE costs its sender the verdict's tokens and its BAN bans the sender
+    // with its reason, as for a received frame (apply_result), by the source recorded with the frame. A sender whose
+    // link is gone by then and whose recorded source is no address: one line, nothing applied.
+    void apply_drained(const PathbNode::DrainedResult& d) {
+        const bool ban_v = d.verdict == AdmitVerdict::Ban;
+        const std::string why = "admission row R" + std::to_string(static_cast<int>(d.row)) + " of " + hex_short(d.object != Hash32{} ? d.object : d.id);
+        const std::uint64_t src = recorded_src(d.peer, d.src);
+        if (!peer_known(d.peer) && !::c2pool::v37n::net::is_addr_key(src)) {
+            log("relay: peer " + std::to_string(d.peer) + " gone: drained " + (ban_v ? "BAN" : "STRIKE") +
+                " not applied: " + why);
+            return;
+        }
+        if (ban_v)
+            ban(d.peer, src, why);
+        else
+            strike(d.peer, src, std::max<std::uint32_t>(d.strike, 1), false);
     }
     // Under the node lock: the counts of one admission outcome of a peer's object, a received frame's or a carrier's the
     // node placed on its own (drained or walk-bound): the verdict by row, the per-peer omission log, the line of a switch
@@ -1799,14 +2520,14 @@ private:
         const Missing m = *r.admit.missing;
         const std::optional<Hash32> d =
                 digest ? std::optional<Hash32>(r.admit.digest != Hash32{} ? r.admit.digest : *digest) : std::nullopt;
-        if (d && rerun_cause(m)) parked_by_cause_[m].insert(*d);
+        if (d && rerun_cause(m)) index_parked_locked(m, r.admit.fetch, *d);
         std::set<std::tuple<std::uint64_t, Missing, Hash32>>* asked = nullptr;
         bool kept = true;
         if (receipt) {
             const auto it = parked_receipts_.find(*receipt);
             kept = it != parked_receipts_.end();  // not kept (over the cap at once): nothing asked for it
             if (kept) {
-                parked_by_cause_[m].insert(*receipt);
+                index_parked_locked(m, r.admit.fetch, *receipt);
                 asked = &it->second.second.asked;
             }
         }
@@ -1819,39 +2540,53 @@ private:
         switch (m) {
             case Missing::TipUnknown:
             case Missing::TipHeaders:
-                if (may(r.admit.fetch)) request_tip_headers(peer, r.admit.fetch_from, r.admit.fetch, d);
+                if (may(r.admit.fetch)) request_tip_headers(peer, r.admit.fetch_from, r.admit.fetch, d, receipt ? receipt : d);
                 break;
-            case Missing::ClosureBodies:
-                if (may(r.admit.fetch)) request_body_set(peer, r.admit.fetch, d);
+            case Missing::ClosureBodies:  // the relay record first: an id in flight to that peer is not asked again
+                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_body_set(peer, r.admit.fetch, d);
                 break;
             case Missing::Bodies:
-                if (may(r.admit.fetch)) request_carrier(peer, r.admit.fetch);
+                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_carrier(peer, r.admit.fetch);
                 break;
             case Missing::TipBodies: {
                 const PathbNode::WalkBind wb = node_->bind_walked_branch(r.admit.bind);
                 if (wb.rx_failed) {
                     // node-internal (the walk stopped at a RandomX failure; what it found stays): the alarm; the
-                    // parked frame runs again after kParkRetryMs (no token)
-                    rx_alarm("walked carrier");
+                    // parked frame runs again after park_retry_ms (no token); a seed not keyed: no alarm, held by seed
+                    if (!wb.rx_not_keyed) rx_alarm("walked carrier");
                     if (d) {
                         parked_by_cause_[m].erase(*d);
-                        if (std::optional<ParkedFrame> f = node_->take_parked(*d)) fx.rx_rerun.push_back(std::move(*f));
+                        if (std::optional<ParkedFrame> f = node_->take_parked(*d)) {
+                            if (wb.rx_not_keyed) fx.rx_not_keyed.emplace_back(std::move(*f), *wb.rx_not_keyed);
+                            else fx.rx_rerun.push_back(std::move(*f));
+                        }
                     }
                 }
                 st_.walk_placed += wb.placed.size();
                 fx.bans.insert(fx.bans.end(), wb.banned.begin(), wb.banned.end());
+                fx.bans_why.insert(fx.bans_why.end(), wb.banned_why.begin(), wb.banned_why.end());
+                fx.bans_why.resize(fx.bans.size());
                 fx.strikes.insert(fx.strikes.end(), wb.struck.begin(), wb.struck.end());
-                if (!wb.need_bodies.empty() && (!d || node_->may_ask(*d, peer)))
+                if (!wb.need_bodies.empty()) {  // the relay record before the node's C-6 record and `may`
+                    std::vector<Hash32> todo;
                     for (const Hash32& id : wb.need_bodies)
-                        if (may(id)) request_body_set(peer, id, std::nullopt);
+                        if (!relay_withheld(peer, id)) todo.push_back(id);
+                    if (!todo.empty() && (!d || node_->may_ask(*d, peer)))
+                        for (const Hash32& id : todo)
+                            if (may(id)) request_body_set(peer, id, std::nullopt);
+                }
                 if (!wb.placed.empty()) fx.rerun.insert(Missing::TipBodies);
                 break;
             }
             case Missing::MoneroBlock:
             case Missing::MissingBlock:
             case Missing::MissingWeights:
-                if (r.admit.fetch != Hash32{} && may(r.admit.fetch))
-                    fx.ctx.emplace_back(r.admit.fetch, peer, carrier ? CtxClass::Carrier : CtxClass::Receipt);
+                if (r.admit.fetch == Hash32{}) break;
+                if (m == Missing::MissingWeights && node_->monero_block_held(r.admit.fetch)) {
+                    st_.ctx_held++;  // the block is held: a context brings no weights (the frame waits for its input)
+                    break;
+                }
+                if (may(r.admit.fetch)) fx.ctx.emplace_back(r.admit.fetch, peer, carrier ? CtxClass::Carrier : CtxClass::Receipt);
                 break;
             case Missing::MissingBucket:
                 if (may(r.admit.fetch)) bucket_fetch(r.admit.fetch, r.admit.fetch_bin, peer);
@@ -1859,6 +2594,34 @@ private:
             default: break;  // ParentUnknown: the node's own FC_GETCARRIER; MissingRef: a served bucket's references
         }
         take_rx_failed_locked(fx);
+    }
+    // A DEFER on a Monero input: indexed by (cause, id), run again when that input is held.
+    static bool ctx_cause(Missing m) {
+        return m == Missing::MoneroBlock || m == Missing::MissingBlock || m == Missing::MissingWeights || m == Missing::Seed;
+    }
+    // Under the node lock: a parked digest indexed for its re-run (a Monero input by (cause, id), else by cause). Past
+    // the deferred store's cap (J_0) of digests indexed since the last prune, the index is pruned: it holds at most the
+    // objects that wait (the frames the store holds, the parked receipts) and J_0 more.
+    void index_parked_locked(Missing m, const Hash32& fetch, const Hash32& d) {
+        if (ctx_cause(m) && fetch != Hash32{})
+            parked_ctx_[std::make_pair(m, fetch)].insert(d);
+        else
+            parked_by_cause_[m].insert(d);
+        if (++index_adds_ >= node_->deferred_cap()) prune_parked_index_locked();
+    }
+    // Under the node lock: a digest whose object no longer waits (its frame left the deferred store: an eviction past
+    // J_0, a purge, a release or a take; not a parked receipt) leaves the index, and an emptied key with it. A peer's
+    // disconnect drops no frame (forget_peer clears its ask records only).
+    void prune_parked_index_locked() {
+        index_adds_ = 0;
+        const auto gone = [this](const Hash32& d) { return !node_->parked_held(d) && parked_receipts_.count(d) == 0; };
+        for (auto it = parked_ctx_.begin(); it != parked_ctx_.end();) {
+            for (auto d = it->second.begin(); d != it->second.end();) d = gone(*d) ? it->second.erase(d) : std::next(d);
+            it = it->second.empty() ? parked_ctx_.erase(it) : std::next(it);
+        }
+        for (auto& [cause, ds] : parked_by_cause_)
+            for (auto d = ds.begin(); d != ds.end();) d = gone(*d) ? ds.erase(d) : std::next(d);
+        st_.parked_index_pruned++;
     }
     static bool rerun_cause(Missing m) {
         switch (m) {
@@ -1876,9 +2639,11 @@ private:
             default: return false;
         }
     }
-    // FC_GETHEADERS of t's branch to the sender (one in flight per peer: else at the next tick): from c's chain at
-    // pos(parent(c)) - J_0 (the admission's fetch_from; with none, the best chain at pos(best) - J_0) to t.
-    void request_tip_headers(std::uint64_t peer, Hash32 from, const Hash32& stop, const std::optional<Hash32>& digest) {
+    // FC_GETHEADERS of t's branch to the sender (one in flight per peer: else it waits in the peer's queue): from c's
+    // chain at pos(parent(c)) - J_0 (the admission's fetch_from; with none, the best chain at pos(best) - J_0) to t.
+    // `object`: the parked frame (digest) or receipt (key) waiting on it.
+    void request_tip_headers(std::uint64_t peer, Hash32 from, const Hash32& stop, const std::optional<Hash32>& digest,
+                             const std::optional<Hash32>& object = std::nullopt) {
         if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
         if (digest && !node_->may_ask(*digest, peer)) return;
         if (from == Hash32{}) {
@@ -1887,64 +2652,212 @@ private:
             from = node_->store().best_at(b.pos > j0 ? b.pos - j0 : 0).value_or(b.id);
         }
         if (node_->tree().find(from) == nullptr) return;
-        if (node_->request_headers(peer, from, stop, header_max_, now_s())) {
-            st_.tip_header_requests++;
-            return;
-        }
+        TipObjects objs;
+        if (object) objs.add(*object);
         std::lock_guard<std::mutex> lk(cumtx_);
-        header_wants_[peer] = std::make_pair(from, stop);
+        want_headers_locked(peer, PathbNode::HeaderOwner::Tip, from, stop, objs);
+    }
+    // Under the node lock: a parked frame (digest) or receipt (key) still waits.
+    bool object_waits_locked(const Hash32& o) const { return node_->parked_held(o) || parked_receipts_.count(o) != 0; }
+    // Under the node lock: an entry tied to objects none of which still waits (an entry with none is not tied).
+    template <class E>
+    bool objects_gone_locked(const E& e) const {
+        if (!e.objs.tied) return false;
+        for (const Hash32& o : e.objs.order)
+            if (object_waits_locked(o)) return false;
+        return true;
+    }
+    // Under the node lock: the objects of `t` that no longer wait leave, the oldest first while they are gone, and all
+    // of them when more remain than the node holds parked (its deferred frames and parked receipts).
+    void prune_objects_locked(TipObjects& t) const {
+        while (!t.order.empty() && !object_waits_locked(t.order.front())) {
+            t.ids.erase(t.order.front());
+            t.order.pop_front();
+        }
+        if (t.ids.size() <= node_->deferred().size() + parked_receipts_.size()) return;
+        std::deque<Hash32> keep;
+        for (const Hash32& o : t.order)
+            if (object_waits_locked(o))
+                keep.push_back(o);
+            else
+                t.ids.erase(o);
+        t.order.swap(keep);
+    }
+    // Under the node lock and cumtx_: room for one more tip-header entry of a peer (its waiting requests or its
+    // deferrals): at P-47 (the deferred store's cap) the tip entries whose objects no longer wait leave, then the
+    // oldest tip entry; the catch-up's entry stays.
+    template <class C>
+    void tip_room_locked(C& v) {
+        const auto tip = [](const auto& e) { return e.owner == PathbNode::HeaderOwner::Tip; };
+        const std::size_t bound = static_cast<std::size_t>(std::max<std::uint64_t>(node_->deferred_cap(), 1));
+        if (static_cast<std::size_t>(std::count_if(v.begin(), v.end(), tip)) < bound) return;
+        const auto gone = std::remove_if(v.begin(), v.end(), [&](const auto& e) { return tip(e) && objects_gone_locked(e); });
+        st_.header_wants_reclaimed += static_cast<std::uint64_t>(std::distance(gone, v.end()));
+        v.erase(gone, v.end());
+        while (static_cast<std::size_t>(std::count_if(v.begin(), v.end(), tip)) >= bound) {
+            const auto oldest = std::find_if(v.begin(), v.end(), tip);
+            if (oldest == v.end()) break;
+            v.erase(oldest);
+            st_.header_wants_dropped++;
+        }
+    }
+    // Under the node lock and cumtx_: a header request of `owner` to `peer` for `objs`. An equal request (owner, from,
+    // stop) open or waiting takes it (merged, its objects added); else it waits in the peer's queue (the catch-up keeps
+    // only its latest; the tip requests within the peer's bound; no other request's entry replaced), served oldest
+    // first while the peer's slot is free. True: sent now.
+    bool want_headers_locked(std::uint64_t peer, PathbNode::HeaderOwner owner, const Hash32& from, const Hash32& stop) {
+        return want_headers_locked(peer, owner, from, stop, TipObjects{});
+    }
+    bool want_headers_locked(std::uint64_t peer, PathbNode::HeaderOwner owner, const Hash32& from, const Hash32& stop,
+                             const TipObjects& objs) {
+        const std::optional<PathbNode::HeaderSlot> s = node_->header_slot(peer);
+        if (s && !s->retired && s->owner == owner && s->from == from && s->stop == stop) {
+            st_.header_wants_merged++;
+            const auto sent = hdr_sent_.find(peer);
+            if (sent != hdr_sent_.end() && sent->second.from == from && sent->second.stop == stop) {
+                sent->second.objs.add(objs);
+                prune_objects_locked(sent->second.objs);
+            }
+            return false;
+        }
+        std::deque<HdrWant>& q = header_wants_[peer];
+        for (HdrWant& w : q)
+            if (w.owner == owner && w.from == from && w.stop == stop) {
+                st_.header_wants_merged++;
+                w.objs.add(objs);
+                prune_objects_locked(w.objs);
+                return false;
+            }
+        if (owner == PathbNode::HeaderOwner::CatchUp)
+            q.erase(std::remove_if(q.begin(), q.end(), [](const HdrWant& w) { return w.owner == PathbNode::HeaderOwner::CatchUp; }),
+                    q.end());
+        else
+            tip_room_locked(q);
+        q.push_back(HdrWant{owner, from, stop, objs});
+        serve_header_wants_locked(peer);
+        const auto it = header_wants_.find(peer);
+        if (it == header_wants_.end()) return true;
+        for (const HdrWant& w : it->second)
+            if (w.owner == owner && w.from == from && w.stop == stop) return false;
+        return true;
+    }
+    // Under the node lock and cumtx_: the waiting header requests of `peer` (every peer: 0), the oldest first, while
+    // its slot is free (one in flight per peer).
+    void serve_header_wants_locked(std::uint64_t only) {
+        for (auto it = header_wants_.begin(); it != header_wants_.end();) {
+            if (only != 0 && it->first != only) {
+                ++it;
+                continue;
+            }
+            std::deque<HdrWant>& q = it->second;
+            while (!q.empty()) {
+                const HdrWant& w = q.front();
+                if (!hello_ok(it->first) || node_->tree().find(w.from) == nullptr
+                    || (w.owner == PathbNode::HeaderOwner::CatchUp && catchup_.count(it->first) == 0)) {  // its catch-up ended
+                    q.pop_front();
+                    continue;
+                }
+                if (!node_->request_headers(it->first, w.from, w.stop, header_max_, now_s(), w.owner)) break;
+                if (w.owner == PathbNode::HeaderOwner::Tip) {
+                    st_.tip_header_requests++;
+                    hdr_sent_[it->first] = HdrSent{w.from, w.stop, w.objs};
+                } else {
+                    hdr_sent_.erase(it->first);
+                    if (const auto c = catchup_.find(it->first); c != catchup_.end()) c->second.asked_ms = now_ms();
+                }
+                q.pop_front();
+                break;  // one in flight per peer
+            }
+            it = q.empty() ? header_wants_.erase(it) : std::next(it);
+        }
     }
     // FC_GETCARRIER (want_bodies 1) of a walked carrier to the sender: its reply is that peer's body set.
-    void request_body_set(std::uint64_t peer, const Hash32& id, const std::optional<Hash32>& digest) {
-        if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
-        if (digest && !node_->may_ask(*digest, peer)) return;
+    // The relay record (the relay's own asks, per peer): `id` is in flight to `peer` (counted: not asked again).
+    bool relay_withheld(std::uint64_t peer, const Hash32& id) {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        if (!relay_asked_.holds(peer, id)) return false;
+        st_.relay_asks_withheld++;
+        return true;
+    }
+    // One relay ask of `id` to `peer`, recorded before the send and removed if the link does not take the frame.
+    bool relay_ask(std::uint64_t peer, const Hash32& id, RelayAsk kind) {
         GetCarrier q;
         q.chain_id = chain_id_;
         q.ids = {id};
         q.want_bodies = true;
         const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_);
-        if (!f) return;
+        if (!f) return false;
+        bool added = false;
         {
             std::lock_guard<std::mutex> lk(kmtx_);
-            std::set<Hash32>& a = bodyset_asked_[peer];
-            if (a.size() >= kAskedMax) a.clear();
-            a.insert(id);
+            added = relay_asked_.record(peer, id, kind);
         }
-        if (send_link(peer, *f)) st_.body_set_requests++;
+        if (send_link(peer, *f)) return true;
+        if (added) {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            relay_asked_.unrecord(peer, id);
+        }
+        return false;
+    }
+    void request_body_set(std::uint64_t peer, const Hash32& id, const std::optional<Hash32>& digest) {
+        if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
+        if (relay_withheld(peer, id)) return;  // before the node's C-6 record
+        if (digest && !node_->may_ask(*digest, peer)) return;
+        if (relay_ask(peer, id, RelayAsk::BodySet)) st_.body_set_requests++;
     }
     // FC_GETCARRIER (want_bodies 1) of a carrier to the sender: its reply is admitted as a frame.
     void request_carrier(std::uint64_t peer, const Hash32& id) {
         if (peer == PathbNode::kOwnPeer || !hello_ok(peer)) return;
-        GetCarrier q;
-        q.chain_id = chain_id_;
-        q.ids = {id};
-        q.want_bodies = true;
-        if (const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_)) node_send(peer, *f);
+        if (relay_withheld(peer, id)) return;
+        (void)relay_ask(peer, id, RelayAsk::Fetch);
     }
-    // The tokens of an outcome; true: the job's token is kept (STRIKE or BAN).
-    bool apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken) {
+    // The text of an admission line: its row and the id of the body it names.
+    static std::string admission_text(RowId row, const Hash32& id) {
+        return "admission row R" + std::to_string(static_cast<int>(row)) + " of " + hex_short(id);
+    }
+    // The tokens of an outcome; true: the job's token is kept (STRIKE or BAN). A STRIKE, REFUSE or BAN logs its row and
+    // the id of the body it names. A BAN names `src`, the source recorded with the job (its link may be gone by now).
+    bool apply_result(std::uint64_t peer, const NodeEventResult& r, bool token_taken, std::uint64_t src) {
         for (const auto& [q, n] : r.admit.peer_tokens) strike(q, n, false);
+        const auto named = [&]() { return admission_text(r.admit.row, r.admit.id != Hash32{} ? r.admit.id : r.object); };
         switch (r.admit.verdict) {
-            case AdmitVerdict::Strike: strike(peer, std::max<std::uint32_t>(r.admit.strike, 1), token_taken); return true;
-            case AdmitVerdict::Ban: ban(peer); return true;
+            case AdmitVerdict::Strike:
+                log("relay: peer " + std::to_string(peer) + " STRIKE: " + named());
+                strike(peer, src, std::max<std::uint32_t>(r.admit.strike, 1), token_taken);
+                return true;
+            case AdmitVerdict::Ban: ban(peer, src, named()); return true;
+            case AdmitVerdict::Refuse: log("relay: peer " + std::to_string(peer) + " REFUSE: " + named()); return false;
             case AdmitVerdict::Drop: st_.drops++; return false;
             default: return false;
         }
     }
     void run_effects(Effects& fx) {
+        for (const std::string& l : fx.lines) log(l);  // after the node lock
+        fx.lines.clear();
         for (ParkedFrame& f : fx.rx_retry) {  // parked and run again (no token)
             rx_alarm("released carrier");
-            park_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true},
-                     now_ms() + kParkRetryMs);
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
         }
-        for (ParkedFrame& f : fx.rx_rerun)
-            park_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true},
-                     now_ms() + kParkRetryMs);
+        for (ParkedFrame& f : fx.rx_rerun) {
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+        }
+        for (auto& [f, seed] : fx.rx_not_keyed) {  // no alarm: held by seed (no token)
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            hold_by_seed(std::move(j), seed);
+        }
+        fx.rx_not_keyed.clear();
         for (const auto& [peer, n] : fx.p15) valid_count(peer, n);  // a released carrier's first placement (P-15)
         fx.rx_retry.clear();
         fx.rx_rerun.clear();
         fx.p15.clear();
-        for (std::uint64_t q : fx.bans) ban(q);
+        for (const PathbNode::DrainedResult& d : fx.penalties) apply_drained(d);
+        fx.penalties.clear();
+        for (std::size_t i = 0; i < fx.bans.size(); ++i) ban(fx.bans[i], i < fx.bans_why.size() ? fx.bans_why[i] : std::string());
         for (std::uint64_t q : fx.strikes) strike(q, 1, false);
         for (const auto& [id, from, cls] : fx.ctx) want_ctx(id, from, 0, cls);
         if (!fx.rerun.empty()) rerun_parked(std::vector<Missing>(fx.rerun.begin(), fx.rerun.end()));
@@ -1969,41 +2882,96 @@ private:
     // The frames parked for these causes, and those marked for a re-walk, run again (each a new job of its sender).
     // A parked receipt whose cause resolved is due; the due receipts run again, the oldest first, at most the verify
     // queue's free room at a time (no queued job dropped for them); the rest stay parked and due for the next tick.
+    // A Monero input's cause: every (cause, id) key runs again whatever the input (the KAT hook; the follower's events
+    // and a resolved context take rerun_ready_ctx).
     void rerun_parked(const std::vector<Missing>& causes) {
+        std::vector<Hash32> ds;
+        {
+            const NodeGuard g(*this);
+            for (const Missing cause : causes) {
+                std::set<Hash32> s;
+                s.swap(parked_by_cause_[cause]);
+                ds.insert(ds.end(), s.begin(), s.end());
+                if (!ctx_cause(cause)) continue;
+                for (auto it = parked_ctx_.begin(); it != parked_ctx_.end();) {
+                    if (it->first.first != cause) {
+                        ++it;
+                        continue;
+                    }
+                    ds.insert(ds.end(), it->second.begin(), it->second.end());
+                    it = parked_ctx_.erase(it);
+                }
+            }
+        }
+        rerun_digests(ds, true);
+        if (std::find(causes.begin(), causes.end(), Missing::MoneroBlock) != causes.end()) reask_headers_on_ctx(std::nullopt, false);
+    }
+    // The frames parked on a Monero input (cause, id) whose input the follower holds now run again: every key, or the
+    // keys of `only` (a context of that id resolved). The header requests deferred on a P_r follow their input. A key
+    // whose input is not held stays parked (no re-run, no new context).
+    void rerun_ready_ctx(const std::optional<Hash32>& only) {
+        std::vector<Hash32> ds;
+        std::size_t released = 0;
+        {
+            const NodeGuard g(*this);
+            for (auto it = parked_ctx_.begin(); it != parked_ctx_.end();) {
+                const auto& [cause, id] = it->first;
+                if ((only && id != *only) || !node_->monero_input_held(cause, id)) {
+                    ++it;
+                    continue;
+                }
+                ds.insert(ds.end(), it->second.begin(), it->second.end());
+                it = parked_ctx_.erase(it);
+            }
+            // the join pairs waiting on a Monero input held now (a P_r resolved, a held block's weights recorded) are
+            // tried again
+            for (const auto& [cause, id] : node_->join_waits())
+                if ((!only || id == *only) && node_->monero_input_held(cause, id))
+                    released += node_->release_join_waits(id, cause);
+        }
+        rerun_digests(ds, false);
+        reask_headers_on_ctx(only, true);
+        if (released > 0) {
+            st_.join_releases += released;
+            signal_join();
+        }
+    }
+    // The parked digests run again (each a new job of its sender; a parked receipt is due), with the frames marked for a
+    // re-walk when `rewalk`.
+    void rerun_digests(const std::vector<Hash32>& ds, bool rewalk) {
         std::vector<ParkedFrame> again;
         std::vector<Job> again_receipts;
         std::size_t rewalked = 0;
         std::size_t room = verify_room();
         {
             const NodeGuard g(*this);
-            for (const Missing cause : causes) {
-                std::set<Hash32> ds;
-                ds.swap(parked_by_cause_[cause]);
-                for (const Hash32& d : ds) {
-                    if (std::optional<ParkedFrame> f = node_->take_parked(d)) {
-                        again.push_back(std::move(*f));
-                    } else {
-                        const auto it = parked_receipts_.find(d);
-                        if (it != parked_receipts_.end()) receipt_due_[it->second.first] = d;
-                    }
+            for (const Hash32& d : ds) {
+                if (std::optional<ParkedFrame> f = node_->take_parked(d)) {
+                    again.push_back(std::move(*f));
+                } else {
+                    const auto it = parked_receipts_.find(d);
+                    if (it != parked_receipts_.end()) receipt_due_[it->second.first] = d;
                 }
             }
-            std::vector<ParkedFrame> rw = node_->take_rewalk_frames();
-            rewalked = rw.size();
-            for (ParkedFrame& f : rw) again.push_back(std::move(f));
+            if (rewalk) {
+                std::vector<ParkedFrame> rw = node_->take_rewalk_frames();
+                rewalked = rw.size();
+                for (ParkedFrame& f : rw) again.push_back(std::move(f));
+            }
             room = room > again.size() ? room - again.size() : 0;
             take_due_receipts_locked(room, again_receipts);
         }
         st_.rewalks += rewalked;
         for (ParkedFrame& f : again) {
             st_.parked_reruns++;
-            enqueue_job(Job{Job::Kind::Carrier, f.peer, src_of(f.peer), std::move(f.frame), 0, f.solicited, true});
+            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+            j.key_fails = f.key_fails;
+            enqueue_job(std::move(j));
         }
         for (Job& j : again_receipts) {
             st_.parked_reruns++;
             enqueue_job(std::move(j));
         }
-        if (std::find(causes.begin(), causes.end(), Missing::MoneroBlock) != causes.end()) reask_headers_on_ctx();
     }
     // The due receipts left by a re-run (the tick): the next ones, at most the verify queue's free room.
     void rerun_due_receipts() {
@@ -2030,15 +2998,18 @@ private:
     // as a re-run: the sender's RandomX token taken and given back like any job's, no P-15 gate at its arrival, P-15
     // counted at its first admission), at most the pending set's cap (P-09; a first-in-first-out store of its own,
     // not the pending set's overflow order): over it the oldest goes, with its asks. The same receipt parked again
-    // keeps the asks made for it.
+    // keeps the asks made for it and the larger count of the two copies.
     void park_receipt_locked(const Hash32& key, std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked, const Job& j) {
+        std::uint8_t key_fails = j.key_fails;
         const auto it = parked_receipts_.find(key);
         if (it != parked_receipts_.end()) {
             asked.insert(it->second.second.asked.begin(), it->second.second.asked.end());
+            key_fails = std::max(key_fails, it->second.second.key_fails);
             parked_receipt_order_.erase(it->second.first);
             receipt_due_.erase(it->second.first);
         }
         Job k{j.kind, j.peer, j.src, j.frame, 0, j.solicited, true, std::move(asked), receipt_origin_locked(j.frame)};
+        k.key_fails = key_fails;
         const std::uint64_t seq = ++parked_receipt_seq_;
         parked_receipts_[key] = std::make_pair(seq, std::move(k));
         parked_receipt_order_[seq] = key;
@@ -2064,14 +3035,15 @@ private:
         unindex_receipt_locked(key);
         return j;
     }
-    // Under the node lock: the origin height of a one-body FB_RECEIPTS frame's receipt (0: not known).
+    // Under the node lock: the origin height of a one-body FB_RECEIPTS frame's receipt by its own P_r, held with or
+    // without its weights (0: not known).
     std::uint64_t receipt_origin_locked(const std::vector<std::uint8_t>& frame) const {
         const std::size_t at = kFrameHeaderBytes + 1;
         if (frame.size() <= at) return 0;
         ReceiptBodyV3 r;
         if (decode_receipt_body_v3(frame.data() + at, frame.size() - at, ReceiptLimits{buffers_.receipt}, r) != WireError::None)
             return 0;
-        return node_->receipt_origin(r).value_or(0);
+        return node_->held_origin(r.blob.prev_id).value_or(0);
     }
     // SPEC DEFER: a parked receipt is dropped without strike when its origin bin seals on the best chain (with its asks
     // and index entries); once per move of the best chain's record H(L) (the tick).
@@ -2091,6 +3063,29 @@ private:
     }
     void unindex_receipt_locked(const Hash32& key) {
         for (auto& [cause, ds] : parked_by_cause_) ds.erase(key);
+        for (auto it = parked_ctx_.begin(); it != parked_ctx_.end();) {
+            it->second.erase(key);
+            it = it->second.empty() ? parked_ctx_.erase(it) : std::next(it);
+        }
+    }
+    // SPEC DEFER for parked carrier frames: every frame of the deferred store, whatever its cause (indexed for a re-run
+    // or not), is dropped without strike when the origin bin of its OWN receipt (its body's own P_r, held with or
+    // without its weights: h = height + 1) seals on the best chain; a frame whose own P_r is not held stays (the
+    // deferred store's cap bounds it). Once per move of H(L) (the tick).
+    void sweep_sealed_frames() {
+        const NodeGuard g(*this);
+        const std::optional<std::uint64_t> H = node_->best_record();
+        if (!H || *H == swept_frames_record_) return;
+        swept_frames_record_ = *H;
+        for (const Hash32& d : node_->parked_digests()) {
+            // the object's OWN P_r keys its bin; the DEFER's id (a carried receipt's or a walked body's P_r) does not
+            const std::optional<Hash32> own = node_->parked_own_pr(d);
+            if (!own) continue;
+            const std::optional<std::uint64_t> h = node_->held_origin(*own);
+            if (!h || open_at(*H, *h, p_.open_bins)) continue;
+            if (node_->take_parked(d)) st_.parked_frames_sealed++;
+            unindex_receipt_locked(d);
+        }
     }
     void take_due_receipts_locked(std::size_t room, std::vector<Job>& out) {
         while (out.size() < room && !receipt_due_.empty()) {
@@ -2109,26 +3104,42 @@ private:
             std::lock_guard<std::mutex> lk(kmtx_);
             hdr_fifo_[peer].push_back(HdrWait{true, 0, false});
         }
-        if (!f.empty() && f[0] == kOpFcGetCarrier) {  // its reply frames are solicited
+        if (!f.empty() && f[0] == kOpFcGetCarrier) {  // the node's own asks: the asked record (no clear)
             GetCarrier q;
             if (decode_fc_getcarrier(f, chain_id_, p_, q).ok()) {
-                std::lock_guard<std::mutex> lk(kmtx_);
-                std::set<Hash32>& a = asked_carriers_[peer];
-                if (a.size() + q.ids.size() > kAskedMax) a.clear();  // a peer that does not answer: bounded
-                a.insert(q.ids.begin(), q.ids.end());
+                const std::uint64_t now = node_->clock_now_s();  // under the node lock (the node's send)
+                std::vector<Hash32> added;
+                {
+                    std::lock_guard<std::mutex> lk(kmtx_);
+                    added = asked_.record(peer, q.ids, now, now, abandon_s_);
+                }
+                if (!send_link(peer, f)) {  // not taken: the ids this call added go
+                    std::lock_guard<std::mutex> lk(kmtx_);
+                    asked_.unrecord(peer, added);
+                }
+                return;
             }
         }
         (void)send_link(peer, f);
+    }
+    // The frame meter: one unit of `p`'s key (its address key; the link where it has none).
+    bool meter_take(std::uint64_t p) {
+        if (meter_.take(src_of(p), static_cast<std::uint64_t>(now_ns()))) return true;
+        st_.frame_dropped++;
+        return false;
+    }
+    // The carrier ids this node may still ask of `peer` before its asked record (2 x the node's deferred cap) is full.
+    std::size_t ask_room(std::uint64_t peer) {
+        const std::uint64_t now = node_->clock_now_s();  // under the node lock (its callers)
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return asked_.room(peer, now, abandon_s_);
     }
     // An FC_CARRIER of `peer` that answers this node's own request: a body set it asked for, or a carrier.
     enum class CarrierReply : std::uint8_t { None, Solicited, BodySet };
     CarrierReply carrier_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f) {
         {
             std::lock_guard<std::mutex> lk(kmtx_);
-            const auto a = asked_carriers_.find(peer);
-            const auto b = bodyset_asked_.find(peer);
-            if ((a == asked_carriers_.end() || a->second.empty()) && (b == bodyset_asked_.end() || b->second.empty()))
-                return CarrierReply::None;
+            if (asked_.empty(peer) && relay_asked_.empty(peer)) return CarrierReply::None;
         }
         CarrierBodyV3 c;
         if (!check_fc_carrier(f, chain_id_, buffers_).ok()
@@ -2138,10 +3149,10 @@ private:
             return CarrierReply::None;
         const Hash32 id = receipt_id(c.own);
         std::lock_guard<std::mutex> lk(kmtx_);
-        if (const auto b = bodyset_asked_.find(peer); b != bodyset_asked_.end() && b->second.erase(id) != 0)
-            return CarrierReply::BodySet;
-        if (const auto a = asked_carriers_.find(peer); a != asked_carriers_.end() && a->second.erase(id) != 0)
-            return CarrierReply::Solicited;
+        const std::optional<RelayAsk> rk = relay_asked_.take(peer, id);  // the relay record first
+        const bool node_ask = asked_.erase(peer, id);                     // an id in both records leaves both
+        if (rk) return *rk == RelayAsk::BodySet ? CarrierReply::BodySet : CarrierReply::Solicited;
+        if (node_ask) return CarrierReply::Solicited;
         return CarrierReply::None;
     }
     // A walked carrier's body set from `peer`: the parked frames that need it run again.
@@ -2188,7 +3199,7 @@ private:
             const NodeGuard g(*this);
             ours = node_->our_hello(nonce_, links_.listen_port());
             c = node_->on_hello(p, f, ours);
-            join = node_->joiner().queue().size() > 0;
+            join = node_->joiner().queue().ready() > 0;
         }
         if (join) signal_join();
         const PathbHelloDecode d = decode_pathb_hello(f);
@@ -2245,7 +3256,24 @@ private:
         if (o_.discovery) disc_refused(c.text, self, d.error == HelloError::None ? d.hello.listen_port : 0, link);
         defer_drop(p, src_of(p), false);
     }
-    // After an accepted HELLO: headers first when the peer's claimed work wins, then the pending re-offer (the ids
+    // A HELLO whose link went down before it ran: only a self-connection verdict is applied (the dial target behind
+    // the link, the book); nothing of the gone link is kept.
+    void hello_gone(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloLink& link) {
+        PathbHello ours;
+        {
+            const NodeGuard g(*this);
+            ours = node_->our_hello(nonce_, links_.listen_port());
+        }
+        PathbHello theirs;
+        const HelloCheck c = pathb_hello_receive(
+                ours, f, [](const Hash32&) -> std::optional<std::uint64_t> { return std::nullopt; }, 0, 0, &theirs);
+        if (c.verdict != HelloVerdict::SelfConnection) return;
+        st_.self_conn++;
+        log("relay: peer " + std::to_string(p) + " HELLO REFUSED (link gone): " + c.text);
+        on_self_hello(p, link);
+        if (o_.discovery) disc_refused(c.text, true, theirs.listen_port, link);
+    }
+    // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (the ids
     // taken under the node lock; the frames paged by reoffer_pump).
     void after_hello(std::uint64_t p, const HelloTail& tail) {
         std::vector<Hash32> ids;
@@ -2410,121 +3438,398 @@ private:
     }
 
     // ---- headers first (the caller's catch-up loop) ----
-    // Under the node lock.
+    // Under the node lock. A catch-up starts when the peer's HELLO tip is not held; the node's own header work at the
+    // reply decides fetch or keep (the tail's best_cum_work is not read).
     void catchup_start(std::uint64_t p, const HelloTail& tail) {
-        const CarrierNode& b = node_->tree().best();
-        if (node_->tree().find(tail.best_tip) != nullptr) return;
-        if (!fork_choice_prefers(ChainTip{tail.best_cum_work, tail.best_tip}, ChainTip{b.cum_work, b.id})) return;
         std::lock_guard<std::mutex> lk(cumtx_);
+        handed_over_.erase(p);  // a new HELLO: its catch-up starts again
+        if (node_->holds_tip(tail.best_tip)) {
+            caught_up_locked();  // nothing to catch up from this peer (the done test at the start)
+            return;
+        }
         Catchup& c = catchup_[p];
         c.tip = tail.best_tip;
-        c.work = tail.best_cum_work;
+        c.step = 0;
+        caught_due_ = false;  // a catch-up open again
         catchup_ask_locked(p, c);
     }
-    // Under the node lock and cumtx_: FC_GETHEADERS from the best tip to the peer's tip (one in flight per peer).
+    // Under the node lock and cumtx_: a store not caught up whose catch-ups all ended (those of peers whose connection
+    // is open: each HELLO tip held, or a reply that ended its catch-up by the node's own decision; a hand-over to the
+    // joiner whose pair lives is no end, E-166 (v)) is caught up (its record leaves the store) once the node holds no
+    // frame it received and has not judged, and no parked frame whose parent it holds (E-193); until then the end is
+    // due and is tried again after each judged frame and at each tick. Evaluated also at a departure and at an
+    // attempt's end.
+    void caught_up_locked() {
+        if (node_->caught_up()) handed_over_.clear();
+        if (node_->attempt_server_gone()) return;  // an attempt open with a server that left: its own end first
+        // a kept attempt or an adoption ends K_NCU itself (kept_locked); with no peer left NoPathbPeer governs, and a
+        // due end keeps its first conjunct when the peers leave meanwhile
+        if (node_->caught_up() || node_->kept_due() || node_->adopt_due() || !catchup_.empty() || handed_over_locked()
+            || (!node_->has_pathb_peer() && !caught_due_.load())) {
+            caught_due_ = false;
+            return;
+        }
+        if (!node_->drain_done()) {
+            caught_due_ = true;
+            return;
+        }
+        caught_due_ = false;
+        node_->note_caught_up();
+        st_.caught_up_at_ms = now_ms();
+        log("relay: caught up (the catch-up from every HELLO peer ended by its done test)" + at_pos_t_locked());
+    }
+    // Under the node lock and cumtx_: a completed join attempt that rule (4) did not take (E-178), or an adoption, at
+    // a store not caught up: K_NCU ends once the drain is done (E-193), and the caught-up line is printed.
+    void kept_locked() {
+        if (node_->kept_due()) {
+            if (!node_->finish_kept()) return;
+            kept_due_ = false;
+            handed_over_.clear();
+            st_.caught_up_at_ms = now_ms();
+            log("relay: caught up (a join attempt completed; rule (4) kept the node's chain)" + at_pos_t_locked());
+            return;
+        }
+        if (node_->adopt_due()) {
+            if (!node_->finish_adopted()) return;
+            kept_due_ = false;
+            handed_over_.clear();
+            st_.caught_up_at_ms = now_ms();
+            log("relay: caught up (the catch-up from every HELLO peer ended by its done test)" + at_pos_t_locked());
+            return;
+        }
+        kept_due_ = false;
+    }
+    // A due end of K_NCU tried again (not under the node lock: after a judged frame, a job, a pump).
+    void recheck_caught_up() {
+        if ((!caught_due_.load() && !kept_due_.load()) || t_node_held == this || defer_ends_.load()) return;
+        const NodeGuard g(*this);
+        std::lock_guard<std::mutex> lk(cumtx_);
+        if (caught_due_.load()) caught_up_locked();
+        if (kept_due_.load()) kept_locked();
+    }
+    // E-193: the node holds no frame this relay received and has not given it to judge (an owner event of a frame,
+    // a verify job queued, parked for a token, held for a seed's keying or running).
+    bool inbound_idle() const {
+        if (rx_events_.load() != 0) return false;
+        std::lock_guard<std::mutex> lk(vmtx_);
+        return vq_.empty() && parked_.empty() && seed_held_n_ == 0 && vbusy_.load() == 0;
+    }
+    // Under the node lock and cumtx_: a catch-up handed to the joiner (an empty reply from position 0, JoinerPath)
+    // whose tip is still not held and whose (tip, server) pair lives; a held one ended by its done test, one whose pair
+    // no longer lives (its server excluded or gone, its attempt ended) holds nothing.
+    bool handed_over_locked() {
+        for (auto it = handed_over_.begin(); it != handed_over_.end();)
+            it = node_->holds_tip(it->second) || !node_->pair_lives(it->second, it->first) ? handed_over_.erase(it)
+                                                                                          : std::next(it);
+        return !handed_over_.empty();
+    }
+    // Under the node lock and cumtx_: a catch-up handed to the joiner is recorded while its (tip, server) pair lives
+    // (P-52; no end, E-166 (v)); an offer that leaves no pair: the catch-up ended by its reply.
+    void hand_over_locked(std::uint64_t p, const Hash32& tip) {
+        if (node_->pair_lives(tip, p)) {
+            handed_over_[p] = tip;
+            return;
+        }
+        caught_up_locked();
+    }
+    // Under the node lock: a HELLO catch-up not ended toward a tip the node does not hold, open or handed to the
+    // joiner (the template gate's claim case, E-194 (vi)).
+    bool catchup_claim_open() const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        for (const auto& [p, c] : catchup_)
+            if (!node_->holds_tip(c.tip)) return true;
+        for (const auto& [p, tip] : handed_over_)
+            if (!node_->holds_tip(tip) && node_->pair_lives(tip, p)) return true;
+        return false;
+    }
+    // A reply frame's arrival at its link (E-194): the relay clock and the node lock's busy total now.
+    PathbNode::Arrival arrival_now() { return PathbNode::Arrival{now_ms(), lock_.busy_ms(), true}; }
+    // Under the node lock and cumtx_: FC_GETHEADERS to the peer's tip (one in flight per peer), from the best tip,
+    // then, after empty replies, a locator step down the best chain: pos - 1, pos - 2, pos - 4, ..., then the lowest
+    // position held (position 0 on an unpruned store): at most floor(log2 pos) + 2 requests per round.
     void catchup_ask_locked(std::uint64_t p, Catchup& c) {
         const CarrierNode& b = node_->tree().best();
-        if (!node_->request_headers(p, b.id, c.tip, header_max_, now_s())) return;
-        c.from_pos0 = b.pos == 0;
+        const CarrierNode& root = node_->tree().genesis();
+        Hash32 from = b.id;
+        if (c.step > 0) {
+            const std::uint64_t back = c.step - 1 < 63 ? std::uint64_t{1} << (c.step - 1) : UINT64_MAX;
+            const std::uint64_t pos = b.pos > root.pos && b.pos - root.pos > back ? b.pos - back : root.pos;
+            from = pos == root.pos ? root.id : node_->store().best_at(pos).value_or(root.id);
+        }
+        if (!node_->request_headers(p, from, c.tip, header_max_, now_s(), PathbNode::HeaderOwner::CatchUp)) return;
+        hdr_sent_.erase(p);
+        const auto q = header_wants_.find(p);  // the catch-up keeps only its latest request
+        if (q != header_wants_.end()) {
+            q->second.erase(std::remove_if(q->second.begin(), q->second.end(),
+                                           [](const HdrWant& w) { return w.owner == PathbNode::HeaderOwner::CatchUp; }),
+                            q->second.end());
+            if (q->second.empty()) header_wants_.erase(q);
+        }
+        const CarrierNode* fn = node_->tree().find(from);
+        c.from_root = fn == nullptr || fn->pos <= root.pos;
+        c.from_pos0 = fn != nullptr && fn->pos == 0;
         c.asked_best = b.id;
         c.asked_ms = now_ms();
         st_.catchup_requests++;
+        if (c.step > 0) st_.catchup_steps++;
     }
-    void handle_headers(std::uint64_t p, const std::vector<std::uint8_t>& f) {
+    // `node_reply`: the frame answered the node's own request in link order (its arrival was counted).
+    void handle_headers(std::uint64_t p, const std::vector<std::uint8_t>& f, bool node_reply) {
         using K = PathbNode::HeadersOutcome::Kind;
         PathbNode::HeadersOutcome o;
         bool join = false;
+        std::string jp_line, re_line;
         {
             const NodeGuard g(*this);
+            PathbNode::Arrival arrival;  // a reply to the node's own request: its arrival in link order (E-194)
+            if (node_reply) {  // handled now: no longer waiting for the owner
+                std::lock_guard<std::mutex> lk(kmtx_);
+                const auto a = hdr_arrived_.find(p);
+                if (a != hdr_arrived_.end() && --a->second == 0) hdr_arrived_.erase(a);
+                const auto at = hdr_at_.find(p);
+                if (at != hdr_at_.end() && !at->second.empty()) {
+                    arrival = at->second.front();
+                    at->second.pop_front();
+                    if (at->second.empty()) hdr_at_.erase(at);
+                }
+            }
             try {
-                o = node_->on_headers(p, f, now_s());
-            } catch (const RandomxFailure&) {  // node-internal, a local alarm; no token; the catch-up asks again
-                rx_alarm("headers");
+                o = node_->on_headers(p, f, now_s(), arrival);
+            } catch (const RandomxFailure& e) {  // node-internal, a local alarm; no token, no ban; a comparison
+                                                 // past its first checked header pauses (its next request resumes it)
+                if (const std::optional<Hash32> nk = not_keyed_seed(e)) {  // no alarm: resumed when the seed is keyed
+                    st_.rx_not_keyed++;
+                    {
+                        std::lock_guard<std::mutex> lk(nkmtx_);
+                        fold_wait_[p] = *nk;
+                    }
+                    fold_wait_gone(p);
+                    resume_if_keyed(*nk);
+                } else {
+                    rx_alarm("headers of peer " + std::to_string(p), e.what());
+                }
+                log("relay: peer " + std::to_string(p) + " FC_HEADERS not judged: " + e.what() + " (no token, no ban)");
                 return;
             }
             {
                 std::lock_guard<std::mutex> lk(cumtx_);
-                const auto it = catchup_.find(p);
+                // the request this frame answered (a continuation page goes on): a tip request's objects go with its
+                // deferral
+                TipObjects objs;
+                if (o.owner != PathbNode::HeaderOwner::None && o.kind != K::Continue) {
+                    const auto sn = hdr_sent_.find(p);
+                    if (sn != hdr_sent_.end()) {
+                        if (o.owner == PathbNode::HeaderOwner::Tip && sn->second.from == o.from && sn->second.stop == o.stop)
+                            objs = std::move(sn->second.objs);
+                        hdr_sent_.erase(sn);
+                    }
+                }
+                if (o.kind == K::Defer && o.fetch != Hash32{}) {  // asked again once its input is held
+                    HdrOnCtx w;
+                    w.owner = o.owner;
+                    w.from = o.from;
+                    w.stop = o.stop;
+                    w.fetch = o.fetch;
+                    w.cause = o.cause;
+                    w.objs = std::move(objs);
+                    note_ctx_locked(p, w);
+                }
+                // only the catch-up's own outcomes act on the catch-up (a tip request's outcome leaves it as it is)
+                const auto it = o.owner == PathbNode::HeaderOwner::CatchUp ? catchup_.find(p) : catchup_.end();
                 if (it != catchup_.end()) {
                     switch (o.kind) {
                         case K::Keep:
-                            // the reply to a request from position 0 carried no header: the peer serves nothing after
-                            // position 0 (the empty-store start's joiner path)
-                            if (o.ids.empty() && it->second.from_pos0 && node_->offer_empty_store_tip(p)) {
-                                st_.empty_store_offers++;
-                                join = true;
+                            // an empty reply to a request from above the lowest position held: the server's chain does
+                            // not hold that `from`; the next locator step down the best chain
+                            if (o.ids.empty() && !it->second.from_root) {
+                                ++it->second.step;
+                                catchup_ask_locked(p, it->second);
+                                break;
                             }
+                            // the reply to a request from position 0 carried no header: the peer serves none of this
+                            // node's chain (the joiner path: its tip a join candidate; a root-evidence pair where the
+                            // node pruned meanwhile)
+                            if (o.ids.empty() && it->second.from_pos0) {
+                                if (node_->offer_empty_store_tip(p, node_->pruned_full_node())) {
+                                    st_.empty_store_offers++;
+                                    join = true;
+                                }
+                                const Hash32 tip = it->second.tip;
+                                catchup_.erase(it);
+                                hand_over_locked(p, tip);
+                                break;
+                            }
+                            // the reply to a request from a pruned full node's lowest held position (its root) carried
+                            // no header: the peer's tip a root-evidence pair (the joiner path), the hand-over recorded
+                            // while that pair lives
+                            if (o.ids.empty() && node_->pruned_full_node()) {
+                                if (node_->offer_empty_store_tip(p, /*root_evidence=*/true)) st_.root_evidence_offers++;
+                                const Hash32 tip = it->second.tip;
+                                if (node_->pair_lives(tip, p)) {
+                                    join = true;
+                                    re_line = "relay: catch-up from peer " + std::to_string(p) +
+                                              ": no header from the lowest held position " +
+                                              std::to_string(node_->tree().genesis().pos) +
+                                              ": its tip offered to the joiner (root evidence)";
+                                }
+                                catchup_.erase(it);
+                                hand_over_locked(p, tip);
+                                break;
+                            }
+                            // the node's own header work kept its chain: this catch-up ended by its reply
                             catchup_.erase(it);
+                            caught_up_locked();
                             break;
-                        case K::JoinerPath:
+                        case K::JoinerPath: {
+                            const Hash32 tip = it->second.tip;
+                            catchup_.erase(it);
+                            hand_over_locked(p, tip);
+                            break;
+                        }
                         case K::Ban:
-                        case K::Undecodable: catchup_.erase(it); break;
+                        case K::Strike:
+                        case K::Undecodable:  // the catch-up ended by its reply
+                            catchup_.erase(it);
+                            caught_up_locked();
+                            break;
+                        case K::Continue:  // the next page of the comparison went out
+                            it->second.asked_ms = now_ms();
+                            break;
+                        case K::FetchBodies:  // one page in flight: no new ask until its last asked body is placed or
+                                              // the page lapses
+                            if (o.fetch_last != Hash32{}) {
+                                it->second.fetch_tip = o.fetch_last;
+                                it->second.fetch_best = node_->tree().best().id;
+                                it->second.fetch_ms = now_ms();
+                            }
+                            break;
                         default: break;
                     }
                 }
+                serve_header_wants_locked(p);  // the peer's slot may be free: its waiting requests, the oldest first
             }
             if (o.kind == K::JoinerPath) join = true;
-            if (o.kind != K::OverBuffer && o.kind != K::Unsolicited) header_wants_locked(p);
+            if (o.kind == K::JoinerPath && o.offered) {  // the line where the offer left a live pair
+                const std::uint64_t base = node_->store().base_pos();
+                const std::optional<std::uint64_t> x1 = node_->switch_x1();
+                const std::string test = o.fork_pos < base || !x1 ? " below the journal base " + std::to_string(base)
+                                                                  : " at or below x1 " + std::to_string(*x1);
+                jp_line = "relay: headers from peer " + std::to_string(p) + " win; fork at " + std::to_string(o.fork_pos) +
+                          test + ": offered to the joiner";
+            }
         }
+        if (!jp_line.empty()) log(jp_line);
+        if (!re_line.empty()) log(re_line);
+        if ((o.kind == K::Unsolicited || o.kind == K::Retired) && !o.why.empty())
+            log("relay: peer " + std::to_string(p) + " DROP: " + o.why);
         switch (o.kind) {
-            case K::OverBuffer:   // above the FC_HEADERS buffer: DROP (the request stays open)
+            case K::Retired: st_.headers_retired_dropped++; [[fallthrough]];
+            case K::OverBuffer:   // above the FC_HEADERS buffer: DROP (the request ends)
             case K::Unsolicited: token(p, FrameToken::Drop); break;
             case K::Undecodable: token(p, FrameToken::Strike); break;
-            case K::Ban: ban(p); break;
+            case K::Ban: ban(p, o.why); break;
+            case K::Strike:
+                log("relay: peer " + std::to_string(p) + " STRIKE: " + o.why);
+                token(p, FrameToken::Strike);
+                break;
             default: break;
         }
         if (o.kind == K::Defer && o.fetch != Hash32{}) {
-            // a header's P_r not held: fetched (FB_GETCTX, the carrier class), the request asked again once it resolves
-            {
-                std::lock_guard<std::mutex> lk(cumtx_);
-                headers_on_ctx_[p] = std::make_pair(o.from, o.stop);
-            }
+            // a header's P_r not resolved: fetched (FB_GETCTX, the carrier class); a header waiting for the weights of a
+            // block the follower holds asks no context (the request was noted above)
             st_.headers_ctx_deferred++;
-            want_ctx(o.fetch, p, 0, CtxClass::Carrier);
+            bool held = false;
+            {
+                const NodeGuard g(*this);
+                held = o.cause == Missing::MissingWeights && node_->monero_block_held(o.fetch);
+            }
+            if (o.cause == Missing::Seed) {
+                // the seed cache: no context brings it; the request is asked again once the seed is held
+            } else if (held) {
+                st_.ctx_held++;
+            } else {
+                want_ctx(o.fetch, p, 0, CtxClass::Carrier);
+            }
         }
         if (o.indexed > 0) rerun_parked(std::vector<Missing>{Missing::TipUnknown, Missing::TipHeaders});
         if (join) signal_join();
     }
-    // The header requests deferred on a P_r (one per peer), asked again with the MoneroBlock re-run (a context
-    // resolved, or the follower's chain moved); one still missing defers again.
-    void reask_headers_on_ctx() {
-        std::map<std::uint64_t, std::pair<Hash32, Hash32>> due;
-        {
-            std::lock_guard<std::mutex> lk(cumtx_);
-            due.swap(headers_on_ctx_);
-        }
-        if (due.empty()) return;
-        const NodeGuard g(*this);
-        for (const auto& [p, w] : due) {
-            if (!hello_ok(p) || node_->tree().find(w.first) == nullptr) continue;
-            if (node_->request_headers(p, w.first, w.second, header_max_, now_s())) {
-                st_.headers_ctx_reasks++;
-                continue;
+    // Under the node lock and cumtx_: a header request of `p` deferred on a P_r. The catch-up keeps one deferral (its
+    // latest request); a tip request's are kept per (from, stop) within the peer's bound (P-47; its objects added to an
+    // equal one); an updated one's since restarts only for another P_r; nothing of another request replaced.
+    void note_ctx_locked(std::uint64_t p, const HdrOnCtx& w) {
+        std::vector<HdrOnCtx>& v = headers_on_ctx_[p];
+        for (HdrOnCtx& e : v)
+            if (e.owner == w.owner && (w.owner == PathbNode::HeaderOwner::CatchUp || (e.from == w.from && e.stop == w.stop))) {
+                if (e.fetch != w.fetch || e.since_ms == 0) e.since_ms = w.since_ms != 0 ? w.since_ms : now_ms();
+                e.from = w.from;
+                e.stop = w.stop;
+                e.fetch = w.fetch;
+                e.cause = w.cause;
+                e.objs.add(w.objs);
+                prune_objects_locked(e.objs);
+                return;
             }
-            std::lock_guard<std::mutex> lk(cumtx_);
-            header_wants_[p] = w;
+        if (w.owner == PathbNode::HeaderOwner::Tip) tip_room_locked(v);
+        v.push_back(w);
+        if (v.back().since_ms == 0) v.back().since_ms = now_ms();
+    }
+    // Under cumtx_: the catch-up of `p` ended: its deferral and its waiting request go.
+    void drop_catchup_asks_locked(std::uint64_t p) {
+        const auto cu = [](const auto& e) { return e.owner == PathbNode::HeaderOwner::CatchUp; };
+        if (const auto d = headers_on_ctx_.find(p); d != headers_on_ctx_.end()) {
+            d->second.erase(std::remove_if(d->second.begin(), d->second.end(), cu), d->second.end());
+            if (d->second.empty()) headers_on_ctx_.erase(d);
+        }
+        if (const auto q = header_wants_.find(p); q != header_wants_.end()) {
+            q->second.erase(std::remove_if(q->second.begin(), q->second.end(), cu), q->second.end());
+            if (q->second.empty()) header_wants_.erase(q);
         }
     }
-    // Under the node lock: the waiting request of t's branch to `peer` (every peer: 0), when that peer has none in
-    // flight.
+    // Under cumtx_: an adoption; every catch-up's comparison restarts against the adopted chain: the catch-ups'
+    // deferrals and waiting requests go (a tip request's stay).
+    void drop_all_catchup_asks_locked() {
+        std::set<std::uint64_t> ps;
+        for (const auto& [p, v] : headers_on_ctx_) ps.insert(p);
+        for (const auto& [p, q] : header_wants_) ps.insert(p);
+        for (const std::uint64_t p : ps) drop_catchup_asks_locked(p);
+    }
+    // Under cumtx_: the catch-up's own deferral of peer `p` (none: nullptr).
+    HdrOnCtx* catchup_ctx_locked(std::uint64_t p) {
+        const auto it = headers_on_ctx_.find(p);
+        if (it == headers_on_ctx_.end()) return nullptr;
+        for (HdrOnCtx& e : it->second)
+            if (e.owner == PathbNode::HeaderOwner::CatchUp) return &e;
+        return nullptr;
+    }
+    // The header requests deferred on a P_r (per peer and request), asked again under their owners once that P_r
+    // resolves (gated: a context of that id resolved (`only`), or the follower's chain moved); ungated: the KAT hook's
+    // re-run.
+    void reask_headers_on_ctx(const std::optional<Hash32>& only, bool gated) {
+        const NodeGuard g(*this);
+        std::lock_guard<std::mutex> lk(cumtx_);
+        for (auto it = headers_on_ctx_.begin(); it != headers_on_ctx_.end();) {
+            const std::uint64_t p = it->first;
+            std::vector<HdrOnCtx>& v = it->second;
+            // the ones not due (another P_r, or its input not held yet) stay in place, in their order
+            const auto due = std::stable_partition(v.begin(), v.end(), [&](const HdrOnCtx& e) {
+                return (only && e.fetch != *only) || (gated && !node_->monero_input_held(e.cause, e.fetch));
+            });
+            std::vector<HdrOnCtx> asks(std::make_move_iterator(due), std::make_move_iterator(v.end()));
+            v.erase(due, v.end());
+            it = v.empty() ? headers_on_ctx_.erase(it) : std::next(it);
+            for (const HdrOnCtx& w : asks) {
+                if (!hello_ok(p) || node_->tree().find(w.from) == nullptr) continue;
+                if (w.owner == PathbNode::HeaderOwner::CatchUp && catchup_.count(p) == 0) continue;  // its catch-up ended
+                want_headers_locked(p, w.owner, w.from, w.stop, w.objs);
+                st_.headers_ctx_reasks++;
+            }
+        }
+    }
+    // Under the node lock: the waiting header requests of `peer` (every peer: 0), while that peer has none in flight.
     void header_wants_locked(std::uint64_t only) {
         std::lock_guard<std::mutex> lk(cumtx_);
-        for (auto it = header_wants_.begin(); it != header_wants_.end();) {
-            if (only != 0 && it->first != only) {
-                ++it;
-                continue;
-            }
-            if (!hello_ok(it->first) || node_->tree().find(it->second.first) == nullptr) {
-                it = header_wants_.erase(it);
-                continue;
-            }
-            if (node_->request_headers(it->first, it->second.first, it->second.second, header_max_, now_s())) {
-                st_.tip_header_requests++;
-                it = header_wants_.erase(it);
-                continue;
-            }
-            ++it;
-        }
+        serve_header_wants_locked(only);
     }
 
     // ---- FC_BUCKETS (the node's own requests) ----
@@ -2619,7 +3924,7 @@ private:
         {
             const NodeGuard g(*this, true);
             if (!running_ || node_->poisoned()) return std::nullopt;
-            const bool queued = node_->joiner().queue().size() != 0;
+            const bool queued = node_->joiner().queue().ready() != 0;  // pairs waiting on a P_r are not attempted
             if (!queued && !reask_due_) return std::nullopt;
             // P-40: a queued pair is attempted once HELLO tails of at least join_min_peers peers name the candidates
             const bool tails = ready_peers().size() >= o_.join_min_peers;
@@ -2670,6 +3975,10 @@ private:
             const NodeGuard g(*this);
             s = node_->apply_join(std::move(t));
         }
+        if (s->switched) {  // an adoption: the catch-ups' deferrals and waiting requests go
+            std::lock_guard<std::mutex> lk(cumtx_);
+            drop_all_catchup_asks_locked();
+        }
         if (s->report) {
             const AttemptReport& rep = *s->report;
             log("relay: join attempt at peer " + std::to_string(rep.server) + ": " + attempt_end_name(rep.end) + " (L " +
@@ -2678,6 +3987,26 @@ private:
                 (rep.side_needs > 0 ? ", side branches " + std::to_string(rep.side_needs) : std::string()) +
                 (rep.what.empty() ? "" : ": " + rep.what) + ")" +
                 (s->switched ? " -> adopted, lost " + std::to_string(s->sw.lost) : ""));
+            if (s->caught_up) {
+                st_.caught_up_at_ms = now_ms();
+                std::string at;
+                {
+                    const NodeGuard g(*this);
+                    at = at_pos_t_locked();
+                }
+                log("relay: caught up (a join attempt completed; rule (4) kept the node's chain)" + at);
+            } else if (s->adopt_caught_up) {  // the adoption ended K_NCU (E-193): the line
+                st_.caught_up_at_ms = now_ms();
+                std::string at;
+                {
+                    const NodeGuard g(*this);
+                    at = at_pos_t_locked();
+                }
+                log("relay: caught up (the catch-up from every HELLO peer ended by its done test)" + at);
+            } else {
+                const NodeGuard g(*this);
+                if (node_->kept_due() || node_->adopt_due()) kept_due_ = true;  // its drain first (E-193)
+            }
             if (rep.side_needs > 0) {
                 st_.join_side_attempts++;
                 if (rep.end == AttemptEnd::Completed) st_.join_side_completed++;
@@ -2689,9 +4018,25 @@ private:
             }
             // a RandomX failure in the attempt: node-internal, the alarm; no token; the pair re-queued, tried again as
             // after a non-service
-            if (s->report->end == AttemptEnd::NodeInternal) rx_alarm("join attempt");
             if (s->report->end == AttemptEnd::NotServed || s->report->end == AttemptEnd::NodeInternal)
                 join_not_before_ms_ = now_ms() + abandon_s_ * 1000;
+            if (s->report->end == AttemptEnd::NodeInternal) {
+                if (s->report->not_keyed) {  // no alarm: the next attempt when the seed is keyed
+                    st_.rx_not_keyed++;
+                    {
+                        std::lock_guard<std::mutex> lk(nkmtx_);
+                        join_wait_seed_ = s->report->not_keyed;
+                    }
+                    resume_if_keyed(*s->report->not_keyed);
+                } else {
+                    rx_alarm("join attempt", s->report->what);
+                }
+            }
+        }
+        {  // the attempt's end: a hand-over whose pair it ended (excluded, gone, not queued again) holds nothing
+            const NodeGuard g(*this);
+            std::lock_guard<std::mutex> lk(cumtx_);
+            caught_up_locked();
         }
         return s;
     }
@@ -2716,6 +4061,7 @@ private:
             GetBuckets q;
             if (decode_getbuckets(req, chain_id_, q) == BucketsWireError::None) t.at = q.at;
         }
+        t.attempt = node_ != nullptr && node_->open_attempt() ? node_->join_seq() : 0;  // on the join worker, under the node lock
         const bool live = links_.has_peer(peer);
         std::uint64_t id = 0;
         {
@@ -2772,6 +4118,10 @@ private:
         const auto it = tickets_.find(id);
         if (it != tickets_.end()) finish_ticket_locked(it);
     }
+    // Under kmtx_: a reply frame of a join attempt's own request arrived (E-194 (vii)): its id marked.
+    void mark_join_locked(std::uint64_t attempt) {
+        if (attempt > join_mark_) join_mark_ = attempt;
+    }
     void finish_ticket_locked(std::map<std::uint64_t, Ticket>::iterator it) {
         const auto q = hdr_fifo_.find(it->second.peer);
         if (q != hdr_fifo_.end())
@@ -2785,8 +4135,10 @@ private:
             for (auto& [id, t] : tickets_)
                 if (t.peer == p) t.closed = true;
             hdr_fifo_.erase(p);
-            asked_carriers_.erase(p);
-            bodyset_asked_.erase(p);
+            hdr_arrived_.erase(p);
+            hdr_at_.erase(p);
+            asked_.forget_peer(p);
+            relay_asked_.forget_peer(p);
         }
         kcv_.notify_all();
     }
@@ -2811,7 +4163,8 @@ private:
             if (t.peer == peer && t.op == op && !t.closed) return true;
         return false;
     }
-    bool route_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f) {
+    // `node_reply`: an FC_HEADERS frame that answers the node's own request (its arrival recorded for its P-53 clock).
+    bool route_reply(std::uint64_t peer, const std::vector<std::uint8_t>& f, bool* node_reply = nullptr) {
         const std::uint8_t op = f[0];
         if (op == kOpFcHeaders) {  // one FC_HEADERS frame answers one FC_GETHEADERS, in request order
             std::lock_guard<std::mutex> lk(kmtx_);
@@ -2819,7 +4172,12 @@ private:
             if (q == hdr_fifo_.end() || q->second.empty()) return false;
             const HdrWait h = q->second.front();
             q->second.pop_front();
-            if (h.node) return false;
+            if (h.node) {
+                ++hdr_arrived_[peer];  // node_tick stops the request's P-53 clock while the frame waits for the owner
+                hdr_at_[peer].push_back(arrival_now());
+                if (node_reply != nullptr) *node_reply = true;
+                return false;
+            }
             const auto it = tickets_.find(h.ticket);
             if (h.dead || it == tickets_.end()) {
                 st_.drops++;  // the reply of an ended request: DROP
@@ -2827,6 +4185,7 @@ private:
             }
             it->second.frames.push_back(f);
             it->second.last_ms = now_ms();
+            if (f.size() <= headers_frame_) mark_join_locked(it->second.attempt);  // in the link's buffer (a larger one DROPs)
             kcv_.notify_all();
             return true;
         }
@@ -2847,6 +4206,7 @@ private:
                 if (id && t.ids.erase(*id) != 0) {
                     t.frames.push_back(f);
                     t.last_ms = now_ms();
+                    mark_join_locked(t.attempt);
                     kcv_.notify_all();
                     return true;
                 }
@@ -2854,6 +4214,7 @@ private:
             if (!id && oldest != nullptr) {  // does not decode: the asked server's reply (its link strikes it)
                 oldest->frames.push_back(f);
                 oldest->last_ms = now_ms();
+                mark_join_locked(oldest->attempt);
                 kcv_.notify_all();
                 return true;
             }
@@ -2871,6 +4232,7 @@ private:
                 if (ok && t.at == v.at) {
                     t.frames.push_back(f);
                     t.last_ms = now_ms();
+                    mark_join_locked(t.attempt);
                     kcv_.notify_all();
                     return true;
                 }
@@ -2878,6 +4240,7 @@ private:
             if (!ok && oldest != nullptr) {
                 oldest->frames.push_back(f);
                 oldest->last_ms = now_ms();
+                mark_join_locked(oldest->attempt);
                 kcv_.notify_all();
                 return true;
             }
@@ -2896,18 +4259,29 @@ private:
                 if (!s.hello_ok && now - s.connected_ms > o_.hello_timeout_ms) stale.push_back(p);
         }
         for (std::uint64_t p : stale) {
-            st_.hello_timeout++;
             {
                 std::lock_guard<std::mutex> lk(tmtx_);
                 for (Target& t : targets_)
                     if (t.pid == p) t.hello_timed_out = true;
             }
             if (links_.has_peer(p)) {
+                st_.hello_timeout++;
                 links_.disconnect(p);
                 continue;
             }
-            std::lock_guard<std::mutex> lk(pmtx_);
-            peers_.erase(p);
+            // the link's drop is in flight (the transport removed it before its down event): this remover counts the
+            // link down and releases its source; the down event that follows finds no record
+            std::uint64_t src = 0;
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                const auto it = peers_.find(p);
+                if (it == peers_.end()) continue;  // the down event took it: no timeout counted
+                st_.hello_timeout++;
+                src = it->second.src;
+                peers_.erase(it);
+                meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
+            }
+            release_src_(src);
         }
     }
     std::set<std::string> linked_keys() const {
@@ -2939,6 +4313,7 @@ private:
                     if (t.pid != 0) {
                         out.push_back(t.pid);
                         t.pid = 0;
+                        t.gone_ms = 0;
                     }
             }
             for (std::uint64_t p : out) links_.disconnect(p);
@@ -2953,7 +4328,12 @@ private:
             const std::uint64_t now = now_ms();
             for (std::size_t i = 0; i < targets_.size(); ++i) {
                 Target& t = targets_[i];
-                if (t.pid != 0 && std::find(live.begin(), live.end(), t.pid) == live.end()) t.pid = 0;
+                if (t.pid != 0 && std::find(live.begin(), live.end(), t.pid) == live.end()) {
+                    // its down event releases it; one not run within hello_timeout_ms releases it here
+                    if (t.gone_ms == 0) t.gone_ms = now;
+                    if (now - t.gone_ms < o_.hello_timeout_ms) continue;
+                    release_target_locked(t);
+                }
                 if (t.self) continue;
                 if (t.pid == 0 && now >= t.next_try_ms) {
                     const std::string k = rly::peer_key(t.host, t.port);
@@ -2993,6 +4373,7 @@ private:
                 t.hello_timed_out = false;
                 if (links_.has_peer(pid)) {
                     t.pid = pid;
+                    t.gone_ms = 0;
                     if (hello_now) t.prehello_fails = 0;
                 } else {
                     t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
@@ -3015,23 +4396,89 @@ private:
         {
             const NodeGuard g(*this);
             take_rx_failed_locked(rfx);
+            {  // a header request whose reply frame arrived and waits for the owner is answered: its P-53 clock stops
+                std::vector<std::uint64_t> arrived;
+                {
+                    std::lock_guard<std::mutex> lk(kmtx_);
+                    for (const auto& [p, n] : hdr_arrived_)
+                        if (n > 0) arrived.push_back(p);
+                }
+                for (const std::uint64_t p : arrived) node_->headers_arrived(p);
+            }
+            node_->gate_clock(now_ms(), lock_.busy_ms());  // the template gate's delivery clock (E-194)
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
+            {  // the asked record: the ids whose node record ended go
+                std::lock_guard<std::mutex> lk(kmtx_);
+                asked_.sweep(node_->clock_now_s(), abandon_s_);
+            }
+            meter_.sweep(static_cast<std::uint64_t>(now_ns()));  // the kept keys full again
+            // the lowest frame of a parked chain: its parent, once per P-53, within each peer's asked-carrier record
+            node_->reask_parents([this](std::uint64_t p) { return ask_room(p); });
+            {  // the wants re-made for an id a join pair waits on (it gave up before): the pairs are tried again
+                std::vector<Hash32> again;
+                {
+                    std::lock_guard<std::mutex> lk(cmtx_);
+                    again.swap(ctx_remade_);
+                }
+                for (const Hash32& id : again)
+                    if (const std::size_t n = node_->release_join_waits(id, Missing::MoneroBlock); n > 0) st_.join_releases += n;
+            }
             std::lock_guard<std::mutex> lk(cumtx_);
+            bool done_any = false;
             for (auto it = catchup_.begin(); it != catchup_.end();) {
                 const CarrierNode& b = node_->tree().best();
-                const bool done = node_->tree().find(it->second.tip) != nullptr
-                                  || !fork_choice_prefers(ChainTip{it->second.work, it->second.tip}, ChainTip{b.cum_work, b.id})
-                                  || node_->rests_on_claims();
+                const bool done = node_->holds_tip(it->second.tip) || node_->rests_on_claims();
                 if (done) {
+                    done_any = done_any || !node_->rests_on_claims();
+                    node_->end_comparison(it->first);  // no next page of its comparison
+                    drop_catchup_asks_locked(it->first);  // nor a deferred or waiting request of it
                     it = catchup_.erase(it);
                     continue;
                 }
-                // again from the new best tip, or after a request that got no reply within P-53
-                if (it->second.asked_best != b.id || now_ms() >= it->second.asked_ms + abandon_s_ * 1000)
-                    catchup_ask_locked(it->first, it->second);
+                HdrOnCtx* const hd = catchup_ctx_locked(it->first);  // the catch-up's own deferral only
+                const bool deferred = hd != nullptr;
+                // a store not caught up whose catch-up step stays deferred on a P_r its context did not bring within
+                // kCtxTtlMs: the peer's tip becomes a join candidate (the joiner path; paced on that P_r)
+                if (deferred && !node_->caught_up() && !hd->offered && hd->since_ms != 0
+                    && now_ms() >= hd->since_ms + kCtxTtlMs && !node_->monero_input_held(hd->cause, hd->fetch)) {
+                    hd->offered = true;
+                    // at a pruned full node a root-evidence pair
+                    if (node_->offer_empty_store_tip(it->first, node_->pruned_full_node())) {
+                        st_.catchup_join_offers++;
+                        log("relay: catch-up from peer " + std::to_string(it->first) + " deferred on P_r " +
+                            hex_short(hd->fetch) + " past its context's time: its tip offered to the joiner");
+                    }
+                }
+                // a page whose bodies are in flight: no new ask until its tip is placed, or the best did not move within
+                // P-53 (the page lapsed)
+                Catchup& c = it->second;
+                if (c.fetch_tip != Hash32{}) {
+                    if (node_->tree().find(c.fetch_tip) != nullptr) {
+                        c.fetch_tip = Hash32{};
+                    } else if (b.id != c.fetch_best) {
+                        c.fetch_best = b.id;
+                        c.fetch_ms = now_ms();
+                    } else if (now_ms() >= c.fetch_ms + abandon_s_ * 1000) {
+                        c.fetch_tip = Hash32{};
+                    }
+                }
+                // again from the new best tip (the locator from its step 0), or after a request that got no reply
+                // within P-53 (a request deferred on a P_r is asked again when that P_r resolves)
+                if (c.fetch_tip == Hash32{} && c.asked_best != b.id && !node_->comparison_paused(it->first)) {
+                    c.step = 0;
+                    catchup_ask_locked(it->first, c);
+                } else if (c.fetch_tip == Hash32{} && !deferred && now_ms() >= c.asked_ms + abandon_s_ * 1000) {
+                    catchup_ask_locked(it->first, c);
+                }
                 ++it;
             }
-            join = (node_->joiner().queue().size() > 0 || reask_due_) && now_ms() >= join_not_before_ms_;
+            if (!handed_over_.empty()) {  // a handed-over catch-up whose tip is held now: ended by its done test
+                const std::size_t n = handed_over_.size();
+                if (!handed_over_locked() && n > 0) done_any = done_any || !node_->rests_on_claims();
+            }
+            if (done_any || caught_due_.load()) caught_up_locked();
+            if (kept_due_.load()) kept_locked();
+            join = (node_->joiner().queue().ready() > 0 || reask_due_) && now_ms() >= join_not_before_ms_;
         }
         {
             const NodeGuard g(*this);
@@ -3448,6 +4895,7 @@ private:
     // A want of class `cls`: counted in its own class only. A held want is raised to a higher class (and its bound)
     // within that class's cap; a new want past its class's cap is held as a receipt's (P-06) within that cap.
     void want_ctx(const Hash32& id, std::uint64_t from, std::uint32_t depth, CtxClass cls) {
+        const bool by_object = cls != CtxClass::Join;  // a frame's or a catch-up's DEFER (not a join attempt's own)
         std::lock_guard<std::mutex> lk(cmtx_);
         std::array<std::size_t, 3> n{};
         for (const auto& kv : ctx_want_) ++n[static_cast<std::size_t>(kv.second.cls)];
@@ -3473,6 +4921,17 @@ private:
         w.since_ms = now_ms();
         ctx_want_.emplace(id, std::move(w));
         st_.ctx_wanted++;
+        if (const auto g = std::find(ctx_gave_up_ids_.begin(), ctx_gave_up_ids_.end(), id);
+            by_object && g != ctx_gave_up_ids_.end()) {
+            ctx_gave_up_ids_.erase(g);  // re-made by a DEFER after it gave up: a join pair waiting on it is tried again
+            ctx_remade_.push_back(id);
+        }
+    }
+    // Under cmtx_: a want that gave up, kept by id (at most the wants' bound, the oldest out first).
+    void note_gave_up_locked(const Hash32& id) {
+        if (std::find(ctx_gave_up_ids_.begin(), ctx_gave_up_ids_.end(), id) != ctx_gave_up_ids_.end()) return;
+        ctx_gave_up_ids_.push_back(id);
+        while (ctx_gave_up_ids_.size() > o_.ctx_want_max + 2 * std::size_t{o_.ctx_join_depth}) ctx_gave_up_ids_.pop_front();
     }
     bool ctx_resolved(const Hash32& id) const {
         std::lock_guard<std::mutex> lk(cmtx_);
@@ -3542,8 +5001,9 @@ private:
                                 return it->second;
                             },
                             w.bound, ctx_.rx, o_.ctx_block_cap);
-                } catch (const RandomxFailure&) {  // node-internal, a local alarm; the context is judged again later
-                    rx_alarm("context " + hex_short(id));
+                } catch (const RandomxFailure& e) {  // node-internal, a local alarm; the context is judged again later
+                    if (not_keyed_seed(e)) st_.rx_not_keyed++;
+                    else rx_alarm("context " + hex_short(id), e.what());
                     return false;
                 }
             } else {
@@ -3556,7 +5016,7 @@ private:
                     ctx_want_.erase(id);
                 }
                 log("relay: context " + hex_short(id) + " FORGED (" + v.why + ")");
-                if (w.proof_from != 0) ban(w.proof_from);
+                if (w.proof_from != 0) ban(w.proof_from, "context " + hex_short(id) + " FORGED (" + v.why + ")");
                 return false;
             }
             if (v.kind == rly::CtxPow::OverCap) {  // P-13: dropped before hashing; no token; another peer may serve it
@@ -3625,8 +5085,7 @@ private:
                     }
             }
             ccv_.notify_all();
-            rerun_parked(std::vector<Missing>{Missing::MoneroBlock, Missing::MissingBlock, Missing::MissingWeights,
-                                              Missing::Seed});
+            rerun_ready_ctx(id);  // the frames parked on this id's inputs, those held now
             if (!has_child) return true;
             id = child;
         }
@@ -3641,10 +5100,13 @@ private:
         std::vector<Hash32> retry, local;
         {
             std::lock_guard<std::mutex> lk(cmtx_);
+            for (auto it = ctx_local_ms_.begin(); it != ctx_local_ms_.end();)  // the looks older than the pace leave
+                it = now - it->second >= kCtxLocalMs ? ctx_local_ms_.erase(it) : std::next(it);
             for (auto it = ctx_want_.begin(); it != ctx_want_.end();) {
                 CtxWant& w = it->second;
                 if (now - w.since_ms > kCtxTtlMs) {
                     st_.ctx_gave_up++;
+                    note_gave_up_locked(it->first);
                     it = ctx_want_.erase(it);
                     continue;
                 }
@@ -3656,9 +5118,12 @@ private:
                     ++it;
                     continue;
                 }
-                if (ctx_.block_blob && (w.local_ms == 0 || now - w.local_ms >= kCtxLocalMs)) {
-                    w.local_ms = now;
-                    local.push_back(it->first);
+                if (ctx_.block_blob) {  // the own source at most once per kCtxLocalMs per id, across wants
+                    const auto [lm, fresh] = ctx_local_ms_.emplace(it->first, now);
+                    if (fresh || now - lm->second >= kCtxLocalMs) {
+                        lm->second = now;
+                        local.push_back(it->first);
+                    }
                 }
                 if (w.last_ask_ms != 0 && now - w.last_ask_ms < o_.ctx_retry_ms) {
                     ++it;
@@ -3681,6 +5146,7 @@ private:
                     }
                     if (w.rounds >= o_.ctx_max_rounds) {
                         st_.ctx_gave_up++;
+                        note_gave_up_locked(it->first);
                         it = ctx_want_.erase(it);
                         continue;
                     }
@@ -3767,6 +5233,9 @@ private:
     RelayNodeLock lock_;  // the node lock
     // owned by the node lock
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
+    std::map<std::pair<Missing, Hash32>, std::set<Hash32>> parked_ctx_;  // Monero-input DEFERs by (cause, id)
+    std::uint64_t swept_frames_record_ = 0;
+    std::uint64_t index_adds_ = 0;  // digests indexed since the last prune of the park index  // the best chain's H(L) at the last seal sweep of the parked frames
     std::map<Hash32, std::pair<std::uint64_t, Job>> parked_receipts_;  // DEFERred receipts by key: (seq, job and asks)
     std::map<std::uint64_t, Hash32> parked_receipt_order_;             // by seq: the oldest first (P-09)
     std::uint64_t parked_receipt_seq_ = 0;
@@ -3796,6 +5265,24 @@ private:
     std::condition_variable vcv_;
     std::deque<Job> vq_;
     std::deque<Job> parked_;
+    struct SeedHeld {
+        std::uint64_t seq = 0;
+        Job job;
+    };
+    std::map<Hash32, std::deque<SeedHeld>> seed_held_;                              // under vmtx_
+    std::map<std::uint64_t, std::deque<std::pair<std::uint64_t, Hash32>>> seed_src_;  // per source: (seq, seed), oldest first
+    std::size_t seed_held_n_ = 0;
+    std::uint64_t seed_seq_ = 0;
+    std::function<bool(const Hash32&)> seed_resident_;
+    std::set<Hash32> key_failed_;  // the seeds whose keying failed since the last tip event (vmtx_)
+    std::mutex nkmtx_;                                     // fold_wait_, join_wait_seed_ (a leaf lock)
+    std::map<std::uint64_t, Hash32> fold_wait_;            // a catch-up comparison stopped on a seed not keyed
+    std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed
+    std::atomic<std::size_t> vbusy_{0};        // verify jobs taken from vq_ and still running (taken under vmtx_)
+    std::atomic<std::int64_t> rx_events_{0};   // owner events of received frames posted and not run yet (E-193)
+    std::atomic<bool> caught_due_{false};      // every HELLO catch-up ended; K_NCU's end waits for the drain (E-193)
+    std::atomic<bool> defer_ends_{false};      // test_defer_ends
+    std::atomic<bool> kept_due_{false};        // a kept join attempt or an adoption; K_NCU's end waits for the drain
     ::c2pool::xmr::CarrierDosBudget dos_;
     std::map<std::uint64_t, std::uint64_t> strikes_by_peer_;
     std::map<std::uint64_t, ValidBucket> valid_;  // P-15 (vmtx_)
@@ -3818,16 +5305,23 @@ private:
     mutable std::mutex kmtx_;  // tickets
     std::condition_variable kcv_;
     std::map<std::uint64_t, Ticket> tickets_;
+    std::uint64_t join_mark_ = 0;  // the last join attempt id a reply frame of its own request reached (kmtx_)
     std::map<std::uint64_t, std::deque<HdrWait>> hdr_fifo_;
-    std::map<std::uint64_t, std::set<Hash32>> asked_carriers_;  // ids of the node's own FC_GETCARRIER, per peer
-    std::map<std::uint64_t, std::set<Hash32>> bodyset_asked_;   // walked carriers whose body set is asked, per peer
+    std::map<std::uint64_t, std::uint64_t> hdr_arrived_;  // replies to node requests arrived, not handled yet (kmtx_)
+    std::map<std::uint64_t, std::deque<PathbNode::Arrival>> hdr_at_;  // ... their arrivals in link order (kmtx_)
+    AskedRecord asked_{2 * waiting_cap_default()};  // the node's own asks, per peer (kmtx_); attach: 2 x the deferred cap
+    RelayRecord relay_asked_{kAskedMax};  // the relay's own asks, per peer, each with its kind (kmtx_)
+    FrameMeter meter_;                    // the frame meter (its own lock)
+    std::function<void(std::uint64_t)> test_up_mid_;  // KATs only (manual mode): see on_peer_up
     std::uint64_t next_ticket_ = 0;
     JoinPort port_;
 
     mutable std::mutex cumtx_;  // catch-up and t's branch headers waiting for a free request (under the node lock)
     std::map<std::uint64_t, Catchup> catchup_;
-    std::map<std::uint64_t, std::pair<Hash32, Hash32>> header_wants_;  // peer -> (from, stop)
-    std::map<std::uint64_t, std::pair<Hash32, Hash32>> headers_on_ctx_;  // deferred on a P_r: peer -> (from, stop)
+    std::map<std::uint64_t, Hash32> handed_over_;  // catch-ups handed to the joiner: peer -> its HELLO tip (cumtx_)
+    std::map<std::uint64_t, std::deque<HdrWant>> header_wants_;  // peer -> its waiting header requests, oldest first
+    std::map<std::uint64_t, std::vector<HdrOnCtx>> headers_on_ctx_;  // deferred on a P_r: peer -> per (owner, from, stop)
+    std::map<std::uint64_t, HdrSent> hdr_sent_;  // the tip request in flight per peer and its objects (cumtx_)
 
     mutable std::mutex omtx_;                          // the omission log
     std::map<std::uint64_t, std::uint64_t> omissions_;  // link id -> receipts omitted (at most the links up)
@@ -3835,6 +5329,9 @@ private:
     VerdictCounts verdicts_{};  // [row][verdict]
     mutable std::mutex cmtx_;  // contexts
     std::map<Hash32, CtxWant> ctx_want_;
+    std::map<Hash32, std::uint64_t> ctx_local_ms_;  // the last own-source look per id (kept for kCtxLocalMs)
+    std::deque<Hash32> ctx_gave_up_ids_;            // ids whose want gave up (the wants' bound)
+    std::vector<Hash32> ctx_remade_;                // ... wanted again since (the join pairs on them released)
     std::size_t ctx_want_bytes_peak_ = 0;  // the most blob bytes ctx_want_ held at once
     std::deque<Hash32> ctx_done_;
     std::map<Hash32, rly::CtxPowRec> ctx_pow_;

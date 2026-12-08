@@ -31,13 +31,13 @@ BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
 if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
   echo "[$GATE] no build dir at $BUILD_DIR — configuring (conan + cmake)"
   . "$REPO_ROOT/tests/gates/lib/conan_prune_unreachable_remotes.sh" && prune_unreachable_conan_remotes
-  conan install "$REPO_ROOT" -pr:a="$REPO_ROOT/ci/conan/linux-gcc13.profile" --lockfile="$REPO_ROOT/conan.lock" --build=missing --output-folder="$BUILD_DIR" --settings=build_type=Release
+  conan_install_resilient "$REPO_ROOT" -pr:a="$REPO_ROOT/ci/conan/linux-gcc13.profile" --lockfile="$REPO_ROOT/conan.lock" --build=missing --output-folder="$BUILD_DIR" --settings=build_type=Release
   cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
     -DCMAKE_TOOLCHAIN_FILE="$BUILD_DIR/conan_toolchain.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=ON
 fi
-cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j"$(nproc)"
+cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j"${GATE_BUILD_JOBS:-$(nproc)}"
 
 # 2. Run from build/ (false-green trap: wrong CWD prints "No tests were found!!!"
 #    and EXITS 0).

@@ -151,6 +151,12 @@ private:
     std::optional<Entry> last_;
 };
 
+// The coinbase rows' node-internal alarms: rows 10, 26 and 27.
+inline std::uint64_t coinbase_internal_count(const AlarmSink& s) {
+    return s.count_of(RowId::R10, Missing::NodeInternal) + s.count_of(RowId::R26, Missing::NodeInternal)
+           + s.count_of(RowId::R27, Missing::NodeInternal);
+}
+
 struct AdmitResult {
     AdmitVerdict verdict = AdmitVerdict::Defer;
     RowId row = RowId::None;
@@ -483,14 +489,17 @@ public:
     ClosureWalk(const AdmitEnv& env, const OwnChain& own) : env_(env), own_(own), closure_(true) {}
 
     // The walk of a carried receipt's tip t.
-    // claim_based, walked and refuted_sets accumulate over the frame's tips.
-    WalkResult walk_tip(const Hash32& t) {
+    // claim_based, walked and refuted_sets accumulate over the frame's tips. with_sets false: walked, refuted_sets
+    // and tokens are left empty (the walk and its verdict are the same).
+    WalkResult walk_tip(const Hash32& t, bool with_sets = true) {
         WalkResult out;
         const Res r = resolve_id(t);
         out.claim_based = claim_;
-        out.walked.assign(walked_.begin(), walked_.end());
-        out.refuted_sets = refuted_;
-        out.tokens = tokens_;
+        if (with_sets) {
+            out.walked.assign(walked_.begin(), walked_.end());
+            out.refuted_sets = refuted_;
+            out.tokens = tokens_;
+        }
         switch (r.kind) {
             case Kind::Pass:
                 out.f = r.st->f;
@@ -1139,7 +1148,10 @@ inline std::optional<AdmitResult> epoch_row(const AdmitEnv& env, const Body& b, 
 
 // S1.3 #7 / S2.3 #9: header fields, the vote rule, the size rules and the cap.
 inline std::optional<AdmitResult> header_row(const Body& b, RowId row, std::size_t idx) {
-    if (header_fields_verdict(header_fields(*b.r, b.bytes, b.in))) return verdict(AdmitVerdict::Strike, row, idx);
+    const HeaderFault f = header_fields(*b.r, b.bytes, b.in);
+    // the floor reading (operator ruling): a size rule the floor leaves undecided waits for P_r's weights
+    if (f == HeaderFault::SizeUndecided) return defer(Missing::MissingWeights, row, idx, b.r->blob.prev_id);
+    if (header_fields_verdict(f)) return verdict(AdmitVerdict::Strike, row, idx);
     return std::nullopt;
 }
 
@@ -1163,6 +1175,12 @@ inline AdmitResult window_defer(const AdmitEnv& env, const TipWindow& tw, const 
         case WindowDefer::Inconsistent: return defer(Missing::MissingBlock, row, idx, tw.missing_id);
         case WindowDefer::MissingWeights: return defer(Missing::MissingWeights, row, idx, tw.missing_id);
         case WindowDefer::MissingBucket: {
+            if (tw.pending && !env.store.adopt_bound()) {
+                // a pending bin of a store without an adopt bound: no served bucket fills it (no fetch, no re-run)
+                AdmitResult r = defer(Missing::MissingEntries, row, idx);
+                r.fetch_bin = tw.missing_bin;
+                return r;
+            }
             // FC_GETBUCKETS at a bound carrier on the best chain above the bin's seal
             AdmitResult r = defer(Missing::MissingBucket, row, idx, env.store.best_tip());
             r.fetch_bin = tw.missing_bin;
@@ -1472,14 +1490,8 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
     for (std::size_t k = 0; k < bodies.size(); ++k) {
         const Body& b = bodies[k];
         const std::uint64_t p_own = b.tip->pos + 1;  // p(r) = pos(t) + 1
+        // row 31 on every basis: a dead placement is placed with weight 0 (ruling 62, E-195)
         const bool is_live = live(b.h, q, p_own, [&](std::uint64_t x) { return pv.record(x); });
-        // row 31 on a claim basis (C-8): a dead placement is ClaimAlarm
-        const Basis bl = basis_of(env.claims, RowClass::Live, b.tip->id, p_own);
-        if (!is_live && is_claim_basis(bl)) {
-            AdmitResult r = claim_alarm(env, RowId::R31, bl, b.id, k + 1);
-            r.randomx_called = rx;
-            return r;
-        }
         out.placements.push_back(CarriedPlacement{b.id, b.r->side.t_origin, b.r->side.ballot, is_live});
         out.store_placements.push_back(placement_of(*b.r, b.id, b.h, p_own));
     }
@@ -1689,6 +1701,8 @@ struct ParkedFrame {
     bool rewalk = false;
     std::uint64_t walks = 0;
     bool solicited = false;  // a reply to the node's own request (P-21; not counted in P-15)
+    std::uint64_t src = 0;   // the sender's source key recorded at its enqueue (0: none recorded)
+    std::uint8_t key_fails = 0;  // its job's count of tip events with its seed's keying failed
 };
 
 class DeferredCarriers {
@@ -1708,15 +1722,56 @@ public:
         return it == frames_.end() ? nullptr : &it->second;
     }
     bool holds(const Hash32& digest) const { return frames_.count(digest) != 0; }
+    // A frame of carrier `id` is stored (any cause).
+    bool holds_id(const Hash32& id) const {
+        for (const auto& [d, f] : frames_)
+            if (f.id == id) return true;
+        return false;
+    }
+    // The digests of every stored frame.
+    std::vector<Hash32> digests() const {
+        std::vector<Hash32> out;
+        out.reserve(frames_.size());
+        for (const auto& [d, f] : frames_) out.push_back(d);
+        return out;
+    }
+    // The carrier ids of every stored frame.
+    std::set<Hash32> ids() const {
+        std::set<Hash32> out;
+        for (const auto& [d, f] : frames_) out.insert(f.id);
+        return out;
+    }
+    // Every waiting key's claimed parent with the peers of its stored frames, the oldest frame's first (no repeats).
+    std::vector<std::pair<Hash32, std::vector<std::uint64_t>>> waiting_parents() const {
+        std::vector<std::pair<Hash32, std::vector<std::uint64_t>>> out;
+        for (const auto& [k, ds] : keys_) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> by_seq;  // (seq, peer)
+            for (const Hash32& d : ds)
+                if (const auto it = frames_.find(d); it != frames_.end()) by_seq.emplace_back(it->second.seq, it->second.peer);
+            if (by_seq.empty()) continue;
+            std::sort(by_seq.begin(), by_seq.end());
+            std::vector<std::uint64_t> peers;
+            for (const auto& [q, p] : by_seq)
+                if (std::find(peers.begin(), peers.end(), p) == peers.end()) peers.push_back(p);
+            out.emplace_back(k.second, std::move(peers));
+        }
+        return out;
+    }
 
     // Parks a DEFERred frame (by its digest). ParentUnknown: the waiting entry
     // (id, claimed parent) is registered in the tree. Returns false when the
-    // digest is held already.
+    // digest is held already (the stored copy takes the larger count), or for
+    // ParentUnknown when the carrier or its parent is held (the caller runs
+    // such a frame again).
     bool park(CarrierTree& tree, ParkedFrame f) {
-        if (frames_.count(f.digest) != 0) return false;
+        if (const auto held = frames_.find(f.digest); held != frames_.end()) {
+            held->second.key_fails = std::max(held->second.key_fails, f.key_fails);
+            return false;
+        }
         f.seq = ++seq_;
         if (f.cause == Missing::ParentUnknown) {
-            if (tree.find(f.id) != nullptr) return false;  // placed already
+            if (tree.find(f.id) != nullptr) return false;      // placed already
+            if (tree.find(f.parent) != nullptr) return false;  // its parent is held: no waiting entry (none discarded)
             const PlaceVerdict v = tree.place(CarrierAnnounce{f.id, f.parent, 0, Hash32{}, 0}, {}).verdict;
             if (v != PlaceVerdict::Deferred && v != PlaceVerdict::Duplicate) return false;
             keys_[WaitKey{f.id, f.parent}].insert(f.digest);
@@ -1959,6 +2014,7 @@ enum class HeaderBind : std::uint8_t { Match, Mismatch, Wait };
 struct HeaderBindResult {
     HeaderBind bind = HeaderBind::Wait;
     AdmitVerdict word = AdmitVerdict::Defer;  // Mismatch: the computed word (BAN at #9, STRIKE at #2 / #7 / #8)
+    RowId row = RowId::None;                  // Mismatch: the deciding row
 };
 
 // A header variant's own S1.3 #3-#9 at this node (its claimed parent placed; role Closure).
@@ -1970,7 +2026,7 @@ inline HeaderBindResult bind_header(const AdmitEnv& env, const HeaderVariant& y)
             admit_detail::own_rows(env, y.header.own, encoded_length(y.header.own), y.id, CarrierRole::Closure, own);
     if (!r) return own.not_carrier ? HeaderBindResult{} : HeaderBindResult{HeaderBind::Match, AdmitVerdict::AdmitCarrier};
     if ((r->verdict == AdmitVerdict::Ban || r->verdict == AdmitVerdict::Strike) && r->row != RowId::R5)
-        return HeaderBindResult{HeaderBind::Mismatch, r->verdict};
+        return HeaderBindResult{HeaderBind::Mismatch, r->verdict, r->row};
     return {};
 }
 
@@ -2050,6 +2106,54 @@ inline BindReport bind_walked(const AdmitEnv& env, NodeRefs n, const std::vector
         }
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// The node's P_r resolution (S1.3 #4, S2.3 #5; io.resolve_pr): P_r resolved when the follower holds its block. With
+// its RowWeights the header inputs are P_r's exact values. Held verified on its branch without them (a bodiless
+// alternative; `child_version`: the version of a child of a block held verified, else nullopt), the floor reading
+// (operator ruling): Held with the floor's inputs (header_inputs_floor), the blob being enough. Else Missing.
+// ---------------------------------------------------------------------------
+template <class ChildVersionFn>
+inline PrInfo resolve_pr_on_branch(const FollowerBranchView& view, const IMoneroRows& rows, const Hash32& p_r,
+                                   ChildVersionFn&& child_version) {
+    PrInfo out;
+    const std::optional<BranchBlock> b = view.block(p_r);
+    if (!b) return out;
+    std::optional<std::uint64_t> m;
+    const BranchStatus st = timestamp_median_for_child(view, p_r, m);
+    const std::optional<std::uint64_t> median = st.selected() ? m : std::nullopt;
+    if (const std::optional<RowWeights> w = rows.weights(p_r)) {
+        out.status = PrInfo::Status::Held;
+        out.height = b->height;
+        out.in = HeaderInputs{w->hf_child, median, w->z_child, w->ltem_child};
+        return out;
+    }
+    const std::optional<std::uint8_t> v = child_version(p_r);
+    if (!v) return out;
+    const std::optional<HeaderInputs> in = header_inputs_floor(*v, median);
+    if (!in) return out;
+    out.status = PrInfo::Status::Held;
+    out.height = b->height;
+    out.in = *in;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// P-13 at a Monero context block's anchor (FB_GETCTX; the anchor: its newest ancestor held verified): blob_cap_ctx(hf,
+// Z) of a child of the newest ancestor with RowWeights, the anchor first, climbing the parent links of the blocks the
+// follower holds (a bodiless alternative has none; its branch's fork point on the main chain has them), at most
+// kAltDepth (P-07) links; 0: none within the climb.
+// ---------------------------------------------------------------------------
+inline std::uint64_t ctx_anchor_cap(const IMoneroRows& rows, const Hash32& anchor) {
+    Hash32 cur = anchor;
+    for (std::uint64_t k = 0; k <= kAltDepth; ++k) {
+        if (const std::optional<RowWeights> w = rows.weights(cur)) return blob_cap_ctx(w->hf_child, w->z_child).value_or(0);
+        const std::optional<BranchBlock> b = rows.block(cur);
+        if (!b || b->height == 0) return 0;
+        cur = b->prev_id;
+    }
+    return 0;
 }
 
 }  // namespace c2pool::xmr::pathb

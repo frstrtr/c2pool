@@ -4,6 +4,9 @@
 // P2: Share verification — check_hash_link, check_merkle_link, share init/check
 // Ported from legacy sharechains/data.cpp + sharechains/share.cpp
 
+#include <c2pool/merged/aux_chain_params.hpp>
+#include <c2pool/merged/aux_commitment_rule.hpp>
+#include <core/donation.hpp>
 #include "config_pool.hpp"
 #include "share.hpp"
 #include "share_messages.hpp"
@@ -25,6 +28,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <optional>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -890,22 +900,62 @@ inline std::vector<unsigned char> normalize_script_for_merged(
     return {};
 }
 
+// The merged payout of a share for a chain, by its share version:
+//   36 (V36): its own merged address for the chain (Tier 1), else the first
+//        merged address this node has seen in a V36 share of the same parent
+//        script (Tier 1.5, ShareTracker::try_register_merged_addr), else its
+//        parent script converted as above (P2SH as P2SH) — the rule of p2pool
+//        and of c2pool before the flag day, unchanged.
+//   3601 (FLAG_DAY_SHARE_VERSION): from the share alone — its own merged
+//        address for the chain, else its own parent script converted the same
+//        way (P2PKH / P2WPKH as P2PKH, P2SH as P2SH). A 3601 share neither
+//        feeds nor uses Tier 1.5, so one share's merged address never pays
+//        for another share and every node derives the same payout whatever
+//        order it received the shares in.
+// Each share is resolved by its own version's rule in every window, so the
+// V36 shares in the window at the flag day keep their payouts. These rules
+// decide share validity: peers rebuild the merged coinbase from them
+// (verify_merged_coinbase_commitment), so a change to them splits the share
+// chain. Tier 1.5 is node-local, so a window holding a V36 share with no
+// merged address of its own for the chain is not rebuilt
+// (ShareTracker::merged_key_may_be_node_local). A P2SH parent key is paid
+// as the merged chain's P2SH of the same hash160: right for a legacy P2SH
+// (the pool's 1-of-2 multisig donation script among them); a segwit-wrapped
+// one (P2SH-P2WPKH / P2WSH) becomes spendable by anyone on a chain without
+// segwit once its redeem script is public, so stratum tells such a login to
+// give its merged address (core/merged_chain_addr.hpp).
+
 // MERGED: prefix for weight map keys — matches p2pool's 'MERGED:' + hex string.
 // Keeps Tier 1/1.5 (explicit DOGE script) keys separate from raw LTC script keys
 // in the same weight map, preventing V35+V36 weight collapse for the same miner.
 // 7 bytes: 0x4d 0x45 0x52 0x47 0x45 0x44 0x3a = "MERGED:"
+//
+// A key is "MERGED:" <merged script> <parent script> <len(parent script), 2
+// bytes big-endian>: the parent (LTC) script of the share whose explicit merged
+// address it is rides along, so the merged payouts can say which parent
+// address fed each explicit merged output (the web payouts view). The amounts
+// never see it: resolve_merged_payout_script strips it, and
+// get_merged_payout_weights sums the weights of all keys resolving to one
+// merged script before the split, so the per-script weights (and the merged
+// coinbase) are exactly those of a key without the parent.
 inline constexpr std::array<unsigned char, 7> MERGED_KEY_PREFIX = {
     0x4d, 0x45, 0x52, 0x47, 0x45, 0x44, 0x3a
 };
 
-// Prepend MERGED: prefix to a script for use as a weight map key.
+// The weight map key of an explicit merged address `script`, given (or
+// looked up, Tier 1.5) for a share whose parent script is `parent`.
 inline std::vector<unsigned char> make_merged_key(
-    const std::vector<unsigned char>& script)
+    const std::vector<unsigned char>& script,
+    const std::vector<unsigned char>& parent = {})
 {
+    const size_t plen = parent.size() <= 0xffff ? parent.size() : 0;
     std::vector<unsigned char> key;
-    key.reserve(MERGED_KEY_PREFIX.size() + script.size());
+    key.reserve(MERGED_KEY_PREFIX.size() + script.size() + plen + 2);
     key.insert(key.end(), MERGED_KEY_PREFIX.begin(), MERGED_KEY_PREFIX.end());
     key.insert(key.end(), script.begin(), script.end());
+    key.insert(key.end(), parent.begin(), parent.begin() + static_cast<std::ptrdiff_t>(plen));
+    key.push_back(static_cast<unsigned char>(plen >> 8));
+    key.push_back(static_cast<unsigned char>(plen & 0xff));
     return key;
 }
 
@@ -917,13 +967,34 @@ inline bool is_merged_key(const std::vector<unsigned char>& key)
                       key.begin());
 }
 
-// Strip MERGED: prefix, returning the raw script bytes.
+// The length of the parent script a MERGED: key carries (0 when the trailer
+// does not fit, which make_merged_key never produces).
+inline size_t merged_key_parent_len(const std::vector<unsigned char>& key)
+{
+    const size_t body = key.size() - MERGED_KEY_PREFIX.size();
+    if (body < 2) return 0;
+    const size_t plen = (static_cast<size_t>(key[key.size() - 2]) << 8) | key[key.size() - 1];
+    return plen + 2 <= body ? plen : 0;
+}
+
+// Strip MERGED: prefix and the parent trailer, returning the merged script.
 // Caller must check is_merged_key() first.
 inline std::vector<unsigned char> strip_merged_key(
     const std::vector<unsigned char>& key)
 {
+    const size_t body = key.size() - MERGED_KEY_PREFIX.size();
+    const size_t tail = body >= 2 ? merged_key_parent_len(key) + 2 : 0;
     return std::vector<unsigned char>(
-        key.begin() + MERGED_KEY_PREFIX.size(), key.end());
+        key.begin() + MERGED_KEY_PREFIX.size(), key.end() - static_cast<std::ptrdiff_t>(tail));
+}
+
+// The parent script a MERGED: key carries (empty if none).
+// Caller must check is_merged_key() first.
+inline std::vector<unsigned char> merged_key_parent(
+    const std::vector<unsigned char>& key)
+{
+    const size_t plen = merged_key_parent_len(key);
+    return std::vector<unsigned char>(key.end() - 2 - static_cast<std::ptrdiff_t>(plen), key.end() - 2);
 }
 
 // Resolve a weight map key to a DOGE-compatible scriptPubKey.
@@ -936,6 +1007,59 @@ inline std::vector<unsigned char> resolve_merged_payout_script(
     if (is_merged_key(key))
         return strip_merged_key(key);
     return normalize_script_for_merged(key);
+}
+
+// ============================================================================
+// Share version 3601 flag day (share.hpp FLAG_DAY_SHARE_VERSION)
+//
+// Not voted: the share version is fixed by the share's own timestamp against
+// PoolConfig::v3601_activation_time(). Neither the share hash nor the
+// generation transaction commits to the type number (36 and 3601 build the
+// same coinbase), so this rule is what makes exactly one of the two valid for
+// any share.
+// ============================================================================
+
+// The version of a share with timestamp `ts`: 3601 at or after the flag day;
+// before it, the version the AutoRatchet chose (35 / 36). The ratchet is not
+// consulted after the flag day.
+inline int64_t flag_day_share_version(int64_t ratchet_version, uint32_t ts)
+{
+    return ts >= PoolConfig::v3601_activation_time() ? FLAG_DAY_SHARE_VERSION : ratchet_version;
+}
+
+// The version of the share a job builds: its timestamp is the job's ntime
+// clipped to the parent's + 1 (as ref_hash_fn and create_local_share clip it),
+// so a job on a 3601 parent always builds a 3601 share.
+inline int64_t job_share_version(int64_t ratchet_version, uint32_t ntime, std::optional<uint32_t> parent_ts)
+{
+    uint32_t ts = ntime;
+    if (parent_ts && ts <= *parent_ts)
+        ts = *parent_ts + 1;
+    return flag_day_share_version(ratchet_version, ts);
+}
+
+// "" when a share of `version` with timestamp `ts`, whose parent (when known)
+// is of `parent_version`, obeys the flag day; else why not:
+//   - a 3601 share's timestamp is at or after the flag day;
+//   - any other share's is before it;
+//   - a 3601 share's child is a 3601 share (received timestamps are not
+//     checked to increase, so this is not implied by the two above).
+// The boundary into 3601 does not go through the 60% switch gate (check(),
+// step 2); its parent may be of any earlier version, so a chain cannot stall
+// at the flag day.
+inline std::string flag_day_problem(int64_t version, uint32_t ts, std::optional<int64_t> parent_version)
+{
+    const uint32_t t = PoolConfig::v3601_activation_time();
+    if (version == FLAG_DAY_SHARE_VERSION && ts < t)
+        return "share version 3601 before the flag day (timestamp " + std::to_string(ts) + " < "
+               + std::to_string(t) + ")";
+    if (version != FLAG_DAY_SHARE_VERSION && ts >= t)
+        return "share version " + std::to_string(version) + " at or after the share version 3601 flag day "
+               + "(timestamp " + std::to_string(ts) + " >= " + std::to_string(t) + "): peer too old, upgrade to "
+               + "c2pool v0.2.12";
+    if (parent_version && *parent_version == FLAG_DAY_SHARE_VERSION && version != FLAG_DAY_SHARE_VERSION)
+        return "share version " + std::to_string(version) + " after a share version 3601 parent";
+    return {};
 }
 
 // ============================================================================
@@ -1618,7 +1742,7 @@ uint256 generate_share_transaction(const ShareT& share, TrackerT& tracker, const
 // Ensures the merged coinbase committed in the share actually matches the
 // canonical PPLNS construction. Without this, a node could commit valid
 // m_merged_payout_hash (weights match) but build a DOGE coinbase that pays
-// differently — the merkle proof would be for the real (malicious) coinbase.
+// differently — the merkle proof would be for the coinbase actually built.
 //
 // Verification chain:
 //   1. Re-derive canonical DOGE coinbase from PPLNS weights
@@ -1629,6 +1753,436 @@ uint256 generate_share_transaction(const ShareT& share, TrackerT& tracker, const
 //
 // Returns empty string on success, error message on failure.
 // ============================================================================
+// The AuxPoW commitment of a share that carries merged blocks: the mm_data
+// (fabe6d6d | root | size | nonce) in its coinbase scriptSig is the tree over
+// exactly the blocks in its merged_coinbase_info (c2pool::merged::
+// check_merged_aux_commitment, p2pool data.py merged_aux_commitment_problem);
+// with one chain at size 1 the root is that block's hash. "" when it is.
+// Needs no share chain. Enforced for 3601 shares; for V36 shares the tree
+// rule is counted and logged only (verify_merged_coinbase_commitment).
+template <typename ShareT>
+std::string merged_aux_commitment_problem(const ShareT& share)
+{
+    if constexpr (!requires { share.m_merged_coinbase_info; })
+        return {};
+    if (share.m_merged_coinbase_info.empty())
+        return {};
+    const auto& coinbase = share.m_coinbase.m_data;
+    static const uint8_t MM_MAGIC[] = {0xfa, 0xbe, 0x6d, 0x6d};
+    auto mm_pos = std::search(coinbase.begin(), coinbase.end(), std::begin(MM_MAGIC), std::end(MM_MAGIC));
+    if (mm_pos == coinbase.end())
+        return "merged_coinbase_info present but no mm_data marker in coinbase scriptSig";
+    const size_t mm_offset = std::distance(coinbase.begin(), mm_pos) + 4;
+    if (coinbase.size() - mm_offset < 40)
+        return "mm_data too short in coinbase scriptSig";
+    uint256 aux_merkle_root;
+    {
+        const uint8_t* p = coinbase.data() + mm_offset;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(aux_merkle_root.begin());
+        for (int i = 31; i >= 0; --i)
+            dst[i] = *p++;
+    }
+    const uint8_t* sp = coinbase.data() + mm_offset + 32;
+    const uint32_t aux_size = sp[0] | (sp[1] << 8) | (sp[2] << 16) | (static_cast<uint32_t>(sp[3]) << 24);
+    std::vector<std::pair<uint32_t, std::vector<unsigned char>>> carried;
+    carried.reserve(share.m_merged_coinbase_info.size());
+    for (const auto& info : share.m_merged_coinbase_info) {
+        if (info.m_block_header.m_data.size() < 80)
+            return "merged block header too short";
+        carried.emplace_back(info.m_chain_id, info.m_block_header.m_data);
+    }
+    auto why = c2pool::merged::check_merged_aux_commitment(carried, aux_merkle_root, aux_size);
+    if (!why.empty())
+        return why;
+    if (aux_size == 1) {
+        const auto& h = share.m_merged_coinbase_info.front().m_block_header.m_data;
+        if (Hash(std::span<const unsigned char>(h.data(), 80)) != aux_merkle_root)
+            return "merged block hash != aux_merkle_root for chain "
+                   + std::to_string(share.m_merged_coinbase_info.front().m_chain_id);
+    }
+    return {};
+}
+
+// ============================================================================
+// Merged-mining coinbase verification
+//
+// The aux (merged) coinbase a share's merged block header commits to is
+// rebuilt from the PPLNS weights at the share's previous share (p2pool
+// data.py verify_merged_coinbase_commitment Steps 3-5, with
+// build_canonical_merged_coinbase): version 1, one null-prevout input with the
+// share's own coinbase scriptSig (Step 3b; the canonical one when the share
+// carries none), the payees ascending by script bytes, an OP_RETURN
+// "P2Pool merged mining", the donation output last, lock time 0. Its txid
+// with the share's coinbase merkle link must give the header's merkle root.
+// The amounts are ShareTracker::merged_payouts_from_weights, the integer
+// split the merged coinbase is minted with. The donation output pays one of
+// two scripts, COMBINED_DONATION_SCRIPT or SINGLE_P2PKH_DONATION_SCRIPT
+// (c2pool::merged::merged_donation_script); every other byte is exact.
+//
+// C2POOL_MERGED_COINBASE_CHECK=log makes these rules log-only: a share that
+// does not pass is counted and logged, with its peer, and accepted.
+// ============================================================================
+enum class MergedCoinbaseCheckMode : int { ENFORCE = 0, LOG_ONLY = 1 };
+
+// The mode a C2POOL_MERGED_COINBASE_CHECK value names: exactly "log" is
+// log-only; any other value, or none, enforces.
+inline MergedCoinbaseCheckMode merged_coinbase_check_mode_of(const char* v)
+{
+    return (v && std::string(v) == "log") ? MergedCoinbaseCheckMode::LOG_ONLY : MergedCoinbaseCheckMode::ENFORCE;
+}
+
+inline std::atomic<int>& merged_coinbase_check_mode_ref()
+{
+    static std::atomic<int> mode{
+        static_cast<int>(merged_coinbase_check_mode_of(std::getenv("C2POOL_MERGED_COINBASE_CHECK")))};
+    return mode;
+}
+inline MergedCoinbaseCheckMode merged_coinbase_check_mode()
+{
+    return static_cast<MergedCoinbaseCheckMode>(merged_coinbase_check_mode_ref().load());
+}
+inline void set_merged_coinbase_check_mode(MergedCoinbaseCheckMode m)
+{
+    merged_coinbase_check_mode_ref().store(static_cast<int>(m));
+}
+
+struct MergedCoinbaseCheckStats
+{
+    // Each share's merged blocks are counted once (merged_coinbase_first_tally).
+    std::atomic<uint64_t> verified{0};       // merged blocks whose coinbase was rebuilt and matched
+    std::atomic<uint64_t> unverifiable{0};   // merged blocks of a chain not rebuilt (merged_coinbase_unverifiable)
+    std::atomic<uint64_t> unverifiable_tier15{0};   // merged blocks whose window may key a share node-locally
+    std::atomic<uint64_t> rebuild_errors{0};  // merged blocks whose weights or rebuild threw
+    std::atomic<uint64_t> would_refuse{0};   // log-only: shares that did not pass
+    std::atomic<uint64_t> refused{0};        // enforce: shares refused
+    std::mutex mu;                           // guards the maps below
+    std::map<std::string, uint64_t> would_refuse_by_peer;   // log-only, by peer IP (bounded)
+    std::map<std::string, uint64_t> would_refuse_by_tag;    // log-only, by coinbase tag (bounded)
+};
+
+// The by-peer and by-tag maps hold at most this many keys; past it, a new key
+// is counted under "|other|" (no tag or address has that form).
+inline constexpr std::size_t MERGED_COINBASE_STATS_MAX_KEYS = 256;
+inline uint64_t merged_coinbase_count_bounded(std::map<std::string, uint64_t>& m, const std::string& key)
+{
+    auto it = m.find(key);
+    if (it == m.end())
+        it = m.try_emplace(m.size() < MERGED_COINBASE_STATS_MAX_KEYS ? key : std::string("|other|"), 0).first;
+    return ++it->second;
+}
+
+// True the first time a share's merged blocks are counted in this process. A
+// share checked again (attempt_verify runs the check until the share
+// verifies) is not counted again, so the counters count shares. At most
+// MERGED_COINBASE_TALLY_MAX hashes are held; past it the set starts over.
+inline constexpr std::size_t MERGED_COINBASE_TALLY_MAX = 32768;
+inline bool merged_coinbase_first_tally(const uint256& share_hash)
+{
+    static std::mutex mu;
+    static std::set<uint256> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.size() >= MERGED_COINBASE_TALLY_MAX)
+        seen.clear();
+    return seen.insert(share_hash).second;
+}
+inline MergedCoinbaseCheckStats& merged_coinbase_check_stats()
+{
+    static MergedCoinbaseCheckStats s;
+    return s;
+}
+
+// The summary line: logged at the first merged block rebuilt and matched,
+// then at every MERGED_COINBASE_SUMMARY_EVERY-th, the same in both modes. Its
+// counters count shares (merged_coinbase_first_tally).
+inline constexpr uint64_t MERGED_COINBASE_SUMMARY_EVERY = 1000;
+inline bool merged_coinbase_summary_due(uint64_t verified)
+{
+    return verified == 1 || verified % MERGED_COINBASE_SUMMARY_EVERY == 0;
+}
+inline std::string merged_coinbase_summary_line()
+{
+    const auto& st = merged_coinbase_check_stats();
+    const bool log_only = merged_coinbase_check_mode() == MergedCoinbaseCheckMode::LOG_ONLY;
+    return std::string("[MERGED-CB] mode=") + (log_only ? "log-only" : "enforce")
+         + " verified=" + std::to_string(st.verified.load())
+         + " unverifiable=" + std::to_string(st.unverifiable.load())
+         + " unverifiable_tier15=" + std::to_string(st.unverifiable_tier15.load())
+         + " errors=" + std::to_string(st.rebuild_errors.load())
+         + " would_refuse=" + std::to_string(st.would_refuse.load())
+         + " refused=" + std::to_string(st.refused.load());
+}
+
+// The printable runs (4+ characters) of a coinbase scriptSig, joined by '|',
+// at most 40 characters: the tag a share's builder wrote ("-" when none).
+inline std::string merged_coinbase_tag(const std::vector<unsigned char>& script_sig)
+{
+    std::string out, run;
+    auto flush = [&] {
+        if (run.size() >= 4) {
+            if (!out.empty()) out += '|';
+            out += run;
+        }
+        run.clear();
+    };
+    for (unsigned char c : script_sig) {
+        if (c >= 0x20 && c < 0x7f) run += static_cast<char>(c);
+        else flush();
+    }
+    flush();
+    if (out.size() > 40) out.resize(40);
+    return out.empty() ? "-" : out;
+}
+
+// The verdict on a share under the mode: "" when it passes or the mode is
+// log-only (then counted by peer IP and coinbase tag and logged, once per
+// share), else why it is refused.
+template <typename ShareT>
+std::string merged_coinbase_verdict(std::string why, const ShareT& share)
+{
+    if (why.empty())
+        return {};
+    auto& st = merged_coinbase_check_stats();
+    static std::mutex mu;
+    static std::set<uint256> logged;
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (logged.size() > 4096)
+            logged.clear();
+        first = logged.insert(share.m_hash).second;
+    }
+    const std::string ip = share.peer_addr.address();
+    const std::string tag = merged_coinbase_tag(share.m_coinbase.m_data);
+    if (merged_coinbase_check_mode() == MergedCoinbaseCheckMode::LOG_ONLY) {
+        if (first) {
+            ++st.would_refuse;
+            uint64_t by_peer = 0, by_tag = 0;
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                by_peer = merged_coinbase_count_bounded(st.would_refuse_by_peer, ip);
+                by_tag = merged_coinbase_count_bounded(st.would_refuse_by_tag, tag);
+            }
+            LOG_WARNING << "[MERGED-CB] log-only: would refuse share " << share.m_hash.GetHex()
+                        << " from " << ip << " tag \"" << tag << "\": " << why
+                        << " (would_refuse=" << st.would_refuse.load() << " peer=" << by_peer
+                        << " tag=" << by_tag << " verified=" << st.verified.load() << ")";
+        }
+        return {};
+    }
+    if (first) {
+        ++st.refused;
+        LOG_WARNING << "[MERGED-CB] refused share " << share.m_hash.GetHex() << " from " << ip
+                    << " tag \"" << tag << "\": " << why << " (refused=" << st.refused.load() << ")";
+    }
+    return why;
+}
+
+// p2pool script.create_push_script([n]) for a block height.
+inline std::vector<unsigned char> merged_height_push(uint32_t height)
+{
+    if (height >= 1 && height <= 16)
+        return {static_cast<unsigned char>(0x50 + height)};
+    std::vector<unsigned char> v;
+    for (uint32_t h = height; h > 0; h >>= 8)
+        v.push_back(static_cast<unsigned char>(h & 0xff));
+    if (!v.empty() && (v.back() & 0x80))
+        v.push_back(0);
+    std::vector<unsigned char> out{static_cast<unsigned char>(v.size())};
+    out.insert(out.end(), v.begin(), v.end());
+    return out;
+}
+
+// The canonical scriptSig (data.py :371): the height push + "/P2Pool v36/".
+inline std::vector<unsigned char> canonical_merged_script_sig(uint32_t block_height)
+{
+    auto sig = merged_height_push(block_height);
+    static const std::string extra = "/P2Pool v36/";
+    sig.insert(sig.end(), extra.begin(), extra.end());
+    return sig;
+}
+
+// The serialized (non-witness) canonical merged coinbase: data.py :357-378.
+inline std::vector<unsigned char> canonical_merged_coinbase_tx(
+    const std::vector<unsigned char>& script_sig,
+    const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payees,
+    uint64_t donation_amount,
+    const std::vector<unsigned char>& donation_script)
+{
+    std::vector<unsigned char> tx;
+    auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) tx.push_back(static_cast<unsigned char>(v >> (8 * i))); };
+    auto u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) tx.push_back(static_cast<unsigned char>(v >> (8 * i))); };
+    auto varint = [&](uint64_t n) {
+        if (n < 0xfd) { tx.push_back(static_cast<unsigned char>(n)); }
+        else if (n <= 0xffff) { tx.push_back(0xfd); tx.push_back(n & 0xff); tx.push_back((n >> 8) & 0xff); }
+        else { tx.push_back(0xfe); u32(static_cast<uint32_t>(n)); }
+    };
+    auto bytes = [&](const std::vector<unsigned char>& b) { varint(b.size()); tx.insert(tx.end(), b.begin(), b.end()); };
+
+    u32(1);                                  // version
+    varint(1);                               // one input
+    tx.insert(tx.end(), 32, 0x00);           // null prevout
+    u32(0xffffffff);
+    bytes(script_sig);
+    u32(0xffffffff);                         // sequence
+    varint(payees.size() + 2);
+    for (const auto& [script, amount] : payees) {
+        u64(amount);
+        bytes(script);
+    }
+    static const std::string text = "P2Pool merged mining";
+    std::vector<unsigned char> op_return{0x6a, static_cast<unsigned char>(text.size())};
+    op_return.insert(op_return.end(), text.begin(), text.end());
+    u64(0);
+    bytes(op_return);
+    u64(donation_amount);
+    bytes(donation_script);
+    u32(0);                                  // lock time
+    return tx;
+}
+
+// The two donation scripts a merged coinbase may pay.
+inline const std::vector<unsigned char>& merged_combined_donation_script()
+{
+    static const std::vector<unsigned char> s(core::donation::COMBINED_DONATION_SCRIPT.begin(),
+                                              core::donation::COMBINED_DONATION_SCRIPT.end());
+    return s;
+}
+inline const std::vector<unsigned char>& merged_single_donation_script()
+{
+    static const std::vector<unsigned char> s(core::donation::SINGLE_P2PKH_DONATION_SCRIPT.begin(),
+                                              core::donation::SINGLE_P2PKH_DONATION_SCRIPT.end());
+    return s;
+}
+
+struct CanonicalMergedPayees
+{
+    std::vector<std::pair<std::vector<unsigned char>, uint64_t>> payees;   // ascending by script
+    uint64_t donation{0};
+};
+
+// The merged split for one donation script: TrackerT::merged_payouts_from_weights
+// (the minted amounts), the donation script's entry as the donation, and any
+// entry paying a script in `fold` added to it; the rest ascending by script.
+template <typename TrackerT, typename WeightsT>
+CanonicalMergedPayees canonical_merged_payees(const WeightsT& w, uint64_t coinbase_value,
+                                              const std::vector<unsigned char>& donation_script,
+                                              const std::vector<std::vector<unsigned char>>& fold)
+{
+    CanonicalMergedPayees out;
+    for (const auto& [script, amount] : TrackerT::merged_payouts_from_weights(w, coinbase_value, donation_script)) {
+        if (script == donation_script || std::find(fold.begin(), fold.end(), script) != fold.end())
+            out.donation += amount;
+        else if (amount >= 1)
+            out.payees.emplace_back(script, amount);
+    }
+    std::sort(out.payees.begin(), out.payees.end());
+    return out;
+}
+
+// "" when the merged coinbase committed by `info` is the canonical one for
+// the weights `w`, with either donation script; else why not.
+template <typename TrackerT, typename WeightsT, typename EntryT>
+std::string merged_coinbase_problem(const WeightsT& w, const EntryT& info)
+{
+    const auto& hdr = info.m_block_header.m_data;
+    if (hdr.size() < 80)
+        return "merged block header too short";
+    uint256 header_root;
+    std::memcpy(header_root.begin(), hdr.data() + 36, 32);
+    const std::vector<unsigned char> sig = info.m_coinbase_script.m_data.empty()
+        ? canonical_merged_script_sig(info.m_block_height)
+        : info.m_coinbase_script.m_data;
+    const auto& combined = merged_combined_donation_script();
+    const auto& single = merged_single_donation_script();
+    struct Form { const std::vector<unsigned char>* donation; std::vector<std::vector<unsigned char>> fold; };
+    const Form forms[] = {{&combined, {}}, {&single, {combined}}};
+    for (const auto& f : forms) {
+        const auto split = canonical_merged_payees<TrackerT>(w, info.m_coinbase_value, *f.donation, f.fold);
+        const auto tx = canonical_merged_coinbase_tx(sig, split.payees, split.donation, *f.donation);
+        const uint256 txid = Hash(std::span<const unsigned char>(tx.data(), tx.size()));
+        try {
+            if (check_merkle_link(txid, info.m_coinbase_merkle_link) == header_root)
+                return {};
+        } catch (const std::exception& e) {
+            return std::string("merged coinbase merkle link: ") + e.what();
+        }
+    }
+    return "merged coinbase for chain " + std::to_string(info.m_chain_id)
+         + " is not the PPLNS coinbase (header merkle root " + header_root.GetHex() + ")";
+}
+
+// The AuxPoW chain id a merged block header carries (nVersion >> 16).
+inline uint32_t merged_header_chain_id(const std::vector<unsigned char>& hdr)
+{
+    if (hdr.size() < 4)
+        return 0;
+    const uint32_t version = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | (static_cast<uint32_t>(hdr[3]) << 24);
+    return version >> 16;
+}
+
+// True when the chain's coinbase carries a witness commitment (a segwit aux
+// chain): its coinbase cannot be rebuilt from the share alone.
+inline bool merged_chain_has_witness_commitment(uint32_t chain_id)
+{
+    if (chain_id == 8225)   // Junkcoin testnet / regtest
+        chain_id = 8224;
+    for (const auto& p : c2pool::merged::aux_chain_params_table())
+        if (p.chain_id == chain_id)
+            return p.max_weight != 0;
+    return false;
+}
+
+// True when the chain is in the aux chain table (aux_chain_params_table).
+inline bool merged_chain_is_known(uint32_t chain_id)
+{
+    if (chain_id == 8225)   // Junkcoin testnet / regtest
+        chain_id = 8224;
+    for (const auto& p : c2pool::merged::aux_chain_params_table())
+        if (p.chain_id == chain_id)
+            return true;
+    return false;
+}
+
+inline constexpr uint32_t DOGE_AUX_CHAIN_ID = 0x62;
+
+// True when a merged block of the chain is counted as unverifiable instead of
+// rebuilt: a chain whose coinbase carries a witness commitment (the rebuild
+// writes none), or a chain not in the aux chain table (merged_chain_is_known),
+// whatever this node's merged chain configuration. DOGE is always rebuilt.
+inline bool merged_coinbase_unverifiable(uint32_t chain_id, bool witness_commitment, bool known)
+{
+    if (chain_id == DOGE_AUX_CHAIN_ID)
+        return false;
+    return witness_commitment || !known;
+}
+
+// The merged_payout_hash claim against the one expected at the previous
+// share: "" when it holds (or none is expected), "missing" for a null claim
+// where one is expected, "mismatch" otherwise.
+inline std::string merged_payout_hash_problem(const uint256& claimed, const uint256& expected)
+{
+    if (expected.IsNull())
+        return {};
+    if (claimed.IsNull())
+        return "missing";
+    return claimed == expected ? std::string() : std::string("mismatch");
+}
+
+// A merged chain takes, from a parent coinbase scriptSig WITHOUT the
+// merged mining marker, a commitment that starts in its first 20 bytes:
+// the 32-byte root, the tree size (a power of two up to 2^30) and a nonce
+// (CAuxPow::check in Namecoin and Dogecoin). True when `sig` has that shape.
+inline bool coinbase_may_hold_unmarked_merged_commitment(const std::vector<unsigned char>& sig)
+{
+    for (std::size_t p = 0; p <= 20 && p + 40 <= sig.size(); ++p) {
+        const uint32_t n = sig[p + 32] | (sig[p + 33] << 8) | (sig[p + 34] << 16)
+                         | (static_cast<uint32_t>(sig[p + 35]) << 24);
+        if (n != 0 && (n & (n - 1)) == 0 && n <= (1u << 30))
+            return true;
+    }
+    return false;
+}
+
 template <typename ShareT, typename TrackerT>
 std::string verify_merged_coinbase_commitment(
     const ShareT& share, TrackerT& tracker, const core::CoinParams& params)
@@ -1638,9 +2192,27 @@ std::string verify_merged_coinbase_commitment(
     if constexpr (!requires { share.m_merged_coinbase_info; })
         return {};
 
-    // No merged coinbase info → nothing to verify
-    if (share.m_merged_coinbase_info.empty())
+    // No merged coinbase info: a V36 share is not checked further (p2pool
+    // data.py :428-430); a 3601 share's coinbase must then commit to no merged
+    // block, with the marker or without it.
+    if (share.m_merged_coinbase_info.empty()) {
+        if constexpr (ShareT::version < FLAG_DAY_SHARE_VERSION)
+            return {};
+        static const uint8_t MM[] = {0xfa, 0xbe, 0x6d, 0x6d};
+        const auto& cb = share.m_coinbase.m_data;
+        if (std::search(cb.begin(), cb.end(), std::begin(MM), std::end(MM)) != cb.end())
+            return merged_coinbase_verdict("coinbase commits to merged blocks but the share carries none", share);
+        if (coinbase_may_hold_unmarked_merged_commitment(cb))
+            return merged_coinbase_verdict("coinbase has the shape of an unmarked merged commitment", share);
         return {};
+    }
+
+    // 3601 shares: the AuxPoW commitment is enforced, at any chain depth.
+    if constexpr (ShareT::version >= FLAG_DAY_SHARE_VERSION) {
+        const auto why = merged_aux_commitment_problem(share);
+        if (!why.empty())
+            return "merged aux commitment: " + why;
+    }
 
     // Need enough chain history for reliable PPLNS verification
     if (share.m_prev_hash.IsNull() || !tracker.chain.contains(share.m_prev_hash))
@@ -1682,82 +2254,93 @@ std::string verify_merged_coinbase_commitment(
         aux_size = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
     }
 
-    // Get finder script for canonical coinbase construction
-    auto finder_script = get_share_script(&share);
-    auto finder_merged = normalize_script_for_merged(finder_script);
+    // Several chains (or a size other than 1): the commitment should be the
+    // tree over exactly the carried blocks (c2pool::merged::
+    // check_merged_aux_commitment, the same verdict as p2pool data.py
+    // merged_aux_commitment_problem). V36 shares: LOG-ONLY, counted and
+    // logged, never a rejection (3601 shares: enforced above).
+    if constexpr (ShareT::version < FLAG_DAY_SHARE_VERSION) {
+        std::vector<std::pair<uint32_t, std::vector<unsigned char>>> carried;
+        carried.reserve(share.m_merged_coinbase_info.size());
+        for (const auto& info : share.m_merged_coinbase_info)
+            carried.emplace_back(info.m_chain_id, info.m_block_header.m_data);
+        const auto why = c2pool::merged::check_merged_aux_commitment(carried, aux_merkle_root, aux_size);
+        if (c2pool::merged::note_merged_rule_verdict(why))
+            LOG_WARNING << "[V36] merged commitment rule would reject a share (log-only this release; "
+                        << c2pool::merged::merged_rule_stats().would_reject.load() << " so far): " << why;
+    }
 
+    // Each share's merged blocks are counted once (merged_coinbase_first_tally).
+    const bool tally = merged_coinbase_first_tally(share.m_hash);
+    auto& st = merged_coinbase_check_stats();
+
+    // A window without V36 weight carries no merged payouts: no merged block
+    // is checked (p2pool data.py :485-486). Whether the window has V36 weight
+    // does not depend on the chain. A throw is judged as in the loop below.
+    try {
+        if (tracker.get_v36_merged_weights(share.m_prev_hash, chain_len, max_weight).total_weight.IsNull())
+            return {};
+    } catch (const std::exception& e) {
+        if (tally) ++st.rebuild_errors;
+        return merged_coinbase_verdict(std::string("merged coinbase rebuild: ") + e.what(), share);
+    }
+
+    using TrackerType = std::remove_reference_t<TrackerT>;
     for (const auto& info : share.m_merged_coinbase_info) {
-        uint32_t chain_id = info.m_chain_id;
+        const uint32_t chain_id = info.m_chain_id;
 
-        // Step 1: Get PPLNS weights for this merged chain
-        auto mw = tracker.get_merged_cumulative_weights(
-            share.m_prev_hash, chain_len, max_weight, chain_id);
-
-        if (mw.weights.empty() || mw.total_weight.IsNull())
-            continue;  // No V36 shares → can't verify
-
-        // Build payout list (same logic as payout_provider)
-        auto donation_script = params.donation_script_func(36);
-        uint64_t coinbase_value = info.m_coinbase_value;
-
-        // Convert weights to integer payouts
-        std::map<std::vector<unsigned char>, uint64_t> output_amounts;
-        uint64_t total_distributed = 0;
-        double total_d = mw.total_weight.IsNull() ? 0.0
-            : static_cast<double>(mw.total_weight.GetLow64());
-        for (auto& [key, weight] : mw.weights) {
-            auto script = resolve_merged_payout_script(key);
-            if (script.empty()) continue;
-            double frac = weight.IsNull() ? 0.0
-                : static_cast<double>(weight.GetLow64()) / total_d;
-            uint64_t amount = static_cast<uint64_t>(coinbase_value * frac);
-            if (amount > 0) {
-                output_amounts[script] += amount;
-                total_distributed += amount;
-            }
-        }
-        uint64_t donation_amount = coinbase_value - total_distributed;
-        // Donation >= 1 satoshi
-        if (donation_amount < 1 && !output_amounts.empty()) {
-            // Deterministic tiebreak: (amount, script) — largest script wins when equal
-            auto it = std::max_element(output_amounts.begin(), output_amounts.end(),
-                [](auto& a, auto& b) {
-                    if (a.second != b.second) return a.second < b.second;
-                    return a.first < b.first;
-                });
-            it->second -= 1;
-            donation_amount += 1;
-        }
-
-        // Coinbase reconstruction removed: the merged_payout_hash check
-        // (Step 1 above) already verifies PPLNS weight correctness via the
-        // skip list. Reconstructing the full coinbase TX to verify merkle_root
-        // is redundant and fails on cross-implementation shares because:
-        // - scriptSig differs ("/c2pool/" vs "/P2Pool/")
-        // - OP_RETURN text differs
-        // - THE state_root presence differs
-        // - Float vs integer rounding in amount calculation
-        // All of these change txid → merkle_root without affecting PPLNS fairness.
-
-        // Step 2: Verify header structure and extract block hash
+        // The header and the AuxPoW commitment.
         if (info.m_block_header.m_data.size() < 80)
             return "merged block header too short";
-
-        // Step 3: hash256(header) == doge_block_hash
-        auto hdr_span = std::span<const unsigned char>(
-            info.m_block_header.m_data.data(), 80);
+        auto hdr_span = std::span<const unsigned char>(info.m_block_header.m_data.data(), 80);
         uint256 doge_block_hash = Hash(hdr_span);
-
-        // Step 6: Verify doge_block_hash against aux_merkle_root
-        if (aux_size == 1) {
-            // Single merged chain: aux_merkle_root == block_hash
-            if (doge_block_hash != aux_merkle_root) {
-                return "merged block hash " + doge_block_hash.GetHex()
-                     + " != aux_merkle_root " + aux_merkle_root.GetHex()
-                     + " for chain " + std::to_string(chain_id);
-            }
+        if (aux_size == 1 && doge_block_hash != aux_merkle_root) {
+            return "merged block hash " + doge_block_hash.GetHex()
+                 + " != aux_merkle_root " + aux_merkle_root.GetHex()
+                 + " for chain " + std::to_string(chain_id);
         }
-        // Multi-chain: would need aux tree reconstruction (future)
+        // Several chains: checked above (the tree over the carried blocks).
+
+        // The block is the chain it names (its header's AuxPoW chain id).
+        const uint32_t hdr_chain = merged_header_chain_id(info.m_block_header.m_data);
+        if (hdr_chain != chain_id) {
+            auto why = merged_coinbase_verdict(
+                "merged block header chain id " + std::to_string(hdr_chain) + " != " + std::to_string(chain_id), share);
+            if (!why.empty())
+                return why;
+            continue;
+        }
+        if (merged_coinbase_unverifiable(chain_id, merged_chain_has_witness_commitment(chain_id),
+                                         merged_chain_is_known(chain_id))) {
+            if (tally) ++st.unverifiable;
+            continue;
+        }
+
+        // The coinbase: rebuilt from the PPLNS weights at the previous share,
+        // unless a share in the window may be keyed by this node's Tier 1.5
+        // table (then no node-independent coinbase exists). A throw from the
+        // weights or the rebuild is counted and judged like a mismatch, so
+        // log-only mode accepts it.
+        std::string problem;
+        try {
+            if (tracker.count_merged_node_local_keys(share.m_prev_hash, chain_id) != 0) {
+                if (tally) ++st.unverifiable_tier15;
+                continue;
+            }
+            const auto w = tracker.get_merged_payout_weights(share.m_prev_hash, chain_id, /*log_breakdown=*/false);
+            if (w.total_weight.IsNull())
+                continue;   // no weights: nothing to rebuild (data.py :485-486)
+            problem = merged_coinbase_problem<TrackerType>(w, info);
+        } catch (const std::exception& e) {
+            if (tally) ++st.rebuild_errors;
+            problem = std::string("merged coinbase rebuild: ") + e.what();
+        }
+        auto why = merged_coinbase_verdict(problem, share);
+        if (!why.empty())
+            return why;
+        // Only a coinbase that matched is verified (log-only accepts the rest).
+        if (problem.empty() && tally && merged_coinbase_summary_due(++st.verified))
+            LOG_INFO << merged_coinbase_summary_line();
     }
 
     return {};
@@ -1790,6 +2373,19 @@ bool share_check(const ShareT& share,
     if (share.m_timestamp > now + 600)
         throw std::invalid_argument("share timestamp is too far in the future");
 
+    // 1b. Share version 3601 flag day: the version follows from the
+    // timestamp, and nothing follows a 3601 share but a 3601 share.
+    {
+        std::optional<int64_t> parent_version;
+        if (!share.m_prev_hash.IsNull() && tracker.chain.contains(share.m_prev_hash))
+            tracker.chain.get_share(share.m_prev_hash).invoke([&](auto* obj) {
+                parent_version = std::remove_pointer_t<decltype(obj)>::version;
+            });
+        const auto why = flag_day_problem(ShareT::version, share.m_timestamp, parent_version);
+        if (!why.empty())
+            throw std::invalid_argument(why);
+    }
+
     // 2. Version switch enforcement — canonical 60% weighted switch rule.
     // p2pool data.py check() (lines 1396-1414): a version BOUNDARY
     // (share.version != parent.version) is only valid when, in the sampling
@@ -1818,6 +2414,11 @@ bool share_check(const ShareT& share,
                 if (share_ver == parent_version)
                 {
                     // same version — always valid (correct when created)
+                }
+                else if (share_ver == FLAG_DAY_SHARE_VERSION || parent_version == FLAG_DAY_SHARE_VERSION)
+                {
+                    // The 3601 flag day: decided by the timestamps (step 1b),
+                    // not by the switch gate.
                 }
                 else if (share_ver == parent_version + 1)
                 {
@@ -1987,16 +2588,13 @@ bool share_check(const ShareT& share,
     }
 
     // 4. V36+ merged_payout_hash verification
-    // Verify that the share's committed merged PPLNS hash matches what we
-    // independently compute from the share chain. Without this, a malicious
-    // node could steal all merged chain (DOGE) rewards while appearing honest
-    // on the parent chain (LTC payouts are consensus-enforced via gentx above).
+    // The share's merged_payout_hash must be the hash of the merged PPLNS
+    // weights at its previous share, as this node computes them.
     if constexpr (ShareT::version >= 36)
     {
         if constexpr (requires { share.m_merged_payout_hash; })
         {
-            if (!share.m_merged_payout_hash.IsNull() &&
-                !share.m_prev_hash.IsNull() &&
+            if (!share.m_prev_hash.IsNull() &&
                 tracker.chain.contains(share.m_prev_hash))
             {
                 // Use BLOCK target (from header bits), not share target.
@@ -2005,13 +2603,22 @@ bool share_check(const ShareT& share,
                 auto expected_hash = tracker.compute_merged_payout_hash(
                     share.m_prev_hash, block_target);
 
-                if (!expected_hash.IsNull() && share.m_merged_payout_hash != expected_hash)
+                // A share that claims no merged_payout_hash where one is
+                // expected: refused under the merged coinbase rules' mode.
+                const auto mph = merged_payout_hash_problem(share.m_merged_payout_hash, expected_hash);
+                if (mph == "missing")
+                {
+                    auto why = merged_coinbase_verdict("merged_payout_hash missing", share);
+                    if (!why.empty())
+                        throw std::invalid_argument("merged_payout_hash missing");
+                }
+                else if (mph == "mismatch")
                 {
                     LOG_WARNING << "merged_payout_hash REJECT: claimed "
                         << share.m_merged_payout_hash.GetHex()
                         << " != expected " << expected_hash.GetHex();
                     throw std::invalid_argument(
-                        "merged_payout_hash mismatch — merged chain reward theft attempt");
+                        "merged_payout_hash mismatch");
                 }
             }
         }
@@ -3384,10 +3991,33 @@ uint256 create_local_share(
         }
     }
 
+    // The share version follows from the share's timestamp (the 3601 flag
+    // day); the job decided it from the same frozen timestamp. A mismatch
+    // would be a share every peer rejects: refuse it here.
+    const bool v3601 = share_version >= FLAG_DAY_SHARE_VERSION;
+    {
+        std::optional<int64_t> parent_version;
+        if (!prev_share.IsNull() && tracker.chain.contains(prev_share))
+            tracker.chain.get_share(prev_share).invoke([&](auto* obj) {
+                parent_version = std::remove_pointer_t<decltype(obj)>::version;
+            });
+        const auto why = flag_day_problem(v3601 ? FLAG_DAY_SHARE_VERSION : MergedMiningShare::version,
+                                          share.m_timestamp, parent_version);
+        if (!why.empty()) {
+            LOG_ERROR << "create_local_share: not building share " << share_hash.GetHex() << ": " << why;
+            return uint256();
+        }
+    }
+
     // Add to tracker (heap-allocate; ShareChain takes ownership via raw pointer)
-    auto* heap_share = new MergedMiningShare(share);
+    ShareType heap_share;
+    if (v3601)
+        heap_share = new MergedMiningShareV3601(share);
+    else
+        heap_share = new MergedMiningShare(share);
     tracker.add(heap_share);
     LOG_INFO << "create_local_share: added share " << share_hash.GetHex()
+             << " version=" << (v3601 ? FLAG_DAY_SHARE_VERSION : MergedMiningShare::version)
              << " height=" << share.m_absheight
              << " prev=" << prev_share.GetHex().substr(0, 16) << "...";
 
@@ -3396,7 +4026,11 @@ uint256 create_local_share(
     {
         static int xcheck_count = 0;
         if (true) { // Always cross-check (was: xcheck_count < 5)
-            uint256 verify_hash = generate_share_transaction<MergedMiningShare>(*heap_share, tracker, params, true, (MergedMiningShare::version >= 36));
+            uint256 verify_hash;
+            heap_share.invoke([&](auto* obj) {
+                using S = std::remove_pointer_t<decltype(obj)>;
+                verify_hash = generate_share_transaction<S>(*obj, tracker, params, true, (S::version >= 36));
+            });
             bool xcheck_ok = (verify_hash == gentx_hash_for_header);
             if (xcheck_ok) {
                 LOG_INFO << "[Pool] Cross-check PASSED";

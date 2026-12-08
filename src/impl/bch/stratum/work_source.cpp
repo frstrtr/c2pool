@@ -29,12 +29,16 @@
 #include <impl/bch/stratum/coinbase_outputs.hpp>  // assemble_v36_coinbase_outputs
 #include <impl/bch/stratum/coinbase_slot_guard.hpp> // coinb1_ends_in_commitment_slot
 
+#include <impl/bch/coin/block_assembly.hpp>    // verify_assembled_block (won-block self-check)
+#include <impl/bch/coinbase_commitment.hpp>           // build_bip34_height_push (BCHN CScript() << h)
 #include <impl/bch/coin/header_chain.hpp>
 #include <impl/bch/coin/mempool.hpp>
 #include <impl/bch/coin/merkle.hpp>            // merkle_hash_pair (CTOR SHA256d)
+#include <impl/bch/coin/header_ibd.hpp>        // headers_caught_up (header IBD job hold)
 #include <impl/bch/coin/template_builder.hpp>  // build_template + rpc::WorkData
 #include <impl/bch/config_pool.hpp>            // PoolConfig::max_target (G2 cold-start floor)
 #include <impl/bch/config_coin.hpp>            // bch::address_acceptance (#961 registry-sourced payout check)
+#include <impl/bch/v35_address.hpp>            // v35_script_to_address (v35 share address form)
 
 #include <core/log.hpp>
 #include <btclibs/util/strencodings.h>         // HexStr
@@ -75,17 +79,6 @@ inline void push_varint(std::vector<uint8_t>& v, uint64_t n) {
         v.push_back(0xfe); push_u32_le(v, static_cast<uint32_t>(n));
     } else { v.push_back(0xff); push_u64_le(v, n); }
 }
-// BIP34 minimally-encoded height push for the coinbase scriptSig.
-inline std::vector<uint8_t> bip34_height_push(uint32_t h) {
-    std::vector<uint8_t> enc; uint32_t tmp = h;
-    while (tmp) { enc.push_back(static_cast<uint8_t>(tmp & 0xff)); tmp >>= 8; }
-    if (enc.empty()) enc.push_back(0);
-    if (enc.back() & 0x80) enc.push_back(0);
-    std::vector<uint8_t> out;
-    out.push_back(static_cast<uint8_t>(enc.size()));   // OP_PUSHBYTES_n
-    out.insert(out.end(), enc.begin(), enc.end());
-    return out;
-}
 inline uint32_t parse_be_hex_u32(const std::string& str) {
     uint32_t v = 0; std::sscanf(str.c_str(), "%x", &v); return v;
 }
@@ -112,6 +105,23 @@ BCHWorkSource::BCHWorkSource(bch::coin::HeaderChain&       chain,
     // reasonable client watchdog -- so idle BCH sessions stay stable backups.
     // Transport/liveness only; ZERO wire-byte and consensus change.
     config_.keepalive_notify_sec = 25;
+    // A job is issued only with the atomic header snapshot the per-connection
+    // coinbase carries (build_connection_coinbase): its header comes from the
+    // template its coinbase was built over, and a session without a payout
+    // (before mining.authorize) is issued no job.
+    config_.require_job_snapshot = true;
+    // Session hygiene, the LTC / BTC / DASH / DGB profile: a session that
+    // never authorizes is issued no job and is closed after the handshake
+    // deadline; a half-open socket is found by TCP keepalive, and the idle
+    // reaper (which spares an authorized session while keepalive is on) is
+    // the backstop. Transport/liveness only.
+    config_.tcp_keepalive_enabled      = true;
+    config_.tcp_keepalive_idle_sec     = 60;
+    config_.tcp_keepalive_interval_sec = 10;
+    config_.tcp_keepalive_count        = 3;
+    config_.handshake_timeout_sec      = 30;
+    config_.session_idle_timeout_sec   = 1800;
+    config_.max_write_queue_depth      = 256;
     LOG_INFO << "[BCH-STRATUM] BCHWorkSource constructed (testnet="
              << (is_testnet_ ? "1" : "0") << ")";
 }
@@ -196,11 +206,39 @@ void BCHWorkSource::update_stratum_worker(const std::string& session_id,
     it->second.stale         = stale;
 }
 
+void BCHWorkSource::update_stratum_worker_rtt(const std::string& session_id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(session_id);
+    if (it == workers_.end()) return;  // update for an unregistered session: drop.
+    it->second.rtt_ms = rtt_ms;
+}
+
 // -- IWorkSource: work generation (slice-c) -----------------------------------
+
+bool BCHWorkSource::work_ready() const
+{
+    const bool ready = !hold_during_header_ibd_
+        || bch::coin::headers_caught_up(chain_, static_cast<int64_t>(std::time(nullptr)));
+    if (held_logged_.exchange(!ready) != !ready) {
+        if (ready)
+            LOG_INFO << "[BCH-STRATUM] header chain caught up (height " << chain_.height()
+                     << ") -- serving jobs";
+        else
+            LOG_INFO << "[BCH-STRATUM] header IBD (height " << chain_.height() << " of "
+                     << chain_.peer_tip_height() << ") -- jobs held until the headers catch up";
+    }
+    return ready;
+}
 
 std::shared_ptr<const bch::coin::rpc::WorkData>
 BCHWorkSource::cached_template() const
 {
+    // Header IBD: no job on a tip the network left long ago (sessions get an
+    // empty template, skip the work push and retry).
+    if (!work_ready())
+        return nullptr;
+
     const uint64_t gen = work_generation_.load(std::memory_order_relaxed);
     uint256 tip_hash{};
     if (auto tip = chain_.tip()) tip_hash = tip->block_hash;
@@ -293,6 +331,12 @@ nlohmann::json BCHWorkSource::get_current_work_template() const
 
 std::vector<std::string> BCHWorkSource::get_stratum_merkle_branches() const
 {
+    return get_stratum_merkle_branches(cached_template());
+}
+
+std::vector<std::string> BCHWorkSource::get_stratum_merkle_branches(
+    const std::shared_ptr<const bch::coin::rpc::WorkData>& wd) const
+{
     // Coinbase-left merkle siblings for mining.notify. The miner rebuilds
     // the root via SHA256d(coinbase_txid || branch[0]), then folds in each
     // subsequent branch. BCH uses CTOR (Nov 2018) for the block tx ORDER,
@@ -300,26 +344,19 @@ std::vector<std::string> BCHWorkSource::get_stratum_merkle_branches() const
     // BTC with NO witness commitment -- so the branch algorithm is identical;
     // build_template has already emitted m_hashes in canonical (CTOR) order.
     //
+    // wd->m_hashes is the body txid list [tx1..txN] with NO coinbase slot;
+    // bch::coin::stratum_merkle_siblings prepends the coinbase leaf 0.
+    //
     // Wire encoding: hex of the LE-internal 32 bytes (NOT GetHex() display
     // order) -- the miner hex2bin-s this straight into SHA256d, so the bytes
     // must match the leaves the pool hashed.
-    auto wd = cached_template();
     if (!wd || wd->m_hashes.empty()) return {};
 
-    std::vector<uint256> level = wd->m_hashes;  // [0] = coinbase placeholder
+    const std::vector<uint256> siblings = bch::coin::stratum_merkle_siblings(wd->m_hashes);
     std::vector<std::string> branches;
-    while (level.size() > 1) {
-        branches.push_back(HexStr(std::span<const unsigned char>(level[1].data(), 32)));
-        std::vector<uint256> next;
-        next.reserve((level.size() + 2) / 2);
-        next.push_back(uint256::ZERO);  // placeholder for (coinbase, level[1]) combo
-        for (size_t i = 2; i < level.size(); i += 2) {
-            const uint256& l = level[i];
-            const uint256& r = (i + 1 < level.size()) ? level[i + 1] : level[i];
-            next.push_back(bch::coin::merkle_hash_pair(l, r));
-        }
-        level = std::move(next);
-    }
+    branches.reserve(siblings.size());
+    for (const auto& sib : siblings)
+        branches.push_back(HexStr(std::span<const unsigned char>(sib.data(), 32)));
     return branches;
 }
 
@@ -342,6 +379,12 @@ void BCHWorkSource::set_pplns_fn(PplnsFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
     pplns_fn_ = std::move(fn);
+}
+
+void BCHWorkSource::set_v35_outputs_fn(V35OutputsFn fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    v35_outputs_fn_ = std::move(fn);
 }
 
 void BCHWorkSource::set_author_version_fn(std::function<int64_t()> fn)
@@ -394,6 +437,35 @@ void BCHWorkSource::set_node_owner_fee(double pct, std::vector<unsigned char> sc
 // The fee is NOT a coinbase output — it is a payout-identity substitution into
 // the share's existing committed pubkey_hash, so verify reproduces the coinbase
 // byte-for-byte.
+std::string BCHWorkSource::authorize_refusal(const std::string& username) const
+{
+    // The login's payout: own legacy Base58, else CashAddr.
+    std::vector<unsigned char> script;
+    const auto match = core::classify_address_for_coin(
+        username, bch::address_acceptance(is_testnet_, is_regtest_), script);
+    if (match == core::AddressCoinMatch::Invalid)
+        script = core::address_to_script(username);
+    // No payout (an empty login, or an address this chain cannot pay): its
+    // jobs would have no coinbase (build_connection_coinbase), so it is
+    // refused here, with the reason.
+    if (script.empty())
+        return "a BCH payout address is required (CashAddr or legacy)";
+
+    std::function<int64_t()> author_version_fn;
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        author_version_fn = author_version_fn_;
+    }
+    const int64_t author_version = author_version_fn ? author_version_fn() : 35;
+    if (author_version >= 36)
+        return {};
+    if (!bch::v35_script_to_address(script, bch::V35_MAINNET).empty())
+        return {};
+    return "this chain mints v35 shares, which carry only a P2PKH or 20-byte P2SH "
+           "address; this payout address has neither form (use a P2PKH or 20-byte "
+           "P2SH address)";
+}
+
 std::vector<unsigned char> BCHWorkSource::effective_payout_script(
     const std::vector<unsigned char>& miner_script,
     const uint256& prev_share_hash,
@@ -443,6 +515,11 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     // Byte-shape (PPLNS split + sv>=36 donation P2SH + OP_RETURN ref_hash) is
     // consensus-bearing -> pinned by the coinbase-KAT vs the p2pool-merged-v36
     // BCH oracle; any divergence is a HARD STOP, not a silent ship.
+    // No payout (a session before mining.authorize): no coinbase, so no job
+    // (require_job_snapshot) -- never a job whose shares cannot be minted.
+    if (payout_script.empty())
+        return {};
+
     auto wd = cached_template();
     if (!wd) return {};
 
@@ -454,13 +531,13 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
         block_bits = parse_be_hex_u32(it->get<std::string>());
     const uint32_t curtime = static_cast<uint32_t>(std::time(nullptr));
 
-    PplnsFn pplns_fn; RefHashFn ref_hash_fn;
+    PplnsFn pplns_fn; RefHashFn ref_hash_fn; V35OutputsFn v35_outputs_fn;
     std::vector<unsigned char> donation_script;
     std::function<int64_t()> author_version_fn;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         pplns_fn = pplns_fn_; ref_hash_fn = ref_hash_fn_; donation_script = donation_script_;
-        author_version_fn = author_version_fn_;
+        author_version_fn = author_version_fn_; v35_outputs_fn = v35_outputs_fn_;
     }
     // Author version gates the pre-v36 finder-fee shape (applied below, needs
     // this connection\x27s payout_script). Unset => 35 (safe: fresh chains author
@@ -468,7 +545,9 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     const int64_t author_version = author_version_fn ? author_version_fn() : 35;
 
     // scriptSig (deterministic): BIP34 height + pool tag.
-    auto bip34 = bip34_height_push(height);
+    // One BCH encoder (OP_0 / OP_1..OP_16 / data push) shared with the
+    // consensus validator + regtest builder -- see coinbase_commitment.hpp.
+    auto bip34 = bch::consensus::build_bip34_height_push(static_cast<int64_t>(height));
     static const std::string POOL_TAG = "/c2pool-bch/";
     std::vector<uint8_t> scriptsig;
     scriptsig.insert(scriptsig.end(), bip34.begin(), bip34.end());
@@ -477,11 +556,38 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
         scriptsig.insert(scriptsig.end(), POOL_TAG.begin(), POOL_TAG.end());
     }
 
+    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that receives
+    // this share's finder value (and, via the committed share, its future PPLNS
+    // weight). effective_payout_script substitutes the node owner's script for
+    // ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
+    // payout_script) so the SAME decision is reproduced at submit time and by
+    // verify. Default (fee 0 / no owner) => eff == payout_script, byte-identical.
+    // It feeds the v35 outputs / finder fee, the degraded fallback, AND the
+    // ref_hash below so the OP_RETURN commits to the substituted identity.
+    const std::vector<unsigned char> eff_payout_script =
+        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
+
+    uint256 block_target;
+    if (block_bits != 0) block_target.SetCompact(block_bits);
+
+    // Pre-v36 authors: the exact outputs the verifier rebuilds (python rule,
+    // keyed by address string, donation last). Falls through to the generic
+    // path below only when the producer is unset or throws.
+    std::vector<std::pair<std::vector<unsigned char>, uint64_t>> outputs;
+    bool have_outputs = false;
+    if (author_version < 36 && v35_outputs_fn) {
+        try {
+            outputs = v35_outputs_fn(prev_share_hash, block_target, coinbasevalue, eff_payout_script);
+            have_outputs = true;
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BCH-STRATUM] v35_outputs_fn threw: " << e.what()
+                        << " -- falling back to the generic PPLNS coinbase";
+        }
+    }
+
     // PPLNS payouts.
     std::map<std::vector<unsigned char>, double> payouts;
-    if (pplns_fn) {
-        uint256 block_target;
-        if (block_bits != 0) block_target.SetCompact(block_bits);
+    if (!have_outputs && pplns_fn) {
         try { payouts = pplns_fn(prev_share_hash, block_target, coinbasevalue, donation_script); }
         catch (const std::exception& e) {
             LOG_WARNING << "[BCH-STRATUM] pplns_fn threw: " << e.what()
@@ -503,22 +609,11 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
             payouts[donation_script] += static_cast<double>(dropped_value);
     }
 
-    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that receives
-    // this share's finder value (and, via the committed share, its future PPLNS
-    // weight). effective_payout_script substitutes the node owner's script for
-    // ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
-    // payout_script) so the SAME decision is reproduced at submit time and by
-    // verify. Default (fee 0 / no owner) => eff == payout_script, byte-identical.
-    // It feeds the v35 finder fee, the degraded fallback, AND the ref_hash below
-    // so the OP_RETURN commits to the substituted identity.
-    const std::vector<unsigned char> eff_payout_script =
-        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-
     // Pre-v36 finder fee: sub-36 authors owe generate_share_transaction\x27s v35
     // credit of subsidy/200 to the (creator==finder==) miner\x27s own payout_script,
     // deducted from the donation residual. Header-only apply_v35_finder_fee keeps
     // this byte-identical to the KAT-pinned math; sv>=36 skips it entirely.
-    if (author_version < 36)
+    if (!have_outputs && author_version < 36)
         apply_v35_finder_fee(payouts, eff_payout_script, donation_script, coinbasevalue);
 
     // V36 removes the finder fee -- pure PPLNS accounting. The oracle
@@ -530,7 +625,7 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     // the legacy work source's not-v36 path, not in this v36-only builder.
 
     // Degraded fallback: full subsidy -> miner/owner.
-    if (payouts.empty() && !eff_payout_script.empty())
+    if (!have_outputs && payouts.empty() && !eff_payout_script.empty())
         payouts[eff_payout_script] = static_cast<double>(coinbasevalue);
 
     // === Oracle-conforming output assembly (p2pool-merged-v36 data.py gentx) ===
@@ -544,7 +639,8 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     // pure, header-only assemble_v36_coinbase_outputs() so the byte-shape is
     // pinned by coinbase_author_kat_test against the p2pool-merged-v36 oracle
     // (data.py generate_transaction) rather than asserted against this builder.
-    auto outputs = assemble_v36_coinbase_outputs(std::move(payouts), donation_script, coinbasevalue);
+    if (!have_outputs)
+        outputs = assemble_v36_coinbase_outputs(std::move(payouts), donation_script, coinbasevalue);
 
     // ref_hash + frozen chain-walk values.
     core::stratum::RefHashResult rh_result;
@@ -657,6 +753,13 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     result.coinb2 = HexStr(std::span<const uint8_t>(coinb2.data(), coinb2.size()));
 
     auto& snap = result.snapshot;
+    // The job's header, from the template this coinbase was built over.
+    snap.has_header      = true;
+    snap.gbt_prevhash    = wd->m_data.value("previousblockhash", std::string());
+    snap.header_version  = static_cast<uint32_t>(wd->m_data.value("version", 0));
+    snap.block_nbits_hex = wd->m_data.value("bits", std::string());
+    snap.curtime         = curtime;
+    snap.height          = height;
     snap.subsidy       = coinbasevalue;
     snap.segwit_active = false;   // BCH: never SegWit
     snap.frozen_ref.share_version   = rh_result.share_version;
@@ -670,7 +773,9 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     snap.frozen_ref.ref_hash         = ref_hash;
     snap.frozen_ref.last_txout_nonce = ref_nonce;
 
-    auto branches = get_stratum_merkle_branches();
+    // Branches from the SAME template snapshot as tx_data below and the
+    // coinbase value above (no second cached_template() read).
+    auto branches = get_stratum_merkle_branches(wd);
     for (const auto& h : branches) {
         uint256 b; auto bb = ParseHex(h);
         if (bb.size() == 32) std::memcpy(b.begin(), bb.data(), 32);
@@ -758,6 +863,14 @@ nlohmann::json BCHWorkSource::mining_submit(
 
     auto pow_hex_short = pow_hash.GetHex().substr(0, 16);
 
+    // Who the solve pays: the job's committed payout, as an address (for the
+    // logs and the found-block record), whatever the session's login is now.
+    std::string payee;
+    if (job->has_payout && !job->payout_script.empty())
+        payee = core::script_to_address(job->payout_script, /*is_litecoin=*/false, is_testnet_);
+    if (payee.empty())
+        payee = username;
+
     // -- Sharechain write (#887) --
     // Dispatch to create_share_fn_ (v36 share add). SHARED by both accept
     // classes: block_target <= share_target, so a solve that meets the block
@@ -784,46 +897,20 @@ nlohmann::json BCHWorkSource::mining_submit(
 
         uint256 share_hash;
         if (create_fn) {
-            // #961: validate the payout address against BCH's OWN version bytes
-            // before building a script, so a foreign-coin base58 address (e.g.
-            // an LTC/DASH/DGB address) is rejected rather than repurposed into a
-            // BCH script — which would MISDIRECT the miner's funds. BCH legacy
-            // base58: mainnet 0x00/0x05, testnet 0x6f/0xc4 (no segwit). BCH's
-            // native CashAddr is a different format with no base58 version byte;
-            // it (and only it) falls through to the coin-registered CashAddr
-            // decoder via address_to_script(). NOTE: BCH legacy base58 shares
-            // BTC's version bytes, an inherent BCH/BTC ambiguity — a BTC legacy
-            // address is therefore accepted here (same hash160/key), which is
-            // NOT a misdirection.
-            // Accepted set REGISTRY-SOURCED (bch::address_acceptance): legacy
-            // base58 only (BCH's native CashAddr yields Invalid and falls through
-            // to the coin-registered decoder below), derived from the active
-            // network so a --regtest legacy address is accepted.
-            std::vector<unsigned char> payout_script;
-            auto amatch = core::classify_address_for_coin(
-                username, bch::address_acceptance(is_testnet_, is_regtest_),
-                payout_script);
-            if (amatch == core::AddressCoinMatch::Foreign)
-                LOG_WARNING << "[BCH-STRATUM] REJECTED foreign-coin payout address "
-                               "(user=" << username << ") — not a BCH address; "
-                               "refusing to misdirect funds";
-            else if (amatch == core::AddressCoinMatch::Invalid)
-                payout_script = core::address_to_script(username);  // CashAddr decoder
-            // #961 B4 — ZERO-HASH160 BURN GUARD (money path): a Foreign (wrong-
-            // coin) or otherwise-undecodable username leaves payout_script EMPTY.
-            // Building the share anyway made create_local_share() default the
-            // finder's pubkey_hash to all-zero — an UNSPENDABLE coinbase output
-            // PPLNS then credits this miner's work against every block, BURNING
-            // their reward (the fresh cycle-1 BCH accept-and-burn). Refuse to
-            // build the share at all: no zero-hash160 share is ever minted. The
-            // core StratumServer already door-rejects such a username at
-            // mining.authorize (payout_* now published), so a live rig never
-            // reaches here; this is the defence-in-depth money-path backstop.
-            if (payout_script.empty()) {
+            // The share pays the job's committed payout: the script its
+            // coinbase and ref_hash were built for, whatever the session's
+            // login is now. A job without one (core sets it on every job) or
+            // with an empty one mints no share: never a zero-hash160
+            // (unspendable) share (#961).
+            if (!job->has_payout) {
+                LOG_ERROR << tag << " REFUSING to build share for user=" << username
+                          << " job=" << job_id << " -- the job carries no committed payout";
+            } else if (job->payout_script.empty()) {
                 LOG_WARNING << tag << " REFUSING to build share for user=" << username
-                            << " — no BCH payout script (foreign/undecodable address);"
+                            << " job=" << job_id << " -- the job's payout is empty;"
                                " never minting a zero-hash160 (unspendable) share (#961)";
             } else {
+                const std::vector<unsigned char>& payout_script = job->payout_script;
                 // Node-owner fee (p2pool -f/--fee): substitute the owner's payout
                 // identity for ~fee% of shares, deterministically on (prev_share,
                 // extranonce1, miner_script) so this matches build_connection_coinbase
@@ -842,14 +929,14 @@ nlohmann::json BCHWorkSource::mining_submit(
         }
 
         if (!share_hash.IsNull())
-            LOG_INFO << tag << " ACCEPTED + ADDED user=" << username
+            LOG_INFO << tag << " ACCEPTED + ADDED user=" << username << " payout=" << payee
                      << " share_hash=" << share_hash.GetHex().substr(0, 16)
                      << " pow_hash=" << pow_hex_short << " job=" << job_id;
         else if (create_fn)
-            LOG_INFO << tag << " accepted (deferred) user=" << username
+            LOG_INFO << tag << " accepted (deferred) user=" << username << " payout=" << payee
                      << " pow_hash=" << pow_hex_short << " job=" << job_id;
         else
-            LOG_INFO << tag << " accepted (no-tracker) user=" << username
+            LOG_INFO << tag << " accepted (no-tracker) user=" << username << " payout=" << payee
                      << " pow_hash=" << pow_hex_short << " job=" << job_id;
     };
 
@@ -859,7 +946,7 @@ nlohmann::json BCHWorkSource::mining_submit(
         uint32_t height = 0;
         if (auto tip = chain_.tip(); tip) height = tip->height + 1;
         LOG_WARNING << "[BCH-STRATUM-BLOCK] *** BLOCK FOUND *** user=" << username
-                    << " height~=" << height << " pow_hash=" << pow_hex_short
+                    << " payout=" << payee << " height~=" << height << " pow_hash=" << pow_hex_short
                     << " job=" << job_id;
 
         // Full block: header || tx_count || coinbase || other_txs. BCH has NO
@@ -894,6 +981,29 @@ nlohmann::json BCHWorkSource::mining_submit(
                       << height << " not broadcast -- lost subsidy!";
         }
 
+        // Body-vs-header merkle self-check, strictly after the dispatch above:
+        // re-deserialize the block and recompute the root over
+        // [coinbase, tx1..txN]; it must equal the root folded from the job's
+        // branches into the header. Logged only. Runs on this thread, so it
+        // is skipped above kSelfCheckMaxBytes (~27 us/KB: <= ~0.1 s).
+        static constexpr size_t kSelfCheckMaxBytes = 4'000'000;
+        if (block_bytes.size() > kSelfCheckMaxBytes) {
+            LOG_INFO << "[BCH-STRATUM-BLOCK] merkle self-check skipped ("
+                     << block_bytes.size() << " bytes > " << kSelfCheckMaxBytes << ")";
+        } else {
+            const bch::coin::BlockSelfCheck chk = bch::coin::verify_assembled_block(
+                std::span<const unsigned char>(block_bytes.data(), block_bytes.size()));
+            if (chk.ok) {
+                LOG_INFO << "[BCH-STRATUM-BLOCK] merkle self-check OK ("
+                         << chk.tx_count << " txs)";
+            } else {
+                LOG_ERROR << "[BCH-STRATUM-BLOCK] merkle self-check FAILED: " << chk.reason
+                          << " header_root=" << chk.header_merkle_root.GetHex()
+                          << " body_root=" << chk.computed_merkle_root.GetHex()
+                          << " txs=" << chk.tx_count;
+            }
+        }
+
         // Found-block telemetry sink (#995 BCH arm): record the won block to the
         // operator dashboard + arm the confirm/orphan poller. STRICTLY DOWNSTREAM
         // of the submit above -- a throw here can never affect the broadcast, and
@@ -903,7 +1013,7 @@ nlohmann::json BCHWorkSource::mining_submit(
             OnFoundBlockFn found_sink;
             { std::lock_guard<std::mutex> lk(callback_mutex_); found_sink = on_found_block_fn_; }
             if (found_sink) {
-                try { found_sink(height, pow_hash, username, reached_network); }
+                try { found_sink(height, pow_hash, payee, reached_network); }
                 catch (const std::exception& e) {
                     LOG_WARNING << "[BCH-STRATUM-BLOCK] on_found_block sink threw: "
                                 << e.what() << " (telemetry only; block already dispatched)";
@@ -915,30 +1025,18 @@ nlohmann::json BCHWorkSource::mining_submit(
         // happened, so nothing here can delay, gate or endanger the block
         // submit -- the sharechain write is strictly downstream of it.
         write_solved_share(/*won_block=*/true);
-
-        {
-            std::lock_guard<std::mutex> lk(workers_mutex_);
-            for (auto& [sid, w] : workers_) { (void)sid; if (w.username == username) { w.accepted++; break; } }
-        }
         return nlohmann::json(true);
     }
 
     if (!(pow_hash > share_target)) {
         // Share meets sharechain target -> create_share_fn_ (v36 share add).
         write_solved_share(/*won_block=*/false);
-
-        {
-            std::lock_guard<std::mutex> lk(workers_mutex_);
-            for (auto& [sid, w] : workers_) { (void)sid; if (w.username == username) { w.accepted++; break; } }
-        }
         return nlohmann::json(true);
     }
 
-    // pow_hash > share_target -> low-difficulty rejection.
-    {
-        std::lock_guard<std::mutex> lk(workers_mutex_);
-        for (auto& [sid, w] : workers_) { (void)sid; if (w.username == username) { w.rejected++; break; } }
-    }
+    // pow_hash > share_target -> low-difficulty rejection. (A session's
+    // accepted/rejected counters are the stratum session's own: core sets
+    // them on its workers_ entry after every submit, update_stratum_worker.)
     return reject(23, "Low difficulty share");
 }
 
