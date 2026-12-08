@@ -2381,6 +2381,11 @@ int run_embedded(bool coin_p2p_discover,
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
 
         // FINDING A1 — dashboard sharechain feeds. Under M3 flag-ON the
         // sharechain node EXISTS (sharechain_node != null), so wire the two
