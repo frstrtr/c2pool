@@ -25,6 +25,8 @@
 #include <core/uint256.hpp>
 
 #include <cctype>
+#include <cmath>
+#include <map>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -2331,4 +2333,82 @@ TEST(DashboardData, NetworkDifficultyPeriodDownsamplesKeepingBothEnds)
     EXPECT_LE(arr.size(), 31u);
     EXPECT_DOUBLE_EQ(arr.front()["network_diff"].get<double>(), 1.0);
     EXPECT_DOUBLE_EQ(arr.back()["network_diff"].get<double>(), 300.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// No miners on THIS node: notice while the share chain has pool hashrate,
+// warning only when the share chain shows none.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+bool has_text(const nlohmann::json& arr, const std::string& needle)
+{
+    if (!arr.is_array()) return false;
+    for (const auto& w : arr)
+        if (w.is_string() && w.get<std::string>().find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST(DashboardData, NoLocalMinersWhilePoolHashesIsANoticeNotAWarning)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    auto stats = mi.rest_local_stats();
+
+    EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+    EXPECT_FALSE(has_text(stats["warnings"], "No miners"));
+    ASSERT_TRUE(stats.contains("notices"));
+    EXPECT_TRUE(has_text(stats["notices"], "No miners on this node"));
+    EXPECT_TRUE(has_text(stats["notices"], "the pool is active on other nodes"));
+}
+
+TEST(DashboardData, NoLocalMinersAndNoPoolHashrateKeepsTheIdleWarning)
+{
+    // No provider wired, and a provider reporting 0 or a non-finite value:
+    // the share chain shows no hashrate, so the idle warning stays.
+    for (int variant = 0; variant < 3; ++variant) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        if (variant == 1) mi.set_pool_hashrate_fn([]() { return 0.0; });
+        if (variant == 2) mi.set_pool_hashrate_fn([]() { return std::nan(""); });
+        auto stats = mi.rest_local_stats();
+        EXPECT_TRUE(has_text(stats["warnings"], "pool is idle")) << "variant " << variant;
+        ASSERT_TRUE(stats.contains("notices")) << "variant " << variant;
+        EXPECT_TRUE(stats["notices"].is_array() && stats["notices"].empty())
+            << "variant " << variant;
+    }
+}
+
+TEST(DashboardData, SoloModeOrLocalMinersShowNeitherIdleWarningNorNotice)
+{
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_solo_mode(true);
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+        EXPECT_FALSE(has_text(stats["notices"], "No miners"));
+    }
+    for (double pool_hr : {0.0, 4.9e13}) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_pool_hashrate_fn([pool_hr]() { return pool_hr; });
+        mi.set_stratum_workers_fn([]() {
+            std::map<std::string, core::stratum::WorkerInfo> m;
+            core::stratum::WorkerInfo w;
+            w.username = "XdgF55miner";
+            w.worker_name = "rig1";
+            w.hashrate = 1.0e12;
+            m["s1"] = w;
+            return m;
+        });
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle")) << pool_hr;
+        EXPECT_FALSE(has_text(stats["notices"], "No miners")) << pool_hr;
+    }
 }

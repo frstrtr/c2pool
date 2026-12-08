@@ -233,6 +233,13 @@
         .warning-item.info-banner::before {
             content: "🔄";
         }
+        .warning-item.notice-banner {
+            background: rgba(108, 117, 125, 0.12);
+            border-color: rgba(108, 117, 125, 0.6);
+        }
+        .warning-item.notice-banner::before {
+            content: "\2139\FE0F";
+        }
         .warning-item.transition-banner {
             background: rgba(255, 193, 7, 0.15);
             border-color: #FFC107;
@@ -2772,6 +2779,31 @@
             return 'share.html' + q + '#' + hash;
         }
         // END c2pShareHref
+        // c2pBanners(local_stats, global_stats) -> [{text, kind}] with kind
+        // 'warn' or 'notice'. Notices come from local_stats.notices. A node
+        // built before notices existed sends the no-miners line as a warning;
+        // while the share chain has hashrate (global_stats.pool_hash_rate > 0)
+        // that line is shown as a notice instead.
+        function c2pBanners(local_stats, global_stats) {
+            var LEGACY_IDLE = 'No miners connected \u2014 pool is idle';
+            var NOTICE_IDLE = 'No miners on this node \u2014 the pool is active on other nodes. ' +
+                'Connect a miner to this node\'s stratum port to mine through it.';
+            var poolHr = global_stats ? Number(global_stats.pool_hash_rate) : 0;
+            var active = isFinite(poolHr) && poolHr > 0;
+            var ls = local_stats || {};
+            var notices = Array.isArray(ls.notices) ? ls.notices.slice() : [];
+            var out = [];
+            (Array.isArray(ls.warnings) ? ls.warnings : []).forEach(function(w) {
+                if (w === LEGACY_IDLE && active) {
+                    if (notices.indexOf(NOTICE_IDLE) < 0) notices.push(NOTICE_IDLE);
+                    return;
+                }
+                out.push({ text: String(w), kind: 'warn' });
+            });
+            notices.forEach(function(n) { out.push({ text: String(n), kind: 'notice' }); });
+            return out;
+        }
+        // END c2pBanners
         // BEGIN c2pLayout
         // Treemap layout: the one squarify in web-static, loaded in <head>
         // as sharechain-explorer/dist/layout.js (global C2PLayout). The
@@ -4001,7 +4033,7 @@
                 _loaded++;
                 if (_loaded < 4) return;  // wait for all 4
                 if (!_ls) return;
-                renderLocalStats(_ls);
+                renderLocalStats(_ls, _gs);
                 if (_gs) renderGlobalStats(_ls, _gs);
                 if (_ms) renderMergedStats(_ls, _gs, _ms);
                 if (_bs) renderBestShare(_bs);
@@ -4309,7 +4341,7 @@
                 cells[0].textContent = 'Not applicable: relay node';
         };
 
-        function renderLocalStats(local_stats) {
+        function renderLocalStats(local_stats, global_stats) {
                 // Logins without a payout address of their own (empty, invalid,
                 // another coin's): their shares are redistributed.
                 var _pw = local_stats.workers_payout_warnings;
@@ -4517,16 +4549,22 @@
                         local_stats.node_fee_merged_symbol || mergedSym || 'DOGE');
                 }
 
-                // Warnings
-                var warnings = d3.select('#warnings').selectAll('.warning-item')
-                    .data(local_stats.warnings || []);
-                warnings.enter().append('div')
-                    .attr('class', function(w) {
-                        if (w.indexOf('V36 TRANSITION:') === 0) return 'warning-item transition-banner';
-                        return 'warning-item';
-                    })
-                    .text(function(w) { return w; });
-                warnings.exit().remove();
+                // Warnings (red) and notices (neutral). The pool is one share
+                // chain served by many nodes: "no miners on this node" is a
+                // notice while the share chain has hashrate. Older nodes send
+                // that line as a warning; c2pBanners demotes it the same way.
+                var _wbox = document.getElementById('warnings');
+                if (_wbox) {
+                    while (_wbox.firstChild) _wbox.removeChild(_wbox.firstChild);
+                    c2pBanners(local_stats, global_stats).forEach(function(b) {
+                        var el = document.createElement('div');
+                        el.className = b.kind === 'notice' ? 'warning-item notice-banner'
+                            : (b.text.indexOf('V36 TRANSITION:') === 0
+                                ? 'warning-item transition-banner' : 'warning-item');
+                        el.textContent = b.text;
+                        _wbox.appendChild(el);
+                    });
+                }
 
                 // Share messages: available via /msg/* API only (no dashboard display)
                 

@@ -7921,9 +7921,11 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
     }
 
-    // Warnings: daemon health, version alerts, merged chain status
+    // Warnings: daemon health, version alerts, merged chain status.
+    // Notices: neutral node state that is not a fault (rendered as info).
     {
         auto warnings = nlohmann::json::array();
+        auto notices = nlohmann::json::array();
 
         // #940 D-EMB.940: coin-P2P dial-reachability snapshot, taken ONCE and
         // used both as a top-level node-state field (result["coin_p2p"]) and for
@@ -8098,9 +8100,22 @@ nlohmann::json MiningInterface::rest_local_stats()
                 warnings.push_back("No pool peers connected — share propagation disabled");
         }
 
-        // 5. No miners connected
-        if (effective_stratum_workers().empty() && !m_solo_mode)
-            warnings.push_back("No miners connected — pool is idle");
+        // 5. No miners on this node. The pool is one share chain served by
+        // many nodes, so a node with no local stratum sessions is normal while
+        // the share chain carries hashrate from other nodes: that is a notice,
+        // not a warning. The warning stays only when the share chain shows no
+        // pool hashrate either.
+        if (effective_stratum_workers().empty() && !m_solo_mode) {
+            double pool_hr = 0.0;
+            if (m_pool_hashrate_fn) {
+                try { pool_hr = m_pool_hashrate_fn(); } catch (...) { pool_hr = 0.0; }
+            }
+            if (std::isfinite(pool_hr) && pool_hr > 0.0)
+                notices.push_back("No miners on this node — the pool is active on other nodes. "
+                                  "Connect a miner to this node's stratum port to mine through it.");
+            else
+                warnings.push_back("No miners connected — pool is idle (no hashrate on the share chain)");
+        }
 
         // 6. Version signaling: majority voting for unsupported version
         if (m_node) {
@@ -8124,6 +8139,7 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
 
         result["warnings"] = warnings;
+        result["notices"] = notices;
     }
 
     // #921: additive V36 crossing summary (see v36_crossing_summary). Reuses the
