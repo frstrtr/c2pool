@@ -29,6 +29,7 @@
 
 #include <boost/asio.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -101,13 +102,20 @@ public:
         if (m_w.pin_to_resolve && m_w.ioc)
             start_pin_resolution(*m_w.pin_to_resolve);
         m_pool->tick();
+        observe_pins();
         if (m_w.ioc) {
             m_poll_timer = std::make_unique<core::Timer>(m_w.ioc, /*repeat=*/true);
-            m_poll_timer->start(btc::coin::kCoinPoolPollSec, [this]() {
-                if (m_pool)
-                    m_pool->poll();
-            });
+            m_poll_timer->start(btc::coin::kCoinPoolPollSec, [this]() { poll(); });
         }
+    }
+
+    /// The 3 s poll (io thread; the timer's, and tests').
+    void poll()
+    {
+        if (!m_pool)
+            return;
+        m_pool->poll();
+        observe_pins();
     }
 
     /// Every slot dropped, no further dial (io thread, or after the
@@ -151,8 +159,18 @@ public:
         std::lock_guard<std::mutex> lock(m_read_mu);
         return m_pool ? m_pool->live_count() : 0;
     }
-    /// At least one pooled peer has a completed handshake (any thread).
-    bool is_handshake_complete() const { return live_count() > 0; }
+    /// The coin side's handshake (the work gate, the forced-won readiness;
+    /// any thread, as of the last tick): with a pin, a pin's (the operator's
+    /// digibyted: losing it holds work, as before the pool, while public
+    /// peers keep the header chain); without one, any pooled peer's.
+    bool is_handshake_complete() const
+    {
+        return m_has_pin ? m_pin_live.load(std::memory_order_relaxed) : live_count() > 0;
+    }
+    /// A pin had a completed handshake at the last tick (any thread).
+    bool pin_handshaked() const { return m_pin_live.load(std::memory_order_relaxed); }
+    /// The pins as resolved (io thread; tests).
+    std::vector<NetService> pins() const { return *m_pins; }
     /// The dashboard rows at the last tick (any thread).
     std::vector<btc::coin::CoinPeerRow> rows() const
     {
@@ -184,6 +202,15 @@ public:
     CoinPeerPool* pool() { return m_pool.get(); }
 
 private:
+    /// A pin among the handshaked peers of the last tick (io thread).
+    void observe_pins()
+    {
+        bool live = false;
+        for (const auto& r : rows())
+            live = live || is_pin(r.addr);
+        m_pin_live.store(live, std::memory_order_relaxed);
+    }
+
     CoinPeerPoolHost make_host()
     {
         CoinPeerPoolHost h;
@@ -203,9 +230,12 @@ private:
             }();
             auto configure = [manager, pin](p2p::NodeP2P<ConfigT>& d) {
                 // BIP 35 only to the operator's own digibyted (a public peer
-                // drops a mempool request it did not grant).
-                if (pin)
+                // drops a mempool request it did not grant); a won block to
+                // it in full (it gets no answer to a compact block's getdata).
+                if (pin) {
                     d.enable_mempool_request();
+                    d.set_full_block_relay(true);
+                }
                 if (manager)
                     d.set_addr_callback([manager, drv = &d](const std::vector<NetService>& addrs) {
                         const std::string source = drv->target_address().address();
@@ -217,10 +247,13 @@ private:
                                                           "DGB-CoinP2P " + addr.to_string(), configure);
         };
         h.pinned_peers = [pins]() { return pinned_endpoints(*pins); };
-        // The manager's peers (or the test's), none in pins-only mode.
+        // The manager's peers (or the test's), none in pins-only mode; deep
+        // enough for the pool's one slot per network group.
         std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> source = m_w.candidates;
         if (!source && manager)
-            source = [manager](const std::set<std::string>& ex) { return manager->get_peers_to_connect(ex); };
+            source = [manager](const std::set<std::string>& ex) {
+                return manager->get_peers_to_connect(ex, btc::coin::kCoinPoolCandidateDepth);
+            };
         h.candidates = [pins_only = m_w.pins_only, source](const std::set<std::string>& exclude) {
             return pool_candidates(exclude, pins_only, source);
         };
@@ -291,8 +324,8 @@ private:
         });
     }
 
-    /// The pin's addresses (IPv4 first); kept as they were when it does not
-    /// resolve.
+    /// The pin's address: the first it resolves to, IPv4 first (one
+    /// digibyted, one slot); kept as it was when it does not resolve.
     void resolve_pin(const NetService& peer)
     {
         auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(*m_w.ioc);
@@ -323,7 +356,12 @@ private:
                                 << (ec ? " (" + ec.message() + ")" : std::string());
                     return;
                 }
-                *m_pins = std::move(v4);
+                if (m_pins->empty() || m_pins->front().to_string() != v4.front().to_string())
+                    LOG_INFO << m_w.tag << " coin peer pool: pin " << peer.to_string() << " is "
+                             << v4.front().to_string();
+                *m_pins = {v4.front()};
+                if (m_w.manager)
+                    m_w.manager->set_local_node(v4.front());   // protected: never penalised
                 m_pin_resolved_at = std::chrono::steady_clock::now();
             });
     }
@@ -340,6 +378,8 @@ private:
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     std::string m_current_peer;
     bool m_caught_up = false;
+    const bool m_has_pin = !m_w.pins.empty() || m_w.pin_to_resolve.has_value();
+    std::atomic<bool> m_pin_live{false};
 };
 
 } // namespace dgb::coin

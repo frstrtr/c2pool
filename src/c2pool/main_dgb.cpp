@@ -1483,11 +1483,6 @@ int run_node(const core::CoinParams& params, bool testnet,
     // from the sharechain PREFIX (PoolConfig::DEFAULT_PREFIX_HEX): different
     // layers, never conflated. --coin-magic overrides the network's.
     if (!coin_daemon.empty() || coin_p2p_discover) {
-        if (regtest && coin_genesis.IsNull()) {
-            std::cerr << "c2pool-dgb: --regtest with --coin-daemon or --coin-p2p-discover needs "
-                         "--coin-genesis (the coin peer pool places block 1 on it)" << std::endl;
-            return 1;
-        }
         std::vector<std::byte> magic = coin_magic;
         if (magic.empty()) {
             if (regtest)
@@ -3551,6 +3546,12 @@ int main(int argc, char** argv)
     if (want_run && coin_p2p_exclusive && coin_p2p_discover) {
         std::cerr << "c2pool-dgb: --coin-p2p-exclusive (the pin only) and --coin-p2p-discover"
                      " exclude each other\n";
+        return 1;
+    }
+    // The coin peer pool places regtest block 1 on block 0: --coin-genesis.
+    if (want_run && regtest && coin_genesis.IsNull() && (!coin_daemon.empty() || coin_p2p_discover)) {
+        std::cerr << "c2pool-dgb: --regtest with --coin-daemon or --coin-p2p-discover needs "
+                     "--coin-genesis (the coin peer pool places block 1 on it)\n";
         return 1;
     }
 

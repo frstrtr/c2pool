@@ -234,10 +234,13 @@ TEST(DgbMainWiring, TheCoinPeerPoolIsWired)
     for (const char* old : {"dial_standalone_peer", "stop_coin_header_driver", "coin_getheaders_timer",
                             "standalone_driver_keepalive", "header_opts.request_headers"})
         EXPECT_EQ(s.find(old), std::string::npos) << old;
-    // Regtest needs block 0 to place block 1.
-    EXPECT_NE(s.find("if (regtest && coin_genesis.IsNull()) {\n            std::cerr << \"c2pool-dgb: --regtest with "
-                     "--coin-daemon or --coin-p2p-discover needs \""),
-              std::string::npos);
+    // Regtest needs block 0 to place block 1: refused in main(), before
+    // run_node starts anything.
+    const auto genesis_check = s.find(
+        "if (want_run && regtest && coin_genesis.IsNull() && (!coin_daemon.empty() || coin_p2p_discover)) {");
+    ASSERT_NE(genesis_check, std::string::npos);
+    EXPECT_LT(genesis_check, s.find("    if (want_run)\n        return run_node("));
+    EXPECT_GT(genesis_check, s.find("int run_node("));
 }
 
 // A coin peer misbehaving on headers: the ingest's state and callback bound;

@@ -14,7 +14,11 @@
 //     no duplicate);
 //   - the pool's view of the header chain: genesis, the retained chain, the
 //     kept fork branch;
-//   - getpeerinfo addresses, the pins-only rule.
+//   - getpeerinfo addresses, the pins-only rule;
+//   - the real peer manager's candidates reach new network groups;
+//   - with a pin, the coin side's handshake (the work gate) is the pin's;
+//   - a pin gets won blocks in full, a public peer compact;
+//   - a hostname pin is one address.
 // Rides dgb_work_source_test.
 // ---------------------------------------------------------------------------
 
@@ -34,8 +38,12 @@
 
 #include <gtest/gtest.h>
 
+#include <boost/asio/io_context.hpp>
+
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
@@ -454,4 +462,117 @@ TEST(DgbCoinPool, GetpeerinfoAddressesParse)
     EXPECT_FALSE(dgb::coin::parse_host_port("203.0.113.5:12a", 12024));
     EXPECT_FALSE(dgb::coin::parse_host_port("[2001:db8::1", 12024));
     EXPECT_FALSE(dgb::coin::parse_host_port("", 12024));
+}
+
+// The candidates come from the real peer manager deep enough to reach new
+// groups: its best-scored peers share one /16 (it returns two of them), the
+// next ones sit in four others. Target 4: one of the first and three others.
+TEST(DgbCoinPool, TheManagersCandidatesReachNewGroups)
+{
+    boost::asio::io_context ioc;
+    dgb::coin::DgbPeerManagerConfig cfg;
+    // Its peer file goes to a directory of its own (written at stop()).
+    const auto dir = std::filesystem::temp_directory_path()
+                     / ("c2pool-dgb-pool-mgr-"
+                        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    struct Gone {
+        std::filesystem::path p;
+        ~Gone() { std::filesystem::remove_all(p); }
+    } gone{dir};
+    dgb::coin::DgbCoinPeerManager mgr(ioc, "DGB", dir.string(), cfg);
+    for (const char* host : {"8.8.0.1", "8.8.0.2", "8.8.0.3", "9.9.0.1", "23.5.0.1", "31.7.0.1", "45.1.0.1"})
+        mgr.add_discovered_peer(NetService(host, 12024));
+    ASSERT_EQ(mgr.peer_stats().total, 7);
+    for (const char* key : {"8.8.0.1:12024", "8.8.0.2:12024", "8.8.0.3:12024"})
+        mgr.record_broadcast_success(key);
+
+    Rig r;
+    auto w = r.wiring(/*target=*/4);
+    w.candidates = nullptr;   // the manager's
+    w.manager = &mgr;
+    r.start(std::move(w));
+    EXPECT_EQ(r.pool->pool()->slot_count(), 4u);
+    std::set<std::string> groups;
+    for (const auto& a : r.fakes.dialed)
+        groups.insert(a.substr(0, a.find('.', a.find('.') + 1)));
+    EXPECT_EQ(groups.size(), 4u);
+    EXPECT_EQ(groups.count("8.8"), 1u);
+}
+
+// With a pin (the operator's digibyted) the coin side's handshake, which the
+// work gate reads, is the pin's: public peers do not stand in for it. With
+// no pin it is any pooled peer's.
+TEST(DgbCoinPool, WithAPinTheCoinHandshakeIsThePins)
+{
+    Rig r;
+    auto w = r.wiring(/*target=*/2);
+    w.pins = {NetService("127.0.0.1", 12024)};
+    r.offered = {ep("203.0.113.5"), ep("198.51.100.7")};
+    r.start(std::move(w));
+    EXPECT_TRUE(r.pool->pin_handshaked());
+    EXPECT_TRUE(r.pool->is_handshake_complete());
+
+    r.peer("127.0.0.1:12024")->hs = false;
+    r.t += std::chrono::seconds(btc::coin::kCoinPoolTickSec);
+    r.pool->poll();
+    EXPECT_EQ(r.pool->live_count(), 2u);
+    EXPECT_FALSE(r.pool->pin_handshaked());
+    EXPECT_FALSE(r.pool->is_handshake_complete()) << "public peers stand in for digibyted";
+
+    Rig n;
+    auto w2 = n.wiring(/*target=*/2);
+    n.offered = {ep("203.0.113.5"), ep("198.51.100.7")};
+    n.start(std::move(w2));
+    EXPECT_FALSE(n.pool->pin_handshaked());
+    EXPECT_TRUE(n.pool->is_handshake_complete());
+}
+
+// A won block goes to a pin in full (a compact block it cannot rebuild waits
+// on a getdata the driver does not answer), to a public peer compact.
+TEST(DgbCoinPool, APinGetsWonBlocksInFull)
+{
+    using dgb::coin::p2p::won_block_as_compact;
+    EXPECT_TRUE(won_block_as_compact(/*full_block_relay=*/false, /*peer_cmpct=*/true, 2));
+    EXPECT_FALSE(won_block_as_compact(true, true, 2)) << "a pin";
+    EXPECT_FALSE(won_block_as_compact(false, true, 1));
+    EXPECT_FALSE(won_block_as_compact(false, false, 2));
+
+    const auto hdr = std::filesystem::path(DGB_MAIN_SRC).parent_path().parent_path() / "impl" / "dgb" / "coin"
+                     / "coin_peer_pool_p2p.hpp";
+    std::ifstream f(hdr);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string s = ss.str();
+    ASSERT_FALSE(s.empty()) << hdr;
+    EXPECT_NE(s.find("if (pin) {\n                    d.enable_mempool_request();\n"
+                     "                    d.set_full_block_relay(true);\n                }"),
+              std::string::npos);
+    EXPECT_EQ(s.find("set_full_block_relay(true)"), s.rfind("set_full_block_relay(true)")) << "pins only";
+}
+
+// A hostname pin (--coin-daemon localhost:PORT) is one address, the first it
+// resolves to, IPv4 first: one digibyted, one slot.
+TEST(DgbCoinPool, AHostnamePinIsOneAddress)
+{
+    boost::asio::io_context ioc;
+    Rig r;
+    auto w = r.wiring();
+    w.ioc = &ioc;
+    w.pins_only = true;
+    w.pin_to_resolve = NetService("localhost", 12024);
+    r.start(std::move(w));
+    EXPECT_TRUE(r.fakes.dialed.empty());
+    for (int i = 0; i < 50 && r.pool->pins().empty(); ++i)
+        ioc.run_for(std::chrono::milliseconds(100));
+    const auto pins = r.pool->pins();
+    ASSERT_EQ(pins.size(), 1u) << "one digibyted, one slot";
+    r.t += std::chrono::seconds(btc::coin::kCoinPoolTickSec);
+    r.pool->poll();
+    ASSERT_EQ(r.fakes.dialed.size(), 1u);
+    EXPECT_NE(r.fakes.dialed.front().find(pins.front().address()), std::string::npos);
+    const auto pin = PeerEndpoint::from(pins.front());
+    ASSERT_TRUE(pin);
+    EXPECT_TRUE(r.pool->is_pin(pin->to_string()));
+    r.pool->stop();
 }

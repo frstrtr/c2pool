@@ -45,6 +45,15 @@ namespace coin
 namespace p2p
 {
 
+/// A won block goes to a peer as a compact block (BIP 152 v2) when the peer
+/// took compact blocks, unless the driver relays full blocks (a pinned
+/// digibyted: a compact block it cannot rebuild would wait on a getdata for
+/// the missing transactions, which this driver does not answer).
+inline bool won_block_as_compact(bool full_block_relay, bool peer_cmpct, uint64_t peer_cmpct_version)
+{
+    return !full_block_relay && peer_cmpct && peer_cmpct_version >= 2;
+}
+
 std::string parse_net_error(const boost::system::error_code& ec);
 
 // Whether a message is the current connection's: core::Socket hands every
@@ -167,6 +176,8 @@ private:
     HeadersMessageCallback m_on_headers_message;
     // Called with the hash of each block the peer answered notfound for.
     std::function<void(const uint256& hash)> m_on_not_found;
+    // Won blocks as a full block message (won_block_as_compact).
+    bool m_full_block_relay{false};
 
 public:
     NodeP2P(io::io_context* context, dgb::interfaces::Node* coin, config_t* config,
@@ -456,6 +467,9 @@ public:
     void set_on_not_found(std::function<void(const uint256&)> cb) { m_on_not_found = std::move(cb); }
     /// The address this driver dials.
     const NetService& target_address() const { return m_target_addr; }
+    /// Won blocks to this peer as a full block message, never compact.
+    void set_full_block_relay(bool on) { m_full_block_relay = on; }
+    bool full_block_relay() const { return m_full_block_relay; }
 
     /// Request a transaction with its witness (MSG_WITNESS_TX).
     void request_tx(const uint256& txid)
@@ -555,12 +569,13 @@ public:
 
     /// Relay a pre-serialized block via P2P.
     /// Uses compact block format (BIP 152 v2) for peers that support it,
-    /// falling back to full block otherwise. True: written to the peer.
+    /// falling back to full block otherwise; a full block always with
+    /// set_full_block_relay. True: written to the peer.
     bool submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
         if (!m_peer) return false;
 
-        if (m_peer_supports_cmpct && m_peer_cmpct_version >= 2) {
+        if (won_block_as_compact(m_full_block_relay, m_peer_supports_cmpct, m_peer_cmpct_version)) {
             // Deserialize the block to build a compact representation
             try {
                 PackStream ps(block_bytes);
