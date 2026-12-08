@@ -143,7 +143,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // network-standalone coin-peer discovery arm on the
                              // embedded daemon (independent of any explicit
                              // --peer). Reward-safe (peer discovery + usage only).
-                             bool coin_p2p_discover = false)
+                             bool coin_p2p_discover = false,
+                             // --abla-backfill-kbps: byte cap of the ABLA body
+                             // catch-up between the anchor and the tip (0 = off).
+                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -153,7 +156,23 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     const uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
     // 1+2: embedded daemon up first -- it owns the work source + RPC fallback
     // the pool node consumes, and is the broadcast sink the node wires into.
-    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest);
+    // The embedded chain state lives beside this network's sharechain store:
+    // <data-dir>/bitcoincash[_testnet|_testnet4|_regtest]/embedded_headers and
+    // abla_cursor.json, so a restart resumes instead of syncing again.
+    const std::string chain_state_dir = (core::filesystem::config_path()
+        / (is_regtest ? "bitcoincash_regtest"
+           : config.coin()->m_testnet4 ? "bitcoincash_testnet4"
+           : config.coin()->m_testnet  ? "bitcoincash_testnet"
+                                       : "bitcoincash")).string();
+    {
+        std::error_code mkdir_ec;
+        std::filesystem::create_directories(chain_state_dir, mkdir_ec);   // best effort
+    }
+    LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
+             << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
+             << (abla_backfill_kbps ? "" : ", off") << ")";
+    coin::EmbeddedDaemon<Config> daemon(&ioc, &config, anchor_height, is_regtest, chain_state_dir);
+    daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
     daemon.run();
@@ -218,10 +237,19 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                  << " pinned sharechain peer(s) (--sharechain-addnode)";
     }
     node.core::Server::listen(PoolConfig::P2P_PORT);
-    LOG_INFO << "[BCH-POOL] sharechain listening :" << PoolConfig::P2P_PORT
-             << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
-             << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
-             << " prefix=" << PoolConfig::prefix_hex();
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = node.core::Server::listen_port_or_none())
+        LOG_INFO << "[BCH-POOL] sharechain listening :" << *bound
+                 << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                 << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
+                 << " prefix=" << PoolConfig::prefix_hex();
+    else
+        LOG_WARNING << "[BCH-POOL] sharechain NOT listening (bind :"
+                    << PoolConfig::P2P_PORT << " failed), outbound only, no addrme"
+                    << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                    << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
+                    << " prefix=" << PoolConfig::prefix_hex();
     node.start_outbound_connections();
     LOG_INFO << "[BCH-POOL] outbound sharechain dialing started ("
              << config.pool()->m_bootstrap_addrs.size() << " bootstrap addr(s))";
@@ -248,6 +276,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         });
 
     work_source->set_regtest(is_regtest);  // #961: --regtest legacy-address set
+    // No jobs while the embedded header chain is still in IBD (regtest's tip
+    // is old by design, so it is served as before).
+    work_source->set_hold_during_header_ibd(!is_regtest);
 
     // #961 cross-lane (B4): register BCH's native CashAddr decoder into the
     // generic core address hook so core::address_to_script() (and therefore the
@@ -256,6 +287,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // payout decoded to EMPTY -> a zero-hash160 (unspendable) coinbase PPLNS burns.
     // Idempotent (once per process).
     coin::cashaddr::register_cashaddr_decoder(is_testnet, is_regtest);
+    // Dashboard addresses render as CashAddr without the prefix (qq../pp..).
+    coin::cashaddr::register_cashaddr_encoder(is_testnet, is_regtest);
     // Publish BCH's REGISTRY-SOURCED own-coin payout-address acceptance (legacy
     // base58; CashAddr is the registered native decoder above) into the
     // StratumConfig the core StratumServer reads, so the SAME decide_payout_

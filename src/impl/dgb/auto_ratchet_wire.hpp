@@ -30,6 +30,7 @@
 // 60%-by-work accept gate (#249/#289) — this seam adds no new policy, it only
 // pins the constants and hands callers the {mint, vote} version pair.
 
+#include <atomic>
 #include "auto_ratchet.hpp"
 #include <utility>
 #include <system_error>
@@ -97,18 +98,43 @@ public:
     const std::string& state_file() const { return state_file_; }
     AutoRatchet* ratchet() { return ratchet_.get(); }
 
+    /// The share version the node mints now, without stepping the ratchet:
+    /// held, V35; with the ratchet, the version the last job's select minted
+    /// (a CONFIRMED ratchet the network votes below 50% for still mints its
+    /// base), and before the first job its target once ACTIVATED / CONFIRMED,
+    /// else its base. The V35 parent-key DOGE rule is on only while this is
+    /// below 36.
+    int64_t mint_version_peek()
+    {
+        if (!ratchet_)
+            return DGB_BASE_VERSION;
+        if (const int64_t minted = last_minted_.load(); minted > 0)
+            return minted;
+        std::lock_guard<std::mutex> l(mu_);
+        const auto st = ratchet_->state();
+        return (st == RatchetState::ACTIVATED || st == RatchetState::CONFIRMED) ? DGB_TARGET_VERSION
+                                                                                 : DGB_BASE_VERSION;
+    }
+
     /// The {mint, vote} pair for the next job.
     std::pair<int64_t, int64_t> select(ShareTracker& tracker, const uint256& best_share_hash)
     {
         if (!ratchet_)
             return {DGB_BASE_VERSION, DGB_BASE_VERSION};
         std::lock_guard<std::mutex> l(mu_);
-        return dgb_select_mint_versions(*ratchet_, tracker, best_share_hash);
+        const auto versions = dgb_select_mint_versions(*ratchet_, tracker, best_share_hash);
+        // Only a job's mint counts: a call with no best share in the chain
+        // (the ratchet's bootstrap answer) leaves the peek on the state, so
+        // an ACTIVATED node is never read as minting V35 before its first job.
+        if (!best_share_hash.IsNull() && tracker.chain.contains(best_share_hash))
+            last_minted_.store(versions.first);
+        return versions;
     }
 
 private:
     std::string state_file_;
     std::unique_ptr<AutoRatchet> ratchet_;
+    std::atomic<int64_t> last_minted_{0};   // the last select's mint version (0: none yet)
     std::mutex mu_;
     bool stale_state_file_ = false;
 };

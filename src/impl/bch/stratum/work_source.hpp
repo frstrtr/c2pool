@@ -188,6 +188,12 @@ public:
     void update_stratum_worker(const std::string& session_id,
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
+    /// Refresh the session's TCP round-trip latency (ms). The stratum session
+    /// samples it from the kernel on every accepted submit; without this
+    /// override the base no-op kept the value sampled at authorize, so the
+    /// dashboard's Latency column froze at the connect-time reading. An
+    /// update for an unregistered session is dropped, never inserted.
+    void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
 
     /// Best Share card feed. The stratum session calls record_best_pseudoshare
     /// for every accepted pseudoshare with its achieved difficulty and the
@@ -347,6 +353,19 @@ public:
     /// only; called from the entrypoint under --regtest.
     void set_regtest(bool regtest) { is_regtest_ = regtest; }
 
+    /// Hold jobs during header IBD: with this on, no template (so no
+    /// mining.notify, and no coinbase for a new connection) is produced unless
+    /// coin::headers_caught_up(chain, now) holds: the header chain is synced
+    /// (tip time) and no plausible peer height is more than
+    /// coin::MAX_HEADERS_BEHIND above the tip (a peer height above
+    /// tip + 12 + 2 * ceil((now - tip_time) / 600) is ignored; no peer height
+    /// never holds). Pool mode turns it on, except on regtest, whose tip is
+    /// old by design. Off by default (harness / tests drive templates on fixed
+    /// chains).
+    void set_hold_during_header_ibd(bool on) { hold_during_header_ibd_ = on; }
+    /// False while jobs are held (see set_hold_during_header_ibd).
+    bool work_ready() const;
+
     /// Node-owner fee (p2pool -f/--fee). Arms the deterministic per-(tip,
     /// connection) payout-identity substitution used by build_connection_coinbase
     /// and mining_submit. pct 0 or empty script => disabled (byte-identical to no
@@ -370,6 +389,8 @@ private:
     bch::coin::Mempool&         mempool_;
     const bool                  is_testnet_;
     bool                        is_regtest_ = false;  // #961: --regtest address set
+    bool                        hold_during_header_ibd_ = false;   // pool mode: no jobs during header IBD
+    mutable std::atomic<bool>   held_logged_{false};  // last logged hold state (log on change only)
 
     // Submission dispatch
     SubmitBlockFn               submit_block_fn_;

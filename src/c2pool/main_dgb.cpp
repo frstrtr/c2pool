@@ -42,6 +42,7 @@
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/dgb/catalog_defaults.hpp>  // M0b L0 compiled defaults
 #include <impl/dgb/coin/header_chain.hpp>
+#include <impl/dgb/coin/dgb_checkpoint.hpp>
 #include <impl/dgb/coin/mempool.hpp>
 #include <impl/dgb/coin/coin_node.hpp>
 #include <impl/dgb/coin/embedded_coin_node.hpp>
@@ -54,7 +55,9 @@
 #include <core/coin/utxo_view_db.hpp>              // core::coin::UTXOViewDB (embedded UTXO persistence)
 #include <core/coin/utxo_view_cache.hpp>           // core::coin::UTXOViewCache (spent-aware fee view)
 #include <impl/dgb/coin/won_block_dispatch.hpp>
+#include <impl/dgb/coin/stratum_won_block.hpp>     // send_stratum_won_block — P2P relay and submitblock at once
 #include <impl/dgb/coin/reconstruct_closure.hpp>  // make_reconstruct_closure_from_template (#280)
+#include <impl/dgb/coin/parent_rules.hpp>          // the found-block hook behind the network's rules
 #include <impl/dgb/coin/template_capture.hpp>      // TemplateCapture per-job retain (#300/#271)
 #include <impl/dgb/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#299)
 #include <impl/dgb/coin/won_block_finalize.hpp>   // finalize_won_block_pow -- forced-won PoW grind JOINT (#82 gate)
@@ -152,6 +155,17 @@
 namespace io = boost::asio;
 
 namespace {
+
+// What the found-block report takes at the moment of the find (run_node,
+// make_found_block_report<FoundBlockAt>). Kept at namespace scope: as a class
+// local to run_node and used as that template argument, MSVC 19.44 stopped at
+// the end of this TU (C2065 on names it makes itself, then C1001).
+struct FoundBlockAt {
+    uint256  block_hash;
+    uint64_t height = 0;
+    uint64_t time = 0;
+    double   network_difficulty = 0.0;
+};
 
 // Live network summary sourced from the oracle-populated CoinParams
 // (make_coin_params) — never a hardcoded string. These are the exact constants
@@ -473,6 +487,26 @@ int run_node(const core::CoinParams& params, bool testnet,
     // 0x1e0fffff, regtest 0x207fffff): a Scrypt header above it is refused
     // and credits no work.
     c2pool::dgb::HeaderChain header_chain(c2pool::dgb::dgb_live_header_params(regtest), 0);
+    // Every active algo's PoW is checked and credited the multi-algo work
+    // (DigiByte Core v9.26.7, dgb_header_policy): mainnet every rule;
+    // testnet and regtest without the V4 nBits check and the multi-algo
+    // credit (their V4 rules are not ported). The mainnet chain starts on
+    // the trusted checkpoint (dgb_checkpoint.hpp; a fork from below it is
+    // refused); testnet and regtest sync from genesis.
+    const c2pool::dgb::DgbNetwork dgb_net = regtest ? c2pool::dgb::DgbNetwork::REGTEST
+                                          : testnet ? c2pool::dgb::DgbNetwork::TESTNET
+                                                    : c2pool::dgb::DgbNetwork::MAINNET;
+    header_chain.set_policy(c2pool::dgb::dgb_header_policy(dgb_net));
+    // time-too-new: a header more than 2 hours ahead of this clock is refused.
+    header_chain.set_clock([] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+    });
+    if (dgb_net == c2pool::dgb::DgbNetwork::MAINNET && !c2pool::dgb::seed_mainnet_checkpoint(header_chain)) {
+        LOG_ERROR << "[DGB-HEADERS] the mainnet checkpoint does not link: not starting";
+        return 1;
+    }
 
     // Embedded mempool — the in-process pool the work template selects from.
     // Declared HERE (ahead of embedded_coin) because the injected
@@ -657,6 +691,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                                              doge::coin::doge_genesis_header(testnet, false));
 
                 doge_aux_pool = std::make_unique<ltc::coin::Mempool>(core::coin::DOGE_LIMITS);
+                // Its templates take no tx until script checks are set
+                // (Mempool::set_script_flags, as main_ltc's DOGE pool): set
+                // them where this pool gets a tx feed and a view.
+                doge_aux_pool->require_script_flags();
 
                 // Register the embedded DOGE backend PRIMARY. AuxChainRPC
                 // (dogecoind) is a never-removed FALLBACK only when RPC creds
@@ -890,12 +928,21 @@ int run_node(const core::CoinParams& params, bool testnet,
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
     p2p_node.core::Server::listen(effective_p2p_port);
-    std::cout << "[DGB] sharechain peer listening on port "
-              << effective_p2p_port
-              << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
-              << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-              << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
-              << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+        std::cout << "[DGB] sharechain peer listening on port "
+                  << *bound
+                  << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
+    else
+        std::cout << "[DGB] sharechain NOT listening (bind :"
+                  << effective_p2p_port << " failed), outbound only, no addrme"
+                  << " — proto adv=" << dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                  << " min=" << dgb::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                  << " prefix=" << dgb::PoolConfig::DEFAULT_PREFIX_HEX << std::endl;
     p2p_node.start_outbound_connections();  // no-op until seed hosts exist
 
     // ── #82 dual-path won-block CLOSER: sharechain (pool) arm ─────────────
@@ -1064,14 +1111,45 @@ int run_node(const core::CoinParams& params, bool testnet,
         std::function<void(const uint256&, const std::vector<unsigned char>&,
                            const std::string&)>>();
 
+    // submitblock's own thread, for both won-block arms (the sharechain arm's
+    // broadcast_won_block below, the stratum arm's send_stratum_won_block):
+    // the thread that found the block (the io thread for a stratum submission
+    // and the share minted from it, the compute thread for a sharechain share;
+    // the share arms under the tracker lock) does not wait on digibyted.
+    // Declared after coin_node and coin_p2p, so it goes before them; closed at
+    // teardown.
+    auto won_block_rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();
+    // Closed on every way out of this scope, a throw included, before
+    // coin_node and the RPC go: the stratum server's and the tracker's
+    // functions hold the thread, and no job may run after them.
+    dgb::coin::WonBlockRpcCloser won_block_rpc_closer(won_block_rpc);
+    // Runs a submitblock job on that thread when digibyted's RPC is wired;
+    // false (nothing run) without it, or once the thread is closed.
+    auto post_won_block_rpc = [&coin_node, won_block_rpc](std::function<void()> job) -> bool {
+        if (!coin_node.has_rpc())
+            return false;
+        return won_block_rpc->post(std::move(job));
+    };
+    // The found-block record job (telemetry) on the same thread, after the
+    // submit jobs handed before it; skipped when the thread closes first.
+    // false (the caller runs it) without digibyted's RPC, or once closed.
+    auto post_won_block_report = [&coin_node, won_block_rpc](std::function<void()> job) -> bool {
+        if (!coin_node.has_rpc())
+            return false;
+        return won_block_rpc->post_report(std::move(job));
+    };
+
     auto dgb_on_block_found = dgb::coin::make_on_block_found(
         /*reconstruct=*/std::move(faithful_reconstruct),
-        /*p2p_relay=*/[&ioc, &coin_p2p, no_p2p_relay](const std::vector<unsigned char>& block_bytes) {
+        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay),
+                       no_p2p_relay](const std::vector<unsigned char>& block_bytes) {
             // #82 PRIMARY arm: relay the won block over the embedded coin-daemon
-            // P2P producer. The sink fires from the compute thread, so post the
-            // peer write onto the io thread (NodeP2P is single-thread-confined).
-            // No-op when --coin-daemon is absent (coin_p2p null) — the RPC
-            // fallback below still fires (dual-path rule).
+            // P2P producer, on the io thread (NodeP2P is single-thread-confined):
+            // make_io_relay dispatches it, inline when the share was found on
+            // the io thread (a share minted from a stratum submission), else
+            // queued to it (the compute thread). No-op when --coin-daemon is
+            // absent (coin_p2p null) — the RPC fallback below still fires
+            // (dual-path rule).
             //
             // --no-p2p-relay (#82 ARM B isolation): suppress ONLY this embedded
             // P2P-relay arm and leave the external-digibyted submitblock seam
@@ -1084,10 +1162,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                           << std::endl;
                 return;
             }
-            if (!coin_p2p) return;
-            io::post(ioc, [&coin_p2p, bytes = block_bytes]() {
-                if (coin_p2p) coin_p2p->submit_block_p2p_raw(bytes);
-            });
+            relay(block_bytes);
         },
         /*seam=*/&coin_node,                       // external-digibyted submitblock fallback
         /*on_found=*/[found_block_report](const uint256& sh,
@@ -1096,7 +1171,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             // Forward to the dashboard/verdict producer once it is bound (below,
             // under --http). No-op while unbound. Telemetry only.
             if (*found_block_report) (*found_block_report)(sh, bytes, hex);
-        });
+        },
+        /*post_rpc=*/post_won_block_rpc);          // submitblock on won_block_rpc's thread
 
     // ARM A dispatch counter — wrap the closure so every won-block dispatch is
     // counted before it runs; a stalled P2P-relay arm shows dispatches==0.
@@ -1105,6 +1181,19 @@ int run_node(const core::CoinParams& params, bool testnet,
             bcast_telem->p2p_dispatches.fetch_add(1, std::memory_order_relaxed);
             dgb_on_block_found(share_hash);
         };
+    // Mainnet: only a share whose header the network can accept after its
+    // parent (parent_rules.hpp; the V4 bits are ported for mainnet). The header
+    // ingest below publishes the rules.
+    auto parent_rules = std::make_shared<dgb::coin::ParentRules>();
+    if (dgb_net == c2pool::dgb::DgbNetwork::MAINNET)
+        p2p_node.tracker().m_on_block_found = dgb::coin::check_found_block(
+            std::move(p2p_node.tracker().m_on_block_found), parent_rules,
+            [&reconstruct_tracker](const uint256& h) -> std::optional<dgb::coin::SmallBlockHeaderType> {
+                std::optional<dgb::coin::SmallBlockHeaderType> header;
+                if (reconstruct_tracker.chain.contains(h))
+                    reconstruct_tracker.chain.get_share(h).invoke([&](auto* obj) { header = obj->m_min_header; });
+                return header;
+            });
 
     // ── #82 dual-path won-block CLOSER: miner-facing Stratum standup ───────
     //
@@ -1156,6 +1245,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     auto header_tip_pub = std::make_shared<std::atomic<uint32_t>>(0);
     auto last_header_request = std::make_shared<std::chrono::steady_clock::time_point>();
     c2pool::dgb::HeaderIngestOptions header_opts;
+    // The Odo PoW key's interval: mainnet and regtest 10 days, testnet 1 day.
+    header_opts.odo_interval = c2pool::dgb::dgb_odo_interval(dgb_net);
     // The ingest's fork buffer, shared with every getheaders locator.
     auto header_fork = std::make_shared<c2pool::dgb::ForkBuffer>();
     header_opts.fork = header_fork;
@@ -1172,7 +1263,32 @@ int run_node(const core::CoinParams& params, bool testnet,
         *last_header_request = now;
         coin_p2p->send_getheaders(70019, c2pool::dgb::getheaders_locator(header_chain, dgb_genesis, header_fork.get()), uint256::ZERO);
     };
-    header_opts.on_tip = [header_tip_pub](uint32_t h) { header_tip_pub->store(h); };
+    header_opts.on_tip = [header_tip_pub, parent_rules, header_fork, &header_chain](uint32_t h) {
+        header_tip_pub->store(h);
+        parent_rules->publish(header_chain, *header_fork);
+    };
+    // A coin peer misbehaving on headers (header_ingest.hpp: DigiByte Core's
+    // Misbehaving, 100 to disconnect): the standalone header source drops it
+    // and dials the next (set below, posted: not inside the peer's own
+    // message handler); a --coin-daemon peer (the operator's digibyted) is
+    // kept and logged.
+    auto header_state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    header_opts.state = header_state;
+    // A peer's score is per connection: a message under a new one (the coin
+    // node's generation) starts a new score; one read on a dropped
+    // connection is dropped by the coin node (from_current_peer).
+    header_opts.connection_generation = [&coin_p2p]() -> uint64_t {
+        return coin_p2p ? coin_p2p->connection_generation() : 0;
+    };
+    auto coin_peer_misbehaving = std::make_shared<std::function<void(const std::string&)>>();
+    header_opts.on_misbehaving = [coin_peer_misbehaving, header_state](const std::string& why) {
+        if (*coin_peer_misbehaving) {
+            (*coin_peer_misbehaving)(why);
+        } else {
+            LOG_WARNING << "[DGB-HEADERS] the coin peer misbehaved (" << why << "): kept (--coin-daemon)";
+            header_state->new_peer();   // kept: its headers are read again
+        }
+    };
     auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);
     // Pass the fee-proof UTXO view (nullptr when the lane is disarmed) so a
     // relayed tx is fee-proved at ingest against the SAME view selection uses.
@@ -1471,8 +1587,9 @@ int run_node(const core::CoinParams& params, bool testnet,
         // re-sweep once the banked set is exhausted so a dead first pick — or a
         // peer that later drops — never wedges header sync at genesis.
         auto standalone_tried = std::make_shared<std::set<std::string>>();
+        auto standalone_current = std::make_shared<std::string>();
         auto dial_standalone_peer =
-            [&coin_p2p, &coin_peer_mgr, standalone_tried]() -> bool {
+            [&coin_p2p, &coin_peer_mgr, standalone_tried, standalone_current]() -> bool {
                 if (!coin_peer_mgr) return false;
                 auto cands = coin_peer_mgr->get_peers_to_connect(*standalone_tried);
                 if (cands.empty()) {
@@ -1486,6 +1603,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 }
                 const auto& ep = cands.front();
                 standalone_tried->insert(ep.to_string());
+                *standalone_current = ep.to_string();
                 std::cout << "[DGB] standalone header source: dialing coin peer "
                           << ep.to_string() << " (no external digibyted)"
                           << std::endl;
@@ -1494,6 +1612,36 @@ int run_node(const core::CoinParams& params, bool testnet,
             };
         // Initial dial now so the driver's first tick finds a handshaking peer.
         dial_standalone_peer();
+        // A peer that sent invalid headers: penalised in the peer set (not
+        // dialled again for a day), disconnected and not reconnected to, the
+        // next one dialled. Only while it is still the current peer: a drop
+        // queued for a peer already replaced does not touch the next one.
+        *coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,
+                                  dial_standalone_peer, header_state](const std::string& why) {
+            const std::string peer = *standalone_current;
+            boost::asio::post(ioc, [&coin_p2p, &coin_peer_mgr, peer, why, standalone_current,
+                                    dial_standalone_peer, header_state]() {
+                if (peer != *standalone_current)
+                    return;   // already replaced
+                if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {
+                    // The pinned local digibyted is never dropped (Core never
+                    // disconnects a manual peer): kept, logged.
+                    LOG_WARNING << "[DGB-HEADERS] the protected coin peer " << peer << " misbehaved (" << why
+                                << "): kept";
+                    header_state->new_peer();   // kept: its headers are read again
+                    return;
+                }
+                LOG_WARNING << "[DGB-HEADERS] disconnecting coin peer " << peer << ": " << why;
+                if (coin_peer_mgr && !peer.empty())
+                    coin_peer_mgr->notify_misbehaving(peer);
+                if (coin_p2p) {
+                    coin_p2p->stop_reconnect();   // its 30 s reconnect would dial it again
+                    coin_p2p->disconnect();
+                }
+                standalone_current->clear();
+                dial_standalone_peer();
+            });
+        };
 
         // ── Standalone header-sync driver ────────────────────────────────────
         //   (a) kickstart: getheaders(locator=[genesis]) on a fresh handshake so
@@ -1591,36 +1739,42 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << "s no-progress failover)" << std::endl;
     }
 
-    // submitblock-RPC arm of the #82 dual-path broadcaster, driven from the
-    // miner-facing Stratum path. Reuses the SAME coin_node seam declared above
-    // p2p_node (the sharechain arm shares it). rpc.cpp:387 submit_block_hex is
-    // REAL, not a stub.
+    // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
+    // coin P2P peer and to digibyted's submitblock at once, neither waiting on
+    // the other. The relay goes through make_io_relay, as the sharechain arm's:
+    // the stratum session runs on the io thread, so the block is in the coin
+    // peer's write queue before this returns, ahead of the share mint and the
+    // merged (DOGE) check the work source runs next. submitblock runs on
+    // won_block_rpc's thread (only with digibyted's RPC wired), so a slow
+    // daemon holds none of them.
+    // --no-p2p-relay drops only the relay. Reuses the coin_node seam the
+    // sharechain arm shares; NodeRPC serializes its requests.
     auto stratum_submit_fn =
-        [&coin_node, bcast_telem](const std::vector<unsigned char>& block_bytes,
-                     uint32_t height) -> bool {
-            const std::string block_hex = HexStr(block_bytes);
+        [relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay), post_won_block_rpc,
+         &coin_node, bcast_telem](const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
             std::cout << "[DGB-STRATUM-BLOCK] won block height=" << height
                       << " bytes=" << block_bytes.size()
-                      << " — dispatching via submitblock-RPC arm" << std::endl;
-            // The sharechain P2P-relay arm (m_on_block_found ->
-            // reconstruct_won_block -> broadcast_won_block) is bound above with
-            // the FAITHFUL template-based reconstruct closure (#280, wired here):
-            // share fields (#279) + regenerated gentx (#173) + the captured-GBT
-            // template's non-coinbase set (#271, empty until the embedded feed
-            // lands). That arm reconstructs + broadcasts a won pool block
-            // INDEPENDENTLY of this Stratum submitblock fallback.
-            const bool ok =
-                coin_node.submit_block_hex(block_hex, /*ignore_failure=*/false);
-            // ARM B telemetry — dashboard-visible submitblock-RPC arm state.
-            bcast_telem->rpc_submits.fetch_add(1, std::memory_order_relaxed);
-            bcast_telem->rpc_ever.store(true, std::memory_order_relaxed);
-            bcast_telem->rpc_last_ok.store(ok, std::memory_order_relaxed);
-            if (!ok)
-                std::cout << "[DGB-STRATUM-BLOCK] submitblock arm reached NO sink "
-                             "(no embedded backend / no digibyted RPC wired yet) "
-                             "— sharechain P2P-relay arm reconstructs+broadcasts independently"
-                          << std::endl;
-            return ok;
+                      << " — dispatching: P2P relay and submitblock-RPC at once" << std::endl;
+            dgb::coin::StratumWonBlock d;
+            d.post_p2p = relay;
+            d.post_rpc = post_won_block_rpc;
+            d.rpc_submit = [&coin_node](const std::string& hex) {
+                return coin_node.submit_block_hex(hex, /*ignore_failure=*/false);
+            };
+            d.on_rpc_done = [bcast_telem, height](bool ok, bool p2p_sent) {
+                // ARM B telemetry — dashboard-visible submitblock-RPC arm state.
+                bcast_telem->rpc_submits.fetch_add(1, std::memory_order_relaxed);
+                bcast_telem->rpc_ever.store(true, std::memory_order_relaxed);
+                bcast_telem->rpc_last_ok.store(ok, std::memory_order_relaxed);
+                std::cout << "[DGB-STRATUM-BLOCK] submitblock-RPC height=" << height
+                          << (ok ? " ok" : " refused or not answered")
+                          << " (P2P relay " << (p2p_sent ? "sent" : "off") << ")" << std::endl;
+            };
+            const auto sent = dgb::coin::send_stratum_won_block(d, block_bytes);
+            std::cout << "[DGB-STRATUM-BLOCK] height=" << height
+                      << " p2p=" << (sent.p2p ? "sent" : "off")
+                      << " rpc=" << (sent.rpc ? "started" : "off (no digibyted RPC)") << std::endl;
+            return sent.any();
         };
 
     // DGBWorkSource holds non-owning refs to chain + mempool; both outlive it
@@ -1682,6 +1836,40 @@ int run_node(const core::CoinParams& params, bool testnet,
                         << "' is not a valid DGB address — node-owner fee DISABLED";
         }
     }
+
+    // Operator decision (2026-11-27): DGB is HELD at V35 until a flag day
+    // (dgb::DgbVersionPolicy): without --v36-ratchet the node mints V35 and
+    // votes 35, and no ratchet state is read or written. With it, the
+    // AutoRatchet (the producer below). The policy keeps its own mutex (stratum sessions
+    // build coinbases concurrently under the SHARED tracker lock).
+    const std::string ratchet_path =
+        (core::filesystem::config_path() / net_subdir / "v36_ratchet.json").string();
+    auto dgb_versions = std::make_shared<dgb::DgbVersionPolicy>(v36_ratchet, ratchet_path);
+    if (auto* r = dgb_versions->ratchet()) {
+        LOG_INFO << "[AutoRatchet] Initialized (--v36-ratchet): state="
+                 << dgb::ratchet_state_str(r->state())
+                 << " base=V" << dgb::DGB_BASE_VERSION
+                 << " target=V" << dgb::DGB_TARGET_VERSION
+                 << " file=" << ratchet_path;
+    } else {
+        LOG_INFO << "[AutoRatchet] OFF: DGB shares are V35, voting 35 (the V36 ratchet needs --v36-ratchet)";
+        if (dgb_versions->stale_state_file_ignored())
+            LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
+                        << " exists and is IGNORED while --v36-ratchet is off";
+    }
+#ifdef AUX_DOGE
+    // While DGB is on V35 its shares vote 35 and carry no DOGE address: the
+    // node's own DOGE payouts count them at their DGB payout key (operator
+    // rule 2026-11-29, as BTC/NMC: P2PKH as is, P2WPKH as the P2PKH of its
+    // hash, P2SH split by the DOGE P2SH rule; a named DOGE address from V36),
+    // only while the node mints V35 (the version policy). Node-local: the V36
+    // merged commitment and payout hash keep p2pool's. Only with --merged DOGE.
+    // Set before the DOGE payout provider is wired below: no payout is
+    // read before the rule is in place.
+    if (mm_manager)
+        p2p_node.tracker().set_pre_v36_parent_key_payouts(
+            true, [dgb_versions]() { return dgb_versions->mint_version_peek() < 36; });
+#endif // AUX_DOGE
 
 #ifdef AUX_DOGE
     // Arm the #1413 DGBWorkSource merged-mining seams: once bound, every built
@@ -1833,26 +2021,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // persists per-coin under <net_subdir>/v36_ratchet.json so a crossed node
     // never regresses on restart.
     //
-    // Operator decision (2026-11-27): DGB is HELD at V35 until a flag day
-    // (dgb::DgbVersionPolicy): without --v36-ratchet the node mints V35 and
-    // votes 35, and no ratchet state is read or written. With it, the
-    // AutoRatchet as above. The policy keeps its own mutex (stratum sessions
-    // build coinbases concurrently under the SHARED tracker lock).
-    const std::string ratchet_path =
-        (core::filesystem::config_path() / net_subdir / "v36_ratchet.json").string();
-    auto dgb_versions = std::make_shared<dgb::DgbVersionPolicy>(v36_ratchet, ratchet_path);
-    if (auto* r = dgb_versions->ratchet()) {
-        LOG_INFO << "[AutoRatchet] Initialized (--v36-ratchet): state="
-                 << dgb::ratchet_state_str(r->state())
-                 << " base=V" << dgb::DGB_BASE_VERSION
-                 << " target=V" << dgb::DGB_TARGET_VERSION
-                 << " file=" << ratchet_path;
-    } else {
-        LOG_INFO << "[AutoRatchet] OFF: DGB shares are V35, voting 35 (the V36 ratchet needs --v36-ratchet)";
-        if (dgb_versions->stale_state_file_ignored())
-            LOG_WARNING << "[AutoRatchet] a persisted ratchet state " << ratchet_path
-                        << " exists and is IGNORED while --v36-ratchet is off";
-    }
+    // The version policy (dgb_versions) is made above, before the DOGE
+    // wiring: the V35 DOGE payout rule reads it.
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
@@ -1883,6 +2053,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.block_bits        = block.bits;
                 req.block_value       = block.value;
                 req.local_hash_rate   = block.local_hash_rate;
+                req.share_difficulty  = block.share_difficulty;   // the login's "/N"
                 req.now               = static_cast<uint32_t>(std::time(nullptr));
                 // --give-author's, or a split job's own (decide_job_payout):
                 // the ref_hash commits to it.
@@ -1928,7 +2099,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc, &template_capture](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -1949,7 +2120,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, in,
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, in,
                                 hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
@@ -1965,6 +2136,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // Our own block: the found-block hook always dispatches it
+                    // (parent_rules.hpp).
+                    if (!share_hash.IsNull() && in.won_block)
+                        parent_rules->note_own(share_hash);
                     // A share that is a block: its body (the job's
                     // transactions) for the won-block rebuild, whose header
                     // hash is the share's only with these. Recorded before
@@ -2176,8 +2351,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         };
+        // Held from the start: no work before a template is first servable
+        // (the header chain at its tip, or digibyted's GBT), so a restart on
+        // a stale tip serves no job on an old prevhash.
         auto gate = std::make_shared<dgb::WorkGateState>();
-        gate->last_contact = steady_sec();
+        dgb::work_gate_start(*work_source);
         stop_work_gate = dgb::start_periodic(ioc, dgb::kWorkGateTick,
             [&p2p_node, &coin_p2p, srv, ws = work_source.get(), cell = stratum_best_share, require_peers,
              steady_sec, gate]() {
@@ -2414,6 +2592,9 @@ int run_node(const core::CoinParams& params, bool testnet,
     // dashboard + graph_db stat-log path does not require it (a live adapter is a
     // follow-up slice). Blockchain::DIGIBYTE selects the DGB (Scrypt) graph_db pairing.
     std::unique_ptr<core::WebServer> web_server;
+    // The found-block records on won_block_rpc's thread use web_server's
+    // MiningInterface: on a throw, the thread is closed before web_server goes.
+    dgb::coin::WonBlockRpcCloser won_block_rpc_web_closer(won_block_rpc);
     std::shared_ptr<io::steady_timer> stats_timer;
     if (http_port != 0) {
         web_server = std::make_unique<core::WebServer>(
@@ -2432,7 +2613,14 @@ int run_node(const core::CoinParams& params, bool testnet,
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // 0, not stratum_port: run_node binds its own core::StratumServer on
+        // stratum_port (DGBWorkSource, with --stratum-http / --stratum-tls);
+        // a nonzero value here makes WebServer::start() build a second one on
+        // the same port (start_stratum_server), whose bind fails "Address
+        // already in use". The call stays: the WebServer ctor's default
+        // stratum port is http_port + 10. The dashboard's worker port is
+        // set_worker_port below (as main_bip110 / main_dash).
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
@@ -2911,23 +3099,37 @@ int run_node(const core::CoinParams& params, bool testnet,
         // header (sha256d) -- distinct from the scrypt PoW digest AND from the
         // share hash, and it is the key digibyted getblockheader answers on.
         // Runs strictly AFTER both broadcast arms; never gates a broadcast.
-        *found_block_report =
-            [mi, &header_chain, block_id = params.block_hash_func](
+        // Two steps (make_found_block_report): what belongs to the moment of
+        // the find -- the block hash, the height, the time, the network
+        // difficulty -- is taken on the thread that found the block, at once;
+        // the record (record_found_block asks digibyted for the header) runs
+        // on won_block_rpc's thread after the block's submit, with those
+        // values, or on the finding thread without digibyted's RPC.
+        *found_block_report = dgb::coin::make_found_block_report<FoundBlockAt>(
+            [mi, header_tip_pub, block_id = params.block_hash_func](
                 const uint256& /*share_hash*/,
                 const std::vector<unsigned char>& block_bytes,
-                const std::string& /*block_hex*/) {
-                if (block_bytes.size() < 80) return;   // no header -> nothing to key on
-                uint256 block_hash = block_id(
+                const std::string& /*block_hex*/) -> std::optional<FoundBlockAt> {
+                if (block_bytes.size() < 80) return std::nullopt;   // no header -> nothing to key on
+                FoundBlockAt at;
+                at.block_hash = block_id(
                     std::span<const unsigned char>(block_bytes.data(), 80));
-                // Height of the block we just won == the pool tip + 1. header_chain
-                // is not yet fed (M3), so this is base (0) until the embedded
-                // header-ingest lands -- display only; the RPC verdict keys on the
-                // hash, not the height.
-                uint64_t height = header_chain.next_block_height();
+                // Height of the block we just won == the header chain's tip + 1,
+                // as the header ingest last published it (an atomic: the
+                // finding thread may be the compute thread, and the io thread
+                // feeds the chain); 0 before the first header. Display only;
+                // the RPC verdict keys on the hash, not the height.
+                const uint32_t tip = header_tip_pub->load();
+                at.height = tip ? uint64_t(tip) + 1 : 0;
+                at.time = static_cast<uint64_t>(std::time(nullptr));
+                at.network_difficulty = mi->get_network_difficulty();
+                return at;
+            },
+            [mi](const FoundBlockAt& at) {
                 mi->record_found_block(
-                    height, block_hash, static_cast<uint64_t>(std::time(nullptr)),
-                    /*chain=*/"DGB", /*miner=*/"", /*share_hash=*/block_hash.GetHex(),
-                    mi->get_network_difficulty(), /*share_difficulty=*/0.0,
+                    at.height, at.block_hash, at.time,
+                    /*chain=*/"DGB", /*miner=*/"", /*share_hash=*/at.block_hash.GetHex(),
+                    at.network_difficulty, /*share_difficulty=*/0.0,
                     // Pool hashrate 0 -> record_found_block reads the
                     // sharechain pool estimator. This site passed
                     // get_local_hashrate(): this node's OWN stratum rate in a
@@ -2935,27 +3137,27 @@ int run_node(const core::CoinParams& params, bool testnet,
                     // was measured against one node's miners, not the pool.
                     /*pool_hashrate=*/0.0, /*subsidy=*/0);
                 // Arm the post-broadcast confirm/orphan poller. Telemetry only.
-                mi->schedule_block_verification(block_hash.GetHex());
+                mi->schedule_block_verification(at.block_hash.GetHex());
                 std::cout << "[DGB] recorded found block hash="
-                          << block_hash.GetHex().substr(0, 16)
+                          << at.block_hash.GetHex().substr(0, 16)
                           << " -- confirm/orphan poller armed" << std::endl;
-            };
+            },
+            post_won_block_report);
 
         // VERDICT. Resolve a recorded found block against the chain: >0 accepted
         // (best-chain depth / confirmations), <0 orphaned (off the active chain),
-        // 0 pending (not yet buried, or the chain cannot answer). DAEMONLESS-first
-        // (embedded HeaderChain) is DEFERRED to M3: header_chain is not yet fed
-        // (block_hash stays 0, tip_hash()==nullopt), so a header-chain arm could
-        // only ever return pending today and would be inert-until-fed -- it lands
-        // with the header-ingest slice, not as dead code now. The LIVE verdict
-        // source is the external digibyted getblockheader RPC (rpc.cpp).
+        // 0 pending (not yet buried, or the chain cannot answer). The embedded
+        // HeaderChain is fed by the header ingest, but it is a rolling window
+        // with no by-hash index, so it cannot place a recorded block by its
+        // hash. The LIVE verdict source is the external digibyted
+        // getblockheader RPC (rpc.cpp).
         // The block's OWN difficulty and time, by hash: a recorded block's
         // network difficulty is its header's nBits (the record above passes
         // the live reading, which record_found_block replaces as soon as the
         // header can be had). The embedded header chain keeps no by-hash
-        // index and is not fed yet (M3), so, like the verdict below, the
-        // source is digibyted getblockheader; without an RPC the lookups
-        // answer 0 and the live reading stands. Display only.
+        // index, so, like the verdict below, the source is digibyted
+        // getblockheader; without an RPC the lookups answer 0 and the live
+        // reading stands. Display only.
         {
             auto header_field = [rp = rpc.get()](const std::string& hash_hex,
                                                  const char* field) -> nlohmann::json {
@@ -2983,9 +3185,9 @@ int run_node(const core::CoinParams& params, bool testnet,
                     auto t = header_field(hash_hex, "time");
                     return t.is_number_unsigned() ? t.get<uint32_t>() : 0;
                 });
-            // The found-block record above stores header_chain's next height,
-            // which is its base (0) until the header ingest lands: the row
-            // takes its real height from digibyted once the block confirms.
+            // The found-block record above stores the header chain's tip + 1
+            // at the find (0 before the first header): the row takes its
+            // real height from digibyted once the block confirms.
             mi->set_block_height_lookup(
                 [header_field](const std::string& hash_hex) -> uint64_t {
                     auto h = header_field(hash_hex, "height");
@@ -3115,10 +3317,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     // objects it references (header_chain / mempool / coin_node) are still
     // alive — explicit reset keeps destruction order safe (stratum_server was
     // declared first, so it would otherwise outlive them).
+    // Waits for the submitblock jobs still queued and the job running, and
+    // skips the found-block records not yet started, before the report hook
+    // is unbound: NodeRPC's request deadline bounds each, except a reconnect,
+    // which it does not bound.
+    won_block_rpc->close();
     if (found_block_report) *found_block_report = nullptr;  // #995: unbind before mi dies
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
     if (stop_coin_header_driver) stop_coin_header_driver();
+    // The owner drops the coin P2P driver: stopped first, so a connect still
+    // pending (it pins the driver) is closed unused, never adopted.
+    if (coin_p2p) coin_p2p->stop();
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);

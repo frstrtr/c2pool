@@ -2754,6 +2754,24 @@
     </footer>
     
     <script>
+        // BEGIN c2pShareHref
+        // The share detail page for `hash`, on the same node this dashboard
+        // reads. Behind a multipool proxy (dash.voidbind: /api/<id>/* is one
+        // share chain's node, the site root is another) the dashboard talks
+        // to /api/<id> (multipool.js: ?api= pin or the active tab), but a bare
+        // share.html#<hash> page started on the site root, so it asked the
+        // wrong chain's node and every share of the other chain said "Share
+        // not found". share.html loads multipool.js too, so passing the same
+        // /api/<id> as ?api= pins it to the right node. Anything that is not a
+        // plain same-origin /api/<id> route (direct mode: '' or a full URL)
+        // keeps the plain link.
+        function c2pShareHref(hash, apiBase) {
+            var base = arguments.length > 1 ? apiBase : window.multipoolApiBase;
+            var q = (typeof base === 'string' && /^\/api\/[a-z0-9_-]{1,32}$/.test(base))
+                ? '?api=' + encodeURIComponent(base) : '';
+            return 'share.html' + q + '#' + hash;
+        }
+        // END c2pShareHref
         // BEGIN c2pLayout
         // Treemap layout: the one squarify in web-static, loaded in <head>
         // as sharechain-explorer/dist/layout.js (global C2PLayout). The
@@ -7628,7 +7646,7 @@
             onClick: function(e) {
                 var idx = this.hitTest(e);
                 if (idx >= 0 && this.shares[idx].H) {
-                    window.open('share.html#' + this.shares[idx].H, '_blank');
+                    window.open(c2pShareHref(this.shares[idx].H), '_blank');
                 }
             },
 
@@ -8164,7 +8182,7 @@
                             // http(s) only: the URL is a server field.
                             var u = mod.safeExplorerUrl(s.block.explorer_url);
                             if (u) window.open(u, '_blank', 'noopener');
-                        } else if (s.H) window.open('share.html#' + s.H, '_blank');
+                        } else if (s.H) window.open(c2pShareHref(s.H), '_blank');
                     }
                 });
                 return { mod: mod, view: view };
@@ -8698,7 +8716,7 @@
 
             // Click → share detail page
             cell.addEventListener('click', function() {
-                window.open('share.html#' + fullHash, '_blank');
+                window.open(c2pShareHref(fullHash), '_blank');
             });
 
             // Tooltip + PPLNS treemap — reuse defrag tooltip and zoom

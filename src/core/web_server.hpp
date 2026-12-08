@@ -275,7 +275,17 @@ public:
     inline static thread_local bool t_direct_local_request = false;
     // The aux chain a getblocktemplate params names, if not the node's own.
     std::optional<std::string> aux_template_chain(const nlohmann::json& params) const;
-    nlohmann::json submitblock(const std::string& hex_data, const std::string& request_id = "");
+    // `solved_header_hex`: the 80-byte header (hex) whose proof of work the
+    // caller has verified (mining_submit). With no daemon to judge the block
+    // (embedded node), any other header is checked first (block_work_ok).
+    nlohmann::json submitblock(const std::string& hex_data, const std::string& request_id = "",
+                               const std::string& solved_header_hex = "");
+
+    // Whether an 80-byte block header meets the network's proof-of-work target:
+    // the cached template's, when the header is built on the template's parent;
+    // else four times that target, the most one retarget moves it. False with
+    // no template to take the bits from.
+    bool block_work_ok(const std::vector<unsigned char>& header80) const;
 
     // Recent-won-block dedup (#886). Keyed on the BLOCK HASH (SHA256d of the
     // 80-byte header), NOT the prev-hash: many distinct valid blocks share one
@@ -432,6 +442,18 @@ public:
     nlohmann::json rest_broadcaster_status();        // /broadcaster_status — parent chain broadcaster
     nlohmann::json rest_merged_broadcaster_status(); // /merged_broadcaster_status — merged broadcaster
     nlohmann::json rest_network_difficulty();         // /network_difficulty — historical network diff
+    /// /network_difficulty?period=hour|day|week|month|year (#1142 item 11,
+    /// p2pool-dash web.py get_network_difficulty_samples parity). An empty
+    /// period keeps the legacy whole-history answer above.
+    nlohmann::json rest_network_difficulty(const std::string& period);
+    /// Pure windowing used by the period overload: samples are (ts, diff)
+    /// oldest-first. Unknown period reads as "day". Anchors the window start
+    /// with the last pre-window sample, appends the live diff at `now`,
+    /// downsamples long windows, and interpolates a sparse window to a fixed
+    /// point count. Display-only.
+    static nlohmann::json window_network_difficulty(
+        const std::vector<std::pair<double, double>>& samples,
+        double now, const std::string& period, double current_diff);
 
     // /web/ sub-endpoints (share chain inspection)
     nlohmann::json rest_web_heads();                 // /web/heads
@@ -2219,6 +2241,11 @@ private:
     void note_template_tx_refusal(const std::string& code, uint32_t height, size_t index,
                                   const std::string& txid, const std::string& detail, bool held);
 
+    // The miner mining_submit names for a login in the node's mode (solo: the
+    // solo address, else the login; pool: the login's primary address); the
+    // merged check of either submit path records it on a found aux block.
+    std::string submit_miner(const std::string& username) const;
+
     // Try submitting to merged-mined aux chains if their target is met.
     // Needs only the 80-byte parent header (first 160 hex chars of header_hex),
     // the coinbase parts and the merkle branches — never the block body.
@@ -2236,7 +2263,6 @@ private:
     
     // Internal state
     uint64_t m_work_id_counter;
-    std::map<std::string, nlohmann::json> m_active_work;
     bool m_testnet;  // Store testnet flag
     Blockchain m_blockchain;  // Store blockchain type
     std::string m_coin_label; // Raw configured coin string; fallback label for chains absent from the Blockchain enum
@@ -2961,6 +2987,16 @@ public:
         uint32_t version, const std::string& prevhash_hex,
         const std::string& nbits_hex,
         const std::vector<std::string>& merkle_branches) override;
+    /// IWorkSource overrides: the easiest aux target's difficulty (the merged
+    /// manager's check_difficulty(); 0 without one), and the merged check of
+    /// a submission the stratum session does not hand to mining_submit: the
+    /// header the job and the submission make, its scrypt (the gate's digest
+    /// when it is of these bytes), check_merged_mining. No share is made.
+    double merged_check_difficulty() const override;
+    void check_merged_submission(const std::string& username,
+                                 const std::string& extranonce1, const std::string& extranonce2,
+                                 const std::string& ntime, const std::string& nonce,
+                                 const JobSnapshot* job) override;
     // This binary fed the Best Share primary legs from its share tracker hook
     // before sidecar v3 (bip110; DASH is detected from its blockchain): a
     // v1/v2 primary all-time leg is a share target and is dropped at load.

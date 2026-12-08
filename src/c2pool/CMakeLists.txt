@@ -148,6 +148,12 @@ target_link_libraries(c2pool
 )
 target_link_libraries(c2pool c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# Script verification (core_script_verify -> btclibs_script, the vendored
+# Bitcoin Core interpreter) is linked into no binary yet. Build it with this
+# target anyway: the Windows and macOS CI jobs build only `c2pool`, and this is
+# how they compile the interpreter against their own libsecp256k1. Build order
+# only; the c2pool binary is unchanged.
+add_dependencies(c2pool core_script_verify)
 
 # Enhanced version with explicit name (for backward compatibility)
 add_executable(c2pool_enhanced main_ltc.cpp)
@@ -188,6 +194,12 @@ target_link_libraries(c2pool-ltc
 )
 target_link_libraries(c2pool-ltc c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool-ltc core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# core_script_verify: the LTC and DOGE pools check the scripts of the txs
+# they admit (Mempool::set_script_flags with core::coin::verify_tx_scripts).
+target_link_libraries(c2pool-ltc core_script_verify)
+# c2pool and c2pool_enhanced build main_ltc.cpp too.
+target_link_libraries(c2pool core_script_verify)
+target_link_libraries(c2pool_enhanced core_script_verify)
 
 # c2pool-btc: BTC SPV embedded p2pool — Phase B0 scaffold (stub entry).
 # Library `btc` is a clone of `ltc` with namespace renamed and CMake targets
@@ -528,8 +540,17 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # which needs the work source TU (and blake2b.c for its pow.hpp callers). FOLDED
 # into this EXISTING allowlisted target rather than a new add_executable -- a new
 # one would silently report "Not Run" (see merged PR #868).
+# Also (17) the work a miner gets on an EMPTY share chain with mempool serving
+# on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
+# PPLNS producer; with a priced tx the sharechain job is mineable and
+# coinbase-only.
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
+    bip110_relay_template_kat.cpp
+    bip110_template_finality_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
@@ -549,8 +570,10 @@ target_link_libraries(bip110_m3_serving_kat
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
     ${Boost_LIBRARIES}
+    Threads::Threads
 )
 add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
+
 
 # bip110_broadcaster_kat: M3 PR-C2 addrman-backed FOUND-BLOCK fan-out. Network-
 # free red/green over coin/broadcaster.hpp + broadcaster_full.hpp: discover

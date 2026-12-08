@@ -5,6 +5,7 @@
 #include "web_server.hpp"
 #include "stratum_server.hpp"
 #include "analytics_tag.hpp"   // set_analytics_id: only a measurement ID is served
+#include <system_error>
 #include <cctype>     // rewrite_payout_scheme_label: identifier-character test
 #include <algorithm>   // std::max — authorship only ever climbs, never downgrades
 #include <cctype>      // std::tolower — /found_block/<hash> case-folding
@@ -139,25 +140,33 @@ void MiningInterface::stop_background()
 void MiningInterface::setup_methods()
 {
     // Core mining methods - explicitly cast to MethodHandle
-    Add("getwork", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    // The methods that hand out or take work, and setmessageblob, answer direct
+    // local clients only (loopback, no proxy headers).
+    const auto require_direct_local = [](const char* method, const char* hint = "; remote miners use stratum") {
+        if (!t_direct_local_request)
+            throw jsonrpccxx::JsonRpcException(-1, std::string(method)
+                                                   + " answers direct local clients only" + hint);
+    };
+    Add("getwork", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("getwork");
         return getwork();
     }));
     
-    Add("submitwork", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("submitwork", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("submitwork");
         if (params.size() < 3) {
             throw jsonrpccxx::JsonRpcException(-1, "submitwork requires 3 parameters");
         }
         return submitwork(params[0], params[1], params[2]);
     }));
     
-    Add("getblocktemplate", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        nlohmann::json template_params = params.empty() ? nlohmann::json::array() : params;
-        if (aux_template_chain(template_params) && !t_direct_local_request)
-            throw jsonrpccxx::JsonRpcException(-1, "getblocktemplate for a merged chain is local-only");
-        return getblocktemplate(template_params);
+    Add("getblocktemplate", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("getblocktemplate");
+        return getblocktemplate(params.empty() ? nlohmann::json::array() : params);
     }));
     
-    Add("submitblock", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("submitblock", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("submitblock");
         if (params.empty()) {
             throw jsonrpccxx::JsonRpcException(-1, "submitblock requires hex data parameter");
         }
@@ -190,7 +199,8 @@ void MiningInterface::setup_methods()
         return mining_authorize(params[0], params[1]);
     }));
     
-    Add("mining.submit", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("mining.submit", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("mining.submit");
         if (params.size() < 5) {
             throw jsonrpccxx::JsonRpcException(-1, "mining.submit requires 5 parameters");
         }
@@ -219,7 +229,8 @@ void MiningInterface::setup_methods()
         return validate_coinbase(params[0]);
     }));
     
-    Add("getblockcandidate", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("getblockcandidate", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("getblockcandidate");
         return getblockcandidate(params);
     }));
     
@@ -231,7 +242,8 @@ void MiningInterface::setup_methods()
         return getminerstats();
     }));
 
-    Add("setmessageblob", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("setmessageblob", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
+        require_direct_local("setmessageblob", "");
         if (params.empty()) {
             throw jsonrpccxx::JsonRpcException(-1, "setmessageblob requires hex blob parameter");
         }
@@ -1837,7 +1849,19 @@ MiningInterface::build_job_coinbase(
     if (tmpl.contains("bits"))
         bits = static_cast<uint32_t>(std::stoul(
             tmpl["bits"].get<std::string>(), nullptr, 16));
-    uint32_t timestamp = tmpl.value("curtime", uint32_t(0));
+    // The template's curtime: an integer above zero, else 0 (none). The
+    // ref_hash timestamp and the job header's curtime are this one value.
+    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
+        const auto it = tmpl.find("curtime");
+        if (it == tmpl.end())
+            return 0;
+        if (it->is_number_unsigned())
+            return static_cast<uint32_t>(it->get<uint64_t>());
+        if (it->is_number_integer() && it->get<int64_t>() > 0)
+            return static_cast<uint32_t>(it->get<int64_t>());
+        return 0;
+    }();
+    uint32_t timestamp = tmpl_curtime;
 
     std::vector<uint256> branches_u256;
     branches_u256.reserve(ws.merkle_branches.size());
@@ -1981,6 +2005,36 @@ MiningInterface::build_job_coinbase(
     // The generation's shared tx hex: every job of every session built on
     // this template points at the same vector.
     snap.tx_data = ws.tx_data;
+    // The header this coinbase belongs to, from the same frozen template
+    // (tmpl is ws.tmpl, the one the coinbase's height and the ref_hash's bits
+    // and timestamp were read from; WorkSnapshot::has_header: the session
+    // issues them as one job). Only a template naming a non-zero parent,
+    // non-zero bits and a height; else none, and a job under
+    // require_job_snapshot is held. A field of another type reads as absent.
+    {
+        const auto str = [&tmpl](const char* key) {
+            const auto it = tmpl.find(key);
+            return it != tmpl.end() && it->is_string() ? it->get<std::string>() : std::string();
+        };
+        const std::string prev_hex = str("previousblockhash");
+        const std::string bits_hex = str("bits");
+        const auto height_it = tmpl.find("height");
+        const auto version_it = tmpl.find("version");
+        const bool prev_ok = !prev_hex.empty() && prev_hex.find_first_not_of('0') != std::string::npos;
+        const bool bits_ok = !bits_hex.empty() && bits_hex.find_first_not_of('0') != std::string::npos;
+        const bool height_ok = height_it != tmpl.end() && height_it->is_number_integer()
+                               && height_it->get<int64_t>() > 0;
+        if (prev_ok && bits_ok && height_ok) {
+            snap.has_header = true;
+            snap.gbt_prevhash = prev_hex;
+            snap.header_version = version_it != tmpl.end() && version_it->is_number_integer()
+                                      ? static_cast<uint32_t>(version_it->get<int64_t>())
+                                      : 0x20000000u;
+            snap.block_nbits_hex = bits_hex;
+            snap.curtime = tmpl_curtime;
+            snap.height = static_cast<uint32_t>(height_it->get<int64_t>());
+        }
+    }
     return {std::move(cb1), std::move(cb2), std::move(snap)};
 }
 
@@ -2715,9 +2769,7 @@ nlohmann::json MiningInterface::getwork(const std::string& request_id)
         {"difficulty", current_difficulty}
     };
     
-    // Store work for later validation
-    std::string work_id = std::to_string(m_work_id_counter++);
-    m_active_work[work_id] = work;
+    const std::string work_id = std::to_string(m_work_id_counter++);
     
     LOG_INFO << "Provided work to miner, work_id=" << work_id << ", difficulty=" << current_difficulty;
     return work;
@@ -2881,7 +2933,34 @@ void MiningInterface::mark_block_submitted(const uint256& block_hash)
         m_recent_submitted_blocks.pop_front();
 }
 
-nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const std::string& request_id)
+bool MiningInterface::block_work_ok(const std::vector<unsigned char>& header80) const
+{
+    if (header80.size() != 80)
+        return false;
+    uint256 target, parent, template_parent;
+    std::memcpy(parent.data(), header80.data() + 4, 32);
+    {
+        std::lock_guard<std::mutex> lock(m_work_mutex);
+        if (!m_cached_template.is_object() || !m_cached_template.contains("bits")
+            || !m_cached_template["bits"].is_string())
+            return false;
+        target = chain::bits_to_target(static_cast<uint32_t>(
+            std::stoul(m_cached_template["bits"].get<std::string>(), nullptr, 16)));
+        template_parent.SetHex(m_cached_template.value("previousblockhash", std::string()));
+    }
+    if (target.IsNull())
+        return false;
+    char digest[32];
+    scrypt_header(header80.data(), digest);
+    uint256 pow;
+    std::memcpy(pow.begin(), digest, 32);
+    if (parent != template_parent)
+        pow >>= 2;   // a quarter of the hash against the target: four times the target
+    return pow <= target;
+}
+
+nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const std::string& request_id,
+                                            const std::string& solved_header_hex)
 {
     // Every found-block callback goes through here. The callback records the
     // row from the header alone; the explorer body fields (#946 coinbase_txid,
@@ -2910,6 +2989,10 @@ nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const s
     //   bytes 72-75: nbits     (uint32 LE)
     //   bytes 76-79: nonce     (uint32 LE)
     auto header_bytes = ParseHex(hex_data.substr(0, 160));
+    if (header_bytes.size() != 80) {
+        LOG_ERROR << "[LTC] submitblock: the block header is not hex";
+        return {{"error", "block header is not hex"}};
+    }
 
     // Extract prev_block_hash (bytes 4..35), reversed for display/comparison
     uint256 submitted_prev_hash;
@@ -3014,6 +3097,14 @@ nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const s
             return {{"error", std::string(e.what())}};
         }
     } else if (m_coin_node && m_coin_node->is_embedded()) {
+        // No daemon judges the block here, so its header must carry the
+        // network's proof of work before anything is recorded, announced,
+        // written or relayed.
+        if (ParseHex(solved_header_hex) != header_bytes && !block_work_ok(header_bytes)) {
+            LOG_WARNING << "[EMB-LTC] submitblock: the header does not meet the network's"
+                        << " proof-of-work target; not recorded, not relayed";
+            return {{"error", "high-hash"}};
+        }
         // Phase 4 embedded mode: no daemon — relay the block directly via P2P.
         // on_block_relay is wired to CoinBroadcaster::submit_block_raw().
         size_t block_size = hex_data.size() / 2;
@@ -3038,6 +3129,46 @@ nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const s
             }
         }
 
+        // Thread the slow parts (P2P relay + RPC) so stratum isn't blocked.
+        // P2P relay runs FIRST — fast propagation is critical for block acceptance.
+        // RPC runs SECOND — provides accept/reject feedback but is not time-critical.
+        auto rpc_fn   = m_rpc_submit_fallback;
+        auto relay_fn = m_on_block_relay;
+        // Shared, so starting the thread copies no block.
+        const auto hex_copy = std::make_shared<const std::string>(hex_data);
+        // 1) P2P relay to all connected peers — time-critical for acceptance
+        const auto relay_p2p = [relay_fn, hex_copy]() {
+            if (relay_fn) {
+                try {
+                    relay_fn(*hex_copy);
+                    LOG_INFO << "[EMB-LTC] P2P block relay dispatched";
+                } catch (const std::exception& e) {
+                    LOG_ERROR << "[EMB-LTC] P2P relay exception: " << e.what();
+                }
+            } else {
+                LOG_WARNING << "[EMB-LTC] No P2P relay callback — block not broadcast!";
+            }
+        };
+        try {
+            std::thread([relay_p2p, rpc_fn, hex_copy]() {
+                relay_p2p();
+                // 2) RPC submitblock (if configured) — accept/reject feedback
+                if (rpc_fn) {
+                    std::string rpc_err = rpc_fn(*hex_copy);
+                    if (rpc_err.empty()) {
+                        LOG_INFO << "[EMB-LTC] submitblock via RPC: ACCEPTED";
+                    } else {
+                        LOG_WARNING << "[EMB-LTC] submitblock via RPC: REJECTED — " << rpc_err;
+                    }
+                }
+            }).detach();
+        } catch (const std::exception& e) {
+            // The RPC part is skipped: it can wait on the daemon.
+            LOG_ERROR << "[EMB-LTC] no thread for the block relay (" << e.what()
+                      << "): P2P relay on this thread";
+            relay_p2p();
+        }
+
         // Save block hex to file for manual submitblock testing. Kept at a
         // fixed /tmp path (NOT re-rooted under --data-dir): it is a transient
         // manual-test artifact, and routing an env/CLI-derived path into a
@@ -3058,38 +3189,15 @@ nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const s
         // Fire the single found-block callback synchronously (embedded has no
         // synchronous daemon verdict — it relays via P2P and does async RPC
         // feedback below). A stale/race block is recorded as ORPHAN (253); a fresh
-        // block as WON (0). The block is still relayed via P2P regardless.
-        if (m_on_block_submitted && hex_data.size() >= 160)
-            fire_block_submitted(is_stale ? 253 : 0);
-
-        // Thread the slow parts (P2P relay + RPC) so stratum isn't blocked.
-        // P2P relay runs FIRST — fast propagation is critical for block acceptance.
-        // RPC runs SECOND — provides accept/reject feedback but is not time-critical.
-        auto rpc_fn   = m_rpc_submit_fallback;
-        auto relay_fn = m_on_block_relay;
-        std::string hex_copy = hex_data;
-        std::thread([rpc_fn, relay_fn, hex_copy]() {
-            // 1) P2P relay to all connected peers — time-critical for acceptance
-            if (relay_fn) {
-                try {
-                    relay_fn(hex_copy);
-                    LOG_INFO << "[EMB-LTC] P2P block relay dispatched";
-                } catch (const std::exception& e) {
-                    LOG_ERROR << "[EMB-LTC] P2P relay exception: " << e.what();
-                }
-            } else {
-                LOG_WARNING << "[EMB-LTC] No P2P relay callback — block not broadcast!";
+        // block as WON (0). The relay has started by here, and a record that
+        // throws is logged: the block counts as submitted either way.
+        if (m_on_block_submitted && hex_data.size() >= 160) {
+            try {
+                fire_block_submitted(is_stale ? 253 : 0);
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[EMB-LTC] recording the submitted block failed: " << e.what();
             }
-            // 2) RPC submitblock (if configured) — accept/reject feedback
-            if (rpc_fn) {
-                std::string rpc_err = rpc_fn(hex_copy);
-                if (rpc_err.empty()) {
-                    LOG_INFO << "[EMB-LTC] submitblock via RPC: ACCEPTED";
-                } else {
-                    LOG_WARNING << "[EMB-LTC] submitblock via RPC: REJECTED — " << rpc_err;
-                }
-            }
-        }).detach();
+        }
     } else {
         LOG_WARNING << "[LTC] submitblock: no coin RPC or embedded node connected, block discarded";
         // No verdict and no forward path: a stale/race block is genuinely lost
@@ -12161,6 +12269,99 @@ nlohmann::json MiningInterface::rest_network_difficulty()
     return arr;
 }
 
+nlohmann::json MiningInterface::rest_network_difficulty(const std::string& period)
+{
+    std::vector<std::pair<double, double>> samples;
+    {
+        std::lock_guard<std::mutex> lock(m_netdiff_mutex);
+        samples.reserve(m_netdiff_history.size());
+        for (const auto& s : m_netdiff_history)
+            samples.emplace_back(s.ts, s.difficulty);
+    }
+    return window_network_difficulty(
+        samples, static_cast<double>(std::time(nullptr)), period,
+        m_network_difficulty.load(std::memory_order_relaxed));
+}
+
+nlohmann::json MiningInterface::window_network_difficulty(
+    const std::vector<std::pair<double, double>>& samples,
+    double now, const std::string& period, double current_diff)
+{
+    // Same tables as p2pool-dash web.py get_network_difficulty_samples().
+    struct PeriodSpec { const char* name; double seconds; size_t max_points; int num_fill; };
+    static const PeriodSpec kSpecs[] = {
+        {"hour",  3600.0,             30, 6},
+        {"day",   86400.0,           600, 12},
+        {"week",  86400.0 * 7,      1000, 14},
+        {"month", 86400.0 * 30,     1500, 15},
+        {"year",  86400.0 * 365,    2000, 26},
+    };
+    const PeriodSpec* spec = &kSpecs[1];
+    for (const auto& k : kSpecs)
+        if (period == k.name) { spec = &k; break; }
+    const double min_time = now - spec->seconds;
+
+    struct Point { double ts; double diff; const char* source; };
+    std::vector<Point> out;
+    const std::pair<double, double>* prior = nullptr;
+    std::vector<Point> in_window;
+    for (const auto& s : samples) {
+        if (s.first < min_time) prior = &s;
+        else in_window.push_back({s.first, s.second, "sample"});
+    }
+
+    if (!in_window.empty()) {
+        if (prior) out.push_back({min_time, prior->second, "window_start"});
+        out.insert(out.end(), in_window.begin(), in_window.end());
+        if (current_diff > 0 && std::abs(out.back().ts - now) > 30)
+            out.push_back({now, current_diff, "current"});
+        if (out.size() > spec->max_points) {
+            // Keep every Nth point plus the first and last.
+            const double step = static_cast<double>(out.size()) / spec->max_points;
+            std::vector<Point> ds{out.front()};
+            for (double pos = step; static_cast<size_t>(pos) < out.size() - 1; pos += step)
+                ds.push_back(out[static_cast<size_t>(pos)]);
+            ds.push_back(out.back());
+            out.swap(ds);
+        }
+    } else {
+        // No sample inside the window: hold the last known value across it.
+        const double start = prior ? prior->second : current_diff;
+        if (start <= 0) return nlohmann::json::array();
+        out.push_back({min_time, start, "window_start"});
+        if (current_diff > 0) out.push_back({now, current_diff, "current"});
+        // Gap interpolation so a sparse window still draws a line.
+        const double step = spec->seconds / spec->num_fill;
+        const std::vector<Point> known = out;
+        for (int i = 1; i < spec->num_fill; ++i) {
+            const double t = min_time + i * step;
+            bool has_near = false;
+            for (const auto& r : known)
+                if (std::abs(r.ts - t) < step / 2) { has_near = true; break; }
+            if (has_near) continue;
+            const Point* prev = nullptr;
+            const Point* next = nullptr;
+            for (const auto& r : known) {
+                if (r.ts <= t) prev = &r;
+                else if (!next) next = &r;
+            }
+            double d = start;
+            if (prev && next && next->ts > prev->ts)
+                d = prev->diff + (t - prev->ts) / (next->ts - prev->ts) * (next->diff - prev->diff);
+            else if (prev) d = prev->diff;
+            else if (next) d = next->diff;
+            out.push_back({t, d, "interpolated"});
+        }
+        std::stable_sort(out.begin(), out.end(),
+                         [](const Point& a, const Point& b) { return a.ts < b.ts; });
+    }
+
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& p : out)
+        arr.push_back({{"ts", p.ts}, {"network_diff", p.diff}, {"source", p.source}});
+    return arr;
+}
+
 // ──────────── Stratum worker session tracking ───────────────────────────
 
 void MiningInterface::register_stratum_worker(const std::string& session_id, const WorkerInfo& info)
@@ -14000,6 +14201,50 @@ nlohmann::json MiningInterface::mining_authorize(const std::string& username, co
     return true;
 }
 
+namespace {
+// The primary address of a stratum login: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME].
+std::string stratum_primary_address(const std::string& username)
+{
+    std::string primary_addr = username;
+    auto dot_pos = primary_addr.rfind('.');
+    if (dot_pos != std::string::npos && dot_pos > 20)
+        primary_addr = primary_addr.substr(0, dot_pos);
+    auto comma_pos = primary_addr.find(',');
+    if (comma_pos != std::string::npos)
+        primary_addr = primary_addr.substr(0, comma_pos);
+    return primary_addr;
+}
+} // namespace
+
+std::string MiningInterface::submit_miner(const std::string& username) const
+{
+    if (m_solo_mode)
+        return m_solo_address.empty() ? username : m_solo_address;
+    return stratum_primary_address(username);
+}
+
+double MiningInterface::merged_check_difficulty() const
+{
+    return m_mm_manager ? m_mm_manager->check_difficulty() : 0.0;
+}
+
+void MiningInterface::check_merged_submission(const std::string& username,
+                                              const std::string& extranonce1,
+                                              const std::string& extranonce2,
+                                              const std::string& ntime,
+                                              const std::string& nonce,
+                                              const JobSnapshot* job)
+{
+    if (!m_mm_manager || extranonce1.empty()) return;
+    const std::string header_hex = derive_block_header_hex(extranonce1, extranonce2, ntime, nonce, job);
+    if (header_hex.empty()) return;
+    const auto header_bytes = ParseHex(header_hex);
+    const core::stratum::SharePow header_pow =
+        submission_pow(header_bytes, job ? &job->gate_pow : nullptr);
+    check_merged_mining(header_hex, extranonce1, extranonce2, job,
+                        submit_miner(username), uint256(), {}, &header_pow);
+}
+
 nlohmann::json MiningInterface::mining_submit(const std::string& username, const std::string& job_id, const std::string& extranonce1, const std::string& extranonce2, const std::string& ntime, const std::string& nonce, const std::string& request_id,
     const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const JobSnapshot* job)
@@ -14042,7 +14287,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
         LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
-        std::string payout_address = m_solo_address.empty() ? username : m_solo_address;
+        std::string payout_address = submit_miner(username);
         
         // Calculate payout allocation if we have a payout manager
         if (m_payout_manager_ptr) {
@@ -14142,7 +14387,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
                             if (!already_submitted_block(block_hash)) {
                                 LOG_INFO << "[BLOCK] Parent block found by " << username
                                          << " hash=" << block_hash.GetHex().substr(0,16);
-                                auto submit_res = submitblock(block_hex);
+                                auto submit_res = submitblock(block_hex, "", block_hex.substr(0, 160));
                                 if (!submit_res.contains("error")) {
                                     mark_block_submitted(block_hash);
                                 }
@@ -14159,15 +14404,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
         // Extract primary address from multiaddress username format.
         // Format: PRIMARY_ADDR[,MERGED_ADDR...][.WORKER_NAME]
-        std::string primary_addr = username;
-        {
-            auto dot_pos = primary_addr.rfind('.');
-            if (dot_pos != std::string::npos && dot_pos > 20)
-                primary_addr = primary_addr.substr(0, dot_pos);
-            auto comma_pos = primary_addr.find(',');
-            if (comma_pos != std::string::npos)
-                primary_addr = primary_addr.substr(0, comma_pos);
-        }
+        std::string primary_addr = submit_miner(username);
         // The share's payout and merged addresses. A stratum job carries the
         // ones its ref_hash committed to (decide_job_payout, at job time: the
         // node fee draw and the redistribution of an empty login happen there,
@@ -14544,7 +14781,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
                                     submit_ctx.share_hash.clear();
                                 }
                                 FoundBlockSubmitScope found_scope(std::move(submit_ctx));
-                                auto submit_res = submitblock(block_hex);
+                                auto submit_res = submitblock(block_hex, "", block_hex.substr(0, 160));
                                 if (!submit_res.contains("error")) {
                                     mark_block_submitted(block_hash);
                                 }

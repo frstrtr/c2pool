@@ -12,11 +12,14 @@
 // coinbase), and the session keeps its last job and retries (one pending
 // retry, bounded in time); never the global coinbase. A job at the prev share
 // the cached split was computed for needs no new read and is not held.
-// Pinned on the real MiningInterface over a mock coin node.
+// Pinned on the real MiningInterface over a mock coin node. The session's log
+// names the work source's held_reason, or the busy sharechain without one.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <iterator>
 #include <optional>
 
 #include <map>
@@ -145,4 +148,19 @@ TEST(StratumJobHeld, CachedSplitAtTheSamePrevShareIsNotHeld)
     // of the tracker is needed, so a busy tracker does not hold the job
     EXPECT_TRUE(r.built(h("04")));
     EXPECT_EQ(r.mi.jobs_held(), 0u);
+}
+
+// The session logs why a job is held: the work source's held_reason, or the
+// busy sharechain when it gives none (every coin that sets none, unchanged).
+TEST(StratumJobHeld, TheSessionLogsTheHeldReason)
+{
+    core::stratum::CoinbaseResult r;
+    r.held = true;
+    EXPECT_EQ(core::stratum::held_log_reason(r), "the sharechain stayed busy");
+    r.held_reason = "no block template yet";
+    EXPECT_EQ(core::stratum::held_log_reason(r), "no block template yet");
+    std::ifstream in(std::string(C2POOL_SRC_ROOT) + "/core/stratum_server.cpp");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(src.empty());
+    EXPECT_NE(src.find("<< core::stratum::held_log_reason(cbr)"), std::string::npos);
 }

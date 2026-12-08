@@ -471,12 +471,12 @@ private:
 		auto tcp_socket = std::make_unique<io::ip::tcp::socket>(*m_context);
 		auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::outgoing, live_node);
 
-		// #965 Phase-3: a single-family list (every v4-only host) goes to the same
-		// range async_connect as before; a mixed A+AAAA list gets per-attempt
-		// deadlines so a hung family falls through to the other (core/dial.hpp).
+		// Every attempt has a connect deadline; in a mixed A+AAAA list every
+		// attempt but the last also has the shorter family-fallback deadline so a
+		// hung family falls through to the other (core/dial.hpp).
 		const bool mixed = core::is_mixed_family(endpoints);
 		core::dial_endpoints(*socket->raw(), std::move(endpoints),
-			core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, m_label,
+			core::DialTimeouts{}, m_label,
 			[this, strong, weak_node, was_managed, mixed, addr, socket = socket]
 			(const auto& ec, boost::asio::ip::tcp::endpoint ep)
 			{

@@ -54,6 +54,7 @@
 #include "block_download.hpp"
 #include "idle_watchdog.hpp"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <functional>
@@ -120,6 +121,23 @@ private:
     std::unique_ptr<core::Timer> m_block_dl_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reports must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    std::chrono::seconds m_dial_in_flight_max{DIAL_IN_FLIGHT_MAX};   // tests shorten it
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
@@ -171,6 +189,13 @@ private:
     // SPV wire-sync; no PoW/share/coinbase/PPLNS surface.
     using LocatorProvider = std::function<std::vector<uint256>()>;
     LocatorProvider m_locator_provider;
+    // Body policy (pool mode). When set, a headers batch queues ONLY the
+    // bodies this filter accepts, ahead of everything queued (the tip-follow
+    // lane); older bodies come from the daemon's rate-limited ABLA backfill
+    // (request_backfill_bodies). Unset (harness / tests): every header's body,
+    // in chain order, as before.
+    using BodyFilter = std::function<bool(const uint256&)>;
+    BodyFilter m_body_filter;
 
     // Discovery tail-walk hook. When set (by the SeedTier-discovered path), the
     // reconnect tick consults it to ROTATE m_target_addr to the next resolved
@@ -213,17 +238,20 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 // Discovery tail-walk: on peer loss rotate m_target_addr to the
                 // NEXT resolved candidate (SeedTier walk) instead of re-dialing
                 // the dead front forever. Unset on the explicit-peer path, so
@@ -233,10 +261,31 @@ public:
                         m_target_addr = *nxt;
                 }
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
+
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0
+            && std::chrono::steady_clock::now() - m_dial_started < m_dial_in_flight_max;
+    }
+
+    /// Tests: the reconnect tick (default 30 s). Before connect().
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    /// Tests: DIAL_IN_FLIGHT_MAX (default 180 s).
+    void set_dial_in_flight_max(std::chrono::seconds s) { m_dial_in_flight_max = s; }
+    bool stopped() const { return m_stopped; }
 
     /// Install the discovery tail-walk provider. Consulted on each reconnect
     /// tick (peer loss) to rotate the dial target across the resolved candidate
@@ -253,6 +302,11 @@ public:
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
@@ -291,6 +345,13 @@ public:
         );
 
         m_peer->write(msg_version);
+    }
+
+    // A dial that did not connect (refused, unreachable, resolve failed): it
+    // is no longer in flight, so the next tick dials again.
+    void connect_failed(const NetService& /*addr*/) override
+    {
+        dial_ended();
     }
 
     void disconnect() override
@@ -424,6 +485,9 @@ public:
     /// exponential back-off). Without it, ContinueSync falls back to a
     /// single-hash locator anchored at the last learned header.
     void set_locator_provider(LocatorProvider cb) { m_locator_provider = std::move(cb); }
+    /// Install the pool-mode body policy (see m_body_filter).
+    void set_body_filter(BodyFilter f) { m_body_filter = std::move(f); }
+    bool has_body_filter() const { return static_cast<bool>(m_body_filter); }
 
     /// Send getaddr to request peer addresses.
     void send_getaddr()
@@ -469,6 +533,30 @@ public:
         m_block_dl.enqueue(hashes);
         drain_block_window();
     }
+
+    /// ABLA backfill lane: queue these bodies behind everything queued, even if
+    /// received before (a rewind/reanchor needs them again), and top the
+    /// window up. The daemon bounds how many it hands over at once.
+    void request_backfill_bodies(const std::vector<uint256>& hashes)
+    {
+        if (hashes.empty()) return;
+        m_block_dl.enqueue_again(hashes);
+        drain_block_window();
+    }
+
+    /// Tip-follow lane: queue these bodies ahead of everything queued (deduped
+    /// against anything queued, in flight or received) and top the window up.
+    void request_tip_bodies(const std::vector<uint256>& hashes)
+    {
+        if (hashes.empty()) return;
+        m_block_dl.enqueue_front(hashes);
+        drain_block_window();
+    }
+
+    /// True while a body is queued or in flight in the download window.
+    bool is_block_pending(const uint256& h) const { return m_block_dl.is_pending(h); }
+    /// The download window (test/diagnostic view).
+    const block_download::BlockDownloadWindow& block_window() const { return m_block_dl; }
 
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     void request_block(const uint256& block_hash)
@@ -617,6 +705,19 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = std::chrono::steady_clock::now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()
@@ -906,14 +1007,16 @@ private:
         txids.reserve(block.m_txs.size());
         for (const auto& tx : block.m_txs)
             txids.push_back(compute_txid(tx));
-        const uint256 computed = compute_merkle_root(txids);
+        bool mutated = false;
+        const uint256 computed = compute_merkle_root(txids, &mutated);
 
-        if (computed != block.m_merkle_root) {
+        if (computed != block.m_merkle_root || mutated) {
             LOG_WARNING << "[" << m_chain_label << "] Block "
                         << blockhash.GetHex().substr(0, 16) << "... merkle mismatch (header "
                         << block.m_merkle_root.GetHex().substr(0, 16) << "... vs computed "
                         << computed.GetHex().substr(0, 16) << "...) over "
-                        << block.m_txs.size() << " txs -- dropping, full_block NOT emitted";
+                        << block.m_txs.size() << " txs" << (mutated ? " (mutated)" : "")
+                        << " -- dropping, full_block NOT emitted";
             return false;
         }
         m_coin->full_block.happened(block);
@@ -933,8 +1036,10 @@ private:
         // ReplyMatcher may throw if nobody registered a pending request for
         // this block (e.g., unsolicited block or getdata-triggered response).
         // Catch to ensure full_block event always fires.
-        try { m_peer->get_block(blockhash, block); } catch (...) {}
-        try { m_peer->get_header(blockhash, header); } catch (...) {}
+        if (m_peer) {
+            try { m_peer->get_block(blockhash, block); } catch (...) {}
+            try { m_peer->get_header(blockhash, header); } catch (...) {}
+        }
         LOG_INFO << "[" << m_chain_label << "] Full block received: "
                  << blockhash.GetHex().substr(0, 16) << "..."
                  << " txs=" << block.m_txs.size();
@@ -967,9 +1072,11 @@ private:
             auto header = (BlockHeaderType)block;
             auto packed_header = pack(header);
             auto blockhash = Hash(packed_header.get_span());
-            try {
-                m_peer->get_header(blockhash, header);
-            } catch (const std::invalid_argument&) {}
+            if (m_peer) {
+                try {
+                    m_peer->get_header(blockhash, header);
+                } catch (const std::invalid_argument&) {}
+            }
             vheaders.push_back(header);
         }
 
@@ -989,13 +1096,28 @@ private:
             // bounded, deduping, reissue-accounted window for ALL batch shapes;
             // block_download.hpp dedupes overlap and bounds in_flight while
             // accounting reissue/false_evict.
+            //
+            // Pool mode binds a body filter (m_body_filter): only the bodies it
+            // accepts -- new best-chain tip blocks above the ABLA cursor once
+            // header IBD is over -- are queued, at the FRONT (tip-follow lane).
+            // Header IBD queues no bodies at all, and everything between the
+            // ABLA cursor and the tip comes from the daemon's rate-limited
+            // backfill, so a cold start no longer pulls every body from genesis.
             std::vector<uint256> batch_hashes;
             batch_hashes.reserve(vheaders.size());
             for (auto& hdr : vheaders) {
                 auto p = pack(hdr);
                 batch_hashes.push_back(Hash(p.get_span()));
             }
-            m_block_dl.enqueue(batch_hashes);
+            if (m_body_filter) {
+                std::vector<uint256> tip_follow;
+                for (const auto& h : batch_hashes)
+                    if (m_body_filter(h))
+                        tip_follow.push_back(h);
+                m_block_dl.enqueue_front(tip_follow);
+            } else {
+                m_block_dl.enqueue(batch_hashes);
+            }
             drain_block_window();
 
             // getheaders follow-up policy (header_sync.hpp, PURE + tested).
@@ -1078,12 +1200,18 @@ private:
             case inventory_type::block:
                 // Complete the ReplyMatcher with a default (empty) response
                 // so we don't wait for the 15s timeout.
-                try {
-                    m_peer->get_block(inv.m_hash, BlockType{});
-                } catch (...) {}
-                try {
-                    m_peer->get_header(inv.m_hash, BlockHeaderType{});
-                } catch (...) {}
+                if (m_peer) {
+                    try {
+                        m_peer->get_block(inv.m_hash, BlockType{});
+                    } catch (...) {}
+                    try {
+                        m_peer->get_header(inv.m_hash, BlockHeaderType{});
+                    } catch (...) {}
+                }
+                // A notfound frees only a requested hash: its window slot is
+                // freed and it counts as a rejected body (requeued, bounded
+                // retries). Any other hash leaves the window unchanged.
+                m_block_dl.on_block_rejected(inv.m_hash);
                 break;
             default:
                 break;
@@ -1092,6 +1220,7 @@ private:
                             << static_cast<uint32_t>(inv.m_type) << std::dec
                             << " " << inv.m_hash.GetHex();
         }
+        drain_block_window();
     }
 
     ADD_P2P_HANDLER(feefilter)

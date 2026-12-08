@@ -2,6 +2,7 @@
 #pragma once
 #include "accept_backoff.hpp"
 #include "merged_chain_addr.hpp"
+#include "stratum_handshake_deadline.hpp"
 #include "stratum_http.hpp"
 #include "stratum_refusal_log.hpp"
 #include "stratum_tls.hpp"
@@ -181,6 +182,10 @@ private:
         // the share at submit (DGB). Carried as built; no lane rewrites them.
         uint256  frozen_ref_hash;
         uint64_t frozen_last_txout_nonce{0};
+        // The stale_info byte that ref_hash committed to (RefHashResult::
+        // stale_info). It is not `stale_info` below, which marks the job's
+        // pseudoshares dead.
+        uint8_t  frozen_stale_info{0};
         bool     has_frozen{false};
         int64_t  share_version{36};    // AutoRatchet-determined share version at template time
         uint64_t desired_version{36};  // Version vote
@@ -352,9 +357,13 @@ private:
     bool periodic_push_started_ = false;
 
     // Handshake deadline (zombie-session fix, StratumConfig::handshake_timeout_
-    // sec): armed at start(), disarmed once authorize completes. A session that
-    // never authorizes (half-open / probe) is dropped when it fires.
+    // sec): armed at start(), disarmed by a successful authorize only. A
+    // session that never authorizes (half-open / probe) or whose authorize is
+    // refused is dropped when it fires; a refused re-authorize arms it again.
+    // handshake_deadline_: its time point (reclaim_reason), whether one is
+    // pending, and the generation of the timer wait that carries it.
     boost::asio::steady_timer handshake_timer_;
+    core::stratum::HandshakeDeadline handshake_deadline_;
 
     // TLS connections only: the TLS handshake runs before the first read and
     // is bounded by the server's TLS handshake timeout (start_tls_handshake).
@@ -368,6 +377,17 @@ private:
     // The TLS listener's in-flight handshake slot (StratumTlsHandshakeGate):
     // held from the accept until the handshake ends.
     std::shared_ptr<StratumTlsHandshakeGate::Slot> tls_handshake_slot_;
+
+    // Single-owner close. The EOF/read-error handler, drop_stale(), the write
+    // error path, the TLS handshake timeout/eviction/failure paths and
+    // StratumServer::stop() (shutdown()) all end in cancel_timers(); the
+    // first caller claims the close and the rest return without touching the
+    // socket or the timers. Before this, a session ended on EOF (closed on the
+    // io thread) was still in StratumServer::sessions_, so stop() closed the
+    // same socket a second time; when stop() ran on another thread the two
+    // closes raced in the reactor (UBSan: epoll_reactor deregister_descriptor,
+    // member access within null pointer of type descriptor_state).
+    std::atomic<bool> close_claimed_{false};
 
     // A held job (CoinbaseResult::held): one pending retry per session, for
     // at most StratumConfig::job_hold_limit_sec since the hold began; past it
@@ -393,6 +413,16 @@ private:
     bool template_retry_pending_ = false;
     bool template_waiting_ = false;
     bool template_retry_clean_ = false;
+    // The "job suppressed" WARN line (require_job_snapshot): at most one per
+    // SUPPRESSED_LOG_INTERVAL per session; suppressed_since_log_ counts the
+    // suppressions since the last line, told in the next one. When a job is
+    // sent or the session ends with some counted, a summary line tells them
+    // (flush_suppressed_log), at most one per SUPPRESSED_LOG_INTERVAL.
+    std::optional<std::chrono::steady_clock::time_point> last_suppressed_log_;
+    std::optional<std::chrono::steady_clock::time_point> last_suppressed_summary_;
+    uint64_t suppressed_since_log_ = 0;
+    static constexpr std::chrono::seconds SUPPRESSED_LOG_INTERVAL{60};
+    void flush_suppressed_log(const char* what);
 
 public:
     /// `tls` non-null: a connection from the TLS listener, served over TLS
@@ -402,7 +432,11 @@ public:
                             std::shared_ptr<StratumTlsContext> tls = nullptr);
     void start();
 
-    bool is_connected() const { return socket_.is_open(); }
+    // false once any path has claimed the close (close_claimed_), so a caller
+    // on another thread never reads socket_ while its owner is closing it.
+    bool is_connected() const {
+        return !close_claimed_.load(std::memory_order_acquire) && socket_.is_open();
+    }
     bool is_tls() const { return socket_.is_tls(); }
     /// The TLS listener's in-flight handshake slot for this connection: held
     /// until the TLS handshake ends (whatever the outcome) or the session
@@ -523,6 +557,7 @@ private:
     // enable them): apply OS TCP keepalive, arm the authorize deadline.
     void apply_socket_keepalive();
     void arm_handshake_timer();
+    void arm_handshake_timer_if_disarmed();
 
     std::string generate_extranonce1();
     void parse_address_separators(std::string& username, std::string& merged_addr_raw,
@@ -536,6 +571,12 @@ private:
 /// (StratumConfig::tcp_user_timeout_sec). Best-effort: an option the OS
 /// refuses is logged and skipped.
 void apply_stratum_tcp_liveness(tcp::socket& socket, const core::stratum::StratumConfig& cfg);
+
+/// A session's vardiff from cfg, as every StratumSession starts: the bounds
+/// (the difficulty starts at min_difficulty), the target time, the hashrate
+/// vardiff, vardiff on or off, then StratumConfig::start_difficulty.
+void configure_session_vardiff(c2pool::hashrate::HashrateTracker& tracker,
+                               const core::stratum::StratumConfig& cfg);
 
 /// What the per-IP cap (StratumConfig::max_stratum_connections_per_ip) counts
 /// by: the IPv4 address (an IPv4-mapped IPv6 address counts as its IPv4
@@ -585,6 +626,7 @@ class StratumServer
     // Sessions dropped because an inbound line exceeded
     // StratumSession::kMaxStratumLineBytes without a '\n'.
     std::atomic<uint64_t> oversized_line_drops_{0};
+    std::atomic<uint64_t> session_socket_closes_{0};
 
     // HTTP on the stratum port (core/stratum_http.hpp). Off until set_http().
     // http_state_ counts the live HTTP connections (total and per cap key;
@@ -696,6 +738,10 @@ public:
     /// Sessions dropped for an over-length line (no '\n' within the cap).
     uint64_t get_oversized_line_drops() const { return oversized_line_drops_.load(); }
     void record_oversized_line_drop() { oversized_line_drops_.fetch_add(1); }
+    // Session sockets actually closed (one per session, whichever path won the
+    // close claim). Diagnostics / regression KAT for the single-owner close.
+    uint64_t get_session_socket_closes() const { return session_socket_closes_.load(); }
+    void record_session_socket_close() { session_socket_closes_.fetch_add(1); }
     /// Live session count (dead sessions pruned lazily — see notify_all()).
     /// Miner sessions only: an HTTP request on the stratum port leaves the
     /// sessions once its first line is read (get_http_connection_count).
