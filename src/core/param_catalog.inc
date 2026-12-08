@@ -252,6 +252,9 @@ C2P_PARAM("coin_p2p.discover", CoinP2P, BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BCH,
   C2P_ALIAS("coin_p2p.discover", BIN_DGB, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_BCH, "--coin-p2p-discover", FLAG)
 
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_DGB, LIT, "false", NONE, "coin peer pool: dial only the pinned coin peer")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_DGB, "--coin-p2p-exclusive", FLAG)
+
 C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", HEX8_MAGIC, "wire magic override (regtest)")
   C2P_ALIAS("coin_p2p.magic", BIN_DASH, "--coin-p2p-magic", VALUE)
   C2P_ALIAS("coin_p2p.magic", BIN_DGB, "--coin-magic", VALUE)

@@ -132,7 +132,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   if ! kill -0 "$NODE_PID" 2>/dev/null; then
     echo "::error::c2pool-dgb exited mid-smoke"; echo "---- node.log ----"; cat "$LOG"; exit 1
   fi
-  if grep -qE "\[DGB-CoinP2P\] version:.*start_height=[0-9]+" "$LOG"; then
+  if grep -qE "\[DGB-CoinP2P[^]]*\] version:.*start_height=[0-9]+" "$LOG"; then
     sh="$(grep -oE 'start_height=[0-9]+' "$LOG" | grep -oE '[0-9]+' | sort -n | tail -1)"
     echo "[dgb-smoke] live DGB coin peer handshake observed (peer start_height=$sh) — real network reach confirmed"
     handshake=1
