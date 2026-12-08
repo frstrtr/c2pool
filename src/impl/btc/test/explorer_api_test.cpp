@@ -365,7 +365,8 @@ TEST(BtcExplorerApi, MainWiresFlagRetentionAndInstall)
     ASSERT_NE(bump, std::string::npos);
     ASSERT_NE(inst, std::string::npos);
     ASSERT_NE(ret, std::string::npos);
-    EXPECT_EQ(code.find("btc::coin::ExplorerRetention", ret + 1), std::string::npos) << "one retention";
+    const std::string ctor = "std::make_shared<btc::coin::ExplorerRetention>(";
+    EXPECT_EQ(code.find(ctor, ret + ctor.size()), std::string::npos) << "one retention";
     const auto gate = code.rfind("if (explorer_enabled) {", inst);
     ASSERT_NE(gate, std::string::npos);
     EXPECT_LT(inst - gate, 200u);

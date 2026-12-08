@@ -3616,7 +3616,7 @@ int main(int argc, char* argv[])
                         },
                         header_chain.height(), block);
                 });
-            LOG_INFO << "[BTC-POOL] Explorer API on (loopback-only): /api/explorer, "
+            LOG_INFO << "[BTC-POOL] Explorer API on (direct local requests only): /api/explorer, "
                      << btc::coin::EXPLORER_DEPTH << " block bodies kept";
         }
         mi->set_stratum_workers_fn([ws = work_source.get()]() {
