@@ -1,0 +1,28 @@
+# The c2pool sources compiled into diff_dash_coinbase, in place, relative to the
+# repository root. CMakeLists.txt reads this file; the CI path filter must cover
+# every entry (check_path_filter.py). One path per line; "#" starts a comment.
+src/core/uint256.cpp
+src/core/hash.cpp
+src/core/log.cpp
+src/core/address_utils.cpp
+src/btclibs/base58.cpp
+src/btclibs/hash.cpp
+src/btclibs/util/strencodings.cpp
+src/btclibs/util/str.cpp
+src/btclibs/util/spanparsing.cpp
+src/btclibs/crypto/sha256.cpp
+src/btclibs/crypto/ripemd160.cpp
+src/btclibs/crypto/sha512.cpp
+src/btclibs/crypto/hmac_sha512.cpp
+src/impl/dash/crypto/x11/aes_helper.c
+src/impl/dash/crypto/x11/blake.c
+src/impl/dash/crypto/x11/bmw.c
+src/impl/dash/crypto/x11/cubehash.c
+src/impl/dash/crypto/x11/echo.c
+src/impl/dash/crypto/x11/groestl.c
+src/impl/dash/crypto/x11/jh.c
+src/impl/dash/crypto/x11/keccak.c
+src/impl/dash/crypto/x11/luffa.c
+src/impl/dash/crypto/x11/shavite.c
+src/impl/dash/crypto/x11/simd.c
+src/impl/dash/crypto/x11/skein.c

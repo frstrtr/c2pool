@@ -25,6 +25,16 @@
 namespace core
 {
 
+// The error text a failed write reports to its node. A timed-out write has one
+// fixed text on every platform (ec.message() reads "Connection timed out" on
+// Linux, "Operation timed out" on macOS, localized on Windows), the text
+// pool/peer_link_rule.hpp matches as a link that ended unanswered.
+inline std::string write_error_text(const boost::system::error_code& ec)
+{
+    return "Socket::write error: "
+           + (ec == boost::asio::error::timed_out ? std::string("Connection timed out") : ec.message());
+}
+
 // INetwork is defined in core/inetwork.hpp (included above) so the make_socket
 // template below sees its complete type for the dynamic_cast + weak_from_this().
 

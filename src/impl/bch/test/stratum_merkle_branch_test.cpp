@@ -271,6 +271,8 @@ void check_won_block(unsigned n)
     job.block_nbits     = "2100ffff";   // target ~2^256: every digest is a block
     job.share_bits      = 0x2100ffffu;
     job.subsidy         = cbr.snapshot.subsidy;
+    job.has_payout      = true;
+    job.payout_script   = payout_script;
 
     SMB_CHECK(job.tx_data && job.tx_data->size() == n);
     SMB_CHECK(job.merkle_branches.size() == bch::coin::stratum_merkle_siblings(rig.body_txids).size());

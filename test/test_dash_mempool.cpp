@@ -1192,13 +1192,27 @@ TEST(DashMempoolAuditGaps, G4_IslockConflictEvictedAndNeverSelected)
     ASSERT_EQ(sel2.size(), 1u);
     EXPECT_EQ(dash_txid(sel2[0].tx), dash_txid(holder));
 
-    // Block-confirm resolves a lock: the tracking entry is pruned.
+    // A block confirming the lock does not end it: the entry stays until
+    // that block is ChainLocked (Dash Core v24.0.5 lock lifetime).
     ASSERT_EQ(mp.islock_outpoint_count(), 2u);
     auto winner = make_spend(prev, 0, 95'000, /*salt=*/657);
-    mp.remove_for_block(make_block({make_coinbase({10'000}, 658), winner}, 658));
+    winner_txid = dash_txid(winner);
+    mp.add_islock(winner_txid, {{prev, 0}});
+    const auto blk = make_block({make_coinbase({10'000}, 658), winner}, 658);
+    mp.remove_for_block(blk);
+    EXPECT_EQ(mp.islock_outpoint_count(), 2u)
+        << "a block connect must not end a lock";
+    const Mempool::ChainPos at{7, mint_hash(659)};
+    mp.record_lock_positions_for_block(blk, at);
+    // A ChainLock at the block's height on the active chain ends it.
+    mp.prune_confirmed_locks(7, [&](uint32_t h) -> std::optional<uint256> {
+        if (h == 7) return at.hash;
+        return std::nullopt;
+    });
     EXPECT_EQ(mp.islock_outpoint_count(), 1u)
-        << "an outpoint spent by a confirmed tx is resolved; its islock "
-           "tracking entry must be pruned";
+        << "the lock confirmed at or below the ChainLock leaves; the other stays";
+    EXPECT_FALSE(mp.islock_txid_known(winner_txid));
+    EXPECT_TRUE(mp.islock_txid_known(dash_txid(holder)));
 }
 
 // ── dashd TestPackageTransactions member-level surface (miner.cpp:374-391) ──

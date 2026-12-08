@@ -263,6 +263,9 @@ C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", 
 C2P_PARAM("coin_p2p.peers", CoinP2P, INT64, RESTART, C_DASH, LIT, "8", NONE, "coin-P2P pool peer count (cap 16)")
   C2P_ALIAS("coin_p2p.peers", BIN_DASH, "--coin-p2p-peers", VALUE)
 
+C2P_PARAM("coin_p2p.tip_body_fanout", CoinP2P, INT64, RESTART, C_DASH, LIT, "3", NONE, "new tip body also requested from up to N peers besides the announcer; first complete body is used (0 = off, max 8)")
+  C2P_ALIAS("coin_p2p.tip_body_fanout", BIN_DASH, "--coin-p2p-tip-body-fanout", VALUE)
+
 C2P_PARAM("coin_p2p.zmq_hashblock", CoinP2P, STRING, RESTART, C_DASH, LIT, "", NONE, "opt-in dashd ZMQ hashblock endpoint")
   C2P_ALIAS("coin_p2p.zmq_hashblock", BIN_DASH, "--coin-zmq-hashblock", VALUE)
 
@@ -341,6 +344,9 @@ C2P_PARAM("stratum.min_diff", Stratum, DBL, LIVE, C_LTC, LIT, "0.0005", NONE, "s
 
 C2P_PARAM("stratum.max_diff", Stratum, DBL, LIVE, C_LTC, LIT, "65536", NONE, "stratum max difficulty")
   C2P_ALIAS("stratum.max_diff", BIN_LTC, "--stratum-max-diff", VALUE)
+
+C2P_PARAM("stratum.start_difficulty", Stratum, DBL, RESTART, C_DASH, LIT, "1", NONE, "first set_difficulty of a session whose miner names no difficulty (no password d=N, no login +N, no mining.suggest_difficulty); 1 or more is rounded down to a power of two; 0 = the vardiff floor (0.0005); vardiff moves it after shares, below it too. A very slow miner without a hint waits for its first share at this difficulty: the password d=N (or +N) sets a lower start")
+  C2P_ALIAS("stratum.start_difficulty", BIN_DASH, "--stratum-start-difficulty", VALUE)
 
 C2P_PARAM("stratum.target_time", Stratum, DBL, LIVE, C_LTC, LIT, "3.0", NONE, "stratum vardiff target seconds")
   C2P_ALIAS("stratum.target_time", BIN_LTC, "--stratum-target-time", VALUE)
