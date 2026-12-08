@@ -3,7 +3,9 @@
 //   - default on;
 //   - off by config ("explorer: false" in the YAML config, or web.explorer
 //     false in the settings file);
-//   - off by flag (--no-explorer), and the command line wins over the config.
+//   - off by flag (--no-explorer), and the command line wins over the config;
+//   - a body is stored only within the served window of the tip, and the
+//     body stored at a height is served only for its own hash.
 // The resolution is pure; main_ltc.cpp is pinned to resolve every source
 // through it. The binary's own argument loop is run by the ctest
 // ltc_explorer_flag_parses, start.sh's ltc arm by ltc_start_sh_explorer.
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <string>
 
+using c2pool::ltc_doge::explorer_in_window;
 using c2pool::ltc_doge::ltc_explorer_enabled;
 
 static int g_fail = 0;
@@ -34,6 +37,27 @@ static void resolution()
     // --explorer turns it back on over "explorer: false".
     CHECK(ltc_explorer_enabled(true, false) == true);
     CHECK(ltc_explorer_enabled(true, none) == true);
+}
+
+static void window()
+{
+    // Depth 1440 (DOGE): the tip and the 1440 heights below it.
+    CHECK(explorer_in_window(10000, 1440, 10000) == true);
+    CHECK(explorer_in_window(8560, 1440, 10000) == true);
+    CHECK(explorer_in_window(8559, 1440, 10000) == false);
+    CHECK(explorer_in_window(0, 1440, 1440) == true);
+    CHECK(explorer_in_window(0, 1440, 1441) == false);
+    // No wrap near the top of the range.
+    CHECK(explorer_in_window(0xFFFFFFF0u, 1440, 0xFFFFFFFFu) == true);
+    CHECK(explorer_in_window(0xFFFFFFFFu, 288, 0xFFFFFFFFu) == true);
+}
+
+static size_t count(const std::string& src, const std::string& what)
+{
+    size_t n = 0;
+    for (auto at = src.find(what); at != std::string::npos; at = src.find(what, at + 1))
+        ++n;
+    return n;
 }
 
 static std::string main_source()
@@ -83,11 +107,18 @@ static void main_wiring()
     const std::string file = after(src, "if (rc.file_set(\"web.explorer\"))", 400);
     CHECK(file.find("explorer_config = (t == cs::TriBool::True)") != std::string::npos);
     CHECK(file.find("explorer_enabled = " + call) != std::string::npos);
+
+    // getblock serves the stored body only for its own hash, on both chains.
+    CHECK(count(src, "if (ltc::coin::block_hash(block) != blk_hash)") == 2);
+    // Both DOGE catch-up stores keep to the served window.
+    CHECK(count(src, "c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())") == 2);
+    CHECK(count(src, "h + explorer_depth_doge >= dc->height()") == 0);
 }
 
 int main()
 {
     resolution();
+    window();
     main_wiring();
     if (g_fail) {
         std::printf("ltc_explorer_setting_kat: %d FAILED\n", g_fail);

@@ -40,11 +40,13 @@ if not defined CONFIG set "CONFIG=%DIR%config\c2pool_mainnet.yaml"
 
 rem Remaining arguments go to the node; a web/stratum port among them wins.
 rem --analytics-id ID is also given to the explorer, so its pages carry the tag.
+rem --explorer / --no-explorer here win over the config (the last one given).
 set "EXTRA="
 set "PREV="
 set "WEB_PORT_OVR="
 set "STRATUM_PORT_OVR="
 set "ANALYTICS_ID="
+set "EXPLORER_CLI="
 :args_extra
 if "%~1"=="" goto args_done
 set "A=%~1"
@@ -56,6 +58,8 @@ if /i "%PREV%"=="--stratum-port" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="--worker-port" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="-w" set "STRATUM_PORT_OVR=%A%"
 if /i "%PREV%"=="--analytics-id" set "ANALYTICS_ID=%A%"
+if /i "%A%"=="--explorer" set "EXPLORER_CLI=1"
+if /i "%A%"=="--no-explorer" set "EXPLORER_CLI=0"
 set "EXTRA=%EXTRA% %1"
 set "PREV=%A%"
 shift
@@ -170,20 +174,32 @@ for /f "tokens=2 delims=:" %%p in ("%WEB_PORT%") do set "WEB_PORT=%%p"
 for /f "tokens=2 delims=:" %%p in ("%STRATUM_PORT%") do set "STRATUM_PORT=%%p"
 set "EXPLORER_API=http://127.0.0.1:%WEB_PORT%/api/explorer"
 
-rem Explorer: explorer.py reads the node's loopback /api/explorer surface.
-rem c2pool-dash and c2pool-bip110 serve it by default, c2pool-ltc only with
-rem "explorer: true" in its config; btc, dgb and bch do not serve it.
+rem Explorer: explorer.py reads the node's /api/explorer surface, which answers
+rem direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
+rem it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
+rem in its config and no --explorer. btc, dgb and bch do not serve it.
+rem explorer.py binds EXPLORER_BIND (its own default 0.0.0.0). For c2pool-ltc
+rem it binds 127.0.0.1 unless the config names an address in "explorer_host:".
 set "EXPLORER_ARGS="
+set "EXPLORER_BIND=0.0.0.0"
 set "EXPLORER_NOTE=not available for %BINNAME%, it has no explorer API"
 if /i "%COIN%"=="ltc" goto explorer_ltc
 if /i "%COIN%"=="dash" goto explorer_generic
 if /i "%COIN%"=="bip110" goto explorer_generic
 goto explorer_chosen
 :explorer_ltc
-set "EXPLORER_NOTE=off, set 'explorer: true' in the config to enable it"
-if "%USE_CONFIG%"=="0" goto explorer_chosen
-findstr /r /b /c:"explorer: *true" "%CONFIG%" >nul || goto explorer_chosen
-set "EXPLORER_ARGS=--web-port %EXPLORER_PORT% --ltc-c2pool %EXPLORER_API% --doge-c2pool %EXPLORER_API%"
+set "EXPLORER_NOTE=off, --no-explorer"
+if "%EXPLORER_CLI%"=="0" goto explorer_chosen
+if "%EXPLORER_CLI%"=="1" goto explorer_ltc_on
+if "%USE_CONFIG%"=="0" goto explorer_ltc_on
+set "EXPLORER_NOTE=off, 'explorer: false' in the config"
+findstr /r /i /b /c:"explorer: *false" /c:"explorer: *no" /c:"explorer: *off" /c:"explorer: *n *$" "%CONFIG%" >nul && goto explorer_chosen
+:explorer_ltc_on
+set "EXPLORER_BIND=127.0.0.1"
+set "CFG_EXPLORER_HOST="
+if "%USE_CONFIG%"=="1" for /f "tokens=2" %%h in ('findstr /r /b /c:"explorer_host:" "%CONFIG%"') do if not defined CFG_EXPLORER_HOST set "CFG_EXPLORER_HOST=%%~h"
+if defined CFG_EXPLORER_HOST set "EXPLORER_BIND=%CFG_EXPLORER_HOST%"
+set "EXPLORER_ARGS=--host %EXPLORER_BIND% --web-port %EXPLORER_PORT% --ltc-c2pool %EXPLORER_API% --doge-c2pool %EXPLORER_API%"
 goto explorer_chosen
 :explorer_generic
 set "EXPLORER_ARGS=--coin %COIN% --c2pool %EXPLORER_API% --web-port %EXPLORER_PORT%"
@@ -205,7 +221,7 @@ if "%USE_CONFIG%"=="1" echo Config:   %CONFIG%
 if "%USE_CONFIG%"=="0" echo Config:   none, built-in defaults
 echo Web:      http://0.0.0.0:%WEB_PORT%
 echo Stratum:  stratum+tcp://0.0.0.0:%STRATUM_PORT%
-if defined EXPLORER_ARGS echo Explorer: http://0.0.0.0:%EXPLORER_PORT%, in a separate window
+if defined EXPLORER_ARGS echo Explorer: http://%EXPLORER_BIND%:%EXPLORER_PORT%, in a separate window
 if not defined EXPLORER_ARGS echo Explorer: %EXPLORER_NOTE%
 echo.
 

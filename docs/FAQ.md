@@ -210,19 +210,21 @@ Just open that URL in a browser. Change the port with `--web-port PORT`
 (`web_port:` in YAML). The dashboard files live in `web-static/` and are
 fully user-customizable — edit the HTML/JS/CSS there to restyle it.
 
-**Optional lite block explorer** — a separate bundled Python app for browsing
-recent blocks, decoded coinbase scripts, and THE commitment proofs:
+**Lite block explorer** — a separate bundled Python app for browsing recent
+blocks, decoded coinbase scripts, and THE commitment proofs. c2pool-ltc serves
+its API by default (`explorer: false` or `--no-explorer` turns it off), and
+`start.sh` / `start.bat` start it on 127.0.0.1:9090 (`explorer_host:` in the
+config names another address):
 
 ```yaml
 # in your config
-explorer: true
 explorer_url: "http://localhost:9090"
 ```
 
 ```bash
 python3 explorer/explorer.py \
   --ltc-c2pool http://127.0.0.1:8080/api/explorer \
-  --web-port 9090
+  --host 127.0.0.1 --web-port 9090
 ```
 
 Then browse `http://localhost:9090/`.

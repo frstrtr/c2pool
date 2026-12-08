@@ -762,7 +762,7 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
-    std::cout << "  --explorer / --no-explorer  Loopback-only /api/explorer and its recent-block store\n";
+    std::cout << "  --explorer / --no-explorer  /api/explorer (direct local requests only) and its recent-block store\n";
     std::cout << "                            (default: on; config: explorer: false)\n";
     std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
     std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
@@ -9466,7 +9466,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh,
                                             uint32_t h, bool drained) {
                                         if (drained) {
-                                            if (explorer_enabled) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -9671,7 +9672,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh, uint32_t h, bool drained) {
                                             if (!full->live.load() || !drained)
                                                 return;
-                                            if (explorer_enabled && h + explorer_depth_doge >= dc->height()) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -11101,6 +11103,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {
@@ -11144,6 +11149,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {

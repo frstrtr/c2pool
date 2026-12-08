@@ -148,10 +148,13 @@ for a in "$@"; do
 done
 EXPLORER_API="http://127.0.0.1:${WEB_PORT}/api/explorer"
 
-# Explorer: explorer.py reads the node's loopback /api/explorer surface.
-# c2pool-dash, c2pool-bip110 and c2pool-ltc serve it by default; c2pool-ltc
-# not with --no-explorer, or with "explorer: false" in its config and no
-# --explorer. btc, dgb and bch do not serve it.
+# Explorer: explorer.py reads the node's /api/explorer surface, which answers
+# direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
+# it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
+# in its config and no --explorer. btc, dgb and bch do not serve it.
+# explorer.py binds EXPLORER_BIND (its own default 0.0.0.0). For c2pool-ltc it
+# binds 127.0.0.1 unless the config names an address in "explorer_host:".
+EXPLORER_BIND=0.0.0.0
 case "$COIN" in
     ltc)
         if [ "$EXPLORER_CLI" = 0 ]; then
@@ -160,7 +163,12 @@ case "$COIN" in
              && grep -Eiq '^explorer:[[:space:]]*["'"'"']?(false|no|off|n)["'"'"']?[[:space:]]*(#.*)?$' "$CONFIG"; then
             EXPLORER_NOTE="off ('explorer: false' in the config)"
         else
-            EXPLORER_ARGS=(--web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API")
+            EXPLORER_BIND=127.0.0.1
+            if [ "$USE_CONFIG" = 1 ]; then
+                EH=$(grep -E '^explorer_host:' "$CONFIG" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r"'"'"'')
+                [ -n "$EH" ] && EXPLORER_BIND="$EH"
+            fi
+            EXPLORER_ARGS=(--host "$EXPLORER_BIND" --web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API")
         fi
         ;;
     dash|bip110)
@@ -189,7 +197,7 @@ fi
 echo "Web:      http://0.0.0.0:${WEB_PORT}"
 echo "Stratum:  stratum+tcp://0.0.0.0:${STRATUM_PORT}"
 if [ ${#EXPLORER_ARGS[@]} -gt 0 ]; then
-    echo "Explorer: http://0.0.0.0:${EXPLORER_PORT}"
+    echo "Explorer: http://${EXPLORER_BIND}:${EXPLORER_PORT}"
 else
     echo "Explorer: $EXPLORER_NOTE"
 fi

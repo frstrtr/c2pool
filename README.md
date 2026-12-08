@@ -1384,7 +1384,8 @@ legacy YAML key set.
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: loopback-only `/api/explorer` + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` (direct local requests only) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| -- | `explorer_host` | 127.0.0.1 | `start.sh` / `start.bat`: the address `explorer.py` binds for c2pool-ltc (`0.0.0.0` = every interface) |
 | -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`) |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
 | -- | `explorer_depth_doge` | 1440 | DOGE blocks to keep in explorer store |
@@ -1852,9 +1853,9 @@ node's own finds, so the flag is needed once.
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (loopback-only; off with `explorer: false` / `--no-explorer`) |
-| `/api/explorer/getblockhash` | Block hash by height (loopback-only) |
-| `/api/explorer/getblock` | Full block JSON by hash or height (loopback-only) |
+| `/api/explorer/getblockchaininfo` | Chain info (direct local requests only; off with `explorer: false` / `--no-explorer`) |
+| `/api/explorer/getblockhash` | Block hash by height (direct local requests only) |
+| `/api/explorer/getblock` | Full block JSON by hash or height (direct local requests only) |
 
 See [docs/DASHBOARD_INTEGRATION.md](docs/DASHBOARD_INTEGRATION.md) for the
 complete REST API reference and dashboard/explorer integration guide (and
@@ -1871,6 +1872,8 @@ xdg-open http://localhost:8080/
 ```yaml
 # On by default (stores recent blocks + serves the REST API); "explorer: false" turns it off
 explorer_url: "http://localhost:9090"
+# start.sh / start.bat bind explorer.py to 127.0.0.1; name another address to open it
+# explorer_host: 0.0.0.0
 ```
 
 ```bash

@@ -165,11 +165,12 @@ is not switched on by any code path in-tree; the counters are the mechanism.
 
 ---
 
-## Explorer integration (loopback, opt-in)
+## Explorer integration (direct local requests only)
 
 For feeding an **external block explorer**, c2pool exposes a Bitcoin-RPC-style
-subset under `/api/explorer/`. These are **loopback-only** (127.0.0.1) and
-require `explorer: true` in the config:
+subset under `/api/explorer/`. These answer **direct local requests only**
+(see "Direct local requests" in the README). On c2pool-ltc they are on by
+default; `explorer: false` or `--no-explorer` turns them off:
 
 | Endpoint | Returns |
 |----------|---------|
@@ -182,11 +183,10 @@ adopted (`bestchainlock`, or `unavailable.bestchainlock` before any), and the
 loopback `/api/tx-inject/ledger` lists the node's own tracked injects; both
 are specified in `docs/design/miner-tx-injection.md` §4.7.
 
-Enable and point the bundled explorer at them:
+Point the bundled explorer at them:
 
 ```yaml
 # config
-explorer: true
 explorer_url: "http://localhost:9090"
 explorer_depth_ltc: 288      # blocks to retain (LTC)
 explorer_depth_doge: 1440    # blocks to retain (DOGE)
