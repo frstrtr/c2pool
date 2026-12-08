@@ -572,31 +572,31 @@ TEST(DgbHeaderLink, MainDgbSendsTheFullLocatorAndUnknownCommandsAreQuiet)
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string main = ss.str();
-    EXPECT_NE(main.find("const std::vector<uint256> locator = c2pool::dgb::getheaders_locator("), std::string::npos);
     EXPECT_EQ(main.find("(tip->limb[i] >> (8 * j))"), std::string::npos) << "a tip-only locator";
-    // The ingest knows genesis and asks for headers; the
-    // walk-forward and inv use the chain's locator; --coin-daemon keeps a
-    // driver; the HTTP thread reads the published tip. The live chain has
+    // The ingest knows genesis; the coin peer pool asks for headers with the
+    // chain's locator (its fork branch first) and places block 0 on genesis;
+    // the HTTP thread reads the published tip. The live chain has
     // DigiByte's Scrypt pow_limit; regtest without
     // --coin-genesis numbers the first header 1.
     for (const char* line : {
              "auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);",
-             "coin_p2p->set_on_block_inv(header_opts.request_headers);",
-             "stop_coin_header_driver = dgb::start_periodic(ioc, std::chrono::milliseconds(12000),",
+             "w.genesis = dgb_genesis;",
+             "w.fork = header_fork;",
              "const uint32_t hh = header_tip_pub->load();",
              "c2pool::dgb::HeaderChain header_chain(c2pool::dgb::dgb_live_header_params(regtest), 0);",
              "if (regtest && coin_genesis.IsNull()) {\n        header_chain.set_base_height(1);",
              "header_opts.fork = header_fork;"})
         EXPECT_NE(main.find(line), std::string::npos) << line;
-    size_t fork_locators = 0;
-    for (size_t at = 0; (at = main.find("header_fork.get()", at)) != std::string::npos; ++at)
-        ++fork_locators;
-    EXPECT_EQ(fork_locators, 6u) << "every getheaders locator leads with a buffered branch";
     EXPECT_EQ(main.find("reset_tip_latch"), std::string::npos) << "the tip latch is gone (a stale tip stops serving)";
-    size_t n = 0;
-    for (size_t at = 0; (at = main.find("coin_p2p->set_locator_fn(", at)) != std::string::npos; ++at)
-        ++n;
-    EXPECT_EQ(n, 2u) << "both coin-node modes walk forward from the chain's locator";
+    EXPECT_EQ(main.find("set_locator_fn("), std::string::npos) << "a pooled driver walks forward on its own";
+
+    const auto pool = std::filesystem::path(DGB_MAIN_SRC).parent_path().parent_path() / "impl" / "dgb" / "coin"
+                      / "coin_peer_pool_p2p.hpp";
+    std::ifstream pf(pool);
+    std::stringstream sp;
+    sp << pf.rdbuf();
+    EXPECT_NE(sp.str().find("return c2pool::dgb::getheaders_locator(*chain, genesis, fork.get());"), std::string::npos)
+        << "the pool's locator leads with a buffered branch";
 
     const auto p2p = std::filesystem::path(DGB_MAIN_SRC).parent_path().parent_path() / "impl" / "dgb" / "coin"
                      / "p2p_node.hpp";
