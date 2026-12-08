@@ -319,6 +319,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # the txid stays witness-stripped, flag 8 and empty witnesses are refused.
     # Same folding rule.
     #
+    # coin_dial_in_flight_test.cpp: the coin-daemon P2P driver (NodeP2P, the
+    # merged CoinBroadcaster's slots too) has one dial in flight, a stopped
+    # driver closes a late connection, a dropped slot is stopped, and a dial
+    # that ends lets the next tick dial (real sockets on 127.0.0.1). Same
+    # folding rule.
+    #
     # doge_p2p_raw_parser_test.cpp: NodeP2P with a raw (AuxPoW) parser: what
     # it cannot read is delivered by no standard-parse fallback. Same
     # folding rule.
@@ -602,6 +608,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_headers_parse_test.cpp
         doge_mempool_validity_test.cpp
         doge_p2p_raw_parser_test.cpp
+        coin_dial_in_flight_test.cpp
         doge_range_sync_test.cpp
         doge_schedule_witness_test.cpp
         doge_template_budget_test.cpp
