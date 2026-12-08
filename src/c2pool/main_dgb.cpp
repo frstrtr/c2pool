@@ -2847,6 +2847,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             });
         }
         mi->set_stratum_workers_fn([ws = work_source.get()]() { return ws->snapshot_stratum_workers(); });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
 
         // (4c) lightweight tip endpoint for RealTime polling. Returns nullopt
         //      while the sharechain is still bootstrapping. Mirrors ltc.

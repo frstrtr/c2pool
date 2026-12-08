@@ -3589,6 +3589,11 @@ int main(int argc, char* argv[])
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server_for_shutdown.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
         // Best Share card: every accepted pseudoshare's achieved difficulty
         // (the stratum session reports it to the work source, which had no
         // sink, so the card stayed empty with rigs hashing). The card's hash
