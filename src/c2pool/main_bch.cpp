@@ -158,10 +158,11 @@ void print_banner(const char* argv0)
         << "                            sync; never delays new tip blocks (default 1024,\n"
         << "                            0 = off: templates keep the 32 MB floor;\n"
         << "                            at most 1048576)\n"
-        << "  --explorer / --no-explorer  /api/explorer for explorer/explorer.py\n"
-        << "                            --c2pool, direct local requests only: header\n"
-        << "                            chain, mempool, bodies of the last 288 blocks\n"
-        << "                            (kept only with --http) (default: on)\n"
+        << "  --explorer / --no-explorer  with --http: /api/explorer for\n"
+        << "                            explorer/explorer.py --coin bch --c2pool,\n"
+        << "                            answering direct local requests only, plus the\n"
+        << "                            bodies of the last 288 best-chain blocks\n"
+        << "                            (settings key web.explorer; default: on)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
@@ -1082,6 +1083,9 @@ int main(int argc, char** argv)
             c2pool::catalog::C_BCH, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))        http_port  = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        // web.explorer: --explorer / --no-explorer.
+        if (rc.file_set("web.explorer"))
+            explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());

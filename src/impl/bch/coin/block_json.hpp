@@ -184,7 +184,8 @@ inline nlohmann::json block_to_explorer_json(
     const BlockType& block,
     uint32_t height,
     const uint256& block_hash,
-    const ExplorerChainParams& params)
+    const ExplorerChainParams& params,
+    size_t serialized_size)
 {
     using namespace detail;
 
@@ -204,12 +205,8 @@ inline nlohmann::json block_to_explorer_json(
     auto target = chain::bits_to_target(block.m_bits);
     j["difficulty"] = chain::target_to_difficulty(target);
 
-    // Compute serialized size
-    {
-        PackStream ps;
-        ps << block;
-        j["size"] = ps.get_span().size();
-    }
+    // Serialized size, as stored (not serialized again here)
+    j["size"] = serialized_size;
 
     // Transactions
     nlohmann::json txs = nlohmann::json::array();

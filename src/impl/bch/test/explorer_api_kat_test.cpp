@@ -9,18 +9,23 @@
 //      sends are exactly the six served here, and each one, on the URL the
 //      client builds, answers over loopback GET with its data;
 //   2. off: a node without install() answers 404 "Explorer not enabled";
-//      --no-explorer reaches standup_pool_run, which installs the feeds and
-//      opens the store only under explorer_enabled (the store also needs --http);
+//      --no-explorer, or web.explorer = false in the settings file, reaches
+//      standup_pool_run, which installs the feeds and opens the store only
+//      under explorer_enabled (the store also needs --http); the full_block
+//      subscription is disposed when no dashboard serves (no MiningInterface,
+//      or the bind failed);
 //   3. getblock round trip: a fixture block (a synthetic header over the real
 //      v35 gentx and one spend) is kept by retain_block and read back over
 //      HTTP, through the producer io_context as in production
 //      (set_io_context); every tx, input and output matches the block;
-//   4. bounds: a block below the window or off the best chain is not kept;
+//   4. bounds: the window is exactly depth heights; a block below it or off
+//      the best chain is not kept;
 //      a stored body that is another block's, a block below the window, and
 //      a node with no store all answer with the header alone (partial); a
 //      block off the best chain has confirmations -1;
-//   5. the body store prunes below the tip's window on every store, the first
-//      one after a restart included, and never stores below that window.
+//   5. the body store prunes outside the tip's window on every store, the
+//      first one after a restart included, never stores below that window,
+//      and keeps at most max_bytes of bodies (the lowest heights go first).
 // ---------------------------------------------------------------------------
 
 #include "../explorer_api.hpp"
@@ -33,6 +38,7 @@
 #include "../coin/transaction.hpp"
 
 #include <core/pack.hpp>
+#include <core/settings_cli.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 #include <btclibs/util/strencodings.h>
@@ -418,6 +424,13 @@ void disabled_is_404()
     CHECK(main_src.find(R"x("--explorer")==0)explorer_enabled=true;)x") != std::string::npos);
     CHECK(main_src.find("boolexplorer_enabled=true;") != std::string::npos);
     CHECK(count_of(main_src, "abla_backfill_kbps,explorer_enabled);") == 2);
+    // web.explorer in the settings file: read after wire_settings, before run_pool.
+    const auto wire = main_src.find("intrc_code=cs::wire_settings(path,c2pool::catalog::C_BCH,tracker,rc);");
+    const auto overlay = main_src.find(
+        R"x(if(rc.file_set("web.explorer"))explorer_enabled=rc.get_tri("web.explorer")!=cs::TriBool::False;)x");
+    CHECK(wire != std::string::npos && overlay != std::string::npos && wire < overlay);
+    CHECK(main_src.find("returnrun_pool(", overlay) != std::string::npos);
+    CHECK(count_of(main_src, R"x("web.explorer")x") == 2);
     // The entrypoint opens the store and installs the feeds only when on.
     const std::string ep = squeeze(slurp(BCH_POOL_ENTRYPOINT_SRC));
     CHECK(ep.find("boolexplorer_enabled=true)") != std::string::npos);
@@ -429,13 +442,48 @@ void disabled_is_404()
     CHECK(count_of(ep, "explorer::retain_block(") == 0);
     CHECK(count_of(ep, "explorer::keep_height(") == 1);
     CHECK(count_of(ep, "explorer::store_block(") == 1);
-    const auto sub = ep.find("if(explorer_db)daemon.node().full_block.subscribe(");
+    const auto sub = ep.find("if(explorer_db)explorer_block_sub=daemon.node().full_block.subscribe(");
     const auto keep = ep.find("explorer::keep_height(daemon.chain(),b)");
     const auto post = ep.find("boost::asio::post(ioc,");
     const auto store = ep.find("explorer::store_block(*db,*body,h,daemon.chain().height())");
     CHECK(sub != std::string::npos && keep != std::string::npos && post != std::string::npos
           && store != std::string::npos);
     CHECK(sub < keep && keep < post && post < store && store - sub < 400);
+    // No dashboard to serve the bodies: the subscription is disposed.
+    CHECK(count_of(ep, "explorer_block_sub->dispose();") == 2);
+    const auto no_mi = ep.find("web_server.reset();if(explorer_block_sub)explorer_block_sub->dispose();");
+    const auto started = ep.find("if(start_dashboard(web_server,http_addr,http_port)){");
+    const auto not_bound = ep.find("}elseif(explorer_block_sub){explorer_block_sub->dispose();");
+    const auto mi_end = ep.find("}//if(mi!=nullptr)");
+    CHECK(no_mi != std::string::npos && started != std::string::npos && not_bound != std::string::npos
+          && mi_end != std::string::npos);
+    CHECK(sub < no_mi && no_mi < started && started < not_bound && not_bound < mi_end);
+}
+
+// ── 2b. web.explorer from the settings file ─────────────────────────────────
+
+void settings_key()
+{
+    namespace cs = c2pool::settings;
+    TempDir dir;
+    // main_bch.cpp: explorer_enabled starts true; a file-set web.explorer overrides it.
+    const auto resolve = [&](const std::string& body, bool& file_set) {
+        const auto path = (dir.path / "c2pool-bch.toml").string();
+        std::ofstream(path) << body;
+        cs::ResolvedConfig rc;
+        rc.seed_compiled_defaults(c2pool::catalog::C_BCH);
+        cs::CliTracker tracker;
+        CHECK(cs::wire_settings(path, c2pool::catalog::C_BCH, tracker, rc) == 0);
+        bool explorer_enabled = true;
+        file_set = rc.file_set("web.explorer");
+        if (rc.file_set("web.explorer"))
+            explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
+        return explorer_enabled;
+    };
+    bool set = false;
+    CHECK(!resolve("[bch.web]\nexplorer = false\n", set) && set);
+    CHECK(resolve("[bch.web]\nexplorer = true\n", set) && set);
+    CHECK(resolve("[bch.web]\nport = 8085\n", set) && !set);
 }
 
 // ── 3. getblock round trip on the fixture block ─────────────────────────────
@@ -528,11 +576,17 @@ void bounds()
     if (!db) return;
     const auto params = bch::explorer::chain_params(false, false);
 
-    // Below the window (depth 2): not kept.
+    // Below the window (depth 2 = root + 6 and root + 7): not kept.
     const auto& old = rig.run[1];                       // root + 2, tip is root + 7
+    CHECK(!bch::explorer::keep_height(rig.chain, old.block, 2));
     CHECK(!bch::explorer::retain_block(rig.chain, *db, old.block, /*depth=*/2));
     CHECK(!db->get(old.height));
+    CHECK(!bch::explorer::keep_height(rig.chain, rig.run[4].block, 2));      // tip - 2
+    CHECK(!bch::explorer::retain_block(rig.chain, *db, rig.run[4].block, /*depth=*/2));
+    CHECK(!db->get(rig.run[4].height));
+    CHECK(bch::explorer::keep_height(rig.chain, rig.run[4].block, 3) == rig.run[4].height);
     // Within the window: kept.
+    CHECK(bch::explorer::keep_height(rig.chain, rig.run[5].block, 2) == rig.run[5].height);   // tip - 1
     CHECK(bch::explorer::retain_block(rig.chain, *db, rig.run[5].block, /*depth=*/2) == rig.run[5].height);
 
     // Off the best chain: a fork header at the tip's height is held, not kept.
@@ -567,8 +621,10 @@ void bounds()
     CHECK(!j.contains("partial") && j.contains("tx"));
 
     // Below the window at serve time, though stored: header alone.
-    j = bch::explorer::getblock(rig.chain, db.get(), hash_of(rig.fixture).GetHex(), params, /*depth=*/0);
-    CHECK(!j.contains("partial"));                    // the tip itself is in any window
+    j = bch::explorer::getblock(rig.chain, db.get(), hash_of(rig.fixture).GetHex(), params, /*depth=*/1);
+    CHECK(!j.contains("partial"));                    // depth 1: the tip alone
+    j = bch::explorer::getblock(rig.chain, db.get(), rig.run[5].hash.GetHex(), params, /*depth=*/1);
+    CHECK(j.value("partial", false));                 // tip - 1 is outside it, though stored
     db->put(old.height, raw_of(old.block));
     j = bch::explorer::getblock(rig.chain, db.get(), old.hash.GetHex(), params, /*depth=*/2);
     CHECK(j.value("partial", false) && !j.contains("tx"));
@@ -577,6 +633,13 @@ void bounds()
     CHECK(j.value("confirmations", 0) == static_cast<int>(rig.fixture_height - old.height + 1));
     j = bch::explorer::getblock(rig.chain, db.get(), old.hash.GetHex(), params, /*depth=*/288);
     CHECK(!j.contains("partial") && j.contains("tx"));
+    // old is tip - 5: served at depth 6, not at depth 5.
+    CHECK(rig.fixture_height - old.height == 5);
+    j = bch::explorer::getblock(rig.chain, db.get(), old.hash.GetHex(), params, /*depth=*/5);
+    CHECK(j.value("partial", false));
+    j = bch::explorer::getblock(rig.chain, db.get(), old.hash.GetHex(), params, /*depth=*/6);
+    CHECK(!j.contains("partial") && j.contains("tx"));
+    CHECK(j.value("size", 0u) == raw_of(old.block).size());
 
     // No store: header alone. Unknown hash: refused.
     j = bch::explorer::getblock(rig.chain, nullptr, hash_of(rig.fixture).GetHex(), params);
@@ -614,16 +677,46 @@ void store_prune()
     for (uint32_t h = 10; h <= 20; ++h)
         CHECK(s.put(h, body));
     CHECK(s.prune(/*tip=*/2, /*depth=*/3) == 0);       // tip below the depth
-    CHECK(s.prune(/*tip=*/20, /*depth=*/3) == 7);      // below 17
-    CHECK((s.heights() == std::vector<uint32_t>{17, 18, 19, 20}));
+    CHECK(s.prune(/*tip=*/20, /*depth=*/3) == 8);      // depth 3: 18, 19, 20
+    CHECK((s.heights() == std::vector<uint32_t>{18, 19, 20}));
+    CHECK(bch::explorer::DEPTH == 288);
 
     // store_block: never below the tip's window; prunes against the tip.
     BlockType b;
-    CHECK(!bch::explorer::store_block(s, b, /*height=*/16, /*tip=*/20, /*depth=*/3));
-    CHECK(!s.get(16));
+    CHECK(!bch::explorer::store_block(s, b, /*height=*/17, /*tip=*/20, /*depth=*/3));
+    CHECK(!s.get(17));
     CHECK(bch::explorer::store_block(s, b, /*height=*/21, /*tip=*/21, /*depth=*/3));
-    CHECK((s.heights() == std::vector<uint32_t>{18, 19, 20, 21}));
+    CHECK((s.heights() == std::vector<uint32_t>{19, 20, 21}));
     CHECK(s.get(21) == raw_of(b));
+}
+
+void store_bytes()
+{
+    CHECK(bch::explorer::BodyStore::MAX_BYTES == (1ull << 30));
+    TempDir dir;
+    const std::string path = (dir.path / "explorer_blocks").string();
+    const std::vector<uint8_t> three = {1, 2, 3}, five = {1, 2, 3, 4, 5};
+    {
+        bch::explorer::BodyStore s(path, /*max_bytes=*/10);
+        CHECK(s.open());
+        for (uint32_t h = 1; h <= 3; ++h)
+            CHECK(s.put(h, three));
+        CHECK(s.bytes() == 9);
+        CHECK(s.put(2, five));                          // a rewrite counts once
+        CHECK(s.bytes() == 11);
+        CHECK(s.prune(/*tip=*/3, /*depth=*/288) == 1);  // over 10 bytes: the lowest goes
+        CHECK((s.heights() == std::vector<uint32_t>{2, 3}));
+        CHECK(s.bytes() == 8);
+    }
+    // The sizes are read back on open: the cap holds across a restart.
+    bch::explorer::BodyStore s(path, /*max_bytes=*/10);
+    CHECK(s.open());
+    CHECK(s.bytes() == 8);
+    CHECK((s.heights() == std::vector<uint32_t>{2, 3}));
+    CHECK(s.put(4, three));
+    CHECK(s.prune(/*tip=*/4, /*depth=*/288) == 1);
+    CHECK((s.heights() == std::vector<uint32_t>{3, 4}));
+    CHECK(s.bytes() == 6 && !s.get(2) && s.get(3) == three);
 }
 
 } // namespace
@@ -633,9 +726,11 @@ int run_explorer_api_checks()
     const int before = failures;
     method_parity();
     disabled_is_404();
+    settings_key();
     getblock_round_trip();
     bounds();
     store_prune();
+    store_bytes();
     std::cout << "explorer_api_kat: " << (failures == before ? "PASS" : "FAIL") << "\n";
     return failures - before;
 }

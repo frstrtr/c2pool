@@ -17,11 +17,12 @@
 // serialization: "weight" is 4 x size, "witness_size" is 0.
 //
 // Bodies are kept in their own store (<chain state>/explorer_blocks, opened
-// only with --http), keyed by height, only for best-chain blocks within DEPTH
-// of the tip; every store prunes below that window, the first one after a
-// start included. The full_block slot does the cheap checks only; the write is
-// posted (pool_entrypoint.hpp). No consensus, share, reward, block template or
-// wire path reads or writes anything here.
+// only with --explorer and --http), keyed by height, only for best-chain
+// blocks of the last DEPTH heights, at most BodyStore::MAX_BYTES (1 GiB) in
+// all; every store prunes outside that window, the first one after a start
+// included. The full_block slot runs the header checks and copies a block it
+// keeps; the write is posted (pool_entrypoint.hpp). No consensus, share,
+// reward, block template or wire path reads or writes anything here.
 
 #include "coin/block.hpp"
 #include "coin/block_json.hpp"
@@ -41,14 +42,16 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bch::explorer {
 
-/// Bodies kept for the last DEPTH heights below the tip (LTC's default).
+/// Bodies kept for the last DEPTH heights, tip-DEPTH+1..tip (LTC's default).
 inline constexpr uint32_t DEPTH = 288;
 
 /// explorer.py sends ?chain=bch; http_session fills an absent ?chain= with the
@@ -73,14 +76,47 @@ inline double difficulty_of(uint32_t bits)
     return chain::target_to_difficulty(chain::bits_to_target(bits));
 }
 
-/// Raw block bodies by height: key "b" + 8 hex digits (sorts by height).
+/// The window: the `depth` heights tip-depth+1..tip.
+inline bool in_window(uint32_t height, uint32_t tip, uint32_t depth)
+{
+    return static_cast<uint64_t>(height) + depth > tip;
+}
+
+/// Raw block bodies by height: key "b" + 8 hex digits (sorts by height). At
+/// most max_bytes of bodies in all; past that the lowest heights go first.
 class BodyStore {
 public:
-    explicit BodyStore(const std::string& path) : m_db(path, core::LevelDBOptions{}) {}
+    /// 1 GiB on disk (288 bodies of 32 MB blocks would be about 9 GB).
+    static constexpr uint64_t MAX_BYTES = 1ull << 30;
 
-    bool open() { return m_db.open(); }
+    explicit BodyStore(const std::string& path, uint64_t max_bytes = MAX_BYTES)
+        : m_db(path, core::LevelDBOptions{}), m_max_bytes(max_bytes) {}
 
-    bool put(uint32_t height, const std::vector<uint8_t>& raw) { return m_db.put(key(height), raw); }
+    /// Opens the DB and reads the size of every stored body.
+    bool open()
+    {
+        if (!m_db.open())
+            return false;
+        m_sizes.clear();
+        m_bytes = 0;
+        return m_db.for_each_prefix_at(nullptr, "b", [this](std::string_view k, std::string_view v) {
+            if (k.size() == 9) {
+                m_sizes[static_cast<uint32_t>(std::stoul(std::string(k.substr(1)), nullptr, 16))] = v.size();
+                m_bytes += v.size();
+            }
+            return true;
+        });
+    }
+
+    bool put(uint32_t height, const std::vector<uint8_t>& raw)
+    {
+        if (!m_db.put(key(height), raw))
+            return false;
+        auto& size = m_sizes[height];
+        m_bytes = m_bytes - size + raw.size();
+        size = raw.size();
+        return true;
+    }
 
     std::optional<std::vector<uint8_t>> get(uint32_t height)
     {
@@ -91,28 +127,30 @@ public:
     }
 
     /// Stored heights, ascending.
-    std::vector<uint32_t> heights()
+    std::vector<uint32_t> heights() const
     {
         std::vector<uint32_t> out;
-        for (const auto& k : m_db.list_keys("b", 1u << 20))
-            if (k.size() == 9)
-                out.push_back(static_cast<uint32_t>(std::stoul(k.substr(1), nullptr, 16)));
+        for (const auto& [h, size] : m_sizes)
+            out.push_back(h);
         return out;
     }
 
-    /// Removes every body below tip - depth, wherever it came from (a
-    /// restart's leftovers go on the first call). Returns the count.
+    uint64_t bytes() const { return m_bytes; }
+
+    /// Removes every body outside the window of `tip`, wherever it came from
+    /// (a restart's leftovers go on the first call), then the lowest heights
+    /// while the bodies exceed max_bytes. Returns the count removed.
     uint32_t prune(uint32_t tip, uint32_t depth)
     {
-        if (tip <= depth)
-            return 0;
-        const uint32_t below = tip - depth;
         uint32_t n = 0;
-        for (uint32_t h : heights()) {
-            if (h >= below)
+        for (auto it = m_sizes.begin(); it != m_sizes.end();) {
+            if (in_window(it->first, tip, depth) && m_bytes <= m_max_bytes)
                 break;
-            if (m_db.remove(key(h)))
-                ++n;
+            if (!m_db.remove(key(it->first)))
+                break;
+            m_bytes -= it->second;
+            it = m_sizes.erase(it);
+            ++n;
         }
         return n;
     }
@@ -126,6 +164,9 @@ private:
     }
 
     core::LevelDBStore m_db;
+    uint64_t m_max_bytes;
+    std::map<uint32_t, uint64_t> m_sizes;   // height -> body bytes
+    uint64_t m_bytes{0};
 };
 
 /// Opens the body store; nullptr (logged) when it cannot be opened, and then
@@ -155,7 +196,7 @@ inline std::optional<uint32_t> keep_height(const coin::HeaderChain& hc,
     const auto best = hc.get_header_by_height(e->height);
     if (!best || best->block_hash != h)
         return std::nullopt;                       // not on the best chain
-    if (e->height + depth < hc.height())
+    if (!in_window(e->height, hc.height(), depth))
         return std::nullopt;                       // below the window
     return e->height;
 }
@@ -165,7 +206,7 @@ inline std::optional<uint32_t> keep_height(const coin::HeaderChain& hc,
 inline bool store_block(BodyStore& db, const coin::BlockType& block, uint32_t height,
                         uint32_t tip, uint32_t depth = DEPTH)
 {
-    if (height + depth < tip)
+    if (!in_window(height, tip, depth))
         return false;                              // below the window
     PackStream ps;
     ps << block;
@@ -242,7 +283,7 @@ inline nlohmann::json getblock(const coin::HeaderChain& hc, BodyStore* db,
             next = n->block_hash;
     const auto partial = [&] { return header_partial(*e, tip, next, on_best); };
 
-    if (db == nullptr || e->height + depth < tip)
+    if (db == nullptr || !in_window(e->height, tip, depth))
         return partial();
     const auto raw = db->get(e->height);
     if (!raw)
@@ -258,7 +299,7 @@ inline nlohmann::json getblock(const coin::HeaderChain& hc, BodyStore* db,
     if (coin::block_hash(static_cast<const coin::BlockHeaderType&>(block)) != h)
         return partial();
     try {
-        auto j = coin::block_to_explorer_json(block, e->height, h, params);
+        auto j = coin::block_to_explorer_json(block, e->height, h, params, raw->size());
         j["nTx"] = block.m_txs.size();
         j["confirmations"] = confirmations(e->height, tip, on_best);
         if (next)

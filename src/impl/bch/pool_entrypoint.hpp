@@ -179,6 +179,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     std::unique_ptr<explorer::BodyStore> explorer_db;
     if (explorer_enabled && http_port != 0)
         explorer_db = explorer::open_store(chain_state_dir);
+    // The full_block slot below; disposed when no dashboard serves the bodies.
+    std::shared_ptr<EventDisposable> explorer_block_sub;
     LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
              << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
              << (abla_backfill_kbps ? "" : ", off") << ")";
@@ -189,10 +191,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     daemon.run();
     // Keep the bodies of the last explorer::DEPTH best-chain blocks for
     // /api/explorer getblock. Subscribed after run(): the connector's slot has
-    // linked the header by the time this one runs. Only the header checks run
-    // in the slot; the write is posted behind the work already queued.
+    // linked the header by the time this one runs. The slot runs the header
+    // checks and, for a block it keeps, copies it; the write is posted behind
+    // the work already queued.
     if (explorer_db)
-        daemon.node().full_block.subscribe(
+        explorer_block_sub = daemon.node().full_block.subscribe(
             [&ioc, &daemon, db = explorer_db.get()](const coin::BlockType& b) {
                 const auto height = explorer::keep_height(daemon.chain(), b);
                 if (!height)
@@ -885,6 +888,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             LOG_ERROR << "[BCH-POOL] core::WebServer constructed but MiningInterface is"
                       << " NULL -- dashboard disabled, run-loop continues.";
             web_server.reset();
+            if (explorer_block_sub)
+                explorer_block_sub->dispose();   // nothing serves the bodies
         }
         if (mi != nullptr) {
         LOG_INFO << "[BCH-POOL] core::WebServer + MiningInterface constructed (coin=BCH, "
@@ -1402,6 +1407,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             stats_timer->async_wait(*save_fn);
             LOG_INFO << "[BCH-POOL] dashboard live on http://" << http_addr << ":"
                      << http_port << " (graph_db persist every 100s).";
+        } else if (explorer_block_sub) {
+            explorer_block_sub->dispose();       // not bound: nothing serves the bodies
         }
         } // if (mi != nullptr)
     } else {
