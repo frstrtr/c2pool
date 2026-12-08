@@ -72,6 +72,7 @@
 #include "share_types.hpp"      // bch::StaleInfo
 #include "coin/block.hpp"       // bch::coin::SmallBlockHeaderType
 #include "coin/block_confirm.hpp" // #995 BCH arm: found-block confirm/orphan resolver
+#include "explorer_api.hpp"   // bch::explorer: /api/explorer feeds + body store (display only)
 
 #include <core/pack_types.hpp>    // BaseScript
 #include <core/author_fee.hpp>    // SSOT author-fee default + donation_percent_to_u16
@@ -95,6 +96,7 @@
 #include <btclibs/util/strencodings.h>   // HexStr
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>          // explorer body write, off the full_block slot
 #include <boost/asio/steady_timer.hpp>   // H-STATS.944: periodic save_stat_log timer
 
 #include <chrono>
@@ -146,7 +148,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              bool coin_p2p_discover = false,
                              // --abla-backfill-kbps: byte cap of the ABLA body
                              // catch-up between the anchor and the tip (0 = off).
-                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS)
+                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS,
+                             // --explorer / --no-explorer: /api/explorer
+                             // (direct local requests only) and its body
+                             // store (default on; the store needs --http).
+                             bool explorer_enabled = true)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -168,6 +174,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         std::error_code mkdir_ec;
         std::filesystem::create_directories(chain_state_dir, mkdir_ec);   // best effort
     }
+    // /api/explorer body store (served over --http only), declared before the
+    // daemon so it outlives the full_block slot that writes it.
+    std::unique_ptr<explorer::BodyStore> explorer_db;
+    if (explorer_enabled && http_port != 0)
+        explorer_db = explorer::open_store(chain_state_dir);
     LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
              << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
              << (abla_backfill_kbps ? "" : ", off") << ")";
@@ -176,6 +187,21 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
     daemon.run();
+    // Keep the bodies of the last explorer::DEPTH best-chain blocks for
+    // /api/explorer getblock. Subscribed after run(): the connector's slot has
+    // linked the header by the time this one runs. Only the header checks run
+    // in the slot; the write is posted behind the work already queued.
+    if (explorer_db)
+        daemon.node().full_block.subscribe(
+            [&ioc, &daemon, db = explorer_db.get()](const coin::BlockType& b) {
+                const auto height = explorer::keep_height(daemon.chain(), b);
+                if (!height)
+                    return;
+                boost::asio::post(ioc,
+                    [&daemon, db, body = std::make_shared<coin::BlockType>(b), h = *height] {
+                        explorer::store_block(*db, *body, h, daemon.chain().height());
+                    });
+            });
 
     // 3: the pool node (sharechain, LevelDB, P2P, Stratum).
     // concrete NodeBridge<NodeImpl,Legacy,Actual> -- NodeImpl alone is abstract
@@ -1274,6 +1300,17 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             auto lookups = core::header_chain_block_lookups(&daemon.chain());
             mi->set_block_field_lookups(lookups.first, lookups.second);
             mi->set_block_height_lookup(core::header_chain_height_lookup(&daemon.chain()));
+        }
+
+        // /api/explorer for explorer/explorer.py --c2pool (chain "bch"):
+        // direct local requests only, read-only, display only. Off with
+        // --no-explorer.
+        if (explorer_enabled) {
+            explorer::install(*mi, daemon.chain(), daemon.mempool(), explorer_db.get(),
+                              explorer::chain_params(is_testnet, is_regtest));
+            LOG_INFO << "[BCH-POOL] /api/explorer on (direct local requests only); bodies kept for the last "
+                     << explorer::DEPTH << " blocks"
+                     << (explorer_db ? "" : " -- store not open, headers only");
         }
 
         mi->set_block_verify_fn(
