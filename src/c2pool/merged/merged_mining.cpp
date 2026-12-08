@@ -22,6 +22,8 @@
 #include <sstream>
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <chrono>
 
 namespace io = boost::asio;
@@ -1562,6 +1564,7 @@ bool MergedMiningManager::apply_fetch_locked(size_t index, FetchResult& r)
         break;
     case Kind::new_work:
         chain.current_work = std::move(r.work);
+        update_check_difficulty();
         changed = true;
         if (r.via_failover)
             break;
@@ -1785,6 +1788,19 @@ struct MergedMiningManager::SubmitJob
     double                               difficulty{0.0};
     SubmitVerdict                        verdict;
 };
+
+void MergedMiningManager::update_check_difficulty()
+{
+    // The easiest target of any chain: try_submit_merged_blocks checks a
+    // parent hash against every chain's current target.
+    double easiest = 0.0;
+    for (const auto& c : m_chains) {
+        if (c.current_work.target.IsNull()) continue;
+        const double d = chain::target_to_difficulty(c.current_work.target);
+        if (d > 0.0 && (easiest == 0.0 || d < easiest)) easiest = d;
+    }
+    m_check_difficulty.store(easiest * (1.0 - kCheckDifficultyMargin), std::memory_order_release);
+}
 
 void MergedMiningManager::try_submit_merged_blocks(
     const std::string& parent_header_hex,
@@ -2831,11 +2847,11 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
 
-// [v36-audit C4] Output ordering here is NODE-LOCAL and NOT consensus-bearing:
-// the assembled DOGE coinbase is submitted only to dogecoind, which accepts any
-// valid ordering. The sharechain commits to merged work via the AuxPoW merkle
-// proof, not by re-deriving these outputs across peers. Donation split + dust
-// tiebreak below are deterministic purely for stable local block assembly.
+// The output order, the donation split and the dust tie-break here are
+// consensus for LTC shares: LTC peers rebuild this coinbase
+// (src/impl/ltc/share_check.hpp verify_merged_coinbase_commitment) and refuse
+// a share whose merged block commits to another, so a change here splits the
+// share chain.
 // The donation output, always last, pays merged_donation_script() (the single
 // P2PKH key, merged_donation.hpp); every payout entry with that script or the
 // combined P2SH the aux coinbase paid before is folded into it.
@@ -2937,17 +2953,19 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     wtxids.push_back(uint256());
     if (tmpl.contains("transactions") && tmpl["transactions"].is_array()) {
         for (const auto& tx : tmpl["transactions"]) {
+            // The wtxid: the template's "hash", else SHA256d of "data" (the
+            // witness serialization the block carries: for a transaction
+            // without witness that is its txid), else the txid.
             uint256 h;
             const std::string w = tx.value("hash", std::string());
+            const std::string d = tx.value("data", std::string());
             const std::string t = tx.value("txid", std::string());
             if (!w.empty())
                 h.SetHex(w);
-            else if (!t.empty())
-                h.SetHex(t);   // no witness: the wtxid is the txid
-            else {
-                const auto raw = from_hex(tx.value("data", std::string()));
-                h = Hash(raw);
-            }
+            else if (!d.empty())
+                h = Hash(from_hex(d));
+            else
+                h.SetHex(t);
             wtxids.push_back(h);
         }
     }
@@ -2962,12 +2980,21 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     if (tmpl.contains("default_witness_commitment") && tmpl["default_witness_commitment"].is_string()) {
         const auto daemon = from_hex(tmpl["default_witness_commitment"].get<std::string>());
         if (daemon != std::vector<uint8_t>(script.begin(), script.end())) {
-            // Logged at most once a minute: the same template is judged on
-            // every rebuild and every find.
-            static std::atomic<int64_t> s_last_log{0};
+            // Logged at most once a minute per chain: the same template is
+            // judged on every rebuild and every find.
+            static std::mutex s_log_mu;
+            static std::map<uint32_t, int64_t> s_last_log;
             const int64_t now = static_cast<int64_t>(std::time(nullptr));
-            int64_t last = s_last_log.load();
-            if (now - last >= 60 && s_last_log.compare_exchange_strong(last, now))
+            bool log_now = false;
+            {
+                std::lock_guard<std::mutex> lk(s_log_mu);
+                auto& last = s_last_log[chain_id];
+                if (last == 0 || now - last >= 60) {
+                    last = now;
+                    log_now = true;
+                }
+            }
+            if (log_now)
                 LOG_ERROR << "[MM:chain_" << chain_id << "] witness commitment "
                           << to_hex(std::vector<uint8_t>(script.begin(), script.end()))
                           << " != the template's default_witness_commitment "

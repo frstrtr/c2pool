@@ -176,7 +176,12 @@ inline nlohmann::json block_to_explorer_json(
     j["version"] = static_cast<int64_t>(block.m_version);
     j["previousblockhash"] = block.m_previous_block.GetHex();
     j["merkleroot"] = block.m_merkle_root.GetHex();
-    j["time"] = block.m_timestamp;
+    j["time"] = block_time(block);
+    if (block.is_v2()) {
+        // Knots rpc/blockchain.cpp:216-217: the v2 fields of a header.
+        j["time_offset"] = block.m_time_offset;
+        j["header_flags"] = block.m_flags;
+    }
     j["bits"] = bits_to_hex_str(block.m_bits);
     j["nonce"] = block.m_nonce;
 
