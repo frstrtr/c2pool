@@ -241,13 +241,10 @@ TEST_F(BtcSelfConnectionBan, ForeignNonceIsNotBanned)
     // A foreign nonce must pass the self check without a ban. The peer
     // advertises a protocol below MINIMUM_PROTOCOL_VERSION, so handle_version
     // stops at the pre-insert refusal, the first exit after the self check, and
-    // never reaches the addrme write. That write calls
-    // core::Server::listen_port(), which on this rig-free node dereferences an
-    // EMPTY std::optional acceptor. That is undefined behaviour, not a clean
-    // throw: UBSan reports a null reference binding (io_object_impl.hpp:127).
-    // The accessor is the unguarded one tracked in #925 and is shared core, so
-    // it is out of scope here. This case covers the self-check arm only, not
-    // the post-insert handshake.
+    // never reaches the addrme write. (That write goes through
+    // core::Server::listen_port_or_none(), which gives no port on this
+    // rig-free node, so no addrme is sent; #925.) This case covers the
+    // self-check arm only, not the post-insert handshake.
     static_assert(btc::PoolConfig::MINIMUM_PROTOCOL_VERSION > 0);
     EXPECT_THROW(handshake(node, "127.0.0.2", kOtherNonce, nullptr,
                            btc::PoolConfig::MINIMUM_PROTOCOL_VERSION - 1),

@@ -13,27 +13,32 @@ if (BUILD_TESTING AND GTest_FOUND)
         block_broadcast_guard_test.cpp
         broadcast_gate_test.cpp
         broadcast_lock_discipline_test.cpp
+        btc_header_chain_checks_test.cpp
         cmpct_bitcoind_vector_test.cpp
         coin_peer_manager_test.cpp
         coin_peer_pool_p2p_test.cpp
         coin_peer_pool_test.cpp
+        coin_peer_pool_port_test.cpp
         dashboard_found_block_test.cpp
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
+        found_block_bits_gate_test.cpp
         found_block_ledger_test.cpp
         found_block_verify_test.cpp
         g01_share_format_parity_test.cpp
         g0_share_wire_parity_test.cpp
         genesis_check_test.cpp
+        genesis_header_test.cpp
         gentx_coinbase_test.cpp
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
+        listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
         merged_backend_test.cpp
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
@@ -44,11 +49,14 @@ if (BUILD_TESTING AND GTest_FOUND)
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
+        relay_quorum_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reorg_supersede_test.cpp
         rpc_conf_test.cpp
         rpc_send_deadline_test.cpp
         seed_bootstrapper_test.cpp
         self_connection_ban_test.cpp
+        one_link_per_peer_test.cpp
         serve_from_storage_test.cpp
         share_remove_owns_data_test.cpp
         share_test.cpp
@@ -64,6 +72,17 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_reconcile_test.cpp
         witness_commitment_merkle_test.cpp
         won_block_mints_share_test.cpp
+        mint_job_payout_test.cpp
+        mempool_chain_limits_test.cpp
+        check_transaction_test.cpp
+        template_sigops_test.cpp
+        coinbase_budget_test.cpp
+        v35_address_test.cpp
+        version_follow_test.cpp
+        job_guards_test.cpp
+        job_snapshot_header_test.cpp
+        template_finality_test.cpp
+        web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
     )
     target_link_libraries(btc_share_test PRIVATE
@@ -73,7 +92,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(btc_share_test PRIVATE
+        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
+    # found_block_bits_gate_test.cpp: its wiring checks read the shipped main_btc.cpp.
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the
     # --import-found-blocks argv pass and the import over a real in-memory
     # btc::coin::HeaderChain (impl/btc/found_block_ledger.hpp), plus a

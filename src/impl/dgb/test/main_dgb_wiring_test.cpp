@@ -115,6 +115,49 @@ TEST(DgbMainWiring, TrackerReadsFromCallbacksAreGuarded)
     EXPECT_EQ(s.substr(hr, s.find("});", hr) - hr).find("p2p_node.tracker()"), std::string::npos);
 }
 
+// The header chain's rules per network: dgb_header_policy (its values are
+// pinned in HeaderChainValidate.TheNetworkPolicies), the mainnet checkpoint
+// before the ingest is wired, the network's Odo interval.
+TEST(DgbMainWiring, TheHeaderChainRulesAreBound)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto net = s.find("const c2pool::dgb::DgbNetwork dgb_net = regtest ? c2pool::dgb::DgbNetwork::REGTEST");
+    ASSERT_NE(net, std::string::npos);
+    EXPECT_NE(s.find(": testnet ? c2pool::dgb::DgbNetwork::TESTNET", net), std::string::npos);
+    const auto policy = s.find("header_chain.set_policy(c2pool::dgb::dgb_header_policy(dgb_net));");
+    const auto seed = s.find(
+        "dgb_net == c2pool::dgb::DgbNetwork::MAINNET && !c2pool::dgb::seed_mainnet_checkpoint(header_chain)");
+    const auto odo = s.find("header_opts.odo_interval = c2pool::dgb::dgb_odo_interval(dgb_net);");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(policy, std::string::npos) << "the header chain runs the default policy";
+    ASSERT_NE(seed, std::string::npos) << "the mainnet chain starts at genesis";
+    ASSERT_NE(odo, std::string::npos);
+    ASSERT_NE(ingest, std::string::npos);
+    EXPECT_LT(net, policy);
+    EXPECT_LT(policy, seed);
+    EXPECT_LT(seed, ingest) << "headers ingested before the checkpoint is seeded";
+    EXPECT_LT(odo, ingest);
+    const auto clock = s.find("header_chain.set_clock(");
+    ASSERT_NE(clock, std::string::npos) << "time-too-new unchecked";
+    EXPECT_LT(clock, ingest);
+    EXPECT_EQ(s.find("header_chain.set_policy(", policy + 1), std::string::npos) << "a second policy";
+    EXPECT_EQ(s.find("policy.all_algos_from_height"), std::string::npos);
+}
+
+// One stratum listener: run_node's own core::StratumServer on stratum_port;
+// the web server's built-in one is off (set_stratum_port(0)), else its
+// second bind on the same port fails.
+TEST(DgbMainWiring, StratumIsBoundOnce)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    EXPECT_NE(s.find("stratum_server = std::make_unique<core::StratumServer>("), std::string::npos);
+    EXPECT_NE(s.find("web_server->set_stratum_port(0);"), std::string::npos) << "the web server starts a second stratum";
+    EXPECT_EQ(s.find("web_server->set_stratum_port(stratum_port)"), std::string::npos);
+    EXPECT_NE(s.find("mi->set_worker_port(stratum_port);"), std::string::npos) << "the dashboard's worker port";
+}
+
 // The mint records each share's block body (the job's transactions) for the
 // won-block rebuild, keyed by the share hash; the GBT poller replaces the
 // in-thread GBT seam.
@@ -134,7 +177,46 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
                              "work_source->set_gbt_poller_bound(true);",
                              "ws->publish_gbt(tip);",
                              "if (gbt_poller) gbt_poller->stop();",
-                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());"})
+                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());",
+                             "req.share_difficulty  = block.share_difficulty;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
+}
+
+// A coin peer misbehaving on headers: the ingest's state and callback bound;
+// the standalone source penalises it, disconnects it off the peer's own
+// handler (posted) and dials the next; a new dial starts its score again.
+TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto state = s.find("header_opts.state = header_state;");
+    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving, header_state]");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(state, std::string::npos);
+    ASSERT_NE(cb, std::string::npos);
+    EXPECT_LT(state, ingest);
+    EXPECT_LT(cb, ingest);
+    const auto set = s.find("*coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, standalone_current,");
+    ASSERT_NE(set, std::string::npos) << "the standalone source keeps a misbehaving peer";
+    const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
+    for (const char* line : {"boost::asio::post(ioc,", "coin_peer_mgr->notify_misbehaving(peer);",
+                             "coin_p2p->disconnect();", "dial_standalone_peer();",
+                             "if (peer != *standalone_current)", "coin_p2p->stop_reconnect();",
+                             "if (coin_peer_mgr && coin_peer_mgr->is_protected(peer)) {"})
+        EXPECT_NE(body.find(line), std::string::npos) << line;
+    EXPECT_LT(body.find("coin_p2p->stop_reconnect();"), body.find("coin_p2p->disconnect();"))
+        << "the dropped peer's reconnect dials it again";
+    EXPECT_NE(s.find("header_state->new_peer();   // kept: its headers are read again"), std::string::npos)
+        << "a --coin-daemon peer's headers stay ignored after a misbehaviour";
+    // A peer's score is per connection (the coin node's generation), not
+    // started at the dial.
+    const auto gen = s.find("header_opts.connection_generation = [&coin_p2p]() -> uint64_t {");
+    ASSERT_NE(gen, std::string::npos);
+    EXPECT_LT(gen, ingest);
+    EXPECT_NE(s.find("return coin_p2p ? coin_p2p->connection_generation() : 0;", gen), std::string::npos);
+    const auto dial = s.find("auto dial_standalone_peer =");
+    ASSERT_NE(dial, std::string::npos);
+    EXPECT_EQ(s.substr(dial, s.find("};", dial) - dial).find("new_peer()"), std::string::npos)
+        << "the score starts at the dial";
 }

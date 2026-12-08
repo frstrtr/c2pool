@@ -71,7 +71,23 @@ nmc::coin::BlockHeaderType nmc_plain_header(const uint256& prev, int32_t version
     h.m_bits           = kEasyBits;
     h.m_nonce          = nonce;
     h.m_timestamp      = ts;
+    // Its own proof of work meets kEasyBits (the header chain checks it at
+    // every height): about two tries.
+    const uint256 target = chain::bits_to_target(kEasyBits);
+    for (uint32_t n = nonce; n < nonce + 1000u; ++n) {
+        h.m_nonce = n;
+        if (!(nmc::coin::pow_hash(h) > target)) break;
+    }
     return h;
+}
+
+// NMC mainnet params with the pow limit at kEasyBits, so the rig's headers
+// can be mined in the test.
+nmc::coin::NMCChainParams easy_nmc_mainnet()
+{
+    auto p = nmc::coin::NMCChainParams::mainnet();
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    return p;
 }
 
 // The 32-byte root after the merged-mining magic, as Namecoin reads it
@@ -94,7 +110,7 @@ bool committed_root(const std::vector<unsigned char>& script, uint256& root, uin
 // The NMC side: a synced two-header chain on easy bits, its embedded backend
 // (relay captured), and a manager paying one P2PKH script.
 struct NmcRig {
-    nmc::coin::NMCChainParams params = nmc::coin::NMCChainParams::mainnet();
+    nmc::coin::NMCChainParams params = easy_nmc_mainnet();
     nmc::coin::HeaderChain    chain{params};
     nmc::coin::Mempool        pool;
     boost::asio::io_context   ioc;
@@ -216,10 +232,11 @@ bool find_block(NmcRig& nmc, BtcRig& btc, Found& out)
 } // namespace
 
 // The template's version is namecoin-core's (SetBaseVersion(4, nChainId)),
-// whatever the tip's.
+// whatever the tip's. (The rig's tip is a plain header, so its version has
+// no AuxPoW flag.)
 TEST(NmcAuxBlock, TemplateVersionIsBaseFourChainOne)
 {
-    for (int32_t tip_version : {0x00010104, 0x20000000, 1}) {
+    for (int32_t tip_version : {0x00010004, 0x20000000, 1}) {
         SCOPED_TRACE(tip_version);
         NmcRig rig(tip_version);
         const auto work = rig.mm.get_current_work();
@@ -316,12 +333,44 @@ TEST(NmcAuxBlock, MainBtcWiresRegtestPayoutRulesAndFoundBlocks)
     EXPECT_NE(src.find("if (!regtest) {\n                    broadcaster->peer_manager().set_dns_seeds("),
               std::string::npos) << "regtest dials no mainnet/testnet seeds";
     EXPECT_NE(src.find("set_pre_v36_parent_key_payouts(true)"), std::string::npos);
-    EXPECT_NE(src.find("btc::nmc_merged_payouts(tracker, best, chain_id, coinbase_value,\n"
-                       "                                                      auto_ratchet->mint_version_peek(), *split)"),
-              std::string::npos) << "the provider is the KAT-driven btc::nmc_merged_payouts";
+    EXPECT_NE(src.find("btc::wire_nmc_merged_payouts("), std::string::npos)
+        << "the provider wiring is the KAT-driven btc::wire_nmc_merged_payouts";
+    EXPECT_NE(src.find("return auto_ratchet->mint_version_peek();"), std::string::npos);
     EXPECT_NE(src.find("mm_manager->set_on_merged_block_found("), std::string::npos);
     EXPECT_NE(src.find("mi->record_merged_found_block("), std::string::npos);
     EXPECT_NE(src.find("mi->add_chain_verify_fn(\"NMC\""), std::string::npos);
     EXPECT_NE(src.find("work_source->set_merged_submit_scope_fn("), std::string::npos);
 }
 #endif
+
+// The regtest subsidy halves every 150 blocks (CRegTestParams
+// nSubsidyHalvingInterval), not 210000: the template's coinbase value at
+// height 150 is 25 NMC.
+TEST(NmcAuxBlock, RegtestSubsidyHalvesAt150)
+{
+    EXPECT_EQ(nmc::coin::get_block_subsidy(149, 150), 50'0000'0000ULL);
+    EXPECT_EQ(nmc::coin::get_block_subsidy(150, 150), 25'0000'0000ULL);
+    EXPECT_EQ(nmc::coin::get_block_subsidy(150), 50'0000'0000ULL) << "mainnet: 210000";
+    const auto p = nmc::coin::NMCChainParams::regtest();
+    EXPECT_EQ(p.subsidy_halving_interval, 150u);
+    EXPECT_EQ(nmc::coin::NMCChainParams::mainnet().subsidy_halving_interval, 210000u);
+    // A regtest chain at height 149: the next block's template pays 25 NMC.
+    nmc::coin::HeaderChain chain(p);
+    nmc::coin::Mempool pool;
+    auto prev = nmc::coin::NMCChainParams::regtest_genesis_header();
+    ASSERT_TRUE(chain.add_header(prev));
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    const uint256 limit = chain::bits_to_target(kEasyBits);
+    for (uint32_t h = 1; h <= 149; ++h) {
+        auto hdr = nmc_plain_header(nmc::coin::block_hash(prev), 0x00010004, 0, now - 3000 + h);
+        while (nmc::coin::pow_hash(hdr) > limit)
+            ++hdr.m_nonce;   // own PoW: half of all hashes meet 0x207fffff
+        ASSERT_TRUE(chain.add_header(hdr)) << h;
+        prev = hdr;
+    }
+    ASSERT_EQ(chain.height(), 149u);
+    const auto wd = nmc::coin::TemplateBuilder::build_template(chain, pool);
+    ASSERT_TRUE(wd.has_value());
+    EXPECT_EQ(wd->m_data.at("height").get<int>(), 150);
+    EXPECT_EQ(wd->m_data.at("coinbasevalue").get<int64_t>(), 25'0000'0000LL);
+}

@@ -22,8 +22,9 @@ and the share's merkle_link, and the header's merkle root comes from the
 txid link (the subsidy is coinbasevalue: SUBSIDY + fees).
 
 Negatives are valid shares mutated so python refuses them (each is checked
-here to be refused): a whitespace address, the segwit_data none-value, and
-far_share_hash / absheight / abswork changed. c2pool must refuse them too.
+here to be refused): a whitespace address, the segwit_data none-value,
+far_share_hash / absheight / abswork changed, and a share sent as type 34.
+c2pool must refuse them too.
 PoW is not under test: POW_FUNC is replaced by 0. Needs python 2.7 and
 twisted. Exit status 0 when every share and negative behaved in python.
 """
@@ -177,6 +178,16 @@ def main():
                 else:
                     print 'ok   negative %r before %d: python refused: %s' % (name, i, why[:90])
                 negatives.append(dict(name=name, before=i, type=35, contents=hexc, python_refusal=why))
+            # The same next share sent as type 34: python loads only 35
+            # (load_share: a lower type is an obsolete share).
+            hexc = packed(cand)['contents']
+            why = refused(hexc, 34, tracker)
+            if why is None:
+                print 'FAIL negative %r before %d: python ACCEPTED it' % ('obsolete type 34', i)
+                fails += 1
+            else:
+                print 'ok   negative %r before %d: python refused: %s' % ('obsolete type 34', i, why[:90])
+            negatives.append(dict(name='obsolete type 34', before=i, type=34, contents=hexc, python_refusal=why))
         share, gentx = mint(i, address)
         why = refused(packed(share)['contents'], 35, tracker)
         if why is not None:

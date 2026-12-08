@@ -59,7 +59,9 @@ seed_nodes:
 
 # ─── Coin Daemon P2P (optional, adds local daemon as peer) ─────────────────
 # If you run a local litecoind, uncomment to add it as a priority peer.
-# Without this, embedded SPV syncs from DNS seeds only.
+# Without this, embedded SPV syncs from DNS seeds only: the daemon at the RPC
+# host is NOT dialed by default. Either line alone is enough: a port alone
+# dials ltc_rpc_host, an address alone the chain's default port.
 # coind_p2p_port: 9333
 # coind_p2p_address: 127.0.0.1
 

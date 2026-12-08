@@ -1018,7 +1018,9 @@ private:
         }
 
         if (method == "getjob") {
-            // Legacy CryptoNote-stratum request: acknowledge, then push a job.
+            // Legacy CryptoNote-stratum request: acknowledge; then the served-template gate: a session that does not
+            // hold m_seen_tid is pushed one job and then holds it; a session that holds it is pushed nothing (no
+            // template read, no job built). At most one job per session per template id from getjob.
             if (!s.logged_in()) {
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Unauthenticated"));
                 return;
@@ -1028,7 +1030,9 @@ private:
                 return;
             }
             send_line(cid, strat::StratumDialect::build_status_ok(req_id));
-            if (Client* cl = live(cid); cl && push_job(*cl)) m_stats.job_pushes.fetch_add(1, std::memory_order_relaxed);
+            bool holds = false;
+            if (Client* cl = live(cid); cl && m_seen_tid != 0 && push_job(*cl, m_seen_tid, &holds))
+                m_stats.job_pushes.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
@@ -1062,6 +1066,7 @@ private:
                 log("client " + std::to_string(cid) + " login RE-PARKED: the template source has no job right now");
                 return;
             }
+            m_seen_tid = probe.template_id;   // the served-template gate's id (getjob)
             if (m_login_reply_hook) m_server.set_login_extra(m_login_reply_hook(c->vote));
             m_bind_vote = c->vote;
             ok = m_server.handle_login(s, req_id, login);
@@ -1134,6 +1139,7 @@ private:
         if (parked == 0 || m_lane_suspended.load(std::memory_order_acquire)) return;
         strat::TemplateJob peek;
         if (!m_templates.get_job(0, peek)) return;
+        m_seen_tid = peek.template_id;   // the served-template gate's id (getjob)
         if (m_hook) m_hook(peek);   // seed prefetch before the first job, as on the template push
         update_submit_rate(peek);   // VARDIFF: retarget the budget to this tip's lane window
         log("template available again (template " + std::to_string(peek.template_id) + "): serving " +
@@ -1171,6 +1177,7 @@ private:
             log("template signal received but the template source has no job");
             return;
         }
+        m_seen_tid = peek.template_id;   // the served-template gate's id (getjob)
         if (m_hook) m_hook(peek);   // seed prefetch (may take seconds; miners idle meanwhile)
         update_submit_rate(peek);   // VARDIFF: retarget the budget to this tip's lane window
 
@@ -1203,16 +1210,8 @@ private:
     //
     // STRATUM-RESUME: the template push passes its template id; a session that
     // already holds that template (served_tid) is not pushed it again (*holds).
-    bool push_job(Client& c) {
-        std::lock_guard<std::mutex> g(m_gate_mtx);
-        if (m_lane_suspended.load(std::memory_order_acquire)) {
-            m_stats.suspended_push_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        m_bind_vote = c.vote;
-        m_server.broadcast_job(*c.session);
-        return true;
-    }
+    // getjob passes m_seen_tid (the served-template gate): every lane-job push is
+    // gated by its template id.
     bool push_job(Client& c, std::uint32_t tid, bool* holds) {
         {
             std::lock_guard<std::mutex> g(m_gate_mtx);
@@ -1224,6 +1223,7 @@ private:
             m_bind_vote = c.vote;
             m_server.broadcast_job(*c.session);
         }
+        // Recorded also when broadcast_job built no job (a getjob included); the next template id serves the session.
         c.served_tid = tid;
         return true;
     }
@@ -1442,6 +1442,9 @@ private:
 
     std::map<std::uint64_t, Client> m_clients;   // listener thread only
     std::uint64_t            m_next_cid = 0;
+    // Listener thread only: the template id of the last successful template read on this thread (the template
+    // push's peek, a login's probe, the idle-tick re-probe); 0: none yet (getjob pushes nothing).
+    std::uint32_t            m_seen_tid = 0;
 
     AtomicStats              m_stats;
     mutable std::mutex       m_log_mtx;

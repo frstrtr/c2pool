@@ -186,5 +186,11 @@ TEST(LocalStatsPoolSiteFields, ExistingKeysAndValuesAreUnchanged)
         j.erase(k);
     if (std::getenv("C2POOL_DUMP_LOCAL_STATS"))
         std::printf("LOCAL_STATS_DUMP %s\n", j.dump().c_str());
-    EXPECT_EQ(j, json::parse(kMasterGolden)) << j.dump();
+    // Every key of the golden keeps its value. Keys other changes add to
+    // /local_stats are not part of this check.
+    const json golden = json::parse(kMasterGolden);
+    for (auto it = golden.begin(); it != golden.end(); ++it) {
+        ASSERT_TRUE(j.contains(it.key())) << it.key();
+        EXPECT_EQ(j[it.key()], it.value()) << it.key();
+    }
 }

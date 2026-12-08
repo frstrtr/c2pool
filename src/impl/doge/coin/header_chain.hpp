@@ -14,6 +14,8 @@
 #include <impl/doge/coin/store_fds.hpp>
 #include <impl/ltc/coin/block.hpp>
 #include <impl/doge/coin/chain_params.hpp>
+#include <core/coin/header_time_rules.hpp>
+#include <core/coin/header_work_floor.hpp>
 #include <core/coin/utxo.hpp>  // DEFAULT_MAX_TIP_AGE
 
 #include <core/uint256.hpp>
@@ -29,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -316,6 +319,19 @@ public:
         return hit->second;
     }
 
+    /// The clock of the header time rules, in seconds since the epoch; the
+    /// system clock unless set.
+    void set_clock(std::function<int64_t()> clock) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_clock = std::move(clock);
+    }
+
+    /// Batches with headers not stored because their branch has too little work.
+    uint64_t low_work_batches() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_low_work_batches;
+    }
+
     /// Add a single header. Returns true if accepted (new + valid). `proof`:
     /// the AuxPoW proof that came with this header in its message (required
     /// for a header with the AuxPoW flag; see add_header_internal).
@@ -394,18 +410,58 @@ public:
     int add_headers(const std::vector<BlockHeaderType>& headers,
                     const std::vector<std::optional<CAuxPow<>>>* proofs = nullptr) {
         // The batch is sized by the headers' own checks, not a peer's claim.
+        // A branch that claims too little work (core/coin/header_work_floor.hpp)
+        // is refused before its proofs; the proofs of the others are checked
+        // before the lock.
         const size_t BATCH_SIZE = 100;
         int accepted = 0;
         PendingTipChange last_ptc;
-        for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
+        // A headers message is one linked chain (Core refuses any other): what
+        // follows a break is ignored.
+        const size_t n = headers.size();
+        const auto proof_at = [&](size_t i) -> const CAuxPow<>* {
+            return (proofs && i < proofs->size() && (*proofs)[i]) ? &*(*proofs)[i] : nullptr;
+        };
+        std::vector<uint256> hashes(n);
+        size_t linked = 0;
+        for (; linked < n; ++linked) {
+            hashes[linked] = block_hash(headers[linked]);
+            if (linked > 0 && headers[linked].m_previous_block != hashes[linked - 1])
+                break;
+        }
+        // Proofs are checked outside the mutex. Set by worked_range: the first new
+        // header, the height it connects at, and whether an AuxPoW proof is needed.
+        std::vector<std::optional<uint256>> pow(n);
+        size_t first = linked;
+        uint32_t base = 0;
+        bool require_proof = true;
+        const auto pow_ok = [&](size_t k) {
+            if (!pow[k])
+                pow[k] = header_pow(headers[k], proof_at(k), base + static_cast<uint32_t>(k - first), require_proof);
+            return pow[k].has_value();
+        };
+        const size_t last = worked_range(headers, hashes, linked, pow_ok, first, base, require_proof);
+        // Stored in steps, each step's proofs first; the first header refused
+        // ends the batch.
+        bool refused = false;
+        for (size_t offset = first; !refused && offset < last; offset += BATCH_SIZE) {
+            size_t end = std::min(offset + BATCH_SIZE, last);
+            for (size_t i = offset; i < end; ++i)
+                if (!headers[i].m_previous_block.IsNull() && !pow_ok(i)) {   // genesis is matched by its hash
+                    end = i;
+                    refused = true;
+                }
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                size_t end = std::min(offset + BATCH_SIZE, headers.size());
                 for (size_t i = offset; i < end; ++i) {
-                    const CAuxPow<>* proof = (proofs && i < proofs->size() && (*proofs)[i])
-                        ? &*(*proofs)[i] : nullptr;
-                    if (add_header_internal(headers[i], proof))
-                        ++accepted;
+                    if (m_headers.count(hashes[i]))
+                        continue;
+                    if (!add_header_internal(headers[i], proof_at(i), pow[i] ? &*pow[i] : nullptr,
+                                             /*work_checked=*/true)) {
+                        refused = true;
+                        break;
+                    }
+                    ++accepted;
                 }
                 // Capture any pending tip change from this batch
                 if (m_pending_tip_change.fired)
@@ -414,7 +470,7 @@ public:
             }
             // Yield between batches so ioc-thread callers (get_height,
             // is_synced, get_tip) can acquire the mutex.
-            if (offset + BATCH_SIZE < headers.size())
+            if (!refused && offset + BATCH_SIZE < last)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (accepted > 0) {
@@ -452,22 +508,41 @@ public:
         return m_headers.count(prev_hash) > 0;
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
-    /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
-    /// Reference: dogecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
+    /// Dogecoin Core refuses a header dated more than 7200 s after its
+    /// adjusted time, the local clock plus the peers' median offset
+    /// ("time-too-new").
+    /// Reference: dogecoin/src/validation.cpp ContextualCheckBlockHeader,
+    /// block.GetBlockTime() > nAdjustedTime + 2 * 60 * 60.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// Whether a tip timed `tip_time` is synced at `wall_clock`, the local
+    /// clock: the tip-age part of Dogecoin Core's IsInitialBlockDownload. The
+    /// tip is synced unless its timestamp is more than DEFAULT_MAX_TIP_AGE
+    /// (86400 s) before `wall_clock`; the age is signed, so a tip exactly
+    /// 86400 s behind is synced. A tip dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after `wall_clock` is not synced (Core refuses such a header
+    /// against its adjusted time); a tip up to 7200 s ahead is.
+    /// Reference: dogecoin/src/validation.cpp IsInitialBlockDownload,
+    /// dogecoin/src/validation.h DEFAULT_MAX_TIP_AGE = 24 * 60 * 60.
+    static bool synced_at(int64_t wall_clock, uint32_t tip_time) {
+        return int64_t{tip_time} <= wall_clock + MAX_FUTURE_BLOCK_TIME
+            && wall_clock - int64_t{tip_time} <= int64_t{core::coin::DEFAULT_MAX_TIP_AGE};
+    }
+
+    /// Whether the chain is synced: synced_at(wall clock, tip timestamp).
     bool is_synced() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_tip.IsNull()) return false;
         auto it = m_headers.find(m_tip);
         if (it == m_headers.end()) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - it->second.header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t wall_clock = static_cast<int64_t>(std::time(nullptr));
+        const uint32_t tip_time = it->second.header.m_timestamp;
+        const bool synced = synced_at(wall_clock, tip_time);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
             LOG_INFO << "[EMB-DOGE] Sync state changed: synced=" << synced
-                     << " tip_age=" << age << "s height=" << m_tip_height;
+                     << " tip_age=" << (wall_clock - int64_t{tip_time}) << "s height=" << m_tip_height;
             s_last_synced = synced;
         }
         return synced;
@@ -482,8 +557,11 @@ public:
     void set_on_tip_changed(TipChangedCallback cb) { m_on_tip_changed = std::move(cb); }
 
 private:
-    /// Add a single header (caller holds mutex).
-    bool add_header_internal(const BlockHeaderType& header, const CAuxPow<>* proof = nullptr) {
+    /// Add a single header (caller holds mutex). `pow_checked`: header_pow's
+    /// answer, computed outside the mutex (add_headers); null: computed here.
+    /// `work_checked`: the batch's work was judged against the floor.
+    bool add_header_internal(const BlockHeaderType& header, const CAuxPow<>* proof = nullptr,
+                             const uint256* pow_checked = nullptr, bool work_checked = false) {
         // Compute hashes
         uint256 bhash = block_hash(header);
         
@@ -528,6 +606,12 @@ private:
 
         // A pinned checkpoint's height takes only the checkpoint's block.
         for (const auto& [pin_height, pin_hash] : m_pins) {
+            // A header that forks below a stored checkpoint is refused.
+            if (new_height < pin_height && m_headers.count(pin_hash)) {
+                LOG_DEBUG_COIND << "[EMB-DOGE] REJECT header at height " << new_height
+                                << ": forks below the checkpoint at " << pin_height;
+                return false;
+            }
             if (new_height == pin_height && bhash != pin_hash) {
                 LOG_WARNING << "[EMB-DOGE] REJECT header at the checkpoint height " << new_height
                             << ": hash=" << bhash.GetHex().substr(0, 16)
@@ -553,31 +637,23 @@ private:
             return false;
         }
 
-        // Proof of work (Dogecoin Core CheckAuxPowProofOfWork):
-        //   - a header without the AuxPoW flag meets its own bits (scrypt);
-        //   - a flagged header's work is on its parent, demonstrated by its
-        //     AuxPoW proof, which comes with the header in its own message
-        //     (Core AcceptBlockHeader checks the copy it was given). The chain
-        //     stores only the 80-byte base header; the proof is checked here
-        //     (CAuxPow::check), off the io thread, and a flagged header given
-        //     no proof, or one that fails, is refused. m_require_auxpow_proof
-        //     is on in production and off only in tests not exercising it.
-        uint256 pow_hash = block_hash(header);
-        if (flagged && m_params.is_auxpow(new_height)) {
-            if (m_require_auxpow_proof) {
-                std::optional<std::string> why = proof
-                    ? check_auxpow_header(header, proof, auxpow_rules(m_params))
-                    : std::optional<std::string>("no AuxPoW proof came with this header");
-                if (why) {
-                    LOG_WARNING << "[EMB-DOGE] REJECT flagged header at h=" << new_height << ": " << *why;
-                    return false;
-                }
-            }
-        } else {
-            if (!check_pow(scrypt_hash(header), header.m_bits, m_params.pow_limit))
-                return false;
-            pow_hash = scrypt_hash(header);
+        // The time rules, and the work rule for a header that comes alone,
+        // before its proof of work.
+        if (const char* why = core::coin::header_time_refusal(header, prev, m_headers, m_clock())) {
+            LOG_DEBUG_COIND << "[EMB-DOGE] REJECT " << why << " header at h=" << new_height
+                            << ": time=" << header.m_timestamp;
+            return false;
         }
+        if (!work_checked && prev.chain_work + get_block_proof(header.m_bits) < work_floor()) {
+            LOG_DEBUG_COIND << "[EMB-DOGE] REJECT low-work header at h=" << new_height;
+            return false;
+        }
+
+        const std::optional<uint256> pow_hash = pow_checked
+            ? std::optional<uint256>(*pow_checked)
+            : header_pow(header, proof, new_height, m_require_auxpow_proof);
+        if (!pow_hash)
+            return false;
 
         // Validate difficulty
         if (!validate_difficulty(header, new_height))
@@ -587,7 +663,7 @@ private:
         IndexEntry entry;
         entry.header = header;
         entry.block_hash = bhash;
-        entry.hash = pow_hash;
+        entry.hash = *pow_hash;
         entry.height = new_height;
         entry.chain_work = prev.chain_work + get_block_proof(header.m_bits);
         entry.prev_hash = header.m_previous_block;
@@ -635,6 +711,114 @@ private:
         return true;
     }
 
+    /// The proof of work of a header at `new_height`; the hash to store with
+    /// it, or nullopt when it fails (logged). Takes no lock: it reads the
+    /// parameters only.
+    std::optional<uint256> header_pow(const BlockHeaderType& header, const CAuxPow<>* proof,
+                                      uint32_t new_height, bool require_proof) const {
+        // Proof of work (Dogecoin Core CheckAuxPowProofOfWork):
+        //   - a header without the AuxPoW flag meets its own bits (scrypt);
+        //   - a flagged header's work is on its parent, demonstrated by its
+        //     AuxPoW proof, which comes with the header in its own message
+        //     (Core AcceptBlockHeader checks the copy it was given). The chain
+        //     stores only the 80-byte base header; the proof is checked here
+        //     (CAuxPow::check), off the io thread, and a flagged header given
+        //     no proof, or one that fails, is refused. m_require_auxpow_proof
+        //     is on in production and off only in tests not exercising it.
+        const bool flagged = is_auxpow_version(static_cast<int32_t>(header.m_version));
+        if (flagged && m_params.is_auxpow(new_height)) {
+            if (require_proof) {
+                std::optional<std::string> why = proof
+                    ? check_auxpow_header(header, proof, auxpow_rules(m_params))
+                    : std::optional<std::string>("no AuxPoW proof came with this header");
+                if (why) {
+                    LOG_WARNING << "[EMB-DOGE] REJECT flagged header at h=" << new_height << ": " << *why;
+                    return std::nullopt;
+                }
+            }
+            return block_hash(header);
+        }
+        const uint256 h = scrypt_hash(header);
+        if (!check_pow(h, header.m_bits, m_params.pow_limit))
+            return std::nullopt;
+        return h;
+    }
+
+    /// The least chain work a stored branch may end with (0: none). Caller
+    /// holds the mutex.
+    uint256 work_floor() const {
+        const auto tip = m_headers.find(m_tip);
+        // Min-difficulty networks: the tip's own work can be tiny, and a
+        // real chain switch may end below a 144-block floor.
+        if (tip == m_headers.end() || tip->second.header.m_bits == 0 || m_params.allow_min_difficulty)
+            return uint256();
+        // The pinned total counts from genesis; a chain rooted at a checkpoint
+        // counts from there. A re-rooted chain may keep a genesis entry.
+        const bool genesis_root = m_height_index.count(0) != 0
+            && m_height_index.size() == static_cast<size_t>(m_tip_height) + 1;
+        const uint256 min_work = genesis_root ? m_params.min_chain_work : uint256();
+        return core::coin::header_work_floor(m_best_work, get_block_proof(tip->second.header.m_bits), min_work);
+    }
+
+    /// Where a linked batch's headers to store end: those from `first` on, not
+    /// stored yet, on a branch with enough work (core/coin/header_work_floor.hpp);
+    /// `first` itself when there are none. Sets `first`, the height `base` it
+    /// connects at and `require_proof` before any proof is asked for. The claims
+    /// are proven outside the mutex, which this takes only to read the chain;
+    /// the proofs of the rest are checked as they are stored.
+    template <class PowOk>
+    size_t worked_range(const std::vector<BlockHeaderType>& headers, const std::vector<uint256>& hashes,
+                        size_t linked, PowOk&& pow_ok, size_t& first, uint32_t& base, bool& require_proof) {
+        uint256 parent_work, floor;
+        bool start = false;   // the genesis header of an empty chain
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            require_proof = m_require_auxpow_proof;
+            first = 0;
+            while (first < linked && m_headers.count(hashes[first]))
+                ++first;
+            if (first == linked)
+                return linked;
+            const uint256& parent = headers[first].m_previous_block;
+            if (parent.IsNull()) {
+                start = m_tip.IsNull() && hashes[first] == m_params.genesis_hash;
+                if (!start)
+                    return first;
+            } else {
+                const auto it = m_headers.find(parent);
+                if (it == m_headers.end())
+                    return first;
+                parent_work = it->second.chain_work;
+                base = it->second.height + 1;
+            }
+            floor = work_floor();
+        }
+        if (!start) {
+            const auto hash_of = [&](const BlockHeaderType& h) -> const uint256& {
+                return hashes[&h - headers.data()];
+            };
+            const auto proof_of = [](const BlockHeaderType& h) { return get_block_proof(h.m_bits); };
+            core::coin::HeaderBatchWork<std::vector<BlockHeaderType>> gate(headers, floor);
+            if (!gate.allows(first, parent_work, hash_of, proof_of, pow_ok)) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (++m_low_work_batches <= 3 || m_low_work_batches % 1000 == 0)
+                    LOG_INFO << "[EMB-DOGE] " << headers.size() << " headers from a peer: a branch has too little"
+                             << " work to be stored (" << m_low_work_batches << " such batches)";
+                return first;
+            }
+        }
+        return linked;
+    }
+
+    /// Whether the target of `bits` lies between those of `lo` and `hi`.
+    static bool bits_between(uint32_t lo, uint32_t bits, uint32_t hi) {
+        uint256 l, t, h;
+        l.SetCompact(lo);
+        t.SetCompact(bits);
+        h.SetCompact(hi);
+        return l <= t && t <= h;
+    }
+
     /// Validate DOGE difficulty using DigiShield v3 (or pre-DigiShield for early blocks).
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) {
         if (new_height < 2) return true;
@@ -651,6 +835,8 @@ private:
         auto prev_it = m_headers.find(header.m_previous_block);
         if (prev_it == m_headers.end()) return false;
         const auto& prev = prev_it->second;
+        if (prev.header.m_bits == 0)
+            return true;   // a checkpoint root without its header: nothing to compare with
 
         // DigiShield: retarget every block using previous block's data
         if (m_params.is_digishield(new_height)) {
@@ -660,8 +846,16 @@ private:
             // If we have the grandparent, use its actual timestamp
             if (prev.prev_hash != uint256::ZERO) {
                 auto gp_it = m_headers.find(prev.prev_hash);
-                if (gp_it != m_headers.end())
-                    first_time = gp_it->second.header.m_timestamp;
+                if (gp_it == m_headers.end() || gp_it->second.header.m_bits == 0) {
+                    // The grandparent is a checkpoint root without its header:
+                    // any bits one retarget could give are taken.
+                    const int64_t max_span = int64_t{1} << 40;
+                    return bits_between(
+                        calculate_doge_next_work(prev.header.m_bits, 0, max_span, new_height, m_params),
+                        header.m_bits,
+                        calculate_doge_next_work(prev.header.m_bits, max_span, 0, new_height, m_params));
+                }
+                first_time = gp_it->second.header.m_timestamp;
             }
             uint32_t expected = calculate_doge_next_work(
                 prev.header.m_bits, prev.header.m_timestamp,
@@ -825,6 +1019,8 @@ private:
     mutable std::mutex m_mutex;
 
     std::map<uint256, IndexEntry>  m_headers;       // block_hash → entry
+    std::function<int64_t()>       m_clock = [] { return static_cast<int64_t>(std::time(nullptr)); };
+    uint64_t                       m_low_work_batches{0};
     std::map<uint32_t, uint256>    m_height_index;  // height → block_hash (best chain only)
 
     uint256    m_tip;                                // best chain tip hash

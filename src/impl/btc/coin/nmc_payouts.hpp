@@ -27,19 +27,30 @@
 
 #include <c2pool/merged/aux_p2sh_split.hpp>
 #include <c2pool/merged/merged_donation.hpp>
+#include <c2pool/merged/merged_mining.hpp>     // MergedMiningManager::PayoutProvider
+
+#include <core/log.hpp>
 
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <map>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace btc {
 
+using NmcPayouts = std::vector<std::pair<std::vector<unsigned char>, uint64_t>>;
+
+// The split as a map (script -> amount), before the provider's final form.
 template <typename TrackerT>
 std::map<std::vector<unsigned char>, uint64_t>
-nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t chain_id, uint64_t coinbase_value,
+nmc_merged_payout_map(TrackerT& tracker, const uint256& best, uint32_t chain_id, uint64_t coinbase_value,
                    int64_t mint_version, const c2pool::merged::AuxP2shSplit& split)
 {
     if (best.IsNull() || !tracker.chain.contains(best))
@@ -71,6 +82,77 @@ nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t chain_id, ui
         /*pre_v36_parent_key=*/true);
     c2pool::merged::apply_p2sh_split(payouts, split, donation_script);
     return payouts;
+}
+
+} // namespace btc
+
+namespace btc {
+
+// The provider's answer: the split's outputs of at least 1 satoshi, sorted
+// by script (the order the manager's coinbase builder takes).
+template <typename TrackerT>
+NmcPayouts nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t chain_id, uint64_t coinbase_value,
+                              int64_t mint_version, const c2pool::merged::AuxP2shSplit& split)
+{
+    const auto map = nmc_merged_payout_map(tracker, best, chain_id, coinbase_value, mint_version, split);
+    NmcPayouts result;
+    result.reserve(map.size());
+    for (const auto& [script, amount] : map)
+        if (amount >= 1)
+            result.emplace_back(script, amount);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+// The payout provider main_btc registers: the split at the node's best share
+// under a non-blocking tracker read guard; `mint_version` is the version
+// policy's (AutoRatchet::mint_version_peek). NodeT: best_share_hash() and
+// read_tracker() (a guard that tests false when the tracker is busy). The
+// guard is taken first and the best share read under it, as on the DGB lane:
+// btc::NodeImpl::best_share_hash reads the tracker's verified chain and takes
+// no lock of its own, and this runs on the merged-mining thread.
+template <typename NodeT>
+c2pool::merged::MergedMiningManager::PayoutProvider
+make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
+                         std::shared_ptr<const c2pool::merged::AuxP2shSplit> split)
+{
+    return [node, mint_version = std::move(mint_version), split = std::move(split)](
+               uint32_t chain_id, uint64_t coinbase_value) -> NmcPayouts {
+        if (!node || !split)
+            return {};
+        auto guard = node->read_tracker();
+        if (!guard)
+            return {};
+        const auto best = node->best_share_hash();
+        if (best.IsNull())
+            return {};
+        try {
+            return nmc_merged_payouts(*guard, best, chain_id, coinbase_value, mint_version(), *split);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BTC-MM] get_merged_expected_payouts threw: " << e.what();
+            return {};
+        }
+    };
+}
+
+// main_btc's --merged NMC wiring: the work-change hook first (a fresh aux tip
+// or commitment re-pushes stratum jobs, so miners never mine a stale
+// commitment), then the provider, then one mark so the first job build
+// populates the commitment. A null manager (no --merged) binds nothing.
+template <typename NodeT, typename WorkSourceT>
+bool wire_nmc_merged_payouts(c2pool::merged::MergedMiningManager* mm, NodeT* node,
+                             std::function<int64_t()> mint_version,
+                             std::shared_ptr<const c2pool::merged::AuxP2shSplit> split, WorkSourceT* ws)
+{
+    if (!mm)
+        return false;
+    mm->set_on_work_changed([ws]() {
+        if (ws)
+            ws->bump_work_generation();
+    });
+    mm->set_payout_provider(make_nmc_payout_provider(node, std::move(mint_version), std::move(split)));
+    mm->mark_pplns_dirty();
+    return true;
 }
 
 } // namespace btc

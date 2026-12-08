@@ -27,6 +27,11 @@
 //                                       flight finishes before teardown returns,
 //                                       none can follow it
 //   StandupTearsDownBeforeTheDaemon     FAILS before the fix (source order)
+//   PinRefusedStillReachesAGossipedPeer a pin that closes at accept and a peer
+//                                       gossiped before a restart (two real
+//                                       nodes on 127.0.0.1): one peer is reached
+//   ExplicitPeersKeepTheAddrBook        FAILS before the fix: run_pool cleared
+//                                       bch/addrs.json when pins were given
 //
 // HARNESS: plain int main()/CHECK; runs from the already-allowlisted
 // bch_embedded_block_broadcast_test executable (run_pool_dialer_redial_checks()).
@@ -147,7 +152,7 @@ void ConnectFailedClearsPending()
     node.mark_pending(peer);
     node.mark_outbound(peer);
     node.connect_failed(peer);
-    CHECK(!node.pending(peer), "a failed dial must not stay pending (the next pass redials it)");
+    CHECK(!node.pending(peer), "a failed dial must not stay pending (it is dialed again once its backoff runs out)");
     CHECK(!node.outbound(peer), "no live connection, so it is no longer an outbound peer");
     CHECK(node.pin_seconds_until_redial(peer, clock_t_::now()) < 0, "not a pin");
 }
@@ -247,6 +252,8 @@ public:
         : bch::NodeImpl(ctx, cfg), bch::Node(ctx, cfg) {}
     int dials = 0;
     bool pending(const NetService& a) const { return this->m_pending_outbound.contains(a); }
+    size_t peer_count() const { return this->m_peers.size(); }
+    bool knows(const NetService& a) const { return this->m_addrs.check(a); }
 
 protected:
     void begin_outbound_dial(const NetService& addr) override
@@ -254,6 +261,27 @@ protected:
         ++dials;
         bch::NodeImpl::begin_outbound_dial(addr);
     }
+};
+
+// A 127.0.0.1 listener that accepts every connection and closes it at once.
+struct CloseAtAccept
+{
+    boost::asio::ip::tcp::acceptor acc;
+    boost::asio::ip::tcp::socket sock;
+    int accepted = 0;
+    explicit CloseAtAccept(boost::asio::io_context& io)
+        : acc(io, {boost::asio::ip::make_address("127.0.0.1"), 0}), sock(io) { arm(); }
+    void arm()
+    {
+        acc.async_accept(sock, [this](const boost::system::error_code& ec) {
+            if (ec) return;
+            ++accepted;
+            boost::system::error_code ignored;
+            sock.close(ignored);
+            arm();
+        });
+    }
+    uint16_t port() const { return acc.local_endpoint().port(); }
 };
 
 uint16_t closed_loopback_port()
@@ -466,6 +494,67 @@ void StandupTearsDownBeforeTheDaemon()
           "run_pool declares config before ioc, so config outlives the io_context");
 }
 
+// With --sharechain-addnode the addr book is kept: a pin that closes at
+// accept, plus a peer gossiped before the restart, still reaches one peer.
+void PinRefusedStillReachesAGossipedPeer()
+{
+    boost::asio::io_context ioc;
+    PrivateDataDir dir_b;
+    bch::Config config_b("bch");
+    auto peer_b = std::make_shared<LiveNode>(&ioc, &config_b);
+    REQUIRE(peer_b->core::Server::listen_on("127.0.0.1", 0), "peer B listens on 127.0.0.1");
+    const NetService addr_b{std::string("127.0.0.1"), peer_b->core::Server::listen_port()};
+    CloseAtAccept pin_listener(ioc);
+    const NetService pin{std::string("127.0.0.1"), pin_listener.port()};
+    {
+        PrivateDataDir dir_a;
+        {   // First run: peer B is learned by gossip (saved to bch/addrs.json).
+            bch::Config config_a1("bch");
+            auto first = std::make_shared<LiveNode>(&ioc, &config_a1);
+            first->got_addr(addr_b, 0, core::timestamp());
+            CHECK(first->knows(addr_b), "gossiped address recorded");
+            first->stop_for_teardown();
+        }
+        ioc.restart();
+        ioc.poll();   // the first run's node is gone before the restart opens its store
+        // Restart with the pin, as run_pool seeds it.
+        bch::Config config_a("bch");
+        bch::seed_sharechain_bootstrap(*config_a.pool(), {{"127.0.0.1", pin_listener.port()}}, false);
+        auto node = std::make_shared<LiveNode>(&ioc, &config_a);
+        CHECK(node->knows(addr_b), "the addr book survives the restart");
+        CHECK(node->knows(pin), "the pin is in the addr book");
+        // As standup_pool_run, the node listens before it dials (its addrme
+        // carries the bound port).
+        REQUIRE(node->core::Server::listen_on("127.0.0.1", 0), "the node listens on 127.0.0.1");
+        node->add_pinned_peer(pin);
+        node->set_target_outbound_peers(8);
+        node->start_outbound_connections();
+        CHECK(run_until(ioc, [&] { return node->peer_count() >= 1 && pin_listener.accepted >= 1; },
+                        std::chrono::seconds(20)),
+              "peers " << node->peer_count() << ", pin accepts " << pin_listener.accepted);
+        node->stop_for_teardown();
+        node.reset();
+        ioc.restart();
+        ioc.poll();
+    }
+    peer_b->stop_for_teardown();
+    peer_b.reset();
+    ioc.restart();
+    ioc.poll();
+}
+
+// run_pool does not clear bch/addrs.json when pins are given.
+void ExplicitPeersKeepTheAddrBook()
+{
+    const std::string mb = slurp(BCH_MAIN_BCH_SRC);
+    const auto run_pool = mb.find("int run_pool(");
+    REQUIRE(run_pool != std::string::npos, "run_pool found");
+    CHECK(mb.find("\"addrs.json\"", run_pool) == std::string::npos,
+          "run_pool names no addrs.json path (nothing clears the addr book)");
+    CHECK(mb.find("bch::seed_sharechain_bootstrap(", run_pool) != std::string::npos,
+          "run_pool still seeds the bootstrap addresses");
+}
+
 void run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -495,5 +584,7 @@ int run_pool_dialer_redial_checks()
     run_case("HostnamePinLandsOnAnotherAddress", HostnamePinLandsOnAnotherAddress);
     run_case("TeardownJoinsComputeAndDetaches", TeardownJoinsComputeAndDetaches);
     run_case("StandupTearsDownBeforeTheDaemon", StandupTearsDownBeforeTheDaemon);
+    run_case("PinRefusedStillReachesAGossipedPeer", PinRefusedStillReachesAGossipedPeer);
+    run_case("ExplicitPeersKeepTheAddrBook", ExplicitPeersKeepTheAddrBook);
     return g_failures;
 }
