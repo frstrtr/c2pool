@@ -477,50 +477,27 @@ static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
 // ── #866 action 2: staged stratum drain (opt-in, SIGUSR1) ──────────────────
 // --drain-on-sigusr1 arms it with the defaults (4 steps x 25 share periods).
 // --drain-steps N and --drain-step-share-periods N arm it with that value.
+// The settings-file keys stratum.drain_* do the same (the CLI wins).
 // Unarmed (the default) installs no SIGUSR1 handler, so the signal keeps its
 // default action and run_node behaves exactly as before. Same file-scope
-// posture as g_mn_bridge_max_blocks: written once during argument parsing,
-// read afterwards. The policy lives in impl/dash/drain_controller.hpp.
-struct DrainCli {
-    dash::drain::DrainConfig cfg;
-    bool armed = false;
-};
-DrainCli g_drain;
+// posture as g_mn_bridge_max_blocks: written once during argument and
+// settings parsing, read afterwards. The policy and the parse rules live in
+// impl/dash/drain_controller.hpp (parse_drain_arg / apply_drain_file).
+dash::drain::DrainSettings g_drain;
 
 // One argv entry. Returns 0 = not a drain flag, 1 = consumed (i moved past
-// any value), 2 = bad value (message printed, main exits 2). The value must
-// be a plain decimal; validate() then applies the bounds.
+// any value), 2 = bad value (message printed, main exits 2).
 static int parse_drain_flag(int argc, char** argv, int& i)
 {
-    if (std::strcmp(argv[i], "--drain-on-sigusr1") == 0) {
-        g_drain.armed = true;
-        return 1;
-    }
-    const bool steps   = std::strcmp(argv[i], "--drain-steps") == 0;
-    const bool periods = std::strcmp(argv[i], "--drain-step-share-periods") == 0;
-    if (!steps && !periods) return 0;
-    const char* flag = argv[i];
-    if (i + 1 >= argc) {
-        std::cerr << "error: " << flag << " requires a value\n";
+    std::string err;
+    switch (dash::drain::parse_drain_arg(g_drain, argc, argv, i, err)) {
+    case dash::drain::DrainArg::NotDrain: return 0;
+    case dash::drain::DrainArg::Consumed: return 1;
+    case dash::drain::DrainArg::Bad:
+        std::cerr << "error: " << err << "\n";
         return 2;
     }
-    const char* s = argv[++i];
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long v = std::strtoull(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || *s == '-' || *s == '+'
-        || v > 0xFFFFFFFFull) {   // fits uint32_t; validate() bounds it
-        std::cerr << "error: " << flag << " expects a positive integer, got '" << s << "'\n";
-        return 2;
-    }
-    (steps ? g_drain.cfg.steps : g_drain.cfg.step_share_periods) = static_cast<uint32_t>(v);
-    const std::string why = dash::drain::validate(g_drain.cfg);
-    if (!why.empty()) {
-        std::cerr << "error: " << flag << " " << s << ": " << why << "\n";
-        return 2;
-    }
-    g_drain.armed = true;
-    return 1;
+    return 0;
 }
 
 // What /api/stratum-drain/status reads. The HTTP thread reads it; the run
@@ -553,6 +530,7 @@ struct DrainRoute {
         j["dropped_total"]          = s.dropped_total;
         j["refused_while_draining"] = s.refused_while_draining;
         j["off_thread_rejects"]     = s.off_thread_rejects;
+        j["step_errors"]            = s.step_errors;
         return j;
     }
 };
@@ -1115,8 +1093,13 @@ void print_banner(const char* argv0)
         << "        (#866, opt-in) arms a staged stratum drain: kill -USR1 <pid>\n"
         << "        refuses new miner connections, then sheds the live sessions in\n"
         << "        N equal steps (default 4) of M share periods each (default 25)\n"
-        << "        down to 0. The node keeps relaying shares and blocks; SIGTERM\n"
-        << "        still stops it. Status: GET /api/stratum-drain/status.\n"
+        << "        down to 0. Steps are equal in sessions, not hashrate: the\n"
+        << "        lowest-hashrate sessions go first and a large rig is dropped\n"
+        << "        whole (a node with one rig drops it at step 1). There is no\n"
+        << "        abort: new connections stay refused until restart. The node\n"
+        << "        keeps relaying shares and blocks; SIGTERM still stops it.\n"
+        << "        Settings file: stratum.drain_on_sigusr1 / drain_steps /\n"
+        << "        drain_step_share_periods. Status: GET /api/stratum-drain/status.\n"
         << "Consensus: X11 PoW + block identity; 2.5 min spacing; 5 DASH post-V20\n"
         << "        base, -1/14 per 210240; masternode payment 3/4 of block value.\n";
 }
@@ -1622,6 +1605,38 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             stratum_server->stop();
         ioc.stop();
     });
+
+    // #866: when the stratum drain is armed, SIGUSR1 is caught from here on,
+    // so it never takes its default action (terminate): not during startup and
+    // not on a node without a stratum acceptor. The scheduler is attached
+    // after the stratum start (below). Until then, and after the drain has
+    // started, the signal is logged and ignored. Unarmed: nothing installed.
+    // drain_sched and drain_signal are declared after ioc and stratum_server,
+    // so they are destroyed before both; their handlers run only inside
+    // ioc.run(), so nothing runs once run_node unwinds.
+    std::unique_ptr<dash::drain::RampDownScheduler<core::StratumServer>> drain_sched;
+#if defined(SIGUSR1)
+    std::unique_ptr<io::signal_set> drain_signal;
+    std::function<void(const boost::system::error_code&, int)> on_drain_signal;
+    if (g_drain.armed) {
+        drain_signal = std::make_unique<io::signal_set>(ioc, SIGUSR1);
+        on_drain_signal = [&drain_signal, &drain_sched, &on_drain_signal](
+                              const boost::system::error_code& ec, int) {
+            if (ec) return;   // cancelled at shutdown
+            if (!drain_sched) {
+                std::cout << "[run] SIGUSR1 ignored: the stratum drain is not attached"
+                             " (node starting, or no stratum acceptor)\n";
+            } else if (drain_sched->started()) {
+                std::cout << "[run] SIGUSR1 ignored: the stratum drain already started\n";
+            } else {
+                std::cout << "[run] SIGUSR1: starting the staged stratum drain\n";
+                drain_sched->start();
+            }
+            drain_signal->async_wait(on_drain_signal);
+        };
+        drain_signal->async_wait(on_drain_signal);
+    }
+#endif
 
     dash::interfaces::Node coin_state;
     std::unique_ptr<dash::coin::NodeRPC> rpc;
@@ -5837,14 +5852,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // policy-free: this block only calls the #1870 hooks and polls
     // get_refused_draining().
     //
-    // Lifetime: drain_sched and drain_signal are declared after ioc and
-    // stratum_server, so they are destroyed before both. Nothing re-runs ioc
-    // after ioc.run() returns, so a pending step is dropped, never run, once
-    // stratum_server is reset. The controller lives in drain_route.
-    std::unique_ptr<dash::drain::RampDownScheduler<core::StratumServer>> drain_sched;
-#if defined(SIGUSR1)
-    std::unique_ptr<io::signal_set> drain_signal;
-#endif
+    // Lifetime: drain_sched and drain_signal are declared right after the
+    // SIGINT/SIGTERM set, after ioc and stratum_server, so they are destroyed
+    // before both. Nothing re-runs ioc after ioc.run() returns, so a pending
+    // step is dropped, never run, once stratum_server is reset. The
+    // controller lives in drain_route.
     if (drain_route) {
 #if defined(SIGUSR1)
         if (stratum_server) {
@@ -5856,21 +5868,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             drain_sched = std::make_unique<dash::drain::RampDownScheduler<core::StratumServer>>(
                 ioc, *drain_route->owned, period);
             drain_route->ctl.store(drain_route->owned.get(), std::memory_order_release);
-            drain_signal = std::make_unique<io::signal_set>(ioc, SIGUSR1);
-            // One-shot: a later SIGUSR1 queues on this set and is ignored
-            // instead of taking the default (terminate) action.
-            drain_signal->async_wait(
-                [sched = drain_sched.get()](const boost::system::error_code& ec, int) {
-                    if (ec) return;
-                    std::cout << "[run] SIGUSR1: starting the staged stratum drain\n";
-                    sched->start();
-                });
+            // The SIGUSR1 set installed at startup now starts the drain (once).
             std::cout << "[run] stratum drain ARMED (#866): kill -USR1 <pid> sheds miners over "
                       << g_drain.cfg.steps << " step(s) of " << g_drain.cfg.step_share_periods
                       << " share period(s) (" << period.count() << " s each);"
                       << " status at /api/stratum-drain/status\n";
         } else {
-            std::cout << "[run] stratum drain NOT armed: no stratum acceptor\n";
+            std::cout << "[run] stratum drain inactive: no stratum acceptor"
+                         " (SIGUSR1 is caught and ignored)\n";
         }
 #else
         std::cout << "[run] stratum drain NOT armed: this platform has no SIGUSR1\n";
@@ -14348,6 +14353,20 @@ int main(int argc, char** argv)
                 g_stratum_start_difficulty = v;
             else
                 LOG_WARNING << "settings: stratum.start_difficulty is not a number of 0 or more: ignored";
+        }
+        // #866: the stratum drain keys (the CLI wins). Same rules and bounds as
+        // the --drain-* flags; a bad or contradictory value refuses to start.
+        {
+            auto file_str = [&rc](const char* k) -> std::optional<std::string> {
+                return rc.file_set(k) ? rc.get_string(k) : std::nullopt;
+            };
+            const std::string why = dash::drain::apply_drain_file(
+                g_drain, file_str("stratum.drain_on_sigusr1"),
+                file_str("stratum.drain_steps"), file_str("stratum.drain_step_share_periods"));
+            if (!why.empty()) {
+                std::cerr << "settings: " << why << "\n";
+                return 78;
+            }
         }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());

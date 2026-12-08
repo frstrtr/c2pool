@@ -14,13 +14,26 @@
 // What: an opt-in controller that sheds this node's stratum miners in N equal
 // steps instead of all at once:
 //   begin()   refuse new connections (core set_accepting(false)), so dropped
-//             rigs cannot reconnect here, and snapshot the live session count.
+//             rigs cannot reconnect here, and snapshot the live session count
+//             (connected sessions only; closed ones waiting for core's lazy
+//             prune are not counted).
 //   step k    drop down to floor(initial * (N - k) / N) live sessions.
 //   step N    0 live sessions. Accept stays off, and the node keeps running as
 //             a share/block relay. The controller never exits the process and
 //             never calls StratumServer::stop().
 // The defaults are 4 steps of 25 share periods. 4 x 25 = 100 shares = one
 // TARGET_LOOKBEHIND window.
+//
+// Steps are equal in SESSIONS, not in hashrate. Core closes unauthorized
+// sessions first, then the lowest hashrate first, so one large rig among small
+// ones goes in the step where the session count reaches it, as a whole. With
+// fewer sessions than steps some steps close nothing; a node with one rig
+// drops it at step 1 (floor(1 * (N-1) / N) = 0). Hashrate-weighted targets
+// are a separate follow-up.
+//
+// There is no abort. Once begin() runs, new miner connections (and HTTP on the
+// stratum port) stay refused until the node restarts. A step that throws is
+// logged and counted as done, so the drain still ends after N steps.
 //
 // Policy lives HERE. The core hooks (src/core/stratum_server.hpp,
 // set_accepting / drop_sessions / get_refused_draining, merged in #1870) have
@@ -49,10 +62,13 @@
 #include <boost/asio/steady_timer.hpp>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -77,6 +93,109 @@ inline std::string validate(const DrainConfig& cfg)
     if (cfg.step_share_periods == 0 || cfg.step_share_periods > kMaxStepSharePeriods)
         return "drain step length must be in 1.." +
                std::to_string(kMaxStepSharePeriods) + " share periods";
+    return {};
+}
+
+// -- Arming: the --drain-* flags and the settings-file keys ------------------
+// Unarmed is the default. Pure functions so the KAT pins them; main_dash only
+// prints the message and exits.
+
+/// What the flags and the settings file fill. armed=false installs nothing.
+struct DrainSettings {
+    DrainConfig cfg;
+    bool armed = false;
+};
+
+/// A drain count: decimal digits only (no sign, no space), fits uint32_t.
+/// validate() applies the 1..1000 bounds afterwards.
+inline bool parse_drain_count(const std::string& s, uint32_t& out)
+{
+    if (s.empty() || s.size() > 10) return false;
+    uint64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (v > 0xFFFFFFFFull) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+enum class DrainArg : int { NotDrain = 0, Consumed = 1, Bad = 2 };
+
+/// One argv entry. --drain-on-sigusr1 arms the drain. --drain-steps N and
+/// --drain-step-share-periods N set that value and arm it. Consumed moves i
+/// past a value. Bad leaves `d` unchanged and a one-line reason in err.
+inline DrainArg parse_drain_arg(DrainSettings& d, int argc, const char* const* argv,
+                                int& i, std::string& err)
+{
+    const std::string flag = argv[i];
+    if (flag == "--drain-on-sigusr1") {
+        d.armed = true;
+        return DrainArg::Consumed;
+    }
+    const bool steps   = flag == "--drain-steps";
+    const bool periods = flag == "--drain-step-share-periods";
+    if (!steps && !periods) return DrainArg::NotDrain;
+    if (i + 1 >= argc) {
+        err = flag + " requires a value";
+        return DrainArg::Bad;
+    }
+    const std::string s = argv[++i];
+    uint32_t v = 0;
+    if (!parse_drain_count(s, v)) {
+        err = flag + " expects a positive integer, got '" + s + "'";
+        return DrainArg::Bad;
+    }
+    DrainConfig next = d.cfg;
+    (steps ? next.steps : next.step_share_periods) = v;
+    if (const std::string why = validate(next); !why.empty()) {
+        err = flag + " " + s + ": " + why;
+        return DrainArg::Bad;
+    }
+    d.cfg = next;
+    d.armed = true;
+    return DrainArg::Consumed;
+}
+
+/// The settings-file keys stratum.drain_on_sigusr1 / drain_steps /
+/// drain_step_share_periods, each nullopt unless the FILE set it (a key given
+/// on the command line never reaches here: the CLI wins). Same rules as the
+/// flags: true arms, a value key sets its value and arms, validate() bounds.
+/// drain_on_sigusr1 = false next to a value key is refused, not guessed, and
+/// false never disarms a drain the command line armed. Empty on success;
+/// otherwise a reason naming the key, and `d` is unchanged.
+inline std::string apply_drain_file(DrainSettings& d,
+                                    const std::optional<std::string>& on,
+                                    const std::optional<std::string>& steps,
+                                    const std::optional<std::string>& periods)
+{
+    DrainSettings next = d;
+    bool on_false = false;
+    if (on) {
+        std::string t = *on;
+        for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (t == "true")       next.armed = true;
+        else if (t == "false") on_false = true;
+        else return "stratum.drain_on_sigusr1 must be true or false, got '" + *on + "'";
+    }
+    if (on_false && (steps || periods))
+        return "stratum.drain_on_sigusr1 = false contradicts stratum.drain_steps /"
+               " stratum.drain_step_share_periods (either value arms the drain)";
+    struct Key { const char* name; const std::optional<std::string>* val; uint32_t* dst; };
+    const Key keys[] = {
+        {"stratum.drain_steps",              &steps,   &next.cfg.steps},
+        {"stratum.drain_step_share_periods", &periods, &next.cfg.step_share_periods},
+    };
+    for (const Key& k : keys) {
+        if (!*k.val) continue;
+        if (!parse_drain_count(**k.val, *k.dst))
+            return std::string(k.name) + " expects a positive integer, got '" + **k.val + "'";
+        next.armed = true;
+    }
+    if (const std::string why = validate(next.cfg); !why.empty())
+        return "stratum drain settings: " + why;
+    d = next;
     return {};
 }
 
@@ -120,11 +239,12 @@ struct DrainStatus {
     uint64_t   dropped_total{0};
     uint64_t   refused_while_draining{0};  // new connections refused since begin()
     uint64_t   off_thread_rejects{0};
+    uint64_t   step_errors{0};           // steps whose server calls threw
 };
 
 /// Server must provide the core::StratumServer drain surface:
 ///   void     set_accepting(bool)
-///   size_t   get_session_count() const
+///   size_t   get_live_session_count() const   (connected sessions only)
 ///   size_t   drop_sessions(size_t)
 ///   uint64_t get_refused_draining() const
 /// The KAT plugs in a fake. main_dash plugs in core::StratumServer.
@@ -152,7 +272,7 @@ public:
         server_.set_accepting(false);
         refused_base_ = server_.get_refused_draining();
         refused_last_ = refused_base_;
-        const uint64_t initial = server_.get_session_count();
+        const uint64_t initial = server_.get_live_session_count();
         initial_.store(initial);
         target_.store(initial);
         step_.store(0);
@@ -173,24 +293,37 @@ public:
 
         const uint32_t k = step_.load() + 1;
         const uint64_t target = target_after_step(initial_.load(), cfg_.steps, k);
-        // core's get_session_count() is sessions_.size(), and sessions_ is
-        // pruned lazily (in notify_all and at the miner cap), so right after
-        // a drop it still counts the sessions just closed. Accept is off
-        // from begin(), so the live count can only fall: initial minus what
-        // this drain closed is a hard ceiling. Without the cap, a stale
-        // count makes a middle step close more than its share.
-        const uint64_t initial  = initial_.load();
-        const uint64_t dropped  = dropped_total_.load();
-        const uint64_t ceiling  = initial > dropped ? initial - dropped : 0;
-        const uint64_t reported = server_.get_session_count();
-        const uint64_t live     = reported < ceiling ? reported : ceiling;
-        const size_t closed =
-            live > target ? server_.drop_sessions(static_cast<size_t>(live - target)) : 0;
-
-        const uint64_t refused_now = server_.get_refused_draining();
-        const uint64_t refused_step = refused_now - refused_last_;
-        refused_last_ = refused_now;
-        refused_total_.store(refused_now - refused_base_);
+        // Accept is off from begin(), so the live count can only fall:
+        // initial minus what this drain closed is a hard ceiling. The count is
+        // of connected sessions, so it is exact; the ceiling is a second guard
+        // that keeps a middle step from closing more than its share.
+        const uint64_t initial = initial_.load();
+        const uint64_t dropped = dropped_total_.load();
+        const uint64_t ceiling = initial > dropped ? initial - dropped : 0;
+        uint64_t live = 0;
+        size_t closed = 0;
+        uint64_t refused_step = 0;
+        // A throwing server call must not stall the drain: the step is logged
+        // and still counts, so the drain ends after N steps and the next step
+        // closes what this one did not.
+        try {
+            const uint64_t reported = server_.get_live_session_count();
+            live = reported < ceiling ? reported : ceiling;
+            if (live > target)
+                closed = server_.drop_sessions(static_cast<size_t>(live - target));
+            const uint64_t refused_now = server_.get_refused_draining();
+            refused_step = refused_now - refused_last_;
+            refused_last_ = refused_now;
+            refused_total_.store(refused_now - refused_base_);
+        } catch (const std::exception& e) {
+            step_errors_.fetch_add(1);
+            LOG_ERROR << "[DRAIN] step " << k << "/" << cfg_.steps
+                      << " failed: " << e.what() << "; counted as done";
+        } catch (...) {
+            step_errors_.fetch_add(1);
+            LOG_ERROR << "[DRAIN] step " << k << "/" << cfg_.steps
+                      << " failed (unknown exception); counted as done";
+        }
 
         dropped_total_.fetch_add(closed);
         target_.store(target);
@@ -222,6 +355,7 @@ public:
         s.dropped_total          = dropped_total_.load();
         s.refused_while_draining = refused_total_.load();
         s.off_thread_rejects     = off_thread_rejects_.load();
+        s.step_errors            = step_errors_.load();
         return s;
     }
 
@@ -247,6 +381,7 @@ private:
     std::atomic<uint64_t>   dropped_total_{0};
     std::atomic<uint64_t>   refused_total_{0};
     std::atomic<uint64_t>   off_thread_rejects_{0};
+    std::atomic<uint64_t>   step_errors_{0};
     // io-thread only (written in begin()/step(), both guarded).
     uint64_t refused_base_{0};
     uint64_t refused_last_{0};
@@ -255,7 +390,8 @@ private:
 /// Runs a RampDownController on an io_context timer: begin() at start(), then
 /// one step() per period until done. The timer handler runs on the io thread,
 /// so the controller's guard passes. ioc.stop() (plain SIGTERM) drops the
-/// pending wait without running it, so a drain never delays shutdown.
+/// pending wait without running it, so a drain never delays shutdown. There
+/// is no cancel: a started drain runs to the end (see the file header).
 template <class Server>
 class RampDownScheduler {
 public:
@@ -272,7 +408,8 @@ public:
         return true;
     }
 
-    void cancel() { timer_.cancel(); }
+    /// True once start() has begun the drain.
+    bool started() const { return ctl_.state() != DrainState::Idle; }
 
 private:
     void arm()
@@ -280,7 +417,13 @@ private:
         timer_.expires_after(period_);
         timer_.async_wait([this](const boost::system::error_code& ec) {
             if (ec) return;
-            ctl_.step();
+            // step() handles server errors itself; this catch is the last
+            // guard, so an escaping exception never skips the re-arm.
+            try {
+                ctl_.step();
+            } catch (...) {
+                LOG_ERROR << "[DRAIN] step raised; the next step stays scheduled";
+            }
             if (!ctl_.done()) arm();
         });
     }

@@ -18,6 +18,13 @@
 //      called from the test thread (outside ioc.run) is refused.
 //   6. The controller instantiates against core::StratumServer, so the fake's
 //      method names match the real core API (compile-time check).
+//   7. LIVE COUNT: begin() snapshots connected sessions only; closed sessions
+//      waiting for core's lazy prune do not inflate step 1 (#2146 review F4).
+//   8. A step whose server call throws is counted as done; the drain still
+//      ends after N steps on the timer (F5).
+//   9. ARMING: parse_drain_arg (flags) and apply_drain_file (settings file)
+//      bounds, arming and refusals; main_dash wires both and stays default-off
+//      (source text guard, F1/F3/F7).
 //
 // No sockets, no coin daemon, no sharechain.
 
@@ -30,6 +37,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace dash::drain;
@@ -52,7 +63,7 @@ struct FakeServer {
     int      set_accepting_calls{0};
 
     void set_accepting(bool a) { accepting = a; ++set_accepting_calls; }
-    size_t get_session_count() const { return live; }
+    size_t get_live_session_count() const { return live; }
     uint64_t get_refused_draining() const { return refused; }
     size_t drop_sessions(size_t n)
     {
@@ -65,7 +76,8 @@ struct FakeServer {
 
 // core::StratumServer's real count semantics: get_session_count() is
 // sessions_.size(), and a closed session stays in sessions_ until a lazy
-// prune (notify_all, miner cap). drop_sessions only closes connected ones.
+// prune (notify_all, miner cap). get_live_session_count() counts connected
+// sessions only. drop_sessions only closes connected ones.
 struct LazyPruneServer {
     size_t   connected{0};
     size_t   listed{0};               // what get_session_count() reports
@@ -74,6 +86,7 @@ struct LazyPruneServer {
 
     void set_accepting(bool) {}
     size_t get_session_count() const { return listed; }
+    size_t get_live_session_count() const { return connected; }
     uint64_t get_refused_draining() const { return refused; }
     size_t drop_sessions(size_t n)
     {
@@ -323,4 +336,247 @@ TEST(DashDrainScheduler, IocStopDropsThePendingStep)
     EXPECT_EQ(ctl.state(), DrainState::Draining);
     EXPECT_TRUE(srv.drop_calls.empty());
     EXPECT_FALSE(srv.accepting);
+}
+
+// ── 7. Live count at begin() (#2146 review F4) ──────────────────────────────
+TEST(DashDrainController, BeginCountsLiveSessionsOnly)
+{
+    // 10 listed, 6 connected (4 closed, not yet pruned). Step 1 must close
+    // 6 - floor(6*3/4) = 2 (a third), not 3 of 6 (half) as a listed-count
+    // snapshot (initial 10, target 7) would.
+    LazyPruneServer srv;
+    srv.listed = 10;
+    srv.connected = 6;
+    RampDownController<LazyPruneServer> ctl(srv, {4, 25}, on_io);
+    ASSERT_TRUE(ctl.begin());
+    EXPECT_EQ(ctl.status().initial_sessions, 6u);
+    const size_t want_closed[] = {2, 1, 2, 1};   // targets 4, 3, 1, 0
+    const size_t want_left[]   = {4, 3, 1, 0};
+    for (size_t k = 0; k < 4; ++k) {
+        EXPECT_EQ(ctl.step(), want_closed[k]) << "step " << k + 1;
+        EXPECT_EQ(srv.connected, want_left[k]) << "step " << k + 1;
+    }
+    EXPECT_TRUE(ctl.done());
+    EXPECT_EQ(srv.listed, 10u) << "no prune happened";
+}
+
+// ── 8. A throwing step does not stall the drain (F5) ────────────────────────
+namespace {
+struct ThrowOnceServer {
+    size_t   live{0};
+    int      throw_on_call{2};        // the drop_sessions call that throws
+    int      calls{0};
+    std::vector<size_t> drop_calls;
+
+    void set_accepting(bool) {}
+    size_t get_live_session_count() const { return live; }
+    uint64_t get_refused_draining() const { return 0; }
+    size_t drop_sessions(size_t n)
+    {
+        if (++calls == throw_on_call) throw std::runtime_error("drop failed");
+        drop_calls.push_back(n);
+        const size_t k = n < live ? n : live;
+        live -= k;
+        return k;
+    }
+};
+} // namespace
+
+TEST(DashDrainController, ThrowingStepIsCountedAndTheNextStepClosesTheRest)
+{
+    ThrowOnceServer srv;
+    srv.live = 10;
+    RampDownController<ThrowOnceServer> ctl(srv, {4, 25}, on_io);
+    ASSERT_TRUE(ctl.begin());
+    EXPECT_EQ(ctl.step(), 3u);                 // 10 -> 7
+    size_t closed = 99;
+    EXPECT_NO_THROW(closed = ctl.step());      // drop throws: counted, nothing closed
+    EXPECT_EQ(closed, 0u);
+    EXPECT_EQ(ctl.status().step, 2u);
+    EXPECT_EQ(ctl.status().step_errors, 1u);
+    EXPECT_EQ(ctl.step(), 5u);                 // target 2: 7 -> 2
+    EXPECT_EQ(ctl.step(), 2u);                 // target 0
+    EXPECT_TRUE(ctl.done());
+    EXPECT_EQ(srv.live, 0u);
+}
+
+TEST(DashDrainScheduler, ThrowingStepStillEndsTheDrainOnTheTimer)
+{
+    boost::asio::io_context ioc;
+    ThrowOnceServer srv;
+    srv.live = 10;
+    RampDownController<ThrowOnceServer> ctl(
+        srv, {4, 25},
+        [&ioc] { return ioc.get_executor().running_in_this_thread(); });
+    RampDownScheduler<ThrowOnceServer> sched(ioc, ctl, 2ms);
+    EXPECT_FALSE(sched.started());
+    boost::asio::post(ioc, [&] { sched.start(); });
+    ioc.run_for(5s);
+    EXPECT_TRUE(sched.started());
+    EXPECT_TRUE(ctl.done()) << "the drain stalled after the throwing step";
+    EXPECT_EQ(ctl.status().step_errors, 1u);
+    EXPECT_EQ(srv.live, 0u);
+}
+
+// ── 9. Arming: flags, settings file, main wiring (F1/F3/F7) ─────────────────
+namespace {
+DrainArg run_arg(DrainSettings& d, std::vector<const char*> argv, int& i, std::string& err)
+{
+    return parse_drain_arg(d, static_cast<int>(argv.size()), argv.data(), i, err);
+}
+} // namespace
+
+TEST(DashDrainArming, DefaultIsUnarmed)
+{
+    const DrainSettings d;
+    EXPECT_FALSE(d.armed);
+    EXPECT_EQ(d.cfg.steps, 4u);
+    EXPECT_EQ(d.cfg.step_share_periods, 25u);
+}
+
+TEST(DashDrainArming, FlagParseBoundsAndArming)
+{
+    std::string err;
+    {   // not a drain flag: untouched, i not moved
+        DrainSettings d; int i = 1;
+        EXPECT_EQ(run_arg(d, {"c2pool-dash", "--run"}, i, err), DrainArg::NotDrain);
+        EXPECT_EQ(i, 1);
+        EXPECT_FALSE(d.armed);
+    }
+    {   // the bare flag arms with the defaults
+        DrainSettings d; int i = 1;
+        EXPECT_EQ(run_arg(d, {"x", "--drain-on-sigusr1"}, i, err), DrainArg::Consumed);
+        EXPECT_EQ(i, 1);
+        EXPECT_TRUE(d.armed);
+        EXPECT_EQ(d.cfg.steps, 4u);
+    }
+    {   // a value flag sets its value, arms, and consumes the value
+        DrainSettings d; int i = 1;
+        EXPECT_EQ(run_arg(d, {"x", "--drain-steps", "8"}, i, err), DrainArg::Consumed);
+        EXPECT_EQ(i, 2);
+        EXPECT_TRUE(d.armed);
+        EXPECT_EQ(d.cfg.steps, 8u);
+        i = 1;
+        EXPECT_EQ(run_arg(d, {"x", "--drain-step-share-periods", "10"}, i, err), DrainArg::Consumed);
+        EXPECT_EQ(d.cfg.step_share_periods, 10u);
+        EXPECT_EQ(d.cfg.steps, 8u);
+    }
+    for (const char* ok : {"1", "1000"}) {
+        DrainSettings d; int i = 1;
+        EXPECT_EQ(run_arg(d, {"x", "--drain-steps", ok}, i, err), DrainArg::Consumed) << ok;
+    }
+    // Out of bounds or not a plain decimal: Bad, and d unchanged.
+    for (const char* bad : {"0", "1001", "-1", "+5", " 5", "5 ", "5x", "", "0x10",
+                            "4294967296", "99999999999"}) {
+        DrainSettings d; int i = 1; err.clear();
+        EXPECT_EQ(run_arg(d, {"x", "--drain-steps", bad}, i, err), DrainArg::Bad) << "'" << bad << "'";
+        EXPECT_FALSE(d.armed) << "'" << bad << "'";
+        EXPECT_EQ(d.cfg.steps, 4u) << "'" << bad << "'";
+        EXPECT_FALSE(err.empty());
+        DrainSettings p; i = 1;
+        EXPECT_EQ(run_arg(p, {"x", "--drain-step-share-periods", bad}, i, err), DrainArg::Bad) << "'" << bad << "'";
+        EXPECT_FALSE(p.armed);
+    }
+    {   // a missing value is Bad
+        DrainSettings d; int i = 1; err.clear();
+        EXPECT_EQ(run_arg(d, {"x", "--drain-steps"}, i, err), DrainArg::Bad);
+        EXPECT_NE(err.find("requires a value"), std::string::npos);
+        EXPECT_FALSE(d.armed);
+    }
+}
+
+TEST(DashDrainArming, SettingsFileKeysApplyLikeTheFlags)
+{
+    using O = std::optional<std::string>;
+    const O none;
+    {   // no key in the file: nothing changes
+        DrainSettings d;
+        EXPECT_EQ(apply_drain_file(d, none, none, none), "");
+        EXPECT_FALSE(d.armed);
+    }
+    {   // drain_on_sigusr1 = true arms with the defaults (the F1 case)
+        DrainSettings d;
+        EXPECT_EQ(apply_drain_file(d, O("true"), none, none), "");
+        EXPECT_TRUE(d.armed);
+        EXPECT_EQ(d.cfg.steps, 4u);
+        EXPECT_EQ(d.cfg.step_share_periods, 25u);
+    }
+    {   // false leaves it unarmed
+        DrainSettings d;
+        EXPECT_EQ(apply_drain_file(d, O("false"), none, none), "");
+        EXPECT_FALSE(d.armed);
+    }
+    {   // a value key sets its value and arms
+        DrainSettings d;
+        EXPECT_EQ(apply_drain_file(d, none, O("8"), O("10")), "");
+        EXPECT_TRUE(d.armed);
+        EXPECT_EQ(d.cfg.steps, 8u);
+        EXPECT_EQ(d.cfg.step_share_periods, 10u);
+    }
+    {   // false never disarms a drain the command line armed
+        DrainSettings d;
+        d.armed = true;
+        EXPECT_EQ(apply_drain_file(d, O("false"), none, none), "");
+        EXPECT_TRUE(d.armed);
+    }
+    // Refusals: d unchanged, the reason names the key.
+    struct Bad { O on, steps, periods; const char* key; };
+    const Bad bads[] = {
+        {O("false"), O("8"), none,     "drain_on_sigusr1"},   // contradiction
+        {O("yes"),   none,   none,     "drain_on_sigusr1"},
+        {none,       O("0"), none,     "steps"},
+        {none,       O("1001"), none,  "steps"},
+        {none,       O("-3"), none,    "stratum.drain_steps"},
+        {none,       none,   O("0"),   "step length"},
+        {none,       none,   O("abc"), "stratum.drain_step_share_periods"},
+    };
+    for (const Bad& b : bads) {
+        DrainSettings d;
+        const std::string why = apply_drain_file(d, b.on, b.steps, b.periods);
+        EXPECT_NE(why.find(b.key), std::string::npos) << why;
+        EXPECT_FALSE(d.armed) << why;
+        EXPECT_EQ(d.cfg.steps, 4u) << why;
+        EXPECT_EQ(d.cfg.step_share_periods, 25u) << why;
+    }
+}
+
+// Source text guard over main_dash.cpp (comments stripped): the drain stays
+// default-off and both arming surfaces are wired.
+TEST(DashDrainArming, MainDashWiringIsDefaultOff)
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf; buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    auto count = [&code](const std::string& needle) {
+        size_t n = 0;
+        for (size_t p = code.find(needle); p != std::string::npos; p = code.find(needle, p + 1)) ++n;
+        return n;
+    };
+    // One settings object, default-constructed (armed = false, test above).
+    EXPECT_EQ(count("dash::drain::DrainSettings g_drain;"), 1u);
+    // Both arming surfaces go through the pure, KAT-pinned functions.
+    EXPECT_EQ(count("dash::drain::parse_drain_arg(g_drain,"), 1u);
+    EXPECT_EQ(count("dash::drain::apply_drain_file("), 1u);
+    EXPECT_NE(code.find("file_str(\"stratum.drain_on_sigusr1\")"), std::string::npos);
+    EXPECT_NE(code.find("file_str(\"stratum.drain_steps\")"), std::string::npos);
+    EXPECT_NE(code.find("file_str(\"stratum.drain_step_share_periods\")"), std::string::npos);
+    // The SIGUSR1 set exists once, only under g_drain.armed, and right after
+    // the SIGINT/SIGTERM set (before the stratum start).
+    EXPECT_EQ(count("signal_set>(ioc, SIGUSR1)"), 1u);
+    const size_t armed_if = code.find("if (g_drain.armed) {\n        drain_signal = std::make_unique<io::signal_set>(ioc, SIGUSR1);");
+    EXPECT_NE(armed_if, std::string::npos) << "SIGUSR1 must be installed only when armed";
+    const size_t term_set = code.find("io::signal_set signals(ioc, SIGINT, SIGTERM);");
+    const size_t sched_make = code.find("drain_sched = std::make_unique<");
+    ASSERT_NE(term_set, std::string::npos);
+    ASSERT_NE(sched_make, std::string::npos);
+    EXPECT_LT(term_set, armed_if);
+    EXPECT_LT(armed_if, sched_make) << "SIGUSR1 must be caught before the scheduler exists";
+    // The status route exists only when armed.
+    EXPECT_EQ(count("g_drain.armed ? std::make_shared<DrainRoute>() : nullptr"), 1u);
 }
