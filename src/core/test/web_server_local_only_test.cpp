@@ -17,7 +17,8 @@
 //
 // The JSON-RPC methods the explorer callbacks back (getblockchaininfo,
 // getblockhash, getblock, getmempoolinfo, getrawmempool) answer from them
-// only when the explorer is on and the request is direct local.
+// only when the explorer is on and the request is direct local, and
+// GET /api/explorer/* answers a direct local request only.
 //
 // The end-to-end cases run real HTTP requests through WebServer +
 // HttpSession on 127.0.0.1; a proxied request is modelled by adding the
@@ -362,4 +363,34 @@ TEST(WebLocalOnly, ExplorerRpcMethodsAnswerDirectLocalWhenEnabledOnly)
     EXPECT_EQ(rpc_result(port, "getmempoolinfo", "[]").value("size", 0), 3);
     EXPECT_EQ(rpc_result(port, "getrawmempool", "[false]").size(), 1u);
     EXPECT_EQ(calls, 5);
+}
+
+// GET /api/explorer/*: a direct local request only; a same-host proxied one
+// (127.0.0.1 with a forwarding header) is refused before the callbacks.
+TEST(WebLocalOnly, ExplorerRouteRefusesProxiedRequest)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    auto* mi = ws->get_mining_interface();
+    int calls = 0;
+    mi->set_explorer_chaininfo_fn([&calls](const std::string&) -> nlohmann::json {
+        ++calls; return {{"chain", "main"}, {"blocks", 7}};
+    });
+    mi->set_explorer_enabled(true);
+    const uint16_t port = ws->bound_port();
+    const std::string target = "/api/explorer/getblockchaininfo";
+
+    for (const auto& h : Headers{{"X-Forwarded-For", "203.0.113.7"},
+                                 {"X-Real-IP", "203.0.113.7"},
+                                 {"Forwarded", "for=203.0.113.7"},
+                                 {"Via", "1.1 caddy"}}) {
+        EXPECT_EQ(get_status(port, target, {h}), 403) << h.first;
+        EXPECT_NE(get_body(port, target, {h}).find("Explorer API is local-only"), std::string::npos)
+            << h.first;
+    }
+    EXPECT_EQ(calls, 0) << "a refused request never reaches the node";
+
+    EXPECT_EQ(get_status(port, target), 200);
+    EXPECT_NE(get_body(port, target).find("\"blocks\":7"), std::string::npos);
+    EXPECT_GT(calls, 0);
 }
