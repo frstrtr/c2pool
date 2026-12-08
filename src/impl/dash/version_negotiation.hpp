@@ -132,9 +132,15 @@ get_desired_version_origins(ShareChain& chain, const uint256& start_hash, uint64
 // 60% switch gate (canonical v36-native -- F10 685669e9 share_check.hpp step 2;
 // p2pool data.py:1396-1414). A SUCCESSOR-version share is accepted only when the
 // new version holds >= 60% of the PPLNS-WEIGHTED desired-version tally (weight =
-// target_to_average_attempts per share), via the exact rational
-// new_ver_weight*100 >= total_weight*60 -- integer uint288, no IEEE-double and no
-// floor. D1 standardization: the weighted tally (get_desired_version_weights)
+// target_to_average_attempts per share), with the threshold written as the oracle
+// writes it (p2pool-merged-v36 data.py:1492):
+//   if counts.get(self.VERSION, 0) < sum(counts.itervalues())*60//100: raise
+// i.e. accept iff have >= floor(total*60/100), integer uint288, no IEEE-double.
+// The cross-multiplied have*100 >= total*60 is NOT the same rule: when total*60
+// is not a multiple of 100 it rejects have == floor(total*60/100), which the
+// oracle accepts (T=7: oracle accepts have=4, cross-multiplied rejects 400 < 420).
+// The same floor form is used by core/LTC/DGB/BCH (#1737, #1743, #1744) and by
+// dash::auto_ratchet. D1 standardization: the weighted tally (get_desired_version_weights)
 // feeds this consensus gate; the PLAIN count (get_desired_version_counts) is
 // retained for AutoRatchet + the VOTING tail guard only (D4). F10 deleted the
 // old flat-count validate_version_switch precisely because flat-count diverges.
@@ -144,10 +150,14 @@ successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
 {
     uint288 total(0);
     for (const auto& [v, w] : weights) total += w;
+    // An empty tally rejects. The oracle would accept it (0 < 0*60//100 is
+    // false), but the gate never sees one: it runs only after the history check
+    // (negotiation_window), whose window is CHAIN_LENGTH/10 >= 1 shares, and every
+    // share weighs target_to_average_attempts(target) >= 1. Kept as a guard.
     if (total == uint288(0)) return false;
     auto it = weights.find(successor_version);
     const uint288 have = (it == weights.end()) ? uint288(0) : it->second;
-    return have * uint288(100) >= total * uint288(UNIFIED_SUCCESSOR_PCT);
+    return have >= (total * uint288(UNIFIED_SUCCESSOR_PCT)) / uint288(100);
 }
 
 // -- Bucket-3 crossing FLOOR (PRE-V36 transition-compat; dash-only; REVERSIBLE) --
@@ -168,8 +178,10 @@ successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
 // Additive overload. When `crossing_active` the successor must hold >= 85% of the
 // weighted tally (lockstep with legacy peers); otherwise it delegates to the
 // unified 60% gate. Default-gated to the crossing floor so the soak is fork-safe;
-// the post-crossing flip is a single `crossing_active = false`. Same exact-rational
-// uint288 arithmetic (have*100 >= total*pct) -- no IEEE-double, no floor.
+// the post-crossing flip is a single `crossing_active = false`. Same floor form as
+// the legacy oracle (p2pool-dash data.py:392):
+//   if counts.get(self.VERSION, 0) < sum(counts.itervalues())*85//100: raise
+// i.e. accept iff have >= floor(total*85/100), uint288, no IEEE-double.
 inline bool
 successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
                          uint64_t successor_version,
@@ -179,10 +191,10 @@ successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
         return successor_switch_allowed(weights, successor_version);
     uint288 total(0);
     for (const auto& [v, w] : weights) total += w;
-    if (total == uint288(0)) return false;
+    if (total == uint288(0)) return false;   // unreachable; see the 2-arg gate
     auto it = weights.find(successor_version);
     const uint288 have = (it == weights.end()) ? uint288(0) : it->second;
-    return have * uint288(100) >= total * uint288(CROSSING_SUCCESSOR_FLOOR_PCT);
+    return have >= (total * uint288(CROSSING_SUCCESSOR_FLOOR_PCT)) / uint288(100);
 }
 
 // v36 activation gate (p2pool-merged-v36 work.py): v36 is active once its
