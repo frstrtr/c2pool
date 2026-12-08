@@ -204,9 +204,10 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
-        << "  --no-explorer    no /api/explorer (default on: the loopback-only, read-only\n"
-        << "                   explorer API explorer/explorer.py --c2pool reads, with the\n"
-        << "                   bodies of the last 288 blocks received kept in memory)\n"
+        << "  --no-explorer    no /api/explorer (default on; with --http: the read-only\n"
+        << "                   explorer API explorer/explorer.py --c2pool reads, answering\n"
+        << "                   direct local requests only, with the bodies of at most the\n"
+        << "                   last 288 blocks received kept in memory)\n"
         << "  --coin-p2p-exclusive  the coin peer pool dials only the --coin-daemon\n"
         << "                   pin (default: the pin, kept outside the target, and\n"
         << "                   up to 20 discovered peers; a won block goes to all;\n"
@@ -357,8 +358,9 @@ int run_node(const core::CoinParams& params, bool testnet,
              bool coin_p2p_exclusive = false,
              // --offline / --no-discovery (impl/dgb/network_plan.hpp).
              bool offline = false,
-             // web.explorer, --explorer / --no-explorer: the read-only
-             // /api/explorer (loopback only) and the block bodies it keeps.
+             // web.explorer, --explorer / --no-explorer: with --http, the
+             // read-only /api/explorer (direct local requests only) and the
+             // block bodies it keeps.
              bool explorer_enabled = true)
 {
     // Held at V35 (no --v36-ratchet): V36 shares are refused too, from peers
@@ -1509,10 +1511,12 @@ int run_node(const core::CoinParams& params, bool testnet,
     // With the explorer on and a web server to serve it (--http), the bodies
     // of the blocks this node receives whose headers the header chain holds
     // are kept in memory for the last kExplorerDepth heights, for
-    // /api/explorer/getblock. The handler only looks the header up; the copy
-    // and the serialization are posted, after the io thread's queued work
-    // (the UTXO view, the mempool, the work refresh). Declared before its
-    // subscription, so the subscription goes first at teardown.
+    // /api/explorer/getblock. The handler looks the header up and copies a
+    // block it keeps (the block it is given lives only for the call); the
+    // serialization into the ring is posted to the io thread, behind the
+    // work already queued there. EventDisposable does not unsubscribe when
+    // dropped: the subscription is disposed if the web server fails to bind,
+    // and at teardown once the coin peer pool has stopped.
     dgb::coin::ExplorerBlockRing explorer_ring;
     std::shared_ptr<EventDisposable> explorer_block_sub;
     if (explorer_enabled && http_port != 0)
@@ -2618,9 +2622,9 @@ int run_node(const core::CoinParams& params, bool testnet,
         if (explorer_enabled) {
             dgb::coin::wire_explorer(*mi, header_chain, explorer_ring, mempool,
                                      dgb::coin::explorer_net(testnet, regtest));
-            LOG_INFO << "[DGB] explorer API on (loopback only): /api/explorer/{getblockchaininfo,"
+            LOG_INFO << "[DGB] explorer API on (direct local requests only): /api/explorer/{getblockchaininfo,"
                         "getblockhash,getblock,getmempoolinfo,getrawmempool,getmempoolentry}; block bodies kept for "
-                     << dgb::coin::kExplorerDepth << " heights";
+                     << "at most " << dgb::coin::kExplorerDepth << " heights";
         }
 
         // (4) scrypt pool stats (sharechain_stats.hpp, LTC's field shape),
@@ -3141,6 +3145,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             // fix: freeing here would dangle any pre-start raw-pointer capture
             // into the WebServer / MiningInterface. DGB installs no such capture
             // today, so this is defensive parity, not a live-bug fix.
+            // Nothing serves the explorer: no bodies kept.
+            if (explorer_block_sub) {
+                explorer_block_sub->dispose();
+                explorer_block_sub.reset();
+            }
         }
     } else {
         std::cout << "[DGB] dashboard disabled (no --http flag)" << std::endl;
@@ -3212,6 +3221,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // unused, never adopted. The HTTP functions still running read an empty
     // pool (CoinPool's readers take its lock).
     if (coin_p2p) coin_p2p->stop();
+    if (explorer_block_sub) explorer_block_sub->dispose();   // full_block no longer reaches the ring
     if (gbt_poller) gbt_poller->stop();     // it publishes into the work source
     if (work_source) work_source->set_local_rate_fn(nullptr);   // it reads the server's rates
     if (work_source) work_source->set_node_rate_fn(nullptr);

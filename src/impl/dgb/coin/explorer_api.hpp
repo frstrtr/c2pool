@@ -34,6 +34,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -45,8 +46,11 @@
 namespace dgb::coin
 {
 
-/// Heights whose bodies the explorer keeps (LTC's explorer_depth_ltc).
+/// Heights whose bodies the explorer keeps, the tip's included: tip-287..tip
+/// (LTC's explorer_depth_ltc).
 inline constexpr uint32_t kExplorerDepth = 288;
+/// Algos active at a time (MultiAlgo: five; Odo took Groestl's place).
+inline constexpr std::size_t kExplorerActiveAlgos = 5;
 /// At most this many bytes of kept bodies (DGB blocks may reach 2 MB).
 inline constexpr std::size_t kExplorerRingBytes = 64u << 20;
 
@@ -91,10 +95,10 @@ inline const char* explorer_algo_name(int32_t n_version)
     }
 }
 
-/// Block bodies by height, the last kExplorerDepth heights below the tip, at
-/// most kExplorerRingBytes. A body is served only for the block id it was
-/// kept under (a reorg's replacement at that height is not answered with the
-/// old body).
+/// Block bodies by height, the last kExplorerDepth heights (the tip's
+/// included), at most kExplorerRingBytes. A body is served only for the
+/// block id it was kept under (a reorg's replacement at that height is not
+/// answered with the old body).
 class ExplorerBlockRing
 {
 public:
@@ -109,8 +113,7 @@ public:
         m_bytes += raw.size();
         m_bodies[height] = Body{id, std::move(raw)};
         while (!m_bodies.empty()
-               && ((tip_height > m_depth && m_bodies.begin()->first + m_depth < tip_height)
-                   || m_bytes > m_max_bytes))
+               && (uint64_t(m_bodies.begin()->first) + m_depth <= tip_height || m_bytes > m_max_bytes))
             erase(m_bodies.begin()->first);
     }
 
@@ -125,6 +128,13 @@ public:
     std::size_t size() const { return m_bodies.size(); }
     std::size_t bytes() const { return m_bytes; }
     uint32_t depth() const { return m_depth; }
+    /// The lowest height a body is kept for; none while empty.
+    std::optional<uint32_t> lowest_height() const
+    {
+        if (m_bodies.empty())
+            return std::nullopt;
+        return m_bodies.begin()->first;
+    }
 
 private:
     struct Body {
@@ -159,7 +169,7 @@ inline std::optional<uint32_t> explorer_keep_height(const ExplorerBlockRing& rin
         return std::nullopt;
     const uint32_t height = chain.base_height() + static_cast<uint32_t>(*pos);
     const uint32_t tip = chain.tip_height().value_or(height);
-    if (uint64_t(height) + ring.depth() < tip)
+    if (uint64_t(height) + ring.depth() <= tip)
         return std::nullopt;
     return height;
 }
@@ -251,9 +261,11 @@ inline void header_fields(nlohmann::json& j, const std::string& hash_hex, uint32
 }
 } // namespace explorer_detail
 
-/// getblock for a kept body (verbosity 2: transactions decoded).
-inline nlohmann::json explorer_block_json(const BlockType& block, uint32_t height, uint32_t tip_height,
-                                          const std::optional<u256>& next_id, const ExplorerNet& net)
+/// getblock for a kept body (verbosity 2: transactions decoded); `size` is
+/// the kept body's byte count.
+inline nlohmann::json explorer_block_json(const BlockType& block, std::size_t size, uint32_t height,
+                                          uint32_t tip_height, const std::optional<u256>& next_id,
+                                          const ExplorerNet& net)
 {
     using namespace explorer_detail;
     const auto s = c2pool::dgb::make_header_fields(static_cast<const BlockHeaderType&>(block));
@@ -263,11 +275,7 @@ inline nlohmann::json explorer_block_json(const BlockType& block, uint32_t heigh
     j["previousblockhash"] = block.m_previous_block.GetHex();
     j["merkleroot"] = block.m_merkle_root.GetHex();
     j["nonce"] = block.m_nonce;
-    {
-        PackStream ps;
-        ps << block;
-        j["size"] = ps.get_span().size();
-    }
+    j["size"] = size;
     j["nTx"] = block.m_txs.size();
 
     nlohmann::json txs = nlohmann::json::array();
@@ -314,7 +322,7 @@ inline nlohmann::json explorer_header_partial(const c2pool::dgb::HeaderSample& h
     header_fields(j, u256_be_display_hex(h.block_hash), height, tip_height, next_id, h.n_version,
                   static_cast<uint32_t>(h.n_time), h.n_bits);
     j["previousblockhash"] = u256_be_display_hex(h.prev_hash);
-    const std::string why = "requires the block body; this node keeps the bodies of the last "
+    const std::string why = "requires the block body; this node keeps the bodies of at most the last "
                             + std::to_string(depth) + " blocks it received";
     nlohmann::json unavailable = nlohmann::json::object();
     for (const char* f : {"tx", "nTx", "size", "merkleroot", "nonce"})
@@ -324,6 +332,31 @@ inline nlohmann::json explorer_header_partial(const c2pool::dgb::HeaderSample& h
     return j;
 }
 
+/// DigiByte Core's getblockchaininfo "difficulties": each active algo's
+/// difficulty at its last header, from the tip down through the header
+/// window.
+inline nlohmann::json explorer_difficulties(const c2pool::dgb::HeaderChain& chain)
+{
+    nlohmann::json d = nlohmann::json::object();
+    const auto tip = chain.tip_height();
+    if (!tip)
+        return d;
+    for (uint64_t h = uint64_t(*tip) + 1; h-- > chain.base_height() && d.size() < kExplorerActiveAlgos;) {
+        const auto s = chain.at_height(static_cast<uint32_t>(h));
+        if (!s)
+            break;
+        const std::string name = explorer_algo_name(s->n_version);
+        if (name != "unknown" && !d.contains(name))
+            d[name] = explorer_detail::difficulty(s->n_bits);
+    }
+    return d;
+}
+
+/// getblockchaininfo. `difficulty` is scrypt's (the algo this pool mines),
+/// not the tip's: the tip's algo changes from block to block, and with it
+/// the scale. `explorer_depth` is how many heights getblock has a body for
+/// now: from the lowest body kept to the tip, at most the ring's depth
+/// (fewer after a restart, or when the byte cap evicted the oldest).
 inline nlohmann::json explorer_getblockchaininfo(const c2pool::dgb::HeaderChain& chain, const ExplorerNet& net,
                                                  const ExplorerBlockRing& ring)
 {
@@ -333,14 +366,18 @@ inline nlohmann::json explorer_getblockchaininfo(const c2pool::dgb::HeaderChain&
     r["blocks"] = tip ? *tip : 0;
     r["headers"] = tip ? *tip : 0;
     r["bestblockhash"] = chain.tip_hash() ? u256_be_display_hex(*chain.tip_hash()) : std::string();
+    const auto difficulties = explorer_difficulties(chain);
+    if (difficulties.contains("scrypt"))
+        r["difficulty"] = difficulties.at("scrypt");
+    r["difficulties"] = difficulties;
     if (tip)
-        if (const auto t = chain.at_height(*tip)) {
-            r["difficulty"] = explorer_detail::difficulty(t->n_bits);
+        if (const auto t = chain.at_height(*tip))
             r["pow_algo"] = explorer_algo_name(t->n_version);
-        }
     if (tip)
         r["mediantime"] = chain.median_time_past();
-    r["explorer_depth"] = ring.depth();
+    const auto low = ring.lowest_height();
+    r["explorer_depth"] = (tip && low && *low <= *tip) ? std::min<uint32_t>(*tip - *low + 1, ring.depth()) : 0u;
+    r["explorer_bodies"] = ring.size();
     r["explorer_window_start"] = chain.base_height();
     return r;
 }
@@ -369,7 +406,7 @@ inline nlohmann::json explorer_getblock(const c2pool::dgb::HeaderChain& chain, c
             PackStream ps(*raw);
             BlockType block;
             ps >> block;
-            return explorer_block_json(block, height, tip, next_id, net);
+            return explorer_block_json(block, raw->size(), height, tip, next_id, net);
         } catch (...) {
         }
     }

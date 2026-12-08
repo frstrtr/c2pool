@@ -9,6 +9,9 @@
 //     fixture) comes back with digibyted's hash, txids and wtxids;
 //   - a header whose body is not kept comes back as the header's fields and
 //     the body fields named unavailable, with no "error" key;
+//   - each algo's block carries its own pow_algo, bits and difficulty (one
+//     mainnet header per algo); getblockchaininfo's difficulty is scrypt's,
+//     with a per-algo difficulties map;
 //   - the ring keeps the last kExplorerDepth heights, within its byte cap, and
 //     serves a body only for the block id it was kept under;
 //   - a body below the heights served is not kept;
@@ -34,7 +37,10 @@
 
 #include <boost/asio/executor_work_guard.hpp>
 
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <fstream>
 #include <optional>
 #include <regex>
@@ -140,6 +146,30 @@ std::string client_request(const std::string& m)
     return base + m + "?chain=dgb";
 }
 
+// Bitcoin / DigiByte Core's GetDifficulty: diff-1 (0x1d00ffff) over the
+// target, written out to check the explorer's difficulty() independently.
+double core_difficulty(uint32_t bits)
+{
+    int shift = static_cast<int>((bits >> 24) & 0xff);
+    double diff = double(0x0000ffff) / double(bits & 0x00ffffff);
+    while (shift < 29) {
+        diff *= 256.0;
+        ++shift;
+    }
+    while (shift > 29) {
+        diff /= 256.0;
+        --shift;
+    }
+    return diff;
+}
+
+std::string bits_hex(uint32_t bits)
+{
+    char buf[9];
+    std::snprintf(buf, sizeof(buf), "%08x", bits);
+    return buf;
+}
+
 // A web server on loopback. With `node_thread`, the answers run as in the
 // node: the web server's io_context is set (set_io_context, main_dgb) and run
 // on a thread of its own, so each call is posted there from the HTTP thread.
@@ -203,6 +233,8 @@ TEST(DgbExplorer, EveryClientMethodIsAnswered)
     EXPECT_EQ(info.at("chain"), "regtest");
     EXPECT_EQ(info.at("blocks"), rx::kHeight + 1);
     EXPECT_EQ(info.at("bestblockhash"), dgb::coin::u256_be_display_hex(c.child.block_hash));
+    EXPECT_EQ(info.at("explorer_depth"), 2) << "a body kept at 111, the tip 112";
+    EXPECT_EQ(info.at("explorer_bodies"), 1);
     EXPECT_EQ(nlohmann::json::parse(http_get(s.port, client_request("getblockhash")).second).at("result"), rx::kBlockHash);
     const auto entry = nlohmann::json::parse(http_get(s.port, client_request("getmempoolentry")).second);
     EXPECT_EQ(entry.at("txid"), rx::kTxIds[1].txid);
@@ -242,6 +274,9 @@ TEST(DgbExplorer, GetblockServesTheKeptBody)
     EXPECT_EQ(j.at("previousblockhash"), c.block.m_previous_block.GetHex());
     EXPECT_EQ(j.at("merkleroot"), c.block.m_merkle_root.GetHex());
     EXPECT_EQ(j.at("size"), std::string(rx::kBlockHex).size() / 2);
+    EXPECT_EQ(j.at("nonce"), c.block.m_nonce);
+    EXPECT_EQ(j.at("bits"), bits_hex(c.block.m_bits));
+    EXPECT_NEAR(j.at("difficulty").get<double>(), core_difficulty(c.block.m_bits), core_difficulty(c.block.m_bits) * 1e-12);
     ASSERT_EQ(j.at("nTx"), rx::kTxCount);
     ASSERT_EQ(j.at("tx").size(), rx::kTxCount);
     for (std::size_t i = 0; i < rx::kTxCount; ++i) {
@@ -250,6 +285,8 @@ TEST(DgbExplorer, GetblockServesTheKeptBody)
     }
     EXPECT_TRUE(j["tx"][0]["vin"][0].contains("coinbase"));
     EXPECT_TRUE(j["tx"][1]["vin"][0].contains("txid"));
+    EXPECT_EQ(j["tx"][1]["vin"][0].at("sequence"), c.block.m_txs[1].vin[0].sequence);
+    EXPECT_EQ(j["tx"][1]["vin"][0].at("vout"), c.block.m_txs[1].vin[0].prevout.index);
 
     // The kept bytes are the block's own (round trip).
     const dgb::coin::u256 id = c2pool::dgb::make_header_fields(static_cast<const dgb::coin::BlockHeaderType&>(c.block)).block_hash;
@@ -298,14 +335,14 @@ void seed_with_children(c2pool::dgb::HeaderChain& chain, const dgb::coin::BlockT
 }
 
 // A body below the heights served is not kept (nor serialized); one at the
-// lowest height served is.
+// lowest height served (tip - kExplorerDepth + 1) is.
 TEST(DgbExplorer, ABodyBelowTheServedHeightsIsNotKept)
 {
     const auto block = block_111();
     const auto net = dgb::coin::explorer_net(false, true);
     {
         c2pool::dgb::HeaderChain chain;
-        seed_with_children(chain, block, dgb::coin::kExplorerDepth);
+        seed_with_children(chain, block, dgb::coin::kExplorerDepth - 1);
         dgb::coin::ExplorerBlockRing ring;
         EXPECT_EQ(dgb::coin::explorer_keep_height(ring, chain, block).value_or(0), rx::kHeight);
         EXPECT_EQ(dgb::coin::explorer_retain_block(ring, chain, block).value_or(0), rx::kHeight);
@@ -313,12 +350,71 @@ TEST(DgbExplorer, ABodyBelowTheServedHeightsIsNotKept)
         EXPECT_FALSE(dgb::coin::explorer_getblock(chain, ring, rx::kBlockHash, net).contains("partial"));
     }
     c2pool::dgb::HeaderChain chain;
-    seed_with_children(chain, block, dgb::coin::kExplorerDepth + 1);
+    seed_with_children(chain, block, dgb::coin::kExplorerDepth);
     dgb::coin::ExplorerBlockRing ring;
     EXPECT_FALSE(dgb::coin::explorer_keep_height(ring, chain, block));
     EXPECT_FALSE(dgb::coin::explorer_retain_block(ring, chain, block));
     EXPECT_EQ(ring.size(), 0u);
     EXPECT_EQ(dgb::coin::explorer_getblock(chain, ring, rx::kBlockHash, net).at("partial"), true);
+}
+
+// One mainnet header per algo (multishield_v4_kat_test.cpp's fixture,
+// heights 24155880..24155888), linked on block 111 in this order (the chain
+// takes them trusted: their ids are not mainnet's, their version, time and
+// bits are). Each block's pow_algo, bits and difficulty are its own;
+// getblockchaininfo carries each algo's last difficulty, and `difficulty` is
+// scrypt's though the tip is sha256d.
+TEST(DgbExplorer, EachAlgoHasItsNameBitsAndDifficulty)
+{
+    struct Row {
+        uint32_t version, time, bits;
+        const char* algo;
+    };
+    const Row rows[] = {
+        {536874498u, 1788581092u, 0x1b061689u, "odo"},       // 24155880
+        {536872450u, 1788581160u, 0x1a020fbfu, "skein"},     // 24155881
+        {536870914u, 1788581167u, 0x1a5f80dau, "scrypt"},    // 24155885
+        {536872962u, 1788581158u, 0x1a1db51cu, "qubit"},     // 24155883
+        {714605058u, 1788581187u, 0x190a11d9u, "sha256d"},   // 24155888
+    };
+    const auto block = block_111();
+    std::vector<c2pool::dgb::HeaderSample> headers{
+        c2pool::dgb::make_header_fields(static_cast<const dgb::coin::BlockHeaderType&>(block))};
+    dgb::coin::BlockHeaderType h = static_cast<const dgb::coin::BlockHeaderType&>(block);
+    for (const auto& r : rows) {
+        h.m_previous_block.SetHex(dgb::coin::u256_be_display_hex(headers.back().block_hash));
+        h.m_version = static_cast<int32_t>(r.version);
+        h.m_timestamp = r.time;
+        h.m_bits = r.bits;
+        headers.push_back(c2pool::dgb::make_header_fields(h));
+    }
+    c2pool::dgb::HeaderChain chain;
+    ASSERT_TRUE(chain.seed_trusted(headers, rx::kHeight));
+    const dgb::coin::ExplorerBlockRing ring;
+    const auto net = dgb::coin::explorer_net(false, false);
+    for (std::size_t i = 0; i < std::size(rows); ++i) {
+        SCOPED_TRACE(rows[i].algo);
+        const auto j = dgb::coin::explorer_getblock(chain, ring, dgb::coin::u256_be_display_hex(headers[i + 1].block_hash),
+                                                    net);
+        EXPECT_EQ(j.at("pow_algo"), rows[i].algo);
+        EXPECT_EQ(j.at("bits"), bits_hex(rows[i].bits));
+        const double want = core_difficulty(rows[i].bits);
+        EXPECT_NEAR(j.at("difficulty").get<double>(), want, want * 1e-12);
+    }
+
+    const auto info = dgb::coin::explorer_getblockchaininfo(chain, net, ring);
+    EXPECT_EQ(info.at("pow_algo"), "sha256d");
+    const auto& d = info.at("difficulties");
+    EXPECT_EQ(d.size(), std::size(rows)) << "five algos at a time; block 111's scrypt is not the last scrypt";
+    for (const auto& r : rows) {
+        SCOPED_TRACE(r.algo);
+        ASSERT_TRUE(d.contains(r.algo));
+        EXPECT_NEAR(d.at(r.algo).get<double>(), core_difficulty(r.bits), core_difficulty(r.bits) * 1e-12);
+    }
+    const double scrypt = core_difficulty(0x1a5f80dau);
+    EXPECT_NEAR(info.at("difficulty").get<double>(), scrypt, scrypt * 1e-12) << "scrypt's, not the tip's";
+    EXPECT_EQ(info.at("explorer_depth"), 0) << "no body kept";
+    EXPECT_EQ(info.at("explorer_bodies"), 0);
 }
 
 TEST(DgbExplorer, TheRingKeepsTheLastHeightsForTheirOwnBlock)
@@ -331,16 +427,17 @@ TEST(DgbExplorer, TheRingKeepsTheLastHeightsForTheirOwnBlock)
     };
     for (uint32_t h = 1; h <= 300; ++h)
         ring.put(h, id(h), std::vector<unsigned char>(100, 0xab), /*tip=*/h);
-    EXPECT_EQ(ring.size(), 289u) << "heights 12..300 for tip 300";
-    EXPECT_EQ(ring.get(11, id(11)), nullptr);
-    EXPECT_NE(ring.get(12, id(12)), nullptr);
+    EXPECT_EQ(ring.size(), 288u) << "heights 13..300 for tip 300";
+    EXPECT_EQ(ring.lowest_height(), std::optional<uint32_t>(13));
+    EXPECT_EQ(ring.get(12, id(12)), nullptr);
+    EXPECT_NE(ring.get(13, id(13)), nullptr);
     EXPECT_EQ(ring.get(300, id(299)), nullptr) << "a body for another block at that height";
-    EXPECT_EQ(ring.bytes(), 289u * 100);
+    EXPECT_EQ(ring.bytes(), 288u * 100);
 
     ring.put(300, id(1000), std::vector<unsigned char>(50, 0xcd), 300);   // a reorg's block at 300
     EXPECT_EQ(ring.get(300, id(300)), nullptr);
     ASSERT_NE(ring.get(300, id(1000)), nullptr);
-    EXPECT_EQ(ring.bytes(), 288u * 100 + 50);
+    EXPECT_EQ(ring.bytes(), 287u * 100 + 50);
 
     dgb::coin::ExplorerBlockRing small(/*depth=*/288, /*max_bytes=*/250);
     for (uint32_t h = 1; h <= 5; ++h)
@@ -374,6 +471,20 @@ TEST(DgbExplorer, MainDgbWiresTheExplorer)
                      "                                     dgb::coin::explorer_net(testnet, regtest));"),
               std::string::npos);
     EXPECT_EQ(s.find("set_explorer_enabled("), std::string::npos) << "only through wire_explorer";
+    // Dropping the subscription does not unsubscribe it: disposed when the
+    // web server fails to bind (nothing serves the bodies), and at teardown
+    // once the coin peer pool has stopped.
+    const auto failed = s.find("[DGB] WebServer FAILED to bind");
+    ASSERT_NE(failed, std::string::npos);
+    const auto dispose_failed = s.find("            if (explorer_block_sub) {\n"
+                                       "                explorer_block_sub->dispose();\n"
+                                       "                explorer_block_sub.reset();\n"
+                                       "            }",
+                                       failed);
+    EXPECT_NE(dispose_failed, std::string::npos);
+    EXPECT_LT(dispose_failed, s.find("dashboard disabled (no --http flag)", failed));
+    EXPECT_NE(s.find("    if (coin_p2p) coin_p2p->stop();\n    if (explorer_block_sub) explorer_block_sub->dispose();"),
+              std::string::npos);
     // The ring outlives the web server (declared first, destroyed last).
     EXPECT_LT(s.find("dgb::coin::ExplorerBlockRing explorer_ring;"), s.find("std::unique_ptr<core::WebServer> web_server;"));
 

@@ -2,8 +2,8 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
-// Turns on the node's /api/explorer surface (http_session.cpp: loopback only,
-// 404 while off) and installs its answers (explorer_api.hpp). main_dgb.cpp
+// Turns on the node's /api/explorer surface (http_session.cpp: direct local
+// requests only, 404 while off) and installs its answers (explorer_api.hpp). main_dgb.cpp
 // calls it when the explorer is on (web.explorer, --explorer/--no-explorer);
 // the explorer KAT calls the same function on a test web server.
 //
