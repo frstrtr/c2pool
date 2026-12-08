@@ -1587,6 +1587,21 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << " peers, " << pin_text
                   << (coin_pool_pins_only ? " (pins only)" : " + discovered peers")
                   << ", magic=" << HexStr(magic) << std::endl;
+
+        // The dashboard's live node (embedded_coin.live_status(): the DGB row
+        // of /api/node_topology, /api/spv_progress): live is the coin side's
+        // handshake as the work gate reads it (the pin's with a pin, else
+        // any pooled peer's), height the header tip, synced the pool's
+        // caught-up flag. Read on the HTTP thread, so from the pool's
+        // snapshots, never from the chain.
+        embedded_coin.set_live_node_probe([&coin_p2p]() { return coin_p2p && coin_p2p->is_handshake_complete(); });
+        embedded_coin.set_live_node_readings(
+            [&coin_p2p]() -> std::optional<uint32_t> {
+                if (!coin_p2p)
+                    return std::nullopt;
+                return coin_p2p->tip_height();
+            },
+            [&coin_p2p]() { return coin_p2p && coin_p2p->caught_up(); });
     }
 
     // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
@@ -2530,7 +2545,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             dgb_e["peers"]    = coin_p2p ? coin_p2p->live_count() : 0;
             // D-DGB.LIVEADAPTER: honest live-node status. No live embedded node
             // => live:false, state:"no live node", null height/synced (never a
-            // fake zero). Flips to real readings once the M3 node handle lands.
+            // fake zero); with the coin side handshaked, the pool's readings
+            // (set_live_node_probe, where the coin peer pool starts).
             const nlohmann::json st = embedded_coin.live_status();
             dgb_e["live"]     = st["live"];
             dgb_e["state"]    = st["state"];
