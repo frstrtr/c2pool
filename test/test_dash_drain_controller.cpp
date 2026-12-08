@@ -25,6 +25,14 @@
 //   9. ARMING: parse_drain_arg (flags) and apply_drain_file (settings file)
 //      bounds, arming and refusals; main_dash wires both and stays default-off
 //      (source text guard, F1/F3/F7).
+//  10. begin() is all-or-nothing: a throwing server call switches accept back
+//      on and leaves the state Idle; a later begin() works (re-review N2).
+//  11. TRIGGER: armed, SIGUSR1 is ignored from construction; a signal sent
+//      before the first run-loop turn after attach() is dropped, not queued;
+//      the first live signal starts the drain, later ones are ignored; a
+//      failed start is retried; SIGUSR1 stays ignored after the trigger goes
+//      away. Unarmed leaves SIGUSR1 alone (re-review N1). Real signals via
+//      raise() on a real io_context.
 //
 // No sockets, no coin daemon, no sharechain.
 
@@ -36,11 +44,13 @@
 #include <boost/asio.hpp>
 
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace dash::drain;
@@ -49,6 +59,10 @@ using namespace std::chrono_literals;
 // Compile-time check that the core drain surface matches what the controller
 // calls (test 6). main_dash instantiates the same specialization.
 template class dash::drain::RampDownController<core::StratumServer>;
+#if defined(SIGUSR1)
+template class dash::drain::DrainSignalTrigger<
+    dash::drain::RampDownScheduler<core::StratumServer>>;
+#endif
 
 namespace {
 
@@ -418,6 +432,197 @@ TEST(DashDrainScheduler, ThrowingStepStillEndsTheDrainOnTheTimer)
     EXPECT_EQ(srv.live, 0u);
 }
 
+// ── 10. begin() is all-or-nothing (re-review N2) ────────────────────────────
+namespace {
+struct ThrowOnCountServer {
+    bool   accepting{true};
+    size_t live{5};
+    bool   throw_count{true};
+
+    void set_accepting(bool a) { accepting = a; }
+    size_t get_live_session_count() const
+    {
+        if (throw_count) throw std::runtime_error("session mutex failed");
+        return live;
+    }
+    uint64_t get_refused_draining() const { return 0; }
+    size_t drop_sessions(size_t n)
+    {
+        const size_t k = n < live ? n : live;
+        live -= k;
+        return k;
+    }
+};
+} // namespace
+
+TEST(DashDrainController, ThrowingBeginRestoresAcceptAndCanRetry)
+{
+    ThrowOnCountServer srv;
+    RampDownController<ThrowOnCountServer> ctl(srv, {4, 25}, on_io);
+    bool ok = true;
+    EXPECT_NO_THROW(ok = ctl.begin());
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(srv.accepting) << "a failed begin() must not leave stratum refusing";
+    EXPECT_EQ(ctl.state(), DrainState::Idle);
+    EXPECT_EQ(ctl.status().begin_errors, 1u);
+    EXPECT_EQ(ctl.step(), 0u) << "nothing started, so a step does nothing";
+
+    srv.throw_count = false;
+    ASSERT_TRUE(ctl.begin()) << "begin() runs again after a failure";
+    EXPECT_FALSE(srv.accepting);
+    EXPECT_EQ(ctl.status().initial_sessions, 5u);
+    EXPECT_EQ(ctl.status().begin_errors, 1u);
+}
+
+TEST(DashDrainScheduler, FailedBeginSchedulesNothing)
+{
+    boost::asio::io_context ioc;
+    ThrowOnCountServer srv;
+    RampDownController<ThrowOnCountServer> ctl(
+        srv, {2, 25},
+        [&ioc] { return ioc.get_executor().running_in_this_thread(); });
+    RampDownScheduler<ThrowOnCountServer> sched(ioc, ctl, 2ms);
+    bool started = true;
+    boost::asio::post(ioc, [&] { started = sched.start(); });
+    ioc.run_for(200ms);
+    EXPECT_FALSE(started);
+    EXPECT_FALSE(sched.started());
+    EXPECT_TRUE(srv.accepting);
+    EXPECT_EQ(srv.live, 5u) << "no step may run after a failed begin()";
+}
+
+// ── 11. SIGUSR1 trigger (re-review N1) ──────────────────────────────────────
+#if defined(SIGUSR1)
+namespace {
+struct FakeSched {
+    int  start_calls{0};
+    bool fail_start{false};
+    bool is_started{false};
+
+    bool started() const { return is_started; }
+    bool start()
+    {
+        ++start_calls;
+        if (fail_start) return false;
+        is_started = true;
+        return true;
+    }
+};
+
+using SigHandler = void (*)(int);
+
+SigHandler sigusr1_handler()
+{
+    struct sigaction sa {};
+    sigaction(SIGUSR1, nullptr, &sa);
+    return sa.sa_handler;
+}
+
+// Puts the test process's SIGUSR1 disposition back after each test.
+struct RestoreSigusr1 {
+    struct sigaction old {};
+    RestoreSigusr1() { sigaction(SIGUSR1, nullptr, &old); }
+    ~RestoreSigusr1() { sigaction(SIGUSR1, &old, nullptr); }
+};
+
+// Runs ready handlers and the reactor without blocking until done() or the
+// round budget runs out. raise() delivers to this thread before it returns,
+// so a caught signal is already in boost's pipe when the pump starts.
+template <class Done>
+bool pump_until(boost::asio::io_context& ioc, Done done, int rounds = 500)
+{
+    for (int i = 0; i < rounds; ++i) {
+        ioc.restart();
+        ioc.poll();
+        if (done()) return true;
+        std::this_thread::sleep_for(2ms);
+    }
+    return done();
+}
+
+void pump(boost::asio::io_context& ioc)
+{
+    pump_until(ioc, [] { return false; }, 25);
+}
+} // namespace
+
+TEST(DashDrainTrigger, SignalsBeforeTheRunLoopAreDroppedNotQueued)
+{
+    RestoreSigusr1 restore;
+    boost::asio::io_context ioc;
+    FakeSched sched;
+    {
+        DrainSignalTrigger<FakeSched> trig(ioc, /*armed=*/true);
+        EXPECT_EQ(sigusr1_handler(), SIG_IGN)
+            << "armed: SIGUSR1 must not take its default action during startup";
+        ASSERT_EQ(std::raise(SIGUSR1), 0);     // startup: dropped
+        trig.attach(&sched);
+        EXPECT_FALSE(trig.live()) << "the trigger goes live on the run loop, not in attach()";
+        ASSERT_EQ(std::raise(SIGUSR1), 0);     // attached, run loop not started: dropped
+        ASSERT_TRUE(pump_until(ioc, [&] { return trig.live(); }));
+        pump(ioc);
+        EXPECT_EQ(sched.start_calls, 0)
+            << "a SIGUSR1 sent before the run loop started the drain";
+
+        ASSERT_EQ(std::raise(SIGUSR1), 0);     // live: starts the drain
+        EXPECT_TRUE(pump_until(ioc, [&] { return sched.start_calls == 1; }));
+        ASSERT_EQ(std::raise(SIGUSR1), 0);     // already started: ignored
+        EXPECT_TRUE(pump_until(ioc, [&] { return trig.ignored() == 1u; }));
+        EXPECT_EQ(sched.start_calls, 1);
+    }
+    EXPECT_EQ(sigusr1_handler(), SIG_IGN)
+        << "SIGUSR1 must stay ignored after the trigger goes away (shutdown)";
+}
+
+TEST(DashDrainTrigger, AFailedStartIsRetriedByTheNextSignal)
+{
+    RestoreSigusr1 restore;
+    boost::asio::io_context ioc;
+    FakeSched sched;
+    sched.fail_start = true;
+    DrainSignalTrigger<FakeSched> trig(ioc, true);
+    trig.attach(&sched);
+    ASSERT_TRUE(pump_until(ioc, [&] { return trig.live(); }));
+    ASSERT_EQ(std::raise(SIGUSR1), 0);
+    ASSERT_TRUE(pump_until(ioc, [&] { return sched.start_calls == 1; }));
+    EXPECT_FALSE(sched.started());
+    EXPECT_EQ(trig.ignored(), 0u);
+    sched.fail_start = false;
+    ASSERT_EQ(std::raise(SIGUSR1), 0);
+    ASSERT_TRUE(pump_until(ioc, [&] { return sched.start_calls == 2; }));
+    EXPECT_TRUE(sched.started());
+}
+
+TEST(DashDrainTrigger, NotAttachedStaysIgnored)
+{
+    RestoreSigusr1 restore;
+    boost::asio::io_context ioc;
+    DrainSignalTrigger<FakeSched> trig(ioc, true);   // no stratum acceptor: no attach
+    ASSERT_EQ(std::raise(SIGUSR1), 0);               // must not terminate the test
+    pump(ioc);
+    EXPECT_FALSE(trig.live());
+    EXPECT_EQ(sigusr1_handler(), SIG_IGN);
+}
+
+TEST(DashDrainTrigger, UnarmedLeavesSigusr1Alone)
+{
+    RestoreSigusr1 restore;
+    std::signal(SIGUSR1, SIG_DFL);
+    boost::asio::io_context ioc;
+    FakeSched sched;
+    {
+        DrainSignalTrigger<FakeSched> trig(ioc, false);
+        EXPECT_EQ(sigusr1_handler(), SIG_DFL);
+        trig.attach(&sched);
+        pump(ioc);
+        EXPECT_FALSE(trig.live());
+        EXPECT_EQ(sigusr1_handler(), SIG_DFL);
+    }
+    EXPECT_EQ(sigusr1_handler(), SIG_DFL);
+    EXPECT_EQ(sched.start_calls, 0);
+}
+#endif // SIGUSR1
+
 // ── 9. Arming: flags, settings file, main wiring (F1/F3/F7) ─────────────────
 namespace {
 DrainArg run_arg(DrainSettings& d, std::vector<const char*> argv, int& i, std::string& err)
@@ -566,17 +771,35 @@ TEST(DashDrainArming, MainDashWiringIsDefaultOff)
     EXPECT_NE(code.find("file_str(\"stratum.drain_on_sigusr1\")"), std::string::npos);
     EXPECT_NE(code.find("file_str(\"stratum.drain_steps\")"), std::string::npos);
     EXPECT_NE(code.find("file_str(\"stratum.drain_step_share_periods\")"), std::string::npos);
-    // The SIGUSR1 set exists once, only under g_drain.armed, and right after
-    // the SIGINT/SIGTERM set (before the stratum start).
-    EXPECT_EQ(count("signal_set>(ioc, SIGUSR1)"), 1u);
-    const size_t armed_if = code.find("if (g_drain.armed) {\n        drain_signal = std::make_unique<io::signal_set>(ioc, SIGUSR1);");
-    EXPECT_NE(armed_if, std::string::npos) << "SIGUSR1 must be installed only when armed";
-    const size_t term_set = code.find("io::signal_set signals(ioc, SIGINT, SIGTERM);");
+    // SIGUSR1 is handled only by the KAT-pinned DrainSignalTrigger: no
+    // signal_set or signal() call of main_dash's own touches it.
+    EXPECT_EQ(count("(ioc, SIGUSR1)"), 0u);
+    EXPECT_EQ(count("signal(SIGUSR1"), 0u);
+    // One trigger, armed only by g_drain.armed, constructed right after the
+    // SIGINT/SIGTERM set; attached once, after the scheduler exists and
+    // before the run loop.
+    EXPECT_EQ(count("drain_trigger(ioc, g_drain.armed);"), 1u);
+    EXPECT_EQ(count("drain_trigger.attach(drain_sched.get());"), 1u);
+    const size_t term_set   = code.find("io::signal_set signals(ioc, SIGINT, SIGTERM);");
+    const size_t trig_make  = code.find("drain_trigger(ioc, g_drain.armed);");
     const size_t sched_make = code.find("drain_sched = std::make_unique<");
+    const size_t trig_att   = code.find("drain_trigger.attach(drain_sched.get());");
+    const size_t run_loop   = code.find("            ioc.run();");
     ASSERT_NE(term_set, std::string::npos);
+    ASSERT_NE(trig_make, std::string::npos);
     ASSERT_NE(sched_make, std::string::npos);
-    EXPECT_LT(term_set, armed_if);
-    EXPECT_LT(armed_if, sched_make) << "SIGUSR1 must be caught before the scheduler exists";
+    ASSERT_NE(trig_att, std::string::npos);
+    ASSERT_NE(run_loop, std::string::npos);
+    EXPECT_LT(term_set, trig_make);
+    EXPECT_LT(trig_make, sched_make) << "SIGUSR1 must be ignored before the scheduler exists";
+    EXPECT_LT(sched_make, trig_att);
+    EXPECT_LT(trig_att, run_loop);
+    // The settings-file drain keys are checked before the
+    // --dump-resolved-config exit (re-review N3).
+    const size_t file_apply = code.find("dash::drain::apply_drain_file(");
+    const size_t dump_exit  = code.find("if (want_dump_config) { cs::dump_resolved(rc); return 0; }");
+    ASSERT_NE(dump_exit, std::string::npos);
+    EXPECT_LT(file_apply, dump_exit) << "--dump-resolved-config must not skip the drain checks";
     // The status route exists only when armed.
     EXPECT_EQ(count("g_drain.armed ? std::make_shared<DrainRoute>() : nullptr"), 1u);
 }

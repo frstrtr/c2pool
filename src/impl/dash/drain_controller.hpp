@@ -33,7 +33,14 @@
 //
 // There is no abort. Once begin() runs, new miner connections (and HTTP on the
 // stratum port) stay refused until the node restarts. A step that throws is
-// logged and counted as done, so the drain still ends after N steps.
+// logged and counted as done, so the drain still ends after N steps. begin()
+// is all-or-nothing: if a server call throws there, accept is switched back
+// on, nothing is scheduled, and a later SIGUSR1 tries again.
+//
+// TRIGGER: DrainSignalTrigger (below). Armed, SIGUSR1 is ignored (SIG_IGN)
+// from startup and becomes the trigger on the first run-loop turn after the
+// scheduler is attached. A SIGUSR1 sent before that is dropped, not queued,
+// so it can never start a drain at run-loop start with no miners connected.
 //
 // Policy lives HERE. The core hooks (src/core/stratum_server.hpp,
 // set_accepting / drop_sessions / get_refused_draining, merged in #1870) have
@@ -59,15 +66,19 @@
 #include <core/log.hpp>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <atomic>
 #include <cctype>
+#include <csignal>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -240,6 +251,7 @@ struct DrainStatus {
     uint64_t   refused_while_draining{0};  // new connections refused since begin()
     uint64_t   off_thread_rejects{0};
     uint64_t   step_errors{0};           // steps whose server calls threw
+    uint64_t   begin_errors{0};          // begin() calls whose server calls threw
 };
 
 /// Server must provide the core::StratumServer drain surface:
@@ -260,7 +272,9 @@ public:
     }
 
     /// Start the drain: refuse new connections and snapshot the live count.
-    /// Returns false if a drain already started or the call is off-thread.
+    /// Returns false if a drain already started, the call is off-thread, or a
+    /// server call threw. On a throw accept is switched back on and the state
+    /// stays Idle, so nothing is left half-started and begin() can run again.
     bool begin()
     {
         if (!guard("begin")) return false;
@@ -269,10 +283,19 @@ public:
                         << to_string(state_.load());
             return false;
         }
-        server_.set_accepting(false);
-        refused_base_ = server_.get_refused_draining();
+        uint64_t initial = 0;
+        uint64_t refused_base = 0;
+        try {
+            server_.set_accepting(false);
+            refused_base = server_.get_refused_draining();
+            initial = server_.get_live_session_count();
+        } catch (const std::exception& e) {
+            return begin_failed(e.what());
+        } catch (...) {
+            return begin_failed("unknown exception");
+        }
+        refused_base_ = refused_base;
         refused_last_ = refused_base_;
-        const uint64_t initial = server_.get_live_session_count();
         initial_.store(initial);
         target_.store(initial);
         step_.store(0);
@@ -356,10 +379,24 @@ public:
         s.refused_while_draining = refused_total_.load();
         s.off_thread_rejects     = off_thread_rejects_.load();
         s.step_errors            = step_errors_.load();
+        s.begin_errors           = begin_errors_.load();
         return s;
     }
 
 private:
+    bool begin_failed(const char* why)
+    {
+        begin_errors_.fetch_add(1);
+        LOG_ERROR << "[DRAIN] begin failed: " << why
+                  << "; drain not started, accept restored";
+        try {
+            server_.set_accepting(true);
+        } catch (...) {
+            LOG_ERROR << "[DRAIN] begin: restoring accept failed too";
+        }
+        return false;
+    }
+
     bool guard(const char* what)
     {
         if (on_io_thread_ && on_io_thread_()) return true;
@@ -382,6 +419,7 @@ private:
     std::atomic<uint64_t>   refused_total_{0};
     std::atomic<uint64_t>   off_thread_rejects_{0};
     std::atomic<uint64_t>   step_errors_{0};
+    std::atomic<uint64_t>   begin_errors_{0};
     // io-thread only (written in begin()/step(), both guarded).
     uint64_t refused_base_{0};
     uint64_t refused_last_{0};
@@ -432,5 +470,99 @@ private:
     RampDownController<Server>& ctl_;
     std::chrono::milliseconds   period_;
 };
+
+#if defined(SIGUSR1)
+/// The SIGUSR1 trigger for an armed drain. Unarmed, it does nothing and
+/// SIGUSR1 keeps its default action.
+///
+/// Armed:
+///   constructor  SIGUSR1 -> SIG_IGN. A signal sent while the node starts is
+///                dropped by the kernel: it neither terminates the node nor
+///                waits in a queue for the run loop.
+///   attach()     posts the signal_set creation to ioc, so the trigger goes
+///                live on the first run-loop turn. A SIGUSR1 sent before that
+///                is still dropped. Without attach() (no stratum acceptor)
+///                SIGUSR1 stays ignored.
+///   live         the first SIGUSR1 starts the drain; later ones are logged
+///                and ignored. If start() refuses (begin() failed), a later
+///                SIGUSR1 tries again.
+///   destructor   leaves SIGUSR1 ignored (boost restores SIG_DFL when its set
+///                goes away), so a late SIGUSR1 during shutdown is harmless.
+/// The handler runs on ioc, the thread the controller requires.
+/// Sched provides bool started() const and bool start().
+template <class Sched>
+class DrainSignalTrigger {
+public:
+    DrainSignalTrigger(boost::asio::io_context& ioc, bool armed)
+        : ioc_(ioc), armed_(armed)
+    {
+        if (armed_) std::signal(SIGUSR1, SIG_IGN);
+    }
+
+    ~DrainSignalTrigger()
+    {
+        if (!armed_) return;
+        set_.reset();
+        std::signal(SIGUSR1, SIG_IGN);
+    }
+
+    DrainSignalTrigger(const DrainSignalTrigger&) = delete;
+    DrainSignalTrigger& operator=(const DrainSignalTrigger&) = delete;
+
+    /// Hand over the scheduler. The trigger goes live on the next run-loop
+    /// turn. Only the first call counts; a no-op when unarmed.
+    void attach(Sched* sched)
+    {
+        if (!armed_ || !sched || sched_) return;
+        sched_ = sched;
+        boost::asio::post(ioc_, [this]() { go_live(); });
+    }
+
+    bool     live() const    { return set_ != nullptr; }
+    uint64_t ignored() const { return ignored_; }   // signals after the start
+
+private:
+    void go_live()
+    {
+        set_ = std::make_unique<boost::asio::signal_set>(ioc_, SIGUSR1);
+        LOG_INFO << "[DRAIN] SIGUSR1 trigger live: kill -USR1 <pid> starts the drain";
+        wait();
+    }
+
+    void wait()
+    {
+        set_->async_wait([this](const boost::system::error_code& ec, int) {
+            if (ec) return;   // cancelled at shutdown
+            on_signal();
+            wait();
+        });
+    }
+
+    void on_signal()
+    {
+        if (sched_->started()) {
+            ++ignored_;
+            LOG_INFO << "[DRAIN] SIGUSR1 ignored: the drain already started";
+            return;
+        }
+        LOG_INFO << "[DRAIN] SIGUSR1: starting the staged stratum drain";
+        bool ok = false;
+        try {
+            ok = sched_->start();
+        } catch (...) {
+            ok = false;
+        }
+        if (!ok)
+            LOG_WARNING << "[DRAIN] SIGUSR1: the drain did not start; a later"
+                        << " SIGUSR1 tries again";
+    }
+
+    boost::asio::io_context&                 ioc_;
+    const bool                               armed_;
+    Sched*                                   sched_{nullptr};
+    std::unique_ptr<boost::asio::signal_set> set_;
+    uint64_t                                 ignored_{0};
+};
+#endif // SIGUSR1
 
 } // namespace dash::drain
