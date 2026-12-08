@@ -186,7 +186,7 @@ TEST(DgbV35Hold, V36SharesAreRefusedWhileHeld)
     const std::string src = ss.str();
     const auto set = src.find("dgb::v36_shares_accepted_flag().store(v36_ratchet);");
     ASSERT_NE(set, std::string::npos);
-    const auto sig = src.find("bool v36_ratchet = false)");   // run_node's last parameter
+    const auto sig = src.find("bool offline = false)");   // run_node's last parameter
     ASSERT_NE(sig, std::string::npos);
     EXPECT_GT(set, sig);
     EXPECT_LT(set, src.find("io::io_context ioc;", sig)) << "the flag must be set at the start of run_node";
