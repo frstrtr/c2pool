@@ -3,7 +3,8 @@
 // Local-only gate for the sensitive web routes.
 //
 // /web/log and /logs/export show peer and miner IP addresses; /control/*
-// changes pool state; /api/config, /api/admin/* and /api/tx-inject/* are
+// stays behind the same gate (no route serves it since #1981 removed
+// /control/mining/*); /api/config, /api/admin/* and /api/tx-inject/* are
 // documented local-only. Before this gate they trusted a loopback peer
 // address alone, and /web/log, /logs/export and /control/* were fully open
 // when no auth token was set (no main sets one). A reverse proxy on the same
@@ -26,6 +27,9 @@
 // is_direct_local_request() directly.
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <filesystem>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -107,16 +111,38 @@ std::string post_body(uint16_t port, const std::string& body, const Headers& hea
     return res.body();
 }
 
-std::unique_ptr<core::WebServer> make_server(net::io_context& ioc)
+std::unique_ptr<core::WebServer> make_server(net::io_context& ioc,
+                                             const std::string& dashboard_dir = {})
 {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
     ws->set_stratum_port(0);
+    if (!dashboard_dir.empty())
+        ws->set_dashboard_dir(dashboard_dir);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns(
         []() { return ce::resolved_config_json(); },
         []() { return ce::catalog_schema_json(); });
     ws->start();
     return ws;
+}
+
+// Pool admin callbacks (/api/admin/pool/*) that count each call that changes
+// node state.
+void wire_admin(core::MiningInterface* mi, std::atomic<int>& changes)
+{
+    mi->set_admin_list_bans_fn([]() { return nlohmann::json::array(); });
+    mi->set_admin_ban_ip_fn([&changes](const std::string&, int) {
+        ++changes;
+        return nlohmann::json{{"ok", true}};
+    });
+    mi->set_admin_unban_ip_fn([&changes](const std::string&) {
+        ++changes;
+        return nlohmann::json{{"ok", true}};
+    });
+    mi->set_admin_drop_peer_fn([&changes](const std::string&) {
+        ++changes;
+        return nlohmann::json{{"ok", true}};
+    });
 }
 
 void publish_config()
@@ -175,17 +201,22 @@ TEST(WebLocalOnly, LogsAndControlServeDirectLocalWithoutToken)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
+    std::atomic<int> changes{0};
+    wire_admin(ws->get_mining_interface(), changes);
     const uint16_t port = ws->bound_port();
 
     EXPECT_EQ(get_status(port, "/web/log"), 200);
     EXPECT_EQ(get_status(port, "/logs/export?scope=all&format=csv"), 200);
-    EXPECT_EQ(get_status(port, "/control/mining/unban?target=x"), 200);
+    EXPECT_EQ(get_status(port, "/api/admin/pool/bans/remove?ip=203.0.113.7"), 200);
+    EXPECT_EQ(changes.load(), 1);
 }
 
 TEST(WebLocalOnly, LogsAndControlRefuseProxiedRequestWithoutToken)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
+    std::atomic<int> changes{0};
+    wire_admin(ws->get_mining_interface(), changes);
     const uint16_t port = ws->bound_port();
     const Headers xff{{"X-Forwarded-For", "203.0.113.7"}};
 
@@ -193,13 +224,44 @@ TEST(WebLocalOnly, LogsAndControlRefuseProxiedRequestWithoutToken)
     EXPECT_EQ(get_status(port, "/logs/export?scope=all&format=csv", xff), 403);
     EXPECT_EQ(get_status(port, "/web/log", {{"Forwarded", "for=203.0.113.7"}}), 403);
     EXPECT_EQ(get_status(port, "/web/log", {{"X-Real-IP", "203.0.113.7"}}), 403);
-    EXPECT_EQ(get_status(port, "/control/mining/stop", xff), 403);
-    EXPECT_EQ(get_status(port, "/control/mining/ban?target=x", xff), 403);
+    EXPECT_EQ(get_status(port, "/api/admin/pool/bans/add?ip=203.0.113.8", xff), 403);
+    EXPECT_EQ(get_status(port, "/api/admin/pool/peers/drop?ip=203.0.113.8", xff), 403);
+    EXPECT_EQ(changes.load(), 0) << "a refused request never reaches the node";
     // The 403 comes from the new gate, not from another handler.
     EXPECT_NE(get_body(port, "/web/log", xff).find("Logs and control are local-only"),
               std::string::npos);
     // A public route is not gated by the header.
     EXPECT_NE(get_status(port, "/local_rate", xff), 403);
+}
+
+// #1981: /control/mining/* (start, stop, restart, ban, unban) is removed. A
+// direct local GET passes the /control/ gate and gets the not-found answer of
+// any unknown path; nothing reaches the node.
+TEST(WebLocalOnly, ControlMiningIsNotFound)
+{
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-control-mining-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    {
+        net::io_context ioc;
+        auto ws = make_server(ioc, dir.string());
+        std::atomic<int> changes{0};
+        wire_admin(ws->get_mining_interface(), changes);
+        const uint16_t port = ws->bound_port();
+
+        for (const char* target : {"/control/mining/stop", "/control/mining/start",
+                                   "/control/mining/restart", "/control/mining/ban?target=203.0.113.7",
+                                   "/control/mining/unban?target=203.0.113.7"}) {
+            const auto res = fetch(port, target, {});
+            EXPECT_EQ(res.result_int(), 404) << target;
+            EXPECT_EQ(res.body(), "404 Not Found") << target;
+        }
+        // /ban_stats listed the /control/mining/ban set; it is removed with it.
+        EXPECT_EQ(get_status(port, "/ban_stats"), 404);
+        EXPECT_EQ(changes.load(), 0);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 TEST(WebLocalOnly, ConfigApiRefusesProxiedRequest)
