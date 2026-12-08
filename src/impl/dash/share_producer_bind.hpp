@@ -121,7 +121,9 @@ struct FrozenMintJob
     // (probabilistic node-owner substitution) and --redistribute: the job's
     // coinbase was built with THIS identity, so the mint must rebuild with
     // the same one or the X11 identity gate would decline every
-    // fee-substituted solve. Empty -> identity from the submit's username.
+    // fee-substituted solve. Empty -> the rebuild takes
+    // MintShareInputs.payout_script: the payout the stratum session froze
+    // with the job at notify (never the submit's username).
     std::vector<unsigned char> payout_script_override;
     // v36 only: the message_data the job committed (its ref_hash — the registry
     // key — covers it), frozen so the mint-time rebuild uses the exact bytes

@@ -6,7 +6,10 @@
 #include "node_interface.hpp"
 #include "compact_blocks.hpp"
 #include "mempool.hpp"
+#include "requested_txs.hpp"
 
+#include <chrono>
+#include <atomic>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -63,7 +66,28 @@ private:
     std::unique_ptr<core::Timer> m_timeout_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    std::chrono::seconds m_dial_in_flight_max{DIAL_IN_FLIGHT_MAX};   // tests shorten it
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
     bool m_handshake_complete = false;
+    bool m_version_received = false;                 // this connection's peer sent version
+    RequestedTxs m_requested_txs;                    // getdata'd tx hashes (the tx handler)
+    bool m_takes_unrequested_txs = false;            // set_takes_unrequested_txs
+    std::atomic<uint64_t> m_unsolicited_tx_dropped{0};
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
     bool m_peer_supports_cmpct{false};
@@ -147,28 +171,58 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0
+            && std::chrono::steady_clock::now() - m_dial_started < m_dial_in_flight_max;
+    }
+
+    /// Tests: the reconnect tick (default 30 s). Before connect().
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    /// Tests: DIAL_IN_FLIGHT_MAX (default 180 s).
+    void set_dial_in_flight_max(std::chrono::seconds s) { m_dial_in_flight_max = s; }
+    bool stopped() const { return m_stopped; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_version_received = false;
         // The highest-version fold is per connection.
         m_peer_cmpct_version_max = 0;
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
@@ -204,11 +258,20 @@ public:
         m_peer->write(msg_version);
     }
 
+    // A dial that did not connect (refused, unreachable, resolve failed): it
+    // is no longer in flight, so the next tick dials again. This driver has
+    // no dial-failure hook for its owner (bip110's reports one before this).
+    void connect_failed(const NetService& /*addr*/) override
+    {
+        dial_ended();
+    }
+
     void disconnect() override
     {
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_version_received = false;
         m_peer.reset();
     }
 
@@ -227,6 +290,12 @@ public:
 
     /// Whether the handshake with the peer is complete.
     bool is_handshake_complete() const { return m_handshake_complete; }
+    /// `tx` messages dropped: nobody asked for them (no getdata).
+    uint64_t unsolicited_tx_dropped() const { return m_unsolicited_tx_dropped.load(); }
+    /// Take this peer's `tx` messages without a matching request: the
+    /// node's own local daemon, whose BIP35 `mempool` answer can outrun the
+    /// request set's bound and expiry. Set before connect().
+    void set_takes_unrequested_txs(bool on) { m_takes_unrequested_txs = on; }
 
     /// Send BIP 35 mempool request — ask peer to announce all mempool txs via inv.
     void send_mempool() {
@@ -259,6 +328,7 @@ public:
         stop_ping_timer();
         stop_timeout_timer();
         m_handshake_complete = false;
+        m_version_received = false;
     }
 
     void error(const boost::system::error_code& ec, const NetService& service, const std::source_location where = std::source_location::current()) override
@@ -515,6 +585,19 @@ private:
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
     }
 
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = std::chrono::steady_clock::now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
+    }
+
     void stop_timeout_timer()
     {
         if (m_timeout_timer)
@@ -554,6 +637,7 @@ private:
 
     ADD_P2P_HANDLER(version)
     {
+        m_version_received = true;
         m_peer_services = msg->m_services;
         m_peer_version = msg->m_version;
         m_peer_subver = msg->m_subversion;
@@ -571,6 +655,11 @@ private:
 
     ADD_P2P_HANDLER(verack)
     {
+        // The handshake completes with the peer's version, then its verack.
+        if (!m_version_received) {
+            LOG_WARNING << "[" << m_chain_label << "] verack before version: ignored";
+            return;
+        }
         m_peer->init_requests(
             [&](uint256 hash)
             {
@@ -664,6 +753,7 @@ private:
             // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
             if (inv.m_type == inventory_type::wtx) {
                 vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                m_requested_txs.add(inv.m_hash);
                 continue;
             }
 
@@ -675,6 +765,7 @@ private:
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
                 vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                m_requested_txs.add(inv.m_hash);
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
@@ -699,7 +790,7 @@ private:
             }
         }
 
-        if (!vinv.empty())
+        if (!vinv.empty() && m_peer)
         {
             auto msg_getdata = message_getdata::make_raw(vinv);
             m_peer->write(msg_getdata);
@@ -708,6 +799,16 @@ private:
 
     ADD_P2P_HANDLER(tx)
     {
+        // Only a tx this driver asked for (getdata, by txid or wtxid); one
+        // nobody asked for is dropped and counted, unless this peer is the
+        // local daemon (set_takes_unrequested_txs).
+        MutableTransaction mtx(msg->m_tx);
+        const bool asked = m_requested_txs.take(compute_txid(mtx))
+                        || m_requested_txs.take(compute_wtxid(mtx));
+        if (!asked && !m_takes_unrequested_txs) {
+            ++m_unsolicited_tx_dropped;
+            return;
+        }
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
@@ -961,6 +1062,14 @@ private:
         // Standard 80-byte header chains only.
         if (standard_header_chain())
             m_coin->new_headers.happened(std::vector<BlockHeaderType>{cb.header});
+        // An AuxPoW chain's header carries its proof, which a compact block's
+        // 80-byte header does not: the block is fetched whole, so its header
+        // goes through the chain's block parser (which reads and checks the
+        // proof). Nothing is reconstructed or delivered from the compact one.
+        else {
+            request_block_body(blockhash);
+            return;
+        }
 
         // Coin-side decision: duplicate, unknown parent, or a compact block
         // that cannot carry the MWEB state (fetch the full block instead).
@@ -1071,6 +1180,14 @@ private:
         // never reaches the UTXO cache) and carry the v3 MWEB field.
         const CompactBlock cb = std::move(*m_pending_cmpct);
         const uint256 blockhash = m_pending_cmpct_hash;
+        if (!standard_header_chain()) {
+            // Never pending on an AuxPoW chain (cmpctblock fetches the block
+            // whole); a stale one is dropped the same way.
+            m_pending_cmpct.reset();
+            m_pending_partial = CompactBlockReconstructionResult{};
+            request_block_body(blockhash);
+            return;
+        }
         auto result = FillBlockFromBlocktxn(cb, m_pending_partial, resp.txs);
         m_pending_cmpct.reset();
         m_pending_partial = CompactBlockReconstructionResult{};

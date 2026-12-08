@@ -13,6 +13,8 @@
 #include <core/target_utils.hpp>
 
 #include <map>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include <chrono>
 
@@ -60,7 +62,7 @@ struct BaseShare : chain::BaseShare<uint256, Version>
     // [x]address[>=34] or [x]pubkey_hash[<34]
     uint64_t m_subsidy;                 // subsidy
     uint16_t m_donation;                // donation
-    dgb::StaleInfo m_stale_info;        // stale_info
+    dgb::StaleInfo m_stale_info{dgb::StaleInfo::none}; // stale_info
     uint64_t m_desired_version;         // desired_version
     //
     // [x] segwit_data [if segwit_activated]
@@ -193,7 +195,11 @@ struct Formatter
 
         if constexpr (is_segwit_activated(version))
         {
-            READWRITE(Optional(obj->m_segwit_data, SegwitDataDefault));
+            // V35: python's none-value (root 2**256-1); V36: the zero sentinel.
+            if constexpr (core::version_gate::is_v36_active(version))
+                READWRITE(Optional(obj->m_segwit_data, SegwitDataDefault));
+            else
+                READWRITE(Optional(obj->m_segwit_data, SegwitDataDefaultV35));
         }
 
         // V36: merged_addresses (after segwit_data, before far_share_hash)
@@ -255,8 +261,17 @@ struct Formatter
 
 using ShareType = chain::ShareVariants<Formatter, Share, NewShare, SegwitMiningShare, PaddingBugfixShare, MergedMiningShare>;
 
+// A share type below 35 is an obsolete share (p2pool-dgb-scrypt@22761e7
+// data.py:57-59 load_share): refused before it is parsed.
+inline void refuse_obsolete_share_type(int64_t type)
+{
+    if (type < PaddingBugfixShare::version)
+        throw std::invalid_argument("obsolete share version " + std::to_string(type));
+}
+
 inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
+    refuse_obsolete_share_type(static_cast<int64_t>(rshare.type));
     auto stream = rshare.contents.as_stream();
     auto share = ShareType::load(rshare.type, stream);
     share.ACTION({ obj->peer_addr = peer_addr; });
@@ -266,6 +281,7 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 template <typename StreamType>
 inline ShareType load_share(int64_t version, StreamType& is, NetService peer_addr)
 {
+    refuse_obsolete_share_type(version);
     auto share = ShareType::load(version, is);
     share.ACTION({ obj->peer_addr = peer_addr; });
     return share;

@@ -21,6 +21,15 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: dgb-g3a-smoke-${{ github.ref }}-${{ github.workflow == 'DGB G3a smoke — populated block production' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   GIT_HTTP_LOW_SPEED_LIMIT: '1000'
   GIT_HTTP_LOW_SPEED_TIME: '20'
@@ -45,6 +54,11 @@ jobs:
           else
             echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
           fi
+
+      # ccache for the gate script's cmake configure (self-hosted only; a
+      # runner without ccache builds as before).
+      - name: ccache launcher (when installed)
+        uses: ./.github/actions/ccache-launcher
 
       - name: Check DGB populated-block source presence
         id: presence
@@ -100,6 +114,12 @@ jobs:
         env:
           BUILD_DIR: ${{ github.workspace }}/build_dgb_g3a
         run: bash tests/gates/dgb_g3a_regtest_block_production.sh
+
+      - name: ccache hits and misses for this job
+        if: always()
+        uses: ./.github/actions/ccache-launcher
+        with:
+          report: 'true'
 
       - name: Prune runner workspace
         if: always()

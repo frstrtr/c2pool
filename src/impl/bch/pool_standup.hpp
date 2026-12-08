@@ -27,6 +27,7 @@
 
 #include "node.hpp"
 #include "coin/embedded_daemon.hpp"
+#include "coin/found_block_sink.hpp"
 
 #include <string>
 #include <vector>
@@ -36,15 +37,19 @@ namespace bch
 
 // Bind the pool node won-block sink to the embedded daemon dual-path broadcaster.
 // Capture by reference: both objects are owned by the binary entrypoint and
-// outlive the pool run-loop, so the lambda never dangles. Call once at startup.
+// outlive the pool run-loop. The node is destroyed before the daemon, and
+// NodeImpl::stop_for_teardown() clears this sink (after joining the think
+// pool that calls it) before either goes. Call once at startup.
 inline void wire_won_block_sink(NodeImpl& node, coin::EmbeddedDaemon<Config>& daemon)
 {
-    node.set_block_broadcaster(
+    // Only a block the network can accept after its parent (found_block_sink.hpp).
+    node.set_block_broadcaster(coin::make_found_block_sink(
+        daemon.chain(),
         [&daemon](const std::vector<unsigned char>& block_bytes,
                   const std::string& block_hex)
         {
             daemon.broadcast_won_block(block_bytes, block_hex);
-        });
+        }));
 }
 
 } // namespace bch

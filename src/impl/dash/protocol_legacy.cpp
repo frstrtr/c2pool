@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "node.hpp"
 #include "share.hpp"
+#include <impl/dash/coin/dash_txid.hpp>
 
 #include <core/uint256.hpp>
 #include <core/random.hpp>
@@ -328,7 +329,17 @@ void Legacy::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            peer->m_remembered_ledger.remember(peer->m_remembered_txs, tx_hash, it->second,
+                                               remembered_tx_size(it->second));
+            if (peer->m_remembered_ledger.reached_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " remembered-tx set reached the " << dash::MAX_REMEMBERED_TXS_BYTES
+                            << "-byte cap (" << peer->m_remembered_ledger.total
+                            << " bytes); disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -339,8 +350,8 @@ void Legacy::HANDLER(remember_tx)
     // Phase 2: txs — peer sends full transactions (compute hash, store)
     for (auto& tx : msg->m_txs)
     {
-        auto packed = pack(coin::TX_WITH_WITNESS(tx));
-        auto tx_hash = Hash(packed.get_span());
+        // The block txid (stable for a Dash Core v24 version-2 asset unlock).
+        auto tx_hash = coin::dash_txid(tx);
 
         if (peer->m_remembered_txs.contains(tx_hash))
         {
@@ -349,10 +360,19 @@ void Legacy::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        const std::size_t charge = remembered_tx_size(full_tx);
+        peer->m_remembered_ledger.remember(peer->m_remembered_txs, tx_hash, full_tx, charge);
+        if (peer->m_remembered_ledger.reached_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " remembered-tx set reached the " << dash::MAX_REMEMBERED_TXS_BYTES
+                        << "-byte cap (" << peer->m_remembered_ledger.total
+                        << " bytes); disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
-        if (!m_known_txs.contains(tx_hash))
-            m_known_txs.emplace(tx_hash, std::move(full_tx));
+        learn_peer_tx(tx_hash, full_tx, charge);
     }
 }
 
@@ -360,7 +380,7 @@ void Legacy::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->m_remembered_ledger.forget(peer->m_remembered_txs, tx_hash);
     }
 }
 

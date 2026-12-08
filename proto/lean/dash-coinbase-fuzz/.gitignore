@@ -1,0 +1,5 @@
+# CMake and conan output, never committed (proto-harness fails on untracked
+# files under proto/).
+build/
+build-*/
+CMakeUserPresets.json

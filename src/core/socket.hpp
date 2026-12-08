@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <optional>
 #include <source_location>
 
 #include <boost/asio.hpp>
@@ -23,6 +24,16 @@
 
 namespace core
 {
+
+// The error text a failed write reports to its node. A timed-out write has one
+// fixed text on every platform (ec.message() reads "Connection timed out" on
+// Linux, "Operation timed out" on macOS, localized on Windows), the text
+// pool/peer_link_rule.hpp matches as a link that ended unanswered.
+inline std::string write_error_text(const boost::system::error_code& ec)
+{
+    return "Socket::write error: "
+           + (ec == boost::asio::error::timed_out ? std::string("Connection timed out") : ec.message());
+}
 
 // INetwork is defined in core/inetwork.hpp (included above) so the make_socket
 // template below sees its complete type for the dynamic_cast + weak_from_this().
@@ -74,6 +85,12 @@ class Socket : public std::enable_shared_from_this<Socket>
 
     NetService m_addr;
     NetService m_addr_local;
+
+    // Outbound sockets only: the NetService the node asked core::Client to
+    // dial, exactly as given (a HOST:PORT name stays a name). m_addr is the
+    // endpoint the dial landed on, which for a name may be any of its
+    // addresses. Set by the Factory before connected(); unset for inbound.
+    std::optional<NetService> m_dial_target;
 
     // ── Outbound write queue (issue #863) ──────────────────────────────────
     //
@@ -169,6 +186,9 @@ public:
     {
         return m_addr;
     }
+
+    const std::optional<NetService>& dial_target() const { return m_dial_target; }
+    void set_dial_target(const NetService& target) { m_dial_target = target; }
 
     bool status() const
     {

@@ -70,8 +70,9 @@
 //
 // EXPLICITLY NOT HERE (later slices): getheaders sync driving (E2 — dash
 // BlockType serialization is header-only, so multi-entry `headers` batches
-// need a raw-payload parser first), getdata pulls, compact-block
-// reconstruction, mnlistdiff-driven SML maintenance, fee pricing.
+// need a raw-payload parser first), getdata pulls, mnlistdiff-driven SML
+// maintenance, fee pricing. (BIP 152 compact-block receive landed with #968a:
+// on_cmpctblock / apply_cmpct_verdict below.)
 //
 // Wire magic (pchMessageStart): mainnet bf0c6bbd / testnet cee2caff — supplied
 // by run_node via config.coin()->m_p2p.prefix, never hard-coded here. The
@@ -80,6 +81,7 @@
 //
 // Header-only to match the sibling dash coin leaves.
 
+#include <impl/dash/coin/dash_txid.hpp>
 #include "p2p_messages.hpp"
 #include "p2p_connection.hpp"
 #include "node_interface.hpp"
@@ -95,15 +97,23 @@
 #include <impl/dash/coin/fresh_datum_race.hpp>   // PR-2: fresh-datum race (K-way fan-out selector + single-flight dedup; flag/K default-OFF)
 #include <impl/dash/coin/getmnlistd_tracker.hpp> // #154: getmnlistd slot tracker (fixed 10s per-slot re-ask, 3 boolean tiers, capability filter; flag default-OFF)
 #include <impl/dash/coin/coin_peer_manager.hpp> // PR-2: peer_network_group() for distinct-netgroup racing
+#include <impl/dash/coin/compact_block_receive.hpp>      // #968a: BIP152 cmpctblock/blocktxn receive state machine
+#include <impl/dash/coin/compact_negotiation.hpp>        // #968a slice 2: BIP152 sendcmpct negotiation
 #include <impl/dash/coin/proactive_rotation_policy.hpp>  // PR-3: LOW-RATE proactive rotation decision helpers (pure, shared with the KAT)
+#include <impl/dash/coin/locked_tx_request.hpp>  // asks peers for the tx of a verified lock we hold without it
+#include <impl/dash/coin/tip_body_fanout.hpp>            // new tip body asked from up to K peers at once (pure policy + ledger)
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <map>
 #include <memory>
+#include <new>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -484,6 +494,22 @@ public:
         m_order.clear();
         m_seen.clear();
     }
+
+    /// Forget every entry of one inv type (E-SUPERBLOCK C4): an explicit
+    /// per-object vote re-sync asks the peer to re-announce votes we may have
+    /// pulled and dropped inside the TTL; without this the re-announcement
+    /// would be suppressed and the re-sync would fetch nothing.
+    std::size_t forget_type(uint32_t type)
+    {
+        std::size_t n = 0;
+        std::deque<Entry> kept;
+        for (auto& e : m_order) {
+            if (e.key.first == type) { m_seen.erase(e.key); ++n; }
+            else kept.push_back(e);
+        }
+        m_order.swap(kept);
+        return n;
+    }
 };
 
 // ── Per-peer session state ───────────────────────────────────────────────
@@ -536,6 +562,47 @@ struct PeerSession
     // stop us issuing N getdata", and on "did the won block reach every peer".
     uint64_t msgs_sent{0};
 
+    // dashcore Peer::m_misbehavior_score / CNode::fDisconnect. Misbehaving()
+    // adds to the score; at DISCOURAGEMENT_THRESHOLD the peer is flagged, its
+    // further messages are dropped unprocessed, and the next pool tick
+    // disconnects it (never from inside its own read handler).
+    int misbehavior{0};
+    std::string disconnect_reason;   // non-empty = flagged for disconnect
+
+    // Lock drain (CoinClient LOCK DRAIN, service_lock_drain): a `mempool`
+    // request sent to this peer to learn the InstantSend locks of its pool.
+    // While the drain is open (CoinClient::lock_drain_open) this peer's tx
+    // and dstx invs are not pulled and its isdlock invs are (up to the
+    // drain's count bound). The counters describe the open (or last) drain;
+    // `pending` outlives the drain, so a lock asked for under it is still
+    // known as a drained one when it arrives.
+    struct LockDrain {
+        bool     active{false};     // open (service_lock_drain closes it)
+        int64_t  started{0};        // when `mempool` was sent
+        uint64_t ping_nonce{0};     // the ping sent right after it
+        bool     pong_seen{false};  // its pong came: the peer has read `mempool`
+        int64_t  reply_at{0};       // the first inv after that pong carrying a tx, dstx or clsig inv
+        int64_t  last_burst_at{0};  // the last inv carrying tx or dstx invs since then
+        std::set<uint256> pending;  // isdlock invs asked for, not delivered yet
+        uint64_t isdlock_invs{0};   // isdlock invs seen
+        uint64_t isdlock_pulled{0}; // isdlock invs asked for (getdata)
+        uint64_t isdlock_known{0};  // isdlock invs asked for already (this or another drain, or relay)
+        uint64_t isdlock_over{0};   // isdlock invs past the count bound
+        uint64_t isdlock_delivered{0};   // asked-for isdlocks that arrived
+        uint64_t tx_invs{0};        // tx invs not pulled
+        uint64_t dstx_invs{0};      // dstx invs not pulled
+        uint64_t other_invs{0};     // other invs (normal handling)
+        uint64_t inv_msgs{0};       // inv messages
+        uint64_t inv_bytes{0};      // their wire bytes (24-byte header included)
+        uint64_t getdata_bytes{0};  // the isdlock getdata we sent, wire bytes
+        uint64_t locks_received{0}; // isdlock messages from this peer while open
+        uint64_t lock_bytes{0};     // their wire bytes
+    } lock_drain;
+
+    // TEST-ONLY write observer, stamped at attach from the client's
+    // set_write_tap_for_test(). Empty in production.
+    std::function<void(const std::string&, const RawMessage&)> write_tap;
+
     // PR-0 ARRIVAL INSTRUMENTATION (record-only). Per-datum-class request-sent
     // timestamp (monotonic ms; -1 = none outstanding) and the smoothed
     // delivery-latency EWMA. note_request_sent() stamps when we ask THIS peer;
@@ -573,6 +640,7 @@ struct PeerSession
     void write(std::unique_ptr<RawMessage>& rmsg)
     {
         ++msgs_sent;
+        if (write_tap && rmsg) write_tap(key, *rmsg);
         if (conn) conn->write(rmsg);
     }
 };
@@ -796,6 +864,94 @@ private:
     // master). Touched only on the single io_context thread, like every other
     // member here.
     dash::coin::GetmnlistdSlotTracker m_getmnlistd_tracker;
+
+    // ── #968a BIP 152 compact blocks (receive only) ──────────────────────
+    // One park per (peer, block) while a getblocktxn is outstanding. Starts
+    // with no mempool provider; set_compact_mempool_provider arms it. The
+    // bound passed down is Dash Core's MaxBlockSize() in BYTES: InitData
+    // divides it by MIN_TRANSACTION_SIZE itself (2'000'000 / 10 = 200'000 tx).
+    dash::coin::CompactBlockReceiver m_cmpct_rx{nullptr, dash::coin::DASH_MAX_BLOCK_SIZE};
+    // Per-peer sendcmpct state (dashcore m_provides_cmpctblocks). Read before
+    // asking a peer for MSG_CMPCT_BLOCK. We send no sendcmpct ourselves
+    // (compact_negotiation.hpp).
+    dash::coin::CompactPeerNegotiation m_cmpct_neg;
+    // The header chain as the cmpctblock gate sees it (lookups only). Unset =
+    // compact blocks are OFF: nothing is requested as MSG_CMPCT_BLOCK and a
+    // cmpctblock is dropped unprocessed.
+    dash::coin::CompactChainView m_cmpct_view;
+    // getdata(MSG_CMPCT_BLOCK) we sent: block hash -> peer asked. A cmpctblock
+    // is processed ONLY when it answers one of these (dashcore
+    // "requested_block_from_this_peer"). Erased when the body lands, the
+    // watchdog falls back to a full block, or the peer goes.
+    struct CmpctAsk { std::string key; int64_t at{0}; };
+    std::map<uint256, CmpctAsk> m_cmpct_requested;
+    // Block bodies already delivered (dashcore BLOCK_HAVE_DATA, for the gate)
+    // and the most-work one among them (dashcore ActiveChain().Tip(): the
+    // "more work than our tip" and "height <= tip + 2" checks). Bounded FIFO.
+    // Only bodies that bind to their header ever get here.
+    static constexpr size_t RECENT_BODIES_CAP = 64;
+    std::deque<uint256> m_recent_body_order;
+    std::set<uint256>   m_recent_bodies;
+    struct BodyTip { uint256 hash; uint32_t height{0}; uint256 work; };
+    std::optional<BodyTip> m_body_tip;
+    // Who we asked for which body (any getdata MSG_BLOCK / MSG_CMPCT_BLOCK).
+    // A delivery credits the peer (bulk forgiveness, delivered tally, TipBody
+    // latency) only when we asked THAT peer for THAT body, and consumes only
+    // that peer's ask. Bounded FIFO.
+    static constexpr size_t BODY_ASK_CAP = 8192;
+    std::map<uint256, std::vector<std::string>> m_body_asks;
+    std::deque<uint256> m_body_ask_order;
+    // dashcore DISCOURAGEMENT_THRESHOLD. Crossing it disconnects the peer and
+    // keeps its address off the dial plan for MISBEHAVE_BACKOFF_SEC (not
+    // dashcore's day-long discouragement: the only trigger left is a malformed
+    // answer to our own compact request, and a backoff this short bounds the
+    // damage if the fault is ours, e.g. a codec bug, while a hostile peer that
+    // comes back is cut again on its next bad answer). Protected peers
+    // (operator-pinned, local) are never disconnected, and neither is our
+    // last handshaked peer.
+    static constexpr int     DISCOURAGEMENT_THRESHOLD = 100;
+    static constexpr int64_t MISBEHAVE_BACKOFF_SEC = 30 * 60;
+    std::set<std::string> m_protected_peer_keys;
+    uint64_t m_cmpct_requests{0};          // getdata(MSG_CMPCT_BLOCK) sent
+    uint64_t m_cmpct_reconstructed{0};     // bodies delivered via cmpctblock
+    uint64_t m_cmpct_getblocktxn{0};       // getblocktxn sent
+    uint64_t m_cmpct_fallbacks{0};         // full-block fallbacks
+    uint64_t m_cmpct_rejected{0};          // InitData INVALID (malformed answer)
+    uint64_t m_cmpct_unsolicited{0};       // cmpctblock we did not ask for: dropped
+    uint64_t m_cmpct_gate_dropped{0};      // answered, but refused by the gate
+    uint64_t m_bodies_unbound{0};          // bodies refused: merkle root mismatch
+    // N1: tracked bodies latched SELF-BIND-FAULT (>= SELF_BIND_FAULT_PEERS
+    // distinct asked peers answered with a body that does not bind).
+    uint64_t m_self_bind_faults{0};
+    // N1 (F3): `block` messages our codec could not decode (counted as answers).
+    uint64_t m_bodies_undecodable{0};
+    // N1: peers that answered with a non-binding body, proven wrong once a
+    // body for the same header bound (dashcore BLOCK_MUTATED, Misbehaving 100).
+    uint64_t m_unbound_blamed{0};
+    // N1: distinct asked peers whose non-binding answer latches SELF-BIND-FAULT,
+    // and the most answerers remembered per tracked body.
+    static constexpr size_t SELF_BIND_FAULT_PEERS = 2;
+    // Above POOL_PEERS_HARD_CAP, so a whole pool plus some churn fits; keys no
+    // longer in the pool are pruned first. Should it still overflow, the slot
+    // stops immediate re-asks and only backs off (answers_overflow), so an
+    // unrecorded answerer can never look "fresh" for ever (verify R1).
+    static constexpr size_t UNBOUND_FROM_CAP = 32;
+    // The pool never holds more than POOL_PEERS_HARD_CAP peers, and a prune
+    // keeps only held keys, so answers_overflow is unreachable while this
+    // holds (verify round 3, V1: its fallback re-asks one peer).
+    static_assert(UNBOUND_FROM_CAP > POOL_PEERS_HARD_CAP,
+                  "every pool member must fit in a slot's answerer list");
+    uint64_t m_misbehavior_disconnects{0};
+    uint64_t m_misbehavior_spared{0};      // would disconnect, but protected / last peer
+    // WARNING lines on the compact path are rate-limited: at most
+    // CMPCT_WARN_BURST per CMPCT_WARN_WINDOW_SEC, the rest counted and
+    // reported on the next line that gets through.
+    static constexpr int     CMPCT_WARN_BURST = 10;
+    static constexpr int64_t CMPCT_WARN_WINDOW_SEC = 60;
+    int64_t  m_cmpct_warn_window{0};
+    int      m_cmpct_warn_count{0};
+    uint64_t m_cmpct_warn_suppressed{0};
+    std::function<void(const std::string&, const RawMessage&)> m_write_tap;
     // dashd TipMayBeStale/SetTryNewOutboundPeer analog for the STATEFUL leg: a
     // bridging getmnlistd (fold / ondemand-mnlist) that the mn-ckpt lane has
     // found outstanding past its wall-clock re-ask grace. While set,
@@ -875,6 +1031,44 @@ private:
         }
     }
 
+    /// Locked-tx lane (locked_tx_request.hpp), one pass per pool tick: the
+    /// getdata(MSG_TX) for the txs of verified locks we hold without the tx.
+    /// Rides the tx-pull lane's rules: strict tip-body priority (nothing goes
+    /// out while a tracked body is outstanding) and only while the tx pull is
+    /// armed; the tx comes back through the `tx` handler into normal
+    /// admission. Its own bounds (per peer, in total, retry interval, max
+    /// attempts) keep it off the general tx budget.
+    void service_locked_tx_requests(int64_t now)
+    {
+        if (m_locked_tx_req.tracked() == 0) return;
+        if (!m_tx_pull_enabled) return;
+        if (!m_pending_bodies.empty()) return;   // tip body still wins
+        std::vector<std::string> peers;
+        peers.reserve(m_pool.size());
+        for (const auto& up : m_pool)
+            if (up->handshake.complete() && up->disconnect_reason.empty())
+                peers.push_back(up->key);
+        const auto before = m_locked_tx_req.counters().gave_up;
+        for (const auto& a : m_locked_tx_req.tick(now, peers, m_locked_tx_wanted)) {
+            PeerSession* peer = find_peer(a.peer);
+            if (peer == nullptr) {
+                m_locked_tx_req.on_peer_gone(a.peer);
+                continue;
+            }
+            ++m_locked_tx_getdata;
+            auto getdata_msg = message_getdata::make_raw(
+                {inventory_type(inventory_type::tx, a.txid)});
+            peer->write(getdata_msg);
+        }
+        if (const auto n = m_locked_tx_req.counters().gave_up - before)
+            LOG_INFO << "[" << m_chain_label << "] locked tx: no peer delivered " << n
+                     << " tx(s) after " << m_locked_tx_req.limits().max_attempts
+                     << " asks each; no longer asking (the locks stay held)";
+    }
+    LockedTxRequester                   m_locked_tx_req;
+    std::function<bool(const uint256&)> m_locked_tx_wanted;
+    uint64_t                            m_locked_tx_getdata{0};
+
     // ── MEMPOOL INGEST (phase 1): the MSG_TX pull ────────────────────────
     // The whole reason every embedded template is EMPTY. inv_type_is_pulled()
     // admits quorum_final_commitment and clsig only, so a peer's inv(MSG_TX)
@@ -901,6 +1095,95 @@ private:
     // announces at most one isdlock per locked tx, orders of magnitude rarer
     // than MSG_TX, and the payload is bounded at decode (MAX_ISDLOCK_INPUTS).
     bool     m_isdlock_pull_enabled{false};
+    // ── LOCK DRAIN: the InstantSend locks of a peer's pool ───────────────
+    // Locks are announced once, when they form. Dash Core re-serves the
+    // ISDLOCK invs of its pool only in reply to `mempool`
+    // (net_processing.cpp:6635-6673@v24.0.5: an inv per pool tx, an ISDLOCK
+    // inv for each locked one, then its best ChainLock's inv at :6668-6673),
+    // so a node that starts with no locks knows none of the earlier ones. The
+    // reply lists pool txs only (:6636-6665): a lock whose tx is in a block
+    // is not in it.
+    // The drain sends `mempool` to up to LOCK_DRAIN_PEERS peers, one at a
+    // time, and from the reply takes the isdlock invs only:
+    //   * a peer is asked only when it offers NODE_BLOOM: Dash Core answers
+    //     `mempool` only then and otherwise disconnects the asking peer
+    //     (net_processing.cpp:5444-5455@v24.0.5). Among those, peers at the
+    //     best height come first, then Dash Core peers, then full
+    //     (NODE_NETWORK) ones (lock_drain_rank), once LOCK_DRAIN_SETTLE_SEC
+    //     have passed since the first handshake or LOCK_DRAIN_SETTLE_PEERS
+    //     peers are handshaked, and once the lock checker is ready
+    //     (set_lock_drain_ready_fn: the signing quorums loaded, the header
+    //     tip synced), so the locks of the reply are verified when they
+    //     arrive; LOCK_DRAIN_READY_WAIT_SEC after the first handshake the
+    //     drain starts in any case;
+    //   * while the drain is open on a peer, its tx and dstx invs are not
+    //     pulled and take no dedup slot, so the pool stays fed by relay only;
+    //     its isdlock invs are asked for in one getdata per inv message, at
+    //     most LOCK_DRAIN_MAX_LOCKS per drain, each at most once across the
+    //     drains and never one relay has asked for (lock_drain_take). These
+    //     asks are kept apart from the relay dedup (InvDedup), so a large
+    //     reply evicts none of its entries; every other inv type is handled
+    //     as always;
+    //   * the drain stays open until its reply has come and ended. A ping
+    //     goes right after `mempool`: Dash Core reads a peer's messages in
+    //     order and holds the next one while that peer's getdata requests are
+    //     being served (net_processing.cpp:5899-5915@v24.0.5), sending
+    //     relayed tx invs meanwhile, so its pong marks that `mempool` has been
+    //     read. The reply starts with the first inv after that pong carrying a
+    //     tx, dstx or clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC
+    //     have passed since then and LOCK_DRAIN_QUIET_SEC since the last inv
+    //     carrying tx or dstx invs (lock_drain_open). Dash Core sends tx invs
+    //     to an inbound peer only at its inv trickle, 5 s apart on average
+    //     (net_processing.cpp:187, :6617-6620), and the whole reply in one
+    //     trickle; the tail covers a first marker that is not the reply (a
+    //     ChainLock relayed meanwhile). LOCK_DRAIN_CAP_SEC after the request
+    //     the drain closes whether or not a reply came;
+    //   * a drain counts once it closes with the peer connected; a peer that
+    //     leaves first frees the slot for another, at most
+    //     LOCK_DRAIN_MAX_ATTEMPTS requests per process. When a drain ends,
+    //     its isdlocks not delivered yet may be asked for by the next one;
+    //   * an isdlock the drain asked for reaches the isdlock handler like any
+    //     other, marked as drained (IsdLockEvent::from_drain): the maintainer
+    //     adopts it but never asks peers for its tx, also not when a block
+    //     holding the tx later leaves the active chain.
+    // OFF by default; main_dash arms it with the MSG_TX pull, which sends no
+    // other `mempool`.
+public:
+    static constexpr int64_t  LOCK_DRAIN_TAIL_SEC     = 30;
+    static constexpr int64_t  LOCK_DRAIN_QUIET_SEC    = 3;
+    static constexpr int64_t  LOCK_DRAIN_CAP_SEC      = 600;
+    static constexpr int64_t  LOCK_DRAIN_SETTLE_SEC   = 10;
+    static constexpr int64_t  LOCK_DRAIN_READY_WAIT_SEC = 600;
+    static constexpr size_t   LOCK_DRAIN_SETTLE_PEERS = 3;
+    static constexpr size_t   LOCK_DRAIN_PEERS        = 2;
+    static constexpr size_t   LOCK_DRAIN_MAX_ATTEMPTS = 4;
+    static constexpr uint64_t LOCK_DRAIN_MAX_LOCKS    = 50'000;   // Dash Core MAX_INV_SZ (net.h:76)
+    static constexpr uint32_t LOCK_DRAIN_SYNC_SLACK   = 3;        // blocks behind the best peer height
+    static constexpr uint64_t NODE_BLOOM              = 1u << 2;
+    // A tx or dstx inv the drain did not pull is watched this long for the
+    // same txid from another peer (announced or received); at most
+    // LOCK_DRAIN_WATCH_CAP watched at once.
+    static constexpr int64_t  LOCK_DRAIN_WATCH_SEC    = 60;
+    static constexpr size_t   LOCK_DRAIN_WATCH_CAP    = 50'000;
+private:
+    bool     m_lock_drain_enabled{false};
+    std::function<bool()> m_lock_drain_ready_fn;   // the lock checker is ready; unset = ready
+    int64_t  m_first_handshake_at{0};
+    size_t   m_lock_drains_done{0};      // drains closed with the peer connected
+    size_t   m_lock_drain_attempts{0};   // `mempool` requests sent by the drain
+    std::set<std::string> m_lock_drain_asked;   // peers asked (at most MAX_ATTEMPTS keys)
+    // isdlock invs a drain asked for (delivered, or pending on an open drain);
+    // cleared once no drain can start any more.
+    std::set<uint256> m_lock_drain_known;
+    uint64_t m_lock_drain_pulled{0};     // isdlock invs asked for under a drain, in all
+    uint64_t m_lock_drain_delivered{0};  // of those, arrived
+    uint64_t m_lock_drain_tx_skipped{0}; // tx + dstx invs not pulled under a drain, in all
+    // The watch on those (LOCK_DRAIN_WATCH_SEC): oldest first.
+    std::deque<std::pair<int64_t, uint256>> m_lock_drain_watch;
+    std::set<uint256> m_lock_drain_watched;
+    uint64_t m_lock_drain_skipped_seen{0};      // later announced by another peer, or received
+    uint64_t m_lock_drain_skipped_unseen{0};    // neither within LOCK_DRAIN_WATCH_SEC
+    uint64_t m_lock_drain_skipped_unwatched{0}; // past LOCK_DRAIN_WATCH_CAP
     // DSTX (CoinJoin broadcast tx) lane (--embedded-ingest-dstx): OPT-IN,
     // and — unlike isdlock — the GETDATA ITSELF is gated: a DSTX has no
     // fee-only-safe unconditional consumer (its whole effect is putting a
@@ -936,7 +1219,77 @@ private:
     // whose recorded time is within m_govsync_reprime_secs. Mirrors dashcore's
     // own netfulfilledman HasFulfilledRequest("governance-sync") gate.
     std::map<std::string, int64_t> m_govsync_primed;   // peer_key -> primed-at
-    int64_t  m_govsync_reprime_secs{3600};             // dashd mainnet 1h expiry
+    // dashd mainnet fulfilled-request expiry is exactly 3600 s; re-asking AT the
+    // edge risks Misbehaving(20), so the window carries the same 60 s margin as
+    // the vote-sync window.
+    int64_t  m_govsync_reprime_secs{3660};
+    // E-SUPERBLOCK per-object vote sync bookkeeping: (peer_key, object) ->
+    // wall-seconds of the last vote-sync request. Dash Core v24 tracks a
+    // per-object vote sync as a fulfilled request ("govsync-votes-<hash>",
+    // net_governance.cpp:116-133) and answers a repeat inside
+    // nFulfilledRequestExpireTime with Misbehaving(20): mainnet 1 h, testnet/
+    // devnet/regtest 5 min (chainparams.cpp). Default = the mainnet window
+    // (+ margin); main_dash lowers it on testnet.
+    std::map<std::pair<std::string, uint256>, int64_t> m_govsync_votes_sent;
+    int64_t  m_govsync_votes_resync_secs{3660};
+    uint64_t m_govsync_votes_skipped{0};               // window-suppressed re-asks
+    // E-SUPERBLOCK govsync COVERAGE PROOF (R5 input). A peer covers the
+    // governance view only once it has ANSWERED our nProp=0 prime: Dash Core
+    // pushes SYNCSTATUSCOUNT(MASTERNODE_SYNC_GOVOBJ, n) and then relays the n
+    // object invs (net_governance.cpp:144-153). A pruned / -disablegovernance /
+    // not-yet-synced dashd returns before answering (net_governance.cpp:86-91)
+    // — so "requested" proves nothing. Covered <=> ssc(GOVOBJ) received since
+    // the latest prime AND the peer has announced >= n objects on this
+    // connection (its inv-known filter suppresses re-announcing ones it already
+    // sent us, so the count is per connection) AND every object it announced
+    // has been received.
+    struct GovPeerSync {
+        bool    primed{false};
+        bool    ssc{false};
+        int32_t ssc_count{-1};
+        bool    covered{false};
+        bool    overflow{false};       // announced past the per-peer caps: this
+                                       // connection can never cover (MED-B)
+        std::set<uint256> announced;   // object invs this peer announced (connection)
+        std::set<uint256> pending;     // ...of which not yet received
+    };
+    std::map<std::string, GovPeerSync> m_gov_peer;
+    std::function<void(const std::string&, bool)> m_on_govsync_coverage;
+    // Per-(type, hash) governance pull state: ONE request in flight, every
+    // announcer remembered, timed-out requests retried from another announcer.
+    using GovKey = std::pair<uint32_t, uint256>;
+    struct GovInflight {
+        std::string           peer;      // asked
+        int64_t               at{0};     // asked-at (0 = retry now)
+        int64_t               created{0};
+        std::set<std::string> tried;      // <= GOV_ANNOUNCERS_CAP
+        std::set<std::string> announcers; // <= GOV_ANNOUNCERS_CAP
+    };
+    std::map<GovKey, GovInflight> m_gov_inflight;
+    // Deadline queue (asked-at, key) in non-decreasing order — the pool tick
+    // pops only what has timed out instead of walking the whole map. Stale
+    // records (the entry was re-asked or is gone) are skipped on pop.
+    std::deque<std::pair<int64_t, GovKey>> m_gov_inflight_order;
+    std::map<std::string, size_t> m_gov_inflight_per_peer;   // asked-peer -> entries
+    std::set<GovKey>   m_gov_received;
+    std::deque<GovKey> m_gov_received_order;
+    uint64_t m_gov_objects_received_total{0};   // session: any object ever received
+    int64_t  m_gov_pull_timeout_secs{20};
+    int64_t  m_gov_pull_giveup_secs{600};
+    uint64_t m_gov_pull_retried{0};
+    uint64_t m_gov_pull_exhausted{0};
+    uint64_t m_gov_pull_capped{0};
+    size_t   m_gov_getdata_chunk{50000};        // Dash Core MAX_INV_SZ
+    // MED-B bounds, sized to the real network with headroom: mainnet carries a
+    // few hundred governance objects and a per-trigger vote sync of a few
+    // thousand votes; a hostile peer cannot grow any of these past the caps.
+    static constexpr size_t GOV_RECEIVED_CAP          = 131072;
+    static constexpr size_t GOV_INFLIGHT_CAP          = 50000;
+    static constexpr size_t GOV_INFLIGHT_PER_PEER_CAP = 20000;
+    static constexpr size_t GOV_ANNOUNCERS_CAP        = 16;
+    static constexpr size_t GOV_ANNOUNCED_CAP         = 8192;
+    static constexpr size_t GOV_PENDING_CAP           = 4096;
+    static constexpr size_t GOV_TICK_BUDGET           = 8192;   // deadline pops per tick
     size_t   m_tx_pull_inflight_cap{64};
     std::map<uint256, int64_t> m_tx_pull_inflight;   // txid -> requested-at
     uint64_t m_tx_inv_offered{0};    // inv(MSG_TX) SEEN on the wire, pre-dedup
@@ -1003,6 +1356,25 @@ private:
         // deliverer, instead of waiting BODY_REREQUEST_MAX round-robin rotations
         // like an ordinary buffered-ahead slot.
         bool        hol{false};
+        // N1: distinct peers that answered OUR ask for this body with one that
+        // does not bind to its header merkle root. An answer is not a stall:
+        // the fault may be ours (a txid or codec we do not compute like Dash
+        // Core), so nobody is blamed until a body for this header binds.
+        std::vector<std::string> unbound_from;
+        // N1: the carrier answered with a non-binding body and nobody was
+        // re-asked yet: the next watchdog pass is not a stall.
+        bool        carrier_answered{false};
+        // N1 (R1): an answerer could not be recorded (unbound_from full even
+        // after pruning departed peers). From then on: no immediate re-ask,
+        // and every watchdog re-ask doubles the window.
+        bool        answers_overflow{false};
+        // N1: SELF-BIND-FAULT latched for this body (SELF_BIND_FAULT_PEERS
+        // distinct asked peers, or the whole smaller pool, answered with
+        // bodies that do not bind or decode): a loud alert, and no deferred
+        // blame when a body later binds. Answerers are never evicted for this
+        // body latched or not; re-asks back off once every peer has answered.
+        // Cleared with the slot when a body binds.
+        bool        self_bind_fault{false};
     };
     std::vector<PendingBody> m_pending_bodies;
     uint64_t m_body_rerequests_total{0};
@@ -1042,6 +1414,49 @@ private:
     struct BlockAnnouncer { uint256 hash; std::string key; };
     std::vector<BlockAnnouncer> m_block_announcers;
     static constexpr std::size_t ANNOUNCER_CAP = 64;
+
+    // ── tip-body fan-out (tip_body_fanout.hpp) ───────────────────────────
+    // A new tip body is asked from up to K peers at once besides the
+    // announcer; the first body that binds is folded, later copies are
+    // dropped before the ingest legs. K = 0 (--coin-p2p-tip-body-fanout 0)
+    // leaves every path below unused.
+    dash::coin::TipBodyFanoutLedger<uint256> m_tip_fanout;
+    int m_tip_fanout_global_cap{dash::coin::kTipBodyFanoutGlobalCap};
+    // Peers known to hold a block: every block inv (recorded before the inv
+    // fan-in collapse below keeps only the first) and the peer that sent it
+    // as the last header of a batch. Bounded FIFO of hashes; each list is
+    // bounded by the pool cap.
+    struct BlockHolders { uint256 hash; std::vector<std::string> keys; };
+    std::deque<BlockHolders> m_block_holders;
+    static constexpr std::size_t BLOCK_HOLDERS_CAP = 64;
+    uint64_t m_tip_fanout_started{0};     // tip bodies the lane took on
+    uint64_t m_tip_fanout_requests{0};    // fan-out getdata(MSG_BLOCK) sent
+    uint64_t m_tip_fanout_wins{0};        // first bodies that came from a fan-out peer
+    uint64_t m_tip_fanout_duplicates{0};  // later copies dropped before the ingest legs
+    uint64_t m_tip_fanout_capped{0};      // fan-out sends held back by the global cap
+    uint64_t m_tip_fanout_reports{0};     // latency lines written
+    uint64_t m_tip_fanout_reasks{0};      // peers asked once more after they announced the block
+public:
+    /// The values of the last latency line (KATs and the status page).
+    struct TipBodyReport
+    {
+        uint256     hash;
+        uint32_t    height{0};
+        int64_t     header_to_body_ms{-1};      // -1 = no body
+        int64_t     body_to_template_ms{-1};    // -1 = no template seen
+        int64_t     header_to_template_ms{-1};
+        bool        won{false};
+        bool        won_compact{false};
+        std::string won_peer;
+        bool        won_by_fanout{false};
+        int         fanout_sent{0};
+        uint32_t    duplicates{0};
+    };
+private:
+    TipBodyReport m_last_tip_report;
+    // Monotonic milliseconds for the fan-out ledger and its latency line.
+    // Same clock as arrival_now_ms(); a test may substitute its own.
+    std::function<int64_t()> m_now_ms_fn{[] { return arrival_now_ms(); }};
 
     std::unique_ptr<core::Timer> m_reconnect_timer;
     // ONE repeating tick for the whole pool (liveness, handshake deadlines,
@@ -1289,6 +1704,12 @@ public:
         m_primary = nullptr;
         m_active = nullptr;
         m_pool.clear();
+        // #968a: per-peer compact state belongs to the sessions just dropped.
+        // The delivered-body record and the best-body pointer are chain facts and
+        // stay.
+        m_cmpct_rx.clear_parked();
+        m_cmpct_neg.clear();
+        m_cmpct_requested.clear();
     }
 
     // #940: INetwork hook — an outbound dial failed BEFORE the socket came up
@@ -1465,6 +1886,19 @@ public:
     /// honest answer to "how far behind are we" — a single lagging member
     /// cannot walk it backwards.
     uint32_t best_peer_height() const { return m_best_peer_height; }
+    /// The median start height of the handshaked peers that announced a
+    /// height above 0: the lower middle one for an even count; 0 when there
+    /// is none.
+    uint32_t median_peer_start_height() const
+    {
+        std::vector<uint32_t> h;
+        for (const auto& p : m_pool)
+            if (p->handshake.complete() && p->start_height > 0) h.push_back(p->start_height);
+        if (h.empty()) return 0;
+        const size_t mid = (h.size() - 1) / 2;
+        std::nth_element(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(mid), h.end());
+        return h[mid];
+    }
     const std::string& chain_label() const { return m_chain_label; }
     int64_t peer_uptime_sec() const {
         auto* p = described(); return p ? p->age_sec() : 0;
@@ -1575,6 +2009,10 @@ public:
     /// TEST-ONLY: record a non-server strike directly (stands in for the live
     /// NOTFOUND/stall path the archival-rotation KATs demote a peer through).
     void note_bulk_nonserver_for_test(const std::string& key) { note_bulk_nonserver(key); }
+    /// TEST-ONLY: record `key` as the peer that announced block `hash`, as a
+    /// block inv does.
+    void record_block_announcer_for_test(const uint256& hash, const std::string& key)
+    { record_block_announcer(hash, key); }
     // ── archival outbound-rotation pump — test seams ──────────────────────
     /// TEST-ONLY: master switch. Default ON; OFF restores the byte-identical
     /// pre-port frozen-full-pool behaviour (the RED arm of the acquisition KATs).
@@ -1641,6 +2079,155 @@ public:
     /// coverage. Reporting only — see m_on_govsync_primed.
     void set_on_govsync_primed(std::function<void(const std::string&)> fn)
     { m_on_govsync_primed = std::move(fn); }
+    /// #968a slice 3: the mempool cmpctblock short ids are matched against
+    /// (build it with make_mempool_short_id_provider, compact_mempool_provider.hpp).
+    /// Unset = every non-prefilled tx goes to getblocktxn. Call before the
+    /// first dial or on the io thread; the provider's Mempool must outlive
+    /// this client.
+    void set_compact_mempool_provider(dash::coin::vendor::MempoolShortIdProvider p)
+    { m_cmpct_rx.set_mempool_provider(std::move(p)); }
+    bool has_compact_mempool_provider() const { return m_cmpct_rx.has_mempool_provider(); }
+    /// #968a: the header chain the cmpctblock gate reads (build it with
+    /// make_header_chain_compact_view, compact_mempool_provider.hpp; bind it
+    /// with CompactChainViewBinding when the chain can die first). An empty
+    /// view turns compact blocks OFF. Same thread rule as the provider.
+    void set_compact_chain_view(dash::coin::CompactChainView v)
+    { m_cmpct_view = std::move(v); }
+    bool has_compact_chain_view() const { return static_cast<bool>(m_cmpct_view); }
+    /// Compact blocks are ON when --embedded-compact-blocks is on (default)
+    /// and both the header chain and the mempool are wired (dashcore: never
+    /// request compact blocks in -blocksonly mode, our mempool would not help).
+    bool compact_blocks_enabled() const
+    {
+        return dash::coin::embedded_compact_blocks_enabled()
+            && static_cast<bool>(m_cmpct_view) && m_cmpct_rx.has_mempool_provider();
+    }
+    /// Peers that misbehaving() never disconnects: the operator's
+    /// --coin-p2p-connect targets (the pinned local dashd among them). Peers on
+    /// loopback / private-LAN addresses are protected as well.
+    void set_protected_peer_keys(std::set<std::string> keys)
+    { m_protected_peer_keys = std::move(keys); }
+    /// One greppable line for the compact lane (logged with POOL-STATUS).
+    std::string compact_status() const
+    {
+        return "[CMPCT] enabled=" + std::to_string(compact_blocks_enabled() ? 1 : 0)
+             + " requested=" + std::to_string(m_cmpct_requests)
+             + " reconstructed=" + std::to_string(m_cmpct_reconstructed)
+             + " getblocktxn=" + std::to_string(m_cmpct_getblocktxn)
+             + " fallbacks=" + std::to_string(m_cmpct_fallbacks)
+             + " rejected=" + std::to_string(m_cmpct_rejected)
+             + " unsolicited=" + std::to_string(m_cmpct_unsolicited)
+             + " gate_dropped=" + std::to_string(m_cmpct_gate_dropped)
+             + " unbound_bodies=" + std::to_string(m_bodies_unbound)
+             + " undecodable_bodies=" + std::to_string(m_bodies_undecodable)
+             + " self_bind_faults=" + std::to_string(m_self_bind_faults)
+             + " self_bind_active=" + std::to_string(self_bind_faults_active())
+             + " unbound_blamed=" + std::to_string(m_unbound_blamed)
+             + " misbehavior_disconnects=" + std::to_string(m_misbehavior_disconnects)
+             + " misbehavior_spared=" + std::to_string(m_misbehavior_spared)
+             + " parked=" + std::to_string(m_cmpct_rx.parked_count());
+    }
+    uint64_t cmpct_requests() const        { return m_cmpct_requests; }
+    uint64_t cmpct_reconstructed() const   { return m_cmpct_reconstructed; }
+    uint64_t cmpct_getblocktxn() const     { return m_cmpct_getblocktxn; }
+    uint64_t cmpct_fallbacks() const       { return m_cmpct_fallbacks; }
+    uint64_t cmpct_rejected() const        { return m_cmpct_rejected; }
+    uint64_t cmpct_unsolicited() const     { return m_cmpct_unsolicited; }
+    uint64_t cmpct_gate_dropped() const    { return m_cmpct_gate_dropped; }
+    uint64_t bodies_unbound() const        { return m_bodies_unbound; }
+    uint64_t self_bind_faults() const      { return m_self_bind_faults; }
+    uint64_t bodies_undecodable() const    { return m_bodies_undecodable; }
+    uint64_t unbound_blamed() const        { return m_unbound_blamed; }
+    /// Tracked bodies currently latched SELF-BIND-FAULT.
+    size_t self_bind_faults_active() const
+    {
+        size_t n = 0;
+        for (const auto& pb : m_pending_bodies) if (pb.self_bind_fault) ++n;
+        return n;
+    }
+    bool self_bind_fault_for_test(const uint256& h) const
+    {
+        for (const auto& pb : m_pending_bodies)
+            if (pb.hash == h) return pb.self_bind_fault;
+        return false;
+    }
+    uint64_t misbehavior_disconnects() const { return m_misbehavior_disconnects; }
+    uint64_t misbehavior_spared() const    { return m_misbehavior_spared; }
+    /// TEST-ONLY: observe every message written to any peer (key, message).
+    /// Stamped onto sessions attached AFTER the call and onto live ones.
+    void set_write_tap_for_test(std::function<void(const std::string&, const RawMessage&)> tap)
+    {
+        m_write_tap = std::move(tap);
+        for (auto& p : m_pool) p->write_tap = m_write_tap;
+    }
+    /// TEST-ONLY compact-lane observability.
+    bool cmpct_requested_from_for_test(const uint256& h, const std::string& key) const
+    { auto it = m_cmpct_requested.find(h); return it != m_cmpct_requested.end() && it->second.key == key; }
+    bool cmpct_parked_for_test(const std::string& key) const { return m_cmpct_rx.has_parked(key); }
+    bool cmpct_parked_for_test(const std::string& key, const uint256& h) const
+    { return m_cmpct_rx.has_parked(key, h); }
+    size_t cmpct_parked_count_for_test() const { return m_cmpct_rx.parked_count(); }
+    bool have_body_for_test(const uint256& h) const { return have_body(h); }
+    int misbehavior_for_test(const std::string& key) const
+    { for (const auto& p : m_pool) if (p->key == key) return p->misbehavior; return 0; }
+    bool flagged_for_disconnect_for_test(const std::string& key) const
+    { for (const auto& p : m_pool) if (p->key == key) return !p->disconnect_reason.empty(); return false; }
+    /// TEST-ONLY: send a getdata(MSG_CMPCT_BLOCK) for `h` to a named peer, as
+    /// request_block_impl would (the L2 multi-park KAT asks one peer for two
+    /// blocks).
+    bool request_compact_from_for_test(const std::string& key, const uint256& h)
+    { PeerSession* p = find_peer(key); if (!p) return false; send_block_getdata(p, h, true); return true; }
+    /// TEST-ONLY: misbehaving() on a named peer (the protection KATs).
+    void misbehaving_for_test(const std::string& key, int howmuch)
+    { if (PeerSession* p = find_peer(key)) misbehaving(p, howmuch, "test"); }
+    bool request_block_tracked_for_test(const uint256& h) { return request_block_tracked(h); }
+
+    // ── tip-body fan-out: reporting seam + observability ────────────────
+    /// The first template on the tip `prev_hash` was served at `served_ms`
+    /// (monotonic ms, the arrival_now_ms() clock). Wired from the work
+    /// source; io thread only. The latency line for that tip follows on the
+    /// pool tick once the copies of its body have settled.
+    void note_tip_template_served(const uint256& prev_hash, int64_t served_ms)
+    {
+        auto* e = m_tip_fanout.find(prev_hash);
+        if (!e || e->template_seen) return;
+        e->template_seen = true;
+        e->template_ms = served_ms;
+    }
+    const TipBodyReport& last_tip_body_report() const { return m_last_tip_report; }
+    uint64_t tip_fanout_started() const    { return m_tip_fanout_started; }
+    uint64_t tip_fanout_requests() const   { return m_tip_fanout_requests; }
+    uint64_t tip_fanout_wins() const       { return m_tip_fanout_wins; }
+    uint64_t tip_fanout_duplicates() const { return m_tip_fanout_duplicates; }
+    uint64_t tip_fanout_capped() const     { return m_tip_fanout_capped; }
+    uint64_t tip_fanout_reports() const    { return m_tip_fanout_reports; }
+    std::string tip_fanout_status() const
+    {
+        return "[TIP-FANOUT] k=" + std::to_string(dash::coin::tip_body_fanout_k())
+             + " started=" + std::to_string(m_tip_fanout_started)
+             + " requests=" + std::to_string(m_tip_fanout_requests)
+             + " reasks=" + std::to_string(m_tip_fanout_reasks)
+             + " won_by_fanout=" + std::to_string(m_tip_fanout_wins)
+             + " duplicates=" + std::to_string(m_tip_fanout_duplicates)
+             + " capped=" + std::to_string(m_tip_fanout_capped)
+             + " tracked=" + std::to_string(m_tip_fanout.size());
+    }
+    /// TEST-ONLY: the global cap on outstanding fan-out requests.
+    void set_tip_fanout_global_cap_for_test(int cap) { m_tip_fanout_global_cap = cap; }
+    /// TEST-ONLY: the millisecond clock of the fan-out ledger.
+    void set_now_ms_fn_for_test(std::function<int64_t()> fn) { if (fn) m_now_ms_fn = std::move(fn); }
+    /// TEST-ONLY: fan-out peers asked for `h` (empty when the lane did not take it).
+    std::vector<std::string> tip_fanout_peers_for_test(const uint256& h) const
+    {
+        std::vector<std::string> out;
+        if (const auto* e = m_tip_fanout.find(h))
+            for (const auto& a : e->fanout) out.push_back(a.key);
+        return out;
+    }
+    uint64_t tip_fanout_reasks() const { return m_tip_fanout_reasks; }
+    bool tip_fanout_tracks_for_test(const uint256& h) const { return m_tip_fanout.find(h) != nullptr; }
+    /// TEST-ONLY: fan-out requests currently counted against the global cap.
+    int tip_fanout_outstanding_for_test() const { return tip_fanout_outstanding(m_now_ms_fn()); }
     /// Register ONE historical-mnlistdiff consumer. Additive, not a slot: the
     /// Phase-L member source and the MN-checkpoint lane both source historical
     /// snapshots off this client and both must be offered every reply.
@@ -1781,7 +2368,11 @@ public:
         std::vector<inventory_type> invs;
         invs.reserve(hashes.size());
         for (const auto& h : hashes)
+        {
             invs.emplace_back(inventory_type::block, h);
+            note_body_ask(h, p->key);
+            tip_fanout_close_on_request(h);
+        }
         auto msg = message_getdata::make_raw(invs);
         p->write(msg);
         return true;
@@ -1898,12 +2489,12 @@ public:
         }
     }
 
-    /// Request the peer's mempool inventory (E2a initial-sync seam). The peer
-    /// replies with inv(MSG_TX,...) announcements; our inv handler currently
-    /// only pulls block invs (tx pull is relay-driven), so this primes the
-    /// relay feed — mempool contents are OPTIONAL for embedded-template
-    /// viability (an empty mempool still yields a valid coinbase-only template),
-    /// so this never gates populate; it only enriches the assembled template.
+    /// Request the PRIMARY's mempool inventory (E2a initial-sync seam). The
+    /// peer replies with inv(MSG_TX,...) announcements and an ISDLOCK inv for
+    /// each locked tx. main_dash sends it only while the MSG_TX pull is off,
+    /// so those tx invs earn no getdata; with the pull on, the lock drain
+    /// (set_lock_drain) sends `mempool` instead and takes only the isdlock
+    /// invs of the reply.
     void send_mempool()
     {
         if (!m_primary) return;
@@ -1923,6 +2514,28 @@ public:
     }
     bool tx_pull_enabled() const { return m_tx_pull_enabled; }
 
+    /// Ask peers for the tx of a VERIFIED lock we hold without it (the
+    /// maintainer's on_locked_tx_missing sink). `source`: the peer that
+    /// delivered the lock, asked first ("" = unknown). Queued only; the
+    /// getdata goes out on the pool tick, and only while the tx pull is
+    /// armed. False when it is already wanted, was given up on lately (unless
+    /// `after_clear`: its lock's confirming block left the active chain), or
+    /// the tx pull is off.
+    bool request_locked_tx(const uint256& txid, const std::string& source,
+                           bool after_clear = false)
+    {
+        if (!m_tx_pull_enabled) return false;
+        return m_locked_tx_req.want(txid, source, now_sec(), after_clear);
+    }
+    /// Whether a queued locked tx is still wanted when its ask is due (the
+    /// tx arrived or was mined meanwhile => dropped). Unset: always.
+    void set_locked_tx_wanted_fn(std::function<bool(const uint256&)> fn)
+    {
+        m_locked_tx_wanted = std::move(fn);
+    }
+    const LockedTxRequester& locked_tx_requester() const { return m_locked_tx_req; }
+    uint64_t locked_tx_getdata_count() const { return m_locked_tx_getdata; }
+
     /// Arm the BLS-verified isdlock lane (new_isdlock → maintainer BLS gate →
     /// G4 conflict-tx-lock adoption). OFF by default: an explicit operator
     /// decision (--embedded-ingest-isdlock), not a side effect of a newer
@@ -1932,6 +2545,24 @@ public:
     /// stays dormant.
     void set_isdlock_pull(bool on) { m_isdlock_pull_enabled = on; }
     bool isdlock_pull_enabled() const { return m_isdlock_pull_enabled; }
+
+    /// Arm the lock drain (see LOCK DRAIN above). OFF by default.
+    void set_lock_drain(bool on) { m_lock_drain_enabled = on; }
+    /// Whether the lock checker is ready (see LOCK DRAIN); called on the
+    /// pool tick. Unset: ready.
+    void set_lock_drain_ready_fn(std::function<bool()> fn) { m_lock_drain_ready_fn = std::move(fn); }
+    bool lock_drain_enabled() const { return m_lock_drain_enabled; }
+    size_t   lock_drains_done()          const { return m_lock_drains_done; }
+    size_t   lock_drain_attempts()       const { return m_lock_drain_attempts; }
+    uint64_t lock_drain_pulled_count()   const { return m_lock_drain_pulled; }
+    uint64_t lock_drain_delivered_count() const { return m_lock_drain_delivered; }
+    uint64_t lock_drain_tx_skipped_count() const { return m_lock_drain_tx_skipped; }
+    /// tx/dstx invs a drain did not pull: later announced by another peer or
+    /// received; neither within LOCK_DRAIN_WATCH_SEC; not watched (cap).
+    uint64_t lock_drain_skipped_seen_count()      const { return m_lock_drain_skipped_seen; }
+    uint64_t lock_drain_skipped_unseen_count()    const { return m_lock_drain_skipped_unseen; }
+    uint64_t lock_drain_skipped_unwatched_count() const { return m_lock_drain_skipped_unwatched; }
+    size_t   lock_drain_known_count()             const { return m_lock_drain_known.size(); }
 
     /// Arm the DSTX (CoinJoin broadcast tx) lane (--embedded-ingest-dstx).
     /// OFF by default: an explicit operator decision. Unlike isdlock this
@@ -1964,11 +2595,34 @@ public:
         return "[GOVSYNC-INGEST] armed=" + std::string(m_gov_pull_enabled ? "1" : "0")
              + " gov_inv_offered=" + std::to_string(m_gov_inv_offered)
              + " gov_inv=" + std::to_string(m_gov_inv_seen)
-             + " getdata=" + std::to_string(m_gov_pull_sent);
+             + " getdata=" + std::to_string(m_gov_pull_sent)
+             + " inflight=" + std::to_string(m_gov_inflight.size())
+             + " retried=" + std::to_string(m_gov_pull_retried)
+             + " exhausted=" + std::to_string(m_gov_pull_exhausted)
+             + " covered_peers=" + std::to_string(gov_covered_peer_count());
     }
     uint64_t gov_inv_offered_count() const { return m_gov_inv_offered; }
     uint64_t gov_inv_seen_count()    const { return m_gov_inv_seen; }
     uint64_t gov_pull_sent_count()   const { return m_gov_pull_sent; }
+    uint64_t gov_pull_retried_count() const { return m_gov_pull_retried; }
+    size_t   gov_inflight_count()    const { return m_gov_inflight.size(); }
+    size_t gov_covered_peer_count() const {
+        size_t n = 0;
+        for (const auto& [k, st] : m_gov_peer) if (st.covered) ++n;
+        return n;
+    }
+    bool gov_peer_covered(const std::string& key) const {
+        auto it = m_gov_peer.find(key);
+        return it != m_gov_peer.end() && it->second.covered;
+    }
+    /// R5 coverage seam: fires (peer_key, covered) whenever a peer's govsync
+    /// coverage proof flips (see GovPeerSync). main_dash routes it into
+    /// GovSyncStatus::note_govsync_answered / _unanswered.
+    void set_on_govsync_coverage(std::function<void(const std::string&, bool)> fn)
+    { m_on_govsync_coverage = std::move(fn); }
+    /// TEST/DEPLOYMENT SEAM: governance getdata retry timing (seconds).
+    void set_gov_pull_timing(int64_t timeout_secs, int64_t giveup_secs)
+    { m_gov_pull_timeout_secs = timeout_secs; m_gov_pull_giveup_secs = giveup_secs; }
 
     /// One greppable line: what the ingest lane asked for and what it got.
     /// received < pull_sent is normal (notfound, races, peers that drop);
@@ -1989,7 +2643,14 @@ public:
              + "/" + std::to_string(m_tx_retry_drained)
              + " dstx_inv=" + std::to_string(m_dstx_inv_seen)
              + " dstx_getdata=" + std::to_string(m_dstx_pull_sent)
-             + " dstx_received=" + std::to_string(m_dstx_received);
+             + " dstx_received=" + std::to_string(m_dstx_received)
+             + " drain_isdlock(asked/delivered)=" + std::to_string(m_lock_drain_pulled)
+             + "/" + std::to_string(m_lock_drain_delivered)
+             + " drain_tx_not_pulled=" + std::to_string(m_lock_drain_tx_skipped)
+             + " (seen_elsewhere/unseen/unwatched)="
+             + std::to_string(m_lock_drain_skipped_seen) + "/"
+             + std::to_string(m_lock_drain_skipped_unseen) + "/"
+             + std::to_string(m_lock_drain_skipped_unwatched);
     }
     uint64_t tx_received_count() const { return m_tx_received; }
     size_t   tx_pull_inflight()  const { return m_tx_pull_inflight.size(); }
@@ -2016,18 +2677,7 @@ public:
     /// their own re-request loops may keep ignoring the return value.
     bool request_block(const uint256& block_hash)
     {
-        // Announcer for a tip body; round-robin across the handshaked pool for
-        // a bulk/historical body (dashd IBD spread). select_block_peer records
-        // the chosen peer for the watchdog.
-        PeerSession* p = select_block_peer(block_hash);
-        if (!p) return false;
-        auto msg = message_getdata::make_raw(
-            {inventory_type(inventory_type::block, block_hash)});
-        p->write(msg);
-        // PR-0 instrumentation (record-only): stamp the tip/body getdata on the
-        // chosen carrier so the block reply can be timed. Pure telemetry.
-        p->note_request_sent(DatumClass::TipBody, arrival_now_ms());
-        return true;
+        return request_block_impl(block_hash, /*allow_compact=*/false);
     }
 
     /// Request a full block AND arm the lost-body watchdog for it (tip-follow
@@ -2048,15 +2698,20 @@ public:
     /// pump cadence can never push the watchdog's own timer out.
     bool request_block_tracked(const uint256& block_hash)
     {
-        const bool sent = request_block(block_hash);
+        // #968a: decided BEFORE the slot is armed, so "no other body in
+        // flight" (dashcore mapBlocksInFlight.size() == 1) reads the state
+        // without this request in it.
+        const bool allow_compact = compact_fetch_ready(block_hash);
+        const bool sent = request_block_impl(block_hash, allow_compact);
         const int64_t now = now_sec();
         for (auto& pb : m_pending_bodies)
             if (pb.hash == block_hash) {
                 if (sent) pb.last_req = now;
+                maybe_fanout_tip_body(block_hash);
                 return sent;
             }
         if (m_pending_bodies.size() >= effective_pending_cap())
-            m_pending_bodies.erase(m_pending_bodies.begin());   // oldest slot
+            drop_oldest_pending_body();
         PendingBody pb;
         pb.hash      = block_hash;
         pb.first_req = now;
@@ -2067,6 +2722,8 @@ public:
         // if it does not answer in time.
         pb.last_peer = m_last_requested_peer;
         m_pending_bodies.push_back(std::move(pb));
+        // A tip body whose header is already known: ask more peers now.
+        maybe_fanout_tip_body(block_hash);
         return sent;
     }
 
@@ -2210,6 +2867,60 @@ public:
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+    }
+
+    /// Tip-change SECOND carrier. send_getmnlistd() asks m_primary only, and a
+    /// peer that does not have the block yet does not answer: Dash Core
+    /// v24.0.5 sends nothing back for a diff it cannot build and scores the
+    /// asking peer 1 point (src/net_processing.cpp:5629-5651). On mainnet
+    /// 2026-12-07 the pinned primary left 7.6% of 829 tip asks unanswered for
+    /// more than 4 s. Ask one more peer, not the primary, at the same moment.
+    /// Both replies carry the same (base, target): the first is applied, the
+    /// second is the maintainer's "diff target already held" no-op, and a
+    /// reply that lands after a newer tip is the base-continuity reject that
+    /// keeps the state. Every reply is still checked against the block's own
+    /// cbTx before it is used.
+    ///
+    /// The peer that announced the block holds it, so it is asked first;
+    /// otherwise the next peer in rotation. This ask does NOT become
+    /// m_last_stateful_peer: that slot names the carrier a later re-ask
+    /// strikes as a non-server (send_getmnlistd_reask), and it must stay the
+    /// carrier of the rotating/fold ask, not this extra one.
+    ///
+    /// Incremental asks only: a ZERO base asks for the full list, too large to
+    /// ask for twice. Returns the peer asked, or empty when none qualified.
+    std::string send_getmnlistd_second(const uint256& base_block_hash,
+                                       const uint256& block_hash)
+    {
+        if (base_block_hash.IsNull()) return {};
+        PeerSession* p = nullptr;
+        if (PeerSession* a = announced_source(block_hash);
+            a && a != m_primary && dash::coin::getmnlistd_emit_eligible(a->version))
+            p = a;
+        // Else the same order as next_stateful_peer() (round-robin,
+        // block-serving peers first, the same capability filter), minus the
+        // primary. Not next_stateful_peer() itself: it skips the last carrier
+        // first, so with one other peer it would keep returning the primary.
+        const std::size_t n = m_pool.size();
+        for (int pass = 0; pass < 2 && !p; ++pass) {
+            for (std::size_t i = 0; i < n; ++i) {
+                PeerSession* c = m_pool[(m_stateful_rr + i) % n].get();
+                if (c == m_primary || !c->handshake.complete()) continue;
+                if (pass == 0 && !bulk_eligible(c)) continue;
+                if (!dash::coin::getmnlistd_emit_eligible(c->version)) continue;
+                m_stateful_rr = (m_stateful_rr + i + 1) % n;
+                p = c;
+                break;
+            }
+        }
+        if (!p) return {};
+        LOG_INFO << "[COIN-P2P] getmnlistd(second) -> peer=" << p->key
+                 << " base=" << base_block_hash.GetHex()
+                 << " target=" << block_hash.GetHex();
+        auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
+        p->write(msg);
+        p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+        return p->key;
     }
 
     /// TIMEOUT RE-ASK of the STATEFUL getmnlistd leg — the recovery half of
@@ -2511,7 +3222,222 @@ public:
             /*nHashFuncs=*/0u, /*nTweak=*/0u, /*nFlags=*/uint8_t{0});
         p->write(m);
         m_govsync_primed[p->key] = now;
+        // A fresh prime re-opens this peer's coverage proof: it must answer
+        // THIS prime (a new ssc) before it counts again.
+        auto& st = m_gov_peer[p->key];
+        st.primed = true;
+        st.ssc = false;
+        st.ssc_count = -1;
+        gov_set_covered(p->key, st, false);
         return true;
+    }
+
+    // ── E-SUPERBLOCK governance pull + coverage machinery ─────────────────
+
+    void gov_set_covered(const std::string& key, GovPeerSync& st, bool covered)
+    {
+        if (st.covered == covered) return;
+        st.covered = covered;
+        LOG_INFO << "[" << m_chain_label << "] govsync coverage "
+                 << (covered ? "PROVEN" : "revoked") << " for " << key
+                 << " (ssc=" << st.ssc_count << " announced=" << st.announced.size()
+                 << " pending=" << st.pending.size() << ")";
+        if (m_on_govsync_coverage) m_on_govsync_coverage(key, covered);
+    }
+
+    void gov_eval_coverage(const std::string& key, GovPeerSync& st)
+    {
+        // A zero-object answer only counts while we have never seen a single
+        // governance object from anyone: a peer that claims an empty set when
+        // objects demonstrably exist is not proof of anything (LOW).
+        const bool zero_ok = st.ssc_count > 0 || m_gov_objects_received_total == 0;
+        const bool c = st.primed && st.ssc && st.ssc_count >= 0 && zero_ok &&
+                       !st.overflow &&
+                       st.announced.size() >= static_cast<size_t>(st.ssc_count) &&
+                       st.pending.empty();
+        gov_set_covered(key, st, c);
+    }
+
+    bool gov_received(uint32_t type, const uint256& h) const
+    {
+        return m_gov_received.count({type, h}) != 0;
+    }
+
+    void gov_inflight_erase(std::map<GovKey, GovInflight>::iterator it)
+    {
+        auto pit = m_gov_inflight_per_peer.find(it->second.peer);
+        if (pit != m_gov_inflight_per_peer.end() && pit->second > 0 && --pit->second == 0)
+            m_gov_inflight_per_peer.erase(pit);
+        m_gov_inflight.erase(it);
+    }
+
+    /// (Re)assign an in-flight pull to `peer` at `now`.
+    void gov_inflight_assign(const GovKey& k, GovInflight& f, const std::string& peer, int64_t now)
+    {
+        if (!f.peer.empty()) {
+            auto pit = m_gov_inflight_per_peer.find(f.peer);
+            if (pit != m_gov_inflight_per_peer.end() && pit->second > 0 && --pit->second == 0)
+                m_gov_inflight_per_peer.erase(pit);
+        }
+        f.peer = peer;
+        f.at = now;
+        if (f.tried.size() < GOV_ANNOUNCERS_CAP) f.tried.insert(peer);
+        ++m_gov_inflight_per_peer[peer];
+        m_gov_inflight_order.emplace_back(now, k);
+    }
+
+    void gov_mark_received(uint32_t type, const uint256& h)
+    {
+        const auto k = std::make_pair(type, h);
+        if (auto it = m_gov_inflight.find(k); it != m_gov_inflight.end()) gov_inflight_erase(it);
+        if (type == static_cast<uint32_t>(inventory_type::govobject)) ++m_gov_objects_received_total;
+        if (m_gov_received.insert(k).second) {
+            m_gov_received_order.push_back(k);
+            while (m_gov_received_order.size() > GOV_RECEIVED_CAP) {
+                m_gov_received.erase(m_gov_received_order.front());
+                m_gov_received_order.pop_front();
+            }
+        }
+        if (type == static_cast<uint32_t>(inventory_type::govobject)) {
+            for (auto& [key, st] : m_gov_peer) {
+                if (st.pending.erase(h)) gov_eval_coverage(key, st);
+            }
+        }
+    }
+
+    void gov_on_announce(PeerSession* p, const inventory_type& inv, int64_t now,
+                         std::vector<inventory_type>& batch)
+    {
+        const uint32_t type = static_cast<uint32_t>(inv.m_type);
+        const auto k = std::make_pair(type, inv.m_hash);
+        if (inv.base_type() == inventory_type::govobject) {
+            auto& st = m_gov_peer[p->key];
+            const bool have = gov_received(type, inv.m_hash);
+            if (st.announced.size() >= GOV_ANNOUNCED_CAP ||
+                (!have && st.pending.size() >= GOV_PENDING_CAP)) {
+                // MED-B: more objects than any real network carries. Stop
+                // tracking for this connection, which can never cover.
+                st.overflow = true;
+            } else {
+                st.announced.insert(inv.m_hash);
+                if (!have) st.pending.insert(inv.m_hash);
+            }
+            gov_eval_coverage(p->key, st);
+        }
+        if (gov_received(type, inv.m_hash)) return;            // already have it
+        auto it = m_gov_inflight.find(k);
+        if (it == m_gov_inflight.end()) {
+            if (m_gov_inflight.size() >= GOV_INFLIGHT_CAP ||
+                m_gov_inflight_per_peer[p->key] >= GOV_INFLIGHT_PER_PEER_CAP) {
+                ++m_gov_pull_capped;                           // not asked at all
+                return;
+            }
+            GovInflight f;
+            f.created = now;
+            f.announcers.insert(p->key);
+            auto [nit, ok] = m_gov_inflight.emplace(k, std::move(f));
+            gov_inflight_assign(k, nit->second, p->key, now);
+            ++m_gov_inv_seen;
+            batch.emplace_back(inv.m_type, inv.m_hash);
+            return;
+        }
+        auto& f = it->second;
+        if (f.announcers.size() < GOV_ANNOUNCERS_CAP) f.announcers.insert(p->key);
+        if (!f.tried.count(p->key) && now - f.at >= m_gov_pull_timeout_secs &&
+            m_gov_inflight_per_peer[p->key] < GOV_INFLIGHT_PER_PEER_CAP) {
+            gov_inflight_assign(k, f, p->key, now);
+            ++m_gov_pull_retried;
+            batch.emplace_back(inv.m_type, inv.m_hash);
+        }
+    }
+
+    /// Pool tick: re-ask every timed-out governance pull from an announcer
+    /// that has not been tried; give an exhausted entry up after the give-up
+    /// window so a later announcement starts afresh. Pops only expired
+    /// deadlines (bounded per tick) — never walks the whole in-flight map.
+    void gov_retry_tick(int64_t now)
+    {
+        std::map<std::string, std::vector<inventory_type>> asks;
+        size_t budget = GOV_TICK_BUDGET;
+        while (budget-- > 0 && !m_gov_inflight_order.empty() &&
+               now - m_gov_inflight_order.front().first >= m_gov_pull_timeout_secs) {
+            const auto [at, k] = m_gov_inflight_order.front();
+            m_gov_inflight_order.pop_front();
+            auto it = m_gov_inflight.find(k);
+            if (it == m_gov_inflight.end() || it->second.at != at) continue;   // stale
+            auto& f = it->second;
+            std::string next;
+            for (const auto& a : f.announcers) {
+                if (f.tried.count(a)) continue;
+                if (m_gov_inflight_per_peer[a] >= GOV_INFLIGHT_PER_PEER_CAP) continue;
+                auto* s = find_session(a);
+                if (s && s->handshake.complete()) { next = a; break; }
+            }
+            if (!next.empty()) {
+                gov_inflight_assign(k, f, next, now);
+                ++m_gov_pull_retried;
+                asks[next].emplace_back(static_cast<inventory_type::inv_type>(k.first), k.second);
+                continue;
+            }
+            if (now - f.created >= m_gov_pull_giveup_secs) {
+                ++m_gov_pull_exhausted;
+                gov_inflight_erase(it);
+                continue;
+            }
+            f.at = now;                                  // check again later
+            m_gov_inflight_order.emplace_back(now, k);
+        }
+        for (auto& [key, invs] : asks) {
+            auto* s = find_session(key);
+            if (!s) continue;
+            // Dash Core MAX_INV_SZ: a getdata carries at most 50000 entries.
+            for (size_t off = 0; off < invs.size(); off += m_gov_getdata_chunk) {
+                const size_t n = std::min(m_gov_getdata_chunk, invs.size() - off);
+                std::vector<inventory_type> chunk(invs.begin() + off, invs.begin() + off + n);
+                m_gov_pull_sent += chunk.size();
+                auto getdata_msg = message_getdata::make_raw(chunk);
+                s->write(getdata_msg);
+            }
+        }
+    }
+
+    /// Mark an in-flight pull for immediate retry (front of the deadline queue).
+    void gov_inflight_retry_now(const GovKey& k, GovInflight& f)
+    {
+        f.at = 0;
+        m_gov_inflight_order.emplace_front(0, k);
+    }
+
+    /// TEST SEAM: getdata chunk size (Dash Core MAX_INV_SZ = 50000).
+    void set_gov_getdata_chunk_for_test(size_t n) { m_gov_getdata_chunk = n ? n : 1; }
+    int64_t govsync_reprime_secs() const { return m_govsync_reprime_secs; }
+    uint64_t gov_pull_capped_count() const { return m_gov_pull_capped; }
+    bool gov_peer_overflowed(const std::string& key) const {
+        auto it = m_gov_peer.find(key);
+        return it != m_gov_peer.end() && it->second.overflow;
+    }
+
+    void gov_forget_received(uint32_t type, const uint256& h)
+    {
+        if (m_gov_received.erase({type, h}) == 0) return;
+        // The order deque keeps the stale key; eviction of an absent key is a
+        // no-op erase, so the bound still holds.
+    }
+    void gov_forget_received_type(uint32_t type)
+    {
+        std::deque<GovKey> kept;
+        for (const auto& k : m_gov_received_order) {
+            if (k.first == type) m_gov_received.erase(k);
+            else kept.push_back(k);
+        }
+        m_gov_received_order.swap(kept);
+    }
+
+    PeerSession* find_session(const std::string& key)
+    {
+        for (auto& up : m_pool)
+            if (up->key == key) return up.get();
+        return nullptr;
     }
 
     /// TEST/DEPLOYMENT SEAM: the govsync-prime re-ask TTL, seconds. Default 3600
@@ -2521,23 +3447,80 @@ public:
 
     /// Per-object vote sync (E-SUPERBLOCK, routing class 2 for THIS leg): dashcore
     /// serves a governance object's VOTES only in reply to a govsync whose nProp
-    /// is that object's hash (CGovernanceManager::SyncSingleObjVotes). A
-    /// govsync(nProp=0) invs OBJECTS only, never their votes, so a trigger's
-    /// funding votes are unreachable until we ask for them by hash. Fired from the
-    /// govobj handler the moment a TRIGGER object is accepted, to every handshaked
-    /// peer so the tally can reach the funding threshold.
+    /// is that object's hash. A govsync(nProp=0) invs OBJECTS only, never their
+    /// votes, so a trigger's funding votes are unreachable until we ask for
+    /// them by hash. Fired from the govobj handler the moment a TRIGGER object
+    /// is accepted, and by the maintainer's C4 re-syncs at H - maturity window,
+    /// H - late lead and H - 2, to every handshaked peer.
     ///
-    /// FANOUT IS SAFE HERE (unlike the nProp=0 prime): SyncSingleObjVotes has NO
-    /// netfulfilledman gate and draws NO Misbehaving penalty — per-object vote
-    /// sync repeats are not punished — and the reply is bounded by one object's
-    /// vote set (the inv handler further collapses N-peer vote invs to one batched
-    /// getdata per vote). Multi-peer vote gathering is the tally defence: a single
-    /// peer withholding a trigger's funding votes must not hold the tally under the
-    /// funding threshold. It fires once per accepted trigger, so it is naturally
-    /// once-per-object, not churn-multiplied. Bloom filter empty (match none =>
-    /// send all votes for the object).
+    /// THE FILTER MUST BE NON-EMPTY. Dash Core v24 net_governance.cpp:116-162:
+    /// a nonzero nProp with an EMPTY bloom filter is an OBJECT FETCH (the peer
+    /// answers with the object's inv, never its votes); and before v24 an
+    /// empty filter made CBloomFilter::contains() return true for every vote
+    /// (bloom.cpp:72-75), so GetSyncableVoteInvs skipped them all. Either way
+    /// an empty filter yields ZERO votes. We send the smallest valid filter
+    /// that matches nothing: one zero byte, one hash function — every vote
+    /// hash misses it, so the peer streams the whole vote set.
+    ///
+    /// AT MOST ONCE PER (PEER, OBJECT) PER EXPIRY WINDOW: v24 records a vote
+    /// sync as a fulfilled request and punishes a repeat inside
+    /// nFulfilledRequestExpireTime with Misbehaving(20) (net_governance.cpp
+    /// 120-133). Each peer is skipped while its window runs; the reply is
+    /// bounded by one object's vote set. The vote-type inv dedup is forgotten
+    /// first so votes pulled-and-dropped inside the 600 s dedup TTL are pulled
+    /// again (a later trigger arrival must still get its votes).
     std::size_t send_govsync(const uint256& prop)
     {
+        const int64_t now = now_sec();
+        std::size_t sent = 0;
+        bool forgot = false;
+        for (auto& p : m_pool) {
+            if (!p->handshake.complete()) continue;
+            const auto key = std::make_pair(p->key, prop);
+            auto it = m_govsync_votes_sent.find(key);
+            if (it != m_govsync_votes_sent.end() && m_govsync_votes_resync_secs > 0 &&
+                now - it->second < m_govsync_votes_resync_secs) {
+                ++m_govsync_votes_skipped;
+                continue;
+            }
+            if (!forgot) {
+                // Gov invs bypass InvDedup; the "already received" set is what
+                // would suppress the re-announced votes. An explicit vote
+                // re-sync must be able to re-pull votes dropped earlier (e.g.
+                // past the orphan budget) — the maintainer's verified-vote
+                // memo keeps the re-pull from costing any BLS work.
+                gov_forget_received_type(static_cast<uint32_t>(inventory_type::govobjectvote));
+                forgot = true;
+            }
+            auto m = message_govsync::make_raw(
+                prop, std::vector<uint8_t>{0x00}, /*nHashFuncs=*/1u, /*nTweak=*/0u,
+                /*nFlags=*/uint8_t{0});
+            p->write(m);
+            m_govsync_votes_sent[key] = now;
+            ++sent;
+        }
+        // Bound the bookkeeping: entries older than the window are dead.
+        if (m_govsync_votes_sent.size() > 4096) {
+            for (auto it = m_govsync_votes_sent.begin(); it != m_govsync_votes_sent.end();) {
+                if (now - it->second >= m_govsync_votes_resync_secs) it = m_govsync_votes_sent.erase(it);
+                else ++it;
+            }
+        }
+        return sent;
+    }
+
+    /// Fetch a governance OBJECT we only know by hash (the parent of an orphan
+    /// vote): MNGOVERNANCESYNC nProp=hash with an EMPTY filter — exactly
+    /// dashd's own orphan-parent request (net_governance.cpp:47-61, 258-265).
+    /// v24 answers with the object's inv (not tracked as a fulfilled request,
+    /// net_governance.cpp:113-118 — no penalty); a pre-v24 peer treats it as a
+    /// vote sync whose empty filter matches every vote, i.e. sends nothing.
+    std::size_t send_govobject_fetch(const uint256& prop)
+    {
+        // MED-C: an explicit fetch must be able to pull an object we received
+        // before (and could not keep, e.g. its signer was not resolvable yet):
+        // forget the "already received" marker so the answering inv is pulled.
+        gov_forget_received(static_cast<uint32_t>(inventory_type::govobject), prop);
         std::size_t sent = 0;
         for (auto& p : m_pool) {
             if (!p->handshake.complete()) continue;
@@ -2548,6 +3531,12 @@ public:
         }
         return sent;
     }
+
+    /// DEPLOYMENT SEAM: the per-(peer, object) vote re-sync window, seconds.
+    /// Must be >= the network's nFulfilledRequestExpireTime (mainnet 3600,
+    /// testnet 300). 0 disables the guard (KATs).
+    void set_govsync_votes_resync_secs(int64_t secs) { m_govsync_votes_resync_secs = secs; }
+    uint64_t govsync_votes_skipped() const { return m_govsync_votes_skipped; }
 
     /// Relay a pre-serialized won block as a `block` P2P message (the embedded
     /// P2P-relay arm of the dual-path broadcaster).
@@ -2644,6 +3633,15 @@ public:
                             << service.to_string() << " — dropped";
             return;
         }
+        // dashcore fDisconnect: a peer flagged by Misbehaving() is not
+        // processed any further; the pool tick removes it.
+        if (!peer->disconnect_reason.empty())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '"
+                            << (rmsg ? rmsg->m_command : std::string("<null>"))
+                            << "' from " << peer->key << " (flagged for disconnect)";
+            return;
+        }
         m_active = peer;
         // Scope guard: the dispatch below can remove this peer (a handler that
         // errors the socket), and it can throw. m_active must be cleared either
@@ -2659,6 +3657,17 @@ public:
         // below has to be able to name what threw.
         const std::string cmd = rmsg ? rmsg->m_command : std::string("<null>");
 
+        // N1 (F3): a `block` our codec cannot decode is still that peer's
+        // ANSWER (the codec may be what is wrong). Its 80-byte header names the
+        // block; keep it before parse() consumes the payload.
+        std::array<unsigned char, 80> block_hdr{};
+        bool have_block_hdr = false;
+        if (cmd == "block" && rmsg && rmsg->m_data.size() >= block_hdr.size())
+        {
+            std::memcpy(block_hdr.data(), rmsg->m_data.data(), block_hdr.size());
+            have_block_hdr = true;
+        }
+
         p2p::Handler::result_t result;
         try
         {
@@ -2667,6 +3676,7 @@ public:
         {
             LOG_ERROR << "[" << m_chain_label << "] handle(" << cmd
                       << ") from " << peer->key << ": " << ec.what();
+            if (have_block_hdr) note_undecodable_block(peer, block_hdr);
             return;
         } catch (const std::out_of_range&)
         {
@@ -2706,6 +3716,9 @@ public:
             // why NOTHING may escape this function.
             LOG_ERROR << "[" << m_chain_label << "] parse('" << cmd
                       << "') threw: " << ec.what() << " — message dropped";
+            // R2: an allocation failure is ours, not a property of the bytes.
+            if (have_block_hdr && !dynamic_cast<const std::bad_alloc*>(&ec))
+                note_undecodable_block(peer, block_hdr);
             return;
         }
 
@@ -2974,6 +3987,859 @@ private:
         return p;
     }
 
+    // ── #968a BIP 152 compact blocks: request side ───────────────────────
+
+    /// One body getdata to `p`: MSG_CMPCT_BLOCK (Dash 20) when `cmpct`, else
+    /// MSG_BLOCK. Every block-body getdata goes through here (or through
+    /// request_blocks_from's batch), so the ask ledger that decides delivery
+    /// credit sees all of them.
+    void send_block_getdata(PeerSession* p, const uint256& hash, bool cmpct)
+    {
+        const auto type = cmpct ? DASH_MSG_CMPCT_BLOCK : inventory_type::block;
+        auto msg = message_getdata::make_raw({inventory_type(type, hash)});
+        p->write(msg);
+        note_body_ask(hash, p->key);
+        if (cmpct)
+        {
+            m_cmpct_requested[hash] = CmpctAsk{p->key, now_sec()};
+            ++m_cmpct_requests;
+            // Bounded: normally one entry (compact is only asked with nothing
+            // else in flight); drop the oldest if stale entries pile up.
+            while (m_cmpct_requested.size() > MAX_BLOCKS_IN_TRANSIT_PER_PEER)
+            {
+                auto oldest = m_cmpct_requested.begin();
+                for (auto it = m_cmpct_requested.begin(); it != m_cmpct_requested.end(); ++it)
+                    if (it->second.at < oldest->second.at) oldest = it;
+                m_cmpct_requested.erase(oldest);
+            }
+        }
+    }
+
+    bool request_block_impl(const uint256& block_hash, bool allow_compact)
+    {
+        tip_fanout_close_on_request(block_hash);
+        // Announcer for a tip body; round-robin across the handshaked pool for
+        // a bulk/historical body (dashd IBD spread). select_block_peer records
+        // the chosen peer for the watchdog.
+        PeerSession* p = select_block_peer(block_hash);
+        if (!p) return false;
+        // dashcore HeadersDirectFetchBlocks: MSG_CMPCT_BLOCK only from a peer
+        // that told us it provides compact blocks (m_provides_cmpctblocks).
+        const bool cmpct = allow_compact && m_cmpct_neg.supports_compact(p->key);
+        send_block_getdata(p, block_hash, cmpct);
+        // PR-0 instrumentation (record-only): stamp the tip/body getdata on the
+        // chosen carrier so the block reply can be timed. Pure telemetry.
+        p->note_request_sent(DatumClass::TipBody, arrival_now_ms());
+        return true;
+    }
+
+    /// dashcore HeadersDirectFetchBlocks asks for a block as MSG_CMPCT_BLOCK
+    /// when: we are not -blocksonly (our mempool can fill it), the peer
+    /// provides compact blocks (checked per peer in request_block_impl), it is
+    /// the ONE block to fetch and the only block in flight
+    /// (mapBlocksInFlight.size() == 1), and its parent's body is connected
+    /// (pprev->IsValid(BLOCK_VALID_CHAIN)). Ours: compact enabled, no tracked
+    /// body in flight, and the parent is our best delivered body. When the
+    /// header is not known yet (the inv path asks for the body together with
+    /// its getheaders), "parent connected" reads as "our bodies are caught up
+    /// with our headers", so the announced block is the next tip.
+    bool compact_fetch_ready(const uint256& hash) const
+    {
+        if (!compact_blocks_enabled()) return false;
+        if (!m_pending_bodies.empty()) return false;
+        if (!m_body_tip) return false;
+        if (have_body(hash)) return false;
+        if (auto e = m_cmpct_view.lookup(hash))
+            return e->prev_hash == m_body_tip->hash;
+        return m_cmpct_view.tip_hash() == m_body_tip->hash;
+    }
+
+    void note_body_ask(const uint256& h, const std::string& key)
+    {
+        auto& v = m_body_asks[h];
+        if (v.empty()) m_body_ask_order.push_back(h);
+        if (std::find(v.begin(), v.end(), key) == v.end()) v.push_back(key);
+        while (m_body_ask_order.size() > BODY_ASK_CAP)
+        {
+            m_body_asks.erase(m_body_ask_order.front());
+            m_body_ask_order.pop_front();
+        }
+    }
+
+    /// The body for `h` landed from `key`: was that peer asked for it? Only
+    /// THAT peer's ask is consumed. A delivery from a peer we did not ask
+    /// leaves every other peer's ask (and its credit) where it was.
+    bool take_body_ask(const uint256& h, const std::string& key)
+    {
+        auto it = m_body_asks.find(h);
+        if (it == m_body_asks.end()) return false;
+        auto k = std::find(it->second.begin(), it->second.end(), key);
+        if (k == it->second.end()) return false;
+        it->second.erase(k);
+        if (it->second.empty()) m_body_asks.erase(it);
+        return true;
+    }
+
+    /// Did we ask `key` for the body of `h`? Leaves the ask in place.
+    bool has_body_ask(const uint256& h, const std::string& key) const
+    {
+        auto it = m_body_asks.find(h);
+        return it != m_body_asks.end()
+            && std::find(it->second.begin(), it->second.end(), key) != it->second.end();
+    }
+
+    static bool answered_unbound(const PendingBody& pb, const std::string& key)
+    {
+        return std::find(pb.unbound_from.begin(), pb.unbound_from.end(), key)
+               != pb.unbound_from.end();
+    }
+
+    /// N1: a peer to ask for `pb`'s body that has NOT already answered it with
+    /// a non-binding body, and is not `avoid`. A tip slot prefers the
+    /// announcer; a head-of-line slot only takes bulk-eligible peers. Either
+    /// then prefers the best demonstrated deliverer. nullptr when every usable
+    /// peer has answered: only then do the re-asks fall back to answered peers
+    /// and back off.
+    PeerSession* fresh_body_peer(const PendingBody& pb, const std::string& avoid)
+    {
+        auto usable = [&](PeerSession* q) {
+            return q && q->handshake.complete() && q->disconnect_reason.empty()
+                   && q->key != avoid && !answered_unbound(pb, q->key)
+                   && (!pb.hol || bulk_eligible(q));
+        };
+        if (!pb.hol)
+            if (PeerSession* a = announced_source(pb.hash); usable(a)) return a;
+        PeerSession* best = nullptr;
+        uint64_t best_n = 0;
+        for (auto& up : m_pool)
+        {
+            PeerSession* q = up.get();
+            if (!usable(q)) continue;
+            auto it = m_peer_bodies_delivered.find(q->key);
+            const uint64_t n = it == m_peer_bodies_delivered.end() ? 0 : it->second;
+            if (!best || n > best_n) { best = q; best_n = n; }
+        }
+        return best;
+    }
+
+    /// N1 (F3): a `block` from `p` that our codec could not decode. Its header
+    /// (the first 80 bytes, kept before parse) names the block; to the
+    /// watchdog this is an answer like a body that does not bind, not a stall.
+    void note_undecodable_block(PeerSession* p, const std::array<unsigned char, 80>& hdr)
+    {
+        const uint256 h = dash::crypto::hash_x11(
+            std::span<const unsigned char>(hdr.data(), hdr.size()));
+        ++m_bodies_undecodable;
+        note_unbound_answer(p, h);
+    }
+
+    /// N1: the full body for `h` that `p` sent does not bind to its header, or
+    /// could not be decoded at all (note_undecodable_block).
+    ///
+    /// dashcore punishes that (BLOCK_MUTATED, Misbehaving 100), because its
+    /// own txids are right by definition. Ours may not be: a tx type or
+    /// version we hash or decode unlike Dash Core makes EVERY honest peer's
+    /// body fail, and blaming the carrier as a staller would evict the honest
+    /// pool one peer at a time. So a non-binding answer to OUR ask is an
+    /// answer, not a stall:
+    ///  - the peer is remembered on the slot, never counted as a staller and
+    ///    never re-asked while a peer that has not answered remains
+    ///    (fresh_body_peer); a peer that stays SILENT is still a staller;
+    ///  - each such answer re-asks a fresh peer at once;
+    ///  - SELF_BIND_FAULT_PEERS distinct answerers (or every handshaked peer,
+    ///    in a smaller pool) latch SELF-BIND-FAULT: a loud alert. The body
+    ///    never reaches the ingest legs, so the embedded arm stays fail-closed
+    ///    on it; once every peer has answered, re-asks back off to
+    ///    BODY_STALL_TIMEOUT_MAX;
+    ///  - when a body for `h` does bind, the others were not the block, and
+    ///    blame_unbound_answerers() applies dashcore's penalty, unless the
+    ///    slot latched (then our own codec was in doubt: no penalty).
+    /// A body nobody asked `p` for is only dropped, as before.
+    void note_unbound_answer(PeerSession* p, const uint256& h)
+    {
+        if (!p || !has_body_ask(h, p->key)) return;
+        PendingBody* pb = nullptr;
+        for (auto& s : m_pending_bodies)
+            if (s.hash == h) { pb = &s; break; }
+        if (!pb)
+        {
+            // Tip-body fan-out: a body for this header already bound and was
+            // folded, so this answer to our own request is not that block
+            // (dashcore BLOCK_MUTATED). The penalty is this peer's alone.
+            // Unless N1 rule F4 holds: the slot had latched SELF-BIND-FAULT
+            // before the fold, or SELF_BIND_FAULT_PEERS distinct peers (the
+            // slot's own answerers included) have answered so: our own codec
+            // is in doubt, and nobody is penalised.
+            auto* e = m_tip_fanout.find(h);
+            if (!e || !e->won || e->closed || !take_body_ask(h, p->key)) return;
+            if (e->unbound_peers.size() < UNBOUND_FROM_CAP
+                && std::find(e->unbound_peers.begin(), e->unbound_peers.end(), p->key)
+                       == e->unbound_peers.end())
+                e->unbound_peers.push_back(p->key);
+            const size_t latch_at = std::max<size_t>(
+                1, std::min<size_t>(SELF_BIND_FAULT_PEERS, handshaked_peer_count()));
+            if (!e->latched && e->unbound_peers.size() >= latch_at)
+            {
+                e->latched = true;
+                ++m_self_bind_faults;
+                LOG_ERROR << "[" << m_chain_label << "] SELF-BIND-FAULT body "
+                          << h.GetHex().substr(0, 16) << "... after it was folded: "
+                          << e->unbound_peers.size()
+                          << " distinct peers answered with a body that does not bind or"
+                             " does not decode. Suspect our own txid/codec; nobody is"
+                             " penalised for this body.";
+            }
+            if (e->latched) return;
+            ++m_unbound_blamed;
+            misbehaving(p, 100, "block body " + h.GetHex().substr(0, 16)
+                                + "... did not bind to its header; " + e->won_peer
+                                + "'s did");
+            return;
+        }
+        if (!answered_unbound(*pb, p->key))
+        {
+            if (pb->unbound_from.size() >= UNBOUND_FROM_CAP)
+                pb->unbound_from.erase(
+                    std::remove_if(pb->unbound_from.begin(), pb->unbound_from.end(),
+                                   [this](const std::string& k) { return !holds_key(k); }),
+                    pb->unbound_from.end());
+            if (pb->unbound_from.size() < UNBOUND_FROM_CAP)
+                pb->unbound_from.push_back(p->key);
+            else
+                pb->answers_overflow = true;
+        }
+        const bool was_carrier = pb->last_peer == p->key;
+        // It answered: the stall window that follows has nobody to blame.
+        if (was_carrier) { pb->last_peer.clear(); pb->carrier_answered = true; }
+
+        const size_t latch_at = std::max<size_t>(
+            1, std::min<size_t>(SELF_BIND_FAULT_PEERS, handshaked_peer_count()));
+        if (!pb->self_bind_fault && pb->unbound_from.size() >= latch_at)
+        {
+            pb->self_bind_fault = true;
+            ++m_self_bind_faults;
+            std::string from;
+            for (const auto& k : pb->unbound_from) from += (from.empty() ? "" : ",") + k;
+            LOG_ERROR << "[" << m_chain_label << "] SELF-BIND-FAULT body "
+                      << h.GetHex() << ": " << pb->unbound_from.size()
+                      << " distinct peers answered with a body that does not bind to"
+                         " its header merkle root or does not decode (" << from
+                      << "). Suspect our own txid/codec (or forging peers). No"
+                         " answering peer is evicted for this body; the block is not"
+                         " ingested (embedded arm fail-closed on it) until a body binds.";
+        }
+        if (!was_carrier) return;
+        if (pb->answers_overflow) { pb->last_req = now_sec(); return; }   // R1: back off only
+
+        // Tip-body fan-out in flight: a peer it asked while that peer was a
+        // known holder, at most kTipBodyFanoutAwaitMs ago, is about to
+        // deliver; it becomes the carrier the watchdog times and nothing is
+        // sent again. Any other fan-out request may have been dropped (dashd
+        // ignores a getdata for a block it does not hold yet), so the next
+        // peer is asked at once: a peer not asked yet (a known holder first),
+        // and only then the usual choice, which may repeat a fan-out request.
+        TipFanoutEntry* fan = open_tip_fanout(h);
+        if (fan)
+            if (const TipFanoutAsk* a = recent_holder_ask(*fan, *pb, p->key, m_now_ms_fn()))
+            {
+                // Its stall window runs from when it was asked, not from now.
+                PeerSession* q = find_peer(a->key);
+                pb->last_req = std::min(now_sec(), a->sent_sec);
+                pb->last_peer = q->key;
+                pb->carrier_answered = false;
+                if (!pb->hol) pb->stall_timeout = BODY_STALL_TIMEOUT_INIT;
+                LOG_INFO << "[" << m_chain_label << "] cause=body-unbound-await peer="
+                         << q->key << " hash=" << h.GetHex().substr(0, 16)
+                         << "... after a non-binding answer from " << p->key
+                         << " (a holder the tip-body fan-out asked just now)";
+                return;
+            }
+
+        // Ask a peer that has not answered yet for the full body now, instead
+        // of waiting out a stall window. None left: the watchdog re-asks an
+        // answered peer when due, with a doubling window, blaming nobody.
+        PeerSession* target = fan ? unasked_body_peer(*pb, p->key, /*holders_only=*/false) : nullptr;
+        if (!target) target = fresh_body_peer(*pb, p->key);
+        if (!target) { pb->last_req = now_sec(); return; }
+        send_block_getdata(target, h, /*cmpct=*/false);
+        ++pb->rerequests;
+        ++m_body_rerequests_total;
+        pb->last_req = now_sec();
+        pb->last_peer = target->key;
+        pb->carrier_answered = false;
+        // A tip slot gives the fresh peer the full fast window. A head-of-line
+        // slot keeps its adaptive window (F6): resetting it on every answer
+        // would keep a SILENT carrier below the disconnect mark for ever.
+        if (!pb->hol) pb->stall_timeout = BODY_STALL_TIMEOUT_INIT;
+        LOG_INFO << "[" << m_chain_label << "] cause=body-unbound-reask attempt="
+                 << pb->rerequests << " peer=" << target->key << " hash="
+                 << h.GetHex().substr(0, 16) << "... after a non-binding answer from "
+                 << p->key;
+    }
+
+    /// N1: a body for `pb.hash` bound, delivered by `deliverer`. Every OTHER
+    /// peer that answered with a non-binding body sent something that is not
+    /// this block, so dashcore's BLOCK_MUTATED penalty now applies to it.
+    void blame_unbound_answerers(const PendingBody& pb, const std::string& deliverer)
+    {
+        // F4: a latched slot means our own txid/codec was in doubt. A body that
+        // binds under that same codec does not prove the others forged, so a
+        // latched slot clears without any penalty.
+        if (pb.self_bind_fault)
+        {
+            LOG_WARNING << "[" << m_chain_label << "] SELF-BIND-FAULT cleared: body "
+                        << pb.hash.GetHex().substr(0, 16) << "... bound from "
+                        << deliverer << " after " << pb.unbound_from.size()
+                        << " non-binding answers; no penalty (the slot latched)";
+            return;
+        }
+        for (const auto& k : pb.unbound_from)
+        {
+            if (k == deliverer) continue;
+            PeerSession* q = find_peer(k);
+            if (!q) continue;
+            ++m_unbound_blamed;
+            misbehaving(q, 100, "block body " + pb.hash.GetHex().substr(0, 16)
+                                + "... did not bind to its header; " + deliverer
+                                + "'s did");
+        }
+    }
+
+    bool have_body(const uint256& h) const { return m_recent_bodies.count(h) != 0; }
+
+    void note_body_delivered(const uint256& h)
+    {
+        if (m_recent_bodies.insert(h).second)
+        {
+            m_recent_body_order.push_back(h);
+            while (m_recent_body_order.size() > RECENT_BODIES_CAP)
+            {
+                m_recent_bodies.erase(m_recent_body_order.front());
+                m_recent_body_order.pop_front();
+            }
+        }
+        if (!m_cmpct_view) return;
+        if (auto e = m_cmpct_view.lookup(h))
+            if (!m_body_tip || e->chain_work > m_body_tip->work)
+                m_body_tip = BodyTip{h, e->height, e->chain_work};
+    }
+
+    // ── tip-body fan-out (tip_body_fanout.hpp) ───────────────────────────
+
+    using TipFanoutEntry = dash::coin::TipBodyFanoutLedger<uint256>::Entry;
+    using TipFanoutAsk   = dash::coin::TipBodyFanoutLedger<uint256>::Ask;
+
+    /// `key` holds block `h`: it announced it, or sent it as its newest header.
+    void note_block_holder(const uint256& h, const std::string& key)
+    {
+        if (h.IsNull() || key.empty()) return;
+        for (auto& bh : m_block_holders)
+            if (bh.hash == h)
+            {
+                if (bh.keys.size() < UNBOUND_FROM_CAP
+                    && std::find(bh.keys.begin(), bh.keys.end(), key) == bh.keys.end())
+                    bh.keys.push_back(key);
+                return;
+            }
+        if (m_block_holders.size() >= BLOCK_HOLDERS_CAP) m_block_holders.pop_front();
+        m_block_holders.push_back(BlockHolders{h, {key}});
+    }
+
+    bool is_block_holder(const uint256& h, const std::string& key) const
+    {
+        for (const auto& bh : m_block_holders)
+            if (bh.hash == h)
+                return std::find(bh.keys.begin(), bh.keys.end(), key) != bh.keys.end();
+        return false;
+    }
+
+    PendingBody* pending_slot(const uint256& h)
+    {
+        for (auto& pb : m_pending_bodies) if (pb.hash == h) return &pb;
+        return nullptr;
+    }
+
+    /// Fan-out requests counted against the global cap: sent for a body
+    /// still wanted (entry not won, not closed), less than
+    /// kTipBodyFanoutActiveMs ago, to a peer we still hold that has not
+    /// delivered a body for it. `except`, when given, is left out.
+    int tip_fanout_outstanding(int64_t now_ms, const TipFanoutAsk* except = nullptr) const
+    {
+        int n = 0;
+        m_tip_fanout.for_each_open([&](const TipFanoutEntry& e) {
+            for (const auto& a : e.fanout)
+                if (&a != except && now_ms - a.sent_ms < dash::coin::kTipBodyFanoutActiveMs
+                    && holds_key(a.key) && has_body_ask(e.hash, a.key))
+                    ++n;
+        });
+        return n;
+    }
+
+    /// The entry for `h` while it still waits for its first body.
+    TipFanoutEntry* open_tip_fanout(const uint256& h)
+    {
+        auto* e = m_tip_fanout.find(h);
+        return (e && !e->won && !e->closed) ? e : nullptr;
+    }
+
+    /// Take on `hash` as a tip body and ask up to K more peers for it, when it
+    /// is the tip body (tip_fanout_eligible). Idempotent per hash: called when
+    /// a header batch moves the best header and when a tip body is tracked.
+    void maybe_fanout_tip_body(const uint256& hash)
+    {
+        const int k = dash::coin::tip_body_fanout_k();
+        if (k <= 0 || hash.IsNull() || !m_cmpct_view) return;
+        if (m_tip_fanout.find(hash)) return;
+        dash::coin::TipFanoutFacts f;
+        const auto entry = m_cmpct_view.lookup(hash);
+        const auto best  = m_cmpct_view.lookup(m_cmpct_view.tip_hash());
+        f.header_known = entry.has_value() && best.has_value();
+        if (f.header_known)
+        {
+            f.height = entry->height;
+            f.best_header_height = best->height;
+        }
+        f.have_body_tip   = m_body_tip.has_value();
+        f.body_tip_height = m_body_tip ? m_body_tip->height : 0;
+        f.have_body       = have_body(hash);
+        const PendingBody* pb = pending_slot(hash);
+        f.tracked         = pb != nullptr;
+        f.head_of_line    = (pb && pb->hol) || (!m_hol_hash.IsNull() && m_hol_hash == hash);
+        const auto skip = dash::coin::tip_fanout_eligible(f, k);
+        if (skip != dash::coin::TipFanoutSkip::None)
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out skipped for "
+                            << hash.GetHex().substr(0, 16) << "...: "
+                            << dash::coin::tip_fanout_skip_name(skip);
+            return;
+        }
+        const int64_t now_ms = m_now_ms_fn();
+        auto& e = m_tip_fanout.begin(hash, f.height, now_ms,
+            [this](TipFanoutEntry& old) { if (!old.reported) tip_fanout_report(old); });
+        ++m_tip_fanout_started;
+        tip_fanout_send(e, k, now_ms, nullptr);
+    }
+
+    /// getdata(MSG_BLOCK) for `e` to the best peers not asked yet, within the
+    /// per-hash and global caps. With `only`, that peer alone is considered
+    /// (it just announced the block).
+    void tip_fanout_send(TipFanoutEntry& e, int k, int64_t now_ms, PeerSession* only)
+    {
+        const int sent = static_cast<int>(e.fanout.size());
+        const int budget = dash::coin::tip_fanout_budget(
+            k, sent, tip_fanout_outstanding(now_ms), m_tip_fanout_global_cap);
+        if (budget < k - sent) ++m_tip_fanout_capped;   // the global cap held some back
+        if (budget <= 0) return;
+        const PeerSession* announcer = announced_source(e.hash);
+        std::vector<dash::coin::TipFanoutCandidate> cands;
+        cands.reserve(m_pool.size());
+        for (auto& up : m_pool)
+        {
+            PeerSession* q = up.get();
+            if (only && q != only) continue;
+            dash::coin::TipFanoutCandidate c;
+            c.key    = q->key;
+            c.usable = q->handshake.complete() && q->disconnect_reason.empty()
+                       && can_serve_blocks(q) && q != announcer;
+            c.asked  = has_body_ask(e.hash, q->key)
+                       || dash::coin::TipBodyFanoutLedger<uint256>::find_ask(e, q->key) != nullptr;
+            c.holds  = is_block_holder(e.hash, q->key);
+            const auto& lat = q->delivery.get(DatumClass::TipBody);
+            c.has_latency = lat.has_sample();
+            c.latency_ms  = lat.ewma_ms();
+            auto it = m_peer_bodies_delivered.find(q->key);
+            c.delivered = it == m_peer_bodies_delivered.end() ? 0 : it->second;
+            cands.push_back(std::move(c));
+        }
+        const auto keys = dash::coin::select_tip_fanout_peers(std::move(cands), budget);
+        for (const auto& key : keys)
+        {
+            PeerSession* q = find_peer(key);
+            if (!q) continue;
+            const bool holder = is_block_holder(e.hash, key);
+            send_block_getdata(q, e.hash, /*cmpct=*/false);
+            q->note_request_sent(DatumClass::TipBody, arrival_now_ms());
+            TipFanoutAsk a;
+            a.key = key;
+            a.sent_ms = now_ms;
+            a.sent_sec = now_sec();
+            a.holder = holder;
+            e.fanout.push_back(std::move(a));
+            ++m_tip_fanout_requests;
+        }
+        if (!keys.empty())
+        {
+            std::string to;
+            for (const auto& key : keys) to += (to.empty() ? "" : ",") + key;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out h=" << e.height
+                            << " " << e.hash.GetHex().substr(0, 16) << "... getdata(block) to "
+                            << to << " (" << e.fanout.size() << "/" << k << ")";
+        }
+    }
+
+    /// `p` shows it holds block `h` (a block inv, the newest header of a
+    /// batch, a cmpctblock). While the tip body is still wanted:
+    ///  * asked by the fan-out before it was known to hold the block: dashd
+    ///    drops a getdata for a block it does not hold yet, so it is asked
+    ///    once more (same place among the K; the global cap still applies);
+    ///  * not asked yet: asked, within the per-hash and global caps.
+    void tip_fanout_on_holder(const uint256& h, PeerSession* p)
+    {
+        if (dash::coin::tip_body_fanout_k() <= 0 || !p) return;
+        note_block_holder(h, p->key);
+        TipFanoutEntry* e = open_tip_fanout(h);
+        if (!e) return;
+        const int64_t now_ms = m_now_ms_fn();
+        if (TipFanoutAsk* a = dash::coin::TipBodyFanoutLedger<uint256>::find_ask(*e, p->key))
+        {
+            if (a->holder || a->reasked || !has_body_ask(h, p->key)) return;
+            // It already answered (with a body that does not bind): N1 never
+            // re-asks an answerer while the watchdog has others to ask.
+            if (const PendingBody* pb = pending_slot(h); pb && answered_unbound(*pb, p->key))
+                return;
+            if (!p->handshake.complete() || !p->disconnect_reason.empty()) return;
+            if (tip_fanout_outstanding(now_ms, a) >= m_tip_fanout_global_cap)
+            {
+                ++m_tip_fanout_capped;
+                return;
+            }
+            send_block_getdata(p, h, /*cmpct=*/false);
+            p->note_request_sent(DatumClass::TipBody, arrival_now_ms());
+            a->holder = true;
+            a->reasked = true;
+            a->sent_ms = now_ms;
+            a->sent_sec = now_sec();
+            ++m_tip_fanout_requests;
+            ++m_tip_fanout_reasks;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out: " << p->key
+                            << " now holds " << h.GetHex().substr(0, 16)
+                            << "... and was asked before it did: asked once more";
+            return;
+        }
+        tip_fanout_send(*e, dash::coin::tip_body_fanout_k(), now_ms, p);
+    }
+
+    /// A copy of a body whose first copy the fan-out already handed to the
+    /// ingest legs. It is an answer to our own request: counted as a
+    /// duplicate and dropped, never as unsolicited and never held against the
+    /// peer. Returns false when `h` is not such a body.
+    bool tip_fanout_drop_copy(const uint256& h, PeerSession* p, bool via_compact,
+                              bool consume_ask)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (!e || !e->won || e->closed) return false;
+        if (consume_ask) take_body_ask(h, p->key);
+        ++e->duplicates;
+        ++m_tip_fanout_duplicates;
+        LOG_DEBUG_COIND << "[" << m_chain_label << "] tip body " << h.GetHex().substr(0, 16)
+                        << "... copy from " << p->key << (via_compact ? " (compact)" : "")
+                        << " dropped: the first copy was already folded";
+        return true;
+    }
+
+    /// The body for `h` is being handed to the ingest legs.
+    void tip_fanout_note_win(const uint256& h, const std::string& key, bool via_compact)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (!e || e->won || e->closed) return;
+        e->won = true;
+        e->won_ms = m_now_ms_fn();
+        e->won_compact = via_compact;
+        e->won_peer = key;
+        e->won_by_fanout =
+            dash::coin::TipBodyFanoutLedger<uint256>::find_ask(*e, key) != nullptr;
+        if (e->won_by_fanout) ++m_tip_fanout_wins;
+    }
+
+    /// An explicit request for a body after its first copy was folded: the
+    /// caller wants it delivered again, so later copies are no longer dropped.
+    void tip_fanout_close_on_request(const uint256& h)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (e && e->won) e->closed = true;
+    }
+
+    /// A peer the fan-out asked for `pb`'s body that is worth waiting for: it
+    /// was a known holder of the block when asked, was asked at most
+    /// kTipBodyFanoutAwaitMs ago, has not answered, and is not `avoid`. The
+    /// best deliverer first. nullptr: ask another peer at once.
+    const TipFanoutAsk* recent_holder_ask(const TipFanoutEntry& e, const PendingBody& pb,
+                                          const std::string& avoid, int64_t now_ms)
+    {
+        const TipFanoutAsk* best = nullptr;
+        uint64_t best_n = 0;
+        for (const auto& a : e.fanout)
+        {
+            if (!a.holder || now_ms - a.sent_ms > dash::coin::kTipBodyFanoutAwaitMs) continue;
+            if (a.key == avoid || answered_unbound(pb, a.key) || !has_body_ask(pb.hash, a.key))
+                continue;
+            PeerSession* q = find_peer(a.key);
+            if (!q || !q->handshake.complete() || !q->disconnect_reason.empty()) continue;
+            auto it = m_peer_bodies_delivered.find(q->key);
+            const uint64_t n = it == m_peer_bodies_delivered.end() ? 0 : it->second;
+            if (!best || n > best_n) { best = &a; best_n = n; }
+        }
+        return best;
+    }
+
+    /// A peer not asked for `pb`'s body yet that serves blocks, has not
+    /// answered it, and is not `avoid`: the announcer first, then the peers
+    /// known to hold the block, then the rest in pool order. With
+    /// `holders_only`, only the announcer and known holders qualify.
+    PeerSession* unasked_body_peer(const PendingBody& pb, const std::string& avoid,
+                                   bool holders_only)
+    {
+        auto usable = [&](PeerSession* q) {
+            return q && q->handshake.complete() && q->disconnect_reason.empty()
+                   && can_serve_blocks(q) && q->key != avoid
+                   && !has_body_ask(pb.hash, q->key) && !answered_unbound(pb, q->key);
+        };
+        if (PeerSession* a = announced_source(pb.hash); usable(a)) return a;
+        for (auto& up : m_pool)
+            if (usable(up.get()) && is_block_holder(pb.hash, up->key)) return up.get();
+        if (holders_only) return nullptr;
+        for (auto& up : m_pool)
+            if (usable(up.get())) return up.get();
+        return nullptr;
+    }
+
+    /// Any peer we still hold has an unanswered body request for `h`.
+    bool body_copies_pending(const uint256& h) const
+    {
+        auto it = m_body_asks.find(h);
+        if (it == m_body_asks.end()) return false;
+        for (const auto& k : it->second) if (holds_key(k)) return true;
+        return false;
+    }
+
+    /// One INFO line per tip body: header -> first body -> first template,
+    /// which path and peer delivered the first body, and how many copies
+    /// followed it.
+    void tip_fanout_report(TipFanoutEntry& e)
+    {
+        e.reported = true;
+        TipBodyReport r;
+        r.hash = e.hash;
+        r.height = e.height;
+        r.won = e.won;
+        r.won_compact = e.won_compact;
+        r.won_peer = e.won_peer;
+        r.won_by_fanout = e.won_by_fanout;
+        r.fanout_sent = static_cast<int>(e.fanout.size());
+        r.duplicates = e.duplicates;
+        if (e.won) r.header_to_body_ms = std::max<int64_t>(0, e.won_ms - e.started_ms);
+        if (e.won && e.template_seen)
+        {
+            r.body_to_template_ms   = std::max<int64_t>(0, e.template_ms - e.won_ms);
+            r.header_to_template_ms = std::max<int64_t>(0, e.template_ms - e.started_ms);
+        }
+        m_last_tip_report = r;
+        ++m_tip_fanout_reports;
+        auto ms = [](int64_t v) { return v < 0 ? std::string("none") : std::to_string(v); };
+        LOG_INFO << "[" << m_chain_label << "] tip-body h=" << r.height << " "
+                 << r.hash.GetHex().substr(0, 16) << "..."
+                 << " header_to_body_ms=" << ms(r.header_to_body_ms)
+                 << " body_to_template_ms=" << ms(r.body_to_template_ms)
+                 << " header_to_template_ms=" << ms(r.header_to_template_ms)
+                 << " first_body=" << (r.won ? (r.won_compact ? "cmpct" : "full") : "none")
+                 << " peer=" << (r.won ? r.won_peer : std::string("none"))
+                 << " fanout_peer=" << (r.won_by_fanout ? 1 : 0)
+                 << " fanout_sent=" << r.fanout_sent << "/" << dash::coin::tip_body_fanout_k()
+                 << " duplicates=" << r.duplicates;
+    }
+
+    /// Pool tick: write the latency line once the first template was seen
+    /// and the copies settled (or after the report window), then retire old
+    /// entries.
+    void tip_fanout_tick(int64_t now_ms)
+    {
+        if (m_tip_fanout.size() == 0) return;
+        m_tip_fanout.for_each([&](TipFanoutEntry& e) {
+            if (e.reported) return;
+            const bool settled = e.won
+                && (now_ms - e.won_ms >= dash::coin::kTipBodyFanoutSettleMs
+                    || !body_copies_pending(e.hash));
+            if ((e.template_seen && settled)
+                || (e.won && now_ms - e.won_ms >= dash::coin::kTipBodyFanoutReportAfterMs)
+                || (!e.won && now_ms - e.started_ms >= dash::coin::kTipBodyFanoutGiveUpMs))
+                tip_fanout_report(e);
+        });
+        m_tip_fanout.retire_if([&](const TipFanoutEntry& e) {
+            return e.reported && now_ms - e.started_ms >= dash::coin::kTipBodyFanoutRetainMs;
+        });
+    }
+
+    /// The lost-body watchdog owns every compact fetch's timeout: a tracked
+    /// slot for `hash` (created here if the cmpctblock was pushed unasked) is
+    /// what turns a stalled getblocktxn into a full-block getdata from another
+    /// peer. An existing slot keeps its own clock.
+    void ensure_pending_body(const uint256& hash, const std::string& peer_key)
+    {
+        for (auto& pb : m_pending_bodies)
+            if (pb.hash == hash) return;
+        if (m_pending_bodies.size() >= effective_pending_cap())
+            drop_oldest_pending_body();
+        PendingBody pb;
+        pb.hash = hash;
+        pb.first_req = pb.last_req = now_sec();
+        pb.last_peer = peer_key;
+        m_pending_bodies.push_back(std::move(pb));
+    }
+
+    /// The tracked-slot cap drops the oldest slot. N1: a SELF-BIND-FAULT slot
+    /// is not dropped silently.
+    void drop_oldest_pending_body()
+    {
+        if (m_pending_bodies.empty()) return;
+        const PendingBody& old = m_pending_bodies.front();
+        if (old.self_bind_fault)
+            LOG_WARNING << "[" << m_chain_label << "] SELF-BIND-FAULT body "
+                        << old.hash.GetHex().substr(0, 16)
+                        << "... dropped by the tracked-slot cap, still unbound";
+        m_pending_bodies.erase(m_pending_bodies.begin());
+    }
+
+    /// Forget every compact fetch of `hash` (parked blocks, our MSG_CMPCT_BLOCK
+    /// ask). Returns true when there was something to forget.
+    bool compact_drop_state(const uint256& hash)
+    {
+        const size_t parked = m_cmpct_rx.drop_block(hash);
+        const size_t asked = m_cmpct_requested.erase(hash);
+        return parked + asked > 0;
+    }
+
+    /// A peer other than `avoid` to fetch `hash` from as a full block: the
+    /// announcer, else the best-delivering block server, else any handshaked
+    /// peer. nullptr when `avoid` is the only one.
+    PeerSession* other_block_peer(const uint256& hash, const std::string& avoid)
+    {
+        auto usable = [&](PeerSession* q) {
+            return q && q->handshake.complete() && q->key != avoid
+                   && q->disconnect_reason.empty();
+        };
+        if (PeerSession* a = announced_source(hash); usable(a)) return a;
+        if (PeerSession* f = fastest_bulk_peer(avoid); usable(f)) return f;
+        for (auto& up : m_pool)
+            if (usable(up.get())) return up.get();
+        return nullptr;
+    }
+
+    /// dashcore's answer to a compact fetch that cannot complete: getdata
+    /// MSG_BLOCK. `same_peer` follows dashcore READ_STATUS_FAILED (a short-id
+    /// collision or a body that does not bind: the peer is honest, ask it for
+    /// the full block); otherwise the block goes to another peer. The tracked
+    /// slot follows the new carrier so the watchdog keeps rotating if it stalls.
+    void compact_fetch_full(PeerSession* from, const uint256& hash, bool same_peer,
+                            const char* why)
+    {
+        compact_drop_state(hash);
+        ++m_cmpct_fallbacks;
+        PeerSession* target = same_peer ? from : other_block_peer(hash, from ? from->key : std::string{});
+        if (target && !target->disconnect_reason.empty()) target = nullptr;
+        ensure_pending_body(hash, target ? target->key : std::string{});
+        if (cmpct_warn_allowed())
+            LOG_WARNING << "[" << m_chain_label << "] compact block "
+                        << hash.GetHex().substr(0, 16) << "... from "
+                        << (from ? from->key : std::string("?")) << ": " << why
+                        << " -> full block from "
+                        << (target ? target->key : std::string("(next free peer, watchdog)"))
+                        << cmpct_warn_suffix();
+        if (!target) {
+            // No other peer right now: let the watchdog put it on the wire as
+            // soon as one handshakes (last_req 0 = due immediately).
+            for (auto& pb : m_pending_bodies)
+                if (pb.hash == hash) { pb.last_req = 0; pb.last_peer = from ? from->key : std::string{}; }
+            return;
+        }
+        send_block_getdata(target, hash, /*cmpct=*/false);
+        for (auto& pb : m_pending_bodies)
+            if (pb.hash == hash)
+            {
+                pb.last_req = now_sec();
+                pb.last_peer = target->key;
+                pb.stall_timeout = BODY_STALL_TIMEOUT_INIT;
+            }
+    }
+
+    bool cmpct_warn_allowed()
+    {
+        const int64_t now = now_sec();
+        if (now - m_cmpct_warn_window >= CMPCT_WARN_WINDOW_SEC)
+        {
+            m_cmpct_warn_window = now;
+            m_cmpct_warn_count = 0;
+        }
+        if (m_cmpct_warn_count >= CMPCT_WARN_BURST)
+        {
+            ++m_cmpct_warn_suppressed;
+            return false;
+        }
+        ++m_cmpct_warn_count;
+        return true;
+    }
+    std::string cmpct_warn_suffix()
+    {
+        if (m_cmpct_warn_suppressed == 0) return {};
+        std::string s = " (" + std::to_string(m_cmpct_warn_suppressed)
+                      + " similar lines suppressed)";
+        m_cmpct_warn_suppressed = 0;
+        return s;
+    }
+
+    /// A peer misbehaving() never disconnects: an operator-pinned target
+    /// (--coin-p2p-connect, set_protected_peer_keys) or one on a loopback /
+    /// private-LAN address (the local dashd).
+    bool is_protected_peer(const PeerSession* p) const
+    {
+        if (!p) return false;
+        if (m_protected_peer_keys.count(p->key)) return true;
+        const AddrClass c = classify_address(p->addr.address());
+        return c == AddrClass::loopback || c == AddrClass::private_net;
+    }
+
+    /// dashcore Misbehaving(): add to the peer's score. Crossing
+    /// DISCOURAGEMENT_THRESHOLD flags it for disconnect (handle() stops
+    /// processing its messages, the next pool tick removes it) and keeps its
+    /// address off the dial plan for MISBEHAVE_BACKOFF_SEC. Never for a
+    /// protected peer, and never for our only handshaked peer: those are
+    /// logged and counted (misbehavior_spared), the bad message is still
+    /// dropped by the caller.
+    void misbehaving(PeerSession* p, int howmuch, const std::string& reason)
+    {
+        if (!p || howmuch <= 0) return;
+        const int before = p->misbehavior;
+        p->misbehavior += howmuch;
+        // At or over the threshold and not yet flagged. A peer spared earlier
+        // (last peer) is cut on its next offence once another peer is up.
+        bool cross = p->misbehavior >= DISCOURAGEMENT_THRESHOLD
+                     && p->disconnect_reason.empty();
+        // An alternative is another handshaked peer that is not itself on its
+        // way out.
+        size_t others = 0;
+        for (const auto& up : m_pool)
+            if (up.get() != p && up->handshake.complete() && up->disconnect_reason.empty())
+                ++others;
+        const char* spared = nullptr;
+        if (cross && is_protected_peer(p)) spared = "protected peer";
+        else if (cross && others == 0)     spared = "no other peer";
+        if (spared) { ++m_misbehavior_spared; cross = false; }
+        if (cmpct_warn_allowed())
+            LOG_WARNING << "[" << m_chain_label << "] Misbehaving: peer=" << p->key
+                        << " (" << before << " -> " << p->misbehavior << ")"
+                        << (cross ? " disconnecting, backoff "
+                                    + std::to_string(MISBEHAVE_BACKOFF_SEC) + "s"
+                                  : std::string())
+                        << (spared ? std::string(" NOT disconnected: ") + spared
+                                   : std::string())
+                        << ": " << reason << cmpct_warn_suffix();
+        if (!cross) return;
+        p->disconnect_reason = "misbehaving: " + reason;
+        auto& until = m_rotation_cooldown[p->key];
+        until = std::max<int64_t>(until, now_sec() + MISBEHAVE_BACKOFF_SEC);
+        ++m_misbehavior_disconnects;
+        m_cmpct_rx.on_disconnect(p->key);
+    }
+
     bool holds_key(const std::string& key) const
     {
         for (const auto& p : m_pool) if (p->key == key) return true;
@@ -3016,6 +4882,7 @@ private:
         session->addr = addr;
         session->key = key;
         session->liveness.configure(m_ping_interval_sec, m_peer_timeout_sec);
+        session->write_tap = m_write_tap;
         session->handshake.on_connected();
         // Require version/verack progress soon after connect. Checked on the
         // pool tick against this peer's OWN deadline.
@@ -3067,6 +4934,11 @@ private:
 
         m_retired_pings_sent += p->liveness.pings_sent();
         m_retired_pongs_matched += p->liveness.pongs_matched();
+        m_locked_tx_req.on_peer_gone(key);
+        // A drain open on it ends without counting; either way its isdlocks
+        // not delivered yet may be asked for by the next drain.
+        if (p->lock_drain.active) close_lock_drain(*p, now_sec(), /*completed=*/false);
+        else for (const auto& h : p->lock_drain.pending) m_lock_drain_known.erase(h);
 
         if (m_active == p) m_active = nullptr;
         if (was_primary) m_primary = nullptr;
@@ -3075,6 +4947,34 @@ private:
         // disconnect, exactly as the spec requires). No-op unless the tracker was
         // ever consulted; harmless when the flag is OFF.
         m_getmnlistd_tracker.on_disconnect(key);
+        // #968a: its parked compact blocks, its sendcmpct state, and our
+        // MSG_CMPCT_BLOCK asks to it. A body still wanted stays on the
+        // watchdog, which re-asks another peer.
+        m_cmpct_rx.on_disconnect(key);
+        m_cmpct_neg.on_disconnect(key);
+        for (auto cit = m_cmpct_requested.begin(); cit != m_cmpct_requested.end();)
+            if (cit->second.key == key) cit = m_cmpct_requested.erase(cit);
+            else ++cit;
+        // E-SUPERBLOCK: a gone peer no longer covers the governance view; its
+        // in-flight governance pulls fall to the retry tick (other announcers).
+        {
+            auto git = m_gov_peer.find(key);
+            if (git != m_gov_peer.end()) {
+                gov_set_covered(key, git->second, false);
+                m_gov_peer.erase(git);
+            }
+            for (auto& [gk, f] : m_gov_inflight)
+                if (f.peer == key) gov_inflight_retry_now(gk, f);
+            // MED-A: dashd keys fulfilled requests by the CService it sees —
+            // our address INCLUDING the ephemeral source port — so a new
+            // connection is a new requester: re-prime (and re-sync votes) on
+            // reconnect instead of staying uncovered until leg B.
+            m_govsync_primed.erase(key);
+            for (auto vit = m_govsync_votes_sent.begin(); vit != m_govsync_votes_sent.end();) {
+                if (vit->first.first == key) vit = m_govsync_votes_sent.erase(vit);
+                else ++vit;
+            }
+        }
 
         // Erase LAST: the unique_ptr destructor tears the Connection (and its
         // socket) down, so nothing may hold p afterwards.
@@ -3524,6 +5424,7 @@ private:
     void on_pool_tick()
     {
         const int64_t now = now_sec();
+        if (m_gov_pull_enabled) gov_retry_tick(now);
 
         // Collect first, act after: remove_peer() erases from m_pool, which
         // would invalidate the iteration.
@@ -3531,6 +5432,11 @@ private:
         for (auto& up : m_pool)
         {
             PeerSession* p = up.get();
+            if (!p->disconnect_reason.empty())
+            {
+                drops.emplace_back(p, p->disconnect_reason);
+                continue;
+            }
             if (!p->handshake.complete())
             {
                 if (p->handshake_deadline > 0 && now >= p->handshake_deadline)
@@ -3568,7 +5474,10 @@ private:
         }
 
         service_pending_bodies(now);
+        tip_fanout_tick(m_now_ms_fn());
         drain_tx_retry_busy(now);
+        service_locked_tx_requests(now);
+        service_lock_drain(now);
         prune_stale_dials(now);
         // dashd acquisition parity: while behind on archival coverage, dial
         // more and rotate the frozen full pool's worst non-server out for a
@@ -3579,6 +5488,186 @@ private:
         // server. Default OFF => no-op (byte-identical to master).
         maybe_proactive_rotate(now);
         maybe_log_pool_status(now);
+    }
+
+    // ── Lock drain service (one pass per pool tick) ──────────────────────
+    static uint64_t compact_size_bytes(uint64_t n)
+    {
+        return n < 253 ? 1 : n <= 0xffff ? 3 : n <= 0xffffffffull ? 5 : 9;
+    }
+    /// Wire bytes of an inv or getdata message with `n` entries: the 24-byte
+    /// message header, CompactSize(n), 36 bytes per entry.
+    static uint64_t inv_wire_bytes(uint64_t n) { return 24 + compact_size_bytes(n) + 36 * n; }
+
+    /// Whether the drain on `s` is open at `now` (see LOCK DRAIN): started,
+    /// under LOCK_DRAIN_CAP_SEC old, and its reply not yet seen and ended.
+    bool lock_drain_open(const PeerSession& s, int64_t now) const
+    {
+        const auto& d = s.lock_drain;
+        if (!d.active) return false;
+        if (now >= d.started + LOCK_DRAIN_CAP_SEC) return false;
+        if (d.reply_at != 0 && now >= d.reply_at + LOCK_DRAIN_TAIL_SEC
+            && now >= d.last_burst_at + LOCK_DRAIN_QUIET_SEC)
+            return false;
+        return true;
+    }
+
+    /// Close the drains that are no longer open and expire the watch on the
+    /// tx invs they did not pull; then, with none open, start the next drain
+    /// on the best peer the drain may ask.
+    void service_lock_drain(int64_t now)
+    {
+        bool open = false;
+        for (auto& up : m_pool) {
+            PeerSession& s = *up;
+            if (!s.lock_drain.active) continue;
+            if (!lock_drain_open(s, now)) close_lock_drain(s, now, /*completed=*/true);
+            else open = true;
+        }
+        while (!m_lock_drain_watch.empty()
+               && now - m_lock_drain_watch.front().first >= LOCK_DRAIN_WATCH_SEC) {
+            if (m_lock_drain_watched.erase(m_lock_drain_watch.front().second))
+                ++m_lock_drain_skipped_unseen;
+            m_lock_drain_watch.pop_front();
+        }
+        if (open) return;
+        const bool finished = !m_lock_drain_enabled || m_lock_drains_done >= LOCK_DRAIN_PEERS
+                              || m_lock_drain_attempts >= LOCK_DRAIN_MAX_ATTEMPTS;
+        if (finished) {
+            m_lock_drain_known.clear();   // no drain will ask again
+            return;
+        }
+        if (m_first_handshake_at == 0) return;
+        if (handshaked_peer_count() < LOCK_DRAIN_SETTLE_PEERS
+            && now - m_first_handshake_at < LOCK_DRAIN_SETTLE_SEC)
+            return;
+        if (m_lock_drain_ready_fn && now - m_first_handshake_at < LOCK_DRAIN_READY_WAIT_SEC
+            && !m_lock_drain_ready_fn())
+            return;
+        PeerSession* best = nullptr;
+        int best_rank = -1;
+        for (auto& up : m_pool) {
+            const int r = lock_drain_rank(*up);
+            if (r < 0) continue;
+            if (r > best_rank || (r == best_rank && up->start_height > best->start_height)) {
+                best = up.get();
+                best_rank = r;
+            }
+        }
+        if (best) start_lock_drain(*best, now);
+    }
+
+    /// The drain's preference for `p`, higher first; -1 = never asked: not
+    /// handshaked, flagged for disconnect, asked already, or not offering
+    /// NODE_BLOOM. Then, by weight: a start height within
+    /// LOCK_DRAIN_SYNC_SLACK of the best peer height (its pool is current),
+    /// a Dash Core subversion, a full (NODE_NETWORK) node.
+    int lock_drain_rank(const PeerSession& p) const
+    {
+        if (!p.handshake.complete() || !p.disconnect_reason.empty()) return -1;
+        if (!(p.services & NODE_BLOOM)) return -1;
+        if (m_lock_drain_asked.count(p.key)) return -1;
+        int r = 0;
+        if (static_cast<uint64_t>(p.start_height) + LOCK_DRAIN_SYNC_SLACK >= m_best_peer_height) r += 4;
+        if (p.subver.rfind("/Dash Core:", 0) == 0) r += 2;
+        if (p.services & NODE_NETWORK) r += 1;
+        return r;
+    }
+
+    void start_lock_drain(PeerSession& p, int64_t now)
+    {
+        p.lock_drain = PeerSession::LockDrain{};
+        p.lock_drain.active = true;
+        p.lock_drain.started = now;
+        m_lock_drain_asked.insert(p.key);
+        ++m_lock_drain_attempts;
+        auto msg = message_mempool::make_raw();
+        p.write(msg);
+        p.lock_drain.ping_nonce = core::random::random_nonce() | 1u;
+        auto ping = message_ping::make_raw(p.lock_drain.ping_nonce);
+        p.write(ping);
+        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool + ping -> " << p.key
+                 << " (" << p.subver << " height=" << p.start_height << " services=0x"
+                 << std::hex << p.services << std::dec << "); its isdlock invs are asked"
+                    " for and its tx invs are not pulled until its reply has ended (at"
+                    " most " << LOCK_DRAIN_CAP_SEC << "s)";
+    }
+
+    /// End the drain on `s`: `completed` when it closed with the peer
+    /// connected (counts toward LOCK_DRAIN_PEERS), else the peer left. Its
+    /// isdlocks not delivered yet may be asked for by the next drain; they
+    /// stay pending on the session, so one that still arrives is known as
+    /// drained. One line with what the drain saw; the counters stay.
+    void close_lock_drain(PeerSession& s, int64_t now, bool completed)
+    {
+        auto& d = s.lock_drain;
+        if (completed) ++m_lock_drains_done;
+        for (const auto& h : d.pending) m_lock_drain_known.erase(h);
+        LOG_INFO << "[" << m_chain_label << "] lock drain "
+                 << (completed ? "closed" : "ended, peer left") << ": " << s.key
+                 << " after " << (now - d.started) << "s (reply "
+                 << (d.reply_at ? "at +" + std::to_string(d.reply_at - d.started) + "s"
+                                : std::string("not seen"))
+                 << "): isdlock invs=" << d.isdlock_invs << " (asked=" << d.isdlock_pulled
+                 << " delivered=" << d.isdlock_delivered << " already-asked=" << d.isdlock_known
+                 << " past-bound=" << d.isdlock_over << ") tx invs not pulled=" << d.tx_invs
+                 << " dstx=" << d.dstx_invs << " other=" << d.other_invs
+                 << " inv msgs=" << d.inv_msgs << " inv bytes=" << d.inv_bytes
+                 << " getdata bytes=" << d.getdata_bytes << " isdlocks received="
+                 << d.locks_received << " bytes=" << d.lock_bytes << "; drains done "
+                 << m_lock_drains_done << "/" << LOCK_DRAIN_PEERS;
+        d.active = false;
+    }
+
+    /// One inv under an open drain on `p`. True when consumed here: a tx or
+    /// dstx inv (not pulled, no dedup slot; watched, LOCK_DRAIN_WATCH_SEC)
+    /// or an isdlock inv (put in `batch`, or skipped: asked for already by a
+    /// drain or by relay, or past the count bound). False: any other type,
+    /// which the inv handler handles as always. The drain's asks are kept in
+    /// the drain (pending, m_lock_drain_known), not in the relay dedup.
+    bool lock_drain_take(PeerSession& p, const inventory_type& inv, int64_t now,
+                         std::vector<inventory_type>& batch)
+    {
+        auto& d = p.lock_drain;
+        const bool tx = inv.base_type() == inventory_type::tx;
+        if (tx || inv.m_type == inventory_type::dstx) {
+            ++(tx ? d.tx_invs : d.dstx_invs);
+            ++m_lock_drain_tx_skipped;
+            if (m_lock_drain_watched.size() >= LOCK_DRAIN_WATCH_CAP) {
+                ++m_lock_drain_skipped_unwatched;
+            } else if (m_lock_drain_watched.insert(inv.m_hash).second) {
+                m_lock_drain_watch.emplace_back(now, inv.m_hash);
+            }
+            return true;
+        }
+        if (inv.m_type != inventory_type::isdlock) {
+            ++d.other_invs;
+            return false;
+        }
+        ++d.isdlock_invs;
+        if (m_lock_drain_known.count(inv.m_hash)
+            || m_inv_dedup.contains(static_cast<uint32_t>(inv.m_type), inv.m_hash)) {
+            ++d.isdlock_known;
+            return true;
+        }
+        if (d.isdlock_pulled >= LOCK_DRAIN_MAX_LOCKS) {
+            ++d.isdlock_over;
+            return true;
+        }
+        d.pending.insert(inv.m_hash);
+        m_lock_drain_known.insert(inv.m_hash);
+        ++d.isdlock_pulled;
+        ++m_lock_drain_pulled;
+        batch.push_back(inventory_type(inv.m_type, inv.m_hash));
+        return true;
+    }
+
+    /// A tx with this hash was announced by a peer without an open drain, or
+    /// received: it leaves the watch on the tx invs a drain did not pull.
+    void lock_drain_watch_seen(const uint256& h)
+    {
+        if (!m_lock_drain_watched.empty() && m_lock_drain_watched.erase(h))
+            ++m_lock_drain_skipped_seen;
     }
 
     /// Lost-body watchdog service (one pass per pool tick). A tracked
@@ -3602,8 +5691,34 @@ private:
             // mapBlocksInFlight until the body actually lands (that removal
             // lives in the block handler). Abandoning it is the wedge this
             // replaces (height 967736: connected=8/8, slot dropped, lane frozen).
+            // N1: when the last asked peer ANSWERED (with a body that did not
+            // bind or did not decode), this window has no staller to count
+            // against the set. A peer that has answered this body is never
+            // evicted for it (the !answered_unbound guards below); a SILENT one
+            // still is, as on master.
+            // R3: a recorded answerer that stays silent on a re-ask is never
+            // evicted for this body, so its window does not count either:
+            // otherwise the count would sit at the mark and the next
+            // never-answered peer would be cut on its first stall.
             const std::string staller = pb.last_peer;
-            ++pb.stalls_since_evict;
+            if (!pb.carrier_answered && !(!staller.empty() && answered_unbound(pb, staller)))
+                ++pb.stalls_since_evict;
+            pb.carrier_answered = false;
+
+            // #968a: a compact fetch of this body (our MSG_CMPCT_BLOCK ask, or
+            // a block parked waiting for blocktxn) ran out the same stall
+            // window. Drop it: the re-request below is a plain MSG_BLOCK to a
+            // rotated peer (dashcore: a stalled compact download falls back to
+            // the normal block download from another peer).
+            if (compact_drop_state(pb.hash))
+            {
+                ++m_cmpct_fallbacks;
+                if (cmpct_warn_allowed())
+                    LOG_WARNING << "[" << m_chain_label << "] compact block "
+                                << pb.hash.GetHex().substr(0, 16) << "... from "
+                                << staller << " not completed in " << pb.stall_timeout
+                                << "s -> full block from another peer" << cmpct_warn_suffix();
+            }
 
             // ── dashd nStallingSince: the FRONT-OF-WINDOW block gates the whole
             // ordered fold, so it does NOT wait for BODY_REREQUEST_MAX rotations.
@@ -3614,11 +5729,13 @@ private:
             // disconnect, no served bytes.
             if (pb.hol)
             {
-                PeerSession* target = fastest_bulk_peer(staller);
+                // N1 (F1): never re-home to a peer that already answered this
+                // body with one that does not bind while a fresh peer remains.
+                PeerSession* target =
+                    pb.unbound_from.empty() ? nullptr : fresh_body_peer(pb, staller);
+                if (!target) target = fastest_bulk_peer(staller);
                 if (!target) { ++it; continue; }   // retry when the pool refills
-                auto hmsg = message_getdata::make_raw(
-                    {inventory_type(inventory_type::block, pb.hash)});
-                target->write(hmsg);
+                send_block_getdata(target, pb.hash, /*cmpct=*/false);
                 ++pb.rerequests;
                 ++m_body_rerequests_total;
                 ++m_hol_rehomes;
@@ -3653,7 +5770,7 @@ private:
                 // time it disconnects). Still guarded by a survivor/refill so the
                 // pool can never be drained by one missing block.
                 if (!staller.empty() && staller != target->key
-                    && pb.stall_timeout >= 16)
+                    && pb.stall_timeout >= 16 && !answered_unbound(pb, staller))
                 {
                     PeerSession* bad = find_peer(staller);
                     const bool have_alternative =
@@ -3683,29 +5800,45 @@ private:
             // just ask; a single-peer pool re-asks the same peer (still
             // strictly better than the 600 s inv-TTL wait). The ANNOUNCER goes
             // first — it holds the block by definition.
-            std::vector<PeerSession*> cands;
-            if (PeerSession* src = block_source(pb.hash))
-                if (src->handshake.complete()) cands.push_back(src);
-            for (auto& up : m_pool)
-                if (up->handshake.complete() &&
-                    (cands.empty() || up.get() != cands.front()))
-                    cands.push_back(up.get());
-            if (cands.empty()) { ++it; continue; }   // retry when the pool refills
+            // N1 (F1/F2): a peer that has not answered this body yet goes
+            // before the rotation once anyone has answered with a non-binding
+            // body, so forgers cost one round trip each, not stall windows.
             PeerSession* target =
-                cands[static_cast<size_t>(pb.rerequests) % cands.size()];
-            if (target->key == pb.last_peer && cands.size() > 1)
-                target = cands[(static_cast<size_t>(pb.rerequests) + 1)
-                               % cands.size()];
-            auto msg = message_getdata::make_raw(
-                {inventory_type(inventory_type::block, pb.hash)});
-            target->write(msg);
+                pb.unbound_from.empty() ? nullptr : fresh_body_peer(pb, staller);
+            if (!target)
+            {
+                std::vector<PeerSession*> cands;
+                if (PeerSession* src = block_source(pb.hash))
+                    if (src->handshake.complete()) cands.push_back(src);
+                for (auto& up : m_pool)
+                    if (up->handshake.complete() &&
+                        (cands.empty() || up.get() != cands.front()))
+                        cands.push_back(up.get());
+                if (cands.empty()) { ++it; continue; }   // retry when the pool refills
+                target = cands[static_cast<size_t>(pb.rerequests) % cands.size()];
+                if (target->key == pb.last_peer && cands.size() > 1)
+                    target = cands[(static_cast<size_t>(pb.rerequests) + 1)
+                                   % cands.size()];
+            }
+            // Tip-body fan-out still waiting: every peer it asked stayed
+            // silent for the stall window, so prefer a peer not asked yet
+            // (announcer, then known holders, then the rest).
+            if (open_tip_fanout(pb.hash) && has_body_ask(pb.hash, target->key))
+                if (PeerSession* q = unasked_body_peer(pb, std::string{}, /*holders_only=*/false))
+                    target = q;
+            send_block_getdata(target, pb.hash, /*cmpct=*/false);
             ++pb.rerequests;
             ++m_body_rerequests_total;
             pb.last_req = now;
             // A freshly-assigned peer gets the full fast window (dashd resets
             // the stall clock on (re)assignment); doubling, capped, only when
-            // the pool leaves us re-asking the same staller.
-            if (target->key != staller)
+            // the pool leaves us re-asking the same staller. N1: also when
+            // re-asking a peer that already answered this body with one that
+            // does not bind (every peer has, or fresh_body_peer would have
+            // picked another), so a body our codec cannot bind backs off by
+            // doubling up to BODY_STALL_TIMEOUT_MAX instead of a request loop.
+            if (target->key != staller && !answered_unbound(pb, target->key)
+                && !pb.answers_overflow)
                 pb.stall_timeout = BODY_STALL_TIMEOUT_INIT;
             else
                 pb.stall_timeout =
@@ -3715,7 +5848,8 @@ private:
                      << pb.rerequests << " peer=" << target->key << " hash="
                      << pb.hash.GetHex().substr(0, 16) << "... unanswered_for="
                      << (now - pb.first_req) << "s next_stall_window="
-                     << pb.stall_timeout << "s";
+                     << pb.stall_timeout << "s"
+                     << (pb.self_bind_fault ? " self_bind_fault=1" : "");
 
             // dashd disconnect-on-stall + FindNextBlocksToDownload: with 8/8
             // connected but none serving THIS body, rotation alone spins. Once
@@ -3726,7 +5860,8 @@ private:
             // Guarded: only when a real staller is still held AND a survivor (or
             // an armed refill) can replace it, so one missing block can never
             // drain the pool to zero.
-            if (pb.stalls_since_evict >= BODY_REREQUEST_MAX && !staller.empty())
+            if (pb.stalls_since_evict >= BODY_REREQUEST_MAX && !staller.empty()
+                && !answered_unbound(pb, staller))
             {
                 PeerSession* bad = find_peer(staller);
                 const bool have_alternative =
@@ -3796,6 +5931,10 @@ private:
                  << " pending_bodies=" << m_pending_bodies.size()
                  << " body_rerequests=" << m_body_rerequests_total
                  << " body_stall_evictions=" << m_body_stall_evictions;
+        if (compact_blocks_enabled())
+            LOG_INFO << "[" << m_chain_label << "] " << compact_status();
+        if (dash::coin::tip_body_fanout_k() > 0)
+            LOG_INFO << "[" << m_chain_label << "] " << tip_fanout_status();
     }
 
     // ── PR-0 ARRIVAL INSTRUMENTATION (record-only) ────────────────────────
@@ -3861,10 +6000,9 @@ private:
         // The session owns the Connection that owns these matchers, so they
         // cannot outlive it.
         p->conn->init_requests(
-            [p](uint256 hash)
+            [this, p](uint256 hash)
             {
-                auto getdata_msg = message_getdata::make_raw({inventory_type(inventory_type::block, hash)});
-                p->write(getdata_msg);
+                send_block_getdata(p, hash, /*cmpct=*/false);
             },
             [p](uint256 hash)
             {
@@ -3882,6 +6020,7 @@ private:
         // is the ping/pong policy, NOT a bare "peer went quiet" stopwatch.
         p->handshake_deadline = 0;
         p->liveness.start(now_sec());
+        if (m_first_handshake_at == 0) m_first_handshake_at = now_sec();   // lock drain settle
         ensure_pool_timer();
 
         // SPORK SYNC: ask THIS peer for its full spork set (dashd answers
@@ -3892,6 +6031,11 @@ private:
         // N-witness refinement of the assume-active seed.
         auto msg_getsporks = message_getsporks::make_raw();
         p->write(msg_getsporks);
+
+        // #968a: NO sendcmpct (dashcore sends sendcmpct(0, 1) at VERACK
+        // because it serves compact blocks; we serve none and never ask for
+        // high-bandwidth push, and receiving by getdata(MSG_CMPCT_BLOCK) needs
+        // nothing from us: compact_negotiation.hpp).
 
         // E-SUPERBLOCK GOVSYNC PRIME (routing class 3), mirroring getsporks:
         // ask THIS peer for the full governance object set exactly once, so a
@@ -3950,6 +6094,10 @@ private:
         // ping. That isolation is the difference between a pool and a pool that
         // holds dead sockets open forever.
         const bool matched = p->liveness.on_pong(msg->m_nonce, now_sec());
+        // The lock drain's ping: the peer has read the `mempool` before it.
+        if (p->lock_drain.active && p->lock_drain.ping_nonce != 0
+            && msg->m_nonce == p->lock_drain.ping_nonce)
+            p->lock_drain.pong_seen = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] pong from " << p->key
                         << " (nonce=" << msg->m_nonce
                         << (matched ? ") — ping answered" : ") — unsolicited/stale");
@@ -3982,9 +6130,36 @@ private:
         // oracle currently holds ~5400 votes); emitting one getdata per inv
         // would be a self-inflicted flood. InvDedup still collapses the N-peer
         // fan-in to one pull per (type, hash) before an inv reaches the batch.
+        //
+        // LOCK DRAIN: while a drain is open on THIS peer (see LOCK DRAIN),
+        // its tx and dstx invs are not pulled and its isdlock invs are asked
+        // for in one getdata after the loop (lock_drain_take); the message
+        // also tells when the drain's reply starts and ends. Every other
+        // peer, and this one once its drain closes, is handled as below.
         std::vector<inventory_type> gov_pull_batch;
+        const bool drain = lock_drain_open(*p, now);
+        std::vector<inventory_type> drain_lock_batch;
+        if (drain) {
+            auto& d = p->lock_drain;
+            ++d.inv_msgs;
+            d.inv_bytes += inv_wire_bytes(msg->m_invs.size());
+            bool has_tx = false, has_clsig = false;
+            for (const auto& inv : msg->m_invs) {
+                if (inv.base_type() == inventory_type::tx || inv.m_type == inventory_type::dstx)
+                    has_tx = true;
+                else if (inv.m_type == inventory_type::clsig)
+                    has_clsig = true;
+            }
+            if (d.reply_at == 0 && d.pong_seen && (has_tx || has_clsig)) d.reply_at = now;
+            if (d.reply_at != 0 && has_tx) d.last_burst_at = now;
+        }
         for (auto& inv : msg->m_invs)
         {
+            if (drain && lock_drain_take(*p, inv, now, drain_lock_batch))
+                continue;
+            if (!drain && (inv.base_type() == inventory_type::tx
+                           || inv.m_type == inventory_type::dstx))
+                lock_drain_watch_seen(inv.m_hash);   // counter only
             // inv_type_is_pulled is the TYPE predicate. isdlock is pulled
             // UNCONDITIONALLY (#1230): the fee-only-safe new_islock lane
             // (G4 guard + IS mining-safety hold) rides every received
@@ -4021,6 +6196,22 @@ private:
             if (is_gov_type) ++m_gov_inv_offered;
             if (!pulled && !is_block && !is_tx && !is_dstx && !is_gov)
                 continue;   // not actionable — do not spend a dedup slot on it
+            if (is_gov)
+            {
+                // E-SUPERBLOCK: governance invs bypass the global InvDedup. The
+                // dedup admits ONE announcer and never re-asks, so a silent
+                // first announcer would starve the object/vote for good. Here
+                // every announcer is remembered, ONE getdata is in flight per
+                // (type, hash), and a timed-out request is retried from a
+                // DIFFERENT announcer (gov_retry_tick). Object announcements
+                // also feed this peer's govsync coverage proof.
+                gov_on_announce(p, inv, now, gov_pull_batch);
+                continue;
+            }
+            // Every peer that announces a block holds it: remembered before
+            // the collapse below keeps only the first announcement, so the
+            // tip-body fan-out can prefer peers known to have the block.
+            if (is_block) tip_fanout_on_holder(inv.m_hash, p);
             if (!m_inv_dedup.admit(static_cast<uint32_t>(inv.m_type), inv.m_hash, now))
             {
                 // Already answered from an earlier peer's announcement. This
@@ -4054,17 +6245,6 @@ private:
                 auto getdata_msg = message_getdata::make_raw(
                     {inventory_type(inv.m_type, inv.m_hash)});
                 p->write(getdata_msg);
-                continue;
-            }
-            if (is_gov)
-            {
-                // E-SUPERBLOCK gated pull: collect this admitted governance inv
-                // for the ONE batched getdata after the loop (echo the announced
-                // type + hash straight back — the govobj inv hash is the object
-                // identity hash, the govobjvote inv hash is the vote identity
-                // hash; both are only ever echoed to the peer, never derived).
-                ++m_gov_inv_seen;
-                gov_pull_batch.emplace_back(inv.m_type, inv.m_hash);
                 continue;
             }
             if (is_tx || is_dstx)
@@ -4114,6 +6294,14 @@ private:
             record_block_announcer(inv.m_hash, p->key);
             m_coin->new_block.happened(inv.m_hash);
         }
+        // LOCK DRAIN: ONE getdata for the isdlock invs this message carried
+        // under the drain, to the peer that announced them.
+        if (!drain_lock_batch.empty())
+        {
+            p->lock_drain.getdata_bytes += inv_wire_bytes(drain_lock_batch.size());
+            auto getdata_msg = message_getdata::make_raw(drain_lock_batch);
+            p->write(getdata_msg);
+        }
         // E-SUPERBLOCK: ONE batched getdata for every admitted governance inv
         // in this inv message (objects on the initial govsync, per-object vote
         // invs on a govsync(nProp=hash) — see send_govsync). Asking the peer
@@ -4134,39 +6322,71 @@ private:
         // body; computing it here (rather than trusting the announcement we
         // asked for) means an unsolicited or substituted body cannot free a
         // slot it never occupied.
-        {
-            ::PackStream ps;
-            ps << msg->m_tx;
-            auto sp = ps.get_span();
-            uint256 txid;
-            CHash256()
-                .Write(std::span<const unsigned char>(
-                    reinterpret_cast<const unsigned char*>(sp.data()), sp.size()))
-                .Finalize(std::span<unsigned char>(txid.data(), 32));
-            m_tx_pull_inflight.erase(txid);
-        }
+        // A version-2 asset unlock is announced by its STABLE txid to peers
+        // below protocol 70242 (ours), by instance hash (MSG_ASSET_UNLOCK) to
+        // newer ones (Dash Core v24 GetTxAnnouncement): free either slot.
+        m_tx_pull_inflight.erase(dash_txid(msg->m_tx));
+        if (is_asset_unlock_with_stable_txid(msg->m_tx))
+            m_tx_pull_inflight.erase(dash_instance_hash(msg->m_tx));
+        m_locked_tx_req.on_tx(dash_txid(msg->m_tx));
+        lock_drain_watch_seen(dash_txid(msg->m_tx));   // counter only
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
     ADD_P2P_HANDLER(block)
     {
-        // PR-0 instrumentation (record-only): time the tip/body delivery on the
-        // peer that answered. Pure telemetry; the block is verified identically
-        // downstream. The emit is gated on the default-OFF flag.
-        record_delivery_latency(DatumClass::TipBody);
+        deliver_block_body(msg->m_block, /*via_compact=*/false);
+    }
+
+    // The full-block delivery path, shared by `block` and by a compact block
+    // that #968a reassembled (cmpctblock / blocktxn). Both end here so the
+    // matcher, watchdog, bulk demux and full_block event treat a reassembled
+    // body exactly like a downloaded one.
+    void deliver_block_body(const BlockType& block, bool via_compact)
+    {
         // E2a: BlockType now deserializes the full body (header + tx set), so
-        // msg->m_block carries the transactions the ingest legs consume
+        // block carries the transactions the ingest legs consume
         // (MnStateMachine::apply_block special txs, UTXO connect_block). The
         // full_block event below feeds the E2a live-feed bridge, which derives
         // the block height off the header chain and fires block_connected.
         PeerSession* p = m_active;
         if (!p) return;
-        auto header = static_cast<BlockHeaderType>(msg->m_block);
+        auto header = static_cast<BlockHeaderType>(block);
         auto packed_header = pack(header);
         auto blockhash = dash::crypto::hash_x11(packed_header.get_span());
+        // #968a: the body must bind to its own header (merkle root over the
+        // txs, with the CVE-2012-2459 duplicate guard) BEFORE it touches
+        // anything: the watchdog slot, the ask ledger, the matcher, the
+        // compact state, the held-body record, the bulk lane or the ingest
+        // legs. A body that does not bind is somebody else's txs under this
+        // header; it is dropped here and the watchdog keeps asking for the
+        // real one. A reassembled compact body was already bound by the
+        // receiver, so it is not hashed twice. N1: if we asked this peer for
+        // it, it answered (note_unbound_answer): it is not a staller.
+        if (!via_compact && !block_body_binds_to_header(block))
+        {
+            ++m_bodies_unbound;
+            if (cmpct_warn_allowed())
+                LOG_WARNING << "[" << m_chain_label << "] block body "
+                            << blockhash.GetHex().substr(0, 16) << "... from " << p->key
+                            << " does not bind to its header merkle root, dropped"
+                            << cmpct_warn_suffix();
+            note_unbound_answer(p, blockhash);
+            return;
+        }
+        // #968a: a peer is credited for a body only when we ASKED it for that
+        // body (any getdata MSG_BLOCK / MSG_CMPCT_BLOCK, the ask ledger). A
+        // body we did not ask that peer for earns no bulk forgiveness, no
+        // delivered tally and no TipBody latency sample, and leaves the ask we
+        // made to another peer in place.
+        const bool asked = take_body_ask(blockhash, p->key);
+        // PR-0 instrumentation (record-only): time the tip/body delivery on the
+        // peer that answered. Pure telemetry; the block is verified identically
+        // downstream. The emit is gated on the default-OFF flag.
+        if (asked) record_delivery_latency(DatumClass::TipBody);
         // Complete the matcher on the peer that was ASKED — this reply arrived
         // on its socket, and its deferral state is the one waiting.
-        try { p->conn->get_block(blockhash, msg->m_block); } catch (...) {}
+        try { p->conn->get_block(blockhash, block); } catch (...) {}
         try { p->conn->get_header(blockhash, header); } catch (...) {}
         // Lost-body watchdog: the body has arrived (from whichever peer
         // answered first) — disarm its slot.
@@ -4178,16 +6398,36 @@ private:
                 // re-targets the new first in-flight block).
                 if (!m_hol_hash.IsNull() && m_hol_hash == blockhash)
                     m_hol_hash.SetNull();
+                // N1: this body binds, so the non-binding answers were not it.
+                if (!it->unbound_from.empty()) blame_unbound_answerers(*it, p->key);
+                // The tip-body fan-out keeps the slot's N1 state for the
+                // copies that land after the fold.
+                if (auto* fe = m_tip_fanout.find(blockhash))
+                {
+                    fe->unbound_peers = it->unbound_from;
+                    fe->latched = it->self_bind_fault;
+                }
                 m_pending_bodies.erase(it);
                 break;
             }
-        // This peer just DELIVERED a body — it demonstrably serves blocks, so
-        // clear any non-server strike so it re-enters bulk selection (dashd
-        // forgives a peer the moment it satisfies a download).
-        forgive_bulk_nonserver(p->key);
-        // dashd PeerTally.blocks: record the delivery so the head-of-line
-        // re-home can rank this address as a demonstrated fast deliverer.
-        ++m_peer_bodies_delivered[p->key];
+        // #968a: any other compact fetch of this body is moot now.
+        compact_drop_state(blockhash);
+        if (asked)
+        {
+            // This peer just DELIVERED a body we asked it for — it
+            // demonstrably serves blocks, so clear any non-server strike so it
+            // re-enters bulk selection (dashd forgives a peer the moment it
+            // satisfies a download).
+            forgive_bulk_nonserver(p->key);
+            // dashd PeerTally.blocks: record the delivery so the head-of-line
+            // re-home can rank this address as a demonstrated fast deliverer.
+            ++m_peer_bodies_delivered[p->key];
+        }
+        // Tip-body fan-out: the first copy of this body already went to the
+        // ingest legs. This one is an answer to our own request (credited
+        // above when asked): dropped here so the block is folded once.
+        if (tip_fanout_drop_copy(blockhash, p, via_compact, /*consume_ask=*/false))
+            return;
         // W2 bulk demux: a body the replay bulk lane has in flight is consumed
         // HERE (verified + folded + pruned by the lane) and never fires
         // full_block — the live ingest legs are tip-rate consumers and must
@@ -4195,7 +6435,7 @@ private:
         // bulk scheduler itself requested, so a tip body can never be
         // swallowed. DEBUG, not INFO: bulk arrival rate would flood the
         // journal (the [BULK] telemetry line is the throughput surface).
-        if (m_block_body_filter && m_block_body_filter(blockhash, msg->m_block))
+        if (m_block_body_filter && m_block_body_filter(blockhash, block))
         {
             LOG_DEBUG_COIND << "[" << m_chain_label << "] bulk body from "
                             << p->key << ": "
@@ -4203,9 +6443,15 @@ private:
                             << "... (consumed by replay bulk lane)";
             return;
         }
+        // #968a: the tip body is now held (dashcore BLOCK_HAVE_DATA) and may
+        // be our new best body.
+        note_body_delivered(blockhash);
+        if (via_compact) ++m_cmpct_reconstructed;
         LOG_INFO << "[" << m_chain_label << "] block received from " << p->key
-                 << ": " << blockhash.GetHex().substr(0, 16) << "...";
-        m_coin->full_block.happened(msg->m_block);
+                 << ": " << blockhash.GetHex().substr(0, 16) << "..."
+                 << (via_compact ? " (compact)" : "");
+        tip_fanout_note_win(blockhash, p->key, via_compact);
+        m_coin->full_block.happened(block);
     }
 
     ADD_P2P_HANDLER(headers)
@@ -4237,6 +6483,7 @@ private:
             return;
         }
         std::vector<BlockHeaderType> vheaders;
+        uint256 last_hash;
         for (auto& block : msg->m_headers)
         {
             auto header = static_cast<BlockHeaderType>(block);
@@ -4244,9 +6491,23 @@ private:
             auto blockhash = dash::crypto::hash_x11(packed_header.get_span());
             try { p->conn->get_header(blockhash, header); } catch (...) {}
             vheaders.push_back(header);
+            last_hash = blockhash;
         }
-        if (!vheaders.empty())
-            m_coin->new_headers.happened(vheaders);
+        if (vheaders.empty()) return;
+        // The newest header of a batch is in the sender's active chain, so the
+        // sender holds that block's body.
+        const std::string sender = p->key;
+        if (dash::coin::tip_body_fanout_k() > 0) note_block_holder(last_hash, sender);
+        m_coin->new_headers.happened(vheaders);
+        // The header chain has taken the batch: when it moved the best header
+        // to a block whose body is wanted, ask more peers for that body now.
+        if (dash::coin::tip_body_fanout_k() > 0 && m_cmpct_view)
+        {
+            const uint256 tip = m_cmpct_view.tip_hash();
+            maybe_fanout_tip_body(tip);
+            if (last_hash != tip) maybe_fanout_tip_body(last_hash);
+            tip_fanout_on_holder(last_hash, find_peer(sender));
+        }
     }
 
     ADD_P2P_HANDLER(addr)
@@ -4305,6 +6566,27 @@ private:
         //   (CoinStateMaintainer::on_new_isdlock, fail-closed) decides whether
         //   the verified adoption path ever runs.
         //
+        // Lock drain: an isdlock this peer's drain asked for (its inv hash,
+        // SerializeHash of the payload, is pending there) is a drained lock:
+        // it is marked so (IsdLockEvent::from_drain) and leaves the pending
+        // set. One from a peer whose drain is open is counted with its wire
+        // bytes (header, version, inputs, txid, cycleHash, signature).
+        bool from_drain = false;
+        std::optional<uint256> inv_hash;
+        if (m_active && !m_active->lock_drain.pending.empty()) {
+            auto ps = ::pack(*msg);
+            inv_hash = ::Hash(ps.get_span());
+            if (m_active->lock_drain.pending.erase(*inv_hash) > 0) {
+                from_drain = true;
+                ++m_active->lock_drain.isdlock_delivered;
+                ++m_lock_drain_delivered;
+            }
+        }
+        if (m_active && lock_drain_open(*m_active, now_sec())) {
+            ++m_active->lock_drain.locks_received;
+            m_active->lock_drain.lock_bytes += 24 + 1 + compact_size_bytes(msg->m_inputs.size())
+                                             + 36 * msg->m_inputs.size() + 32 + 32 + msg->m_sig.size();
+        }
         // Version-gate defensively for BOTH lanes: dashd CURRENT_VERSION==1
         // (deterministic islock); anything else is a layout we have not
         // pinned, so drop it rather than mis-map outpoints.
@@ -4312,6 +6594,21 @@ private:
             LOG_DEBUG_COIND << "[" << m_chain_label << "] isdlock DROPPED"
                             << " cause=unknown-version v="
                             << static_cast<int>(msg->m_version);
+            return;
+        }
+        // Structural refusals dashd makes in TriviallyValid + version check
+        // (instantsend/lock.cpp): empty inputs, null txid, non-96-byte sig
+        // (version==1 already gated above). Checked BEFORE either lane: a
+        // malformed lock never reaches the BLS lane, so if the relay lane
+        // applied it there would be nothing to undo it. Local drop + log; no
+        // ban.
+        if (msg->m_inputs.empty()
+            || msg->m_txid.IsNull() || msg->m_sig.size() != 96) {
+            LOG_INFO << "[" << m_chain_label << "] isdlock from "
+                     << (m_active ? m_active->key : std::string("?"))
+                     << " REFUSED (version=" << static_cast<int>(msg->m_version)
+                     << " inputs=" << msg->m_inputs.size()
+                     << " sig_bytes=" << msg->m_sig.size() << ")";
             return;
         }
         {
@@ -4337,20 +6634,7 @@ private:
                             << " (--embedded-ingest-isdlock off)";
             return;
         }
-        // Structural refusals dashd makes in TriviallyValid + version check
-        // (instantsend/lock.cpp): empty inputs, null txid, non-96-byte sig
-        // (version==1 already gated above). Local drop + log; no ban; the
-        // unverified lane above has already fired — this refusal only keeps
-        // a malformed payload out of the verified adoption path.
-        if (msg->m_inputs.empty()
-            || msg->m_txid.IsNull() || msg->m_sig.size() != 96) {
-            LOG_INFO << "[" << m_chain_label << "] isdlock from "
-                     << (m_active ? m_active->key : std::string("?"))
-                     << " REFUSED (version=" << static_cast<int>(msg->m_version)
-                     << " inputs=" << msg->m_inputs.size()
-                     << " sig_bytes=" << msg->m_sig.size() << ")";
-            return;
-        }
+        // (Structural refusals: checked above, before either lane.)
         ::dash::interfaces::Node::IsdLockEvent ev;
         ev.version    = msg->m_version;
         ev.txid       = msg->m_txid;
@@ -4362,10 +6646,14 @@ private:
         // The inv hash is SerializeHash(payload) — SHA256d over the whole
         // message — same shape as clsig's. Diagnostic only (names the object
         // in logs); the getdata echoed the announcing peer's hash back.
-        {
+        if (inv_hash) {
+            ev.inv_hash = *inv_hash;
+        } else {
             auto ps = ::pack(*msg);
             ev.inv_hash = ::Hash(ps.get_span());
         }
+        ev.peer = m_active ? m_active->key : std::string{};
+        ev.from_drain = from_drain;
         LOG_INFO << "[" << m_chain_label << "] isdlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": txid=" << msg->m_txid.GetHex().substr(0, 16)
@@ -4585,6 +6873,17 @@ private:
             msg->m_vch_sig);
         rec.object_type = msg->m_object_type;
         rec.vch_data    = msg->m_vch_data;
+        rec.peer_key    = m_active ? m_active->key : std::string();
+        gov_mark_received(static_cast<uint32_t>(inventory_type::govobject), rec.object_hash);
+        // C3: the signer + its signature over CGovernanceObject::
+        // GetSignatureHash (Governance::Object serialized WITHOUT vchSig).
+        rec.mn_outpoint_hash  = msg->m_masternode_outpoint.hash;
+        rec.mn_outpoint_index = msg->m_masternode_outpoint.index;
+        rec.vch_sig           = msg->m_vch_sig;
+        rec.sig_hash = ::dash::coin::govobject_signature_hash(
+            msg->m_hash_parent, msg->m_revision, msg->m_time,
+            msg->m_collateral_hash, msg->m_vch_data, msg->m_object_type,
+            msg->m_masternode_outpoint.hash, msg->m_masternode_outpoint.index);
         LOG_INFO << "[" << m_chain_label << "] govobj: hash="
                  << rec.object_hash.GetHex().substr(0, 16) << " type="
                  << rec.object_type << " data=" << rec.vch_data.size() << "B";
@@ -4630,6 +6929,14 @@ private:
             msg->m_masternode_outpoint.hash, msg->m_masternode_outpoint.index,
             msg->m_parent_hash, msg->m_vote_outcome, msg->m_vote_signal,
             msg->m_time);
+        // Identity hash == the inv hash: keys the pull state and the
+        // maintainer's verified-vote memo (a known vote is never re-verified).
+        rec.vote_id          = ::dash::coin::govvote_identity_hash(
+            msg->m_masternode_outpoint.hash, msg->m_masternode_outpoint.index,
+            msg->m_parent_hash, msg->m_vote_outcome, msg->m_vote_signal,
+            msg->m_time);
+        rec.peer_key         = m_active ? m_active->key : std::string();
+        gov_mark_received(static_cast<uint32_t>(inventory_type::govobjectvote), rec.vote_id);
         // DEBUG, not INFO: a mainnet governance sync streams tens of
         // thousands of votes (per-vote INFO would flood the journal).
         LOG_DEBUG_COIND << "[" << m_chain_label << "] govobjvote: parent="
@@ -4640,6 +6947,25 @@ private:
     }
 
     ADD_P2P_HANDLER(govsync)   { /* inbound sync request — we don't serve governance */ }
+
+    ADD_P2P_HANDLER(ssc)
+    {
+        // SYNCSTATUSCOUNT (Dash Core masternode/sync.h): the peer's answer to
+        // our govsync — MASTERNODE_SYNC_GOVOBJ (10) = the number of object invs
+        // it is relaying for the nProp=0 prime; _VOTE (11) for a per-object
+        // vote sync (informational here). Only an answer to a prime WE sent on
+        // this connection counts toward coverage.
+        PeerSession* p = m_active;
+        if (!p) return;
+        LOG_INFO << "[" << m_chain_label << "] ssc from " << p->key << ": item="
+                 << msg->m_item_id << " count=" << msg->m_count;
+        if (msg->m_item_id != DASH_MASTERNODE_SYNC_GOVOBJ) return;
+        auto it = m_gov_peer.find(p->key);
+        if (it == m_gov_peer.end() || !it->second.primed) return;
+        it->second.ssc = true;
+        it->second.ssc_count = msg->m_count;
+        gov_eval_coverage(p->key, it->second);
+    }
 
     // ── SPORK listener (state + telemetry only; NO serve-gate consults this) ─
 
@@ -4730,13 +7056,40 @@ private:
                 // history onto archival peers that actually deliver.
                 note_bulk_nonserver(p->key);
             }
+            else if (inv.base_type() == inventory_type::tx)
+            {
+                // A locked tx we asked this peer for: that ask is over; the
+                // next one goes to another peer after the retry interval.
+                m_locked_tx_req.on_notfound(p->key, inv.m_hash);
+            }
+            else if (inv.base_type() == inventory_type::govobject ||
+                     inv.base_type() == inventory_type::govobjectvote)
+            {
+                // E-SUPERBLOCK: the peer does not hold what it announced (or no
+                // longer does): re-ask another announcer on the next tick, and
+                // the peer no longer vouches for that object.
+                auto it = m_gov_inflight.find({static_cast<uint32_t>(inv.m_type), inv.m_hash});
+                if (it != m_gov_inflight.end() && it->second.peer == p->key)
+                    gov_inflight_retry_now(it->first, it->second);
+                if (inv.base_type() == inventory_type::govobject) {
+                    auto git = m_gov_peer.find(p->key);
+                    if (git != m_gov_peer.end() && git->second.pending.erase(inv.m_hash)) {
+                        git->second.announced.erase(inv.m_hash);
+                        gov_eval_coverage(p->key, git->second);
+                    }
+                }
+            }
         }
     }
 
     ADD_P2P_HANDLER(sendcmpct)
     {
-        LOG_DEBUG_COIND << "[" << m_chain_label << "] peer sendcmpct v"
-                        << msg->m_version << " (compact-block lane is a later slice)";
+        PeerSession* p = m_active;
+        if (!p) return;
+        const bool ok = m_cmpct_neg.on_sendcmpct(p->key, msg->m_announce, msg->m_version);
+        LOG_DEBUG_COIND << "[" << m_chain_label << "] peer " << p->key << " sendcmpct v"
+                        << msg->m_version << " announce=" << msg->m_announce
+                        << (ok ? "" : " (ignored: only version 1 is understood)");
     }
 
     ADD_P2P_HANDLER(feefilter)
@@ -4754,9 +7107,162 @@ private:
     ADD_P2P_HANDLER(getheaders)    { /* we don't serve headers */ }
     ADD_P2P_HANDLER(getmnlistd)    { /* we don't serve SML diffs */ }
     ADD_P2P_HANDLER(getqrinfo)     { /* we don't serve rotation info either */ }
-    ADD_P2P_HANDLER(cmpctblock)    { LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock ignored (E1)"; }
-    ADD_P2P_HANDLER(getblocktxn)   { /* we never announce compact blocks */ }
-    ADD_P2P_HANDLER(blocktxn)      { /* no pending compact block in E1 */ }
+    ADD_P2P_HANDLER(getblocktxn)   { /* we don't serve compact blocks (no sendcmpct) */ }
+
+    // #968a: BIP 152 receive (dashcore ProcessMessage CMPCTBLOCK, the
+    // requested_block_from_this_peer path only). A cmpctblock is processed
+    // ONLY as the answer to our own getdata(MSG_CMPCT_BLOCK) to this peer
+    // (request_block_impl), for a header that is already in our header chain
+    // (it came in through getheaders like every other header). Anything else
+    // is dropped unprocessed: we never asked anyone to push cmpctblock, and a
+    // push would be a block that has passed only the header and PoW checks
+    // (dashcore NewPoWValidBlock). Nothing from a cmpctblock is ever fed to
+    // the header chain. compact_gate() then decides from the chain position
+    // and our best body; the reassembled body goes through deliver_block_body
+    // like a downloaded one.
+    ADD_P2P_HANDLER(cmpctblock)
+    {
+        PeerSession* p = m_active;
+        if (!p) return;
+        on_cmpctblock(p, msg->m_cmpct);
+    }
+
+    void on_cmpctblock(PeerSession* p, const dash::coin::vendor::CBlockHeaderAndShortTxIDs& cmpct)
+    {
+        using dash::coin::CompactGate;
+        auto packed_header = pack(cmpct.header);
+        const uint256 blockhash = dash::crypto::hash_x11(packed_header.get_span());
+        const auto tag = blockhash.GetHex().substr(0, 16);
+        // A cmpctblock shows its sender holds the block (tip-body fan-out).
+        tip_fanout_on_holder(blockhash, p);
+
+        dash::coin::CompactGateFacts f;
+        {
+            auto it = m_cmpct_requested.find(blockhash);
+            f.requested = compact_blocks_enabled()
+                          && it != m_cmpct_requested.end() && it->second.key == p->key;
+        }
+        if (!f.requested)
+        {
+            // The answer to our own compact request, landing after a fan-out
+            // copy of the same body was folded (which ended the compact fetch):
+            // a duplicate of a body we asked this peer for, not unsolicited.
+            if (has_body_ask(blockhash, p->key)
+                && tip_fanout_drop_copy(blockhash, p, /*via_compact=*/true, /*consume_ask=*/true))
+                return;
+            ++m_cmpct_unsolicited;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock " << tag << "... from "
+                            << p->key << " dropped: not an answer to our getdata"
+                            << (compact_blocks_enabled() ? "" : " (compact blocks off)");
+            return;
+        }
+        if (auto entry = m_cmpct_view.lookup(blockhash))
+        {
+            f.header_known = true;
+            f.have_body = have_body(blockhash);
+            f.more_work = !m_body_tip || entry->chain_work > m_body_tip->work;
+            f.near_tip = m_body_tip.has_value()
+                         && entry->height <= m_body_tip->height + 2;
+        }
+
+        switch (dash::coin::compact_gate(f))
+        {
+        case CompactGate::Ignore:
+            return;   // not reached: unsolicited returned above
+        case CompactGate::Drop:
+            ++m_cmpct_gate_dropped;
+            compact_drop_state(blockhash);
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock " << tag << "... from "
+                            << p->key << " dropped: body already held";
+            return;
+        case CompactGate::FetchFull:
+            // dashcore: we asked for it, but the header is not in our chain
+            // yet, or it is not the next tip, so our mempool will not help:
+            // getdata MSG_BLOCK from the same peer.
+            ++m_cmpct_gate_dropped;
+            compact_fetch_full(p, blockhash, /*same_peer=*/true,
+                               !f.header_known ? "header not in our header chain"
+                               : !f.more_work  ? "not more work than our best body"
+                                               : "more than two past our best body");
+            return;
+        case CompactGate::Reconstruct:
+            break;
+        }
+
+        // dashcore: "Peer sent us compact block we were already syncing!"
+        if (m_cmpct_rx.has_parked(p->key, blockhash))
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock " << tag << "... from "
+                            << p->key << ": already reconstructing it";
+            return;
+        }
+        ensure_pending_body(blockhash, p->key);
+        apply_cmpct_verdict(p, m_cmpct_rx.on_cmpctblock(p->key, cmpct, blockhash));
+    }
+
+    ADD_P2P_HANDLER(blocktxn)
+    {
+        PeerSession* p = m_active;
+        if (!p) return;
+        apply_cmpct_verdict(p, m_cmpct_rx.on_blocktxn(p->key, msg->m_txs));
+    }
+
+    void apply_cmpct_verdict(PeerSession* p, dash::coin::CompactReceiveVerdict v)
+    {
+        using K = dash::coin::CompactReceiveVerdict::Kind;
+        const auto tag = v.blockhash.GetHex().substr(0, 16);
+        switch (v.kind) {
+        case K::Complete:
+            if (have_body(v.blockhash))
+            {
+                // A copy of a body the fan-out already folded: counted, dropped.
+                tip_fanout_drop_copy(v.blockhash, p, /*via_compact=*/true, /*consume_ask=*/true);
+                LOG_DEBUG_COIND << "[" << m_chain_label << "] compact block " << tag
+                                << "... from " << p->key << ": body already held";
+                return;
+            }
+            // The header came in through getheaders (the gate requires it);
+            // deliver only while it is still in the header chain
+            // (wire_full_block_ingest needs its height).
+            if (!m_cmpct_view || !m_cmpct_view.lookup(v.blockhash))
+            {
+                compact_fetch_full(p, v.blockhash, /*same_peer=*/true,
+                                   "header no longer in the header chain");
+                return;
+            }
+            LOG_INFO << "[" << m_chain_label << "] compact block reassembled from "
+                     << p->key << ": " << tag << "...";
+            deliver_block_body(v.block, /*via_compact=*/true);
+            break;
+        case K::NeedTxn:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock " << tag
+                            << "... from " << p->key << ": getblocktxn for "
+                            << v.request.indexes.size() << " tx";
+            ensure_pending_body(v.blockhash, p->key);
+            {
+                auto req_msg = message_getblocktxn::make_raw(v.request);
+                p->write(req_msg);
+            }
+            ++m_cmpct_getblocktxn;
+            break;
+        case K::FallbackFull:
+            // dashcore READ_STATUS_FAILED (short-id collision, or a body that
+            // does not bind): the peer is not at fault, ask it for the block.
+            compact_fetch_full(p, v.blockhash, /*same_peer=*/true, v.reason);
+            break;
+        case K::Reject:
+            // dashcore READ_STATUS_INVALID: Misbehaving(100), and the block
+            // (which we still want) comes from another peer.
+            ++m_cmpct_rejected;
+            misbehaving(p, 100, std::string("invalid compact block: ") + v.reason);
+            compact_fetch_full(p, v.blockhash, /*same_peer=*/false, v.reason);
+            break;
+        case K::Ignore:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] " << v.reason
+                            << " from " << p->key;
+            break;
+        }
+    }
 
     #undef ADD_P2P_HANDLER
 };

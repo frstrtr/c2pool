@@ -7,6 +7,9 @@
     <link rel="shortcut icon" type="image/x-icon" href="favicon.ico" />
     <script type="text/javascript" src="d3.v2.min.js"></script>
     <script type="text/javascript" src="multipool.js"></script>
+    <!-- The one squarify (sharechain-explorer/src/pplns/squarify.ts) as a
+         classic script: defines C2PLayout. ?v= = content hash (npm run stamp). -->
+    <script type="text/javascript" src="sharechain-explorer/dist/layout.js?v=be69538d"></script>
     <style>
         :root {
             --primary: #008de4;
@@ -181,7 +184,7 @@
             gap: 4px;
             margin-top: 6px;
         }
-        .tx-list a {
+        .tx-list a, .tx-list span {
             color: var(--primary);
             text-decoration: none;
             font-family: 'Monaco','Consolas',monospace;
@@ -189,6 +192,9 @@
             background: var(--darker);
             padding: 2px 6px;
             border-radius: 3px;
+        }
+        .tx-list span {
+            color: var(--text-muted);
         }
         .tx-list a:hover {
             background: var(--primary);
@@ -369,10 +375,8 @@
             <h1 style="font-size: 1.3rem; font-weight: 600; color: #008de4; margin: 0;">c2pool Share</h1>
             <nav style="display:flex;gap:8px;flex-wrap:wrap">
                 <a href="dashboard.html" style="color:#e0e0e0;text-decoration:none;padding:6px 14px;border-radius:6px;font-size:0.85rem;background:#16162a">Dashboard</a>
-                <a href="graphs.html" style="color:#e0e0e0;text-decoration:none;padding:6px 14px;border-radius:6px;font-size:0.85rem;background:#16162a">Graphs</a>
                 <a href="stratum.html" style="color:#e0e0e0;text-decoration:none;padding:6px 14px;border-radius:6px;font-size:0.85rem;background:#16162a">Stratum</a>
                 <a href="miners.html" style="color:#e0e0e0;text-decoration:none;padding:6px 14px;border-radius:6px;font-size:0.85rem;background:#16162a">Miners</a>
-                <a href="index.html" style="color:#e0e0e0;text-decoration:none;padding:6px 14px;border-radius:6px;font-size:0.85rem;background:#16162a">Classic</a>
             </nav>
         </div>
     </header>
@@ -511,32 +515,48 @@
             }
             html += '</div>';
 
-            // Block solution banners
-            var isLtcBlock = share.is_block_solution;
+            // Block solution banners. The primary coin's symbol and block
+            // explorer come from /web/currency_info (a DASH node's block is a
+            // DASH block); the twin and merged-child banners are the LTC+DOGE
+            // node's (is_doge_block is set only there).
+            var primarySym = String(symbol || 'LTC').toUpperCase();
+            // The solved block's height and confirmations: block_height /
+            // block_confirmations, ltc_block_* on the LTC node.
+            var blockHeight = share.block_height || share.ltc_block_height;
+            var blockConfs = share.block_confirmations || share.ltc_block_confirmations;
+            var childSym = mergedSym || 'DOGE';
+            var isPrimaryBlock = share.is_block_solution;
             var isDogeBlock = share.is_doge_block;
-            var blockExplorer = block_prefix || 'https://blockchair.com/litecoin/block/';
             var dogeExplorer = 'https://blockchair.com/dogecoin/block/';
+            // A block hash linked to the coin's explorer, or plain text when
+            // the node configures none.
+            var primaryBlockLink = function(hash, n) {
+                var shown = esc(hash.substr(0, n)) + '…';
+                return block_prefix
+                    ? '<a href="' + block_prefix + hash + '" target="_blank">' + shown + '</a>'
+                    : shown;
+            };
 
-            if (isLtcBlock && isDogeBlock) {
+            if (isPrimaryBlock && isDogeBlock) {
                 // LEGENDARY — twin block
                 var db = share.doge_block || {};
                 html += '<div class="block-banner legendary">';
                 html += '<div class="banner-title" style="color:#ff8000">TWIN BLOCK — LEGENDARY</div>';
-                html += '<div class="banner-detail" style="color:#ffd700">LTC Block: <a href="' + blockExplorer + share_hash + '" target="_blank">' + share_hash.substr(0, 20) + '…</a>';
-                if (share.ltc_block_height) html += ' (height ' + share.ltc_block_height + ')';
-                if (share.ltc_block_confirmations) html += ' — ' + share.ltc_block_confirmations + ' confirmations';
+                html += '<div class="banner-detail" style="color:#ffd700">' + esc(primarySym) + ' Block: ' + primaryBlockLink(share_hash, 20);
+                if (blockHeight) html += ' (height ' + blockHeight + ')';
+                if (blockConfs) html += ' — ' + blockConfs + ' confirmations';
                 html += '</div>';
-                html += '<div class="banner-detail" style="color:#00e5ff">DOGE Block: <a href="' + dogeExplorer + (db.block_hash || '') + '" target="_blank">' + (db.block_hash || '').substr(0, 20) + '…</a>';
+                html += '<div class="banner-detail" style="color:#00e5ff">' + esc(childSym) + ' Block: <a href="' + dogeExplorer + (db.block_hash || '') + '" target="_blank">' + (db.block_hash || '').substr(0, 20) + '…</a>';
                 if (db.height) html += ' (height ' + db.height + ')';
-                if (db.reward) html += ' — ' + db.reward.toFixed(2) + ' DOGE reward';
+                if (db.reward) html += ' — ' + db.reward.toFixed(2) + ' ' + esc(childSym) + ' reward';
                 html += '</div>';
                 html += '</div>';
-            } else if (isLtcBlock) {
+            } else if (isPrimaryBlock) {
                 html += '<div class="block-banner ltc-block">';
-                html += '<div class="banner-title" style="color:#ffd700">LTC BLOCK SOLUTION</div>';
-                html += '<div class="banner-detail" style="color:#ffd700">Block: <a href="' + blockExplorer + share_hash + '" target="_blank">' + share_hash.substr(0, 24) + '…</a>';
-                if (share.ltc_block_height) html += ' (height ' + share.ltc_block_height + ')';
-                if (share.ltc_block_confirmations) html += ' — ' + share.ltc_block_confirmations + ' confirmations';
+                html += '<div class="banner-title" style="color:#ffd700">' + esc(primarySym) + ' BLOCK SOLUTION</div>';
+                html += '<div class="banner-detail" style="color:#ffd700">Block: ' + primaryBlockLink(share_hash, 24);
+                if (blockHeight) html += ' (height ' + blockHeight + ')';
+                if (blockConfs) html += ' — ' + blockConfs + ' confirmations';
                 html += '</div>';
                 var val = share.block && share.block.gentx ? share.block.gentx.value : null;
                 if (val) html += '<div class="banner-detail" style="color:var(--text)">Block reward: ' + val.toFixed(8) + ' ' + symbol + '</div>';
@@ -544,11 +564,11 @@
             } else if (isDogeBlock) {
                 var db = share.doge_block || {};
                 html += '<div class="block-banner doge-block">';
-                html += '<div class="banner-title" style="color:#00e5ff">DOGE BLOCK SOLUTION</div>';
+                html += '<div class="banner-title" style="color:#00e5ff">' + esc(childSym) + ' BLOCK SOLUTION</div>';
                 html += '<div class="banner-detail" style="color:#00e5ff">Block: <a href="' + dogeExplorer + (db.block_hash || '') + '" target="_blank">' + (db.block_hash || '').substr(0, 24) + '…</a>';
                 if (db.height) html += ' (height ' + db.height + ')';
                 html += '</div>';
-                if (db.reward) html += '<div class="banner-detail" style="color:var(--text)">Block reward: ' + db.reward.toFixed(2) + ' DOGE</div>';
+                if (db.reward) html += '<div class="banner-detail" style="color:var(--text)">Block reward: ' + db.reward.toFixed(2) + ' ' + esc(childSym) + '</div>';
                 html += '</div>';
             }
 
@@ -566,9 +586,10 @@
             html += kv('Donation', sd.donation != null ? (sd.donation * 100).toFixed(2) + '%' : '0.00%');
 
             var staleHtml = '-';
-            if (sd.stale_info === 'orphan' || sd.stale_info === 1) {
+            // stale_info as the sharechain stores it: 253 orphan, 254 dead.
+            if (sd.stale_info === 'orphan' || sd.stale_info === 1 || sd.stale_info === 253) {
                 staleHtml = '<span class="badge-stale">Orphan</span>';
-            } else if (sd.stale_info === 'dead' || sd.stale_info === 2) {
+            } else if (sd.stale_info === 'dead' || sd.stale_info === 'doa' || sd.stale_info === 2 || sd.stale_info === 254) {
                 staleHtml = '<span class="badge-stale" style="background:rgba(220,53,69,0.2);color:#dc3545">Dead</span>';
             } else {
                 staleHtml = '<span style="color:var(--success)">None</span>';
@@ -641,8 +662,9 @@
                 html += '<h3>Other Transactions (' + others.length + ')</h3>';
                 html += '<div class="tx-list">';
                 others.forEach(function(txh, i) {
-                    var link = tx_prefix ? tx_prefix + txh : '#';
-                    html += '<a href="' + link + '" target="_blank">' + (i+1) + '</a>';
+                    html += tx_prefix
+                        ? '<a href="' + tx_prefix + txh + '" target="_blank">' + (i+1) + '</a>'
+                        : '<span title="' + esc(txh) + '">' + (i+1) + '</span>';
                 });
                 html += '</div>';
             } else if (block.other_transaction_hashes_note) {
@@ -791,9 +813,14 @@
                     grid.style.height = h + 'px';
                     grid.innerHTML = '';
 
+                    if (typeof C2PLayout === 'undefined' || typeof C2PLayout.squarify !== 'function') {
+                        grid.innerHTML = '<div style="padding:12px;color:#ff6b6b">'
+                            + 'Treemap layout module failed to load (sharechain-explorer/dist/layout.js).</div>';
+                        return;
+                    }
                     var rects = pplnsTreemap(_shareEntries, 0, 0, w, h);
                     var minerAddr = _shareMinerAddr;
-                    var addrPrefix = ci.address_explorer_url_prefix || 'https://blockchair.com/litecoin/address/';
+                    var addrPrefix = ci.address_explorer_url_prefix || '';
 
                     rects.forEach(function(r) {
                         var isThis = r.addr === minerAddr;
@@ -900,8 +927,8 @@
                             cell.style.borderColor = 'rgba(220,53,69,0.6)';
                         }
 
-                        // Click → blockchair
-                        cell.addEventListener('click', function() {
+                        // Click → the coin's address explorer (none configured: no link)
+                        if (addrPrefix) cell.addEventListener('click', function() {
                             window.open(addrPrefix + r.addr, '_blank');
                         });
 
@@ -937,7 +964,7 @@
                             tooltip.innerHTML = '<div style="color:var(--primary);font-weight:700;margin-bottom:4px">' + esc(r.addr) + '</div>' +
                                 '<div style="font-weight:600">' + (r.pct*100).toFixed(2) + '% \u2014 ' + r.amt.toFixed(8) + ' ' + symbol.toUpperCase() + '</div>' +
                                 dogeLine + hrLine + verLine +
-                                '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view on Blockchair</div>';
+                                (addrPrefix ? '<div style="color:var(--text-muted);font-size:0.75em;margin-top:4px">Click to view in the explorer</div>' : '');
                             tooltip.style.display = 'block';
                         });
                         cell.addEventListener('mousemove', function(ev) {
@@ -976,56 +1003,15 @@
             return ((h % 360) + 360) % 360;
         }
 
+        // Squarified treemap via the one squarify in web-static
+        // (C2PLayout, sharechain-explorer/dist/layout.js), keeping this
+        // view's 1 px minimum strip.
         function pplnsTreemap(data, x, y, w, h) {
-            var rects = [];
-            var items = data.map(function(d) { return { addr: d.addr, pct: d.pct, amt: d.amt, doge: d.doge || 0, dogeAddr: d.dogeAddr || '', area: d.pct }; });
-            _tmLayout(items, x, y, w, h, rects);
-            return rects;
-        }
-
-        function _tmLayout(items, x, y, w, h, rects) {
-            if (items.length === 0 || w <= 0 || h <= 0) return;
-            var totalArea = 0;
-            items.forEach(function(it) { totalArea += it.area; });
-            if (totalArea <= 0) return;
-            var vertical = w >= h;
-            var mainSize = vertical ? h : w;
-            var crossSize = vertical ? w : h;
-            var row = [], rowArea = 0, remaining = items.slice();
-
-            while (remaining.length > 0) {
-                row.push(remaining[0]);
-                rowArea += remaining[0].area;
-                remaining.shift();
-                if (remaining.length === 0) break;
-                var stripNow = (rowArea / totalArea) * crossSize;
-                var stripNext = ((rowArea + remaining[0].area) / totalArea) * crossSize;
-                var worstNow = _tmWorst(row, rowArea, stripNow, mainSize);
-                var worstNext = _tmWorst(row.concat([remaining[0]]), rowArea + remaining[0].area, stripNext, mainSize);
-                if (worstNext > worstNow && row.length >= 1) break;
-            }
-            var stripSize = Math.max(1, (rowArea / totalArea) * crossSize);
-            var offset = 0;
-            for (var i = 0; i < row.length; i++) {
-                var sz = (row[i].area / rowArea) * mainSize;
-                if (vertical) rects.push({ x: x, y: y+offset, w: stripSize, h: sz, addr: row[i].addr, pct: row[i].pct, amt: row[i].amt, doge: row[i].doge, dogeAddr: row[i].dogeAddr });
-                else rects.push({ x: x+offset, y: y, w: sz, h: stripSize, addr: row[i].addr, pct: row[i].pct, amt: row[i].amt, doge: row[i].doge, dogeAddr: row[i].dogeAddr });
-                offset += sz;
-            }
-            if (remaining.length > 0) {
-                if (vertical) _tmLayout(remaining, x+stripSize, y, w-stripSize, h, rects);
-                else _tmLayout(remaining, x, y+stripSize, w, h-stripSize, rects);
-            }
-        }
-
-        function _tmWorst(row, rowArea, strip, main) {
-            var worst = 0;
-            for (var i = 0; i < row.length; i++) {
-                var sz = (row[i].area / rowArea) * main;
-                var a = Math.max(sz / strip, strip / sz);
-                if (a > worst) worst = a;
-            }
-            return worst;
+            return C2PLayout.squarify(data.map(function(d) { return { area: d.pct, data: d }; }), x, y, w, h, { minStrip: 1 })
+                .map(function(r) {
+                    var d = r.data;
+                    return { x: r.x, y: r.y, w: r.w, h: r.h, addr: d.addr, pct: d.pct, amt: d.amt, doge: d.doge || 0, dogeAddr: d.dogeAddr || '' };
+                });
         }
 
         function reload(currency_info) {
@@ -1036,6 +1022,12 @@
             document.getElementById('share-root').innerHTML = '<div class="loading-msg">Loading share ' + share_hash.substr(-16) + '...</div>';
 
             d3.json('../web/share/' + share_hash, function(share) {
+                if (share && share.error === 'tracker busy') {
+                    // The node was mid-update: the next poll asks again.
+                    current_hash = null;
+                    document.getElementById('share-root').innerHTML = '<div class="loading-msg">Loading share ' + esc(share_hash.substr(-16)) + '... (node busy, retrying)</div>';
+                    return;
+                }
                 renderShare(share, currency_info);
             });
         }

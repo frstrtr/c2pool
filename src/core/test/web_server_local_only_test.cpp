@@ -15,6 +15,11 @@
 // header. With a token set, /web/log, /logs/export and /control/* need
 // ?token= as before.
 //
+// The JSON-RPC methods the explorer callbacks back (getblockchaininfo,
+// getblockhash, getblock, getmempoolinfo, getrawmempool) answer from them
+// only when the explorer is on and the request is direct local, and
+// GET /api/explorer/* answers a direct local request only.
+//
 // The end-to-end cases run real HTTP requests through WebServer +
 // HttpSession on 127.0.0.1; a proxied request is modelled by adding the
 // header a reverse proxy adds. Non-loopback peers are covered through
@@ -29,6 +34,8 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+
+#include <nlohmann/json.hpp>
 
 #include <core/web_server.hpp>
 #include <core/config_endpoint.hpp>
@@ -78,6 +85,26 @@ int get_status(uint16_t port, const std::string& target, const Headers& headers 
 std::string get_body(uint16_t port, const std::string& target, const Headers& headers = {})
 {
     return fetch(port, target, headers).body();
+}
+
+// One loopback JSON-RPC POST through the real server.
+std::string post_body(uint16_t port, const std::string& body, const Headers& headers)
+{
+    net::io_context ioc;
+    tcp::socket sock(ioc);
+    sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    http::request<http::string_body> req{http::verb::post, "/", 11};
+    for (const auto& [name, value] : headers)
+        req.set(name, value);
+    req.body() = body;
+    req.prepare_payload();
+    http::write(sock, req);
+    beast::flat_buffer buffer;
+    http::response<http::string_body> res;
+    http::read(sock, buffer, res);
+    beast::error_code ec;
+    sock.shutdown(tcp::socket::shutdown_both, ec);
+    return res.body();
 }
 
 std::unique_ptr<core::WebServer> make_server(net::io_context& ioc)
@@ -136,6 +163,7 @@ TEST(WebLocalOnly, LoopbackPeerBehindProxyIsNotLocal)
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Real-IP", "203.0.113.7")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-Host", "pool.example")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-Proto", "https")));
+    EXPECT_FALSE(core::is_direct_local_request(lo, with_header("Via", "1.1 caddy")));
     // Even a proxy that forwards a loopback client is still a proxy.
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-For", "127.0.0.1")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-For", "")));
@@ -187,6 +215,63 @@ TEST(WebLocalOnly, ConfigApiRefusesProxiedRequest)
     EXPECT_EQ(get_status(port, "/api/admin/pool/bans/list", {{"X-Forwarded-For", "203.0.113.7"}}), 403);
 }
 
+// A client behind an SSH port forward reaches the node from 127.0.0.1 with its
+// own headers: a direct local client. The same call through a proxy is not.
+TEST(WebLocalOnly, ASshForwardedTemplateCallIsLocal)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    const uint16_t port = ws->bound_port();
+    const std::string call = R"({"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[]})";
+    Headers h{{"Host", "127.0.0.1:40123"}, {"Content-Type", "application/json"},
+              {"User-Agent", "Python-urllib/3.12"}};
+    EXPECT_NE(post_body(port, call, h).find("previousblockhash"), std::string::npos);
+    h.push_back({"X-Forwarded-For", "203.0.113.7"});
+    const std::string refused = post_body(port, call, h);
+    EXPECT_NE(refused.find("getblocktemplate answers direct local clients only; remote miners use stratum"),
+              std::string::npos) << refused;
+}
+
+// GET /mempool_entry (fee-parity shadow probe): a direct local request only,
+// and nothing at all on a node that did not wire it (--mempool-entry-probe).
+TEST(WebLocalOnly, MempoolEntryProbeIsDirectLocalOnly)
+{
+    const std::string txid(64, 'a');
+    const std::string target = "/mempool_entry?txid=" + txid;
+    {
+        net::io_context ioc;
+        auto ws = make_server(ioc);
+        const uint16_t port = ws->bound_port();
+        EXPECT_EQ(get_status(port, target), 404) << "unwired: the route serves nothing";
+    }
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    std::string seen;
+    ws->get_mining_interface()->set_mempool_entry_fn([&seen](std::string hex) -> nlohmann::json {
+        seen = hex;
+        return {{"in_pool", false}, {"reason", "not-in-pool"}};
+    });
+    const uint16_t port = ws->bound_port();
+
+    EXPECT_EQ(get_status(port, target), 200);
+    EXPECT_EQ(seen, txid);
+    EXPECT_NE(get_body(port, target).find("not-in-pool"), std::string::npos);
+    EXPECT_EQ(get_status(port, "/mempool_entry?txid=xyz"), 400);
+    EXPECT_EQ(get_status(port, "/mempool_entry"), 400);
+
+    // Behind a same-host reverse proxy the peer is 127.0.0.1 too: refused.
+    seen.clear();
+    for (const auto& h : Headers{{"X-Forwarded-For", "203.0.113.7"},
+                                 {"X-Real-IP", "203.0.113.7"},
+                                 {"Forwarded", "for=203.0.113.7"},
+                                 {"Via", "1.1 caddy"}}) {
+        EXPECT_EQ(get_status(port, target, {h}), 403) << h.first;
+        EXPECT_NE(get_body(port, target, {h}).find("mempool-entry-local-only"), std::string::npos)
+            << h.first;
+    }
+    EXPECT_TRUE(seen.empty()) << "a refused request never reaches the node";
+}
+
 // ── With an auth token set: the token is required, local or not ────────────
 
 TEST(WebLocalOnly, TokenStillRequiredWhenSet)
@@ -202,4 +287,110 @@ TEST(WebLocalOnly, TokenStillRequiredWhenSet)
     EXPECT_EQ(get_status(port, "/web/log?token=wrong", xff), 401);
     EXPECT_EQ(get_status(port, "/web/log?token=t0k-local-only-test", xff), 200);
     EXPECT_EQ(get_status(port, "/logs/export?format=csv&token=t0k-local-only-test", xff), 200);
+}
+
+// ── JSON-RPC explorer methods: explorer on AND direct local, else refused ───
+
+namespace {
+
+nlohmann::json rpc_result(uint16_t port, const std::string& method, const std::string& params,
+                          const Headers& extra = {})
+{
+    Headers h{{"Host", "127.0.0.1"}, {"Content-Type", "application/json"}};
+    h.insert(h.end(), extra.begin(), extra.end());
+    const std::string body = post_body(
+        port, R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}", h);
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    return (j.is_object() && j.contains("result")) ? j["result"] : nlohmann::json("no result: " + body);
+}
+
+}  // namespace
+
+TEST(WebLocalOnly, ExplorerRpcMethodsAnswerDirectLocalWhenEnabledOnly)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    auto* mi = ws->get_mining_interface();
+    int calls = 0;
+    mi->set_explorer_chaininfo_fn([&calls](const std::string&) -> nlohmann::json {
+        ++calls; return {{"chain", "main"}, {"blocks", 7}};
+    });
+    mi->set_explorer_blockhash_fn([&calls](uint32_t, const std::string&) -> std::string {
+        ++calls; return std::string(64, 'b');
+    });
+    mi->set_explorer_getblock_fn([&calls](const std::string& h, const std::string&) -> nlohmann::json {
+        ++calls; return {{"hash", h}, {"tx", nlohmann::json::array()}};
+    });
+    mi->set_explorer_mempoolinfo_fn([&calls](const std::string&) -> nlohmann::json {
+        ++calls; return {{"size", 3}};
+    });
+    mi->set_explorer_rawmempool_fn([&calls](const std::string&, bool, uint32_t) -> nlohmann::json {
+        ++calls; return nlohmann::json::array({std::string(64, 'c')});
+    });
+    const uint16_t port = ws->bound_port();
+    const std::string hash(64, 'a');
+    const std::string hp = "[\"" + hash + "\"]";
+
+    // The not-enabled answers.
+    auto expect_refused = [&](const Headers& extra, const std::string& why) {
+        EXPECT_EQ(rpc_result(port, "getblockchaininfo", "[]", extra),
+                  (nlohmann::json{{"error", "explorer not enabled"}})) << why;
+        EXPECT_TRUE(rpc_result(port, "getblockhash", "[1]", extra).is_null()) << why;
+        EXPECT_TRUE(rpc_result(port, "getblock", hp, extra).is_null()) << why;
+        EXPECT_EQ(rpc_result(port, "getmempoolinfo", "[]", extra), nlohmann::json::object()) << why;
+        EXPECT_EQ(rpc_result(port, "getrawmempool", "[false]", extra), nlohmann::json::array()) << why;
+    };
+
+    // Explorer off: refused even to a direct local client.
+    ASSERT_FALSE(mi->is_explorer_enabled());
+    expect_refused({}, "explorer off, direct local");
+    EXPECT_EQ(calls, 0);
+
+    mi->set_explorer_enabled(true);
+
+    // Behind a proxy (the peer is loopback too): refused, callbacks not run.
+    for (const auto& h : Headers{{"X-Forwarded-For", "203.0.113.7"},
+                                 {"X-Real-IP", "203.0.113.7"},
+                                 {"Forwarded", "for=203.0.113.7"},
+                                 {"Via", "1.1 caddy"}})
+        expect_refused({h}, "proxied: " + h.first);
+    EXPECT_EQ(calls, 0) << "a refused request never reaches the node";
+
+    // Direct local with the explorer on: served.
+    EXPECT_EQ(rpc_result(port, "getblockchaininfo", "[]").value("blocks", 0), 7);
+    EXPECT_EQ(rpc_result(port, "getblockhash", "[1]"), std::string(64, 'b'));
+    EXPECT_EQ(rpc_result(port, "getblock", hp).value("hash", ""), hash);
+    EXPECT_EQ(rpc_result(port, "getmempoolinfo", "[]").value("size", 0), 3);
+    EXPECT_EQ(rpc_result(port, "getrawmempool", "[false]").size(), 1u);
+    EXPECT_EQ(calls, 5);
+}
+
+// GET /api/explorer/*: a direct local request only; a same-host proxied one
+// (127.0.0.1 with a forwarding header) is refused before the callbacks.
+TEST(WebLocalOnly, ExplorerRouteRefusesProxiedRequest)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    auto* mi = ws->get_mining_interface();
+    int calls = 0;
+    mi->set_explorer_chaininfo_fn([&calls](const std::string&) -> nlohmann::json {
+        ++calls; return {{"chain", "main"}, {"blocks", 7}};
+    });
+    mi->set_explorer_enabled(true);
+    const uint16_t port = ws->bound_port();
+    const std::string target = "/api/explorer/getblockchaininfo";
+
+    for (const auto& h : Headers{{"X-Forwarded-For", "203.0.113.7"},
+                                 {"X-Real-IP", "203.0.113.7"},
+                                 {"Forwarded", "for=203.0.113.7"},
+                                 {"Via", "1.1 caddy"}}) {
+        EXPECT_EQ(get_status(port, target, {h}), 403) << h.first;
+        EXPECT_NE(get_body(port, target, {h}).find("Explorer API is local-only"), std::string::npos)
+            << h.first;
+    }
+    EXPECT_EQ(calls, 0) << "a refused request never reaches the node";
+
+    EXPECT_EQ(get_status(port, target), 200);
+    EXPECT_NE(get_body(port, target).find("\"blocks\":7"), std::string::npos);
+    EXPECT_GT(calls, 0);
 }

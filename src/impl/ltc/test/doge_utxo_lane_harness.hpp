@@ -7,7 +7,27 @@
 // chain (the best chain by height, every header's parent) that records the
 // heights the lane asks for, and the full-block / tip-change handlers as
 // main_ltc.cpp calls them (Lane::deliver, Lane::switch_to).
+//
+// The lane is core::coin's, shared with LTC's full set (#2137): the suites run
+// again for LTC (ltc_utxo_lane_rerun_test.cpp, ltc_utxo_full_rerun_test.cpp),
+// which set these before including them. Defaults: DOGE.
+//   C2_LANE_SUITE(name)  the test suite's name
+//   C2_LANE_KEEP         the coin's MIN_BLOCKS_TO_KEEP (the default `keep`)
+//   C2_LANE_LIMITS       the coin's ChainLimits (the suites' mempools)
+//   C2_LANE_CHAIN        the coin's core::coin::UtxoLaneChain (its log tags)
 // ---------------------------------------------------------------------------
+#ifndef C2_LANE_SUITE
+#define C2_LANE_SUITE(name) name
+#endif
+#ifndef C2_LANE_KEEP
+#define C2_LANE_KEEP core::coin::DOGE_MIN_BLOCKS_TO_KEEP
+#endif
+#ifndef C2_LANE_LIMITS
+#define C2_LANE_LIMITS core::coin::DOGE_LIMITS
+#endif
+#ifndef C2_LANE_CHAIN
+#define C2_LANE_CHAIN core::coin::DOGE_UTXO_LANE
+#endif
 
 #include <gtest/gtest.h>
 
@@ -17,6 +37,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -35,6 +56,7 @@
 #include <impl/ltc/coin/block.hpp>
 #include <impl/ltc/coin/transaction.hpp>
 #include <impl/ltc/coin/mempool.hpp>
+#include <impl/doge/coin/body_gate.hpp>
 #include <impl/doge/coin/chain_params.hpp>
 #include <impl/doge/coin/header_chain.hpp>
 #include <impl/doge/coin/template_builder.hpp>
@@ -214,6 +236,8 @@ struct Net {
     std::vector<std::string> events;     // clean / header, in order
     bool cleaned_when_header_taken{false};
     Mempool* pool{nullptr};
+    bool refuse_headers{false};         // the header chain refuses every body's header (bad PoW)
+    std::function<void(const BlockType&)> on_header_taken;  // right after add_header took one
 
     void set_chain(const std::vector<BlockType>& blocks, uint32_t first_height)
     {
@@ -242,8 +266,9 @@ struct Net {
         };
         // The header chain taking a body's header (main_ltc: HeaderChain::
         // add_header): a header that extends the tip extends the best chain.
-        // main_ltc: the body's txs leave the mempool before its header.
-        h.clean_before_header = [this](const BlockType& b, uint32_t height) {
+        // main_ltc: the body's txs leave the mempool once its header is on
+        // the active chain.
+        h.clean_for_header = [this](const BlockType& b, uint32_t height) {
             events.push_back("clean " + std::to_string(height));
             if (pool) {
                 pool->set_tip_height(height);
@@ -252,7 +277,7 @@ struct Net {
         };
         h.add_header = [this](const BlockType& b) {
             const uint256 hh = hash_of(b);
-            if (parent.count(hh) || !parent.count(b.m_previous_block))
+            if (refuse_headers || parent.count(hh) || !parent.count(b.m_previous_block))
                 return false;
             events.push_back("header");
             cleaned_when_header_taken = pool && pool->cleaned_for(hh);
@@ -260,6 +285,8 @@ struct Net {
             if (!best.empty() && best.rbegin()->second == b.m_previous_block)
                 best[best.rbegin()->first + 1] = hh;
             ++headers_taken;
+            if (on_header_taken)
+                on_header_taken(b);
             return true;
         };
         h.headers_needed = [this]() { ++headers_requests; };
@@ -310,10 +337,11 @@ struct Lane {
     TempDb t;
     Net net;
     UtxoLane lane;
-    explicit Lane(uint32_t keep = core::coin::DOGE_MIN_BLOCKS_TO_KEEP,
+    explicit Lane(uint32_t keep = C2_LANE_KEEP,
                   UtxoLane::Mode mode = UtxoLane::Mode::Accrual, size_t window = 0, bool download = false,
                   bool cold_gate = false)
-        : lane(*t.cache, *t.db, (net.download = download, net.cold_gate = cold_gate, net.host()), keep, mode, window)
+        : lane(*t.cache, *t.db, (net.download = download, net.cold_gate = cold_gate, net.host()), keep, mode, window,
+               C2_LANE_CHAIN)
     {
     }
 
@@ -347,9 +375,14 @@ struct Lane {
             }
             return r;
         }
-        if (height == 0)
-            return r;  // cannot be placed: no pass (main_ltc)
-        if (net.tip_height() == height)
+        // main_ltc: only a body on the active chain runs the pass.
+        const auto active = net.best.find(height);
+        const auto pass = doge::coin::pool_pass_for_body(
+            hash_of(b), height, active == net.best.end() ? uint256() : active->second, net.tip_height(),
+            r.fed == UtxoLane::Fed::Connected);
+        if (!pass.clean)
+            return r;
+        if (pass.set_tip)
             pool->set_tip_height(height);
         pool->remove_for_block(b);
         pool->recompute_unknown_fees(t.cache.get());
@@ -402,6 +435,9 @@ struct DogeTip {
     DogeTip(const BlockType& tip, uint32_t height)
         : body(tip)
     {
+        chain.set_require_auxpow_proof(false);  // the lane tests drive UTXO ordering, not AuxPoW
+        // A tip may be dated hours ahead of the wall clock (the tip-age tests).
+        chain.set_clock([] { return static_cast<int64_t>(std::time(nullptr)) + 4 * 3600; });
         chain.set_dynamic_checkpoint(height - 1, tip.m_previous_block);
         EXPECT_TRUE(chain.add_header(static_cast<const BlockHeaderType&>(tip)));
         EXPECT_EQ(chain.height(), height);

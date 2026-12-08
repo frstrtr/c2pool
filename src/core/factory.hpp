@@ -2,7 +2,9 @@
 #pragma once
 #include <boost/asio.hpp>
 #include <optional>
+#include <string>
 
+#include <core/accept_backoff.hpp>
 #include <core/log.hpp>
 #include <core/dial.hpp>
 #include <core/socket.hpp>
@@ -169,12 +171,77 @@ inline ListenResult bind_listener(io::ip::tcp::acceptor& acc, uint16_t port,
     return r;
 }
 
+// A listen host with its IPv6 brackets removed ("[::1]" -> "::1").
+inline std::string strip_listen_host_brackets(const std::string& host)
+{
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+        return host.substr(1, host.size() - 2);
+    return host;
+}
+
+// "Every interface" for a [HOST:]PORT listen option: empty, "*", or ANY
+// spelling of the unspecified address (0.0.0.0, ::, [::], ::0, 0:0:0:0:0:0:0:0,
+// ...). A wildcard host keeps the bind_listener Auto path above, byte-unchanged.
+inline bool is_wildcard_listen_host(const std::string& host)
+{
+    if (host.empty() || host == "*")
+        return true;
+    boost::system::error_code ec;
+    const io::ip::address addr = io::ip::make_address(strip_listen_host_brackets(host), ec);
+    return !ec && addr.is_unspecified();
+}
+
+// Bind `acc` to ONE local address (a numeric IPv4 or IPv6 literal; brackets
+// around an IPv6 literal are accepted) and `port`. Only that address accepts
+// connections: a 127.0.0.1 listener is not reachable on the host's LAN
+// address. An IPv6 address is bound v6-only (no IPv4-mapped traffic).
+// Never throws. On failure returns {ok=false} with `ec` set: a hostname and an
+// unspecified (wildcard) address are refused with invalid_argument (give a
+// numeric address; a wildcard goes through bind_listener). The acceptor is
+// closed again only if THIS call opened it; one that was already open is left
+// as it was. On success `ec` is cleared and the acceptor is open+bound (the
+// caller issues listen()).
+inline ListenResult bind_listener_at(io::ip::tcp::acceptor& acc, const std::string& host,
+                                     uint16_t port, boost::system::error_code& ec)
+{
+    ListenResult r;
+    const io::ip::address addr = io::ip::make_address(strip_listen_host_brackets(host), ec);
+    if (ec) return r;
+    if (addr.is_unspecified()) {
+        ec = boost::system::errc::make_error_code(boost::system::errc::invalid_argument);
+        return r;
+    }
+    const io::ip::tcp::endpoint ep(addr, port);
+    acc.open(ep.protocol(), ec);
+    if (ec) return r;
+    boost::system::error_code ig;
+    acc.set_option(io::socket_base::reuse_address(true), ig);   // best-effort
+    if (addr.is_v6())
+        acc.set_option(io::ip::v6_only(true), ig);
+    acc.bind(ep, ec);
+    if (ec) {
+        boost::system::error_code ignore;
+        acc.close(ignore);
+        return r;
+    }
+    r.ok = true;
+    r.ipv6 = addr.is_v6();
+    r.ipv4_mapped = false;
+    r.port = acc.local_endpoint().port();
+    ec.clear();
+    return r;
+}
+
 
 class Server
 {
 private:
 	INetwork* m_node;
 	std::optional<io::ip::tcp::acceptor> m_acceptor;
+	// After a failed accept the next one waits (core/accept_backoff.hpp); the
+	// listener keeps accepting once descriptors are free again.
+	AcceptBackoff m_accept_backoff;
+	std::optional<io::steady_timer> m_accept_retry;
 
 	// Explicit lifetime handle registered by the owner via Factory::set_lifetime.
 	// weak_ptr at rest (self-cycle-free); locked into a strong ref per async op.
@@ -195,15 +262,49 @@ protected:
         m_acceptor->async_accept(
 			[this, strong, weak_node, was_managed](boost::system::error_code ec, io::ip::tcp::socket io_socket)
 			{
-				if (ec)
-				{
-					LOG_ERROR << "listen error: " << ec.what();
+				// The listener was closed (shutdown): stop accepting.
+				if (ec == io::error::operation_aborted)
 					return;
-				}
-
 				// strong (explicit-managed) pins the node; else re-lock esft.
+				// Before anything touches this Server: the node may be gone.
 				std::shared_ptr<INetwork> strong_node = strong ? strong : weak_node.lock();
 				if (was_managed && !strong_node) return;  // node destroyed mid-flight
+				if (ec)
+				{
+					if (!m_acceptor || !m_acceptor->is_open())
+						return;
+					// Any other failure (EMFILE: out of descriptors) is retried
+					// after a wait, not dropped: a listener that stopped here stayed
+					// deaf until a restart. The retry is armed before the report
+					// (a log sink that throws must not leave the listener deaf);
+					// reported at most once a minute.
+					const auto f = m_accept_backoff.on_failed(AcceptBackoff::clock::now());
+					if (m_accept_retry) {
+						m_accept_retry->expires_after(f.delay);
+						m_accept_retry->async_wait([this, strong, weak_node, was_managed](boost::system::error_code wait_ec)
+						{
+							if (wait_ec) return;   // cancelled: the Server is gone or closing
+							std::shared_ptr<INetwork> alive = strong ? strong : weak_node.lock();
+							if (was_managed && !alive) return;
+							if (m_acceptor && m_acceptor->is_open())
+								accept();
+						});
+					}
+					if (f.report) {
+						boost::system::error_code ep_ec;
+						const auto ep = m_acceptor->local_endpoint(ep_ec);
+						LOG_ERROR << "listen error on port " << (ep_ec ? 0 : ep.port()) << ": " << ec.message()
+						          << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+						          << "; next accept in " << f.delay.count() << " ms";
+					}
+					return;
+				}
+				if (const uint64_t n = m_accept_backoff.on_accepted()) {
+					boost::system::error_code ep_ec;
+					const auto ep = m_acceptor->local_endpoint(ep_ec);
+					LOG_INFO << "listen on port " << (ep_ec ? 0 : ep.port()) << ": accepting again after "
+					         << n << " failed accept(s)";
+				}
 				INetwork* node_ptr = strong_node ? strong_node.get() : m_node;
 
 				auto tcp_socket = std::make_unique<io::ip::tcp::socket>(std::move(io_socket));
@@ -238,8 +339,10 @@ public:
 		// constructed BaseNode used for share-admit unit tests) leaves the
 		// acceptor unengaged so no null io_context is dereferenced. listen()
 		// is only valid once a real io_context has been wired in.
-		if (context)
+		if (context) {
 			m_acceptor.emplace(*context);
+			m_accept_retry.emplace(*context);
+		}
 	}
 
 	void listen(auto listen_port, ListenFamily family = ListenFamily::Auto)
@@ -267,7 +370,35 @@ public:
                  << " [" << r.families() << "]";
     }
 
+    /// Listen on ONE local address (bind_listener_at). For a wildcard host use
+    /// listen(port). Returns false, with the reason logged, when nothing was
+    /// bound (not a numeric address, address not on this host, port in use),
+    /// so a caller that was asked for a specific address can fail loudly
+    /// instead of silently listening somewhere else.
+    bool listen_on(const std::string& host, uint16_t listen_port)
+    {
+        if (!m_acceptor)
+        {
+            LOG_ERROR << "listen_on() called on a context-less Server";
+            return false;
+        }
+        boost::system::error_code ec;
+        const ListenResult r = bind_listener_at(*m_acceptor, host, listen_port, ec);
+        if (!r.ok)
+        {
+            LOG_ERROR << "listen_on() failed to bind " << host << ":" << listen_port
+                      << ": " << ec.message();
+            return false;
+        }
+        m_acceptor->listen();
+        accept();
+        LOG_INFO << "Factory listening on " << host << " port " << r.port
+                 << " [" << r.families() << "]";
+        return true;
+    }
+
 	uint16_t listen_port() const { return m_acceptor->local_endpoint().port(); }
+	const AcceptBackoff& accept_backoff() const { return m_accept_backoff; }
 
 	/// Canonical p2p.py:110 — `if self.node.serverfactory.listen_port is not None`.
 	///
@@ -340,12 +471,12 @@ private:
 		auto tcp_socket = std::make_unique<io::ip::tcp::socket>(*m_context);
 		auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::outgoing, live_node);
 
-		// #965 Phase-3: a single-family list (every v4-only host) goes to the same
-		// range async_connect as before; a mixed A+AAAA list gets per-attempt
-		// deadlines so a hung family falls through to the other (core/dial.hpp).
+		// Every attempt has a connect deadline; in a mixed A+AAAA list every
+		// attempt but the last also has the shorter family-fallback deadline so a
+		// hung family falls through to the other (core/dial.hpp).
 		const bool mixed = core::is_mixed_family(endpoints);
 		core::dial_endpoints(*socket->raw(), std::move(endpoints),
-			core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, m_label,
+			core::DialTimeouts{}, m_label,
 			[this, strong, weak_node, was_managed, mixed, addr, socket = socket]
 			(const auto& ec, boost::asio::ip::tcp::endpoint ep)
 			{
@@ -389,6 +520,9 @@ private:
 					core::record_dial_family(addr.address(), core::dial_family_of(ep.address()));
 
 				LOG_TRACE << "[" << m_label << "] Handshake with " << ep.address() << ":" << ep.port();
+				// Tell the node which of its dials this is: for a HOST:PORT
+				// name the socket's own address is whichever endpoint won.
+				socket->set_dial_target(addr);
 				socket->init();
 
 				node_ptr->connected(socket);

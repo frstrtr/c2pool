@@ -24,6 +24,8 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include <chrono>
 #include <cstdio>
 #include <iostream>
@@ -319,10 +321,13 @@ TEST(TemplateRefreshOnTx, SessionsShareOneTxDataPerGeneration)
     node.n_txs = 200;
     mi.set_coin_node(&node);
     mi.set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
-                          const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t,
+                          const std::vector<unsigned char>&, const core::stratum::PayoutKey&,
+                          uint64_t, uint32_t, uint32_t,
                           bool, const std::string&, const uint256&,
                           const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&,
-                          const std::vector<uint256>&) {
+                          const std::vector<uint256>&,
+                          const std::optional<uint16_t>&,
+                          const std::optional<double>&) {
         core::MiningInterface::RefHashResult r;
         r.ref_hash.SetHex(std::string(64, '5'));
         r.bits = 0x207fffff;

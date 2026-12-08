@@ -54,6 +54,10 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))
@@ -104,6 +108,7 @@ void Actual::HANDLER(getaddrs)
 void Actual::HANDLER(shares)
 {
     ltc::HandleSharesData result;
+    std::string misfit;   // a share whose type number does not fit its timestamp
 
     for (auto wrappedshare : msg->m_shares)
     {
@@ -122,6 +127,8 @@ void Actual::HANDLER(shares)
                         << ") from " << peer->addr().to_string() << ": " << e.what();
             continue;
         }
+        if (drop_misfit_share(share, misfit))
+            continue;
 
         std::vector<coin::MutableTransaction> txs;
         share.ACTION
@@ -145,11 +152,17 @@ void Actual::HANDLER(shares)
     }
 
     processing_shares(result, peer->addr());
+    drop_misfit_sender(peer, misfit);
 }
 
 void Actual::HANDLER(sharereq)
 {
-    auto shares = handle_get_share(msg->m_hashes, msg->m_parents, msg->m_stops, peer->addr());
+    bool busy = false;
+    auto shares = handle_get_share(msg->m_hashes, msg->m_parents, msg->m_stops, peer->addr(), &busy);
+    // think() holds the tracker: the request waits for it briefly, without
+    // blocking the io thread, and is answered by retry_deferred_sharereqs.
+    if (busy && defer_sharereq(peer, msg->m_id, msg->m_hashes, msg->m_parents, msg->m_stops))
+        return;
 
     std::vector<chain::RawShare> rshares;
 
@@ -184,6 +197,7 @@ void Actual::HANDLER(sharereply)
     // swallow discarded the whole reply with no free anywhere. A slow peer
     // therefore leaked every byte it eventually sent.
     ltc::ShareReplyData result;
+    std::string misfit;   // a share whose type number does not fit its timestamp
     if (msg->m_result == ShareReplyResult::good)
     {
         auto& owned = result.owned();
@@ -194,6 +208,8 @@ void Actual::HANDLER(sharereply)
             try
             {
                 auto share = ltc::load_share(rshare, peer->addr());
+                if (drop_misfit_share(share, misfit))
+                    continue;
                 owned.m_items.push_back(share);
                 owned.m_raw_items.push_back(rshare);
             }
@@ -206,6 +222,7 @@ void Actual::HANDLER(sharereply)
         }
     }
     got_share_reply(msg->m_id, result);
+    drop_misfit_sender(peer, misfit);
 }
 
 void Actual::HANDLER(bestblock)
@@ -256,16 +273,15 @@ void Actual::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            // p2pool parity: charge the packed size and drop the peer over cap.
-            // Nothing but this peer's own forget_tx ever erased from the map, so
-            // without the charge one peer could grow it without limit.
+            // p2pool p2p.py: the entry is charged its packed size with witness
+            // plus 100 bytes; a peer whose set reaches the cap is disconnected.
             peer->remember_tx(tx_hash, it->second,
                               static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                             << " exceeded remembered_txs cap ("
-                            << peer->m_remembered_txs_size << " > "
+                            << peer->m_remembered_txs_size << " >= "
                             << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                             << " bytes) — disconnecting";
                 close_connection(peer->addr());
@@ -296,7 +312,7 @@ void Actual::HANDLER(remember_tx)
         {
             LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                         << " exceeded remembered_txs cap ("
-                        << peer->m_remembered_txs_size << " > "
+                        << peer->m_remembered_txs_size << " >= "
                         << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                         << " bytes) — disconnecting";
             close_connection(peer->addr());
