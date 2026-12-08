@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "node.hpp"
+#include <impl/dgb/network_plan.hpp>
 #include "known_txs_retention.hpp"  // dgb::all_txs_backable / partition_backable / broadcast_and_mark (F2/F3)
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
@@ -1683,22 +1684,28 @@ void NodeImpl::start_outbound_connections()
             return;
 
         size_t needed = m_target_outbound_peers - outbound;
-        auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
+        // --offline: only the named peers; else the address table's best,
+        // a few extra in case some are already connected.
+        std::vector<NetService> good;
+        if (!m_outbound_named_only)
+            for (auto& ap : get_good_peers(needed + 4))
+                good.push_back(ap.addr);
+        const auto candidates = dgb::outbound_candidates(m_outbound_named_only, m_outbound_named, good);
 
-        for (auto& ap : good_peers)
+        for (const auto& addr : candidates)
         {
             if (needed == 0)
                 break;
             // Skip if already connected, already dialing, or banned
-            if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
+            if (m_connections.contains(addr) || m_pending_outbound.contains(addr) || is_banned(addr))
                 continue;
             // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
-            if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
+            if (::pool::link::dial_held(m_link_records, m_peers, addr, std::time(nullptr)))
                 continue;
 
-            LOG_INFO << "[Pool] Dialing outbound peer " << ap.addr.to_string();
-            m_pending_outbound.insert(ap.addr);
-            core::Client::connect(ap.addr);
+            LOG_INFO << "[Pool] Dialing outbound peer " << addr.to_string();
+            m_pending_outbound.insert(addr);
+            core::Client::connect(addr);
             --needed;
         }
     };

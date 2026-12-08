@@ -193,7 +193,7 @@ TEST(DgbMainWiring, TheCoinPeerPoolIsWired)
     ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
     for (const char* line : {
              "if (coin_p2p_discover || (!coin_daemon.empty() && !coin_pool_pins_only)) {",
-             "dgb::coin::coin_pool_pins_only(coin_p2p_exclusive, regtest, coin_p2p_discover);",
+             "dgb::coin::coin_pool_pins_only(coin_p2p_exclusive || offline, regtest, coin_p2p_discover);",
              "if (!coin_daemon.empty() || coin_p2p_discover) {",
              "coin_p2p = std::make_unique<dgb::coin::CoinPool<dgb::Config>>(std::move(w));",
              "coin_peer_mgr->set_local_node(target);   // protected: never penalised",

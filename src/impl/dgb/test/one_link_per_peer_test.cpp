@@ -61,7 +61,9 @@ TEST(DgbOneLinkPerPeer, NodeLevelRules)
 
 TEST(DgbOneLinkPerPeer, TheDialLoopConsultsTheRule)
 {
-    const auto r = pool::link::kat::check_dial_loop_source("dgb", slurp(DGB_NODE_SRC));
+    // dgb dials the named peers only under --offline (impl/dgb/network_plan.hpp).
+    const auto r = pool::link::kat::check_dial_loop_source("dgb", slurp(DGB_NODE_SRC),
+                                                           "for (const auto& addr : candidates)", "addr");
     for (const auto& f : r.failures)
         ADD_FAILURE() << f;
 }
