@@ -1351,13 +1351,18 @@ int main(int argc, char* argv[])
             }
         };
     coin_node.full_block.subscribe(
-        [utxo_connect_block, utxo_connect_by_pool, &header_chain, &utxo_db, explorer_enabled]
-        (const btc::coin::BlockType& block)
+        [utxo_connect_block, utxo_connect_by_pool](const btc::coin::BlockType& block)
         {
-            // Explorer: keep every received body (one off the best chain or a repeat
-            // too) for getblock, bounded to the last EXPLORER_DEPTH heights.
-            // Storage for /api/explorer only.
-            if (explorer_enabled) {
+            if (*utxo_connect_by_pool) return;
+            utxo_connect_block(block);
+        });
+    // Explorer: keep every received body (one off the best chain or a repeat
+    // too) for getblock, bounded to the last EXPLORER_DEPTH heights. Storage
+    // for /api/explorer only; not subscribed with --no-explorer.
+    if (explorer_enabled) {
+        coin_node.full_block.subscribe(
+            [&header_chain, &utxo_db](const btc::coin::BlockType& block)
+            {
                 btc::coin::retain_full_block(
                     [&header_chain](const uint256& id) -> std::optional<uint32_t> {
                         auto e = header_chain.get_header(id);
@@ -1365,10 +1370,8 @@ int main(int argc, char* argv[])
                         return e->height;
                     },
                     utxo_db, block, btc::coin::EXPLORER_DEPTH);
-            }
-            if (*utxo_connect_by_pool) return;
-            utxo_connect_block(block);
-        });
+            });
+    }
 
     // The mempool, declared ahead of the coin network arms: the coin peer pool
     // notes who relayed each transaction into it.
