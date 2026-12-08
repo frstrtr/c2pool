@@ -36,6 +36,21 @@
 //         no index wired                       -> deferred
 //   C3  serving: the index does not serve a parked (unverified) alternative
 //       block, so an honest server never hands out a block a peer would ban for
+//   C4  the seed height and the anchor (indexes whose tip is the anchor, at
+//       4095 or 4096; blocks above it recorded at difficulty 1000, 1 s apart;
+//       judged at the carrier bound 720):
+//         65 blocks above an anchor at 4095 (seed height 4096)
+//                                              -> no target; deferred, never
+//                                                 banned, no hash spent
+//         64 blocks above it (seed height 2048)
+//                                              -> the id held for 2048, the
+//                                                 hand-computed window value
+//                                                 1638, height 4160; verdicts
+//                                                 as in C2
+//         an anchor at 4096 with 64 blocks above it
+//                                              -> the anchor's own id; used
+//         no id held for the seed height       -> no target; deferred, never
+//                                                 banned
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -87,6 +102,17 @@ static SynthBlock grind(const SynthBlock& sb, const bytes32& seed, u64 pass_d, u
         const bytes32 p = model_pow(m.hashing_blob, seed);
         if (pass_d && !meets(p, pass_d)) continue;
         if (miss_d && meets(p, miss_d)) continue;
+        return m;
+    }
+    std::printf("    grind gave up\n");
+    return sb;
+}
+// The first nonce whose model hash meets `d` under `seed` and misses it under `other`.
+static SynthBlock grind_two(const SynthBlock& sb, const bytes32& seed, const bytes32& other, u64 d) {
+    for (std::uint32_t n = 0; n < 50'000'000u; ++n) {
+        SynthBlock m = with_block_nonce(sb, n);
+        if (!meets(model_pow(m.hashing_blob, seed), d)) continue;
+        if (meets(model_pow(m.hashing_blob, other), d)) continue;
         return m;
     }
     std::printf("    grind gave up\n");
@@ -361,6 +387,156 @@ int main() {
           "C2 PathbRelayOptions::ctx_max_depth defaults to P-06 = Fresh + 1 = 3 (an unsolicited receipt)");
         C(ro.ctx_join_depth == 720 && ro.ctx_join_depth == pb::kAltDepth,
           "C2 PathbRelayOptions::ctx_join_depth defaults to P-07 = k_alt = 720 (a carrier under verification)");
+    }
+
+    // ── C4 the seed height and the anchor ───────────────────────────────────
+    {
+        const u64 kE1 = 2 * ::xmr::coin::SEEDHASH_EPOCH_BLOCKS;     // 4096, an epoch height
+        const u64 kE0 = kE1 - ::xmr::coin::SEEDHASH_EPOCH_BLOCKS;   // 2048, the epoch height before it
+        const std::string kAbove   = "the RandomX seed height is above the anchor block";
+        const std::string kNotHeld = "the RandomX seed block for that height is not held";
+        const std::uint32_t kBound = pb::PathbRelayOptions{}.ctx_join_depth;   // 720
+        bytes32 X{}, Sprev{};   // the ids held for 4096 and for 2048 (fixture values)
+        for (int i = 0; i < 32; ++i) { X[i] = static_cast<u8>(0x60 + i); Sprev[i] = static_cast<u8>(0x80 + i); }
+        const auto ts_of = [](u64 height) { return 1700000000ull + height; };   // make_block's header timestamp
+
+        // the 100-row window of the index above, ending at `ts`
+        const auto window_at = [](u64 ts) {
+            std::vector<nat::DifficultyRow> w;
+            for (u64 i = 0; i < kWin; ++i) {
+                nat::DifficultyRow r;
+                r.timestamp = ts - (kWin - 1 - i) * 120;
+                r.cumulative_difficulty.lo = kCum0 + i * kStep;
+                w.push_back(r);
+            }
+            return w;
+        };
+        // an index in the shape of the one above: `t` its tip, `seeds` its seeding list
+        const auto seed_index = [&](nat::ChainIndex& ix, const SynthBlock& t,
+                                    const std::vector<std::pair<std::uint64_t, nat::Hash>>& seeds) {
+            const std::vector<nat::DifficultyRow> w = window_at(ts_of(t.height));
+            nat::ChainRow row;
+            row.height = t.height; row.id = nh(block_id(t)); row.prev_id = nh(t.prev_id);
+            row.timestamp = ts_of(t.height); row.major_version = 16; row.minor_version = 16;
+            row.block_weight = 300; row.long_term_weight = 300;
+            row.difficulty.lo = kStep; row.cumulative_difficulty = w.back().cumulative_difficulty;
+            row.pow_verified = true;
+            std::vector<std::uint64_t> t60;
+            for (u64 i = kWin - 60; i < kWin; ++i) t60.push_back(w[i].timestamp);
+            ix.seed_direct(row, w, {300}, {300}, t60, seeds);
+            ix.force_synced(true);
+        };
+        // `n` blocks above `t`, each recorded as verified here: block k at t's height + k, timestamp t's + k,
+        // difficulty 1000. Returns their ids, [0] being t's.
+        std::map<bytes32, CtxPowRec> recs4;
+        const CtxRecFn rec4_of = [&](const bytes32& id) -> std::optional<CtxPowRec> {
+            const auto it = recs4.find(id);
+            if (it == recs4.end()) return std::nullopt;
+            return it->second;
+        };
+        const auto record_above = [&](const SynthBlock& t, u64 n) {
+            std::vector<bytes32> ids{block_id(t)};
+            for (u64 k = 1; k <= n; ++k) {
+                const SynthBlock b = make_block(t.height + k, ids.back(), static_cast<std::uint32_t>(k), nullptr, 0, 21);
+                recs4[block_id(b)] = CtxPowRec{ids.back(), CtxStep{ts_of(t.height + k), 1000, 0}};
+                ids.push_back(block_id(b));
+            }
+            return ids;
+        };
+        // the same blocks as context_target takes them
+        const auto steps_above = [&](u64 height, u64 n) {
+            std::vector<std::pair<std::uint64_t, nat::U128>> v;
+            for (u64 k = 1; k <= n; ++k) { nat::U128 one{}; one.lo = 1000; v.emplace_back(ts_of(height + k), one); }
+            return v;
+        };
+        // the window rule over the test's own rows: the window ending at `height`, then those n blocks
+        const auto own_difficulty = [&](u64 height, u64 n) {
+            nat::DifficultyWindow dw;
+            dw.seed(window_at(ts_of(height)));
+            nat::U128 cum = dw.newest_cumulative_difficulty();
+            for (const auto& [ts, dd] : steps_above(height, n)) {
+                cum = nat::u128_add(cum, dd);
+                dw.push(ts, cum);
+            }
+            return dw.next_difficulty(16);
+        };
+
+        const SynthBlock A = make_block(kE1 - 1, b32_of(1), 7, nullptr, 0, 20);   // the anchor: a tip at 4095
+        const bytes32 idA = block_id(A);
+        const std::vector<bytes32> up = record_above(A, 65);
+        // window 100 rows + 65 blocks: work 164000 over 11945 s -> ceil(164000*120/11945) = 1648
+        // window 100 rows + 64 blocks: work 163000 over 11944 s -> ceil(163000*120/11944) = 1638
+        const nat::U128 own65 = own_difficulty(A.height, 65), own64 = own_difficulty(A.height, 64);
+        nat::ChainIndex ix(o, pow);
+        seed_index(ix, A, {{kE1, nh(X)}, {kE0, nh(Sprev)}});
+        const CtxChainSource src4 = bind_index(ix);
+        // the block 66 above the anchor (fixture)
+        const SynthBlock B66 = grind_two(make_block(A.height + 66, up[65], 31, nullptr, 0, 22), up[1], X, own65.lo);
+        {
+            why.clear();
+            const bool ok = ix.context_target(nh(idA), steps_above(A.height, 65), 16, d, sd, h, why);
+            C(!ok && why == kAbove, std::string("C4 65 blocks above an anchor at 4095 (seed height 4096): ")
+                                        + (ok ? "a target" : "no target") + " (" + why + ")");
+        }
+        {
+            const u64 c0 = rx.calls;
+            const auto v = judge_block_ctx(ctx_of(B66), src4, rec4_of, kBound, rx.fn());
+            C(own65.lo == 1648 && own65.hi == 0 && v.kind == CtxPow::Defer && !v.ban() && rx.calls == c0,
+              "C4 a block 66 above that anchor is DEFERRED, never banned, no hash spent (window value "
+                  + std::to_string(own65.lo) + ", hand-computed 1648; verdict " + to_string(v.kind) + ", "
+                  + std::to_string(rx.calls - c0) + " hashes): " + v.why);
+        }
+        {   // one block fewer: the seed height is 2048
+            const bool ok = ix.context_target(nh(idA), steps_above(A.height, 64), 16, d, sd, h, why);
+            C(ok && d.lo == 1638 && d.hi == 0 && d.lo == own64.lo && own64.hi == 0 && h == 4160 && bb(sd) == Sprev,
+              "C4 64 blocks above the same anchor (seed height 2048): difficulty " + std::to_string(d.lo)
+                  + " (hand-computed 1638; the test's own window value " + std::to_string(own64.lo) + "), height "
+                  + std::to_string(h) + ", seed = the id held for 2048");
+            const SynthBlock B65 = grind(make_block(A.height + 65, up[64], 32, nullptr, 0, 23), Sprev, 1638);
+            const auto v = judge_block_ctx(ctx_of(B65), src4, rec4_of, kBound, rx.fn());
+            C(v.kind == CtxPow::Accept && v.depth == 65 && v.step.diff_lo == 1638,
+              "C4 ...a block with valid PoW there is used at that difficulty: " + v.why);
+            const SynthBlock Z = grind(make_block(A.height + 65, up[64], 33, nullptr, 0, 24), Sprev, 0, 1638);
+            u64 c0 = rx.calls;
+            const auto vz = judge_block_ctx(ctx_of(Z), src4, rec4_of, kBound, rx.fn());
+            C(vz.kind == CtxPow::Forged && vz.ban() && rx.calls == c0 + 2,
+              "C4 ...a zero-work block there is FORGED (a ban), after a confirming re-hash: " + vz.why);
+            const SynthBlock Hx = grind(make_block(A.height + 69, up[64], 34, nullptr, 0, 25), Sprev, 1638);
+            c0 = rx.calls;
+            const auto vh = judge_block_ctx(ctx_of(Hx), src4, rec4_of, kBound, rx.fn());
+            C(vh.kind == CtxPow::Forged && vh.ban() && rx.calls == c0,
+              "C4 ...a wrong height for its parent there is FORGED with no hash spent: " + vh.why);
+        }
+        {   // an anchor AT 4096 with 64 blocks above it: the seed height is the anchor's own
+            const SynthBlock Aep = make_block(kE1, b32_of(1), 8, nullptr, 0, 26);
+            const bytes32 idAep = block_id(Aep);
+            const std::vector<bytes32> upEp = record_above(Aep, 64);
+            nat::ChainIndex ixEp(o, pow);
+            seed_index(ixEp, Aep, {{kE1, nh(X)}, {kE0, nh(Sprev)}});
+            const bool ok = ixEp.context_target(nh(idAep), steps_above(Aep.height, 64), 16, d, sd, h, why);
+            // the block 65 above the anchor (fixture)
+            const SynthBlock B = grind_two(make_block(Aep.height + 65, upEp[64], 35, nullptr, 0, 27), idAep, X,
+                                           own_difficulty(Aep.height, 64).lo);
+            const auto v = judge_block_ctx(ctx_of(B), bind_index(ixEp), rec4_of, kBound, rx.fn());
+            C(ok && bb(sd) == idAep && h == kE1 + 65 && v.kind == CtxPow::Accept,
+              "C4 an anchor at 4096 with 64 blocks above it: the seed is the anchor's own id, and a block with valid PoW"
+              " under it is used: " + v.why);
+        }
+        {   // an index holding no id for 4096: the same anchor, the same block 66 above it
+            nat::ChainIndex ix3(o, pow);
+            seed_index(ix3, A, {});
+            const auto v = judge_block_ctx(ctx_of(B66), bind_index(ix3), rec4_of, kBound, rx.fn());
+            C(v.kind == CtxPow::Defer && !v.ban(),
+              "C4 a seed height above the anchor with no id held for it is DEFERRED, never banned: " + v.why);
+        }
+        {   // an index holding an id for 4096 only: 64 blocks above the same anchor ask for 2048
+            nat::ChainIndex ix4(o, pow);
+            seed_index(ix4, A, {{kE1, nh(X)}});
+            why.clear();
+            const bool ok = ix4.context_target(nh(idA), steps_above(A.height, 64), 16, d, sd, h, why);
+            C(!ok && why == kNotHeld, std::string("C4 a seed height under the anchor with no id held for it: ")
+                                          + (ok ? "a target" : "no target") + " (" + why + ")");
+        }
     }
 
     // ── C3 serving: a parked (unverified) alternative block is not served ──

@@ -12,6 +12,10 @@ name: attribution-gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  # Merge queue: this required context must report on the merge_group run.
+  # The PR range was already checked on pull_request; the job is skipped there.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ env:
 jobs:
   attribution-gate:
     name: attribution-gate
+    if: github.event_name != 'merge_group'
     # GitHub-hosted for every event: git + bash over the PR range, no build,
     # no LAN data. Required context; it must not queue behind the
     # self-hosted build pool.

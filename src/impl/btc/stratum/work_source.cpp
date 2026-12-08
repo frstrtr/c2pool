@@ -15,12 +15,16 @@
 #include <impl/btc/stratum/tx_data_memo.hpp>   // H5 tx_data memo seam (work_source.cpp:634 churn fix)
 #include <impl/btc/stratum/finder_fee.hpp>  // D2 v35_finder_fee_split integer-exact SSOT
 #include <impl/btc/stratum/bip34_height.hpp> // BIP34 height push (OP_0/OP_1..OP_16 small heights)
+#include <impl/btc/stratum/job_block_fit.hpp> // the job's block weight / sigop fit, the nonce slot
 #include <memory>
 
 #include <impl/btc/coin/header_chain.hpp>
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
+#include <impl/btc/v35_address.hpp>             // v35_share_address_for_script (the V35 login refusal)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
+#include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
+#include <core/coin/sigop_cost.hpp>
 #include <impl/btc/coin/transaction.hpp>
 #include <c2pool/merged/merged_mining.hpp>   // MergedMiningManager::has_chain (PR-2a)
 #include <impl/btc/share_types.hpp>          // btc::MergedCoinbaseEntry, BaseScript (frozen aux blob)
@@ -28,17 +32,35 @@
 #include <core/pack.hpp>                     // PackStream (frozen merged coinbase serialization)
 
 #include <core/address_utils.hpp>               // address_to_script (for share write path)
+#include <core/donation.hpp>                    // DONATION_SCRIPT (a V35 job's donation)
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/target_utils.hpp>                // chain::target_to_difficulty
 #include <btclibs/util/strencodings.h>          // HexStr, ParseHex
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <utility>
 
 namespace {
+
+// True at most once per `interval_s` for one log line (`at`: the
+// steady-clock second it last returned true, INT64_MIN for never).
+bool log_due(std::atomic<int64_t>& at, int64_t interval_s)
+{
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last = at.load(std::memory_order_relaxed);
+    if (last != std::numeric_limits<int64_t>::min() && now - last < interval_s)
+        return false;
+    return at.compare_exchange_strong(last, now, std::memory_order_relaxed);
+}
+
+constexpr int64_t kRefusalLogIntervalSec = 60;
 
 // ── Byte-stream helpers used by coinbase + header construction ──────────────
 // All encodings are little-endian (Bitcoin wire format). Push helpers append
@@ -126,6 +148,11 @@ BTCWorkSource::BTCWorkSource(btc::coin::HeaderChain&       chain,
     // Runtime coin tag for coin-agnostic core log lines (#732).
     if (config_.coin_symbol.empty())
         config_.coin_symbol = "BTC";
+    // A job is served only with the header its coinbase was built for
+    // (build_connection_coinbase's WorkSnapshot::has_header); a job without
+    // one is held, never assembled from another template read or a stub
+    // coinbase.
+    config_.require_job_snapshot = true;
 
     // ── Zombie-session leak fix: OPT BTC IN to the live-session hygiene knobs
     // (default-off in StratumConfig so other coins stay byte-unchanged; the
@@ -269,22 +296,53 @@ void BTCWorkSource::update_stratum_worker_rtt(const std::string& session_id, dou
 // ─────────────────────────────────────────────────────────────────────────────
 
 std::shared_ptr<const btc::coin::rpc::WorkData>
-BTCWorkSource::cached_template() const
+BTCWorkSource::cached_template(uint32_t* reserve_w_out, int64_t* reserve_s_out) const
 {
     const uint64_t gen = work_generation_.load(std::memory_order_relaxed);
     const uint64_t mep = mempool_.epoch();
     {
+        // A new work generation: this generation's marks become the previous
+        // ones and the new generation starts from none (the decay).
         std::lock_guard<std::mutex> lk(template_mutex_);
-        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep)
-            return template_cache_;
+        if (gen != coinbase_mark_gen_) {
+            coinbase_weight_prev_.store(coinbase_weight_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_sigops_prev_.store(coinbase_sigops_mark_.exchange(0, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            coinbase_mark_gen_ = gen;
+        }
     }
-    auto built = btc::coin::TemplateBuilder::build_template(chain_, mempool_, is_testnet_);
+    const uint32_t reserve_w = coinbase_weight_reserve();
+    const int64_t  reserve_s = coinbase_sigop_reserve();
+    {
+        std::lock_guard<std::mutex> lk(template_mutex_);
+        if (template_cache_ && template_cache_gen_ == gen && template_cache_epoch_ == mep
+            && template_cache_reserve_w_ == reserve_w && template_cache_reserve_s_ == reserve_s) {
+            if (reserve_w_out)
+                *reserve_w_out = reserve_w;
+            if (reserve_s_out)
+                *reserve_s_out = reserve_s;
+            return template_cache_;
+        }
+    }
+    using btc::coin::TemplateBuilder;
+    const uint32_t tx_weight = reserve_w < TemplateBuilder::MAX_BLOCK_WEIGHT
+                             ? TemplateBuilder::MAX_BLOCK_WEIGHT - reserve_w : 0;
+    const int64_t tx_sigops = std::max<int64_t>(
+        0, btc::coin::sigops::BTC_SIGOP_RULES.max_block_cost - reserve_s);
+    auto built = TemplateBuilder::build_template(chain_, mempool_, is_testnet_, nullptr, tx_weight, tx_sigops);
     if (!built) return nullptr;
     auto sp = std::make_shared<const btc::coin::rpc::WorkData>(std::move(*built));
     std::lock_guard<std::mutex> lk(template_mutex_);
     template_cache_       = sp;
     template_cache_gen_   = gen;
     template_cache_epoch_ = mep;
+    template_cache_reserve_w_ = reserve_w;
+    template_cache_reserve_s_ = reserve_s;
+    if (reserve_w_out)
+        *reserve_w_out = reserve_w;
+    if (reserve_s_out)
+        *reserve_s_out = reserve_s;
     return sp;
 }
 
@@ -391,8 +449,12 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
                     || (cid == kNmcChainId && !script.empty() && !btc::is_parent_key_derivation(script, payout_script));
     if (names_nmc && share_version >= 36)
         return;
+    // Once per payout script AND per version class: a login warned while
+    // the shares were V35 is told again, with the V36 text, after the switch.
+    std::vector<unsigned char> once_key = payout_script;
+    once_key.push_back(share_version >= 36 ? 0x36 : 0x35);
     std::lock_guard<std::mutex> lk(p2sh_warned_mutex_);
-    if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(payout_script).second)
+    if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(std::move(once_key)).second)
         return;
     const std::string hex = HexStr(std::span<const uint8_t>(payout_script.data(), payout_script.size()));
     if (!names_nmc && share_version >= 36)
@@ -412,12 +474,77 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
                        " P2PKH login receives NMC at the same key.";
 }
 
+uint32_t BTCWorkSource::coinbase_weight_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_weight_mark_.load(std::memory_order_relaxed),
+                                   coinbase_weight_prev_.load(std::memory_order_relaxed));
+    return std::max<uint32_t>(btc::coin::TemplateBuilder::COINBASE_RESERVE,
+                              mark ? mark + kCoinbaseWeightMargin : 0);
+}
+
+int64_t BTCWorkSource::coinbase_sigop_reserve() const
+{
+    const uint32_t mark = std::max(coinbase_sigops_mark_.load(std::memory_order_relaxed),
+                                   coinbase_sigops_prev_.load(std::memory_order_relaxed));
+    const int64_t scaled = static_cast<int64_t>(mark ? mark + kCoinbaseSigopMargin : 0)
+                         * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+    return std::max<int64_t>(btc::coin::sigops::COINBASE_SIGOP_RESERVE, scaled);
+}
+
 core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     const uint256& prev_share_hash,
     const std::string& extranonce1_hex,
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
 {
+    // The job's block must fit MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST
+    // (bad-blk-weight / bad-blk-sigops). A coinbase too large for the
+    // template's room raises the mark (build_connection_coinbase_once); when
+    // that raises the room, the job is built once more on a template with it.
+    // A job that still does not fit, or whose template cannot be measured,
+    // gets no job: the session holds it (held_reason) and retries.
+    JobFit fit;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto r = build_connection_coinbase_once(prev_share_hash, extranonce1_hex, payout_script,
+                                                merged_addrs, fit);
+        if (fit.fits) {
+            last_job_block_weight_.store(fit.block_weight, std::memory_order_relaxed);
+            return r;
+        }
+        // The room the template was built with is the room it would be built
+        // with again: building again cannot fit.
+        if (!fit.measured
+            || (coinbase_weight_reserve() == fit.template_reserve_w
+                && coinbase_sigop_reserve() == fit.template_reserve_s))
+            break;
+        if (attempt == 0 && log_due(rebuild_log_at_, kRefusalLogIntervalSec))
+            LOG_WARNING << "[BTC-STRATUM] the job's block would be " << fit.block_weight << " WU / "
+                        << fit.block_sigops << " sigop cost (coinbase " << fit.coinbase_weight << " WU, "
+                        << fit.coinbase_sigops << " sigops): building it on a template with room for "
+                        << "this coinbase";
+    }
+    const uint64_t refused =
+        (fit.measured ? jobs_refused_oversize_ : jobs_refused_unmeasured_).fetch_add(1, std::memory_order_relaxed) + 1;
+    core::stratum::CoinbaseResult held;
+    held.held = true;
+    held.held_reason = fit.measured
+        ? "the block with this coinbase would exceed the block weight or sigop limit"
+        : "a template transaction has no weight or sigop count";
+    if (log_due(oversize_log_at_, kRefusalLogIntervalSec))
+        LOG_ERROR << "[BTC-STRATUM] no job: " << held.held_reason << " (block " << fit.block_weight
+                  << " WU / " << fit.block_sigops << " sigop cost, coinbase " << fit.coinbase_weight
+                  << " WU; refused so far: " << refused << ")";
+    return held;
+}
+
+core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
+    const uint256& prev_share_hash,
+    const std::string& extranonce1_hex,
+    const std::vector<unsigned char>& payout_script,
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+    JobFit& fit) const
+{
+    fit = JobFit{};
     // c2pool BTC v35 coinbase layout (Phase 8b — full PPLNS + ref_hash).
     //
     // Reference: core/web_server.cpp::MiningInterface::build_coinbase_parts
@@ -446,8 +573,15 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     // subsidy to the miner, no OP_RETURN. Valid BTC block but no c2pool
     // sharechain credit.
 
-    auto wd = cached_template();
-    if (!wd) return {};
+    auto wd = cached_template(&fit.template_reserve_w, &fit.template_reserve_s);
+    if (!wd) {
+        // No template (the header chain has no tip yet): no job; the session
+        // holds and retries.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = "no block template yet";
+        return held;
+    }
 
     const uint32_t height        = wd->m_data.value("height", 0u);
     const uint64_t coinbasevalue = wd->m_data.value("coinbasevalue", uint64_t{0});
@@ -483,11 +617,13 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
 
     // Snapshot callbacks under the lock (invoke them unlocked).
     PplnsFn pplns_fn;
+    V35OutputsFn v35_outputs_fn;
     RefHashFn ref_hash_fn;
     std::vector<unsigned char> donation_script;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         pplns_fn        = pplns_fn_;
+        v35_outputs_fn  = v35_outputs_fn_;
         ref_hash_fn     = ref_hash_fn_;
         donation_script = donation_script_;
     }
@@ -541,9 +677,41 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
         scriptsig.insert(scriptsig.end(), POOL_TAG.begin(), POOL_TAG.end());
     }
 
+    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that
+    // receives this share's finder fee (and, via the committed share, its future
+    // PPLNS weight). effective_payout_script substitutes the node owner's script
+    // for ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
+    // miner_script) so the SAME decision is reproduced at submit time
+    // (mining_submit, on the job's payout) — no new coinbase output, no
+    // share-format change. Default (fee 0 / no owner) => eff_script == payout_script,
+    // byte-identical to the pre-fee coinbase. eff_script also feeds the ref_hash_fn
+    // below so the OP_RETURN commits to the substituted identity.
+    const std::vector<unsigned char> eff_script =
+        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
+
+    // ── V35 author: the exact outputs the verifier rebuilds for the share
+    // (address-string keys, the finder keyed by the string the mint writes).
+    std::optional<V35JobOutputs> v35_out;
+    if (v35_outputs_fn && !eff_script.empty()) {
+        uint256 block_target;
+        if (block_bits != 0) block_target.SetCompact(block_bits);
+        try {
+            v35_out = v35_outputs_fn(prev_share_hash, block_target, coinbasevalue, eff_script);
+        } catch (const std::exception& e) {
+            // A V35 share whose outputs cannot be built gets no job: any other
+            // coinbase is not the one the verifier rebuilds for it.
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = std::string("no V35 payouts: ") + e.what();
+            return held;
+        }
+        if (v35_out)
+            donation_script = v35_out->donation_script;
+    }
+
     // ── PPLNS payouts ──
     std::map<std::vector<unsigned char>, double> payouts;
-    if (pplns_fn) {
+    if (pplns_fn && !v35_out) {
         uint256 block_target;
         if (block_bits != 0) block_target.SetCompact(block_bits);
         try {
@@ -553,35 +721,35 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
                         << " — falling back to single-output coinbase";
             payouts.clear();
         }
-    }
-
-    // Drop any empty-script entries from the PPLNS map BEFORE applying the
-    // finder fee. Empty payout_script means the share's miner had an
-    // unrecognized/unsupported address (e.g. bech32 P2WSH that the stratum
-    // address validator couldn't decode). Their sats would otherwise become
-    // an unspendable 0-script output in the coinbase. Drop them — the value
-    // flows back to the donation residual via the post-PPLNS rebalance below.
-    {
-        size_t dropped_n = 0;
-        uint64_t dropped_value = 0;
-        for (auto it = payouts.begin(); it != payouts.end(); ) {
-            if (it->first.empty()) {
-                dropped_n++;
-                dropped_value += static_cast<uint64_t>(it->second);
-                it = payouts.erase(it);
-            } else {
-                ++it;
+        // The PPLNS map path found the share V35 (its donation script is the
+        // V35 one): the share version changed after the V35 outputs were
+        // asked for. A share minted on this job would not verify: no job.
+        if (v35_outputs_fn && !eff_script.empty()) {
+            std::vector<unsigned char> now_donation;
+            {
+                std::lock_guard<std::mutex> lk(callback_mutex_);
+                now_donation = donation_script_;
+            }
+            if (std::equal(now_donation.begin(), now_donation.end(),
+                           core::donation::DONATION_SCRIPT.begin(), core::donation::DONATION_SCRIPT.end())) {
+                core::stratum::CoinbaseResult held;
+                held.held = true;
+                held.held_reason = "the share version changed while the job was built";
+                return held;
             }
         }
-        if (dropped_n > 0) {
-            LOG_INFO << "[BTC-STRATUM] PPLNS: dropped " << dropped_n
-                     << " empty-script entries (" << dropped_value
-                     << " sats reabsorbed to donation)";
-            // Reabsorb the dropped value into donation so total payouts == subsidy.
-            if (!donation_script.empty())
-                payouts[donation_script] += static_cast<double>(dropped_value);
-        }
     }
+
+    // No coinbase output ever has an empty script: a PPLNS map with an
+    // empty-script entry gets no job (the verify side refuses such a gentx,
+    // build_payout_outputs_excluding_donation).
+    for (const auto& [script, amount] : payouts)
+        if (script.empty()) {
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "a payout output has an empty script";
+            return held;
+        }
 
     // v35 finder fee (verify-exact): 0.5% of the coinbase value is added to the
     // share-finder's output UNCONDITIONALLY. This mirrors the verify side
@@ -593,19 +761,6 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     // being present and could diverge from verify by up to the cap. Integer floor
     // division (subsidy//200), no float on the money path; the moved value is an
     // exact integer satoshi count (<= 2^53, exact in double).
-    //
-    // Node-owner fee (p2pool -f/--fee): resolve the payout IDENTITY that
-    // receives this share's finder fee (and, via the committed share, its future
-    // PPLNS weight). effective_payout_script substitutes the node owner's script
-    // for ~fee% of jobs, deterministically on (prev_share_hash, extranonce1,
-    // miner_script) so the SAME decision is reproduced at submit time
-    // (mining_submit :960) and by attempt_verify — no new coinbase output, no
-    // share-format change. Default (fee 0 / no owner) => eff_script == payout_script,
-    // byte-identical to the pre-fee coinbase. eff_script also feeds the ref_hash_fn
-    // below so the OP_RETURN commits to the substituted identity.
-    const std::vector<unsigned char> eff_script =
-        effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-
     if (!payouts.empty() && coinbasevalue > 0 && !eff_script.empty()) {
         payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
     }
@@ -656,6 +811,10 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
         uint64_t paid = 0;
         for (const auto& [script, amount] : outputs) paid += amount;
         donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
+    }
+    if (v35_out) {
+        outputs = std::move(v35_out->payouts);
+        donation_amount = v35_out->donation_amount;
     }
 
     // ── Freeze the segwit inputs to the ref_hash BEFORE computing it ──
@@ -874,6 +1033,44 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     std::vector<uint8_t> coinb2;
     push_u32_le(coinb2, 0u);  // locktime = 0
 
+    // ── Does the block fit? (bad-blk-weight / bad-blk-sigops) ──
+    // The block's weight: job_block_weight (job_block_fit.hpp). The
+    // coinbase's sigops are legacy only (x4). The transactions: the
+    // template's own "weight" / "sigops"; a transaction without them cannot
+    // be measured, and its job does not fit.
+    {
+        namespace sg = core::coin::sigops;
+        const uint64_t cb_weight = job_coinbase_weight(coinb1.size(), coinb2.size(), segwit_active);
+        uint32_t cb_sigops = sg::script_sigops(sg::Bytes(scriptsig.data(), scriptsig.size()), false);
+        if (segwit_active)
+            cb_sigops += sg::script_sigops(sg::Bytes(witness_commitment_script.data(),
+                                                     witness_commitment_script.size()), false);
+        for (const auto& [script, amount] : outputs)
+            cb_sigops += sg::script_sigops(sg::Bytes(script.data(), script.size()), false);
+        if (!donation_script.empty())
+            cb_sigops += sg::script_sigops(sg::Bytes(donation_script.data(), donation_script.size()), false);
+        TemplateTxTotals txs;
+        if (auto it = wd->m_data.find("transactions"); it != wd->m_data.end())
+            txs = template_tx_totals(*it);
+        fit.measured = txs.measured;
+        const uint64_t block_weight = job_block_weight(coinb1.size(), coinb2.size(), segwit_active,
+                                                       txs.weight, txs.count);
+        const int64_t  block_sigops = txs.sigops + static_cast<int64_t>(cb_sigops)
+                                    * btc::coin::sigops::BTC_SIGOP_RULES.scale;
+        uint32_t prev_w = coinbase_weight_mark_.load(std::memory_order_relaxed);
+        while (cb_weight > prev_w
+               && !coinbase_weight_mark_.compare_exchange_weak(prev_w, static_cast<uint32_t>(cb_weight))) {
+        }
+        uint32_t prev_s = coinbase_sigops_mark_.load(std::memory_order_relaxed);
+        while (cb_sigops > prev_s && !coinbase_sigops_mark_.compare_exchange_weak(prev_s, cb_sigops)) {
+        }
+        fit.block_weight    = block_weight;
+        fit.block_sigops    = block_sigops;
+        fit.coinbase_weight = cb_weight;
+        fit.coinbase_sigops = cb_sigops;
+        fit.fits = fit.measured && job_block_fits(block_weight, block_sigops);
+    }
+
     core::stratum::CoinbaseResult result;
     result.coinb1 = HexStr(std::span<const uint8_t>(coinb1.data(), coinb1.size()));
     result.coinb2 = HexStr(std::span<const uint8_t>(coinb2.data(), coinb2.size()));
@@ -882,6 +1079,16 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     auto& snap = result.snapshot;
     snap.subsidy                    = coinbasevalue;
     snap.segwit_active              = segwit_active;
+    // The job's header from the template this coinbase was built on, so the
+    // header's parent and the coinbase's height (BIP34) are one block's. Its
+    // time is the template's curtime refreshed to now, never below the
+    // template's mintime (as get_current_work_template's).
+    snap.has_header      = true;
+    snap.gbt_prevhash    = wd->m_data.value("previousblockhash", std::string());
+    snap.header_version  = static_cast<uint32_t>(wd->m_data.value("version", 0));
+    snap.block_nbits_hex = wd->m_data.value("bits", std::string());
+    snap.curtime         = btc::coin::restamp_curtime(wd->m_data, static_cast<uint32_t>(std::time(nullptr)));
+    snap.height          = height;
     snap.witness_root               = witness_root_uint;
     if (!witness_commitment_script.empty()) {
         snap.witness_commitment_hex = HexStr(std::span<const uint8_t>(
@@ -926,13 +1133,14 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
         // shared_ptr to it (copies along CoinbaseResult -> JobSnapshot -> JobEntry
         // become refcount bumps, not deep copies of the full mempool tx hex).
         // The memo seam goes one further: it keys a single-slot cache to a
-        // fingerprint over the merkle leaf set (wd->m_hashes), so a repeat call
+        // fingerprint over the merkle leaf set (wd->m_hashes) and each tx's
+        // wtxid (its serialized bytes, witness included), so a repeat call
         // against an UNCHANGED tx set reuses the cached shared_ptr instead of
         // re-serializing the whole mempool -- the dominant churn site in the
-        // 2026-06-02 heaptrack (768MB / 1.2M calls). The key is the exact leaf
-        // set that built this job merkle, so a hit is atomic-with-merkle by
-        // construction. The seam does no locking; build_connection_coinbase runs
-        // on connection threads, so guard the memo members with template_mutex_.
+        // 2026-06-02 heaptrack (768MB / 1.2M calls); a tx whose witness
+        // changed under the same txid is a new key. The seam does no
+        // locking; build_connection_coinbase runs on connection threads, so
+        // guard the memo members with template_mutex_.
         std::lock_guard<std::mutex> lk(template_mutex_);
         snap.tx_data = btc::stratum::detail::tx_data_memo_get_or_build(
             wd->m_hashes, *txs_field, tx_data_fp_, tx_data_memo_);
@@ -945,6 +1153,17 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
 // ─────────────────────────────────────────────────────────────────────────────
 // IWorkSource: share submission — Stage 4d (the hot path).
 // ─────────────────────────────────────────────────────────────────────────────
+
+std::string job_miner_name(const core::stratum::JobSnapshot& job, const std::string& username,
+                           bool testnet)
+{
+    if (job.has_payout && !job.payout_script.empty()) {
+        std::string addr = core::script_to_address(job.payout_script, /*is_litecoin=*/false, testnet);
+        if (!addr.empty())
+            return addr;
+    }
+    return username;
+}
 
 nlohmann::json BTCWorkSource::mining_submit(
     const std::string& username, const std::string& job_id,
@@ -965,6 +1184,19 @@ nlohmann::json BTCWorkSource::mining_submit(
         LOG_WARNING << "[BTC-STRATUM] submit reject (no JobSnapshot): user=" << username
                     << " job=" << job_id;
         return reject(21, "Job not found");
+    }
+
+    // The extranonces must fill the coinbase's 8-byte nonce slot: any other
+    // length gives another coinbase than the one the job measured and
+    // committed to.
+    if (!extranonces_fill_slot(extranonce1, extranonce2)) {
+        const uint64_t refused = submits_refused_extranonce_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (log_due(extranonce_log_at_, kRefusalLogIntervalSec))
+            LOG_WARNING << "[BTC-STRATUM] submit reject: extranonce2 of " << extranonce2.size()
+                        << " hex digits (with extranonce1 of " << extranonce1.size()
+                        << ") does not fill the 8-byte nonce slot: user=" << username
+                        << " (refused so far: " << refused << ")";
+        return reject(20, "Invalid extranonce2 length");
     }
 
     // ── Reconstruct full 80-byte block header from JobSnapshot + miner inputs ──
@@ -1106,13 +1338,15 @@ nlohmann::json BTCWorkSource::mining_submit(
 
         uint256 share_hash;
         std::vector<unsigned char> share_payout_script;   // the found-block record's miner
+        bool no_payout = false;   // the job's coinbase committed no payout: no share
         if (create_fn) {
-            // Reconstruct the miner's payout_script from the username.
-            // address_to_script handles bech32 (P2WPKH/P2WSH) + base58
-            // (P2PKH/P2SH). Empty script (unsupported address format)
-            // means the share can still be ADDED locally but won't carry
-            // a payout — peers will reject it on consensus check, which
-            // we tolerate during dev.
+            // The share's payout. A stratum job carries the payout its coinbase
+            // (its ref_hash) committed, fixed when the session built the job
+            // (JobSnapshot::has_payout / payout_script): the share carries
+            // exactly that one, whatever the session's login is at submit time.
+            // The stratum session sets it on every job it builds with a
+            // per-connection coinbase; only a snapshot without it (a caller
+            // other than the stratum session) takes the username's.
             // Node-owner fee (p2pool -f/--fee): apply the SAME deterministic
             // substitution build_connection_coinbase used at job-build time, so
             // the share this mint commits carries the identity the frozen job
@@ -1130,7 +1364,9 @@ nlohmann::json BTCWorkSource::mining_submit(
             // the TRUE network (mainnet/testnet/regtest) so a --regtest payout
             // address is accepted rather than rejected as Foreign.
             std::vector<unsigned char> miner_script;
-            {
+            if (job->has_payout) {
+                miner_script = job->payout_script;
+            } else {
                 auto amatch = core::classify_address_for_coin(
                     username, btc::address_acceptance(is_testnet_, is_regtest_),
                     miner_script);
@@ -1148,11 +1384,20 @@ nlohmann::json BTCWorkSource::mining_submit(
                 : MergedScripts{};
             share_payout_script = payout_script;
 
-            try {
-                share_hash = create_fn(coinbase, header, *job, payout_script, job_merged);
-            } catch (const std::exception& e) {
-                LOG_WARNING << tag << " create_share_fn threw: "
-                            << e.what() << " — share not added";
+            // A job whose coinbase committed no payout (built before the
+            // session's login): no share. The block and any merged block this
+            // solve meets go out regardless.
+            no_payout = job->has_payout && payout_script.empty();
+            if (no_payout) {
+                LOG_INFO << tag << " no share: the job's coinbase committed no payout user=" << username
+                         << " pow_hash=" << pow_hex_short << " job=" << job_id;
+            } else {
+                try {
+                    share_hash = create_fn(coinbase, header, *job, payout_script, job_merged);
+                } catch (const std::exception& e) {
+                    LOG_WARNING << tag << " create_share_fn threw: "
+                                << e.what() << " — share not added";
+                }
             }
         }
 
@@ -1161,7 +1406,7 @@ nlohmann::json BTCWorkSource::mining_submit(
                      << " share_hash=" << share_hash.GetHex().substr(0, 16)
                      << " pow_hash="   << pow_hex_short
                      << " job=" << job_id;
-        } else if (create_fn) {
+        } else if (create_fn && !no_payout) {
             // Callback was wired but couldn't add (tracker busy, prev_share
             // unknown, PoW recheck failed inside create_local_share, etc.).
             // Miner still gets a success reply since their PoW was valid.
@@ -1210,7 +1455,7 @@ nlohmann::json BTCWorkSource::mining_submit(
                     MergedSubmitInfo info;
                     info.parent_hash      = pow_hash.GetHex();
                     info.parent_prev_hash = job->gbt_prevhash;
-                    info.miner            = username;
+                    info.miner            = job_miner_name(*job, username, is_testnet_ || is_regtest_);
                     info.miner_script     = share_payout_script;
                     if (!share_hash.IsNull())
                         info.share_hash = share_hash.GetHex();
@@ -1358,6 +1603,41 @@ void BTCWorkSource::set_pplns_fn(PplnsFn fn)
     pplns_fn_ = std::move(fn);
 }
 
+void BTCWorkSource::set_v35_outputs_fn(V35OutputsFn fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    v35_outputs_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_author_version_fn(std::function<int64_t()> fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    author_version_fn_ = std::move(fn);
+}
+
+std::string BTCWorkSource::authorize_refusal(const std::string& username) const
+{
+    std::function<int64_t()> author_version_fn;
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        author_version_fn = author_version_fn_;
+    }
+    if (!author_version_fn || username.empty() || author_version_fn() >= 36)
+        return {};
+    // The login's own-coin payout script, as its jobs pay it; other logins
+    // (another chain's address, an invalid one) are decided elsewhere.
+    std::vector<unsigned char> script;
+    if (core::classify_address_for_coin(username, btc::address_acceptance(is_testnet_, is_regtest_), script)
+            != core::AddressCoinMatch::Own
+        || script.empty())
+        return {};
+    if (!btc::v35_share_address_for_script(script, btc::v35_address_net(is_testnet_)).empty())
+        return {};
+    return "this chain mints V35 shares, which carry only a base58 P2PKH or P2SH address or a "
+           "bech32 v0 address (P2WPKH, or P2WSH whose program starts and ends with a byte of "
+           "0x10 or above); this payout address has no such form";
+}
+
 void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
@@ -1487,9 +1767,10 @@ void BTCWorkSource::set_node_owner_fee(double pct, std::vector<unsigned char> sc
     node_owner_script_  = std::move(script);
 }
 
-// Deterministic per-(tip, connection) node-fee roll. BTC derives the payout
-// script from the miner's username at BOTH job build (stratum_server.cpp:1613)
-// and submit (mining_submit :960); a random template-side roll would make the
+// Deterministic per-(tip, connection) node-fee roll. Job build
+// (build_connection_coinbase) rolls it on the job's payout, and submit
+// (mining_submit) rolls it again on the same payout, which the job carries
+// (JobSnapshot::payout_script); a random template-side roll would make the
 // created share's committed identity mismatch the frozen job coinbase — exactly
 // the #1394 gentx-mismatch decline class. A pure function of data BOTH sites
 // hold (prev_share_hash + the session extranonce1 + the miner script) keeps

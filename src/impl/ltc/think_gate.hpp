@@ -19,10 +19,12 @@
 // is remembered (`rethink_pending`) and the cycle that owns the slot posts one
 // run_think() when it releases.
 //
-// THREADING. Unlike DASH, LTC run_think() is not io-thread-confined: the
-// stratum submit path reaches notify_local_share() from the HTTP JSON-RPC
-// thread too. acquire_think_slot() is therefore written for any thread (see
-// its note); release happens on the io thread (the epilogues).
+// THREADING. LTC run_think() runs on the io thread (apart from the one
+// startup call made before the io loop runs). notify_local_share() is
+// reached from the HTTP JSON-RPC thread too (mining.submit), but its think
+// goes through kick_think(), which posts it to the io thread.
+// acquire_think_slot() is written for any thread (see its note); release
+// happens on the io thread (the epilogues).
 //
 // Consensus-neutral: this decides only WHEN an election re-runs and when
 // miners are told. No share bytes, PPLNS weight or block-submit path.

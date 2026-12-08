@@ -17,17 +17,21 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/pow.hpp>
+#include <core/coin/header_time_rules.hpp>
+#include <core/coin/header_work_floor.hpp>
 #include <core/coin/peer_height_gate.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <limits>
 #include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 #include <functional>
 #include <iomanip>
 #include <string>
@@ -480,6 +484,19 @@ public:
                                       static_cast<uint32_t>(block_time), m_params);
     }
 
+    /// The clock of the header time rules, in seconds since the epoch; the
+    /// system clock unless set.
+    void set_clock(std::function<int64_t()> clock) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_clock = std::move(clock);
+    }
+
+    /// Batches with headers not stored because their branch has too little work.
+    uint64_t low_work_batches() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_low_work_batches;
+    }
+
     /// Add a single header. Returns true if accepted (new + valid).
     bool add_header(const BlockHeaderType& header) {
         PendingTipChange ptc;
@@ -592,21 +609,47 @@ public:
         // Every header's PoW is verified. The scrypt hashes of a batch are
         // computed on the caller's thread before the lock is taken (a pure
         // function of each header), so the lock is held for the index work
-        // only; batches of HEADER_BATCH, a 1 ms yield between them.
+        // only; batches of HEADER_BATCH, a 1 ms yield between them. A branch
+        // that claims too little work (core/coin/header_work_floor.hpp) costs
+        // no scrypt.
         const size_t BATCH_SIZE = HEADER_BATCH;
         int accepted = 0;
         PendingTipChange last_ptc;
-        std::vector<uint256> pow(BATCH_SIZE);
-        for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
+        // A headers message is one linked chain (Core refuses any other): what
+        // follows a break is ignored.
+        std::vector<uint256> hashes(headers.size());
+        size_t linked = 0;
+        for (; linked < headers.size(); ++linked) {
+            hashes[linked] = block_hash(headers[linked]);
+            if (linked > 0 && headers[linked].m_previous_block != hashes[linked - 1])
+                break;
+        }
+        std::vector<std::optional<uint256>> pow(headers.size());
+        const auto pow_ok = [&](size_t k) {
+            if (!pow[k])
+                pow[k] = pow_hash(headers[k], m_params.pow_func);
+            return check_pow(*pow[k], headers[k].m_bits, m_params.pow_limit);
+        };
+        const auto [first, last] = worked_range(headers, hashes, linked, pow_ok);
+        // Stored in steps, each step's proofs first; the first header refused
+        // ends the batch.
+        bool refused = false;
+        for (size_t offset = first; !refused && offset < last; offset += BATCH_SIZE) {
             int sub_accepted = 0;
-            const size_t end = std::min(offset + BATCH_SIZE, headers.size());
+            const size_t end = std::min(offset + BATCH_SIZE, last);
             for (size_t i = offset; i < end; ++i)
-                pow[i - offset] = pow_hash(headers[i], m_params.pow_func);
+                if (!pow[i])
+                    pow[i] = pow_hash(headers[i], m_params.pow_func);
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 for (size_t i = offset; i < end; ++i) {
-                    if (add_header_internal(headers[i], &pow[i - offset]))
-                        ++sub_accepted;
+                    if (m_headers.count(hashes[i]))
+                        continue;
+                    if (!add_header_internal(headers[i], &*pow[i], /*work_checked=*/true)) {
+                        refused = true;
+                        break;
+                    }
+                    ++sub_accepted;
                 }
                 accepted += sub_accepted;
                 // Capture any pending tip change from this batch
@@ -656,24 +699,42 @@ public:
         return m_headers.count(prev_hash) > 0;
     }
 
-    /// Whether the chain is synced (tip timestamp within DEFAULT_MAX_TIP_AGE of wall clock).
-    /// Both litecoind and dogecoind use 24 hours (86400s) as DEFAULT_MAX_TIP_AGE.
-    /// Reference: litecoin/src/validation.h  DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
+    /// Litecoin Core refuses a header dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after its adjusted time, the local clock plus the peers'
+    /// median offset ("time-too-new").
+    /// Reference: litecoin/src/chain.h MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60.
+    static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
+
+    /// Whether a tip timed `tip_time` is synced at `wall_clock`, the local
+    /// clock: the tip-age part of Litecoin Core's IsInitialBlockDownload. The
+    /// tip is synced unless its timestamp is more than DEFAULT_MAX_TIP_AGE
+    /// (86400 s) before `wall_clock`; the age is signed, so a tip exactly
+    /// 86400 s behind is synced. A tip dated more than MAX_FUTURE_BLOCK_TIME
+    /// (7200 s) after `wall_clock` is not synced (Core refuses such a header
+    /// against its adjusted time); a tip up to 7200 s ahead is.
+    /// Reference: litecoin/src/validation.cpp IsInitialBlockDownload,
+    /// litecoin/src/validation.h DEFAULT_MAX_TIP_AGE = 24 * 60 * 60.
+    static bool synced_at(int64_t wall_clock, uint32_t tip_time) {
+        return int64_t{tip_time} <= wall_clock + MAX_FUTURE_BLOCK_TIME
+            && wall_clock - int64_t{tip_time} <= int64_t{core::coin::DEFAULT_MAX_TIP_AGE};
+    }
+
+    /// Whether the chain is synced: synced_at(wall clock, tip timestamp).
     /// p2pool uses the same gate implicitly: getblocktemplate() fails until
-    /// litecoind considers itself synced (tip within nMaxTipAge).
+    /// litecoind considers itself synced.
     bool is_synced() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_tip.IsNull()) return false;
         auto it = m_headers.find(m_tip);
         if (it == m_headers.end()) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        uint32_t age = now - it->second.header.m_timestamp;
-        bool synced = age < core::coin::DEFAULT_MAX_TIP_AGE; // 24 hours (86400s)
+        const int64_t wall_clock = static_cast<int64_t>(std::time(nullptr));
+        const uint32_t tip_time = it->second.header.m_timestamp;
+        const bool synced = synced_at(wall_clock, tip_time);
         // Log state changes (throttled via static)
         static bool s_last_synced = false;
         if (synced != s_last_synced) {
             LOG_INFO << "[EMB-LTC] Sync state changed: synced=" << synced
-                     << " tip_age=" << age << "s height=" << m_tip_height;
+                     << " tip_age=" << (wall_clock - int64_t{tip_time}) << "s height=" << m_tip_height;
             s_last_synced = synced;
         }
         return synced;
@@ -690,8 +751,10 @@ public:
 private:
     /// Add a single header (caller holds mutex).
     /// `pow_precomputed`: the header's scrypt hash, computed before the lock
-    /// (add_headers); null: computed here.
-    bool add_header_internal(const BlockHeaderType& header, const uint256* pow_precomputed = nullptr) {
+    /// (add_headers); null: computed here. `work_checked`: the batch's work
+    /// was judged against the floor.
+    bool add_header_internal(const BlockHeaderType& header, const uint256* pow_precomputed = nullptr,
+                             bool work_checked = false) {
         // Compute hashes
         uint256 bhash = block_hash(header);
         
@@ -751,12 +814,30 @@ private:
 
         // A pinned checkpoint's height takes only the checkpoint's block.
         for (const auto& [pin_height, pin_hash] : m_pins) {
+            // A header that forks below a stored checkpoint is refused.
+            if (new_height < pin_height && m_headers.count(pin_hash)) {
+                LOG_DEBUG_COIND << "[EMB-LTC] REJECT header at height " << new_height << ": forks below the checkpoint at "
+                                << pin_height;
+                return false;
+            }
             if (new_height == pin_height && bhash != pin_hash) {
                 LOG_WARNING << "[EMB-LTC] REJECT header at the checkpoint height " << new_height
                             << ": hash=" << bhash.GetHex().substr(0, 16)
                             << " checkpoint=" << pin_hash.GetHex().substr(0, 16);
                 return false;
             }
+        }
+
+        // The time rules, and the work rule for a header that comes alone,
+        // before the scrypt.
+        if (const char* why = core::coin::header_time_refusal(header, prev, m_headers, m_clock())) {
+            LOG_DEBUG_COIND << "[EMB-LTC] REJECT " << why << " header at height " << new_height
+                            << ": time=" << header.m_timestamp;
+            return false;
+        }
+        if (!work_checked && prev.chain_work + get_block_proof(header.m_bits) < work_floor()) {
+            LOG_DEBUG_COIND << "[EMB-LTC] REJECT low-work header at height " << new_height;
+            return false;
         }
 
         // PoW (scrypt) for every header above the checkpoint, whatever
@@ -843,6 +924,97 @@ private:
         return true;
     }
 
+    /// Whether the best chain runs back to genesis: every height is indexed.
+    /// A chain re-rooted at a checkpoint may keep a genesis entry. Caller holds
+    /// the mutex.
+    bool rooted_at_genesis() const {
+        return m_height_index.count(0) != 0 && m_height_index.size() == static_cast<size_t>(m_tip_height) + 1;
+    }
+
+    /// The total work of a chain rooted at genesis on a network Core pins one
+    /// for (the value Litecoin Core v0.21.4 pins); 0 for a chain rooted at a
+    /// checkpoint, whose work is counted from there. Caller holds the mutex.
+    uint256 min_chain_work() const {
+        static const uint256 mainnet = make_ltc_chain_params_mainnet().genesis_hash;
+        static const uint256 testnet = make_ltc_chain_params_testnet().genesis_hash;
+        uint256 w;
+        if (!rooted_at_genesis())
+            return w;
+        if (m_params.genesis_hash == mainnet)
+            w.SetHex("00000000000000000000000000000000000000000000146878abee06fa883e0a");
+        else if (m_params.genesis_hash == testnet)
+            w.SetHex("000000000000000000000000000000000000000000000000004260a1758f04aa");
+        return w;
+    }
+
+    /// The least chain work a stored branch may end with (0: none). Caller
+    /// holds the mutex.
+    uint256 work_floor() const {
+        const auto tip = m_headers.find(m_tip);
+        // Min-difficulty networks: the tip's own work can be tiny, and a
+        // real chain switch may end below a 144-block floor.
+        if (tip == m_headers.end() || tip->second.header.m_bits == 0 || m_params.allow_min_difficulty)
+            return uint256();
+        return core::coin::header_work_floor(m_best_work, get_block_proof(tip->second.header.m_bits),
+                                             min_chain_work());
+    }
+
+    /// The headers of a linked batch to store, [first, second): those not stored
+    /// yet, on a branch with enough work (core/coin/header_work_floor.hpp). The
+    /// claims are proven outside the mutex, which this takes only to read the
+    /// chain; the proofs of the rest are checked as they are stored.
+    template <class PowOk>
+    std::pair<size_t, size_t> worked_range(const std::vector<BlockHeaderType>& headers,
+                                           const std::vector<uint256>& hashes, size_t linked, PowOk&& pow_ok) {
+        const std::pair<size_t, size_t> none{linked, linked};
+        size_t first = 0;
+        uint256 parent_work, floor;
+        bool start = false;   // the genesis header of an empty chain
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            while (first < linked && m_headers.count(hashes[first]))
+                ++first;
+            if (first == linked)
+                return none;
+            const uint256& parent = headers[first].m_previous_block;
+            if (parent.IsNull()) {
+                start = m_tip.IsNull() && hashes[first] == m_params.genesis_hash;
+                if (!start)
+                    return none;
+            } else {
+                const auto it = m_headers.find(parent);
+                if (it == m_headers.end())
+                    return none;
+                parent_work = it->second.chain_work;
+            }
+            floor = work_floor();
+        }
+        if (!start) {
+            const auto hash_of = [&](const BlockHeaderType& h) -> const uint256& {
+                return hashes[&h - headers.data()];
+            };
+            const auto proof_of = [](const BlockHeaderType& h) { return get_block_proof(h.m_bits); };
+            core::coin::HeaderBatchWork<std::vector<BlockHeaderType>> gate(headers, floor);
+            if (!gate.allows(first, parent_work, hash_of, proof_of, pow_ok)) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (++m_low_work_batches <= 3 || m_low_work_batches % 1000 == 0)
+                    LOG_INFO << "[EMB-LTC] " << headers.size() << " headers from a peer: a branch has too little"
+                             << " work to be stored (" << m_low_work_batches << " such batches)";
+                return none;
+            }
+        }
+        return {first, linked};
+    }
+
+    /// Whether the target of `bits` lies between those of `lo` and `hi`.
+    static bool bits_between(uint32_t lo, uint32_t bits, uint32_t hi) {
+        uint256 l, t, h;
+        l.SetCompact(lo);
+        t.SetCompact(bits);
+        h.SetCompact(hi);
+        return l <= t && t <= h;
+    }
+
     /// Validate that the header's nBits matches the expected difficulty.
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) const {
         int64_t interval = m_params.difficulty_adjustment_interval();
@@ -866,6 +1038,21 @@ private:
         auto prev_it = m_headers.find(header.m_previous_block);
         if (prev_it == m_headers.end()) return false;
         const auto& tip = prev_it->second;
+        if (tip.header.m_bits == 0)
+            return true;   // a checkpoint root without its header: nothing to compare with
+
+        // A retarget reads the first block of the period. When it is below the
+        // chain's root, any bits one retarget could give are taken: the rule
+        // for the parent's bits would refuse the real header.
+        if (new_height % interval == 0 && !m_params.no_retargeting) {
+            const int64_t back = new_height == interval ? interval - 1 : interval;
+            const auto period_first = get_header_by_height_internal(static_cast<uint32_t>(new_height - 1 - back));
+            if (!period_first || period_first->header.m_bits == 0)
+                return bits_between(
+                    ltc::coin::calculate_next_work_required(tip.header.m_bits, m_params.target_timespan / 4, 0, m_params),
+                    header.m_bits,
+                    ltc::coin::calculate_next_work_required(tip.header.m_bits, m_params.target_timespan * 4, 0, m_params));
+        }
 
         auto get_ancestor = [this](uint32_t h) -> std::optional<IndexEntry> {
             return this->get_header_by_height_internal(h);
@@ -1150,6 +1337,8 @@ private:
     mutable std::mutex m_mutex;
 
     std::map<uint256, IndexEntry>  m_headers;       // block_hash → entry
+    std::function<int64_t()>       m_clock = [] { return static_cast<int64_t>(std::time(nullptr)); };
+    uint64_t                       m_low_work_batches{0};
     std::map<uint32_t, uint256>    m_height_index;  // height → block_hash (best chain only)
 
     uint256    m_tip;                                // best chain tip hash

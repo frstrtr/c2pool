@@ -36,20 +36,26 @@
 #include <nlohmann/json.hpp>
 
 #include <core/coin/node_iface.hpp>
+#include <core/hash.hpp>
 #include <core/coin/work_view.hpp>
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+
+#include "embedded_relay_wait.hpp"
 #include <c2pool/merged/merged_mining.hpp>
 #include <btclibs/util/strencodings.h>
 #include <crypto/scrypt.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -384,6 +390,7 @@ namespace {
 constexpr uint32_t kAuxBits = 0x207fffffu;   // easy aux target: about one parent hash in two
 
 struct GbtCoinNode : public core::coin::ICoinNode {
+    bool embedded = false;
     nlohmann::json work_data;
     std::vector<std::string> submitted;
     core::coin::WorkView get_work_view() override
@@ -397,14 +404,16 @@ struct GbtCoinNode : public core::coin::ICoinNode {
         submitted.push_back(hex);
         return true;
     }
-    bool is_embedded() const override { return false; }
-    bool has_rpc() const override { return true; }
+    bool is_embedded() const override { return embedded; }
+    bool has_rpc() const override { return !embedded; }
 };
 
 struct AuxDoge : c2pool::merged::IAuxChainBackend {
     c2pool::merged::AuxChainConfig cfg;
     std::string tip = std::string(62, '0') + "c1";
+    uint32_t bits = kAuxBits;             // the aux target of the work it serves
     std::vector<std::string> submitted;   // every aux block handed to the daemon
+    std::function<void(const std::string&)> on_submit;
     AuxDoge()
     {
         cfg.symbol = "DOGE";
@@ -414,14 +423,16 @@ struct AuxDoge : c2pool::merged::IAuxChainBackend {
     c2pool::merged::AuxWork get_work_template() override
     {
         c2pool::merged::AuxWork w;
-        w.chain_id = 98;
+        w.chain_id = cfg.chain_id;
         w.height = 5'000'001;
         w.coinbase_value = 1000000000000ULL;
         w.block_hash.SetHex(tip);
-        w.target = chain::bits_to_target(kAuxBits);
+        w.target = chain::bits_to_target(bits);
         w.prev_block_hash = tip;
+        char bits_hex[9];
+        std::snprintf(bits_hex, sizeof(bits_hex), "%08x", bits);
         w.block_template = {
-            {"previousblockhash", tip}, {"height", 5'000'001}, {"bits", "207fffff"},
+            {"previousblockhash", tip}, {"height", 5'000'001}, {"bits", bits_hex},
             {"curtime", 1793210000}, {"version", 0x620004}, {"coinbasevalue", 1000000000000LL},
             {"transactions", nlohmann::json::array()},
         };
@@ -432,6 +443,8 @@ struct AuxDoge : c2pool::merged::IAuxChainBackend {
     bool submit_block(const std::string& hex) override
     {
         submitted.push_back(hex);
+        if (on_submit)
+            on_submit(hex);
         return true;
     }
     bool submit_aux_block(const uint256&, const std::string&) override { return true; }
@@ -636,6 +649,103 @@ TEST(SubmitScryptOnce, AuxBlocksThroughMiningSubmitMatchAScryptOracle)
     EXPECT_EQ(parent_blocks[with_gate], parent_blocks[gate_of_other_bytes]);
 }
 
+// A block won over stratum on an embedded node (no daemon RPC): taken on the
+// proof of work mining_submit verified, with no second hash and no template.
+TEST(SubmitScryptOnce, AnEmbeddedNodeTakesAStratumWinWithoutASecondHash)
+{
+    struct EmbeddedNode : MockCoinNode {
+        bool is_embedded() const override { return true; }
+        bool has_rpc() const override { return false; }
+    } node;
+    for (const bool solo : {false, true}) {
+        SCOPED_TRACE(solo ? "solo" : "pool");
+        MiningInterface mi{/*testnet=*/true};
+        mi.set_coin_node(&node);
+        mi.set_solo_mode(solo);
+        std::vector<std::string> headers;
+        mi.set_on_block_submitted([&](const std::string& h, int) { headers.push_back(h); });
+        c2pool_test::EmbeddedRelayToken relay;
+        mi.set_on_block_relay(relay.callback());
+
+        const auto j = make_job();
+        const std::string lower = block_nonce(mi, j, 0x00abc000u);
+        std::string nonce = lower;   // a miner may send hex in upper case
+        for (char& c : nonce)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        ASSERT_NE(nonce, lower);
+
+        const uint64_t c0 = MiningInterface::header_scrypt_count();
+        mi.mining_submit("embedded-miner", "j1", kEn1, kEn2, kNtime, nonce, "1", {}, &j);
+        EXPECT_EQ(MiningInterface::header_scrypt_count() - c0, 1u);
+        const auto h = oracle_header(j, lower);
+        EXPECT_EQ(headers, std::vector<std::string>{HexStr(std::span<const unsigned char>(h.data(), h.size()))});
+        // The relay thread is done before the test goes on.
+        mi.set_on_block_relay(nullptr);
+        EXPECT_TRUE(relay.wait_released());
+        EXPECT_EQ(*relay.relays, 1) << "the block is relayed once";
+    }
+}
+
+// A job-less share whose template changes between the proof-of-work check and
+// the block assembly: the rebuilt block is taken only when its own header has
+// the work, and the first header is not marked as submitted either way.
+TEST(SubmitScryptOnce, AJobLessBlockRebuiltOnANewTemplateNeedsItsOwnWork)
+{
+    const auto le = [](const std::string& be) {
+        auto b = ParseHex(be);
+        std::reverse(b.begin(), b.end());
+        return HexStr(std::span<const unsigned char>(b.data(), b.size()));
+    };
+    int taken = 0, dropped = 0;
+    c2pool_test::EmbeddedRelayToken relay;   // every rig's relay thread holds it
+    for (uint32_t n = 0; n < 32; ++n) {
+        AuxRig r;
+        r.ltc.embedded = true;
+        r.mi.set_on_block_relay(relay.callback());
+        // A job-less share is built from the live template's own coinbase,
+        // which refresh_work makes once it has a PPLNS split.
+        uint256 best;
+        best.SetHex(std::string(63, '0') + "7");
+        r.mi.set_best_share_hash_fn([best]() { return best; });
+        r.mi.set_pplns_fn([](const uint256&, const uint256&, uint64_t subsidy, const std::vector<unsigned char>&) {
+            std::vector<unsigned char> payee{0x76, 0xa9, 0x14};
+            payee.insert(payee.end(), 20, 0x5a);
+            payee.push_back(0x88);
+            payee.push_back(0xac);
+            return std::map<std::vector<unsigned char>, double>{{payee, static_cast<double>(subsidy)}};
+        });
+        r.mi.refresh_work();
+        std::vector<std::string> headers;
+        r.mi.set_on_block_submitted([&](const std::string& h, int) { headers.push_back(h); });
+        std::string first;   // the header the share's proof of work was checked on
+        r.doge->on_submit = [&](const std::string& hex) {
+            const auto at = hex.find(le("20000000") + le(kPrev));
+            if (at == std::string::npos)
+                return;
+            first = hex.substr(at, 160);
+            r.ltc.work_data["previousblockhash"] = std::string(62, '0') + "cd";
+            r.mi.refresh_work();
+        };
+        r.mi.mining_submit("job-less-miner", "j1", kEn1, kEn2, kNtime, nonce_hex(n), "1", {}, nullptr);
+        if (first.empty())
+            continue;   // the share met no target
+        EXPECT_FALSE(r.mi.already_submitted_block(Hash(ParseHex(first))));
+        if (headers.empty()) {
+            ++dropped;
+            continue;
+        }
+        ++taken;
+        ASSERT_EQ(headers.size(), 1u);
+        EXPECT_NE(headers[0], first);
+        EXPECT_TRUE(as_uint256(oracle_scrypt(ParseHex(headers[0]))) <= chain::bits_to_target(0x207fffffu));
+    }
+    EXPECT_GT(taken, 0);
+    EXPECT_GT(dropped, 0);
+    // Every rig is gone: the relay threads are done before the test ends.
+    EXPECT_TRUE(relay.wait_released());
+    EXPECT_EQ(*relay.relays, taken) << "each block taken is relayed once";
+}
+
 // For the same 80 bytes the snapshot's digest is the one the merged and the
 // block checks use (no second hash): a digest that is not the header's
 // changes what they decide. The stratum session is what makes the digest the
@@ -698,4 +808,172 @@ TEST(SubmitScryptOnce, StratumSessionFillsTheSnapshotDigestFromItsOneGateCall)
          at = span.find("compute_share_difficulty", at + 1))
         ++calls;
     EXPECT_EQ(calls, 1u);
+}
+
+// ---------------------------------------------------------------------------
+// 7. The merged check of a submission that is not a pool share
+//    (IWorkSource::merged_check_difficulty / check_merged_submission): the
+//    stratum session hands it every accepted hash at or above the easiest aux
+//    target, whether or not the share bits are known.
+// ---------------------------------------------------------------------------
+
+// The gate is the easiest aux target's difficulty, a hair below it; 0 without
+// a merged manager or without a chain; it follows the chain's work.
+TEST(MergedCheckSubmission, GateIsTheAuxTargetsDifficultyAndFollowsTheWork)
+{
+    {
+        boost::asio::io_context ioc;
+        c2pool::merged::MergedMiningManager mm{ioc};
+        MiningInterface bare{/*testnet=*/true};
+        EXPECT_EQ(bare.merged_check_difficulty(), 0.0) << "no merged manager";
+        bare.set_merged_mining_manager(&mm);
+        EXPECT_EQ(bare.merged_check_difficulty(), 0.0) << "a manager without chains";
+    }
+    AuxRig r;
+    constexpr double kMargin = c2pool::merged::MergedMiningManager::kCheckDifficultyMargin;
+    const double easy = chain::target_to_difficulty(chain::bits_to_target(kAuxBits));
+    EXPECT_EQ(r.mi.merged_check_difficulty(), easy * (1.0 - kMargin));
+    EXPECT_LT(r.mi.merged_check_difficulty(), easy) << "no margin below the target";
+    EXPECT_EQ(r.mi.merged_check_difficulty(), r.mm.check_difficulty());
+
+    // New aux work at a harder target: the gate rises with it.
+    r.doge->bits = 0x1d00ffffu;
+    r.doge->tip = std::string(62, '0') + "c2";
+    r.mm.refresh_aux_work();
+    const double hard = chain::target_to_difficulty(chain::bits_to_target(0x1d00ffffu));
+    EXPECT_EQ(r.mi.merged_check_difficulty(), hard * (1.0 - kMargin));
+
+    // Then at the easy target again: the gate drops with it.
+    r.doge->bits = kAuxBits;
+    r.doge->tip = std::string(62, '0') + "c3";
+    r.mm.refresh_aux_work();
+    EXPECT_EQ(r.mi.merged_check_difficulty(), easy * (1.0 - kMargin)) << "the gate did not drop";
+}
+
+// Two chains: the gate is the easier chain's target, whichever was added first.
+TEST(MergedCheckSubmission, GateIsTheEasiestChainsTarget)
+{
+    for (const bool easy_first : {true, false}) {
+        SCOPED_TRACE(easy_first ? "easy chain added first" : "easy chain added second");
+        boost::asio::io_context ioc;
+        c2pool::merged::MergedMiningManager mm{ioc};
+        auto easy = std::make_unique<AuxDoge>();
+        auto hard = std::make_unique<AuxDoge>();
+        hard->cfg.symbol = "AUX2";
+        hard->cfg.chain_id = 99;
+        hard->bits = 0x1d00ffffu;
+        const auto easy_cfg = easy->cfg, hard_cfg = hard->cfg;
+        if (easy_first) {
+            mm.add_chain(easy_cfg, std::move(easy));
+            mm.add_chain(hard_cfg, std::move(hard));
+        } else {
+            mm.add_chain(hard_cfg, std::move(hard));
+            mm.add_chain(easy_cfg, std::move(easy));
+        }
+        mm.set_payout_provider([](uint32_t, uint64_t value) {
+            std::vector<unsigned char> s{0x76, 0xa9, 0x14};
+            s.insert(s.end(), 20, 0x5c);
+            s.push_back(0x88);
+            s.push_back(0xac);
+            return std::vector<std::pair<std::vector<unsigned char>, uint64_t>>{{s, value}};
+        });
+        mm.refresh_aux_work();
+        // Both chains have work at their own target.
+        const auto infos = mm.get_chain_infos();
+        ASSERT_EQ(infos.size(), 2u);
+        for (const auto& ci : infos)
+            ASSERT_EQ(ci.target, chain::bits_to_target(ci.chain_id == 99 ? 0x1d00ffffu : kAuxBits))
+                << ci.symbol << " has no work at its target";
+        const double e = chain::target_to_difficulty(chain::bits_to_target(kAuxBits));
+        EXPECT_EQ(mm.check_difficulty(),
+                  e * (1.0 - c2pool::merged::MergedMiningManager::kCheckDifficultyMargin));
+    }
+}
+
+// check_merged_submission submits exactly the aux blocks the scrypt oracle
+// finds, with the parent header and hash of the submission, counts one merged
+// check per call, and never a parent (LTC) block: the job's block target here
+// is met by about one header in two, so a path through mining_submit would
+// submit some.
+TEST(MergedCheckSubmission, SubmitsTheOraclesAuxBlocksAndNoParentBlock)
+{
+    constexpr uint32_t kNonces = 24;
+    AuxRig r;
+    const auto job = r.job();
+    const auto oracle = aux_oracle(job, kNonces);
+    const std::string parent_cb = job.coinb1 + kEn1 + kEn2 + job.coinb2;
+    int hits = 0, misses = 0;
+    for (uint32_t n = 0; n < kNonces; ++n) {
+        const std::string nonce = nonce_hex(n);
+        auto j = job;
+        const bool gated = n % 2 == 0;
+        if (gated)
+            gate(r.mi, j, nonce, j.gate_pow);   // with the gate's digest and without
+        const size_t before = r.doge->submitted.size();
+        const uint64_t hashed_before = MiningInterface::header_scrypt_count();
+        r.mi.check_merged_submission("aux-oracle-miner", kEn1, kEn2, kNtime, nonce, &j);
+        // The gate's digest of these bytes is used: no second scrypt.
+        EXPECT_EQ(MiningInterface::header_scrypt_count() - hashed_before, gated ? 0u : 1u)
+            << "nonce " << nonce;
+        const size_t made = r.doge->submitted.size() - before;
+        if (oracle[n]) {
+            ++hits;
+            ASSERT_EQ(made, 1u) << "nonce " << nonce << ": the parent hash meets the aux target";
+            const auto [hash_hex, header_hex] = parse_auxpow(r.doge->submitted.back(), parent_cb);
+            EXPECT_EQ(hash_hex, oracle[n]->parent_hash_hex) << "nonce " << nonce;
+            EXPECT_EQ(header_hex, oracle[n]->parent_header_hex) << "nonce " << nonce;
+        } else {
+            ++misses;
+            EXPECT_EQ(made, 0u) << "nonce " << nonce;
+        }
+    }
+    EXPECT_GT(hits, 0);
+    EXPECT_GT(misses, 0);
+    EXPECT_EQ(r.mi.get_aux_checks(), uint64_t(kNonces));
+    EXPECT_TRUE(r.ltc.submitted.empty()) << "the merged check submitted a parent block";
+}
+
+// A found aux block names the miner mining_submit would: pool mode, the
+// login's primary address; solo mode, the solo address, else the login.
+TEST(MergedCheckSubmission, FoundAuxBlockNamesTheMinerMiningSubmitWould)
+{
+    const std::string login = "LPrimaryAddrAAAAAAAAAAAAAAAAAAAAA,DMergedAddrBBBBBBBB.rig1";
+    struct Case { const char* name; bool solo; std::string solo_address; std::string expect; };
+    const Case cases[] = {
+        {"pool", false, "", "LPrimaryAddrAAAAAAAAAAAAAAAAAAAAA"},
+        {"solo with a solo address", true, "LSoloAddrCCCCCCCCCCCCCCCCCCCCCCCC", "LSoloAddrCCCCCCCCCCCCCCCCCCCCCCCC"},
+        {"solo without one", true, "", login},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        AuxRig r;
+        // As main_ltc wires it: the found aux block is recorded by the interface.
+        r.mm.set_on_merged_block_found([&r](const std::string& symbol, int height,
+                                            const std::string& block_hash, bool accepted,
+                                            uint64_t coinbase_value) {
+            r.mi.record_merged_found_block(symbol, height, block_hash, accepted, coinbase_value);
+        });
+        r.mi.set_solo_mode(c.solo);
+        r.mi.set_solo_address(c.solo_address);
+        const auto job = r.job();
+        const auto oracle = aux_oracle(job, 64);
+        uint32_t n = 0;
+        while (n < oracle.size() && !oracle[n]) ++n;
+        ASSERT_LT(n, oracle.size());
+        r.mi.check_merged_submission(login, kEn1, kEn2, kNtime, nonce_hex(n), &job);
+        const auto found = r.mm.get_discovered_blocks();
+        ASSERT_FALSE(found.empty());
+        const auto rec = r.mi.rest_found_block(found.back().block_hash);
+        ASSERT_TRUE(rec.is_object());
+        EXPECT_EQ(rec.value("miner", std::string()), c.expect);
+    }
+}
+
+// Without a merged manager the call does nothing (and counts no check).
+TEST(MergedCheckSubmission, NoManagerNoCheck)
+{
+    MiningInterface mi{/*testnet=*/true};
+    const auto j = make_job();
+    mi.check_merged_submission("m", kEn1, kEn2, kNtime, nonce_hex(1), &j);
+    EXPECT_EQ(mi.get_aux_checks(), 0u);
 }

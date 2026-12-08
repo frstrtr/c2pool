@@ -180,6 +180,21 @@ TEST(DgbStoreRulesEpoch, TheNodeRunsItBeforeTheLoadAndHonoursIt)
     EXPECT_LT(call, hpp.find("load_persisted_shares();", call));
     EXPECT_EQ(hpp.find("wipe_store_if_rules_changed"), std::string::npos);
     EXPECT_NE(cpp.find("if (meta.is_verified && m_trust_stored_verified) {"), std::string::npos);
-    // Stored V36 shares are not loaded while held.
-    EXPECT_NE(cpp.find("if (ver >= 36 && !dgb::v36_shares_accepted()) {"), std::string::npos);
+    // Stored shares of a version not accepted (V36 while held, below 35) are
+    // not loaded, nor their descendants.
+    // Order in load_persisted_shares: the version filter, then the parse,
+    // then the parent filter, then the add and the trusted-verified push.
+    const auto fn = cpp.find("void NodeImpl::load_persisted_shares(");
+    ASSERT_NE(fn, std::string::npos);
+    const auto by_version = cpp.find("if (version_filter.version_refused(static_cast<int64_t>(ver), hash))", fn);
+    const auto parse = cpp.find("auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{\"database\", 0});", fn);
+    const auto by_parent = cpp.find("if (version_filter.parent_refused(stored_prev, hash))", fn);
+    const auto add = cpp.find("m_tracker.add(share);", fn);
+    const auto trust = cpp.find("if (meta.is_verified && m_trust_stored_verified) {", fn);
+    for (auto pos : {by_version, parse, by_parent, add, trust})
+        ASSERT_NE(pos, std::string::npos);
+    EXPECT_LT(by_version, parse) << "the version filter runs before the stored share is parsed";
+    EXPECT_LT(parse, by_parent);
+    EXPECT_LT(by_parent, add) << "the parent filter runs before the share is added";
+    EXPECT_LT(by_parent, trust) << "the parent filter runs before the trusted-verified push";
 }
