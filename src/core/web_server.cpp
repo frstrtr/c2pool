@@ -8103,14 +8103,14 @@ nlohmann::json MiningInterface::rest_local_stats()
         // 5. No miners on this node. The pool is one share chain served by
         // many nodes, so a node with no local stratum sessions is normal while
         // the share chain carries hashrate from other nodes: that is a notice,
-        // not a warning. The warning stays only when the share chain shows no
-        // pool hashrate either.
+        // not a warning. The warning stays when the pool rate is 0 or the share
+        // chain tip has not moved within kShareChainLiveWindowS.
         if (effective_stratum_workers().empty() && !m_solo_mode) {
             double pool_hr = 0.0;
             if (m_pool_hashrate_fn) {
                 try { pool_hr = m_pool_hashrate_fn(); } catch (...) { pool_hr = 0.0; }
             }
-            if (std::isfinite(pool_hr) && pool_hr > 0.0)
+            if (std::isfinite(pool_hr) && pool_hr > 0.0 && observe_share_chain_live(now_s))
                 notices.push_back("No miners on this node — the pool is active on other nodes. "
                                   "Connect a miner to this node's stratum port to mine through it.");
             else
@@ -13094,10 +13094,34 @@ double MiningInterface::median_share_difficulty(std::vector<double> diffs)
     return (n % 2 == 1) ? diffs[n / 2] : (diffs[n / 2 - 1] + diffs[n / 2]) / 2.0;
 }
 
+bool MiningInterface::observe_share_chain_live(int64_t now_steady_s)
+{
+    if (!m_best_share_hash_fn)
+        return true;
+    uint256 tip;
+    try { tip = m_best_share_hash_fn(); } catch (...) { return false; }
+    std::lock_guard<std::mutex> lock(m_tip_live_mutex);
+    if (!tip.IsNull()) {
+        if (!m_tip_live_seen) {
+            m_tip_live_seen = true;
+            m_tip_live_hash = tip;
+        } else if (tip != m_tip_live_hash) {
+            m_tip_live_hash = tip;
+            m_tip_live_changed_s = now_steady_s;
+        }
+    }
+    return m_tip_live_changed_s > 0
+        && now_steady_s - m_tip_live_changed_s <= kShareChainLiveWindowS;
+}
+
 void MiningInterface::update_stat_log()
 {
     StatLogEntry entry;
     entry.time = static_cast<double>(std::time(nullptr));
+
+    // Share-chain liveness sample for the no-local-miners banner.
+    observe_share_chain_live(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 
     // Pool hash rate — use p2pool-correct callback (safe, runs on ioc thread)
     entry.pool_hash_rate = m_pool_hashrate_fn ? m_pool_hashrate_fn() : 0.0;

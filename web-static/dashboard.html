@@ -2779,17 +2779,32 @@
             return 'share.html' + q + '#' + hash;
         }
         // END c2pShareHref
+        // BEGIN c2pBanners (same copy in dashboard.html and miners.html)
+        // c2pObserveTip(hash): record /web/best_share_hash; c2pTipLive() is true
+        // when this page saw the share chain tip change within the last 15 min.
+        // The first hash seen is only a baseline, a null hash never counts.
+        function c2pObserveTip(hash) {
+            var t = window.__c2pTip || (window.__c2pTip = { hash: null, changedAt: 0 });
+            if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) || /^0+$/.test(hash)) return;
+            if (t.hash !== null && t.hash !== hash) t.changedAt = Date.now();
+            t.hash = hash;
+        }
+        function c2pTipLive() {
+            var t = window.__c2pTip;
+            return !!(t && t.changedAt > 0 && Date.now() - t.changedAt <= 900000);
+        }
         // c2pBanners(local_stats, global_stats) -> [{text, kind}] with kind
         // 'warn' or 'notice'. Notices come from local_stats.notices. A node
         // built before notices existed sends the no-miners line as a warning;
         // while the share chain has hashrate (global_stats.pool_hash_rate > 0)
-        // that line is shown as a notice instead.
+        // and its tip moved recently (c2pTipLive) that line is shown as a
+        // notice instead.
         function c2pBanners(local_stats, global_stats) {
             var LEGACY_IDLE = 'No miners connected \u2014 pool is idle';
             var NOTICE_IDLE = 'No miners on this node \u2014 the pool is active on other nodes. ' +
                 'Connect a miner to this node\'s stratum port to mine through it.';
             var poolHr = global_stats ? Number(global_stats.pool_hash_rate) : 0;
-            var active = isFinite(poolHr) && poolHr > 0;
+            var active = isFinite(poolHr) && poolHr > 0 && c2pTipLive();
             var ls = local_stats || {};
             var notices = Array.isArray(ls.notices) ? ls.notices.slice() : [];
             var out = [];
@@ -4042,6 +4057,7 @@
             d3.json('../global_stats', function(d) { _gs = d; _tryRenderStats(); });
             d3.json('../merged_stats', function(d) { _ms = d || {}; _tryRenderStats(); });
             d3.json('../best_share', function(d) { _bs = d || {}; _tryRenderStats(); });
+            d3.json('../web/best_share_hash', function(h) { c2pObserveTip(h); });
             d3.json('../v36_status', function(d) { if (d) renderV36Status(d); });
             d3.json('../api/node_topology', function(d) { if (d) renderNodeTopology(d); });
         }
