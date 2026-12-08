@@ -1337,6 +1337,7 @@ int main(int argc, char* argv[]) {
             coin_regtest = true;
             settings->m_testnet = true;
             cli_explicit.insert("testnet");
+            continue;
         }
         // Log level (p2pool: --debug; c2pool extends with standard levels)
         if (arg == "--loglevel-trace")    { cli_log_level = "trace"; cli_explicit.insert("log_level"); continue; }
