@@ -7921,9 +7921,11 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
     }
 
-    // Warnings: daemon health, version alerts, merged chain status
+    // Warnings: daemon health, version alerts, merged chain status.
+    // Notices: neutral node state that is not a fault (rendered as info).
     {
         auto warnings = nlohmann::json::array();
+        auto notices = nlohmann::json::array();
 
         // #940 D-EMB.940: coin-P2P dial-reachability snapshot, taken ONCE and
         // used both as a top-level node-state field (result["coin_p2p"]) and for
@@ -8098,9 +8100,22 @@ nlohmann::json MiningInterface::rest_local_stats()
                 warnings.push_back("No pool peers connected — share propagation disabled");
         }
 
-        // 5. No miners connected
-        if (effective_stratum_workers().empty() && !m_solo_mode)
-            warnings.push_back("No miners connected — pool is idle");
+        // 5. No miners on this node. The pool is one share chain served by
+        // many nodes, so a node with no local stratum sessions is normal while
+        // the share chain carries hashrate from other nodes: that is a notice,
+        // not a warning. The warning stays when the pool rate is 0 or the share
+        // chain tip has not moved within kShareChainLiveWindowS.
+        if (effective_stratum_workers().empty() && !m_solo_mode) {
+            double pool_hr = 0.0;
+            if (m_pool_hashrate_fn) {
+                try { pool_hr = m_pool_hashrate_fn(); } catch (...) { pool_hr = 0.0; }
+            }
+            if (std::isfinite(pool_hr) && pool_hr > 0.0 && observe_share_chain_live(now_s))
+                notices.push_back("No miners on this node — the pool is active on other nodes. "
+                                  "Connect a miner to this node's stratum port to mine through it.");
+            else
+                warnings.push_back("No miners connected — pool is idle (no new shares on the share chain)");
+        }
 
         // 6. Version signaling: majority voting for unsupported version
         if (m_node) {
@@ -8124,6 +8139,7 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
 
         result["warnings"] = warnings;
+        result["notices"] = notices;
     }
 
     // #921: additive V36 crossing summary (see v36_crossing_summary). Reuses the
@@ -13078,10 +13094,34 @@ double MiningInterface::median_share_difficulty(std::vector<double> diffs)
     return (n % 2 == 1) ? diffs[n / 2] : (diffs[n / 2 - 1] + diffs[n / 2]) / 2.0;
 }
 
+bool MiningInterface::observe_share_chain_live(int64_t now_steady_s)
+{
+    if (!m_best_share_hash_fn)
+        return true;
+    uint256 tip;
+    try { tip = m_best_share_hash_fn(); } catch (...) { return false; }
+    std::lock_guard<std::mutex> lock(m_tip_live_mutex);
+    if (!tip.IsNull()) {
+        if (!m_tip_live_seen) {
+            m_tip_live_seen = true;
+            m_tip_live_hash = tip;
+        } else if (tip != m_tip_live_hash) {
+            m_tip_live_hash = tip;
+            m_tip_live_changed_s = now_steady_s;
+        }
+    }
+    return m_tip_live_changed_s > 0
+        && now_steady_s - m_tip_live_changed_s <= kShareChainLiveWindowS;
+}
+
 void MiningInterface::update_stat_log()
 {
     StatLogEntry entry;
     entry.time = static_cast<double>(std::time(nullptr));
+
+    // Share-chain liveness sample for the no-local-miners banner.
+    observe_share_chain_live(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 
     // Pool hash rate — use p2pool-correct callback (safe, runs on ioc thread)
     entry.pool_hash_rate = m_pool_hashrate_fn ? m_pool_hashrate_fn() : 0.0;

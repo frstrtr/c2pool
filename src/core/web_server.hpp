@@ -384,6 +384,10 @@ public:
 
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
     nlohmann::json rest_local_stats();
+    // Samples the best share hash at now_steady_s and answers whether the
+    // share chain moved within kShareChainLiveWindowS. True when no
+    // best-share provider is wired (the pool rate alone decides then).
+    bool observe_share_chain_live(int64_t now_steady_s);
     nlohmann::json rest_p2pool_global_stats();
     nlohmann::json rest_web_version();
     nlohmann::json rest_web_currency_info();
@@ -3208,6 +3212,17 @@ private:
     double m_phr_freeze_last{0.0};   // last RAW estimator value seen
     int m_phr_freeze_run{0};         // consecutive bit-identical raw samples
     bool m_phr_freeze_logged{false}; // one warning per freeze episode
+    // Share-chain liveness for the no-local-miners banner (display only).
+    // Most lanes compute the pool rate from the stored share-chain head with
+    // no "now", so a share chain that stopped keeps a nonzero rate. The best
+    // share hash is sampled by update_stat_log (60 s) and rest_local_stats;
+    // the chain is live only if that hash changed within the window. A null
+    // hash is never a change; the first non-null hash is only a baseline.
+    static constexpr int64_t kShareChainLiveWindowS = 900;
+    std::mutex m_tip_live_mutex;
+    uint256 m_tip_live_hash;
+    bool m_tip_live_seen{false};
+    int64_t m_tip_live_changed_s{0};   // steady seconds of the last change; 0 = none
     // Load-time self-heal for stores polluted BEFORE the ingest guard existed:
     // zero pool_hash_rate (and the desired_versions derived from it) across any
     // persisted run longer than the ingest guard could ever write. Caller holds
