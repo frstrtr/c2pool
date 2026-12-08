@@ -1356,22 +1356,6 @@ int main(int argc, char* argv[])
             if (*utxo_connect_by_pool) return;
             utxo_connect_block(block);
         });
-    // Explorer: keep every received body (one off the best chain or a repeat
-    // too) for getblock, bounded to the last EXPLORER_DEPTH heights. Storage
-    // for /api/explorer only; not subscribed with --no-explorer.
-    if (explorer_enabled) {
-        coin_node.full_block.subscribe(
-            [&header_chain, &utxo_db](const btc::coin::BlockType& block)
-            {
-                btc::coin::retain_full_block(
-                    [&header_chain](const uint256& id) -> std::optional<uint32_t> {
-                        auto e = header_chain.get_header(id);
-                        if (!e) return std::nullopt;
-                        return e->height;
-                    },
-                    utxo_db, block, btc::coin::EXPLORER_DEPTH);
-            });
-    }
 
     // The mempool, declared ahead of the coin network arms: the coin peer pool
     // notes who relayed each transaction into it.
@@ -3616,6 +3600,22 @@ int main(int argc, char* argv[])
         if (explorer_enabled) {
             btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,
                 btc::coin::explorer_chain_params(testnet, testnet4, regtest));
+            // The bodies getblock serves: every received block within
+            // EXPLORER_DEPTH of the header tip (one off the best chain or a
+            // repeat too). Subscribed here, after the work bump, and only
+            // while the API is served.
+            auto retention = std::make_shared<btc::coin::ExplorerRetention>(utxo_db);
+            coin_node.full_block.subscribe(
+                [retention, &header_chain](const btc::coin::BlockType& block)
+                {
+                    retention->on_block(
+                        [&header_chain](const uint256& id) -> std::optional<uint32_t> {
+                            auto e = header_chain.get_header(id);
+                            if (!e) return std::nullopt;
+                            return e->height;
+                        },
+                        header_chain.height(), block);
+                });
             LOG_INFO << "[BTC-POOL] Explorer API on (loopback-only): /api/explorer, "
                      << btc::coin::EXPLORER_DEPTH << " block bodies kept";
         }

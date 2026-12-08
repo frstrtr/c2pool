@@ -4,8 +4,8 @@
 /// Read-only /api/explorer feeds for c2pool-btc (the methods explorer.py's
 /// c2pool mode calls), and the raw-block retention they read.
 ///
-/// - retain_full_block(): stores each received full block in the UTXOViewDB
-///   at its header-chain height and prunes bodies older than the window.
+/// - ExplorerRetention: keeps the received block bodies getblock serves (the
+///   last EXPLORER_DEPTH heights below the header tip) in the UTXOViewDB.
 /// - explorer_getblock_body(): the full verbosity=2 body when retained and in
 ///   the window, else a header partial that names what it cannot serve.
 /// - install_explorer_api(): sets the MiningInterface explorer callbacks.
@@ -57,27 +57,62 @@ inline ExplorerChainParams explorer_chain_params(bool testnet, bool testnet4, bo
 
 using HeightResolver = std::function<std::optional<uint32_t>(const uint256&)>;
 
-/// Stores `block` at the height the header chain gives its hash, then prunes
-/// bodies below the window. Returns the height stored, or nullopt when the
-/// header is unknown (or genesis).
-inline std::optional<uint32_t> retain_full_block(
-    const HeightResolver&   height_of,
-    core::coin::UTXOViewDB& udb,
-    const BlockType&        block,
-    uint32_t                depth)
-{
-    const auto height = height_of(block_hash(static_cast<const BlockHeaderType&>(block)));
-    if (!height || *height == 0)
-        return std::nullopt;
-    PackStream ps;
-    ps << block;
-    auto span = ps.get_span();
-    std::vector<uint8_t> raw(reinterpret_cast<const uint8_t*>(span.data()),
-                             reinterpret_cast<const uint8_t*>(span.data()) + span.size());
-    udb.put_raw_block(*height, raw);
-    udb.prune_raw_blocks(*height, depth);
-    return *height;
-}
+/// Keeps in the UTXOViewDB only the block bodies getblock serves: those at
+/// heights within `depth` of the header-chain tip.
+class ExplorerRetention {
+public:
+    explicit ExplorerRetention(core::coin::UTXOViewDB& udb, uint32_t depth = EXPLORER_DEPTH)
+        : m_udb(udb), m_depth(depth) {}
+
+    /// Stores `block` at its header-chain height when that height is in the
+    /// served window of `tip`, then removes the bodies below the window. The
+    /// first call also removes every body below the window left by an
+    /// earlier run. Returns the height stored, or nullopt.
+    std::optional<uint32_t> on_block(const HeightResolver& height_of, uint32_t tip,
+                                     const BlockType& block)
+    {
+        const uint32_t floor = tip > m_depth ? tip - m_depth : 0;   // lowest served height
+        if (!m_swept) {
+            remove_below(floor);
+            m_swept = true;
+        }
+        std::optional<uint32_t> stored;
+        const auto height = height_of(block_hash(static_cast<const BlockHeaderType&>(block)));
+        if (height && *height > 0 && *height >= floor) {
+            PackStream ps;
+            ps << block;
+            auto span = ps.get_span();
+            std::vector<uint8_t> raw(reinterpret_cast<const uint8_t*>(span.data()),
+                                     reinterpret_cast<const uint8_t*>(span.data()) + span.size());
+            if (m_udb.put_raw_block(*height, raw))
+                stored = *height;
+        }
+        m_udb.prune_raw_blocks(tip, m_depth);
+        return stored;
+    }
+
+private:
+    // Removes every stored body below `floor` (keys 'F' + big-endian height,
+    // in height order, so the scan stops at the first one kept).
+    void remove_below(uint32_t floor)
+    {
+        std::vector<uint32_t> heights;
+        m_udb.for_each_record("F", [&](const std::string& key, const std::vector<uint8_t>&) {
+            if (key.size() != 5) return true;
+            const uint32_t h = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
+                             | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
+            if (h >= floor) return false;
+            heights.push_back(h);
+            return true;
+        });
+        for (uint32_t h : heights)
+            m_udb.remove_raw_block(h);
+    }
+
+    core::coin::UTXOViewDB& m_udb;
+    uint32_t m_depth;
+    bool m_swept = false;
+};
 
 /// getblock answer from the header alone: header fields, confirmations, and
 /// "unavailable" naming the body fields, with partial:true. No "error" key, so
@@ -293,7 +328,7 @@ void install_explorer_api(MI& mi,
             for (const auto& inp : e.tx.vin)
                 vin_arr.push_back({{"prevout_hash", inp.prevout.hash.GetHex()},
                                    {"prevout_n", inp.prevout.index},
-                                   {"sequence", inp.prevout.index == 0xffffffff
+                                   {"sequence", inp.sequence == 0xffffffff
                                                     ? "ffffffff" : std::to_string(inp.sequence)}});
             nlohmann::json vout_arr = nlohmann::json::array();
             for (size_t i = 0; i < e.tx.vout.size(); ++i) {

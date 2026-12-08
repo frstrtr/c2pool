@@ -12,8 +12,11 @@
 //   [3] getblock: the full body for a retained block in the window; a header
 //       partial (no "error", body fields named in "unavailable") when the body
 //       is absent, below the window, or stored for another block.
-//   [4] main_btc.cpp: the flag (default on), retention in the full_block
-//       subscriber and install_explorer_api, each under explorer_enabled.
+//   [4] main_btc.cpp: the flag (default on); the API and the body retention
+//       only inside the --http block under explorer_enabled, the retention
+//       after the work bump and windowed on the header tip.
+//   [5] ExplorerRetention keeps the served window: nothing stored below it,
+//       pruned as the tip moves, an earlier run's bodies below it removed.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -174,13 +177,14 @@ struct Fixture {
         block = make_block(genesis, chain.tip()->header.m_timestamp + 600);
         hash = block_hash(static_cast<const BlockHeaderType&>(block));
         if (!chain.add_header(static_cast<const BlockHeaderType&>(block))) return false;
-        auto stored = retain_full_block(
+        ExplorerRetention retention(udb);
+        auto stored = retention.on_block(
             [this](const uint256& id) -> std::optional<uint32_t> {
                 auto e = chain.get_header(id);
                 if (!e) return std::nullopt;
                 return e->height;
             },
-            udb, block, EXPLORER_DEPTH);
+            chain.height(), block);
         return stored == std::optional<uint32_t>(1);
     }
 };
@@ -336,9 +340,9 @@ TEST(BtcExplorerApi, GetblockFullThenPartial)
                                                  reinterpret_cast<const uint8_t*>(span.data()) + span.size()));
     EXPECT_TRUE(is_partial(explorer_getblock_body(*e, 1, std::nullopt, pow_limit, fx.udb, EXPLORER_DEPTH, kRegtest)));
 
-    // retain_full_block: an unknown header stores nothing.
-    auto none = retain_full_block([](const uint256&) { return std::optional<uint32_t>{}; },
-                                  fx.udb, other, EXPLORER_DEPTH);
+    // An unknown header stores nothing.
+    ExplorerRetention retention(fx.udb);
+    auto none = retention.on_block([](const uint256&) { return std::optional<uint32_t>{}; }, 1, other);
     EXPECT_FALSE(none.has_value());
 }
 
@@ -351,12 +355,59 @@ TEST(BtcExplorerApi, MainWiresFlagRetentionAndInstall)
     EXPECT_NE(code.find("arg == \"--explorer\""), std::string::npos);
     EXPECT_NE(code.find("arg == \"--no-explorer\""), std::string::npos);
     EXPECT_NE(code.find("rc.file_set(\"web.explorer\")"), std::string::npos);
-    const auto ret = code.find("btc::coin::retain_full_block(");
-    ASSERT_NE(ret, std::string::npos);
-    EXPECT_NE(code.rfind("if (explorer_enabled) {", ret), std::string::npos);
+    // The API and the retention: inside the --http block (the web server
+    // exists), under if (explorer_enabled), after the work bump.
+    const auto web = code.find("web_server = std::make_unique<core::WebServer>(");
+    const auto bump = code.find("coin_node.full_block.subscribe(\n        [work_source](const btc::coin::BlockType&)");
     const auto inst = code.find("btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,");
+    const auto ret = code.find("std::make_shared<btc::coin::ExplorerRetention>(utxo_db);");
+    ASSERT_NE(web, std::string::npos);
+    ASSERT_NE(bump, std::string::npos);
     ASSERT_NE(inst, std::string::npos);
+    ASSERT_NE(ret, std::string::npos);
+    EXPECT_EQ(code.find("btc::coin::ExplorerRetention", ret + 1), std::string::npos) << "one retention";
     const auto gate = code.rfind("if (explorer_enabled) {", inst);
     ASSERT_NE(gate, std::string::npos);
-    EXPECT_LT(inst - gate, 200u) << "install_explorer_api sits under if (explorer_enabled)";
+    EXPECT_LT(inst - gate, 200u);
+    EXPECT_LT(web, gate);
+    EXPECT_LT(bump, ret);
+    EXPECT_LT(inst, ret);
+    EXPECT_LT(ret - inst, 800u) << "the retention sits in the install block";
+    EXPECT_NE(code.find("header_chain.height(), block);", ret), std::string::npos)
+        << "the window is the header tip's";
+}
+
+// [5] The stored bodies are the served window: a block below it is not
+// stored, the window follows the tip, and the first call removes bodies an
+// earlier run left below it.
+TEST(BtcExplorerApi, RetentionKeepsTheServedWindow)
+{
+    Fixture fx;
+    ASSERT_TRUE(fx.setup());
+    const std::vector<uint8_t> junk{1, 2, 3};
+    for (uint32_t h : {3u, 4u, 5u, 9u})
+        ASSERT_TRUE(fx.udb.put_raw_block(h, junk));   // an earlier run's bodies
+    auto at = [](uint32_t h) {
+        return [h](const uint256&) { return std::optional<uint32_t>(h); };
+    };
+    auto has = [&](uint32_t h) { return fx.udb.get_raw_block(h).has_value(); };
+
+    ExplorerRetention r(fx.udb, 2);
+    EXPECT_EQ(r.on_block(at(10), 10, fx.block), std::optional<uint32_t>(10));
+    EXPECT_FALSE(has(3));
+    EXPECT_FALSE(has(4));
+    EXPECT_FALSE(has(5));
+    EXPECT_TRUE(has(9)) << "9 is within 2 of tip 10";
+    EXPECT_TRUE(has(10));
+
+    EXPECT_FALSE(r.on_block(at(5), 10, fx.block).has_value()) << "below the window: not stored";
+    EXPECT_FALSE(has(5));
+
+    EXPECT_EQ(r.on_block(at(12), 12, fx.block), std::optional<uint32_t>(12));
+    EXPECT_FALSE(has(9));
+    EXPECT_TRUE(has(10));
+    EXPECT_EQ(r.on_block(at(13), 13, fx.block), std::optional<uint32_t>(13));
+    EXPECT_FALSE(has(10)) << "the window follows the tip";
+    EXPECT_TRUE(has(12));
+    EXPECT_TRUE(has(13));
 }
