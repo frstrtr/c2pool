@@ -181,6 +181,10 @@ private:
         // the share at submit (DGB). Carried as built; no lane rewrites them.
         uint256  frozen_ref_hash;
         uint64_t frozen_last_txout_nonce{0};
+        // The stale_info byte that ref_hash committed to (RefHashResult::
+        // stale_info). It is not `stale_info` below, which marks the job's
+        // pseudoshares dead.
+        uint8_t  frozen_stale_info{0};
         bool     has_frozen{false};
         int64_t  share_version{36};    // AutoRatchet-determined share version at template time
         uint64_t desired_version{36};  // Version vote

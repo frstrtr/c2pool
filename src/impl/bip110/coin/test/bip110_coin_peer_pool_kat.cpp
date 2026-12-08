@@ -392,7 +392,8 @@ Harness::Harness(size_t n_candidates)
     };
     h.after_late_connect = [this](const BlockType& b) { late_connects.push_back(block_hash(b)); };
     h.now = [this]() { return t; };
-    pool = std::make_unique<CoinPeerPool>(std::move(h), kCoinPoolTargetPeers, "[EMB-BIP110]");
+    // The harness runs 8 slots of 20 candidates (production: kCoinPoolTargetPeers).
+    pool = std::make_unique<CoinPeerPool>(std::move(h), /*target=*/8, "[EMB-BIP110]");
 }
 
 void handshake(Harness& hx, size_t n)

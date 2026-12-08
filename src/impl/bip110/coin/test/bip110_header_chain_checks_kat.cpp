@@ -19,7 +19,9 @@
 //   [I] a root with its header is rule-checked;
 //   [J] a checkpoint height requires its block;
 //   [K] [L] a store under an older rules version is cleared; a placeholder
-//       root takes its pinned header in place.
+//       root takes its pinned header in place;
+//   [W] headers of a chain with too little work are not stored
+//       (core/coin/header_work_floor.hpp).
 // Synthetic v1 (SHA256d) chains on easy-target params (small retarget
 // interval), mined in the test. Rides bip110_explorer_getblock_kat.
 
@@ -34,6 +36,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <ctime>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -395,6 +398,91 @@ void v2_header_is_proof_checked_on_blake2b()
     CHECK(chain.height() == 3, "[G] at the fork height");
 }
 
+// Synced while the tip is at most 24 h older than the clock and at most 2 h
+// (MAX_FUTURE_BLOCK_TIME) ahead of it. The exact boundaries are read on a fixed
+// clock; rows on the real clock sit at least 15 s from any boundary.
+void tip_age_synced_rule()
+{
+    const int64_t now = 1700000000;
+    CHECK(HeaderChain::MAX_FUTURE_BLOCK_TIME == 7200, "[TA] MAX_FUTURE_BLOCK_TIME is 7200 s");
+    CHECK(HeaderChain::tip_age_synced(now, now + 15), "[TA] a tip 15 s ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now + 2 * 60 * 60), "[TA] a tip 2 h ahead is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now + 7200), "[TA] a tip 7200 s ahead is synced");
+    CHECK(!HeaderChain::tip_age_synced(now, now + 7201), "[TA] a tip 7201 s ahead is not");
+    CHECK(!HeaderChain::tip_age_synced(now, now + 3 * 24 * 60 * 60), "[TA] a tip 3 days ahead is not");
+    CHECK(HeaderChain::tip_age_synced(now, now), "[TA] a tip 0 s old is synced");
+    CHECK(HeaderChain::tip_age_synced(now, now - 24 * 60 * 60), "[TA] a tip 24 h old is synced");
+    CHECK(!HeaderChain::tip_age_synced(now, now - 24 * 60 * 60 - 1), "[TA] a tip 24 h + 1 s old is not");
+
+    const auto p = easy_params(2016);
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[TA] init");
+    const auto wall = static_cast<uint32_t>(std::time(nullptr));
+    Branch b = start_branch(chain, p, wall - 25 * 60 * 60);
+    CHECK(!chain.is_synced(), "[TA] the chain with a tip 25 h old is not synced");
+    CHECK(chain.add_header(b.extend(wall + 15)), "[TA] a header 15 s ahead of the clock is admitted");
+    CHECK(chain.is_synced(), "[TA] the chain with a tip 15 s ahead of the clock is synced");
+    CHECK(chain.add_header(b.extend(wall + 7185)), "[TA] a header 7185 s ahead of the clock is admitted");
+    CHECK(chain.is_synced(), "[TA] the chain with a tip 7185 s ahead of the clock is synced");
+
+    HeaderChain far(p);
+    CHECK(far.init(), "[TA] init");
+    int64_t clock = 1700000000;
+    far.set_clock([&clock] { return clock; });
+    Branch fb = start_branch(far, p, static_cast<uint32_t>(clock - 60));
+    CHECK(far.is_synced(), "[TA] the chain with a tip 60 s old is synced");
+    CHECK(far.add_header(fb.extend(static_cast<uint32_t>(clock + 3600))), "[TA] a header 1 h ahead of the clock is admitted");
+    CHECK(far.is_synced(), "[TA] the chain with a tip 1 h ahead of the clock is synced");
+    clock -= 2 * 3600;
+    CHECK(!far.is_synced(), "[TA] the same tip, 3 h ahead of the clock, is not synced");
+}
+
+// A header at most MAX_FUTURE_BLOCK_TIME (7200 s) after the clock is admitted;
+// one later is refused with nothing recorded, and taken once the clock reaches it.
+void time_too_new_rule()
+{
+    const auto p = easy_params(2016);
+    const int64_t t0 = 1700000000;
+    {
+        HeaderChain chain(p);
+        CHECK(chain.init(), "[TN] init");
+        chain.set_clock([t0] { return t0; });
+        Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+        CHECK(chain.add_header(b.extend(static_cast<uint32_t>(t0 + 7200))), "[TN] a header 7200 s ahead is admitted");
+    }
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[TN] init");
+    int64_t clock = t0;
+    chain.set_clock([&clock] { return clock; });
+    Branch b = start_branch(chain, p, static_cast<uint32_t>(t0 - 600));
+    const uint32_t height = chain.height();
+    const uint256 tip = chain.tip()->block_hash;
+    const uint32_t t = static_cast<uint32_t>(t0 + 7201);
+    const auto far = make_header(b.entries.back().block_hash, t, b.next_bits(t));
+    CHECK(!chain.add_header(far), "[TN] a header 7201 s ahead is refused");
+    CHECK(chain.height() == height && chain.tip()->block_hash == tip, "[TN] ... the tip is unchanged");
+    CHECK(!chain.has_header(block_hash(far)), "[TN] ... and nothing is recorded");
+    clock += 1;
+    CHECK(chain.add_header(far), "[TN] the same header is admitted once the clock is 1 s later");
+    CHECK(chain.height() == height + 1, "[TN] ... on the tip");
+
+    // The batch path (the headers message path): refused twice on the same
+    // clock with nothing recorded, then the same header (same hash) is the tip.
+    HeaderChain batch(p);
+    CHECK(batch.init(), "[TN] init");
+    int64_t bclock = t0;
+    batch.set_clock([&bclock] { return bclock; });
+    Branch bb = start_branch(batch, p, static_cast<uint32_t>(t0 - 600));
+    const auto later = make_header(bb.entries.back().block_hash, t, bb.next_bits(t));
+    const uint256 later_hash = block_hash(later);
+    CHECK(batch.add_headers({later}) == 0, "[TN] batch: refused");
+    CHECK(batch.add_headers({later}) == 0, "[TN] batch: refused again on the same clock");
+    CHECK(!batch.has_header(later_hash), "[TN] batch: nothing recorded");
+    bclock += 1;
+    CHECK(batch.add_headers({later}) == 1 && batch.tip() && batch.tip()->block_hash == later_hash,
+          "[TN] batch: the same header (same hash) is the tip once the clock is 1 s later");
+}
+
 // Headers of the fork chain, as a fork peer sends them (164 bytes, v2).
 const char* const kFork961640 =
     "000000a0657e02138733654183a2c7320d85ca9d743fe139c4bb01000000000000000000c137a8515a0f6b3aaf6049cc7611"
@@ -753,6 +841,30 @@ void retarget_replay_971712()
 
 // The minimum-difficulty rule reads the new header's block time: nTime
 // tip + 600, flags 4, offset 1000 (block time tip + 1600 > tip + 2 * 600).
+// time-too-new compares the block time (Knots validation.cpp:4739), on a
+// fixed clock t0: a v2 header whose flags set bit 4 is judged at nTime +
+// time_offset (mod 2^32).
+void time_too_new_reads_block_time()
+{
+    auto p = easy_params(2016);
+    p.blake2b_height = 1;
+    p.blake2b_target_shift = 0;
+    HeaderChain chain(p);
+    chain.init();
+    const int64_t t0 = 1700000000;
+    chain.set_clock([t0] { return t0; });
+    const uint32_t now = static_cast<uint32_t>(t0);
+    const auto h1 = make_v2_header(chain.tip()->block_hash, now - 600, kWindowBits, 1, 0x81);
+    CHECK(chain.add_header(h1), "[BT] time-too-new: height 1 admitted");
+    const uint256 prev = block_hash(h1);
+    CHECK(!chain.add_header(make_v2_header(prev, now + 7000, kWindowBits, 2, 0x82, 4, 1000)),
+          "[BT] time-too-new: nTime now + 7000, flags 4, offset 1000 (block time now + 8000): refused");
+    CHECK(chain.add_header(make_v2_header(prev, now + 7000, kWindowBits, 2, 0x83, 0, 1000)),
+          "[BT] time-too-new: nTime now + 7000, flags 0, offset 1000 (block time now + 7000): admitted");
+    CHECK(chain.add_header(make_v2_header(prev, now + 9000, kWindowBits, 2, 0x84, 4, 0u - 3600u)),
+          "[BT] time-too-new: nTime now + 9000, flags 4, offset 2^32 - 3600 (block time now + 5400): admitted");
+}
+
 void min_difficulty_reads_block_time()
 {
     auto p = easy_params(2016);
@@ -846,6 +958,76 @@ void explorer_time_is_block_time()
           "[BT] explorer, a v1 header: time nTime, no time_offset");
 }
 
+// `n` headers on `b`'s last one, 10 minutes apart.
+std::vector<BlockHeaderType> extend_by(Branch& b, size_t n, uint32_t salt = 0)
+{
+    std::vector<BlockHeaderType> out;
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(b.extend(b.entries.back().header.m_timestamp + 600, salt));
+    return out;
+}
+
+void a_chain_needs_work_to_be_stored()
+{
+    const auto p = easy_params(2016);
+    const uint32_t t0 = 1700000000;
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[W] init");
+    Branch b = start_branch(chain, p, t0, kStartBits);
+    const auto low = make_header(root_hash(), t0, kEasyBits, true, 9);
+    CHECK(chain.add_headers(extend_by(b, 299)) == 299 && chain.height() == 300, "[W] 300 headers");
+
+    const auto tip = chain.tip()->block_hash;
+    CHECK(chain.add_headers({low}) == 0 && !chain.add_header(low) && !chain.has_header(block_hash(low)),
+          "[W] a header far below the tip's work is not stored");
+    CHECK(chain.tip()->block_hash == tip, "[W] ... and the tip stays");
+
+    Branch side{{b.entries.begin(), b.entries.begin() + (300 - 144)}, &p};
+    bool all = true;
+    for (const auto& h : extend_by(side, 145, 5))
+        all = chain.add_header(h) && all;
+    CHECK(all && chain.height() == 301 && chain.tip()->block_hash == side.entries.back().block_hash,
+          "[W] a chain switch of 144 blocks is taken header by header");
+
+    Branch deep{{b.entries.begin(), b.entries.begin() + 100}, &p};
+    const auto headers = extend_by(deep, 202, 6);
+    CHECK(!chain.add_header(headers[0]) && chain.add_headers(headers) == 202 && chain.height() == 302,
+          "[W] a deeper one is taken in one message");
+
+    CHECK(BTCChainParams::mainnet().minimum_chain_work.GetHex()
+              == "0000000000000000000000000000000000000000dee8e2a309ad8a9820433c68",
+          "[W] mainnet's pinned minimum (Knots chainparams.cpp:134)");
+}
+
+// A header at the BLAKE2b fork's rules is judged by the same work rule.
+void a_v2_chain_needs_work_to_be_stored()
+{
+    auto p = easy_params(2016, 10);
+    p.blake2b_height = 11;
+    p.blake2b_target_shift = 0;
+    const uint32_t t0 = 1700000000;
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[W] v2: init");
+    uint256 prev = root_hash();
+    bool all = true;
+    for (uint32_t i = 0; i < 200; ++i) {
+        const auto h = make_v2_header(prev, t0 + 600 * i, kStartBits, static_cast<int32_t>(11 + i), 1);
+        all = chain.add_header(h) && all;
+        prev = block_hash(h);
+    }
+    CHECK(all && chain.height() == 210, "[W] v2: 200 headers");
+    const auto low = make_v2_header(root_hash(), t0, kEasyBits, 11, 2);
+    CHECK(!chain.add_header(low) && !chain.has_header(block_hash(low)),
+          "[W] v2: a header far below the tip's work is not stored");
+
+    // Work counts with the header format its height has: a v1 header past the
+    // fork proves none.
+    const auto v1 = make_header(block_hash(low), t0 + 600, 0x1f00ffffu);
+    CHECK(get_block_proof(v1.m_bits) > get_block_proof(kStartBits), "[W] v2: the v1 header claims enough");
+    CHECK(chain.add_headers({low, v1}) == 0 && !chain.has_header(block_hash(low)),
+          "[W] v2: a v1 header past the fork proves no work");
+}
+
 } // namespace
 
 int run_header_chain_checks_kat()
@@ -860,12 +1042,14 @@ int run_header_chain_checks_kat()
     retarget_window_below_a_checkpoint_root();
     minimum_difficulty_walk_on_the_side_branch();
     v2_header_is_proof_checked_on_blake2b();
+    tip_age_synced_rule();
     checkpoint_roots_carry_their_headers();
     fork_checkpoint_is_on_the_fork_chain();
     root_with_its_header_is_rule_checked();
     pinned_header_must_hash_to_its_checkpoint();
     checkpoint_height_requires_its_block();
     store_rules_and_root_upgrade();
+    time_too_new_rule();
     block_time_values();
     retarget_reads_block_time({0, 4, 0, 4000, 0x1f04d552u, 0x1f017fffu,
                                "[BT] window 4..7, the LAST header flags 4, offset 4000: span 5800 s vs 1800 s"});
@@ -876,6 +1060,9 @@ int run_header_chain_checks_kat()
     explorer_time_is_block_time();
     branch_times_read_block_time();
     min_difficulty_reads_block_time();
+    time_too_new_reads_block_time();
     block_json_time_is_block_time();
+    a_chain_needs_work_to_be_stored();
+    a_v2_chain_needs_work_to_be_stored();
     return g_fail;
 }

@@ -19,6 +19,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # line and actually activates. Same folding rule: into the existing
     # allowlisted target.
     #
+    # head_gc_test.cpp: head GC rule v3 (DESIGN-LTC-HEAD-GC.md), a dead head
+    # loses only the top-5 protection; think() marks, clean_tracker() removes,
+    # drop-tails resumes; the GC/control consensus pin. Same folding rule.
+    #
     # head_retention_test.cpp + share_fetch_failover_test.cpp: the two
     # p2pool-merged-v36 kr1z1s convergence hotfixes ported into c2pool LTC — the
     # clean_tracker head-retention predicate (F2 (#23) + #25(B)) and the
@@ -260,6 +264,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # committed root was built from (stale jobs included), the proofs pass
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
+    #
+    # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
+    # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
+    # get_work), the ledger over a real LTC chain, the job's ref_hash
+    # committing to the byte, and the main_ltc wiring. Same folding rule: into
+    # the existing allowlisted target.
     #
     # merged_aux_hardening_test.cpp: several aux chains under one parent: each
     # chain's createauxblock address is of its own chain and network; a hung,
@@ -601,8 +611,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
         head_retention_test.cpp
+        head_gc_test.cpp
         head_score_block_solution_test.cpp
         header_pow_always_test.cpp
+        # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
+        header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
@@ -669,6 +682,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_v3601_rewrap_test.cpp
         sharereq_busy_wait_test.cpp
         solo_payouts_test.cpp
+        stale_report_test.cpp
         supersede_hint_equivalence_test.cpp
         template_gap_gate_test.cpp
         template_hogex_survives_truncation_test.cpp
@@ -677,6 +691,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        think_kick_thread_test.cpp
         tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp

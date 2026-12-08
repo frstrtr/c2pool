@@ -628,6 +628,56 @@ TEST(NmcAuxStep4, ParentOwnBitsAreNotTheAuxGate)
     EXPECT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::VALID);
 }
 
+// The parent transaction is the parent block's coinbase: its first transaction
+// (namecoin-core auxpow.cpp:60).
+TEST(NmcAuxStep4, TheParentTransactionIsTheFirstOfItsBlock)
+{
+    const uint256 aux = leaf_of(0x01);
+    const uint32_t aux_bits = 0x207fffffu;
+    AuxPow ap = complete_proof(aux, 0x1d00ffffu);
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    ASSERT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::VALID);
+
+    // The same transaction as the second one of the block.
+    ap.parent_coinbase_index = 1;
+    ap.parent_header.m_merkle_root = combine(ap.parent_coinbase_branch[0], parent_coinbase_txid(ap.parent_coinbase));
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    EXPECT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::INVALID);
+}
+
+// The parent block is not a block of this chain, and has no AuxPoW of its own
+// (namecoin-core auxpow.cpp:44, validation.cpp:1918).
+TEST(NmcAuxStep4, TheParentBlockIsOfAnotherChain)
+{
+    const uint32_t bits = 0x207fffffu;
+    nmc::coin::BlockHeaderType h{};
+    h.m_version = 0x10101;
+    h.m_bits    = bits;
+    const uint256 aux = nmc::coin::block_hash(h);
+    struct Case { uint32_t parent_version; bool mainnet, testnet; };
+    for (const Case& c : {Case{0x20000000u, true, true}, Case{0x00010001u, false, true}, Case{0x20000100u, false, false}}) {
+        AuxPow ap = complete_proof(aux, 0x1d00ffffu);
+        ap.parent_header.m_version = c.parent_version;
+        ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(bits)));
+        EXPECT_EQ(nmc::coin::HeaderChain(nmc::coin::NMCChainParams::mainnet()).verify_auxpow_header(h, ap) == AuxPow::CheckResult::VALID, c.mainnet)
+            << std::hex << c.parent_version;
+        EXPECT_EQ(nmc::coin::HeaderChain(nmc::coin::NMCChainParams::testnet()).verify_auxpow_header(h, ap) == AuxPow::CheckResult::VALID, c.testnet)
+            << std::hex << c.parent_version;
+    }
+}
+
+TEST(NmcAuxStep4, TheChainMerkleBranchHasAtMost30Levels)
+{
+    AuxPow ap = complete_proof(leaf_of(0x01), 0x1d00ffffu);
+    ap.parent_coinbase.vin.clear();   // no commitment to compare: the length alone decides
+    ap.parent_header.m_merkle_root = combine(parent_coinbase_txid(ap.parent_coinbase), ap.parent_coinbase_branch[0]);
+    for (const size_t levels : {30u, 31u, 40u}) {
+        ap.chain_merkle_branch.assign(levels, leaf_of(0x55));
+        EXPECT_EQ(ap.check_proof(leaf_of(0x01), 1),
+                  levels <= 30 ? AuxPow::CheckResult::INCOMPLETE : AuxPow::CheckResult::INVALID) << levels;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // P1d - HeaderChain::add_auxpow_header / verify_auxpow_header consensus GATE.
 //

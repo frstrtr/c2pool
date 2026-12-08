@@ -449,8 +449,12 @@ void BTCWorkSource::warn_p2sh_aux_login(const std::vector<unsigned char>& payout
                     || (cid == kNmcChainId && !script.empty() && !btc::is_parent_key_derivation(script, payout_script));
     if (names_nmc && share_version >= 36)
         return;
+    // Once per payout script AND per version class: a login warned while
+    // the shares were V35 is told again, with the V36 text, after the switch.
+    std::vector<unsigned char> once_key = payout_script;
+    once_key.push_back(share_version >= 36 ? 0x36 : 0x35);
     std::lock_guard<std::mutex> lk(p2sh_warned_mutex_);
-    if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(payout_script).second)
+    if (p2sh_warned_.size() >= 4096 || !p2sh_warned_.insert(std::move(once_key)).second)
         return;
     const std::string hex = HexStr(std::span<const uint8_t>(payout_script.data(), payout_script.size()));
     if (!names_nmc && share_version >= 36)

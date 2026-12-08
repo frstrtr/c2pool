@@ -28,8 +28,18 @@
 // NONE of this touches share format, Share::check(), or PPLNS — it is local GC
 // scheduling only, so the verify SET stays byte-identical and there is no
 // sharechain-fork risk.
+//
+// Head GC (c2pool, a deliberate divergence from p2pool's head retention, local
+// only; handoffs/DESIGN-LTC-HEAD-GC.md rule v3): a DEAD head loses the top-5
+// protection (Guard 1) and nothing else. With few forks, p2pool's top-5 kept
+// orphans for many hours, and while one is kept below 2*CL+10 tall the chain's
+// bottom never drops: the chain grew by the share rate. See head_dead().
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
+
+#include <core/uint256.hpp>
 
 namespace ltc {
 
@@ -61,8 +71,51 @@ struct HeadGcInput {
     bool tail_in_desired{false};
     bool parent_abandoned{false};
 
+    // Head GC: think() Phase 4 found this head dead (head_dead): the top-5
+    // protection does not apply to it. Every other guard still does.
+    bool dead{false};
+
     int64_t now{0};
 };
+
+// ── Head GC (rule v3) ───────────────────────────────────────────────────────
+// N: real shares below R (the top-scored head) whose work a dead head lacks.
+inline constexpr int32_t kHeadGcDepth = 720;
+// T: seconds a dead head has not moved, by consensus time and by receipt.
+inline constexpr int64_t kHeadGcAge = 3600;
+
+// One verified head of the best tail, against R. All works are cumulative
+// from the tail (TrackerView get_work).
+struct HeadGcDeadInput {
+    bool is_reference{false};   // h == R, decorated_heads.back()
+    bool is_best{false};        // h == the Phase-5 best
+    // work(R's N-th parent); nullopt when R is fewer than N shares above the
+    // tail (a fresh sync, a restore): then nothing is dead.
+    std::optional<uint288> nth_parent_work;
+    uint288 head_work;
+    int64_t now{0};
+    int64_t ref_timestamp{0};   // R's consensus timestamp
+    int64_t head_timestamp{0};  // h's consensus timestamp
+    int64_t head_time_seen{0};  // when this node received h (reset at load)
+};
+
+// True => h is dead: it has less work than R's N-th parent (out-worked by R's
+// last N real shares), it is older than T by consensus time (against
+// min(now, R.ts), p2pool's own cutoff) AND it was received more than T ago.
+inline bool head_dead(const HeadGcDeadInput& in)
+{
+    if (in.is_reference || in.is_best)
+        return false;
+    if (!in.nth_parent_work)
+        return false;                                   // R below N: no GC
+    if (!(in.head_work < *in.nth_parent_work))
+        return false;
+    if (!(std::min(in.now, in.ref_timestamp) - in.head_timestamp > kHeadGcAge))
+        return false;
+    if (!(in.now - in.head_time_seen > kHeadGcAge))
+        return false;
+    return true;
+}
 
 // The FRONTIER freshness window (seconds). p2pool node.py: 300 after the F2 fix
 // (was 120, gated on unverified).
@@ -74,7 +127,7 @@ inline constexpr int64_t kHeadFreshWindow = 300;
 // False => the head may be removed by the GC walk.
 //
 // Byte-faithful to p2pool node.py Node.clean_tracker after #23 + #25(B):
-//   1.  in top5                                             -> keep
+//   1.  in top5, and not dead (head GC, c2pool)             -> keep
 //   1b. on the converging challenger segment (c2pool)       -> keep
 //   2.  head seen < 300s ago                                -> keep
 //   2b. (#25B) tail still desired AND not abandoned         -> keep   [PRIMARY]
@@ -82,8 +135,8 @@ inline constexpr int64_t kHeadFreshWindow = 300;
 //   else                                                     -> reap
 inline bool head_retained(const HeadGcInput& in)
 {
-    // Guard 1 — top-5 scored heads (p2pool node.py:363).
-    if (in.in_top5)
+    // Guard 1 — top-5 scored heads (p2pool node.py:363), unless dead (head GC).
+    if (in.in_top5 && !in.dead)
         return true;
 
     // Guard 1b — c2pool converging-challenger segment (restart-reorg).

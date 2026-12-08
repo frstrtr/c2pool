@@ -39,6 +39,43 @@
         }
     } catch (e) { /* no URLSearchParams: stay on the default */ }
 
+    // ── A pinned page keeps its pin across page links ────────────────────
+    // The pin lives only in this page's URL. A plain link to another page
+    // (the nav bar, miner.html?address=..., share.html's way back) dropped
+    // it, and the next page read the site root's node: on a multipool proxy
+    // that is another share chain, so a miner page showed that chain's
+    // numbers and a share page said "Share not found". c2pCarryApi() adds
+    // ?api=<the pin> to a same-origin link to one of the pages that load this
+    // script; every other link, and every link on an unpinned page, is
+    // returned unchanged. The document listener applies it to <a href> just
+    // before any click, middle-click, context menu or keyboard follow.
+    var C2P_PINNED_PAGES = /^(dashboard|miners|miner|stratum|share)\.html$/;
+    function c2pCarryApi(href) {
+        var base = window.multipoolApiBase;
+        if (!window._multipoolPinned || typeof href !== 'string' || typeof base !== 'string'
+                || !/^\/api\/[a-z0-9_-]{1,32}$/.test(base)) {
+            return href;
+        }
+        var u;
+        try { u = new URL(href, window.location.href); } catch (e) { return href; }
+        if (u.origin !== window.location.origin) return href;
+        var page = u.pathname.substring(u.pathname.lastIndexOf('/') + 1);
+        if (!C2P_PINNED_PAGES.test(page) || u.searchParams.has('api')) return href;
+        u.searchParams.set('api', base);
+        return u.pathname + u.search + u.hash;
+    }
+    window.c2pCarryApi = c2pCarryApi;
+    function c2pCarryApiOnAnchor(e) {
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var href = a.getAttribute('href');
+        var carried = c2pCarryApi(href);
+        if (carried !== href) a.setAttribute('href', carried);
+    }
+    ['mousedown', 'focusin', 'click'].forEach(function(type) {
+        document.addEventListener(type, c2pCarryApiOnAnchor, true);
+    });
+
     // ── d3.json override ─────────────────────────────────────────────────
     // Transparently routes relative API calls (../foo) and absolute path
     // calls (/foo) through the active pool's base URL when cross-origin

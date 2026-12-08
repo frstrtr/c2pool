@@ -524,6 +524,34 @@ static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& bod
     return std::nullopt;
 }
 
+// The lock file (islock_persist.hpp): how often the held InstantSend locks are
+// written while the node runs (besides the write at shutdown), and how the
+// read-back locks are verified again once the lock checker is ready: every
+// second at most ISLOCK_RESTORE_SLICE_LOCKS of them, and for at most
+// ISLOCK_RESTORE_SLICE_MS of the io thread.
+constexpr int     ISLOCK_SAVE_SEC            = 60;
+constexpr size_t  ISLOCK_RESTORE_SLICE_LOCKS = 200;
+constexpr int64_t ISLOCK_RESTORE_SLICE_MS    = 100;
+
+// The InstantSend lock checker is ready (islock_verify.hpp
+// islock_checker_ready): the active set holds a full signing set of the
+// InstantSend LLMQ, and the header tip is within 2 blocks of the median start
+// height of the handshaked coin peers that announced a height above 0 (the
+// lower middle one for an even count). Read on the io thread, where the
+// quorum set and the peer set change.
+static bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
+                                 const dash::coin::p2p::CoinClient<dash::Config>& cp,
+                                 dash::coin::LlmqNetwork net)
+{
+    const auto* p = dash::coin::islock::islock_params(net);
+    if (p == nullptr) return false;
+    size_t rotated = 0;
+    for (const auto& e : st.qmgr().active_entries())
+        if (e.key.llmqType == p->type) ++rotated;
+    return dash::coin::islock::islock_checker_ready(rotated, *p, hc.height(),
+                                                    cp.median_peer_start_height());
+}
+
 // ── PR-2 FORWARD: mined-commitment index arming flags ─────────────────────
 // Arms dashd's mined-commitment store (mined_commitment_index.hpp). BOTH
 // halves of CQuorumBlockProcessor are ported and merged in #1309: the
@@ -852,6 +880,10 @@ void print_banner(const char* argv0)
         << "        witness is an object you can never fetch. Holding N peers drops\n"
         << "        the miss probability geometrically -- which is what makes\n"
         << "        \"we hold no commitment, therefore mine null\" trustworthy.\n"
+        << "        --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): the\n"
+        << "        body of a new tip block is also requested (getdata block) from up to\n"
+        << "        N peers besides the announcer, at once; the first complete body\n"
+        << "        that binds to its header is used and later copies are dropped.\n"
         << "        --web-port PORT (alias --http-port, default 8080) serves the FULL\n"
         << "        c2pool web dashboard + JSON API on --web-host (default 0.0.0.0)\n"
         << "        from --dashboard-dir (default web-static); --web-port 0 disables.\n"
@@ -3467,7 +3499,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         node_coin_state.mnstates().set_netinfo_rules(tg.netinfo_rules);
     }
     if (!fold_live_db.empty()) {
-        fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>();
+        // Prev-hash linkage on, as for the fee fold: a block whose parent is
+        // not the fold tip is refused, never folded on top of another branch.
+        dash::coin::replay::ReplayUtxoFoldOptions live_opts;
+        live_opts.check_prev_linkage = true;
+        fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(live_opts);
         if (!fold_live->open(fold_live_db)) {
             std::cout << "[run] --embedded-fold-live: FAILED to open fold store "
                       << fold_live_db << " -- fold view NOT wired (fees + pin "
@@ -5866,6 +5902,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Phase-1 mempool-ingest telemetry (30s); constructed only under
     // --embedded-mempool-ingest.
     std::unique_ptr<core::Timer>                               mempool_ingest_timer;
+    // The lock file (islock_persist.hpp), under --embedded-ingest-isdlock:
+    // read at start, the read-back locks verified again in batches
+    // (islock_verify_timer), written every ISLOCK_SAVE_SEC and at shutdown
+    // (islock_saver). Null: no lock file.
+    std::unique_ptr<dash::coin::IslockFileSaver>               islock_saver;
+    std::unique_ptr<core::Timer>                               islock_save_timer;
+    std::unique_ptr<core::Timer>                               islock_verify_timer;
     // #129 fresh-path header-sync stall watchdog (coin-p2p arm only).
     // Declared after header_chain/coin_p2p so it unwinds FIRST at return —
     // its callback reads both.
@@ -6349,7 +6392,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // captures cannot outlive their targets.
             web_server->get_mining_interface()->set_node_topology_fn(
                 [ws = work_source, hc = header_chain.get(),
-                 cp = coin_p2p.get(), testnet]() -> nlohmann::json {
+                 cp = coin_p2p.get(), flc = fold_live_ctl, testnet]() -> nlohmann::json {
                     nlohmann::json c = nlohmann::json::object();
                     c["coin"]     = "DASH";
                     c["primary"]  = true;
@@ -6419,6 +6462,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // the one surface that reports serve-path saturation depend
                     // on the serve path. This call takes no lock at all.
                     c["serve_staleness"] = ws->serve_staleness_json();
+                    // --embedded-fold-live only: why the live fold is not at
+                    // the tip, if it is not (gate drops = bodies off the served
+                    // chain; refusals = gaps / prev mismatches).
+                    if (flc) {
+                        const auto fs = flc->stats();
+                        c["fold_live"] = {{"best_height", fs.best_height},
+                                          {"gate_drops", fs.gate_drops},
+                                          {"last_drop_height", fs.last_drop_height},
+                                          {"refusals", fs.refusals},
+                                          {"last_refusal", fs.last_refusal},
+                                          {"stranded", fs.stranded}};
+                    }
                     return nlohmann::json{
                         {"node_symbol", "DASH"},
                         {"auto_detected", false},
@@ -8450,7 +8505,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             coin_state.new_isdlock.subscribe(
                 [m = maintainer.get()]
                 (const dash::interfaces::Node::IsdLockEvent& e) {
-                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer);
+                    // A lock the lock drain asked for arms the outpoint
+                    // guard only: its tx is not asked for (see the BIP35
+                    // note at the handshake kick).
+                    m->on_new_isdlock(e.inputs, e.txid, e.cycle_hash, e.sig, e.peer,
+                                      /*ask_for_tx=*/!e.from_drain);
                 }));
 
         // Bridge: new_headers -> HeaderChain::add_headers (X11 PoW + DGW
@@ -8470,7 +8529,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         // ── PR-C1 (embedded-fold-live) LIVE tip-tracking wiring ──────────────
         // Armed only when --embedded-fold-live opened + VERIFIED a store above.
-        // (A) ADVANCE half (dashd ConnectBlock): every connected block folds
+        // (A) ADVANCE half (dashd ConnectBlock): each served-chain block folds
         //     forward, keeping fold_height tracking the serve tip. Same
         //     block_connected feed as the UTXO/MN legs; a gap simply leaves the
         //     fold behind tip (the guard then withholds). (B) the mempool
@@ -8484,10 +8543,28 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (auto e = hc->get_header_by_height(h)) return e->hash;
                 return std::nullopt;
             };
+            // Fold and retain only served-chain blocks: block_connected also
+            // fires for side-branch bodies whose header is known.
+            ctl->set_canonical_hash_fn(hash_at);
             coin_feed_subs.push_back(
                 coin_state.block_connected.subscribe(
                     [ctl](const dash::interfaces::BlockConnected& bc) {
-                        ctl->on_block_connected(bc.block, bc.height);
+                        if (ctl->on_block_connected(bc.block, bc.height)) return;
+                        // A body not folded: a side-branch body (gate drop) or
+                        // one the fold refused (a gap, a prev mismatch). The
+                        // fold stays behind tip and the mempool withholds; say
+                        // why, at most once a minute.
+                        static std::chrono::steady_clock::time_point last_log{};
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_log < std::chrono::seconds(60)) return;
+                        last_log = now;
+                        const auto s = ctl->stats();
+                        LOG_INFO << "[FOLD-LIVE] h=" << bc.height << " not folded: fold at h="
+                                 << s.best_height << ", gate drops " << s.gate_drops
+                                 << " (last h=" << s.last_drop_height << "), refusals "
+                                 << s.refusals << " (last: "
+                                 << (s.last_refusal.empty() ? std::string("none") : s.last_refusal)
+                                 << "); fees from the fold withheld until it is at the tip";
                     }));
             node_coin_state.set_fold_coin_lookup(
                 [ctl, hc, hash_at](const ::core::coin::Outpoint& op,
@@ -8811,6 +8888,79 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 return e->hash;
             });
 
+        // ── Lock file: the InstantSend locks held before this start ──────
+        // Dash Core keeps its locks in a database on disk (instantsend/db.h:
+        // 32-41, db.cpp:29-32@v24.0.5); the lock stores here are in memory,
+        // so the verified locks and the exclusion-only ones are written to
+        // <net>/dash_islocks.dat every ISLOCK_SAVE_SEC and at shutdown (temp
+        // file, fsync, rename, directory fsync) and read back here, before
+        // the first peer message (CoinStateMaintainer::restore_islocks): the
+        // ones a ChainLock on the active chain ended leave, the rest (within
+        // an outpoint budget) are held exclusion-only at once and verified
+        // again in time-boxed slices once the lock checker is ready, or after
+        // 600 s on the steady clock in any case (islock_verify_timer). A file
+        // that is damaged, larger than its bound or older than its bound is
+        // ignored as a whole, with one line. Under --embedded-ingest-isdlock
+        // only.
+        if (embedded_ingest_isdlock) {
+            const std::string islock_path =
+                (core::filesystem::config_path() / net_subdir / "dash_islocks.dat").string();
+            const auto net = testnet ? dash::coin::LlmqNetwork::Testnet
+                                     : dash::coin::LlmqNetwork::Mainnet;
+            try {
+                const int64_t now = static_cast<int64_t>(std::time(nullptr));
+                const auto rd = dash::coin::read_islock_file(islock_path, now);
+                if (rd.damaged || rd.stale) {
+                    LOG_WARNING << "[ISLOCK] lock file " << islock_path
+                                << " ignored as a whole: " << rd.why;
+                } else if (rd.file) {
+                    const auto r = maintainer->restore_islocks(*rd.file, now);
+                    LOG_INFO << "[ISLOCK] lock file " << islock_path << ": " << r.read
+                             << " lock(s) read; left at or below the saved ChainLock "
+                             << (r.chainlock_height ? std::to_string(*r.chainlock_height)
+                                                    : std::string("(none on the active chain)"))
+                             << ": confirmed=" << r.confirmed << " conflicting=" << r.conflicting
+                             << " chained=" << r.chained << "; past the budget of "
+                             << dash::coin::CoinStateMaintainer::kRestoreOutpointBudget
+                             << " outpoints: "
+                             << r.over_budget << "; held exclusion-only=" << r.held
+                             << " not held=" << r.not_held << " released=" << r.released
+                             << "; positions cleared=" << r.positions_cleared
+                             << "; to verify again: " << maintainer->restored_islocks_pending();
+                }
+            } catch (const std::exception& e) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored: " << e.what();
+            } catch (...) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored";
+            }
+            islock_verify_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_verify_timer->start(1,
+                [m = maintainer.get(), st = &node_coin_state, hc = header_chain.get(),
+                 cp = coin_p2p.get(), net]() {
+                    if (m->restored_islocks_pending() == 0) return;
+                    const bool ready = cp != nullptr && islock_checker_ready(*st, *hc, *cp, net);
+                    m->verify_restored_islocks(ISLOCK_RESTORE_SLICE_LOCKS, ready,
+                                               std::chrono::steady_clock::now(),
+                                               std::chrono::milliseconds(ISLOCK_RESTORE_SLICE_MS));
+                });
+            // The writer runs on this (io) thread: a snapshot within the
+            // read-back budget (12,500 outpoints, the saved inputs counted
+            // too, so at most 12,500 locks) is at most about 4 MB to encode
+            // and write, once a minute, with one fsync of the file and one of
+            // the directory.
+            islock_saver = std::make_unique<dash::coin::IslockFileSaver>(
+                islock_path,
+                [m = maintainer.get()]() { return m->islock_file_snapshot(); },
+                [m = maintainer.get()]() { return m->islock_file_writable(); });
+            islock_save_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_save_timer->start(ISLOCK_SAVE_SEC, [s = islock_saver.get()]() {
+                const auto failures = s->failures();
+                s->on_tick(static_cast<int64_t>(std::time(nullptr)));
+                if (s->failures() != failures)
+                    LOG_WARNING << "[ISLOCK] lock file " << s->path() << " not written";
+            });
+        }
+
         // Tip-changed callback: (a) fire Node::new_tip (leg 2 arms tip-readiness
         // -> the maintainer republishes once the MN list is ALSO seeded ->
         // populated() flips), and (b) #739 idle-notify: bump work-generation +
@@ -9109,6 +9259,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 });
         }
 
+        // Tip-body latency line (p2p_client.hpp tip_fanout_report): the first
+        // template served on each new tip closes the header -> body ->
+        // template measurement. Posted onto ioc, the client's thread;
+        // observation only, nothing served depends on it.
+        if (work_source && coin_p2p) {
+            std::weak_ptr<dash::coin::p2p::CoinClient<dash::Config>> cp_weak = coin_p2p;
+            work_source->set_on_tip_template_served(
+                [&ioc, cp_weak](uint32_t, const uint256& prev, int64_t served_ms) {
+                    boost::asio::post(ioc, [cp_weak, prev, served_ms]() {
+                        if (auto c = cp_weak.lock())
+                            c->note_tip_template_served(prev, served_ms);
+                    });
+                });
+        }
+
         header_chain->set_on_tip_changed(
             [&coin_state, &stratum_server, hc = header_chain.get(),
              // Dash Core v24: block version (ComputeBlockVersion) of the next
@@ -9225,13 +9390,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             if (auto e = hc->get_header_by_height(q)) return e->hash;
                             return std::nullopt;
                         });
+                    const auto fs = fold_live_ctl->stats();
                     LOG_INFO << "[FOLD-LIVE] reorg to h=" << new_height
                              << (ok ? " -> fold rolled back to the fork point"
                                       " (tip-tracking preserved)"
                                     : " -> fold could not roll back within the"
                                       " retained window; withholding (fee-unknown)"
                                       " until a fresh contiguous fold re-establishes"
-                                      " chain identity");
+                                      " chain identity")
+                             << " [fold h=" << fs.best_height << " vs serve tip h=" << new_height
+                             << ", gate drops " << fs.gate_drops << ", refusals " << fs.refusals
+                             << (fs.last_refusal.empty() ? std::string()
+                                                         : ", last refusal: " + fs.last_refusal)
+                             << "]";
                 }
                 // SML axis: pull the mnlistdiff current AT the new tip. dashcore
                 // computes block (tip+1)'s CbTx merkleRootMNList/Quorums from the
@@ -9246,7 +9417,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // longer strand the request base ahead of the cursor (the
                 // reception-time sml_base tracker's latch); the next advance
                 // re-requests the same contiguous span and is accepted.
-                if (cp && m) cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                if (cp && m) {
+                    cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                    // A second peer at the same moment: the primary may not
+                    // have the block yet and then never answers (see
+                    // CoinClient::send_getmnlistd_second). Only at the live
+                    // tip: during header catch-up each batch tip would double
+                    // a diff that can span days.
+                    if (hc->is_synced())
+                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
+                }
                 // #739 + stale-payee window close: event-driven stale-work
                 // notify. INVALIDATE the template cache FIRST (mirrors the
                 // #770/#772 fire_refresh trio: invalidate + bump + notify) so the
@@ -9324,6 +9504,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // body. See the/docs/DASH-OWN-MEMPOOL-DESIGN.md.
         if (embedded_mempool_ingest) {
             coin_p2p->set_tx_pull(true, /*cap=*/64);
+            // The lock drain: `mempool` to up to two peers, isdlock invs of
+            // the reply only (see the BIP35 note at the handshake kick). It
+            // starts once the lock checker is ready (islock_checker_ready).
+            coin_p2p->set_lock_drain(true);
+            coin_p2p->set_lock_drain_ready_fn(
+                [st = &node_coin_state, hc = header_chain.get(), cp = coin_p2p.get(), net = (testnet
+                     ? dash::coin::LlmqNetwork::Testnet : dash::coin::LlmqNetwork::Mainnet)]() {
+                    return islock_checker_ready(*st, *hc, *cp, net);
+                });
             // Say what the lane is doing on a cadence: what we were offered,
             // what we asked for, what arrived, and what the pool now holds.
             // received==0 with getdata>0 sustained is the signature of a peer
@@ -9474,11 +9663,24 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // it live, and would silently convert those two rows into gaps
                 // without the re-audit the invariant demands.
                 //
-                // So when ingest is armed we do NOT drain: the pool fills from
-                // relay only, exactly the path the invariant is written about.
-                // The cost is cold-start latency (we learn a transaction when
-                // it is next announced, not retroactively) — minutes on a
-                // 2.5-minute chain, and it buys the audit staying true.
+                // So when ingest is armed we do NOT drain transactions: the
+                // pool fills from relay only, exactly the path the invariant
+                // is written about. The cost is cold-start latency (we learn a
+                // transaction when it is next announced, not retroactively) —
+                // minutes on a 2.5-minute chain, and it buys the audit staying
+                // true.
+                //
+                // The RULE with ingest armed: `mempool` is sent only by the
+                // client's lock drain (CoinClient::set_lock_drain), to at most
+                // two peers that offer NODE_BLOOM, one at a time, and while a
+                // drain is open on a peer that peer's tx and dstx invs earn no
+                // getdata: only its isdlock invs are pulled. Dash Core re-serves
+                // the locks of its pool only in that reply (net_processing.cpp:
+                // 6635-6673@v24.0.5), and a node that starts with no locks
+                // needs them for the G4 outpoint guard. A drained lock arms the
+                // guard only: its tx is not asked for (IsdLockEvent::from_drain,
+                // the new_isdlock leg above), so no tx enters the pool from a
+                // drain and the two rows above stay N/A.
                 if (!cp->tx_pull_enabled()) cp->send_mempool();
                 // Peer-crawl: getaddr feeds set_addr_callback -> the isolated
                 // peer manager (addr-crawl source, +50 scored) so the diverse
@@ -12507,6 +12709,29 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     mn_service_timer.expires_after(std::chrono::seconds(3));
     mn_service_timer.async_wait(*mn_service_tick);
 
+    // Maintainer clock: 1 s. The SML re-request after an unanswered tip-change
+    // getmnlistd (min_quiet 4 s) and the 30 s doomed-tip demote are decided in
+    // CoinStateMaintainer::check_tip_body_overdue(), which otherwise runs only
+    // on maintainer events; with a quiet mempool the re-ask waited 27-48 s and
+    // the rigs hashed on the old tip meanwhile (orphan h=2584571, 2026-12-07).
+    // Timing only: the watchdog is time-based, so a tick never adds a request
+    // that an event at the same moment would not have sent.
+    io::steady_timer maint_clock_timer(ioc);
+    auto maint_clock_tick =
+        std::make_shared<std::function<void(const boost::system::error_code&)>>();
+    *maint_clock_tick =
+        [&maint_clock_timer, maint_clock_tick, &maintainer](
+            const boost::system::error_code& ec) {
+            if (ec) return;   // cancelled at shutdown
+            // Re-arm FIRST: if the tick throws, the run loop logs it and goes
+            // on, and the clock must still be running for the next second.
+            maint_clock_timer.expires_after(std::chrono::seconds(1));
+            maint_clock_timer.async_wait(*maint_clock_tick);
+            if (maintainer) maintainer->on_clock_tick();
+        };
+    maint_clock_timer.expires_after(std::chrono::seconds(1));
+    maint_clock_timer.async_wait(*maint_clock_tick);
+
     // ═════════════════════════════════════════════════════════════════════
     // SERVE-STALENESS SENTINEL — REPORT-ONLY (2026-08-07 dead-height incident)
     // ═════════════════════════════════════════════════════════════════════
@@ -12756,6 +12981,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
     if (replay_timer) replay_timer->stop();
     if (replay_lane) replay_lane->flush();
+
+    // The lock file: the locks held now, for the next start (not while the
+    // locks read back at this start wait to be verified again).
+    if (islock_verify_timer) islock_verify_timer->stop();
+    if (islock_save_timer) islock_save_timer->stop();
+    if (islock_saver) {
+        const uint64_t held_back = islock_saver->held_back();
+        if (islock_saver->on_shutdown(static_cast<int64_t>(std::time(nullptr))))
+            LOG_INFO << "[ISLOCK] lock file " << islock_saver->path() << " written: "
+                     << islock_saver->last_count() << " lock(s)";
+        else
+            LOG_WARNING << "[ISLOCK] lock file " << islock_saver->path() << " not written at"
+                           " shutdown (" << (islock_saver->held_back() != held_back
+                               ? "the locks read back at start are not verified again yet"
+                               : "write failed") << ")";
+    }
 
     // PoSe oracle: write the folded state so the next start RESUMES here
     // instead of re-folding from the last periodic snapshot.
@@ -13363,6 +13604,22 @@ int main(int argc, char** argv)
             coin_p2p_magic = argv[++i];
         else if (std::strcmp(argv[i], "--coin-p2p-peers") == 0 && i + 1 < argc)
             coin_p2p_peers = static_cast<std::size_t>(std::strtoul(argv[++i], nullptr, 10));
+        // --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): a new
+        // tip block's body is also requested from up to N peers besides the
+        // announcer; the first complete body that binds is used
+        // (tip_body_fanout.hpp). Process-wide, read by the coin-P2P client.
+        // Anything but an integer in [0, 8] stops the start.
+        else if (std::strcmp(argv[i], "--coin-p2p-tip-body-fanout") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const long k = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || k < 0
+                || k > dash::coin::kTipBodyFanoutMaxK) {
+                std::cerr << "--coin-p2p-tip-body-fanout: expected an integer in [0, "
+                          << dash::coin::kTipBodyFanoutMaxK << "], got '" << argv[i] << "'\n";
+                return 1;
+            }
+            dash::coin::set_tip_body_fanout_k(k);
+        }
         else if (std::strcmp(argv[i], "--regtest-force-won-block") == 0)
             force_won_block = true;
         else if (std::strcmp(argv[i], "--embedded-superblock") == 0)
