@@ -130,27 +130,37 @@ if [ "$USE_CONFIG" = 1 ]; then
 fi
 # A web/stratum port given in EXTRA_ARGS wins (the parsers keep the last value).
 # --analytics-id ID is also given to the explorer, so its pages carry the tag.
+# --explorer / --no-explorer given here win over the config (the last one given).
 prev=""
 ANALYTICS_ID=""
+EXPLORER_CLI=""
 for a in "$@"; do
     case "$prev" in
         --web-port|--http-port|--http) WEB_PORT="${a##*:}" ;;
         --stratum|-w|--worker-port|--stratum-port) STRATUM_PORT="${a##*:}" ;;
         --analytics-id) ANALYTICS_ID="$a" ;;
     esac
+    case "$a" in
+        --explorer) EXPLORER_CLI=1 ;;
+        --no-explorer) EXPLORER_CLI=0 ;;
+    esac
     prev="$a"
 done
 EXPLORER_API="http://127.0.0.1:${WEB_PORT}/api/explorer"
 
 # Explorer: explorer.py reads the node's loopback /api/explorer surface.
-# c2pool-dash and c2pool-bip110 serve it by default, c2pool-ltc only with
-# "explorer: true" in its config; btc, dgb and bch do not serve it.
+# c2pool-dash, c2pool-bip110 and c2pool-ltc serve it by default; c2pool-ltc
+# not with --no-explorer, or with "explorer: false" in its config and no
+# --explorer. btc, dgb and bch do not serve it.
 case "$COIN" in
     ltc)
-        if [ "$USE_CONFIG" = 1 ] && grep -Eq '^explorer:[[:space:]]*true' "$CONFIG"; then
-            EXPLORER_ARGS=(--web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API")
+        if [ "$EXPLORER_CLI" = 0 ]; then
+            EXPLORER_NOTE="off (--no-explorer)"
+        elif [ "$EXPLORER_CLI" != 1 ] && [ "$USE_CONFIG" = 1 ] \
+             && grep -Eiq '^explorer:[[:space:]]*["'"'"']?(false|no|off|n)["'"'"']?[[:space:]]*(#.*)?$' "$CONFIG"; then
+            EXPLORER_NOTE="off ('explorer: false' in the config)"
         else
-            EXPLORER_NOTE="off (set 'explorer: true' in the config to enable it)"
+            EXPLORER_ARGS=(--web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API")
         fi
         ;;
     dash|bip110)

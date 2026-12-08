@@ -1384,7 +1384,7 @@ legacy YAML key set.
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| -- | `explorer` | false | Enable lite block explorer (stores recent blocks + REST API) |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: loopback-only `/api/explorer` + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
 | -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`) |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
 | -- | `explorer_depth_doge` | 1440 | DOGE blocks to keep in explorer store |
@@ -1852,7 +1852,7 @@ node's own finds, so the flag is needed once.
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (loopback-only, requires `explorer: true`) |
+| `/api/explorer/getblockchaininfo` | Chain info (loopback-only; off with `explorer: false` / `--no-explorer`) |
 | `/api/explorer/getblockhash` | Block hash by height (loopback-only) |
 | `/api/explorer/getblock` | Full block JSON by hash or height (loopback-only) |
 
@@ -1869,8 +1869,7 @@ xdg-open http://localhost:8080/
 **Lite block explorer** — bundled Python app in `explorer/` for browsing recent blocks:
 
 ```yaml
-# Enable in config to store blocks + serve REST API
-explorer: true
+# On by default (stores recent blocks + serves the REST API); "explorer: false" turns it off
 explorer_url: "http://localhost:9090"
 ```
 
