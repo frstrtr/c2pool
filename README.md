@@ -1616,6 +1616,7 @@ usage and exits 1.
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Operator dashboard (`web-static` relative to the working directory; parser only — not in the `--help` text). |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
+| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` for `explorer/explorer.py --coin btc --c2pool`, plus the last 288 block bodies kept for its `getblock`; settings key `web.explorer`. |
 | `--coin-rpc HOST:PORT` | — | `submitblock` RPC backup endpoint (no secret on argv). |
 | `--coin-rpc-auth PATH` | `~/.bitcoin/bitcoin.conf` | `rpcuser`/`rpcpassword` file for the backup. Omit both to run daemonless. |
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |
