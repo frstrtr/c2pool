@@ -261,10 +261,16 @@ void MiningInterface::setup_methods()
     // from its own PoW-validated header chain). The hook returns a refusal
     // object naming the blocking condition when it cannot answer; forward it
     // verbatim rather than flattening it to a zero or an empty string.
-    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    // The explorer callbacks answer here only as on /api/explorer: the
+    // explorer is on and the request is direct local (loopback, no proxy
+    // headers). Otherwise each method gives its not-enabled answer.
+    const auto explorer_rpc_ok = [this]() {
+        return is_explorer_enabled() && t_direct_local_request;
+    };
+    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockchaininfo", params, primary_chain_key());
-        if (has_explorer_chaininfo_fn())
+        if (explorer_rpc_ok() && has_explorer_chaininfo_fn())
             return call_explorer_chaininfo(primary_chain_key());
         return nlohmann::json{{"error", "explorer not enabled"}};
     }));
@@ -278,30 +284,30 @@ void MiningInterface::setup_methods()
                       "call set_coin_chain_query_fn)"}};
     }));
 
-    Add("getblockhash", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("getblockhash", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockhash", params, primary_chain_key());
-        if (!has_explorer_blockhash_fn() || params.empty())
+        if (!explorer_rpc_ok() || !has_explorer_blockhash_fn() || params.empty())
             return nullptr;
         uint32_t h = params[0].get<uint32_t>();
         return call_explorer_blockhash(h, primary_chain_key());
     }));
 
-    Add("getblock", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (!has_explorer_getblock_fn() || params.empty())
+    Add("getblock", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (!explorer_rpc_ok() || !has_explorer_getblock_fn() || params.empty())
             return nullptr;
         std::string hash = params[0].get<std::string>();
         return call_explorer_getblock(hash, primary_chain_key());
     }));
 
-    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_mempoolinfo_fn())
+    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_mempoolinfo_fn())
             return call_explorer_mempoolinfo(primary_chain_key());
         return nlohmann::json::object();
     }));
 
-    Add("getrawmempool", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_rawmempool_fn()) {
+    Add("getrawmempool", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_rawmempool_fn()) {
             bool verbose = (!params.empty() && params[0].get<bool>());
             return call_explorer_rawmempool(primary_chain_key(), verbose, 500);
         }
