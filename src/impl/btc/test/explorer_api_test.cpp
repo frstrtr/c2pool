@@ -407,8 +407,12 @@ TEST(BtcExplorerApi, RetentionKeepsTheServedWindow)
     EXPECT_EQ(r.on_block(at(12), 12, fx.block), std::optional<uint32_t>(12));
     EXPECT_FALSE(has(9));
     EXPECT_TRUE(has(10));
-    EXPECT_EQ(r.on_block(at(13), 13, fx.block), std::optional<uint32_t>(13));
-    EXPECT_FALSE(has(10)) << "the window follows the tip";
+    // A block below the tip: stored, and the prune follows the tip (13 - 2),
+    // not the block's own height (11 - 2).
+    EXPECT_EQ(r.on_block(at(11), 13, fx.block), std::optional<uint32_t>(11));
+    EXPECT_FALSE(has(10)) << "pruned against the tip";
+    EXPECT_TRUE(has(11));
     EXPECT_TRUE(has(12));
+    EXPECT_EQ(r.on_block(at(13), 13, fx.block), std::optional<uint32_t>(13));
     EXPECT_TRUE(has(13));
 }

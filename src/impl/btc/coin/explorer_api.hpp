@@ -25,12 +25,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <ctime>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace btc {
@@ -92,21 +94,30 @@ public:
     }
 
 private:
-    // Removes every stored body below `floor` (keys 'F' + big-endian height,
-    // in height order, so the scan stops at the first one kept).
+    // Removes every stored body below `floor`. Keys are 'F' + big-endian
+    // height, so the first record is the lowest height: read that one key,
+    // delete by key the depth + 1 heights from it (one run's window), repeat
+    // until the lowest stored height is in the window. One record read per
+    // window, no body copied.
     void remove_below(uint32_t floor)
     {
-        std::vector<uint32_t> heights;
-        m_udb.for_each_record("F", [&](const std::string& key, const std::vector<uint8_t>&) {
-            if (key.size() != 5) return true;
-            const uint32_t h = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
-                             | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
-            if (h >= floor) return false;
-            heights.push_back(h);
-            return true;
-        });
-        for (uint32_t h : heights)
-            m_udb.remove_raw_block(h);
+        std::optional<uint32_t> prev;
+        for (;;) {
+            std::optional<uint32_t> low;
+            m_udb.for_each_record_at(m_udb.snapshot(), "F",
+                [&](std::string_view key, std::string_view) {
+                    if (key.size() == 5)
+                        low = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
+                            | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
+                    return false;   // the first record only
+                });
+            if (!low || *low >= floor || low == prev)
+                return;
+            prev = low;
+            const uint64_t end = std::min<uint64_t>(floor, uint64_t(*low) + m_depth + 1);
+            for (uint64_t h = *low; h < end; ++h)
+                m_udb.remove_raw_block(static_cast<uint32_t>(h));
+        }
     }
 
     core::coin::UTXOViewDB& m_udb;

@@ -198,10 +198,11 @@ static void print_usage()
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
         "                  sent, with addresses and query strings stripped. You are\n"
         "                  responsible for your own privacy notice.\n"
-        "  --explorer / --no-explorer  the loopback-only, read-only /api/explorer\n"
-        "                  that explorer/explorer.py --coin btc --c2pool reads, and\n"
-        "                  the last 288 block bodies kept for its getblock\n"
-        "                  (default: on).\n"
+        "  --explorer / --no-explorer  with --http: the read-only /api/explorer\n"
+        "                  that explorer/explorer.py --coin btc --c2pool reads,\n"
+        "                  answering direct local requests only, plus the block\n"
+        "                  bodies within 288 heights of the header tip, kept for\n"
+        "                  its getblock (default: on).\n"
         "  --sharechain-port P  bind the sharechain (pool P2P) listener on\n"
         "                  port P instead of the default 9333, so a SECOND\n"
         "                  isolated c2pool-btc instance can run on one host\n"
@@ -3595,8 +3596,9 @@ int main(int argc, char* argv[])
         // Bridge the stratum worker registry (bitAXE sessions register on the
         // BTCWorkSource, which was never wired to the WebServer → /local_stats
         // showed "No miners connected" while rigs were live).
-        // Read-only /api/explorer for explorer.py --coin btc --c2pool (the
-        // route is loopback-only; --no-explorer leaves it answering 404).
+        // With --http: the read-only /api/explorer for explorer.py --coin btc
+        // --c2pool, answering direct local requests only; --no-explorer leaves
+        // it answering 404.
         if (explorer_enabled) {
             btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,
                 btc::coin::explorer_chain_params(testnet, testnet4, regtest));
