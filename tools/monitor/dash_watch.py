@@ -7,12 +7,14 @@ Follows the node log and probes the node. Each event gets exactly one class:
   PAGE    money loss: a won block that reached no sink or was rejected, a
           found block orphaned, a payout sum mismatch in our coinbase, stale
           work served to attached miners, the node down. Sent to page_cmd at
-          once.
-  NOTIFY  a block found or confirmed, the node back up. Sent to notify_cmd
-          at once. Never pages.
+          once. A steady fault (stale work served, node down) pages once;
+          stale work served pages again every hour it continues, with a count.
+  NOTIFY  a block found or confirmed, the node back up, stale work stopped.
+          Sent to notify_cmd at once. Never pages.
   INFO    per-share stratum rejects (REJECT low-diff, stale, duplicate), peer
-          churn, ledger/status summaries, degraded won-block relay arms,
-          other [error] lines. Counted, then reported to notify_cmd as a rate
+          churn, ledger/status summaries, one won-block relay arm missing, a
+          coin peer's reject of a block this node did not just find, other
+          [error] lines. Counted, then reported to notify_cmd as a rate
           per hour every info_report_secs. Never pages.
   IGNORE  any other [Stratum] line. Ends the rule walk.
 
@@ -46,8 +48,8 @@ $C2POOL_WATCH_CONFIG. $C2POOL_WATCH_<KEY> (upper case) overrides a key.
   listen_ports      TCP ports that must be listening (list or "7903,8999")
   log_stale_secs    log not written for this long = PAGE node-down (0 = off)
 
-Exit status: 0 ok; 1 a page was not delivered (kept, retried next scan);
-2 configuration error.
+Exit status: 0 ok (also when another scan holds the lock: skipped);
+1 a page was not delivered (kept, retried next scan); 2 configuration error.
 """
 
 import argparse
@@ -64,7 +66,11 @@ PAGE, NOTIFY, INFO, IGNORE = "PAGE", "NOTIFY", "INFO", "IGNORE"
 MAX_LINE = 400          # characters kept per log line in a message
 MAX_CONTEXT = 6         # continuation lines kept after a matched line
 MAX_PER_RULE = 6        # lines per rule in one message
-MAX_PENDING = 50        # undelivered pages kept for retry
+MAX_PENDING = 50        # undelivered pages kept for retry (the newest)
+FOUND_WINDOW = 3600     # s a BLOCK FOUND pow_hash stays matchable by a peer reject
+LATCH_REPAGE = 3600     # s between pages of a latched fault that continues
+LATCH_QUIET = 900       # s without a line before a latched fault counts as over
+LATCHED = ("stale-serve",)   # steady faults: page once, then hourly with a count
 
 # Log line prefix: "[HH:MM:SS.ffffff][level] " (src/core/log.cpp:97-110),
 # the older "[date time] [0xthread] [level] " file form, or "[HH:MM:SS] ".
@@ -95,24 +101,34 @@ RULES = [
      r"\[(?:BLOCK-LEDGER\] chain=|EMBED-STATUS\]|EMBED-CUMULATIVE\])"),
     # impl/dash/coin/serve_staleness.hpp:407-445, no miner attached
     ("stale-serve-idle", INFO, r"\[STALE-SERVE\] check=\S+ .*\bsessions=0(?!\d)"),
-    # one won-block arm missing; block-not-broadcast fires when both are:
-    # impl/dash/coin/p2p_client.hpp:3582; won_block_dispatch.hpp:239,251,273
+    # one won-block arm missing while the other still runs:
+    # impl/dash/coin/won_block_dispatch.hpp:239,251,273
     ("relay-arm-degraded", INFO,
-     r"(?:\[[A-Z0-9-]+\] no handshaked coin-network peer; cannot relay won block"
-     r"|\[EMB-DASH\] won-block(?: embedded P2P relay NOT sent"
-     r"|: no embedded P2P sink|: no dashd submitblock backup arm wired))"),
-    # c2pool/main_dash.cpp:4705,4711; impl/dash/coin/won_block_dispatch.hpp:211,278,387
+     r"\[EMB-DASH\] won-block(?: embedded P2P relay NOT sent"
+     r"|: no embedded P2P sink|: no dashd submitblock backup arm wired)"),
+    # A coin peer's reject of a block (impl/dash/coin/p2p_client.hpp:7029)
+    # carries the peer's own hash. classify_lines() raises it to PAGE
+    # block-rejected when hash= starts with the pow_hash of a BLOCK FOUND line
+    # seen within FOUND_WINDOW seconds.
+    ("peer-reject-block", INFO, r"\[[A-Z0-9-]+\] peer rejected block \("),
+    # impl/dash/coin/p2p_client.hpp:3582 (the posted won-block send found no
+    # handshaked peer; it is logged only for a won block);
+    # impl/dash/stratum/work_source.cpp:3271,3274,3279;
+    # c2pool/main_dash.cpp:4705,4711;
+    # impl/dash/coin/won_block_dispatch.hpp:211,278,387,388
     ("block-not-broadcast", PAGE,
-     r"(?:\[DASH-STRATUM-BLOCK\] reached NEITHER sink"
-     r"|\[EMB-DASH\] (?:height-race )?won-block(?: [0-9a-f]{16})? reached NEITHER sink)"),
+     r"(?:\[[A-Z0-9-]+\] no handshaked coin-network peer; cannot relay won block"
+     r"|\[DASH-STRATUM-BLOCK\] (?:reached NEITHER sink"
+     r"|WON BLOCK height=\d+ reached NEITHER"
+     r"|no submit_block_fn wired|submit_block_fn threw)"
+     r"|\[EMB-DASH\] (?:height-race )?won-block(?: [0-9a-f]{16})?"
+     r" (?:reached NEITHER sink|-- no reconstructor wired))"),
     # impl/dash/stratum/work_source.cpp:3214; won_block_dispatch.hpp:205;
-    # c2pool/main_dash.cpp:4675,1672; impl/dash/coin/p2p_client.hpp:7029;
-    # impl/dash/coin/rpc.cpp:553,565
+    # c2pool/main_dash.cpp:4675,1672; impl/dash/coin/rpc.cpp:553,565
     ("block-rejected", PAGE,
      r"(?:\[DASH-STRATUM-PAYEE-GUARD\] WON BLOCK LOCALLY REJECTED"
      r"|\[EMB-DASH\] height-race won-block: local dashd REJECTED"
      r"|\[ISLOCK-CONFLICT\] won block height="
-     r"|\[[A-Z0-9-]+\] peer rejected block \("
      r"|submit_block_hex result: |Block submittal result: "
      r"|\[run\] submitblock REJECTED)"),
     # core/web_server.cpp:7423,7430
@@ -120,7 +136,8 @@ RULES = [
      r"(?:\s*---\s+BLOCK ORPHANED\b|\[Pool\] DEEP REORG .* now ORPHANED)"),
     # impl/dash/coinbase_builder.hpp:209
     ("payout-mismatch", PAGE, r"\[compute_dash_payouts\] sum mismatch"),
-    # impl/dash/coin/serve_staleness.hpp:407-445 with miners attached
+    # impl/dash/coin/serve_staleness.hpp:407-445 with miners attached. A
+    # steady fault: latched (LATCHED below).
     ("stale-serve", PAGE, r"\[STALE-SERVE\] check="),
     # impl/dash/stratum/work_source.cpp:3113; core/web_server.cpp:7379-7382
     ("block-found", NOTIFY, r"\[DASH-STRATUM-BLOCK\] \*\*\* BLOCK FOUND \*\*\*"),
@@ -142,13 +159,31 @@ def classify(line):
     return None, None
 
 
-def classify_lines(lines):
+_POW_HASH = re.compile(r"\bpow_hash=([0-9a-f]{16})\b")
+_REJECT_HASH = re.compile(r"\bhash=([0-9a-f]{64})\b")
+
+
+def classify_lines(lines, found=None, now=0):
     """Classified events of a line sequence. Indented lines that follow a
-    PAGE or NOTIFY line (multi-line log records) become its context."""
+    PAGE or NOTIFY line (multi-line log records) become its context.
+
+    found maps the pow_hash prefix of each BLOCK FOUND line to the time it was
+    seen (now); it is updated in place. A peer-reject-block line whose hash=
+    starts with one of those prefixes is PAGE block-rejected."""
+    if found is None:
+        found = {}
     events, last = [], None
     for raw in lines:
         line = raw.rstrip("\r\n")
         cls, rule = classify(line)
+        if rule == "block-found":
+            m = _POW_HASH.search(line)
+            if m:
+                found[m.group(1)] = now
+        elif rule == "peer-reject-block":
+            m = _REJECT_HASH.search(line)
+            if m and any(m.group(1).startswith(p) for p in found):
+                cls, rule = PAGE, "block-rejected"
         if cls in (PAGE, NOTIFY, INFO):
             ev = {"class": cls, "rule": rule, "line": line[:MAX_LINE], "context": []}
             events.append(ev)
@@ -163,27 +198,59 @@ def classify_lines(lines):
 
 # ---- log follower ----------------------------------------------------------
 
-def read_new_lines(path, pos, from_start=False):
-    """Complete lines appended to path since pos ({"ino", "off"}). Returns
-    (lines, new_pos). The first call starts at the end of the file unless
-    from_start; a new inode or a shorter file restarts at offset 0."""
-    st = os.stat(path)
-    if pos is None:
-        off = 0 if from_start else st.st_size
-    elif pos.get("ino") != st.st_ino or st.st_size < pos.get("off", 0):
-        off = 0
-    else:
-        off = pos.get("off", 0)
+def _read_from(path, off):
+    """Complete lines of path from byte offset off, and the offset after the
+    last complete line (a partial last line waits for its newline)."""
     lines = []
     with open(path, "rb") as f:
         f.seek(off)
         while True:
             b = f.readline()
             if not b or not b.endswith(b"\n"):
-                break           # EOF, or a partial line kept for the next pass
+                break
             off += len(b)
             lines.append(b.decode("utf-8", "replace"))
-    return lines, {"ino": st.st_ino, "off": off}
+    return lines, off
+
+
+def _file_with_inode(path, ino):
+    """A file next to path that has inode ino (the log renamed by a
+    rotation), or None."""
+    d = os.path.dirname(os.path.abspath(path))
+    try:
+        with os.scandir(d) as it:
+            for ent in it:
+                try:
+                    if ent.is_file(follow_symlinks=False) and ent.inode() == ino:
+                        return ent.path
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return None
+
+
+def read_new_lines(path, pos, from_start=False):
+    """Complete lines appended to path since pos ({"ino", "off"}). Returns
+    (lines, new_pos). The first call starts at the end of the file unless
+    from_start. After a rotation (new inode) the renamed old file, when it is
+    still next to path, is read on from pos.off first; then path is read from
+    offset 0. A shorter file with the same inode (truncated) restarts at 0."""
+    st = os.stat(path)
+    lines = []
+    if pos is None:
+        off = 0 if from_start else st.st_size
+    elif pos.get("ino") != st.st_ino:
+        old = _file_with_inode(path, pos.get("ino"))
+        if old is not None:
+            lines, _ = _read_from(old, pos.get("off", 0))
+        off = 0
+    elif st.st_size < pos.get("off", 0):
+        off = 0
+    else:
+        off = pos.get("off", 0)
+    more, off = _read_from(path, off)
+    return lines + more, {"ino": st.st_ino, "off": off}
 
 
 # ---- node probes -----------------------------------------------------------
@@ -215,7 +282,7 @@ def unit_state(unit, scope, run=subprocess.run):
     itself failed."""
     cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["is-active", unit]
     try:
-        r = run(cmd, capture_output=True, text=True, timeout=15)
+        r = run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() or "unknown"
@@ -304,7 +371,8 @@ def deliver(cmd, subject, body, run=subprocess.run):
         return True
     argv = list(cmd) if isinstance(cmd, list) else shlex.split(cmd)
     try:
-        r = run(argv + [subject], input=body, text=True, capture_output=True, timeout=60)
+        r = run(argv + [subject], input=body, encoding="utf-8", errors="replace",
+                capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
@@ -312,16 +380,48 @@ def deliver(cmd, subject, body, run=subprocess.run):
 
 # ---- one pass --------------------------------------------------------------
 
+def latch_steady(latch, events, now):
+    """Page a steady fault (LATCHED rules) once; while it continues, page it
+    again every LATCH_REPAGE seconds with the count of lines held back; after
+    LATCH_QUIET seconds without a line, NOTIFY that it stopped. latch is the
+    state dict; returns the events with the held-back lines removed."""
+    keep = [e for e in events if not (e["class"] == PAGE and e["rule"] in LATCHED)]
+    for rule in LATCHED:
+        evs = [e for e in events if e["class"] == PAGE and e["rule"] == rule]
+        cur = latch.get(rule)
+        if evs:
+            if cur is None:
+                latch[rule] = {"since": now, "last_page": now, "last_seen": now, "held": 0}
+                keep.extend(evs)
+                continue
+            cur["last_seen"] = now
+            cur["held"] += len(evs)
+            if now - cur["last_page"] >= LATCH_REPAGE:
+                keep.append({"class": PAGE, "rule": rule, "context": [],
+                             "line": "continues: %d line(s) since %s; latest: %s"
+                                     % (cur["held"], _stamp(cur["last_page"]), evs[-1]["line"])})
+                cur["last_page"], cur["held"] = now, 0
+        elif cur is not None and now - cur["last_seen"] >= LATCH_QUIET:
+            del latch[rule]
+            keep.append({"class": NOTIFY, "rule": rule + "-stopped", "context": [],
+                         "line": "no %s line since %s (first %s)"
+                                 % (rule, _stamp(cur["last_seen"]), _stamp(cur["since"]))})
+    return keep
+
+
 def scan(cfg, state, now, from_start=False, dry_run=False,
          run=subprocess.run, proc_net=None, out=sys.stdout, err=sys.stderr):
     """One pass. Mutates state. Returns the exit status."""
     label = cfg.get("label", "c2pool-dash")
     events = []
+    found = {p: t for p, t in state.get("found", {}).items() if now - t < FOUND_WINDOW}
     try:
         lines, state["log"] = read_new_lines(cfg["log_file"], state.get("log"), from_start)
-        events.extend(classify_lines(lines))
+        events.extend(classify_lines(lines, found, now))
     except OSError:
         pass                        # reported by the "log" check below
+    state["found"] = found
+    events = latch_steady(state.setdefault("latch", {}), events, now)
     events.extend(node_transitions(state.setdefault("down", {}),
                                    gather_down(cfg, now, run, proc_net)))
 
@@ -424,6 +524,22 @@ def _load_state(path):
         return {}
 
 
+def _lock(path):
+    """An exclusive non-blocking lock on path: the open file, False when
+    another process holds it, None where flock is unavailable."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    f = open(path, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    return f
+
+
 def _save_state(path, state):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -469,11 +585,19 @@ def main(argv=None):
     if not cfg.get("log_file"):
         sys.stderr.write("dash_watch: log_file is not configured\n")
         return 2
-    state = _load_state(cfg["state_file"])
-    rc = scan(cfg, state, time.time(), from_start=args.from_start, dry_run=args.dry_run)
-    if not args.dry_run:
-        _save_state(cfg["state_file"], state)
-    return rc
+    lock = _lock(cfg["state_file"] + ".lock")
+    if lock is False:
+        sys.stderr.write("dash_watch: another scan holds %s.lock; skipped\n" % cfg["state_file"])
+        return 0
+    try:
+        state = _load_state(cfg["state_file"])
+        rc = scan(cfg, state, time.time(), from_start=args.from_start, dry_run=args.dry_run)
+        if not args.dry_run:
+            _save_state(cfg["state_file"], state)
+        return rc
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":

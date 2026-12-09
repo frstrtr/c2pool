@@ -71,8 +71,13 @@ FIXTURES = [
      dw.INFO, "stale-serve-idle"),
     (T + "[warning] [EMB-DASH] won-block: no dashd submitblock backup arm wired "
          "(daemonless deployment).", dw.INFO, "relay-arm-degraded"),
-    (T + "[error] [COIN-P2P] no handshaked coin-network peer; cannot relay won block over "
-         "embedded P2P", dw.INFO, "relay-arm-degraded"),
+    (T + "[warning] [EMB-DASH] won-block embedded P2P relay NOT sent (coin-P2P peer not "
+         "connected/handshaked) -- relying on submitblock RPC backup.", dw.INFO,
+     "relay-arm-degraded"),
+    # a coin peer's reject of a block: INFO unless the hash is a block this
+    # node just found (ClassifyTest.test_peer_reject_of_a_found_block_pages)
+    (T + "[warning] [COIN-P2P] peer rejected block (code=16): bad-cb-payee hash=" + "0" * 13
+     + "abc" + "1" * 48, dw.INFO, "peer-reject-block"),
     (T + "[error] HTTP session error: unexpected end of stream", dw.INFO, "log-error"),
     # ---- PAGE: money loss
     (T + "[error] [EMB-DASH] won-block reached NEITHER sink -- block NOT relayed!",
@@ -81,12 +86,20 @@ FIXTURES = [
      "-- won block NOT broadcast", dw.PAGE, "block-not-broadcast"),
     (T + "[error] [EMB-DASH] height-race won-block reached NEITHER sink -- block NOT relayed!",
      dw.PAGE, "block-not-broadcast"),
+    (T + "[error] [COIN-P2P] no handshaked coin-network peer; cannot relay won block over "
+         "embedded P2P", dw.PAGE, "block-not-broadcast"),
+    (T + "[error] [DASH-STRATUM-BLOCK] WON BLOCK height=2600000 reached NEITHER the P2P relay "
+         "NOR the submitblock RPC -- lost subsidy!", dw.PAGE, "block-not-broadcast"),
+    (T + "[error] [DASH-STRATUM-BLOCK] no submit_block_fn wired -- WON BLOCK height=2600000 not "
+         "broadcast -- lost subsidy!", dw.PAGE, "block-not-broadcast"),
+    (T + "[error] [DASH-STRATUM-BLOCK] submit_block_fn threw: io_context stopped",
+     dw.PAGE, "block-not-broadcast"),
+    (T + "[error] [EMB-DASH] won-block 0123456789abcdef -- no reconstructor wired; cannot "
+         "broadcast.", dw.PAGE, "block-not-broadcast"),
     (T + "[error] submit_block_hex result: \"bad-cb-payee\"", dw.PAGE, "block-rejected"),
     (T + "[error] [DASH-STRATUM-PAYEE-GUARD] WON BLOCK LOCALLY REJECTED, NOT submitted: payee "
          "missing user=XtestMiner000 job=job_17 -- a coinbase that omits a mandated payee script "
          "is a guaranteed bad-cb-payee network reject", dw.PAGE, "block-rejected"),
-    (T + "[warning] [COIN-P2P] peer rejected block (code=16): bad-cb-payee hash=00000000000000ab",
-     dw.PAGE, "block-rejected"),
     (T + "[warning] [EMB-DASH] height-race won-block: local dashd REJECTED it -- NOT relaying",
      dw.PAGE, "block-rejected"),
     (T + "[error] [ISLOCK-CONFLICT] won block height=2600001 carries tx 0123456789abcdef spending "
@@ -99,6 +112,9 @@ FIXTURES = [
     (T + "[error] [STALE-SERVE] check=height-skew served=2600000 obs=2600003 src=p2p behind=3 "
          "threshold=2 age=90s sustain=60s sessions=26 — miners are working a height the "
          "network has passed", dw.PAGE, "stale-serve"),
+    (T + "[error] [STALE-SERVE] check=serve-silence served=2600000 obs=2600000 src=p2p quiet=90s "
+         "threshold=60s sessions=01 \u2014 no template handed out while miners are attached",
+     dw.PAGE, "stale-serve"),
     # ---- NOTIFY
     (T + "[warning] [DASH-STRATUM-BLOCK] *** BLOCK FOUND *** user=XtestMiner000 height~=2600000 "
          "pow_hash=00000000000abcde job=job_17", dw.NOTIFY, "block-found"),
@@ -115,6 +131,11 @@ FIXTURES = [
     (T + "[warning] [EMBED-GATE] h=2600001 REFUSE embedded template: MN payment due but payee "
          "unresolvable from a non-empty MN set -- falling back to dashd GBT [#996 bad-cb-payee "
          "fail-closed].", None, None),
+    # ---- no page: a PAGE phrase in the middle of another message
+    (T + "[info] [DOC] see [EMB-DASH] won-block reached NEITHER sink and "
+         "submit_block_hex result: x", None, None),
+    (T + "[warning] [EMBED-GATE] note: [compute_dash_payouts] sum mismatch is checked later",
+     None, None),
     # ---- no class
     (T + "[info] Pseudoshare accepted user=XtestMiner000 diff=4", None, None),
     (T + "[warning] [EMB-DASH] DEEP REORG: old_tip=2600000 new_tip=2600001 depth=3", None, None),
@@ -177,6 +198,27 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue({"share-reject", "stratum-other", "mn-payee-desync",
                          "ledger-summary"} <= hit, hit)
 
+    def test_peer_reject_of_a_found_block_pages(self):
+        found_line = (T + "[warning] [DASH-STRATUM-BLOCK] *** BLOCK FOUND *** user=XtestMiner000 "
+                      "height~=2600000 pow_hash=00000000000abcde job=job_17")
+        ours = "00000000000abcde" + "2" * 48
+        other = "00000000000abcdf" + "2" * 48
+        rej = T + "[warning] [COIN-P2P] peer rejected block (code=16): bad-cb-payee hash=%s"
+        found = {}
+        ev = dw.classify_lines([found_line, rej % other, rej % ours], found, 100)
+        self.assertEqual(found, {"00000000000abcde": 100})
+        self.assertEqual([(e["class"], e["rule"]) for e in ev],
+                         [(dw.NOTIFY, "block-found"), (dw.INFO, "peer-reject-block"),
+                          (dw.PAGE, "block-rejected")])
+        self.assertEqual(dw.classify_lines([rej % ours])[0]["class"], dw.INFO)
+
+    def test_no_context_after_info(self):
+        lines = ["  ---  BLOCK ORPHANED \u2014 Dash height 2600000  ---", "  Chain:      Dash",
+                 T + "[info] [Stratum] REJECT low-diff user=X job=j", "  Height:     2600000",
+                 T + "[info] [BLOCK-LEDGER] chain=DASH orphan=1", "  stray"]
+        ev = dw.classify_lines(lines)
+        self.assertEqual([e["context"] for e in ev], [["Chain:      Dash"], [], []])
+
     def test_multiline_context(self):
         lines = [T + "[warning] ", "  ---  BLOCK ORPHANED — Dash height 2600000  ---",
                  "  Chain:      Dash", "  Height:     2600000",
@@ -231,12 +273,18 @@ class ScanTest(unittest.TestCase):
         argv, body = pages[0]
         self.assertEqual(argv[:3], ["pager", "--to", "ops"])
         self.assertTrue(argv[3].startswith("[c2pool-dash] PAGE money loss: "))
+        per_rule = {}
         for line, cls, rule in FIXTURES:
             if cls == dw.PAGE:
-                self.assertIn(line[:dw.MAX_LINE], body)
+                per_rule.setdefault(rule, []).append(line)
                 self.assertIn(rule, argv[3])
             elif line.strip():
                 self.assertNotIn(line.strip(), body)
+        for rule, lines in per_rule.items():
+            for line in lines[:dw.MAX_PER_RULE]:
+                self.assertIn(line[:dw.MAX_LINE], body)
+            if len(lines) > dw.MAX_PER_RULE:
+                self.assertIn("(+%d more %s)" % (len(lines) - dw.MAX_PER_RULE, rule), body)
         self.assertNotIn("old history", body)
         notes = self.calls_to(run, "notifier")
         self.assertEqual(len(notes), 1)
@@ -258,7 +306,9 @@ class ScanTest(unittest.TestCase):
         rc, out = self.run_scan(state, run)
         self.assertEqual(self.calls_to(run, "pager"), [])
         notes = self.calls_to(run, "notifier")
-        self.assertEqual(len(notes), 1)
+        self.assertEqual(len(notes), 2)
+        self.assertIn("stale-serve-stopped", notes[0][0][-1])
+        notes = notes[1:]
         self.assertIn("info:", notes[0][0][-1])
         self.assertIn("- share-reject: 126 (", notes[0][1])
         self.assertIn("/h)", notes[0][1])
@@ -333,11 +383,148 @@ class ScanTest(unittest.TestCase):
             f.write("after truncate\n")
         lines, pos = dw.read_new_lines(self.log, pos)
         self.assertEqual(lines, ["after truncate\n"])
+        with open(self.log, "a") as f:
+            f.write("old tail\nold partial")
         os.replace(self.log, self.log + ".1")
         with open(self.log, "w") as f:
             f.write("rotated one\nrotated two\n" + "x" * 100 + "\n")
         lines, pos = dw.read_new_lines(self.log, pos)
-        self.assertEqual(lines[:2], ["rotated one\n", "rotated two\n"])
+        self.assertEqual(lines, ["old tail\n", "rotated one\n", "rotated two\n", "x" * 100 + "\n"])
+        # the old file no longer next to the log: the new file from offset 0
+        with open(self.log, "a") as f:
+            f.write("lost tail\n")
+        moved = self.tmp.name + "-moved.log"
+        os.replace(self.log, moved)
+        with open(self.log, "w") as f:
+            f.write("second rotation\n")
+        lines, pos = dw.read_new_lines(self.log, pos)
+        os.remove(moved)
+        self.assertEqual(lines, ["second rotation\n"])
+
+    def test_stale_serve_is_latched(self):
+        stale = (T + "[error] [STALE-SERVE] check=height-skew served=2600000 obs=2600003 src=p2p "
+                 "behind=3 threshold=2 age=90s sustain=60s sessions=26 \u2014 miners are working")
+        state, t0 = {}, self.now
+        self.run_scan(state, FakeRun())
+
+        def step(dt, n):
+            self.now = t0 + dt
+            self.append([stale] * n)
+            run = FakeRun()
+            self.run_scan(state, run)
+            return self.calls_to(run, "pager"), self.calls_to(run, "notifier")
+
+        pages, _ = step(0, 2)
+        self.assertEqual(len(pages), 1)
+        for dt in range(60, dw.LATCH_REPAGE, 60):
+            pages, notes = step(dt, 1)
+            self.assertEqual((pages, notes), ([], []), "held back at +%ds" % dt)
+        pages, _ = step(dw.LATCH_REPAGE, 1)
+        self.assertEqual(len(pages), 1)
+        held = dw.LATCH_REPAGE // 60
+        self.assertIn("continues: %d line(s) since" % held, pages[0][1])
+        quiet_from = dw.LATCH_REPAGE
+        pages, notes = step(quiet_from + dw.LATCH_QUIET - 1, 0)
+        self.assertEqual((pages, notes), ([], []))
+        pages, notes = step(quiet_from + dw.LATCH_QUIET, 0)
+        self.assertEqual(pages, [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("stale-serve-stopped", notes[0][0][-1])
+        self.assertEqual(state["latch"], {})
+        pages, _ = step(quiet_from + dw.LATCH_QUIET + 60, 1)
+        self.assertEqual(len(pages), 1, "a new episode pages again")
+
+    def test_peer_reject_window(self):
+        found = (T + "[warning] [DASH-STRATUM-BLOCK] *** BLOCK FOUND *** user=XtestMiner000 "
+                 "height~=2600000 pow_hash=00000000000abcde job=job_17")
+        rej = (T + "[warning] [COIN-P2P] peer rejected block (code=16): bad-cb-payee hash="
+               "00000000000abcde" + "3" * 48)
+        state, t0 = {}, self.now
+        self.run_scan(state, FakeRun())
+        self.append([found])
+        self.run_scan(state, FakeRun())
+        for dt, pages_expected in ((60, 1), (dw.FOUND_WINDOW - 1, 1), (dw.FOUND_WINDOW, 0)):
+            self.now = t0 + dt
+            self.append([rej])
+            run = FakeRun()
+            self.run_scan(state, run)
+            self.assertEqual(len(self.calls_to(run, "pager")), pages_expected, "+%ds" % dt)
+        self.assertEqual(state["found"], {})
+
+    def test_info_period_boundary(self):
+        state, t0 = {}, self.now
+        self.run_scan(state, FakeRun())
+        self.append(ISSUE_957_LINES)
+        self.now = t0 + self.cfg["info_report_secs"] - 1
+        run = FakeRun()
+        self.run_scan(state, run)
+        self.assertEqual(run.calls, [])
+        self.now = t0 + self.cfg["info_report_secs"]
+        run = FakeRun()
+        self.run_scan(state, run)
+        self.assertEqual(len(self.calls_to(run, "notifier")), 1)
+
+    def test_failed_probe_does_not_page(self):
+        def broken(argv, **kw):
+            if argv[0] == "systemctl":
+                raise OSError("no systemctl")
+            raise AssertionError("nothing to deliver")
+        self.cfg.update(unit="c2pool-dash")
+        state = {}
+        self.assertEqual(dw.scan(self.cfg, state, self.now, run=broken, proc_net=[],
+                                 out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(state["down"], {})
+        self.cfg["listen_ports"] = [7903]
+        down = dw.gather_down(self.cfg, self.now, broken, proc_net=[])
+        self.assertNotIn("unit", down)
+
+        def slow(argv, **kw):
+            raise dw.subprocess.TimeoutExpired(argv, 15)
+        self.assertIsNone(dw.unit_state("c2pool-dash", "user", slow))
+        down = dw.gather_down(self.cfg, self.now, slow, proc_net=[])
+        self.assertNotIn("unit", down)
+        self.assertEqual(down["port:7903"], "port 7903 not listening")
+        self.cfg["listen_ports"] = []
+        events = dw.node_transitions({}, dw.gather_down(self.cfg, self.now, slow, proc_net=[]))
+        self.assertEqual(events, [])
+
+    def test_pending_keeps_the_newest(self):
+        state = {}
+        self.run_scan(state, FakeRun())
+        n = dw.MAX_PENDING + 5
+        for i in range(n):
+            self.append([T + "[error] submit_block_hex result: \"r%03d\"" % i])
+            self.run_scan(state, FakeRun(rc=1))
+        bodies = [b for _, b in state["pending_pages"]]
+        self.assertEqual(len(bodies), dw.MAX_PENDING)
+        self.assertIn('"r%03d"' % (n - 1), bodies[-1])
+        self.assertIn('"r%03d"' % (n - dw.MAX_PENDING), bodies[0])
+        self.assertFalse(any('"r000"' in b for b in bodies))
+
+    def test_log_stale_boundary(self):
+        self.cfg["log_stale_secs"] = 600
+        os.utime(self.log, (self.now - 600, self.now - 600))
+        self.assertIsNone(dw.gather_down(self.cfg, self.now, FakeRun(), proc_net=[])["log-stale"])
+        os.utime(self.log, (self.now - 601, self.now - 601))
+        self.assertIsNotNone(dw.gather_down(self.cfg, self.now, FakeRun(), [])["log-stale"])
+
+    def test_scan_lock(self):
+        import fcntl
+        cfgp = os.path.join(self.tmp.name, "c.json")
+        with open(cfgp, "w") as f:
+            json.dump({"log_file": self.log, "state_file": self.cfg["state_file"]}, f)
+        with open(self.cfg["state_file"] + ".lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            err = io.StringIO()
+            real, sys.stderr = sys.stderr, err
+            try:
+                self.assertEqual(dw.main(["scan", "--config", cfgp]), 0)
+            finally:
+                sys.stderr = real
+            self.assertIn("another scan holds", err.getvalue())
+            self.assertFalse(os.path.exists(self.cfg["state_file"]))
+        self.assertEqual(dw.main(["scan", "--config", cfgp]), 0)
+        self.assertTrue(os.path.exists(self.cfg["state_file"]))
 
     def test_deliver_contract(self):
         sink = os.path.join(self.tmp.name, "sink.py")
@@ -351,6 +538,10 @@ class ScanTest(unittest.TestCase):
             self.assertEqual(json.load(f), {"argv": [got, "subj"], "body": "body\n"})
         self.assertFalse(dw.deliver([sys.executable, "-I", "-c", "raise SystemExit(3)"], "s", "b"))
         self.assertFalse(dw.deliver([os.path.join(self.tmp.name, "no-such-cmd")], "s", "b"))
+        # a body that is not valid UTF-8 text is still delivered (replaced)
+        self.assertTrue(dw.deliver([sys.executable, "-I", sink, got], "s\u2014", "b\udcff\n"))
+        with open(got) as f:
+            self.assertEqual(json.load(f)["body"], "b?\n")
 
 
 class ConfigTest(unittest.TestCase):
