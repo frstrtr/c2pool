@@ -31,6 +31,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -147,6 +149,13 @@ struct CapNode : dash::Node {
     std::size_t known() const { return m_known_txs.size(); }
     bool knows(const uint256& h) const { return m_known_txs.contains(h); }
     std::size_t peer_known_bytes() const { return m_peer_known_txs.bytes; }
+    // A retained template that lists `hashes` (what retain_template_txs keeps).
+    void hold_in_template(const std::vector<uint256>& hashes)
+    {
+        m_recent_template_tx_sets.emplace_back(hashes.begin(), hashes.end());
+    }
+    void drop_templates() { m_recent_template_tx_sets.clear(); }
+    void close(const NetService& a) { close_connection(a); }
     static constexpr std::size_t kCap = MAX_REMEMBERED_TXS_SIZE;
     static constexpr std::size_t kStandingLimit = MAX_STANDING_REMEMBERED_SIZE;
     static constexpr std::size_t kHeadroom = STANDING_BRACKET_HEADROOM;
@@ -342,4 +351,77 @@ TEST(DashRememberedCap, PeerKnownWindowKeepsHeldEntries)
     EXPECT_LE(win.bytes, 500u);
     EXPECT_FALSE(known.contains(uint256(uint64_t{2}))) << "the oldest unheld entries go first";
     EXPECT_TRUE(known.contains(uint256(uint64_t{10})));
+}
+
+// (#1948) Held entries keep the peer-learned window past its byte budget only
+// while something holds them. Once the templates that listed them rotate out,
+// the next peer removal brings the window back within the budget, with no
+// further remember_tx. Both removal paths: close_connection and error().
+namespace {
+// 25 rounds of 2 MB remembered then forgotten, every tx listed by a retained
+// template: 50 MB learned, all held, none dropped. Returns the known count.
+std::size_t fill_held_window(CapRig& rig, std::uint32_t salt)
+{
+    for (std::uint32_t round = 0; round < 25; ++round) {
+        const auto txs = txs_totalling(salt + round * 100, 2000000);
+        const auto h = ids(txs);
+        rig.node->hold_in_template(h);
+        rig.remember(txs);
+        rig.forget(h);
+        EXPECT_TRUE(rig.connected()) << "round " << round;
+    }
+    EXPECT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
+        << "fixture: held entries keep the window past its budget";
+    return rig.node->known();
+}
+} // namespace
+
+TEST(DashRememberedCap, HeldWindowShrinksWhenThePeerCloses)
+{
+    CapRig rig(false);
+    const std::size_t known_before = fill_held_window(rig, 20000);
+    ASSERT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap);
+
+    rig.node->drop_templates();   // the templates rotate out; no remember_tx follows
+    rig.node->close(rig.addr);
+    ASSERT_FALSE(rig.connected());
+    EXPECT_LE(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
+        << "the peer's removal brings the window back within its budget";
+    EXPECT_LT(rig.node->known(), known_before);
+}
+
+TEST(DashRememberedCap, HeldWindowShrinksWhenThePeerErrors)
+{
+    CapRig rig(false);
+    const std::size_t known_before = fill_held_window(rig, 30000);
+    ASSERT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap);
+
+    rig.node->drop_templates();
+    rig.node->error(std::string("test: peer error"), rig.addr);
+    ASSERT_FALSE(rig.connected());
+    EXPECT_LE(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
+        << "the peer's removal on error brings the window back within its budget";
+    EXPECT_LT(rig.node->known(), known_before);
+}
+
+// (#1948) The clean cycle runs the same shrink in its IO phase (the IO thread
+// owns m_known_txs), after drain_pending_adds and before the slot is released;
+// never in the compute phase. Source guard over node.cpp.
+TEST(DashRememberedCap, CleanCycleIoPhaseShrinksPeerKnownTxs)
+{
+    std::ifstream f(DASH_NODE_CPP_SRC);
+    ASSERT_TRUE(f.good()) << DASH_NODE_CPP_SRC;
+    const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto clean = src.find("void NodeImpl::clean_tracker()");
+    ASSERT_NE(clean, std::string::npos);
+    const auto io = src.find("boost::asio::post(*m_context, [this, clean_best_changed]()", clean);
+    ASSERT_NE(io, std::string::npos);
+    const auto drain = src.find("drain_pending_adds();", io);
+    const auto release = src.find("io_slot.release()", io);
+    ASSERT_NE(drain, std::string::npos);
+    ASSERT_NE(release, std::string::npos);
+    const auto shrink = src.find("shrink_peer_known_txs();", clean);
+    ASSERT_NE(shrink, std::string::npos) << "the clean cycle shrinks the window";
+    EXPECT_GT(shrink, drain) << "in the IO-phase post, after drain_pending_adds";
+    EXPECT_LT(shrink, release) << "before the slot is released";
 }

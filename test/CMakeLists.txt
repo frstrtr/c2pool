@@ -516,6 +516,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # deterministic red/green on a nondeterministic destruction-order UB.
     target_compile_definitions(test_dash_node PRIVATE
         DASH_NODE_HPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.hpp"
+        DASH_NODE_CPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.cpp"
         DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
