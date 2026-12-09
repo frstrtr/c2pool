@@ -568,6 +568,15 @@ public:
     /// Must be called before start_outbound_connections().
     void set_seed_escalation_enabled(bool enabled) { m_seed_escalation_enabled = enabled; }
 
+    /// --offline: outbound sharechain dials go only to these (the
+    /// --sharechain-addnode / --p2pool peers), never to addresses learned or
+    /// stored (btc/network_plan.hpp). Call before start_outbound_connections().
+    void set_outbound_named_only(std::vector<NetService> named)
+    {
+        m_outbound_named_only = true;
+        m_outbound_named = std::move(named);
+    }
+
     /// Set max total P2P peers (inbound + outbound).
     void set_max_peers(size_t count) { m_max_peers = count; }
 
@@ -734,6 +743,8 @@ protected:
     static constexpr size_t DEFAULT_TARGET_OUTBOUND_PEERS = 8;
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
+    bool m_outbound_named_only = false;        // set_outbound_named_only
+    std::vector<NetService> m_outbound_named;
     std::unique_ptr<core::Timer> m_connect_timer;
     // Tick-driven, rate-limited seed-candidate refill hung off the 30s dial
     // loop (see coin/seed_bootstrapper.hpp). Constructed lazily in

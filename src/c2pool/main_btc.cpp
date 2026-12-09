@@ -41,6 +41,7 @@
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/coin/node.hpp>
 #include <impl/btc/coin/coin_peer_manager.hpp> // btc::coin::BtcCoinPeerManager -- BTC-ISOLATED scored/diverse coin-network peer discovery (--coin-p2p-discover)
+#include <impl/btc/network_plan.hpp>           // btc::plan_network -- what the node reaches out to (--offline)
 #include <impl/btc/coin/coin_peer_pool.hpp>     // btc::coin::CoinPeerPool -- standalone multi-peer coin-network pool (no --bitcoind)
 #include <impl/btc/coin/relay_notes.hpp>        // btc::coin::note_relay_* (relay eligibility)
 #include <impl/btc/coin/coin_peer_pool_p2p.hpp> // btc::coin::NodeP2PPoolPeer -- one pooled connection over NodeP2P
@@ -222,6 +223,12 @@ static void print_usage()
         "                  Omit both to run daemonless (embedded P2P relay only).\n"
         "  --coin-p2p-discover  arm BTC-isolated coin-network peer discovery\n"
         "                  (scored/group-diverse; DNS+fixed+HTTP-seed fallback).\n"
+        "  --offline       no coin or NMC peer discovery (DNS, fixed, HTTP seeds), no\n"
+        "                  default sharechain seed or seed escalation; the sharechain\n"
+        "                  dials only the --sharechain-addnode / --p2pool peers and\n"
+        "                  binds no listener unless --sharechain-port is given.\n"
+        "                  --bitcoind is still dialed. Wins over --coin-p2p-discover.\n"
+        "                  Alias --no-discovery\n"
         "  --merged SPEC   embedded merged-mined aux chain (NMC under BTC),\n"
         "                  colon spec SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]\n"
         "                  e.g. NMC:1:127.0.0.1:8336:nmcrpc:pass  (Namecoin)\n"
@@ -273,6 +280,7 @@ int main(int argc, char* argv[])
     bool        testnet4      = false;
     bool        regtest       = false;
     bool        coin_p2p_discover = false;  // --coin-p2p-discover: BTC-isolated scored/diverse coin-network peer discovery (network-standalone arm; independent of external bitcoind)
+    bool        offline = false;            // --offline / --no-discovery (impl/btc/network_plan.hpp)
     std::string bitcoind_host;
     uint16_t    bitcoind_port = 0;
     std::string p2pool_host;
@@ -380,6 +388,10 @@ int main(int argc, char* argv[])
         else if (arg == "--coin-p2p-discover")
         {
             coin_p2p_discover = true;
+        }
+        else if (arg == "--offline" || arg == "--no-discovery")
+        {
+            offline = true;
         }
         else if (arg == "--import-found-blocks")
         {
@@ -657,6 +669,23 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin and NMC peer discovery, the default sharechain seeds and
+    // the seed escalation, and the sharechain listener unless its port is given.
+    const btc::NetworkPlan net_plan = btc::plan_network(btc::NetworkPlanInputs{
+        coin_p2p_discover, offline, sharechain_addnodes.size(),
+        /*sharechain_port_set=*/sharechain_port != 0});
+    if (net_plan.discover_ignored)
+        std::cerr << "c2pool-btc: --coin-p2p-discover is ignored with --offline\n";
+    coin_p2p_discover = net_plan.coin_discover;
+    if (offline)
+        LOG_INFO << "[BTC] offline: coin P2P discovery off, no coin inbound listener, no NMC peer "
+                    "discovery, no default sharechain seed or seed escalation; the sharechain dials only "
+                 << sharechain_addnodes.size() << " named peer(s)"
+                 << (net_plan.sharechain_listener ? "; sharechain listener on --sharechain-port "
+                                                  : "; no sharechain listener")
+                 << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string());
+
     // The external-bitcoind endpoint is only mandatory when NOT running the
     // network-standalone arm. --coin-p2p-discover stands up an embedded
     // BtcCoinPeerManager (DNS/fixed/HTTP-seeded coin-network peer discovery)
@@ -665,6 +694,8 @@ int main(int argc, char* argv[])
     // must still print usage and exit.
     if (!coin_p2p_discover && (bitcoind_host.empty() || bitcoind_port == 0))
     {
+        if (offline)
+            std::cerr << "c2pool-btc: --offline turns coin discovery off; name the coin node with --bitcoind HOST:PORT\n";
         print_usage();
         return 1;
     }
@@ -897,6 +928,8 @@ int main(int argc, char* argv[])
                 pm_cfg.min_peers = 4;
                 pm_cfg.valid_ports = regtest ? std::set<uint16_t>{cfg.p2p_port}
                                              : std::set<uint16_t>{8334, 18334};
+                // --offline: the named NMC daemon only, no seeds or table dials.
+                pm_cfg.disable_discovery = !net_plan.merged_discover;
                 // Validate the P2P address via PeerEndpoint. In embedded mode
                 // with a placeholder RPC host, a dead endpoint is scored out by
                 // the peer manager; DNS/fixed seeds carry discovery.
@@ -914,7 +947,7 @@ int main(int argc, char* argv[])
                 // #980: NMC DNS seeds are dead — live dialing works via
                 // nmc_fixed_seeds (handshake-verified). No HTTP seeds.
                 // Regtest dials only the configured local daemon.
-                if (!regtest) {
+                if (!regtest && net_plan.merged_discover) {
                     broadcaster->peer_manager().set_dns_seeds(
                         nmc::coin::nmc_dns_seeds(testnet));
                     broadcaster->peer_manager().set_fixed_seeds(
@@ -1806,11 +1839,14 @@ int main(int argc, char* argv[])
     // custom --network-id > public default. select_sharechain_bootstrap_mode
     // (config_pool.hpp) is the pure, unit-tested seam.
     const bool has_custom_network_id = !network_id_hex.empty();
+    // --offline: no default seed (named peers are still dialed).
     const btc::SharechainBootstrapMode bootstrap_mode =
-        btc::select_sharechain_bootstrap_mode(
-            /*has_explicit_peers=*/!sharechain_addnodes.empty(),
-            /*regtest=*/regtest,
-            /*has_custom_network_id=*/has_custom_network_id);
+        (!net_plan.sharechain_seeds && sharechain_addnodes.empty())
+            ? btc::SharechainBootstrapMode::RegtestIsolated
+            : btc::select_sharechain_bootstrap_mode(
+                  /*has_explicit_peers=*/!sharechain_addnodes.empty(),
+                  /*regtest=*/regtest,
+                  /*has_custom_network_id=*/has_custom_network_id);
 
     switch (bootstrap_mode)
     {
@@ -1838,7 +1874,8 @@ int main(int argc, char* argv[])
         // (DEFAULT_BOOTSTRAP_HOSTS). Leaving the addr store empty keeps the
         // sharechain solo/local so a won block is never relayed to real peers.
         // Supply --sharechain-addnode HOST:PORT to dial an isolated tuned peer.
-        LOG_INFO << "[BTC] Sharechain bootstrap: regtest — 0 public seeds (isolated)";
+        LOG_INFO << "[BTC] Sharechain bootstrap: " << (offline ? "offline" : "regtest")
+                 << " — 0 public seeds (isolated)";
         break;
     case btc::SharechainBootstrapMode::CustomNetSuppressed:
     {
@@ -1900,28 +1937,39 @@ int main(int argc, char* argv[])
     p2p_node->set_lifetime(p2p_node);
     assert(p2p_node->lifetime_armed() && "BTC sharechain node dial/accept lifetime failed to arm");
     p2p_node->set_target_outbound_peers(
-        sharechain_addnodes.empty()
-            ? 4
-            : std::max<size_t>(1, sharechain_addnodes.size()));
+        btc::sharechain_outbound_target(net_plan, sharechain_addnodes.size()));
+    if (net_plan.sharechain_named_only) {
+        // --offline: never an address learned from a peer or kept in addrs.json.
+        std::vector<NetService> named;
+        for (const auto& [h, p] : sharechain_addnodes)
+            named.emplace_back(h, p);
+        p2p_node->set_outbound_named_only(std::move(named));
+    }
     // Suppress the coin-seed escalation bootstrapper on federation/custom nets
     // and whenever explicit sharechain peers are pinned: its escalation tier
     // injects PUBLIC Bitcoin COIN seeds (port 8333) into the pool addr store
     // whenever the outbound deficit persists — which on a custom net is
     // permanent — so a federation would perpetually dial the open coin network.
-    if (has_custom_network_id || !sharechain_addnodes.empty())
+    if (has_custom_network_id || !sharechain_addnodes.empty() || !net_plan.sharechain_seeds)
         p2p_node->set_seed_escalation_enabled(false);
     // Default sharechain P2P port is 9333 (oracle byte-parity); --sharechain-port
     // overrides it for an isolated second instance (G3b tuned-net) without
     // touching the default or any shared-base constant.
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : btc::PoolConfig::P2P_PORT;
-    p2p_node->core::Server::listen(effective_p2p_port);
-    LOG_INFO << "[BTC] Sharechain peer listening on port "
-             << effective_p2p_port
-             << (sharechain_port ? " (--sharechain-port override; default 9333)" : "")
-             << " — proto adv=" << btc::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-             << " min=" << btc::PoolConfig::MINIMUM_PROTOCOL_VERSION
-             << " share=v35 prefix=" << btc::PoolConfig::prefix_hex();
+    // --offline without --sharechain-port: no listener (network_plan.hpp).
+    if (net_plan.sharechain_listener)
+    {
+        p2p_node->core::Server::listen(effective_p2p_port);
+        LOG_INFO << "[BTC] Sharechain peer listening on port "
+                 << effective_p2p_port
+                 << (sharechain_port ? " (--sharechain-port override; default 9333)" : "")
+                 << " — proto adv=" << btc::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                 << " min=" << btc::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                 << " share=v35 prefix=" << btc::PoolConfig::prefix_hex();
+    }
+    else
+        LOG_INFO << "[BTC] Sharechain NOT listening (--offline), outbound only";
     p2p_node->start_outbound_connections();
     LOG_INFO << "[BTC] Outbound peer dialing started ("
              << config.pool()->m_bootstrap_addrs.size() << " bootstrap addrs)";
