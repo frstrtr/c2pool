@@ -1737,6 +1737,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // copies it out before calling. Until it is bound the PPLNS view answers
     // an empty document — "no template yet", never a fabricated subsidy.
     auto dash_tmpl = std::make_shared<dash::dashboard::TemplateSource>();
+    // Local stratum worker logins for the sharechain window's `my_addresses`,
+    // bound the same way once DASHWorkSource exists. Unbound, the window lists
+    // only the node-owner address.
+    auto worker_logins = std::make_shared<dash::dashboard::WorkerLoginSource>();
     // LevelDB sharechain store under the SAME per-net subdir as the rest of
     // the node state (bucket-1 isolation), loading any persisted shares.
     p2p_node.init_storage(net_subdir);
@@ -2707,11 +2711,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 mi->set_current_payouts_fn(current_pplns);
 
                 mi->set_sharechain_window_fn(
-                    [node_ptr, view_ctx, current_pplns, mi]() -> nlohmann::json {
+                    [node_ptr, view_ctx, current_pplns, mi, worker_logins]() -> nlohmann::json {
                         auto cur = current_pplns();          // takes + releases the guard
+                        // The view context, with the worker list, is read
+                        // before the tracker guard is taken: the worker
+                        // registry takes its own lock.
+                        auto ctx = view_ctx();
+                        ctx.my_addresses = dash::dashboard::self_addresses(
+                            ctx.my_address, worker_logins->read(), ctx.testnet);
                         auto guard = node_ptr->read_tracker();
                         if (!guard) return nlohmann::json::object();
-                        auto w = dash::dashboard::build_window(*guard, view_ctx());
+                        auto w = dash::dashboard::build_window(*guard, ctx);
                         if (cur.is_object() && !cur.empty())
                             w["pplns_current"] = std::move(cur);
                         // Per-share PPLNS overlay for the sharechain-explorer
@@ -4800,6 +4810,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // non-fetching peek the block-value card already uses — it never triggers a
     // GBT fetch and never touches the coinbase the miners hash.
     dash_tmpl->bind([wsrc = work_source.get()]() { return wsrc->peek_template(); });
+    // The stratum logins (the address each worker authorized with) for the
+    // window's `my_addresses`: the same registry /local_stats reads.
+    worker_logins->bind([wsrc = work_source.get()]() {
+        std::vector<std::string> logins;
+        for (const auto& [session, worker] : wsrc->get_stratum_workers())
+            logins.push_back(worker.username);
+        return logins;
+    });
     // Reward-safety backstop: when a dashd fallback is ARMED, cross-check the
     // embedded creditPool against dashd's GBT before serving (catches any seed
     // pool bug the daemonless self-checks miss).
