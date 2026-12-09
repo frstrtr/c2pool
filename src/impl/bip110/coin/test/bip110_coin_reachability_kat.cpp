@@ -379,8 +379,46 @@ void t9_offline_sharechain_listener()
     CHECK(guard != std::string::npos);
     CHECK(bind != std::string::npos && bind > guard);              // the one bind sits under the guard
     CHECK(src.find(bind_call, bind + 1) == std::string::npos);     // and there is no other
-    CHECK(src.find("offline,\n                            plan.sharechain_listener);") != std::string::npos);
+    CHECK(src.find("offline,\n                            plan.sharechain_listener, plan.sharechain_named_only);") != std::string::npos);
     CHECK(src.find("mi->set_p2p_port(sharechain_enabled && sharechain_listener") != std::string::npos);
+#endif
+}
+
+// t10 — --offline dials only the --sharechain-addnode peers, never an address
+// learned from a peer or kept in addrs.json: the outbound target is their
+// count (0 with none) and the pool node's dial pass takes them, not the store.
+void t10_offline_named_only_dials()
+{
+    using bip110::coin::plan_network;
+    using bip110::coin::sharechain_outbound_target;
+    CHECK(plan_network({false, true, 0, 0}).sharechain_named_only);
+    CHECK(!plan_network({false, false, 0, 2}).sharechain_named_only);
+    CHECK(sharechain_outbound_target(true, 0) == 0);
+    CHECK(sharechain_outbound_target(true, 2) == 2);
+    CHECK(sharechain_outbound_target(false, 0) == 4);   // unchanged without --offline
+    CHECK(sharechain_outbound_target(false, 3) == 3);
+    const std::vector<NetService> named{NetService("127.0.0.1", 19337), NetService("127.0.0.1", 19338)};
+    const auto c = bip110::coin::named_outbound_candidates(named);
+    CHECK(c.size() == 2 && c[0].addr == named[0] && c[1].addr == named[1]);
+    CHECK(bip110::coin::named_outbound_candidates({}).empty());
+#if defined(BIP110_MAIN_SRC) && defined(BIP110_POOL_NODE_SRC_T10)
+    auto slurp = [](const char* path) {
+        std::ifstream in(path);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    const std::string src = slurp(BIP110_MAIN_SRC);
+    const auto target = src.find("bip110::coin::sharechain_outbound_target(sharechain_named_only, sharechain_addnodes.size())");
+    const auto named_set = src.find("node_raw->set_outbound_named_only(std::move(named));");
+    const auto start = src.find("node_raw->start_outbound_connections();");
+    CHECK(target != std::string::npos && named_set != std::string::npos);
+    CHECK(named_set < start);                                       // fixed before the first dial
+    const std::string node = slurp(BIP110_POOL_NODE_SRC_T10);
+    const auto pick = node.find("auto good_peers = m_outbound_named_only ? bip110::coin::named_outbound_candidates(m_outbound_named)\n"
+                                "                                                : get_good_peers(needed + 4);");
+    CHECK(pick != std::string::npos);
+    CHECK(pick < node.find("for (auto& ap : good_peers)", pick));
 #endif
 }
 
@@ -398,6 +436,7 @@ int main()
     t7_seam_wiring_compile_proof();
     t8_offline_network_plan();
     t9_offline_sharechain_listener();
+    t10_offline_named_only_dials();
 
     if (g_failures) {
         std::cerr << "\nbip110_coin_reachability_kat: " << g_failures << " CHECK(s) FAILED\n";

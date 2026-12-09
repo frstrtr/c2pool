@@ -265,7 +265,9 @@ int run_embedded(bool coin_p2p_discover,
                  const std::string& coin_externalip = std::string(),
                  bool offline = false,
                  // network_plan.hpp: false under --offline (no :9337 listener).
-                 bool sharechain_listener = true)
+                 bool sharechain_listener = true,
+                 // network_plan.hpp: true under --offline (dial only --sharechain-addnode).
+                 bool sharechain_named_only = false)
 {
     core::log::Logger::init();
     if (offline)
@@ -603,7 +605,14 @@ int run_embedded(bool coin_p2p_discover,
                "sharechain node dial/accept lifetime failed to arm");
 
         node_raw->set_target_outbound_peers(
-            sharechain_addnodes.empty() ? 4 : std::max<size_t>(1, sharechain_addnodes.size()));
+            bip110::coin::sharechain_outbound_target(sharechain_named_only, sharechain_addnodes.size()));
+        if (sharechain_named_only) {
+            // --offline: never an address learned from a peer or kept in addrs.json.
+            std::vector<NetService> named;
+            for (const auto& [h, p] : sharechain_addnodes)
+                named.emplace_back(h, p);
+            node_raw->set_outbound_named_only(std::move(named));
+        }
         node_raw->set_seed_escalation_enabled(false);                        // (4) federation/fresh — fail-safe
         // --offline: no sharechain listener (network_plan.hpp).
         if (sharechain_listener)
@@ -3342,7 +3351,7 @@ int main(int argc, char** argv)
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
         return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline,
-                            plan.sharechain_listener);
+                            plan.sharechain_listener, plan.sharechain_named_only);
     }
 
     print_banner(argv[0]);

@@ -4,6 +4,7 @@
 #include "known_txs_retention.hpp"      // F3 retain_template_txs + select_backable_shares
 #include "share_tx_refs.hpp"          // bip110::pool::new_tx_hashes -- uniform gate probe (#880)
 #include "../coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
+#include "../coin/network_plan.hpp"         // named_outbound_candidates (--offline)
 
 #include <core/common.hpp>
 #include <core/hash.hpp>
@@ -1957,7 +1958,10 @@ void NodeImpl::start_outbound_connections()
         }
 
         size_t needed = m_target_outbound_peers - outbound;
-        auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
+        // --offline: only the named peers; else the address store's best, a
+        // few extra in case some are already connected.
+        auto good_peers = m_outbound_named_only ? bip110::coin::named_outbound_candidates(m_outbound_named)
+                                                : get_good_peers(needed + 4);
 
         for (auto& ap : good_peers)
         {
