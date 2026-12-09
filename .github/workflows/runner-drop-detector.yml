@@ -36,6 +36,12 @@ permissions:
   actions: write   # write: needed for gh run rerun (auto-rerun backstop)
   issues: write
 
+# One scan at a time: two overlapping scans could each miss the other's
+# comment and report the same drop twice.
+concurrency:
+  group: runner-drop-detector
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -135,15 +141,23 @@ jobs:
             fi
           done < drops.tsv
           # -------------------------------------------------------------------
+          # Summary first, so the rerun record survives the exit-3 paths below.
+          if [ -n "$reran" ]; then
+            printf "%b\n" "### Auto-rerun backstop fired (rerun-green != first-pass green)${reran}" >> "$summary"
+          fi
 
           title="runner steps=0 drops detected"
-          existing=$(gh issue list --repo "$REPO" --state open --search "$title in:title" --json number --jq ".[0].number" 2>/dev/null || true)
+          # Exact-title match; a failed lookup is blind, not "no issue yet".
+          if ! existing=$(gh issue list --repo "$REPO" --state open --search "$title in:title" --json number,title \
+              --jq "map(select(.title == \"$title\")) | .[0].number // empty" 2> api.err); then
+            echo "::error title=detector blind::gh issue list failed: $(head -c 300 api.err | tr '\n' ' ')"; exit 3
+          fi
           # Report each job once (html_url is unique per job attempt): skip URLs
           # already in the open issue's body or comments.
           : > seen.txt
           if [ -n "$existing" ]; then
             if ! api_json "repos/$REPO/issues/$existing" 'type=="object" and has("body")' issue.json || \
-               ! api_json "repos/$REPO/issues/$existing/comments?per_page=100" 'type=="array" and all(.[]; type=="array")' comments.json --paginate --slurp; then
+               ! api_json "repos/$REPO/issues/$existing/comments?per_page=100" 'type=="array" and all(.[]; type=="array") and all(.[][]; type=="object")' comments.json --paginate --slurp; then
               echo "::error title=detector blind::${api_err}"; exit 3
             fi
             { jq -r '.body // empty' issue.json; jq -r '.[][].body // empty' comments.json; } > seen.txt
@@ -160,7 +174,12 @@ jobs:
           nn=$(wc -l < new.tsv | tr -d ' ')
           echo "steps0_failure_new=$nn"
           if [ "$nn" -eq 0 ]; then
-            echo "All ${nf} failure steps=0 drop(s) already reported on #${existing}; no new comment."
+            echo "All ${nf} failure steps=0 drop(s) already reported on #${existing}; no new drops to report."
+            if [ -n "$reran" ]; then
+              # Keep the rerun record on the issue even when every drop is old.
+              printf "%b" "Auto-rerun backstop fired for already-reported drop(s) (rerun-green != first-pass green):${reran}\n" | \
+                gh issue comment "$existing" --repo "$REPO" --body-file -
+            fi
             exit 0
           fi
 
