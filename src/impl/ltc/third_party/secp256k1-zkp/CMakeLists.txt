@@ -78,13 +78,18 @@ else()
 endif()
 
 # upstream/build-aux/m4/bitcoin_secp.m4 SECP_64BIT_ASM_CHECK, same snippet.
-check_c_source_compiles("
+# With -fsanitize in CMAKE_C_FLAGS the field asm (field_5x52_asm_impl.h) fails
+# with "impossible constraints" (too few free registers), so sanitizer builds
+# use the C field code instead; both give the same results.
+if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize=")
+    check_c_source_compiles("
 #include <stdint.h>
 int main(void) {
   uint64_t a = 11, tmp;
   __asm__ __volatile__(\"movq \$0x100000000,%1; mulq %%rsi\" : \"+a\"(a) : \"S\"(tmp) : \"cc\", \"%rdx\");
   return 0;
 }" C2POOL_ZKP_HAVE_X86_64_ASM)
+endif()
 if(C2POOL_ZKP_HAVE_X86_64_ASM)
     target_compile_definitions(ltc_secp256k1_zkp PRIVATE USE_ASM_X86_64=1)
 endif()

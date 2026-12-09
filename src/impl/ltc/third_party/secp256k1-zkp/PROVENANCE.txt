@@ -77,7 +77,8 @@ USE_FIELD_INV_BUILTIN, USE_SCALAR_INV_BUILTIN, ENABLE_MODULE_{GENERATOR,RECOVERY
 COMMITMENT,BULLETPROOF,AGGSIG,SCHNORRSIG,EXTRAKEYS}; with __int128:
 HAVE___INT128, USE_FIELD_5X52, USE_SCALAR_4X64 (else USE_FIELD_10X26,
 USE_SCALAR_8X32); USE_ASM_X86_64 when upstream's SECP_64BIT_ASM_CHECK snippet
-compiles. HAVE_CONFIG_H is not defined, so the stale upstream
+compiles and CMAKE_C_FLAGS has no -fsanitize (the field asm runs out of
+registers in sanitizer builds; the C field code gives the same results). HAVE_CONFIG_H is not defined, so the stale upstream
 libsecp256k1-config.h files are never read. Not set: USE_ENDOMORPHISM
 (litecoind default off), USE_ECMULT_STATIC_PRECOMPUTATION (the ecmult_gen table
 is computed at context creation by the same code instead of by gen_context at
