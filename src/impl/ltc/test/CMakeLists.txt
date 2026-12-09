@@ -529,8 +529,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # best_share_refresh_test.cpp: c2pool-ltc's best-share fan-out
     # (impl/ltc/best_share_refresh.hpp) runs the miners' work in the call and
     # the tip-driven dashboard feeds, then a window drop, as their own handler
-    # on the main loop. REAL io_context, recording web server. Same folding
-    # rule.
+    # on the main loop: one pass for the latest change, none on a busy
+    # sharechain (it runs again). REAL io_context + core::LatestEventPass,
+    # recording web server. Same folding rule.
     #
     # local_share_block_hook_test.cpp: a locally minted share that solves a
     # block reaches the found-block and merged-block hooks with the share

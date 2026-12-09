@@ -5790,11 +5790,13 @@ int main(int argc, char* argv[]) {
                 // Also refresh tip-driven HTTP caches (sharechain_stats, …) so
                 // dashboard consumers see fresh data without forcing a 1 Hz
                 // background clone of the whole stats tree. The work in the
-                // call, the feeds as the next handler on the main loop
-                // (impl/ltc/best_share_refresh.hpp).
-                p2p_node->set_on_best_share_changed([&web_server, &ioc]() {
-                    ltc::best_share_refresh(web_server, ioc);
-                });
+                // call, the feeds as their own handler on the main loop, for
+                // the latest change only (impl/ltc/best_share_refresh.hpp).
+                p2p_node->set_on_best_share_changed(
+                    [&web_server,
+                     feeds_pass = std::make_shared<core::LatestEventPass>(ioc)]() {
+                        ltc::best_share_refresh(web_server, *feeds_pass);
+                    });
 
                 // Wire local hashrate callback (from stratum server)
                 p2p_node->set_local_hashrate_fn([&web_server]() -> double {
