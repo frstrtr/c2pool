@@ -278,6 +278,87 @@
         });
     }
 
+    // ── Sibling coin nodes (optional nodes.json) ─────────────────────────
+    // A nodes.json beside the page (the node's --dashboard-dir) lists the
+    // operator's coin nodes, the same file on every node:
+    //   [{"coin": "LTC", "url": "https://ltc.example.org"},
+    //    {"coin": "DASH", "url": "https://dash.example.org"}]
+    // On a page that reads its own node (direct mode, no ?api= pin) each
+    // listed coin is a tab in list order: this node's coin is the active tab
+    // rendered above, every other coin a plain link to its url. An entry whose
+    // coin or url breaks the rules below is skipped. A missing, unreadable or
+    // malformed file, or one with no other valid coin, leaves the tabs as
+    // renderTabs() drew them.
+    var NODE_COIN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
+    // http(s)://host[:port][/path|?query|#frag] (no user part), or a path on
+    // this origin (/..., not //...).
+    var NODE_URL_RE = /^(https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?([\/?#][^\s\x00-\x1f\x7f"'<>`\\]*)?|\/(?![\/\\])[^\s\x00-\x1f\x7f"'<>`\\]*)$/i;
+    var NODE_URL_MAX = 2048;
+    var NODE_ENTRIES_MAX = 16;
+
+    // nodeTabs(list, own) -> [{symbol, url, active}] or null. One tab per coin:
+    // coins compare case-insensitively and the first entry of a coin wins. The
+    // entry of `own` (this node's coin) is the active tab; without one an
+    // active `own` tab comes first. Only the first NODE_ENTRIES_MAX entries are
+    // read. Fewer than two tabs -> null.
+    function nodeTabs(list, own) {
+        if (!Array.isArray(list) || typeof own !== 'string' || !NODE_COIN_RE.test(own)) return null;
+        var tabs = [], seen = Object.create(null), ownKey = own.toUpperCase(), hasOwn = false;
+        for (var i = 0; i < list.length && i < NODE_ENTRIES_MAX; i++) {
+            var e = list[i];
+            if (!e || typeof e !== 'object') continue;
+            var coin = e.coin, url = e.url;
+            if (typeof coin !== 'string' || !NODE_COIN_RE.test(coin)) continue;
+            if (typeof url !== 'string' || url.length > NODE_URL_MAX || !NODE_URL_RE.test(url)) continue;
+            var key = coin.toUpperCase();
+            if (seen[key]) continue;
+            seen[key] = true;
+            var active = key === ownKey;
+            if (active) hasOwn = true;
+            tabs.push({ symbol: active ? own : coin, url: url, active: active });
+        }
+        if (!hasOwn) tabs.unshift({ symbol: own, url: '', active: true });
+        return tabs.length >= 2 ? tabs : null;
+    }
+
+    // Lays the tabs out in nodeTabs() order: the active tab is the element
+    // renderTabs() made for this node, the others are links (text and href
+    // set as text and attribute, never as HTML).
+    function renderNodeTabs(tabs) {
+        var container = document.getElementById('pool-tabs');
+        var own = container && container.querySelector('.pool-tab.active');
+        if (!own) return;
+        var els = tabs.map(function(t) {
+            if (t.active) return own;
+            var a = document.createElement('a');
+            a.className = 'pool-tab';
+            a.setAttribute('href', t.url);
+            a.title = t.symbol + ' — ' + t.url;
+            a.style.textDecoration = 'none';
+            a.textContent = t.symbol;
+            return a;
+        });
+        container.textContent = '';
+        els.forEach(function(el) { container.appendChild(el); });
+    }
+
+    function loadNodeTabs(own) {
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', 'nodes.json', true);
+            xhr.setRequestHeader('Cache-Control', 'no-cache');
+            xhr.timeout = 3000;
+            xhr.onload = function() {
+                if (xhr.status !== 200) return;
+                try {
+                    var tabs = nodeTabs(JSON.parse(xhr.responseText), own);
+                    if (tabs) renderNodeTabs(tabs);
+                } catch (e) { /* malformed file: keep the tabs */ }
+            };
+            xhr.send();
+        } catch (e) { /* no XHR: keep the tabs */ }
+    }
+
     // ── Proxy mode flag ──────────────────────────────────────────────────
     window._multipoolProxyMode = false;
 
@@ -380,6 +461,7 @@
             }
 
             renderTabs();
+            if (config.activePool === poolId) loadNodeTabs(info.symbol);
         });
     }
 
@@ -397,7 +479,8 @@
         addPool: addPool,
         switchToPool: switchToPool,
         renderTabs: renderTabs,
-        getChainColor: getChainColor
+        getChainColor: getChainColor,
+        nodeTabs: nodeTabs
     };
 
 })();
