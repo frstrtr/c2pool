@@ -2,10 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [master, btc-embedded, dash-spv-embedded, dgb/**, windows-build, service-update]
+    branches: [master, btc-embedded, dash-spv-embedded, windows-build, service-update]
     tags: ['v*']
   pull_request:
     branches: [master, btc-embedded, dash-spv-embedded, dgb/**]
+  # Merge queue: GitHub builds master + the queued PRs on a temporary
+  # gh-readonly-queue/master/* ref before it merges them. Only the Linux x86_64
+  # leg and the cheap required checks run there; every other job is skipped on
+  # merge_group (a skipped job reports success, so a required context that is
+  # skipped there never blocks the queue). The pull_request run is unchanged.
+  merge_group:
+    types: [checks_requested]
 
 # Concurrency: a newer run on the same ref cancels the stale in-progress
 # one, cutting concurrent load on the shared self-hosted pool (the OOM/
@@ -13,11 +20,12 @@ on:
 # distinct PRs/branches never cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Only cancel superseded PR runs; NEVER cancel a push (master/release/tag)
-  # run - back-to-back merges to master share this ref-group, so cancel-on-push
-  # would kill a merged SHA in-flight rollup before it verifies green (#626
-  # bit the #617 web-static lane exactly this way). PR churn still de-dupes.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # Cancel superseded PR runs and superseded pushes to non-master branches
+  # (a newer run on the same ref replaces the older one).
+  # NEVER cancel a master or tag push run - back-to-back merges to master share
+  # this ref-group, so cancel-on-push would kill a merged SHA in-flight rollup
+  # before it verifies green (#626 bit the #617 web-static lane exactly this way).
+  cancel-in-progress: ${{ github.event_name != 'push' || (github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/')) }}
 
 
 env:
@@ -42,6 +50,7 @@ jobs:
   # ------------------------------------------------------------------------
   changes:
     name: PR path filter
+    if: github.event_name != 'merge_group'
     # GitHub-hosted for every event: a source scan with no build, no LAN data
     # and no self-hosted tool. It is a required context and the needs: of
     # linux-asan, web-static and qt-webengine, so it must not queue behind
@@ -52,6 +61,7 @@ jobs:
       qt: ${{ steps.filter.outputs.qt }}
       v37: ${{ steps.filter.outputs.v37 }}
       wincore: ${{ steps.filter.outputs.wincore }}
+      bch: ${{ steps.bchscope.outputs.bch }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
@@ -81,6 +91,49 @@ jobs:
               - 'cmake/**'
               - 'conanfile*'
               - '.github/workflows/build.yml'
+      # COIN_BCH legs run when a pull request changes any path outside the set
+      # below (other coins' sources and entrypoints, docs, UI). 'every': a file
+      # counts only if it matches '**' and none of the exclusions.
+      - uses: dorny/paths-filter@v3
+        id: bchscope
+        with:
+          predicate-quantifier: 'every'
+          filters: |
+            bch:
+              - '**'
+              - '!src/impl/ltc/**'
+              - '!src/impl/doge/**'
+              - '!src/impl/dash/**'
+              - '!src/impl/dgb/**'
+              - '!src/impl/nmc/**'
+              - '!src/impl/xmr/**'
+              - '!src/impl/bip110/**'
+              - '!src/c2pool/main_ltc*'
+              - '!src/c2pool/main_dash*'
+              - '!src/c2pool/main_dgb*'
+              - '!src/c2pool/main_bip110*'
+              - '!src/c2pool/main_xmr*'
+              - '!src/c2pool/main_nmc*'
+              - '!src/c2pool/main_btc*'
+              - '!src/c2pool/ltc_*'
+              - '!src/c2pool/doge_*'
+              - '!src/c2pool/dash_*'
+              - '!src/c2pool/dgb_*'
+              - '!src/c2pool/nmc_*'
+              - '!src/c2pool/xmr_*'
+              - '!src/c2pool/bip110_*'
+              - '!src/c2pool/btc_*'
+              - '!tests/gates/dash*'
+              - '!tests/gates/dgb*'
+              - '!tests/gates/ltc*'
+              - '!tests/gates/doge*'
+              - '!tests/gates/btc*'
+              - '!tests/gates/bip110*'
+              - '!tests/gates/xmr*'
+              - '!docs/**'
+              - '!web-static/**'
+              - '!ui/**'
+              - '!**/*.md'
   # ════════════════════════════════════════════════════════════════════════════
   # Test-allowlist drift-guard (fast, no build): every per-coin test executable
   # declared in src/impl/<coin>/test/CMakeLists.txt must appear in a build.yml
@@ -218,7 +271,10 @@ jobs:
         # KATs (xmr_template_primitives_kat, xmr_block_assembly_kat) so they get
         # RUN coverage on this non-sanitizer leg. They are logic/byte-identity
         # KATs (no RandomX JIT); the ASan leg leaves the option OFF. #1543.
-        run: cmake -S . -B build_ci -DCMAKE_TOOLCHAIN_FILE=build_ci/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON -DCOIN_DGB=ON -DXMR_BUILD_RANDOMX=ON -DXMR_BUILD_OPTION_B_KATS=ON -DC2POOL_STRATUM_TLS=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_ci "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_ci/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON -DCOIN_DGB=ON -DXMR_BUILD_RANDOMX=ON -DXMR_BUILD_OPTION_B_KATS=ON -DC2POOL_STRATUM_TLS=ON
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or apt-Boost
       # fallback fails HERE (fast, one TU), not deep in the coin build.
@@ -424,6 +480,7 @@ jobs:
               test_dash_dashd_cut_arm \
               test_dash_difficulty_parity \
               test_dash_donation_combined \
+              test_dash_drain_controller \
               test_dash_dstx \
               test_dash_embedded_gbt \
               test_dash_embedded_relay_e2e \
@@ -828,7 +885,9 @@ jobs:
     name: Linux x86_64 (AsAN+UBSan)
     needs: changes   # v37 path filter for the #1905 safety pin, see "Run tests under sanitizers"
     # dash bring-up slices may opt out of sanitizers via dash-skip-sanitizers; KEEP for consensus/payout slices (default = on)
-    if: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers')) }}
+    # Pull requests: only once the PR carries the serial-queue label. Pushes:
+    # only master and tags.
+    if: ${{ github.event_name != 'merge_group' && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-skip-sanitizers'))) && ((github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'serial-queue')) || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))) }}
     # RUNS ON c2pool-heavy — and CodeQL analyze deliberately does NOT.
     # This job and CodeQL analyze are the ONLY two holders of the per-host
     # reap-guard flock (#1105), so they must sit on DIFFERENT hosts or they
@@ -1115,7 +1174,11 @@ jobs:
         # to typeinfo for leveldb::DB" link errors. All other UBSan checks
         # remain on.
         run: |
-          cmake -S . -B build_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1183,7 +1246,7 @@ jobs:
                     test_threading test_weights \
                     test_header_chain test_mempool test_template_builder \
                     test_doge_chain test_compact_blocks test_dash_x11_kat \
-                    test_dash_header_chain test_dash_block_replay test_dash_conformance test_dash_network_id_override test_dash_subsidy test_dash_mempool test_dash_simplifiedmns test_dash_quorum test_dash_quorum_root test_dash_mn_state test_dash_embedded_gbt test_dash_underfill_guard test_dash_smldiff test_dash_p2p_messages test_dash_p2p_connection test_dash_p2p_node test_dash_node_interface test_dash_config test_dash_broadcaster test_dash_broadcaster_full test_dash_share_hash_link test_dash_block_relay test_dash_rpc_request test_dash_rpc_conf test_dash_block_producer test_dash_embedded_relay_e2e test_dash_block_relay_plan test_dash_version_activation_latch test_dash_embedded_startup_invariant test_dash_block_relay_binding test_dash_block_relay_dual_arm test_dash_coinbase_parity test_dash_coinbase_muldiv test_dash_donation_combined test_dash_g3_assembled test_dash_work_target test_dash_work_job_targets test_dash_stratum_binding test_dash_job_notify_roundtrip test_dash_cb_payee test_dash_stratum_notify_roundtrip test_dash_poolnode_messages test_dash_peer test_dash_share_tracker test_dash_node test_dash_share_messages test_dash_stratum_extranonce_split test_dash_stratum_submit_reassembly test_dash_difficulty_parity test_dash_auto_ratchet test_dash_min_protocol_gate test_dash_serve_gate_journal test_dash_work_source test_dash_node_coin_state test_dash_bestcl_gate test_dash_coin_state_maintainer test_dash_node_embedded_wire test_dash_node_reception_wire test_dash_get_work test_dash_stratum_work_source test_dash_superblock test_dash_oracle_byte_parity test_dash_chainlock_verify test_dash_isdlock test_dash_dashd_cut_arm test_dash_dstx test_dash_featured_node test_dash_alert_relay test_dash_sml_simd_sha256 dash_hdr_backfill_window_kat dial_lifetime_guard_kat test_reward_safe_file test_settings_cli_scan test_config_endpoint bip110_blake2b_kat bip110_m2_workshape_kat bip110_m3_serving_kat bip110_broadcaster_kat bip110_peer_info_snapshot_kat bip110_peer_discovery_kat bip110_dial_lifetime_realnode_kat bip110_broadcaster_slot_lifetime_kat bip110_coin_subver_brand_kat bip110_inbound_listener_kat bip110_coin_reachability_kat bip110_pool_identity_kat bip110_download_retry_kat bip110_pool_sharechain_compile bip110_pool_node_compile bip110_pool_mint_kat bip110_extend_mint_kat bip110_pool_hashrate_kat bip110_multiminer_pplns_kat bip110_current_payouts_kat bip110_sharechain_window_kat bip110_serve_xcheck_kat bip110_local_mint_verify_kat bip110_merged_payout_hash_memo_kat bip110_persistence_roundtrip_kat bip110_dial_lifetime_guard_kat bip110_explorer_getblock_kat bip110_explorer_retention_kat bip110_share_detail_kat \
+                    test_dash_header_chain test_dash_block_replay test_dash_conformance test_dash_network_id_override test_dash_subsidy test_dash_mempool test_dash_simplifiedmns test_dash_quorum test_dash_quorum_root test_dash_mn_state test_dash_embedded_gbt test_dash_underfill_guard test_dash_smldiff test_dash_p2p_messages test_dash_p2p_connection test_dash_p2p_node test_dash_node_interface test_dash_config test_dash_broadcaster test_dash_broadcaster_full test_dash_share_hash_link test_dash_block_relay test_dash_rpc_request test_dash_rpc_conf test_dash_block_producer test_dash_embedded_relay_e2e test_dash_block_relay_plan test_dash_version_activation_latch test_dash_embedded_startup_invariant test_dash_block_relay_binding test_dash_block_relay_dual_arm test_dash_coinbase_parity test_dash_coinbase_muldiv test_dash_donation_combined test_dash_g3_assembled test_dash_work_target test_dash_work_job_targets test_dash_stratum_binding test_dash_job_notify_roundtrip test_dash_cb_payee test_dash_stratum_notify_roundtrip test_dash_poolnode_messages test_dash_peer test_dash_share_tracker test_dash_node test_dash_share_messages test_dash_stratum_extranonce_split test_dash_stratum_submit_reassembly test_dash_difficulty_parity test_dash_auto_ratchet test_dash_min_protocol_gate test_dash_serve_gate_journal test_dash_work_source test_dash_node_coin_state test_dash_bestcl_gate test_dash_coin_state_maintainer test_dash_node_embedded_wire test_dash_node_reception_wire test_dash_get_work test_dash_stratum_work_source test_dash_superblock test_dash_oracle_byte_parity test_dash_chainlock_verify test_dash_isdlock test_dash_dashd_cut_arm test_dash_dstx test_dash_featured_node test_dash_alert_relay test_dash_sml_simd_sha256 dash_hdr_backfill_window_kat dial_lifetime_guard_kat test_reward_safe_file test_settings_cli_scan test_config_endpoint bip110_blake2b_kat bip110_m2_workshape_kat bip110_m3_serving_kat bip110_broadcaster_kat bip110_peer_info_snapshot_kat bip110_peer_discovery_kat bip110_dial_lifetime_realnode_kat bip110_broadcaster_slot_lifetime_kat bip110_coin_subver_brand_kat bip110_inbound_listener_kat bip110_coin_reachability_kat bip110_pool_identity_kat bip110_download_retry_kat bip110_pool_sharechain_compile bip110_pool_node_compile bip110_pool_mint_kat bip110_extend_mint_kat bip110_pool_hashrate_kat bip110_multiminer_pplns_kat bip110_current_payouts_kat bip110_sharechain_window_kat bip110_serve_xcheck_kat bip110_local_mint_verify_kat bip110_merged_payout_hash_memo_kat bip110_persistence_roundtrip_kat bip110_dial_lifetime_guard_kat bip110_explorer_getblock_kat bip110_explorer_retention_kat bip110_share_detail_kat test_dash_drain_controller \
                     test_hash_link test_decay_pplns \
                     test_pplns_consensus \
                     test_v36_script_sorting test_v36_cross_impl_refhash \
@@ -1264,7 +1327,7 @@ jobs:
                     v37_xmr_follow_only_kat v37_xmr_mainnet_refusal_kat \
                     xmr_native_anchor_gate4_kat \
                     xmr_native_snapshot_resume_kat \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
                  # xmr_provenance_gate: previously omitted here because
                  # -fsanitize=undefined rejected its constexpr pointer comparison
                  # (kManifest[i].upstream == &kP2pool). Fixed by replacing the
@@ -1291,7 +1354,7 @@ jobs:
             EXCL="${EXCL}|^v37_convergence_soak\$"
             echo "::notice::v37_convergence_soak (#1905 safety pin) skipped under ASan: this PR does not touch v37 code"
           fi
-          ctest --output-on-failure --no-tests=error -j8 --exclude-regex "${EXCL}"
+          ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" --exclude-regex "${EXCL}"
 
       # cmake/RetryTest.cmake writes its attempt / RETRY lines only into the
       # CTest log of a passing test: report them and keep the log on every run.
@@ -1346,6 +1409,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-bch:
     name: COIN_BCH Linux x86_64
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -1440,7 +1504,10 @@ jobs:
         run: conan install . --build=missing --output-folder=build_bch --settings=build_type=Release -nr
 
       - name: Configure (-DCOIN_BCH=ON)
-        run: cmake -S . -B build_bch -DCMAKE_TOOLCHAIN_FILE=build_bch/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_BCH=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_bch/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_BCH=ON
 
       - name: Build c2pool-bch binary
         run: cmake --build build_bch --target c2pool-bch -j"${BUILD_J:-8}"
@@ -1506,6 +1573,10 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-bch-asan:
     name: COIN_BCH Linux x86_64 (AsAN+UBSan)
+    needs: changes
+    # Pull requests: only when a BCH-affecting path changed (needs.changes.outputs.bch)
+    # and the PR carries the serial-queue label. Pushes: only master and tags.
+    if: ${{ github.event_name != 'merge_group' && ((github.event_name == 'pull_request' && needs.changes.outputs.bch == 'true' && contains(github.event.pull_request.labels.*.name, 'serial-queue')) || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
     continue-on-error: true
     steps:
@@ -1596,7 +1667,11 @@ jobs:
 
       - name: Configure (Release + AsAN + UBSan, -DCOIN_BCH=ON)
         run: |
-          cmake -S . -B build_bch_asan \
+          # Ninja builds every listed target in one parallel graph; the Makefile
+          # generator's top-level Makefile builds listed targets one at a time.
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_bch_asan "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_bch_asan/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1685,7 +1760,7 @@ jobs:
                     bch_g2_block_assembly_roundtrip_test \
                     bch_dashboard_pplns_current_test \
                     bch_coin_peer_manager_kat_test \
-            -j4  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G.
+            -j"${HEAVY_BUILD_J:-4}"  # ASan+UBSan: cc1plus RSS ~2-3GB each; -j8 wedged runner cgroup memory.high (throttle-hang). -j4 caps peak <12G. A runner host with room sets HEAVY_BUILD_J itself.
 
       - name: Run BCH tests under sanitizers
         working-directory: build_bch_asan
@@ -1695,7 +1770,7 @@ jobs:
         # --no-tests=error: per-binary zero-test floor. A `-R "^bch_"` that
         # selects nothing (targets renamed / failed to register) must RED,
         # not green over an empty selection.
-        run: ctest --output-on-failure --no-tests=error -j8 -R "^bch_"
+        run: ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" -R "^bch_"
 
       - name: Upload sanitizer test results on failure
         if: failure()
@@ -1717,7 +1792,7 @@ jobs:
   web-static:
     name: Web-static verify
     needs: changes
-    if: ${{ needs.changes.outputs.web == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'merge_group' && (needs.changes.outputs.web == 'true' || github.event_name != 'pull_request') }}
     # GitHub-hosted for every event: Node typecheck/build/unit tests and the
     # headless-Chrome pixel diff of two render paths against a local mock
     # server. No C++ build, no Conan, no LAN data. The github-hosted branches
@@ -1984,7 +2059,7 @@ jobs:
   qt-webengine:
     name: Qt WebEngine leak gate
     needs: changes
-    if: ${{ needs.changes.outputs.qt == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'merge_group' && (needs.changes.outputs.qt == 'true' || github.event_name != 'pull_request') }}
     # Pinned to draft-release (persistent 145/198/905 pool: NOPASSWD sudo +
     # Qt6/xvfb). Excludes transient c2pool-heavy hosts (oplex7020) that lack
     # Qt6 and NOPASSWD sudo. #1122 routing fix.
@@ -2093,7 +2168,7 @@ jobs:
     # needs: changes only to report the wincore decision; !cancelled() keeps
     # this job running even if the path filter itself fails.
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' }}
     steps:
       - name: Report platform coverage
         run: |
@@ -2128,7 +2203,7 @@ jobs:
     # architecture sweep — macOS arm64 + x86_64 + universal, and Windows — still
     # runs in release.yml at tag time, so this DEFERS detection rather than
     # losing it. See the ci-platform-coverage job for the visible statement.
-    if: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && !(github.event_name == 'pull_request' && vars.PR_LINUX_ONLY == 'true') }}
+    if: ${{ github.event_name != 'merge_group' && (!(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && !(github.event_name == 'pull_request' && vars.PR_LINUX_ONLY == 'true')) }}
     # Both legs on the Apple Silicon build host. The Intel build runner
     # (c2pool-mac-intel) is retired; nothing targets its labels any more, and
     # the old MAC_INTEL_OFFLINE / MAC_INTEL_PAUSED repo variables are no longer
@@ -2251,7 +2326,7 @@ jobs:
     # building Windows even if the path-filter job fails; on a PR a failed
     # filter leaves wincore empty, which falls back to the old skip.
     needs: changes
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true') }}
+    if: ${{ github.event_name != 'merge_group' && (!cancelled() && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'dash-linux-only')) && (github.event_name != 'pull_request' || vars.PR_LINUX_ONLY != 'true' || needs.changes.outputs.wincore == 'true') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'serial-queue'))) }}
     # Internal PRs / pushes -> self-hosted c2pool-windows-217 (VM217): toolchain
     # probe run 28679257030 green (Python 3.12, Conan 2, CMake, Git, MSVC/VS 2022
     # C++ build tools all provisioned). Fork PRs fall back to GitHub-hosted
@@ -2445,6 +2520,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   coin-dgb-auxdoge:
     name: COIN_DGB +AUX_DOGE Linux x86_64
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -2523,7 +2599,10 @@ jobs:
         run: conan install . --build=missing --output-folder=build_dgb_auxdoge --settings=build_type=Release -nr
 
       - name: Configure (-DCOIN_DGB=ON -DAUX_DOGE=ON)
-        run: cmake -S . -B build_dgb_auxdoge -DCMAKE_TOOLCHAIN_FILE=build_dgb_auxdoge/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_DGB=ON -DAUX_DOGE=ON
+        run: |
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_dgb_auxdoge "${GEN[@]}" -DCMAKE_TOOLCHAIN_FILE=build_dgb_auxdoge/conan_toolchain.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCOIN_DGB=ON -DAUX_DOGE=ON
 
       - name: Build c2pool-dgb binary (AUX_DOGE seam ON)
         run: cmake --build build_dgb_auxdoge --target c2pool-dgb -j"${BUILD_J:-8}"
@@ -2583,6 +2662,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   linux-dash-bls:
     name: DASH + real BLS (Linux x86_64)
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -2657,7 +2737,9 @@ jobs:
       # LEG 1: a missing dashbls is a configure-time FATAL_ERROR, not a warning.
       - name: Configure (C2POOL_DASH_BLS=ON)
         run: |
-          cmake -S . -B build_dash_bls \
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -S . -B build_dash_bls "${GEN[@]}" \
             -DCMAKE_TOOLCHAIN_FILE=build_dash_bls/conan_toolchain.cmake \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \

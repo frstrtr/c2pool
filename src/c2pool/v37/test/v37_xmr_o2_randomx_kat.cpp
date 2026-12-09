@@ -24,17 +24,25 @@
 //       prefetch -> login -> winning submit -> submit_network_block -> exact
 //       gate Accept, 1 hash total), a wrong nonce = lane share only, and the
 //       disabled verifier never reaching the sink.
+// Suite C: NodeRxVerifier; suite D (seedstarve, alone: the argument
+// `seedstarve`): its turns (the keying install, a residency read, a pin
+// update) against back-to-back hashes.
 // HEAVY: 2 x 256 MiB light caches per verifier instance (light mode only,
 // never the 2 GiB dataset). Built only under XMR_BUILD_RANDOMX (the
 // non-sanitizer CI leg). Nonzero exit on any failure.
 // ===========================================================================
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "c2pool/v37/xmr/xmr_o2_randomx_verify.hpp"
+#include "c2pool/v37/xmr/xmr_node_rx_verify.hpp"
 
 using namespace c2pool::v37n::xmr::o2;
 
@@ -299,9 +307,340 @@ void suite_b(const Vector& kat) {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Suite C — NodeRxVerifier (the Path B node's verifier) under node_rx_policy:
+//   a hash never builds a cache: a seed not keyed answers NotKeyed, prefetches stay 0, while a resident seed hashes
+//   (the KAT PoW); key() builds and installs: two pinned seeds and one other resident at once; a new other seed
+//   replaces the other one, never a pin; set_pins: a pinned seed in the third slot is promoted in place, the departed
+//   pin keeps its seed; a pin whose seed height names another id is released; a new pin takes the released slot.
+// ---------------------------------------------------------------------------
+struct NodeRxCfg {
+    bool randomx_enabled = true;
+    bool randomx_large_pages = false;
+};
+
+void suite_c(const Vector& kat) {
+    std::printf("== (C) NodeRxVerifier ==\n");
+    const std::vector<uint8_t>& blob = kat.blob;
+    {
+        NodeRxVerifier v;
+        RandomXPolicy p;
+        p.enabled = false;
+        check(!v.init(p) && !v.ready(), "node: disabled -> not ready");
+        Hash32 h{};
+        check(v.hash(blob, kat.seed, h) == NodeRxVerifier::Hashed::NotReady, "node: disabled -> NotReady");
+    }
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+    NodeRxVerifier v;
+    check(v.init(node_rx_policy(NodeRxCfg{})) && v.ready() && !v.policy().lazy_prefetch_on_miss,
+          "node: init under node_rx_policy (lazy 0)");
+    Seed32 other = kat.seed;
+    other[0] ^= 0x5a;
+    Hash32 h{};
+    // a frame on a resident seed while another frame's seed waits for its keying: no build inside a hash
+    check(v.key(kat.seed), "node: key(KAT seed)");
+    check(v.hash(blob, other, h) == NodeRxVerifier::Hashed::NotKeyed && v.stats().prefetches == 0,
+          "node: a seed not keyed -> NotKeyed, prefetches 0");
+    check(v.hash(blob, kat.seed, h) == NodeRxVerifier::Hashed::Ok && h == kat.want, "node: the resident seed -> the KAT PoW");
+    check(v.key(other) && v.hash(blob, other, h) == NodeRxVerifier::Hashed::Ok && v.stats().prefetches == 0
+                  && v.stats().adopted == 2,
+          "node: keyed off the hash -> hashes; prefetches 0, adopted 2");
+    std::printf("  %s\n", v.describe().c_str());
+
+    // three slots: two pins and one other
+    const auto seed_of = [&](uint8_t k) {
+        Seed32 s = kat.seed;
+        s[1] ^= k;
+        return s;
+    };
+    const Seed32 A = seed_of(1), B = seed_of(2), C = seed_of(3), D = seed_of(4), E = seed_of(5);
+    // the reference hash of each seed: an instance keyed with that seed alone
+    NodeRxVerifier ref;
+    check(ref.init(node_rx_policy(NodeRxCfg{})), "node: reference instance init");
+    const auto ref_hash = [&](const Seed32& s) {
+        Hash32 o{};
+        return ref.key(s) && ref.hash(blob, s, o) == NodeRxVerifier::Hashed::Ok ? o : Hash32{};
+    };
+    const Hash32 hA = ref_hash(A), hB = ref_hash(B), hC = ref_hash(C), hD = ref_hash(D), hE = ref_hash(E);
+    check(hA != Hash32{} && hA != hB && hB != hC && hC != hD && hD != hE && hA != hE, "node: five reference hashes, distinct");
+    NodeRxVerifier w;
+    check(w.init(node_rx_policy(NodeRxCfg{})), "node: second instance init");
+    const auto same = [&](std::initializer_list<std::pair<Seed32, Hash32>> ps) {
+        for (int round = 0; round < 2; ++round)
+            for (const auto& [s, want] : ps) {
+                Hash32 o{};
+                if (w.hash(blob, s, o) != NodeRxVerifier::Hashed::Ok || o != want) return false;
+            }
+        return true;
+    };
+    w.set_pins({{2048, A}, {4096, B}});
+    const bool keyed = w.key(A) && w.key(B) && w.key(C);
+    const auto all = [&](std::initializer_list<Seed32> ss) {
+        for (const Seed32& s : ss)
+            if (!w.resident(s)) return false;
+        return true;
+    };
+    check(keyed && all({A, B, C}) && same({{A, hA}, {B, hB}, {C, hC}}) && w.stats().prefetches == 0,
+          "node: pins A, B and C resident; each hash its reference, no build");
+    check(w.key(D) && all({A, B, D}) && !w.resident(C) && same({{D, hD}, {A, hA}, {B, hB}}),
+          "node: D replaces C in the third slot; the pins stay; each hash its reference");
+    // D pinned (the set moved to {B, D}): promoted in place; A keeps its slot (the third now)
+    const std::uint64_t adopted = w.stats().adopted;
+    w.set_pins({{4096, B}, {6144, D}});
+    check(all({A, B, D}) && w.stats().promoted == 1 && w.stats().adopted == adopted && same({{B, hB}, {D, hD}, {A, hA}}),
+          "node: D promoted in place, A kept; each hash its reference");
+    // the id at 6144 changed (E): D released; E keyed into its slot; A and B stay
+    w.set_pins({{4096, B}, {6144, E}});
+    check(!w.resident(D) && w.stats().released == 1 && all({A, B}), "node: the id at 6144 changed -> D released");
+    check(w.key(E) && all({A, B, E}) && same({{E, hE}, {A, hA}, {B, hB}}),
+          "node: E keyed into the released slot; A, B stay; each hash its reference");
+    int pins = 0;
+    for (const auto& [pin, s] : w.slots()) pins += pin ? 1 : 0;
+    check(w.slots().size() == 3 && pins == 2, "node: three slots, two pins");
+    std::printf("  %s\n", w.describe().c_str());
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Suite D (seedstarve) — the verifier's turns against back-to-back hashes:
+//   three threads hash the pinned KAT seed back to back (no gap) on one NodeRxVerifier while another thread takes
+//   the verifier by a turn, three tries each:
+//   (1) key() of a new seed into the third slot (two holds of the verifier: the check and the install) returns
+//       within 1.5 R + 2 H, a policy KAT bound from R and H measured in this run; R = a bare build of another seed
+//       (alloc, Argon2d, free) on the keying thread just before, under the same hashing;
+//   (2) resident(A) (the hold's residency read) and
+//   (3) set_pins({A}) (the main loop's re-pin, the pins unchanged; no build): at most one verifier hash
+//       (stats().hashes) completes during the call, and the call returns before the 30 s liveness cap; the wall time
+//       is printed beside 2 H / S + 2 H (S = the same set_pins call alone), underived lines, no pass test.
+//   H = the longest of 8 hashes alone. The count rule relies on NodeRxVerifier::hash() counting a hash under m_mu
+//   and on stats() taking no lock (xmr_node_rx_verify.hpp).
+// The hashers stop at a key try's bound, and in (2) / (3) at two hashes counted while the call runs or at the 30 s cap;
+// a call the hashers held then gets the verifier and the try ends (a call that never returns still waits at the join).
+// A key call not returned at its bound FAILS.
+// In (2) / (3) a stop is a signal only: the verdict is the calling thread's own count and the cap (a try that
+// reaches the cap FAILS), and a try that passed after a stop restarts the hashers. Every hash stays the KAT PoW.
+// ---------------------------------------------------------------------------
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+using KatClock = std::chrono::steady_clock;
+constexpr double kCapMs = 30000.0;  // the liveness cap (policy)
+double ms_since(KatClock::time_point t) {
+    return std::chrono::duration<double, std::milli>(KatClock::now() - t).count();
+}
+void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+std::string ms_str(double ms) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f", ms);
+    return b;
+}
+#endif
+
+void suite_d(const Vector& kat) {
+    std::printf("== (D) seedstarve: the verifier's turns against back-to-back hashes ==\n");
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+    constexpr int kHashers = 3, kTries = 3;
+    const RandomXPolicy pol = node_rx_policy(NodeRxCfg{});
+    NodeRxVerifier v;
+    const Seed32 A = kat.seed;
+    const std::vector<NodeRxVerifier::Pin> pinsA{{2998272, A}};
+    const bool up = v.init(pol);
+    if (up) v.set_pins(pinsA);
+    if (!up || !v.key(A)) {
+        check(false, "starve: init, A pinned and keyed");
+        return;
+    }
+    double H = 0, S = 0;
+    bool alone_ok = true;
+    for (int i = 0; i < 8; ++i) {
+        Hash32 h{};
+        auto t = KatClock::now();
+        alone_ok = alone_ok && v.hash(kat.blob, A, h) == NodeRxVerifier::Hashed::Ok && h == kat.want;
+        H = std::max(H, ms_since(t));
+        t = KatClock::now();
+        v.set_pins(pinsA);
+        S = std::max(S, ms_since(t));
+    }
+    check(alone_ok, "starve: A pinned and keyed; a hash alone -> the KAT PoW");
+    if (!alone_ok) return;
+    ::c2pool::xmr::VerifierOptions opts;
+    opts.use_jit = v.mode() == NodeRxVerifier::Mode::Jit;
+    opts.large_pages = pol.large_pages;
+    opts.secure_jit = pol.secure_jit;
+    const randomx_flags cf = ::c2pool::xmr::cache_flags(opts);
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> hashed{0}, wrong{0};
+    std::vector<std::thread> hs;
+    // the hashers started; true once they hashed 4 times each (within 30 s)
+    const auto start_hashers = [&] {
+        stop.store(false);
+        const std::uint64_t n0 = hashed.load();
+        for (int k = 0; k < kHashers; ++k)
+            hs.emplace_back([&] {
+                Hash32 h{};
+                while (!stop.load()) {
+                    if (v.hash(kat.blob, A, h) == NodeRxVerifier::Hashed::Ok && h == kat.want) hashed.fetch_add(1);
+                    else wrong.fetch_add(1);
+                }
+            });
+        const auto w0 = KatClock::now();
+        while (hashed.load() < n0 + 4u * kHashers && ms_since(w0) < kCapMs) sleep_ms(1);
+        return hashed.load() >= n0 + 4u * kHashers;
+    };
+    const auto stop_hashers = [&] {
+        stop.store(true);
+        for (std::thread& h : hs) h.join();
+        hs.clear();
+    };
+    // One try beside the hashers, on its own thread: `pre` (untimed; returns the bound in ms, printed under the name
+    // `line`), then `call` timed from t0, the verifier's hash count read before the call and after its return (counted:
+    // the hashes completed during the call). by_count (a residency read, a pin update): the main thread stops the
+    // hashers at two hashes counted while the call runs or at kCapMs, and the verdict is the caller's count (at most 1)
+    // and the cap; the bound is printed only; a try that passed after a stop restarts the hashers. Otherwise (a key
+    // try): at the bound the hashers stop, and the verdict is 'returned within the bound'.
+    const auto beside = [&](const std::string& what, const char* line, bool by_count, auto pre, auto call) {
+        std::atomic<int> phase{0};
+        double bound = 0, took = 0;
+        std::uint64_t counted = 0;
+        bool ok = false;
+        std::string note;
+        KatClock::time_point t0{};
+        std::thread ct([&] {
+            bound = pre(note);
+            t0 = KatClock::now();
+            const std::uint64_t h0 = v.stats().hashes;
+            phase.store(1);
+            ok = call();
+            const std::uint64_t h1 = v.stats().hashes;
+            took = ms_since(t0);
+            counted = h1 - h0;
+            phase.store(2);
+        });
+        while (phase.load() < 1) sleep_ms(1);
+        const std::uint64_t n0 = hashed.load();
+        const std::uint64_t m0 = v.stats().hashes;
+        bool capped = false;  // by_count: the wait ended at kCapMs, the call not returned
+        if (by_count) {
+            // a stop signal only: the main thread's count never sets the verdict
+            while (phase.load() < 2 && v.stats().hashes - m0 < 2) {
+                if (ms_since(t0) >= kCapMs) {
+                    capped = true;
+                    break;
+                }
+                sleep_ms(1);
+            }
+        } else {
+            while (phase.load() < 2 && ms_since(t0) < bound) sleep_ms(1);
+        }
+        const bool in = phase.load() == 2;
+        const std::uint64_t during = hashed.load() - n0;
+        if (!in) stop.store(true);  // the hashers stop: the call then takes the verifier and the try ends
+        ct.join();
+        const bool pass = by_count ? ok && counted <= 1 && !capped : in && ok;
+        const bool restart = by_count && !in && pass;
+        if (by_count) {
+            std::printf("  %s: %sH %.1f ms; took %.1f ms (%.2f H); verifier hashes during the call %llu"
+                        " (pass: at most 1); hashes meanwhile %llu;"
+                        " %s = %.1f ms (underived; printed, not a pass test): %s%s\n",
+                        what.c_str(), note.c_str(), H, took, took / H, static_cast<unsigned long long>(counted),
+                        static_cast<unsigned long long>(during), line, bound, took <= bound ? "within" : "over",
+                        restart ? "; the hashers were stopped and restarted" : "");
+            check(ok && counted <= 1,
+                  ("starve: " + what + ": at most one verifier hash completed during the call").c_str());
+            check(!capped, ("starve: " + what + ": returned before the 30 s liveness cap").c_str());
+        } else {
+            std::printf("  %s: %sH %.1f ms; took %.1f ms; hashes meanwhile %llu; %s = %.1f ms"
+                        " (policy KAT bound, R and H measured in this run; the pass test of this try): %s\n",
+                        what.c_str(), note.c_str(), H, took, static_cast<unsigned long long>(during), line, bound,
+                        in ? "returned within the bound"
+                           : "NOT returned at the bound (returned after the hashers stopped)");
+            check(in && ok, ("starve: " + what + ": returned within the bound").c_str());
+        }
+        if (restart) {
+            stop_hashers();
+            check(start_hashers(), "starve: the hashers again after a stop");
+        }
+        return pass;
+    };
+
+    // (1) key() of a new seed into the third slot
+    int landed = 0, installed = 0;
+    Seed32 last{};
+    check(start_hashers(), "starve: three threads hash A back to back");
+    for (int t = 0; t < kTries && landed == t; ++t) {
+        Seed32 B = kat.seed, C = kat.seed;
+        B[2] ^= static_cast<uint8_t>(0x30 + t);  // keyed into the third slot
+        C[3] ^= static_cast<uint8_t>(0x40 + t);  // the bare build's seed
+        bool keyed = false;
+        const bool in = beside(
+                "key try " + std::to_string(t), "1.5 R + 2 H", false,
+                [&](std::string& note) {
+                    const auto r0 = KatClock::now();
+                    {
+                        ::c2pool::xmr::CacheSlot s(cf);
+                        (void)s.rekey(C);
+                    }
+                    const double R = ms_since(r0);
+                    note = "R " + ms_str(R) + " ms, ";
+                    return 1.5 * R + 2.0 * H;
+                },
+                [&] {
+                    keyed = v.key(B);
+                    return keyed;
+                });
+        if (keyed) {
+            ++installed;
+            last = B;
+        }
+        if (in) ++landed;
+    }
+    stop_hashers();
+    check(landed == kTries, "starve: every install landed within its bound");
+
+    // (2) resident(A): the hold's residency read
+    int read_in = 0;
+    check(start_hashers(), "starve: the hashers again (residency reads)");
+    for (int t = 0; t < kTries && read_in == t; ++t)
+        if (beside("resident try " + std::to_string(t), "2 H", true, [&](std::string&) { return 2.0 * H; },
+                   [&] { return v.resident(A); }))
+            ++read_in;
+    stop_hashers();
+    check(read_in == kTries, "starve: every residency read: at most one verifier hash completed during the call");
+
+    // (3) set_pins({A}): the main loop's re-pin
+    int pin_in = 0;
+    check(start_hashers(), "starve: the hashers again (pin updates)");
+    for (int t = 0; t < kTries && pin_in == t; ++t)
+        if (beside(
+                    "set_pins try " + std::to_string(t), "S + 2 H", true,
+                    [&](std::string& note) {
+                        note = "S " + ms_str(S) + " ms, ";
+                        return S + 2.0 * H;
+                    },
+                    [&] {
+                        v.set_pins(pinsA);
+                        return true;
+                    }))
+            ++pin_in;
+    stop_hashers();  // the residency reads below run after the hashers end
+    check(pin_in == kTries, "starve: every pin update: at most one verifier hash completed during the call");
+
+    check(wrong.load() == 0 && hashed.load() > 0, "starve: every hash beside the turns -> the KAT PoW");
+    const NodeRxStats st = v.stats();
+    check(v.resident(A) && (installed == 0 || v.resident(last)) && v.pins() == pinsA && st.prefetches == 0
+                  && st.key_failed == 0 && st.promoted == 0 && st.released == 0
+                  && st.adopted == static_cast<std::uint64_t>(1 + installed),
+          "starve: A stays pinned; the last new seed resident; prefetches 0, no failed keying, no pin change");
+    std::printf("  hashes %llu; %s\n", static_cast<unsigned long long>(hashed.load()), v.describe().c_str());
+#else
+    (void)kat;
+    std::printf("  (skipped: RandomX compiled out)\n");
+#endif
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     Vector kat;
     if (!load_vector(kat)) {
         std::printf("bad KAT vector hex\n");
@@ -309,8 +648,17 @@ int main() {
     }
     std::printf("== v37_xmr_o2_randomx_kat (X8 vector: mainnet block %llu) ==\n",
                 static_cast<unsigned long long>(kHeight));
-    suite_a(kat);
-    suite_b(kat);
+    const std::string only = argc > 1 ? argv[1] : "";
+    if (!only.empty() && only != "seedstarve") {
+        std::printf("unknown section %s (none: all; seedstarve: suite D alone)\n", only.c_str());
+        return 2;
+    }
+    if (only.empty()) {
+        suite_a(kat);
+        suite_b(kat);
+        suite_c(kat);
+    }
+    suite_d(kat);
     std::printf("== %s (%d failures) ==\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

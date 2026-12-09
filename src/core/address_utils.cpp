@@ -90,16 +90,18 @@ std::string address_to_hash160(const std::string& address, std::string& addr_typ
 {
     addr_type.clear();
 
-    // Try Bech32 first
+    // Try Bech32 first. An all-upper-case address reads as its lower-case
+    // form (BIP173).
     static const std::vector<std::string> bech32_hrps = {"tltc", "ltc", "bc", "tb"};
+    const std::string folded = bech32::fold_all_upper(address);
     for (const auto& hrp : bech32_hrps) {
         std::string prefix = hrp + "1";
-        if (address.size() > prefix.size() &&
-            address.substr(0, prefix.size()) == prefix)
+        if (folded.size() > prefix.size() &&
+            folded.substr(0, prefix.size()) == prefix)
         {
             int witver = -1;
             std::vector<uint8_t> prog;
-            if (bech32::decode_segwit(hrp, address, witver, prog)) {
+            if (bech32::decode_segwit(hrp, folded, witver, prog)) {
                 if (witver == 0 && prog.size() == 20) {
                     addr_type = "p2wpkh";
                     static const char* HEX = "0123456789abcdef";
@@ -119,6 +121,9 @@ std::string address_to_hash160(const std::string& address, std::string& addr_typ
                     return "";
                 }
             }
+            // An all-upper-case string that is no bech32 address: Base58Check.
+            if (folded != address)
+                break;
             return "";
         }
     }
@@ -200,12 +205,22 @@ bool is_address_for_chain(const std::string& address,
     const std::vector<std::string>& chain_hrps,
     const std::vector<uint8_t>& chain_versions)
 {
-    // Check bech32
+    // Check bech32. An all-upper-case address reads as its lower-case form
+    // (BIP173) and is the chain's only if it decodes under the chain's hrp;
+    // one that does not is read as base58 below.
+    const std::string folded = bech32::fold_all_upper(address);
     for (const auto& hrp : chain_hrps) {
         std::string prefix = hrp + "1";
-        if (address.size() > prefix.size() &&
-            address.substr(0, prefix.size()) == prefix)
-            return true;
+        if (folded.size() > prefix.size() &&
+            folded.substr(0, prefix.size()) == prefix)
+        {
+            if (folded == address)
+                return true;
+            int witver = -1;
+            std::vector<uint8_t> prog;
+            if (bech32::decode_segwit(hrp, folded, witver, prog))
+                return true;
+        }
     }
     // Check base58 version byte
     if (address.size() >= 25) {
@@ -251,12 +266,14 @@ AddressCoinMatch classify_address_for_coin(
     //   • does not decode            → fall through to Base58Check (a base58
     //                                  address can legitimately contain '1', so
     //                                  a failed segwit decode is NOT a verdict)
-    auto sep = address.rfind('1');
+    // An all-upper-case address reads as its lower-case form (BIP173).
+    const std::string folded = bech32::fold_all_upper(address);
+    auto sep = folded.rfind('1');
     if (sep != std::string::npos && sep > 0) {
-        const std::string hrp = address.substr(0, sep);
+        const std::string hrp = folded.substr(0, sep);
         int witver = -1;
         std::vector<uint8_t> prog;
-        if (bech32::decode_segwit(hrp, address, witver, prog)) {
+        if (bech32::decode_segwit(hrp, folded, witver, prog)) {
             bool own = false;
             for (const auto& h : accepted_hrps) if (h == hrp) { own = true; break; }
             if (!own) return AddressCoinMatch::Foreign;
@@ -383,14 +400,15 @@ std::vector<unsigned char> address_to_script(const std::string& address)
 {
     // Try Bech32 first
     static const std::vector<std::string> bech32_hrps = {"tltc", "ltc", "bc", "tb"};
+    const std::string folded = bech32::fold_all_upper(address);  // BIP173: all-upper reads as lower
     for (const auto& hrp : bech32_hrps) {
         std::string prefix = hrp + "1";
-        if (address.size() > prefix.size() &&
-            address.substr(0, prefix.size()) == prefix)
+        if (folded.size() > prefix.size() &&
+            folded.substr(0, prefix.size()) == prefix)
         {
             int witver = -1;
             std::vector<uint8_t> prog;
-            if (bech32::decode_segwit(hrp, address, witver, prog)) {
+            if (bech32::decode_segwit(hrp, folded, witver, prog)) {
                 std::vector<unsigned char> script;
                 script.push_back(static_cast<unsigned char>(witver == 0 ? 0x00 : (0x50 + witver)));
                 script.push_back(static_cast<unsigned char>(prog.size()));

@@ -246,11 +246,20 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+  C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--no-discovery", FLAG)
+
 C2P_PARAM("coin_p2p.discover", CoinP2P, BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "scored/diverse coin-P2P discovery")
   C2P_ALIAS("coin_p2p.discover", BIN_DASH, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_BTC, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_DGB, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_BCH, "--coin-p2p-discover", FLAG)
+
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_DGB, LIT, "false", NONE, "coin peer pool: dial only the pinned coin peer")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_DGB, "--coin-p2p-exclusive", FLAG)
 
 C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", HEX8_MAGIC, "wire magic override (regtest)")
   C2P_ALIAS("coin_p2p.magic", BIN_DASH, "--coin-p2p-magic", VALUE)
@@ -258,6 +267,9 @@ C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", 
 
 C2P_PARAM("coin_p2p.peers", CoinP2P, INT64, RESTART, C_DASH, LIT, "8", NONE, "coin-P2P pool peer count (cap 16)")
   C2P_ALIAS("coin_p2p.peers", BIN_DASH, "--coin-p2p-peers", VALUE)
+
+C2P_PARAM("coin_p2p.tip_body_fanout", CoinP2P, INT64, RESTART, C_DASH, LIT, "3", NONE, "new tip body also requested from up to N peers besides the announcer; first complete body is used (0 = off, max 8)")
+  C2P_ALIAS("coin_p2p.tip_body_fanout", BIN_DASH, "--coin-p2p-tip-body-fanout", VALUE)
 
 C2P_PARAM("coin_p2p.zmq_hashblock", CoinP2P, STRING, RESTART, C_DASH, LIT, "", NONE, "opt-in dashd ZMQ hashblock endpoint")
   C2P_ALIAS("coin_p2p.zmq_hashblock", BIN_DASH, "--coin-zmq-hashblock", VALUE)
@@ -337,6 +349,9 @@ C2P_PARAM("stratum.min_diff", Stratum, DBL, LIVE, C_LTC, LIT, "0.0005", NONE, "s
 
 C2P_PARAM("stratum.max_diff", Stratum, DBL, LIVE, C_LTC, LIT, "65536", NONE, "stratum max difficulty")
   C2P_ALIAS("stratum.max_diff", BIN_LTC, "--stratum-max-diff", VALUE)
+
+C2P_PARAM("stratum.start_difficulty", Stratum, DBL, RESTART, C_DASH, LIT, "1", NONE, "first set_difficulty of a session whose miner names no difficulty (no password d=N, no login +N, no mining.suggest_difficulty); 1 or more is rounded down to a power of two; 0 = the vardiff floor (0.0005); vardiff moves it after shares, below it too. A very slow miner without a hint waits for its first share at this difficulty: the password d=N (or +N) sets a lower start")
+  C2P_ALIAS("stratum.start_difficulty", BIN_DASH, "--stratum-start-difficulty", VALUE)
 
 C2P_PARAM("stratum.target_time", Stratum, DBL, LIVE, C_LTC, LIT, "3.0", NONE, "stratum vardiff target seconds")
   C2P_ALIAS("stratum.target_time", BIN_LTC, "--stratum-target-time", VALUE)
@@ -458,11 +473,17 @@ C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-st
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
 
-C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110, NONE, "", NONE, "loopback-only /api/explorer surface (default on)")
+C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BIP110|C_BCH, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
   C2P_ALIAS("web.explorer", BIN_DASH, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DASH, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_DGB, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_DGB, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_BCH, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_BCH, "--no-explorer", FLAG_NO_PREFIX)
 
 C2P_PARAM("web.cors_origin", WebOps, STRING, LIVE, C_LTC, LIT, "", NONE, "CORS origin")
   C2P_ALIAS("web.cors_origin", BIN_LTC, "--cors-origin", VALUE)
@@ -967,6 +988,18 @@ C2P_PARAM("utility.max_nonce", Meta, INT64, RESTART, C_DASH, LIT, "4294967295", 
 C2P_PARAM("bls.allow_stub", Gate, BOOL, RESTART, C_DASH, LIT, "false", NONE, "knowingly run a bls=stub (BLS-dark) build in a BLS-relying config")
   C2P_ALIAS("bls.allow_stub", BIN_DASH, "--allow-stub-bls", FLAG)
 
+// #866: staged stratum drain (opt-in, SIGUSR1). RESTART: the SIGUSR1 handler
+// and the ramp-down scheduler are set up once at start, and only when one of
+// these keys is set (flag or settings file). Either value key also arms the
+// drain. Data rows only: main_dash applies the file values through
+// dash::drain::apply_drain_file, and the 1..1000 bounds live in
+// dash::drain::validate() (impl/dash/drain_controller.hpp).
+C2P_PARAM("stratum.drain_on_sigusr1", Stratum, BOOL, RESTART, C_DASH, LIT, "false", NONE, "#866: arm the staged stratum drain on SIGUSR1 (default 4 steps x 25 share periods)")
+  C2P_ALIAS("stratum.drain_on_sigusr1", BIN_DASH, "--drain-on-sigusr1", FLAG)
+C2P_PARAM("stratum.drain_steps", Stratum, INT64, RESTART, C_DASH, NONE, "", NONE, "#866: equal ramp-down steps for the drain, 1..1000, default 4 (arms the drain)")
+  C2P_ALIAS("stratum.drain_steps", BIN_DASH, "--drain-steps", VALUE)
+C2P_PARAM("stratum.drain_step_share_periods", Stratum, INT64, RESTART, C_DASH, NONE, "", NONE, "#866: share periods between drain steps, 1..1000, default 25 (arms the drain)")
+  C2P_ALIAS("stratum.drain_step_share_periods", BIN_DASH, "--drain-step-share-periods", VALUE)
 C2P_PARAM("dash.v24_activation_height", Embedded, INT64, RESTART, C_DASH, NONE, "", NONE, "pin the Dash Core v24 activation height once locked in (unset: follow the EHF signals)")
   C2P_ALIAS("dash.v24_activation_height", BIN_DASH, "--dash-v24-activation-height", VALUE)
 

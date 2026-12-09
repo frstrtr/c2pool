@@ -43,7 +43,12 @@
 namespace dgb::coin
 {
 
-// Maximum coinbase payout outputs, matching p2pool's [-4000:] slice.
+// Maximum coinbase payout outputs: p2pool's [-4000:] slice, an inherited
+// consensus rule. The highest PPLNS_MAX_OUTPUTS by (amount, key) are kept; V35
+// counts the donation among them (PPLNS_MAX_OUTPUTS - 1 payouts). The
+// donation is subsidy minus the sum of ALL window payouts, taken before the
+// cut: the value of the payouts cut is in no output, and the coinbase claims
+// subsidy (block subsidy + fees) minus that value.
 inline constexpr std::size_t PPLNS_MAX_OUTPUTS = 4000;
 
 struct PplnsPayoutSplit

@@ -233,12 +233,16 @@ void Socket::do_write()
                 // chain and report ONCE — exactly what a single failed write
                 // did before the queue existed.
                 fail_write_queue();
+                // A socket its node closed (close()/cancel(): a connection
+                // dropped or replaced) reports nothing, as the read handlers
+                // do: its address may already belong to another connection.
+                if (!m_status) return;
                 std::shared_ptr<INetwork> strong;
                 if (!acquire_node(strong)) {
                     abort_connection();
                     return;
                 }
-                m_node->error("Socket::write error: " + ec.message(), get_addr());
+                m_node->error(write_error_text(ec), get_addr());
                 return;
             }
 

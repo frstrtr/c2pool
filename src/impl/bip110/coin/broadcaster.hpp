@@ -200,6 +200,9 @@ public:
             const bool live = it->second && m_is_live && m_is_live(*it->second);
             if (!live) {
                 m_backoff[it->first] = now + std::chrono::minutes(5);
+                // A slot still dialing is kept alive by its pending connect:
+                // stop it, so it never dials again.
+                if (it->second) it->second->stop();
                 it = m_slots.erase(it);
                 ++pruned;
             } else {

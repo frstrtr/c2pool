@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -55,6 +56,7 @@
 #include <impl/ltc/coin/block.hpp>
 #include <impl/ltc/coin/transaction.hpp>
 #include <impl/ltc/coin/mempool.hpp>
+#include <impl/doge/coin/body_gate.hpp>
 #include <impl/doge/coin/chain_params.hpp>
 #include <impl/doge/coin/header_chain.hpp>
 #include <impl/doge/coin/template_builder.hpp>
@@ -234,6 +236,8 @@ struct Net {
     std::vector<std::string> events;     // clean / header, in order
     bool cleaned_when_header_taken{false};
     Mempool* pool{nullptr};
+    bool refuse_headers{false};         // the header chain refuses every body's header (bad PoW)
+    std::function<void(const BlockType&)> on_header_taken;  // right after add_header took one
 
     void set_chain(const std::vector<BlockType>& blocks, uint32_t first_height)
     {
@@ -262,8 +266,9 @@ struct Net {
         };
         // The header chain taking a body's header (main_ltc: HeaderChain::
         // add_header): a header that extends the tip extends the best chain.
-        // main_ltc: the body's txs leave the mempool before its header.
-        h.clean_before_header = [this](const BlockType& b, uint32_t height) {
+        // main_ltc: the body's txs leave the mempool once its header is on
+        // the active chain.
+        h.clean_for_header = [this](const BlockType& b, uint32_t height) {
             events.push_back("clean " + std::to_string(height));
             if (pool) {
                 pool->set_tip_height(height);
@@ -272,7 +277,7 @@ struct Net {
         };
         h.add_header = [this](const BlockType& b) {
             const uint256 hh = hash_of(b);
-            if (parent.count(hh) || !parent.count(b.m_previous_block))
+            if (refuse_headers || parent.count(hh) || !parent.count(b.m_previous_block))
                 return false;
             events.push_back("header");
             cleaned_when_header_taken = pool && pool->cleaned_for(hh);
@@ -280,6 +285,8 @@ struct Net {
             if (!best.empty() && best.rbegin()->second == b.m_previous_block)
                 best[best.rbegin()->first + 1] = hh;
             ++headers_taken;
+            if (on_header_taken)
+                on_header_taken(b);
             return true;
         };
         h.headers_needed = [this]() { ++headers_requests; };
@@ -368,9 +375,14 @@ struct Lane {
             }
             return r;
         }
-        if (height == 0)
-            return r;  // cannot be placed: no pass (main_ltc)
-        if (net.tip_height() == height)
+        // main_ltc: only a body on the active chain runs the pass.
+        const auto active = net.best.find(height);
+        const auto pass = doge::coin::pool_pass_for_body(
+            hash_of(b), height, active == net.best.end() ? uint256() : active->second, net.tip_height(),
+            r.fed == UtxoLane::Fed::Connected);
+        if (!pass.clean)
+            return r;
+        if (pass.set_tip)
             pool->set_tip_height(height);
         pool->remove_for_block(b);
         pool->recompute_unknown_fees(t.cache.get());
@@ -424,6 +436,8 @@ struct DogeTip {
         : body(tip)
     {
         chain.set_require_auxpow_proof(false);  // the lane tests drive UTXO ordering, not AuxPoW
+        // A tip may be dated hours ahead of the wall clock (the tip-age tests).
+        chain.set_clock([] { return static_cast<int64_t>(std::time(nullptr)) + 4 * 3600; });
         chain.set_dynamic_checkpoint(height - 1, tip.m_previous_block);
         EXPECT_TRUE(chain.add_header(static_cast<const BlockHeaderType&>(tip)));
         EXPECT_EQ(chain.height(), height);
