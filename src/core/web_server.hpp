@@ -27,6 +27,7 @@
 #include <jsonrpccxx/server.hpp>
 
 #include <core/accept_backoff.hpp>
+#include <core/block_relays.hpp>
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/coin_registry.hpp>
@@ -255,8 +256,16 @@ public:
     /// Stop and join the background threads (the PPLNS pre-computation, the
     /// graph-view seed). Their work runs the owner's callbacks: the owner
     /// calls this before those go away (main_ltc's ordered shutdown). Also
-    /// run by the destructor; idempotent.
+    /// run by the destructor; idempotent. Drains the block relays first
+    /// (drain_block_relays).
     void stop_background();
+
+    /// The threads relaying a block taken on an embedded node: none starts
+    /// from here on; waits up to `limit` for the P2P relay of those running,
+    /// then joins them (core/block_relays.hpp). An RPC submit result that
+    /// comes later is not logged. False, logged, when a P2P relay is still
+    /// running at the limit. Idempotent.
+    bool drain_block_relays(std::chrono::milliseconds limit = BlockRelays::kDrainLimit);
 
     // Core mining methods that miners expect
     nlohmann::json getwork(const std::string& request_id = "");
@@ -2385,6 +2394,9 @@ private:
     // Returns the error string from litecoind (empty = accepted).
     std::function<std::string(const std::string&)> m_rpc_submit_fallback;
 
+    // The threads that relay a block taken on an embedded node.
+    BlockRelays m_block_relays;
+
     // Share tracker hook
     std::function<uint256()> m_best_share_hash_fn;
 
@@ -2937,6 +2949,12 @@ public:
     /// Runs on detached threads — non-blocking. Only fetches if not
     /// already configured. Safe to call from any thread.
     void auto_detect_external_info();
+    /// The address /node_info shows: the configured one, else the one the
+    /// probe found, else "0.0.0.0".
+    std::string external_ip() const;
+    /// Tests: the fetch auto_detect_external_info() runs on its thread, in
+    /// place of the ifconfig.me request. Returns "" when it finds none.
+    void set_external_ip_probe(std::function<std::string()> fetch);
 
     // Best share difficulty tracking (for /best_share, /miner_stats)
     // share_hash: optional pow-hash of the record-setting share (display only;
@@ -3068,6 +3086,15 @@ private:
     uint16_t m_p2p_port{0};
     uint16_t m_worker_port{0};
     std::string m_external_ip;
+    // The public-IP probe (auto_detect_external_info): its detached thread
+    // holds this state, never the MiningInterface.
+    struct ExternalIpProbe {
+        std::mutex m;
+        std::string ip;        // found; shown while m_external_ip is unset
+        bool closed = false;   // stop_background(): nothing written or logged after
+    };
+    std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();
+    std::function<std::string()> m_ip_probe_fetch;
     std::string m_pool_version{"c2pool/0.1.0-alpha"};
 
     // Best share difficulty tracking

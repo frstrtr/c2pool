@@ -331,7 +331,7 @@ TEST(DashRatchetCrossing, LatchDrivenByRatchetVerdict) {
 // and clears at exactly 60% by work. This is the gate a 36-desiring share must pass.
 TEST(DashRatchetCrossing, SuccessorGateIsSixtyPercentByWork) {
     namespace vn = dash::version_negotiation;
-    // Exactly 60% by work -> allowed (have*100 >= total*60, 60*100 >= 100*60).
+    // Exactly 60% by work -> allowed (have >= total*60/100: 60 >= 60).
     EXPECT_TRUE(vn::successor_switch_allowed({{16, u(40)}, {36, u(60)}}, 36));
     // Just below 60% -> rejected.
     EXPECT_FALSE(vn::successor_switch_allowed({{16, u(41)}, {36, u(59)}}, 36));

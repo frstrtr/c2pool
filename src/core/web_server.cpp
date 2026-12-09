@@ -120,8 +120,24 @@ MiningInterface::~MiningInterface()
     stop_background();
 }
 
+bool MiningInterface::drain_block_relays(std::chrono::milliseconds limit)
+{
+    if (m_block_relays.drain(limit))
+        return true;
+    LOG_ERROR << "[EMB-LTC] a block relay to the coin peers is still running after "
+              << limit.count() << " ms at shutdown";
+    return false;
+}
+
 void MiningInterface::stop_background()
 {
+    // The block relays first: their P2P part calls the owner's relay callback.
+    drain_block_relays();
+    {
+        // The public-IP probe's thread writes and logs nothing from here on.
+        std::lock_guard<std::mutex> lk(m_ip_probe->m);
+        m_ip_probe->closed = true;
+    }
     // The background graph-view seed thread (if it is still replaying the
     // flat log) and the PPLNS pre-computation. Neither blocks the shutdown
     // for long: each checks its flag between entries / every 100 ms, and a
@@ -3155,24 +3171,38 @@ nlohmann::json MiningInterface::submitblock(const std::string& hex_data, const s
                 LOG_WARNING << "[EMB-LTC] No P2P relay callback — block not broadcast!";
             }
         };
-        try {
-            std::thread([relay_p2p, rpc_fn, hex_copy]() {
-                relay_p2p();
-                // 2) RPC submitblock (if configured) — accept/reject feedback
-                if (rpc_fn) {
-                    std::string rpc_err = rpc_fn(*hex_copy);
-                    if (rpc_err.empty()) {
-                        LOG_INFO << "[EMB-LTC] submitblock via RPC: ACCEPTED";
-                    } else {
-                        LOG_WARNING << "[EMB-LTC] submitblock via RPC: REJECTED — " << rpc_err;
-                    }
+        // 2) RPC submitblock (if configured) — accept/reject feedback. Its line
+        //    is not logged once the relays are drained (shutdown).
+        const auto rpc_part = [rpc_fn, hex_copy](const BlockRelays::Live& live) {
+            if (!rpc_fn)
+                return;
+            std::string rpc_err;
+            try {
+                rpc_err = rpc_fn(*hex_copy);
+            } catch (const std::exception& e) {
+                rpc_err = std::string("exception: ") + e.what();
+            }
+            live.run([&rpc_err] {
+                if (rpc_err.empty()) {
+                    LOG_INFO << "[EMB-LTC] submitblock via RPC: ACCEPTED";
+                } else {
+                    LOG_WARNING << "[EMB-LTC] submitblock via RPC: REJECTED — " << rpc_err;
                 }
-            }).detach();
+            });
+        };
+        bool relaying = false;
+        try {
+            relaying = m_block_relays.start(relay_p2p, rpc_part);
         } catch (const std::exception& e) {
             // The RPC part is skipped: it can wait on the daemon.
             LOG_ERROR << "[EMB-LTC] no thread for the block relay (" << e.what()
                       << "): P2P relay on this thread";
-            relay_p2p();
+            relaying = m_block_relays.run_here(relay_p2p);
+        }
+        if (!relaying) {
+            // The block relays are drained: the node is shutting down.
+            LOG_WARNING << "[EMB-LTC] submitblock: the node is shutting down; block not relayed";
+            return {{"error", "shutting down"}};
         }
 
         // Save block hex to file for manual submitblock testing. Kept at a
@@ -9209,51 +9239,83 @@ nlohmann::json MiningInterface::rest_stale_rates()
     return result;
 }
 
+// The public IP from ifconfig.me ("" when none): blocking, on the probe's thread.
+static std::string fetch_public_ip()
+{
+    boost::asio::io_context tmp_ioc;
+    boost::asio::ip::tcp::resolver resolver(tmp_ioc);
+
+    // Try ifconfig.me (returns plain text IP)
+    auto endpoints = resolver.resolve("ifconfig.me", "80");
+    boost::asio::ip::tcp::socket sock(tmp_ioc);
+    boost::asio::connect(sock, endpoints);
+
+    std::string req =
+        "GET /ip HTTP/1.0\r\n"
+        "Host: ifconfig.me\r\n"
+        "User-Agent: curl/8.0\r\n"
+        "Accept: text/plain\r\n"
+        "Connection: close\r\n\r\n";
+    boost::asio::write(sock, boost::asio::buffer(req));
+
+    std::string response;
+    boost::system::error_code ec;
+    char buf[1024];
+    while (true) {
+        size_t n = sock.read_some(boost::asio::buffer(buf), ec);
+        if (n > 0) response.append(buf, n);
+        if (ec) break;
+    }
+
+    auto body_pos = response.find("\r\n\r\n");
+    if (body_pos == std::string::npos)
+        return {};
+    std::string ip = response.substr(body_pos + 4);
+    // Trim whitespace
+    while (!ip.empty() && (ip.back() == '\n' || ip.back() == '\r'
+           || ip.back() == ' '))
+        ip.pop_back();
+    if (ip.find('.') == std::string::npos)
+        return {};
+    return ip;
+}
+
+void MiningInterface::set_external_ip_probe(std::function<std::string()> fetch)
+{
+    m_ip_probe_fetch = std::move(fetch);
+}
+
+std::string MiningInterface::external_ip() const
+{
+    if (!m_external_ip.empty() && m_external_ip != "0.0.0.0")
+        return m_external_ip;
+    std::lock_guard<std::mutex> lk(m_ip_probe->m);
+    return m_ip_probe->ip.empty() ? "0.0.0.0" : m_ip_probe->ip;
+}
+
 void MiningInterface::auto_detect_external_info()
 {
-    // Auto-detect public IP if not configured
+    // Auto-detect public IP if not configured. The thread is detached (the
+    // fetch can block without end) and holds the probe's state, never this
+    // object: from stop_background() on it writes and logs nothing.
     if (m_external_ip.empty() || m_external_ip == "0.0.0.0") {
-        std::thread([this]() {
+        auto probe = m_ip_probe;
+        auto fetch = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
+        std::thread([probe, fetch]() {
+            std::string ip, failure;
             try {
-                boost::asio::io_context tmp_ioc;
-                boost::asio::ip::tcp::resolver resolver(tmp_ioc);
-
-                // Try ifconfig.me (returns plain text IP)
-                auto endpoints = resolver.resolve("ifconfig.me", "80");
-                boost::asio::ip::tcp::socket sock(tmp_ioc);
-                boost::asio::connect(sock, endpoints);
-
-                std::string req =
-                    "GET /ip HTTP/1.0\r\n"
-                    "Host: ifconfig.me\r\n"
-                    "User-Agent: curl/8.0\r\n"
-                    "Accept: text/plain\r\n"
-                    "Connection: close\r\n\r\n";
-                boost::asio::write(sock, boost::asio::buffer(req));
-
-                std::string response;
-                boost::system::error_code ec;
-                char buf[1024];
-                while (true) {
-                    size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-                    if (n > 0) response.append(buf, n);
-                    if (ec) break;
-                }
-
-                auto body_pos = response.find("\r\n\r\n");
-                if (body_pos != std::string::npos) {
-                    std::string ip = response.substr(body_pos + 4);
-                    // Trim whitespace
-                    while (!ip.empty() && (ip.back() == '\n' || ip.back() == '\r'
-                           || ip.back() == ' '))
-                        ip.pop_back();
-                    if (!ip.empty() && ip.find('.') != std::string::npos) {
-                        m_external_ip = ip;
-                        LOG_INFO << "[AUTO] Public IP detected: " << ip;
-                    }
-                }
+                ip = fetch();
             } catch (const std::exception& e) {
-                LOG_WARNING << "[AUTO] Public IP detection failed: " << e.what();
+                failure = e.what();
+            }
+            std::lock_guard<std::mutex> lk(probe->m);
+            if (probe->closed)
+                return;
+            if (!ip.empty()) {
+                probe->ip = ip;
+                LOG_INFO << "[AUTO] Public IP detected: " << ip;
+            } else if (!failure.empty()) {
+                LOG_WARNING << "[AUTO] Public IP detection failed: " << failure;
             }
         }).detach();
     }
@@ -9626,7 +9688,7 @@ nlohmann::json MiningInterface::rest_node_info()
 {
     nlohmann::json result = nlohmann::json::object();
     result["version"] = m_pool_version;
-    result["external_ip"] = m_external_ip.empty() ? "0.0.0.0" : m_external_ip;
+    result["external_ip"] = external_ip();
     result["worker_port"] = m_worker_port;
     result["p2p_port"] = m_p2p_port;
 
