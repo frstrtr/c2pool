@@ -58,6 +58,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <boost/log/core.hpp>                     // LogCapture (resume-fold KATs)
+#include <boost/log/expressions.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +75,7 @@
 #include <map>
 #include <span>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -7568,6 +7576,54 @@ struct ResumeFoldRun {
     }
 };
 
+/// Every log message written while it lives, as text (message only).
+class LogCapture {
+public:
+    LogCapture()
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(os_);
+        backend->auto_flush(true);
+        sink_ = boost::make_shared<Sink>(backend);
+        sink_->set_formatter(boost::log::expressions::stream
+                             << boost::log::expressions::smessage);
+        boost::log::core::get()->add_sink(sink_);
+    }
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    /// The captured lines that start with `prefix`.
+    std::vector<std::string> lines(const std::string& prefix)
+    {
+        sink_->flush();
+        std::string t;
+        {
+            auto backend = sink_->locked_backend();
+            t = os_->str();
+        }
+        std::vector<std::string> out;
+        std::istringstream in(t);
+        for (std::string l; std::getline(in, l);)
+            if (l.rfind(prefix, 0) == 0) out.push_back(l);
+        return out;
+    }
+
+private:
+    using Sink = boost::log::sinks::synchronous_sink<
+        boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> os_ =
+        boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink_;
+};
+
+/// The resume fold's count line, which must be written exactly once.
+std::string resume_fold_line(LogCapture& log)
+{
+    const auto l = log.lines("[MN-CKPT] resume fold at h=1519545:");
+    EXPECT_EQ(l.size(), 1u);
+    return l.empty() ? std::string() : l.front();
+}
+
 } // namespace
 
 // ── K1. Cursor ON the tip, a peer ready, no new block: the lane asks for the
@@ -7960,4 +8016,179 @@ TEST(DashMnResumeFold, ResumeFoldThatMovesAValidityBitKeepsTheHoldUntilTheNextBl
     const auto got = as_map(f.r.h.published_set);
     ASSERT_TRUE(got.count(q6));
     EXPECT_FALSE(got.at(q6).isValid) << "the applied fold's ban must stand";
+}
+
+// ── K10. The authenticated list lacks one entry the restored set holds (Q6,
+// payee-eligible). No validity bit moves and the list carries nothing the set
+// lacks, so flipped_to_invalid, flipped_to_valid and sml_only are all 0; the
+// set and the list still differ, so the fold is applied and the HOLD stays.
+// The count line reports set_only=1. The next block body ends the HOLD.
+// Red on the mutant "the set_only != 0 term in the resume-fold rule dropped":
+// the set publishes at h=1519545 on the fold.
+TEST(DashMnResumeFold, ResumeFoldListLackingASetEntryKeepsTheHold)
+{
+    TempCursorStore cs("rf-setonly");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    const uint256 q6 = uint256S(kQ6);
+    const size_t n = f.attest.size();
+    f.attest.erase(std::remove_if(f.attest.begin(), f.attest.end(),
+                                  [&](const auto& a) { return a.first == q6; }),
+                   f.attest.end());
+    ASSERT_EQ(f.attest.size() + 1, n) << "Q6 is not in the restored set";
+    f.peers = 1;
+    LogCapture log;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(lane.folds_applied(), 1u) << "the list is applied as any fold is";
+    EXPECT_FALSE(lane.resume_fold_pending());
+    EXPECT_EQ(lane.replay_applied(), 0u);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published) << lane.status();
+    EXPECT_EQ(lane.waiting_for(), "resume-falsification@h=1519545");
+    EXPECT_NE(resume_fold_line(log).find(
+                  "flipped_to_invalid=0 flipped_to_valid=0 sml_only=0"
+                  " set_only=1"),
+              std::string::npos)
+        << resume_fold_line(log);
+
+    lane.service_tick();
+    EXPECT_EQ(f.asked.size(), 1u) << "the resume fold is armed once per restore";
+
+    f.r.h.tip = 1519546;
+    lane.pump();
+    EXPECT_EQ(lane.replay_applied(), 1u) << lane.status();
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519546u);
+}
+
+// ── K11. flipped_to_valid alone keeps the HOLD: the restored set holds Q6
+// banned (the record is edited before process 2), the list attests every
+// entry as process 1 published it (Q6 valid), and nothing else differs.
+// Red on the mutant "the flipped_to_valid != 0 term in the resume-fold rule
+// dropped".
+TEST(DashMnResumeFold, ResumeFoldThatRevivesOneEntryKeepsTheHold)
+{
+    TempCursorStore cs("rf-revive");
+    const auto before = run_first_process(cs.store);
+
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec.has_value()) << why;
+    ASSERT_EQ(rec->cursor_height, 1519545u);
+    const uint256 q6 = uint256S(kQ6);
+    bool banned = false;
+    for (auto& [hash, st] : rec->entries) {
+        if (hash != q6) continue;
+        ASSERT_TRUE(st.isValid) << "Q6 must be valid in the published set";
+        st.isValid        = false;
+        st.nPoSeBanHeight = 1519500;
+        banned = true;
+    }
+    ASSERT_TRUE(banned) << "Q6 is not in the record";
+    ASSERT_TRUE(cs.store.store(*rec));
+
+    ResumeFoldRun f(&cs.store, 1519545, before);   // attests Q6 valid
+    f.peers = 1;
+    LogCapture log;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(lane.folds_applied(), 1u);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published) << lane.status();
+    EXPECT_NE(resume_fold_line(log).find(
+                  "flipped_to_invalid=0 flipped_to_valid=1 sml_only=0"
+                  " set_only=0"),
+              std::string::npos)
+        << resume_fold_line(log);
+}
+
+// ── K12. sml_only alone keeps the HOLD: the list carries every restored
+// entry unchanged plus one masternode the set does not hold.
+// Red on the mutant "the sml_only != 0 term in the resume-fold rule dropped".
+TEST(DashMnResumeFold, ResumeFoldListCarryingAnEntryTheSetLacksKeepsTheHold)
+{
+    TempCursorStore cs("rf-smlonly");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    const uint256 extra = uint256S(
+        "00000000000000000000000000000000000000000000000000000000c0ffee01");
+    ASSERT_FALSE(as_map(before).count(extra));
+    f.attest.emplace_back(extra, true);
+    f.peers = 1;
+    LogCapture log;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(lane.folds_applied(), 1u);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published) << lane.status();
+    EXPECT_NE(resume_fold_line(log).find(
+                  "flipped_to_invalid=0 flipped_to_valid=0 sml_only=1"
+                  " set_only=0"),
+              std::string::npos)
+        << resume_fold_line(log);
+}
+
+// ── K13. The resume fold is optional: while it is the only outstanding
+// request, a long block gap (20 x kStatefulStallGraceMs of silence, both
+// wall-clock timers running, no tip change) strikes no peer and never raises
+// the stall signal. The request is re-sent on the fast schedule, at most once per
+// kFastReaskMaxMs past the first five, always for the restored block.
+// Red on the mutant "the !m_resume_fold_pending test in
+// wallclock_reask_tick() dropped" (the silent carrier is struck) and on the
+// mutant "the !m_resume_fold_pending test in watchdog_tick() dropped" (the
+// stall signal is raised).
+TEST(DashMnResumeFold, UnansweredResumeFoldStrikesNoPeerAndRaisesNoStall)
+{
+    TempCursorStore cs("rf-nostrike");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    auto& lane = f.r.h.lane;
+    int64_t now = 0;
+    size_t strikes = 0;
+    size_t stall_calls = 0;
+    bool any_stall = false;
+    lane.set_clock_fn([&now] { return now; });
+    lane.set_reask_snapshot_fn([&strikes](const uint256&) { ++strikes; });
+    lane.set_stateful_stall_fn([&](bool s) {
+        ++stall_calls;
+        any_stall = any_stall || s;
+    });
+    f.peers  = 1;
+    f.answer = false;
+    f.r.run();
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    ASSERT_TRUE(lane.resume_fold_pending());
+
+    const int64_t end = 20 * MnCheckpointLane::kStatefulStallGraceMs;
+    for (now = 3000; now <= end; now += 3000) {
+        lane.service_tick();                         // the 3 s timer
+        if (now % 30000 == 0) lane.watchdog_tick();  // the 30 s timer
+    }
+
+    EXPECT_EQ(strikes, 0u) << "an optional request struck a peer";
+    EXPECT_EQ(lane.wallclock_reasks(), 0u);
+    EXPECT_GT(stall_calls, 0u);
+    EXPECT_FALSE(any_stall) << "an optional request raised the stall signal";
+    EXPECT_GT(f.asked.size(), 1u) << "the request is re-sent while unanswered";
+    EXPECT_LE(f.asked.size(),
+              1u + 5u + static_cast<size_t>(end / MnCheckpointLane::kFastReaskMaxMs))
+        << "re-sent faster than the fast schedule's cap";
+    for (const auto& a : f.asked) EXPECT_EQ(a, synth_block_hash(1519545));
+    EXPECT_TRUE(lane.resume_fold_pending());
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published);
 }

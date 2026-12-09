@@ -226,6 +226,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -688,8 +689,10 @@ public:
         // sets m_snapshot_pending) at the moment the ask goes out, so
         // m_snapshot_pending implies it is meaningful — no unset-sentinel guard
         // (which would collide with a legitimate now==0 on a test clock).
+        // The resume fold is exempt: it is optional (the next block ends the
+        // HOLD without it), so a peer that does not answer it is not behind.
         const bool stateful_stalled =
-            m_snapshot_pending
+            m_snapshot_pending && !m_resume_fold_pending
             && (now - m_snapshot_asked_at) >= kStatefulStallGraceMs;
         if (m_stateful_stall_fn) m_stateful_stall_fn(stateful_stalled);
         wallclock_reask_tick(now);
@@ -726,6 +729,10 @@ public:
     ///     over a churning pool; a lost request now costs seconds.
     ///   * STRIKE PHASE, past the grace: the pre-existing re-ask through the
     ///     rotate+demote seam every kStatefulReaskIntervalMs, unchanged.
+    ///     The resume fold never enters it: the request is optional (the next
+    ///     block ends the HOLD without it), so past kStatefulStallGraceMs it
+    ///     stays on the fast phase's no-strike re-send, one per
+    ///     kFastReaskMaxMs.
     ///
     /// REWARD-SAFE: same request, same hash; a reply to any ask is matched by
     /// the unchanged m_snapshot_hash and DIP-4 self-checked before it folds. A
@@ -738,7 +745,7 @@ public:
     {
         if (!m_snapshot_pending) return;
         const int64_t silent = now - m_snapshot_asked_at;
-        if (silent >= kStatefulStallGraceMs) {
+        if (silent >= kStatefulStallGraceMs && !m_resume_fold_pending) {
             if (m_reask_snapshot
                 && now - m_last_wallclock_reask >= kStatefulReaskIntervalMs) {
                 m_last_wallclock_reask = now;
@@ -771,9 +778,12 @@ public:
                  << " of the " << (m_ondemand_pending ? "ON-DEMAND " : "")
                  << "masternode-list request at h=" << m_snapshot_height
                  << " after " << (silent / 1000) << "s — rotating carrier, no"
-                    " strike (dashd 2 s-doubling stall schedule; the striking"
-                    " re-ask takes over at " << (kStatefulStallGraceMs / 1000)
-                 << "s)";
+                    " strike (dashd 2 s-doubling stall schedule; "
+                 << (m_resume_fold_pending
+                         ? std::string("the resume fold is never struck)")
+                         : "the striking re-ask takes over at "
+                               + std::to_string(kStatefulStallGraceMs / 1000)
+                               + "s)");
         m_request_snapshot(m_snapshot_hash);
     }
 
@@ -961,11 +971,12 @@ public:
     ///     With the cursor ON the tip and a coin-P2P peer handshaked,
     ///     maybe_arm_resume_fold() asks for the list at the restored cursor;
     ///     otherwise, if the ordinary fold schedule lands one first, it counts.
-    ///     The resume fold counts only when it moved nothing: zero
-    ///     flipped_to_invalid, zero flipped_to_valid and zero sml_only. A
-    ///     resume fold that moved any of them is applied like any fold, and
-    ///     the HOLD stays until the next applied block
-    ///     (m_resume_fold_changed).
+    ///     The resume fold counts only when the list and the restored set
+    ///     agree in both directions: zero flipped_to_invalid, zero
+    ///     flipped_to_valid, zero sml_only (list entries the set lacks) and
+    ///     zero set_only (set entries the list lacks). A resume fold with any
+    ///     of them non-zero is applied like any fold, and the HOLD stays until
+    ///     the next applied block (m_resume_fold_changed).
     ///
     /// Worst case - cursor at the tip and no ready peer, or the ready-peers
     /// seam unwired - this costs one block interval (~2.5 min) waiting for the
@@ -3821,22 +3832,41 @@ public:
         m_off_window.fold_complete(m_now());
         if (m_state != State::Bridging) return true;
 
-        // THE RESUME FOLD is the HOLD's evidence only when it moved nothing
-        // in the restored set: flipped_to_invalid == 0, flipped_to_valid == 0
-        // and sml_only == 0. A list that moved any of them is applied as
-        // above, and the HOLD stays until the next applied block.
+        // THE RESUME FOLD is the HOLD's evidence only when the list and the
+        // restored set agree in both directions: flipped_to_invalid == 0,
+        // flipped_to_valid == 0, sml_only == 0 (no list entry the set lacks)
+        // and set_only == 0 (no set entry the list lacks). A list with any of
+        // them non-zero is applied as above, and the HOLD stays until the
+        // next applied block.
+        //
+        // set_only compares against the whole set because the machine holds
+        // exactly the registered set the list carries: an entry leaves
+        // m_entries only when its collateral is spent or a ProRegTx re-uses
+        // that collateral (mn_state_machine.hpp apply_block), which is when
+        // Dash Core drops it from its list; a revoked or PoSe-banned entry
+        // stays in both with isValid=false.
+        //
+        // The block this reply describes is the block the tip still holds:
+        // pump() drops the resume fold on any header change at or above the
+        // restored height, and HeaderChain calls on_tip_changed (and main_dash
+        // pump() in it) synchronously on the io thread that also delivers
+        // this reply, so no reply is handled between a header change and
+        // that pump().
         if (resume) {
             const auto& s = m_last_fold_sync;
+            const size_t set_only = count_set_only(*sml);
             m_resume_fold_changed = s.flipped_to_invalid != 0
                                     || s.flipped_to_valid != 0
-                                    || s.sml_only != 0;
+                                    || s.sml_only != 0
+                                    || set_only != 0;
             LOG_INFO << "[MN-CKPT] resume fold at h=" << h
                      << ": flipped_to_invalid=" << s.flipped_to_invalid
                      << " flipped_to_valid=" << s.flipped_to_valid
                      << " sml_only=" << s.sml_only
+                     << " set_only=" << set_only
                      << (m_resume_fold_changed
-                             ? " — the list moved the restored set: applied,"
-                               " resume HOLD kept until the next block"
+                             ? " — the list and the restored set differ:"
+                               " applied, resume HOLD kept until the next block"
                              : " — the list matches the restored set: resume"
                                " HOLD released");
         }
@@ -3950,9 +3980,10 @@ private:
     // cursor is exactly at the height the list describes), then
     // on_historical_snapshot(), which DIP-4-authenticates the reply against
     // that block's committed cbTx root and applies it with apply_fold(). A
-    // reply that moved nothing (zero flipped_to_invalid, flipped_to_valid and
-    // sml_only) releases the HOLD; a reply that moved any of them is applied
-    // and the HOLD stays until the next applied block.
+    // reply that agrees with the restored set in both directions (zero
+    // flipped_to_invalid, flipped_to_valid, sml_only and set_only) releases
+    // the HOLD; any other reply is applied and the HOLD stays until the next
+    // applied block.
     //
     // Asked only when ALL of these hold:
     //   * the ready-peers seam is wired and reports at least one handshaked
@@ -3961,8 +3992,11 @@ private:
     //   * the restored cursor equals the header tip (below the tip, the first
     //     applied body falsifies the set at no extra cost);
     //   * no fold and no block body is outstanding;
-    //   * this arm has not asked for it yet (one per restore: a refused reply
-    //     keeps the HOLD, and the next block releases it).
+    //   * this arm has not armed it yet (one arm per restore: a refused reply
+    //     keeps the HOLD, and the next block releases it). The one arm's
+    //     request is re-sent on the no-strike fast schedule while it is
+    //     unanswered (wallclock_reask_tick()); it never strikes a peer and
+    //     never raises the stall signal, because the request is optional.
     // pump() and service_tick() both call it, so a peer that completes its
     // handshake after the first pump is seen within one service interval.
     //
@@ -4226,6 +4260,18 @@ public:
             if (it->second.isValid) ++n;
         }
         return n;
+    }
+
+    /// Entries of the machine's set whose proRegTxHash the list does not
+    /// carry. Counted over distinct hashes, so a list that repeats an entry
+    /// does not stand in for one it lacks.
+    size_t count_set_only(const vendor::CSimplifiedMNList& sml) const
+    {
+        std::set<uint256> carried;
+        for (const auto& e : sml.mnList)
+            if (m_machine.entries().count(e.proRegTxHash))
+                carried.insert(e.proRegTxHash);
+        return m_machine.size() - carried.size();
     }
 
     /// The ON-DEMAND fold's own line, in every report and on the published
@@ -5232,8 +5278,8 @@ public:
     /// THE RESUME FOLD (maybe_arm_resume_fold()). Unset seam = never asked.
     ReadyPeersFn m_ready_peers;
     bool     m_resume_fold_pending{false};  // the outstanding fold is the resume fold
-    bool     m_resume_fold_asked{false};    // asked once for this restore
-    bool     m_resume_fold_changed{false};  // the resume fold moved the set
+    bool     m_resume_fold_asked{false};    // armed once for this restore
+    bool     m_resume_fold_changed{false};  // the resume fold's list differs from the set
     /// The last applied fold's sync_validity_from_sml() counts.
     MnStateMachine::SyncFromSmlResult m_last_fold_sync{};
 
