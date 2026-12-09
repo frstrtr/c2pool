@@ -43,7 +43,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # against the direct computation (forests, the chain_len cap, the job
     # producer's sessions, threads). Same folding rule.
     # remembered_txs_cap_test.cpp: per-peer remembered-tx byte cap (LTC #1586 port). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp)
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp send_shares_lock_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -57,9 +57,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     gtest_add_tests(dgb_share_test "" AUTO)
 
-    # D-DGB.RACE913 lock-scope guard reads the shipped node.cpp source.
+    # D-DGB.RACE913 lock-scope guard reads the shipped node.cpp source;
+    # send_shares_lock_test.cpp reads node.cpp and node.hpp.
     target_compile_definitions(dgb_share_test PRIVATE
-        DGB_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
+        DGB_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"
+        DGB_NODE_HPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.hpp")
 
     # #1131 source-structural KAT: verified.remove(bad) must borrow
     # (owns_data=false), not own -- folded into this EXISTING allowlisted target
