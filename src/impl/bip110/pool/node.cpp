@@ -1253,8 +1253,8 @@ uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
     // This prevents building a self-reinforcing fork that never joins
     // the main chain.
     if (!m_best_share_hash.IsNull() && m_tracker.verified.contains(m_best_share_hash)) {
-        static int log_count = 0;
-        if (log_count++ % 60 == 0) {
+        static std::atomic<int> log_count{0};
+        if (log_count.fetch_add(1, std::memory_order_relaxed) % 60 == 0) {
             auto h = m_tracker.verified.get_height(m_best_share_hash);
             LOG_INFO << "[best_share] using think() result height=" << h
                      << " verified=" << m_tracker.verified.size()
@@ -1278,9 +1278,9 @@ uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
             }
         }
         if (!best.IsNull()) {
-            static int log_count2 = 0;
+            static std::atomic<int> log_count2{0};
             auto best_height = verified.get_height(best);
-            if (log_count2++ % 60 == 0)
+            if (log_count2.fetch_add(1, std::memory_order_relaxed) % 60 == 0)
                 LOG_INFO << "[best_share] fallback VERIFIED head height=" << best_height
                          << " work=" << best_work.GetHex().substr(0, 16)
                          << " verified=" << verified.size()
@@ -1301,8 +1301,8 @@ uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
     // reads the count mirror.
     const size_t peers = m_peer_count.load(std::memory_order_relaxed);
     if (peers > 0) {
-        static int wait_log = 0;
-        if (wait_log++ % 12 == 0)
+        static std::atomic<int> wait_log{0};
+        if (wait_log.fetch_add(1, std::memory_order_relaxed) % 12 == 0)
             LOG_INFO << "[best_share] waiting for verified chain (peers="
                      << peers << " raw="
                      << (m_chain ? m_chain->size() : 0) << ")";
@@ -1322,8 +1322,8 @@ uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
             best_height = h;
         }
     }
-    static int raw_log = 0;
-    if (raw_log++ % 60 == 0)
+    static std::atomic<int> raw_log{0};
+    if (raw_log.fetch_add(1, std::memory_order_relaxed) % 60 == 0)
         LOG_INFO << "[best_share] using RAW head (genesis, no peers) height=" << best_height;
     return best;
 }

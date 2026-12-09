@@ -22,7 +22,8 @@
 //       added, and end on its last best share (run under TSan as well);
 //   [5] source: best_share_hash() takes the shared lock without waiting and
 //       serves published_best_share() when busy; the think-only branch of
-//       run_think publishes its decision;
+//       run_think publishes its decision; the elector's log counters are
+//       atomic (readers elect concurrently under the shared lock);
 //   [6] a loaded chain: the constructor publishes its best share right after
 //       load_persisted_shares(), so a reader while the first think() holds
 //       the lock gets the loaded head (source pin + the step run directly).
@@ -262,6 +263,11 @@ int run_bip110_best_share_lock_checks()
         bexpect("[5] busy: the published best share",
                 body.find("return published_best_share();") != std::string::npos);
         bexpect("[5] it never reads m_tracker itself", body.find("m_tracker.") == std::string::npos);
+        // Readers elect concurrently under the shared lock: the elector's
+        // counters are atomic.
+        const std::string elect = function_body(src, "uint256 NodeImpl::best_share_hash_locked(bool& is_verified)");
+        bexpect("[5] the elector keeps no plain static counter",
+                !elect.empty() && elect.find("static int ") == std::string::npos);
         const auto at_think = src.find("m_best_share_hash = result.best;\n            }\n");
         const auto at_pub = src.find("(void)best_share_hash_and_publish();", at_think);
         bexpect("[5] run_think's think-only branch publishes its decision",
