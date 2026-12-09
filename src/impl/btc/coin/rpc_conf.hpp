@@ -19,6 +19,7 @@
 // without dragging the coin config in.
 // ---------------------------------------------------------------------------
 
+#include <core/host_port.hpp>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -98,19 +99,19 @@ inline bool load_rpc_conf(const std::string& path, RpcConf& out)
     return !out.user.empty() && !out.pass.empty();
 }
 
-// Apply a "--coin-rpc HOST:PORT" endpoint override. Endpoint only -- carries no
-// secret, so it is safe on the process table. A bare "HOST" leaves the port at
+// Apply a "--coin-rpc HOST[:PORT]" endpoint override. Endpoint only -- carries
+// no secret, so it is safe on the process table. Split by core::parse_host_port:
+// "HOST:PORT", "[V6]:PORT", "[V6]", a bare "HOST" and a bare "V6" (two or more
+// colons, no brackets) are accepted; a form without a port leaves the port at
 // whatever the conf/default supplied; an empty argument is a no-op.
 inline void apply_endpoint_override(const std::string& hostport, RpcConf& out)
 {
     if (hostport.empty()) return;
-    const auto colon = hostport.rfind(':');
-    if (colon == std::string::npos) { out.host = hostport; return; }
-    out.host = hostport.substr(0, colon);
-    const std::string p = hostport.substr(colon + 1);
+    const auto hp = core::parse_host_port(hostport);
+    out.host = hp.host;
     // Junk port (e.g. --coin-rpc host:notaport) is IGNORED, never a throw/abort:
-    // parse_port leaves out.port unchanged so the conf/default value stands.
-    conf_detail::parse_port(p, out.port);
+    // the port stays unchanged so the conf/default value stands.
+    if (hp.port) out.port = *hp.port;
 }
 
 } // namespace coin

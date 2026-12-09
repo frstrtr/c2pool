@@ -154,3 +154,36 @@ TEST(BtcRpcConf, MalformedEndpointOverrideNoThrow) {
     EXPECT_EQ(c.host, "10.0.0.9");  // host applied
     EXPECT_EQ(c.port, 8332);        // junk port ignored, prior value stands
 }
+
+// 9) #965: --coin-rpc with an IPv6 literal. Split by core::parse_host_port
+// (Bitcoin Core SplitHostPort rules): "[V6]:PORT" sets host and port; "[V6]"
+// and a bare multi-colon "V6" set the host and leave the port.
+TEST(BtcRpcConf, EndpointOverrideIPv6) {
+    btc::coin::RpcConf c;
+    c.user = "u"; c.pass = "p"; c.port = 8332;
+
+    btc::coin::apply_endpoint_override("[2001:db8::7]:18332", c);
+    EXPECT_EQ(c.host, "2001:db8::7");
+    EXPECT_EQ(c.port, 18332);
+
+    btc::coin::apply_endpoint_override("[::ffff:127.0.0.1]:8332", c);
+    EXPECT_EQ(c.host, "::ffff:127.0.0.1");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("2001:db8::8", c);   // bare v6: no port
+    EXPECT_EQ(c.host, "2001:db8::8");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("::1", c);
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("[::1]", c);
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+
+    EXPECT_NO_THROW({ btc::coin::apply_endpoint_override("[::1]:notaport", c); });
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);        // junk port ignored, prior value stands
+    EXPECT_TRUE(c.armed());
+}
