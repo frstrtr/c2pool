@@ -17,6 +17,11 @@ name: runner-drop-detector
 # conclusion==failure (not cancelled -- steps=0 is ambiguous, workflow
 # concurrency-cancels also show steps=0) and only when the run is still on
 # its FIRST attempt (live .run_attempt==1).
+#
+# REPORTING: same rule. Only conclusion==failure steps=0 jobs are reported
+# (issue comment + red exit); other steps=0 jobs are listed in the job log
+# and step summary as informational. Each job URL is reported once: URLs
+# already in the open issue's body or comments are skipped.
 
 on:
   schedule:
@@ -47,8 +52,8 @@ jobs:
           # read as "0 drops, fleet clean". api_json fetches to a file and
           # checks the expected shape with jq -e before anything consumes it.
           api_err=""
-          api_json() { # api_json <api-path> <jq-shape-check> <outfile>
-            if ! gh api "$1" > "$3" 2> api.err; then
+          api_json() { # api_json <api-path> <jq-shape-check> <outfile> [gh api flags...]
+            if ! gh api "${@:4}" "$1" > "$3" 2> api.err; then
               api_err="gh api $1 failed: $(head -c 300 api.err | tr '\n' ' ')"; return 1
             fi
             if ! jq -e "$2" "$3" > /dev/null 2>&1; then
@@ -93,14 +98,26 @@ jobs:
             echo "No steps=0 drops in window. Runner fleet clean."
             exit 0
           fi
-          echo "::group::Drops by runner"; cut -f1 drops.tsv | sort | uniq -c | sort -rn; echo "::endgroup::"
-          body="Automated detector found ${n} completed job(s) with steps=0 (runner accepted but never ran the body) in the last ${WINDOW_MIN} min.\n\nBy runner:\n"
-          body+=$(cut -f1 drops.tsv | sort | uniq -c | sort -rn | sed 's/^/    /')
-          body+="\n\nJobs:\n"
-          while IFS=$'\t' read -r runner concl url name run_id run_attempt; do
-            echo "::error title=steps=0 drop on ${runner}::${name} (${concl}) ${url}"
-            body+="- ${runner}: ${name} (${concl}) ${url}\n"
-          done < drops.tsv
+          # Only conclusion==failure is a drop. Other steps=0 jobs (mostly
+          # concurrency-cancels) are informational: log + step summary only.
+          awk -F'\t' '$2=="failure"' drops.tsv > fail.tsv
+          awk -F'\t' '$2!="failure"' drops.tsv > info.tsv
+          nf=$(wc -l < fail.tsv | tr -d ' ')
+          ni=$(wc -l < info.tsv | tr -d ' ')
+          echo "steps0_failure=$nf steps0_informational=$ni"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "$ni" -gt 0 ]; then
+            echo "### Informational: ${ni} non-failure steps=0 job(s), not reported" >> "$summary"
+            echo "::group::Informational: ${ni} non-failure steps=0 job(s), not reported"
+            while IFS=$'\t' read -r runner concl url name _; do
+              echo "- ${runner}: ${name} (${concl}) ${url}" | tee -a "$summary"
+            done < info.tsv
+            echo "::endgroup::"
+          fi
+          if [ "$nf" -eq 0 ]; then
+            echo "No failure steps=0 drops in window (${ni} informational)."
+            exit 0
+          fi
 
           # --- Auto-rerun backstop -------------------------------------------
           # Rerun each reaped (failure) leg ONCE. Guard on the LIVE run attempt
@@ -117,13 +134,47 @@ jobs:
               reran="${reran}\n- run ${run_id}: ${name} on ${runner} -> auto-reran (attempt 2 green = reap-rerun, not first-pass)"
             fi
           done < drops.tsv
-          if [ -n "$reran" ]; then
-            body+="\n\nAuto-rerun backstop fired (rerun-green != first-pass green):${reran}\n"
-          fi
           # -------------------------------------------------------------------
 
           title="runner steps=0 drops detected"
           existing=$(gh issue list --repo "$REPO" --state open --search "$title in:title" --json number --jq ".[0].number" 2>/dev/null || true)
+          # Report each job once (html_url is unique per job attempt): skip URLs
+          # already in the open issue's body or comments.
+          : > seen.txt
+          if [ -n "$existing" ]; then
+            if ! api_json "repos/$REPO/issues/$existing" 'type=="object" and has("body")' issue.json || \
+               ! api_json "repos/$REPO/issues/$existing/comments?per_page=100" 'type=="array" and all(.[]; type=="array")' comments.json --paginate --slurp; then
+              echo "::error title=detector blind::${api_err}"; exit 3
+            fi
+            { jq -r '.body // empty' issue.json; jq -r '.[][].body // empty' comments.json; } > seen.txt
+          fi
+          : > new.tsv
+          while IFS=$'\t' read -r runner concl url name _; do
+            # -w: .../job/123 must not match .../job/1234.
+            if grep -qwF -- "$url" seen.txt; then
+              echo "already reported on #${existing}: ${runner}: ${name} (${concl}) ${url}"
+            else
+              printf '%s\t%s\t%s\t%s\n' "$runner" "$concl" "$url" "$name" >> new.tsv
+            fi
+          done < fail.tsv
+          nn=$(wc -l < new.tsv | tr -d ' ')
+          echo "steps0_failure_new=$nn"
+          if [ "$nn" -eq 0 ]; then
+            echo "All ${nf} failure steps=0 drop(s) already reported on #${existing}; no new comment."
+            exit 0
+          fi
+
+          echo "::group::New drops by runner"; cut -f1 new.tsv | sort | uniq -c | sort -rn; echo "::endgroup::"
+          body="Automated detector found ${nn} new failed job(s) with steps=0 (runner accepted but never ran the body) in the last ${WINDOW_MIN} min.\n\nBy runner:\n"
+          body+=$(cut -f1 new.tsv | sort | uniq -c | sort -rn | sed 's/^/    /')
+          body+="\n\nJobs:\n"
+          while IFS=$'\t' read -r runner concl url name _; do
+            echo "::error title=steps=0 drop on ${runner}::${name} (${concl}) ${url}"
+            body+="- ${runner}: ${name} (${concl}) ${url}\n"
+          done < new.tsv
+          if [ -n "$reran" ]; then
+            body+="\n\nAuto-rerun backstop fired (rerun-green != first-pass green):${reran}\n"
+          fi
           if [ -n "$existing" ]; then
             printf "%b" "$body" | gh issue comment "$existing" --repo "$REPO" --body-file -
           else
