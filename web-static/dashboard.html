@@ -2537,6 +2537,7 @@
                                 <th>Version</th>
                                 <th>Direction</th>
                                 <th>Uptime</th>
+                                <th>TxPool</th>
                             </tr>
                         </thead>
                         <tbody id="peers_tbody">
@@ -6145,7 +6146,21 @@
             return rows.slice(0, shown);
         }
 
+        // #2601: a peer's TxPool cell, from /peer_txpool_sizes keyed by the
+        // same address string /peer_list gives the row (both masked the same
+        // way for a non-local viewer). No entry, or no number, shows "–",
+        // never 0.
+        function peerTxpoolText(sizes, address) {
+            if (!sizes || typeof sizes !== 'object' || typeof address !== 'string')
+                return '\u2013';
+            if (!Object.prototype.hasOwnProperty.call(sizes, address))
+                return '\u2013';
+            var n = sizes[address];
+            return (typeof n === 'number' && isFinite(n)) ? String(n) : '\u2013';
+        }
+
         function loadPeers() {
+            d3.json('../peer_txpool_sizes', function(txpoolSizes) {
             d3.json('../peer_list', function(peers) {
                 d3.select('#peers_loading').style('display', 'none');
                 d3.select('#peers_tbody').selectAll('tr').remove();
@@ -6153,7 +6168,7 @@
                 if (!peers || peers.length === 0) {
                     var tr = d3.select('#peers_tbody').append('tr');
                     tr.append('td')
-                        .attr('colspan', '4')
+                        .attr('colspan', '5')
                         .style('text-align', 'center')
                         .style('color', 'var(--text-muted)')
                         .text('No peers connected');
@@ -6177,6 +6192,7 @@
                             '<span style="color: var(--info)">⬆ Outgoing</span>';
                     });
                 tr.append('td').text(function(p) { return format_duration(p.uptime || 0); });
+                tr.append('td').text(function(p) { return peerTxpoolText(txpoolSizes, p.address); });
                 
                 // Update P2Pool peer count and stats
                 d3.select('#p2pool_peers_count').text(peers.length);
@@ -6184,6 +6200,7 @@
                 var outgoing = peers.length - incoming;
                 d3.select('#p2pool_connections').text(peers.length);
                 d3.select('#p2pool_direction').text(incoming + ' / ' + outgoing);
+            });
             });
         }
         

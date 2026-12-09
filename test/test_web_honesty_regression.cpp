@@ -2323,3 +2323,55 @@ TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
     EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
         << "the MWEB chip is computed but never rendered";
 }
+
+// #2601: the P2Pool Nodes table's TxPool column comes from /peer_txpool_sizes,
+// joined on the address string /peer_list gives the row (masked the same way
+// for a non-local viewer). A peer with no entry, or no number, shows "–",
+// never 0.
+TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMissing) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+
+    // The header: TxPool follows Uptime in the peers table.
+    const auto thead = html.find("<th>Address</th>");
+    ASSERT_NE(thead, std::string::npos);
+    const auto tbody = html.find("<tbody id=\"peers_tbody\">", thead);
+    ASSERT_NE(tbody, std::string::npos);
+    const std::string head = html.substr(thead, tbody - thead);
+    const auto uptime = head.find("<th>Uptime</th>");
+    const auto txpool = head.find("<th>TxPool</th>");
+    ASSERT_NE(uptime, std::string::npos);
+    EXPECT_NE(txpool, std::string::npos) << "the peers table has no TxPool column";
+    EXPECT_GT(txpool, uptime);
+
+    // The helper: own-key lookup, numbers only, "–" otherwise.
+    const auto hs = html.find("function peerTxpoolText(sizes, address)");
+    ASSERT_NE(hs, std::string::npos) << "peerTxpoolText() is gone";
+    const auto he = html.find("\n        function loadPeers()", hs);
+    ASSERT_NE(he, std::string::npos);
+    const std::string helper = html.substr(hs, he - hs);
+    EXPECT_NE(helper.find("Object.prototype.hasOwnProperty.call(sizes, address)"), std::string::npos)
+        << "the join must be on the row's own address key";
+    EXPECT_NE(helper.find("typeof n === 'number' && isFinite(n)"), std::string::npos);
+    std::size_t dashes = 0;
+    for (auto at = helper.find("return '\\u2013';"); at != std::string::npos;
+         at = helper.find("return '\\u2013';", at + 1))
+        ++dashes;
+    EXPECT_EQ(dashes, 2u) << "no map / no entry must return the en dash";
+    EXPECT_NE(helper.find(": '\\u2013';"), std::string::npos) << "a non-number must show the en dash";
+    EXPECT_EQ(helper.find("|| 0"), std::string::npos) << "a missing entry must not read as 0";
+
+    // loadPeers fetches the sizes and fills the cell from the row's address.
+    const auto ls = html.find("function loadPeers()");
+    ASSERT_NE(ls, std::string::npos);
+    const auto le = html.find("\n        function ", ls + 1);
+    ASSERT_NE(le, std::string::npos);
+    const std::string load = html.substr(ls, le - ls);
+    EXPECT_NE(load.find("d3.json('../peer_txpool_sizes', function(txpoolSizes)"), std::string::npos);
+    EXPECT_NE(load.find("peerTxpoolText(txpoolSizes, p.address)"), std::string::npos);
+    EXPECT_NE(load.find(".attr('colspan', '5')"), std::string::npos)
+        << "the 'No peers connected' row must span the five columns";
+}
