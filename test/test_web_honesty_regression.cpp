@@ -2359,15 +2359,16 @@ TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMi
     // otherwise.
     const auto hs = html.find("function peerTxpoolText(sizes, address, addressCounts)");
     ASSERT_NE(hs, std::string::npos) << "peerTxpoolText() is gone";
-    const auto he = html.find("\n        function loadPeers()", hs);
+    const auto he = html.find("\n        var peersLoadGen = 0;", hs);
     ASSERT_NE(he, std::string::npos);
     const std::string helper = squeeze(html.substr(hs, he - hs));
     EXPECT_NE(helper.find("if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"),
               std::string::npos) << "no entry must show the en dash";
     EXPECT_NE(helper.find("if(addressCounts&&addressCounts[address]>1)return'\\u2013';"),
               std::string::npos) << "an address on more than one row must show the en dash";
-    EXPECT_NE(helper.find("return(typeofn==='number'&&isFinite(n))?String(n):'\\u2013';"),
-              std::string::npos) << "a non-number must show the en dash";
+    EXPECT_NE(helper.find("return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';"),
+              std::string::npos) << "a non-number or a negative must show the en dash";
+    EXPECT_EQ(helper.find("String(n)"), std::string::npos) << "bytes are shown with a unit";
     EXPECT_NE(helper.find("if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"),
               std::string::npos) << "no map must show the en dash";
     EXPECT_EQ(helper.find("||0"), std::string::npos) << "a missing entry must not read as 0";
@@ -2390,4 +2391,17 @@ TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMi
     EXPECT_NE(load.find("peersShown=true;fillTxpool();"), std::string::npos);
     EXPECT_NE(load.find(".attr('colspan','5')"), std::string::npos)
         << "the 'No peers connected' row must span the five columns";
+    // Only the latest loadPeers() call fills the TxPool cells.
+    EXPECT_NE(html.find("var peersLoadGen = 0;\n        function loadPeers()"), std::string::npos);
+    EXPECT_NE(load.find("vargen=++peersLoadGen;"), std::string::npos);
+    EXPECT_NE(load.find("functionfillTxpool(){if(gen!==peersLoadGen)return;"), std::string::npos)
+        << "an older call's sizes must not land in newer rows";
+
+    // The unit formatter: decimal B / kB / MB.
+    const auto fs = html.find("function format_txpool_bytes(n)");
+    ASSERT_NE(fs, std::string::npos);
+    const std::string fmt = squeeze(html.substr(fs, hs - fs));
+    EXPECT_NE(fmt.find("if(n<1000)returnMath.round(n)+'B';"), std::string::npos);
+    EXPECT_NE(fmt.find("if(n<1000000)return(n/1000).toFixed(1)+'kB';"), std::string::npos);
+    EXPECT_NE(fmt.find("return(n/1000000).toFixed(2)+'MB';"), std::string::npos);
 }

@@ -6152,6 +6152,13 @@
         // never 0. A masked address can stand for more than one peer (the
         // mask drops the port), so an address that appears on more than one
         // row shows "–" too: the map holds one number for all of them.
+        // The number is the bytes this node remembers for the peer (p2pool
+        // remembered_txs_size), shown in decimal units: B, kB, MB.
+        function format_txpool_bytes(n) {
+            if (n < 1000) return Math.round(n) + ' B';
+            if (n < 1000000) return (n / 1000).toFixed(1) + ' kB';
+            return (n / 1000000).toFixed(2) + ' MB';
+        }
         function peerTxpoolText(sizes, address, addressCounts) {
             if (!sizes || typeof sizes !== 'object' || typeof address !== 'string')
                 return '\u2013';
@@ -6160,15 +6167,19 @@
             if (addressCounts && addressCounts[address] > 1)
                 return '\u2013';
             var n = sizes[address];
-            return (typeof n === 'number' && isFinite(n)) ? String(n) : '\u2013';
+            return (typeof n === 'number' && isFinite(n) && n >= 0) ? format_txpool_bytes(n) : '\u2013';
         }
 
+        var peersLoadGen = 0;
         function loadPeers() {
             // Both requests go out at once. The rows never wait on
             // /peer_txpool_sizes: they render with "–" and the TxPool cells
-            // are filled when (and if) the sizes arrive.
+            // are filled when (and if) the sizes arrive. Only the latest
+            // call fills: an older call's sizes never land in newer rows.
+            var gen = ++peersLoadGen;
             var txpoolSizes = null, peersShown = false, addressCounts = {};
             function fillTxpool() {
+                if (gen !== peersLoadGen) return;
                 d3.select('#peers_tbody').selectAll('td.peer-txpool')
                     .text(function(p) { return peerTxpoolText(txpoolSizes, p.address, addressCounts); });
             }
