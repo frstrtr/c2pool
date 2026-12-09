@@ -452,6 +452,9 @@ public:
         return m_cache.size();
     }
 
+    /// Whether the view has a store (a UTXOViewDB) under it.
+    bool has_store() const { return m_base != nullptr; }
+
     /// Best block from the backing DB.
     uint256 get_best_block() const {
         std::shared_lock<std::shared_mutex> lock(m_mu);

@@ -66,8 +66,9 @@
 ///               base block sits at cycleHeight + quorumIndex. A cycle where
 ///               some index's DKG failed makes dashd fall back to the
 ///               previous cycle's commitment for that index; we cannot see
-///               "mined until" from the active set, so that case fails
-///               closed (unselectable => drop) instead of guessing.
+///               "mined until" from the active set, so that case selects
+///               nothing (QuorumNotHeld, see select_rotated_quorum) instead
+///               of guessing.
 ///
 ///   signHash  = SHA256d(u8(llmqType) || quorumHash || requestId || txid)
 ///               -- llmq::SignHash (src/llmq/signhash.h), msgHash is the
@@ -81,9 +82,13 @@
 ///
 /// FAIL-CLOSED. Every entry point returns false / nullopt when anything is
 /// uncertain: unknown cycleHash, cycle not at a dkgInterval boundary, no
-/// candidate at the designated quorumIndex, out-of-range signer. A refusal
-/// keeps m_islock_outpoints exactly as it was; an erroneous acceptance would
-/// hand a hostile peer our template's tx list.
+/// candidate at the designated quorumIndex, out-of-range signer. Only a
+/// signature that verifies against the designated quorum adopts a lock.
+/// classify_islock (below) tells the refusals apart: a lock that fails Dash
+/// Core's pre-signature checks (Invalid) or a signature that fails against a
+/// quorum we hold (BadSignature) is revoked; a lock that passes those checks
+/// but names a quorum we do not hold (QuorumNotHeld) keeps only its relay-lane
+/// outpoint exclusion (Mempool::keep_unverifiable_islock).
 
 #include <impl/dash/coin/chainlock_verify.hpp>   // sha256d_of, build_sign_hash, QuorumCandidate
 #include <impl/dash/coin/dkg_commitments.hpp>    // LlmqParamsView, kLlmq60_75, LlmqNetwork
@@ -92,6 +97,8 @@
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -184,6 +191,15 @@ select_rotated_quorum(const LlmqParamsView& p,
     // DKG leaves one index on the previous cycle). Compare against the full
     // count; the loop below decides membership.
     if (signer >= p.signing_active_quorum_count) return std::nullopt;
+    // A cycle without a quorum at the designated index selects nothing here,
+    // so classify_islock answers QuorumNotHeld for such a lock (its relay-lane
+    // outpoint exclusion is kept, nothing else). Dash Core instead takes the
+    // last commitment mined for that index before the cycle: ScanQuorums'
+    // rotated arm (llmq/quorumsman.cpp:260-265@v24.0.5) ->
+    // GetMinedCommitmentsIndexedUntilBlock -> GetLastMinedCommitmentsPerQuorum
+    // IndexUntilBlock -> GetLastMinedCommitmentsByQuorumIndexUntilBlock
+    // (llmq/blockprocessor.cpp:808-826, :791-806, :743-789@v24.0.5). That
+    // fallback is a separate parity item (#118).
     for (const auto* c : cycle_set)
         if (static_cast<uint64_t>(c->quorum_index) == signer) return *c;
     return std::nullopt;
@@ -221,8 +237,67 @@ build_islock_sign_target(const LlmqParamsView& p,
     return t;
 }
 
-/// Which quorum set verified an isdlock (None = refused).
+/// Which quorum set verified an isdlock (None = not verified).
 enum class IslockVerifyPass : uint8_t { None = 0, Active = 1, Previous = 2 };
+
+/// What the verifier decided about one isdlock; CoinStateMaintainer::
+/// on_new_isdlock acts on it.
+///   * Verified      the designated quorum's signature verifies: adopted.
+///   * BadSignature  a quorum we hold was selected (either pass) and the
+///                   signature does not verify against it: refused, the relay
+///                   lane's effects revoked.
+///   * QuorumNotHeld the lock passes every check Dash Core runs before
+///                   signature work (islock_passes_prechecks), and no quorum we
+///                   hold can be selected for it: an older cycle, the previous
+///                   cycle while the retained set is empty or has aged out, a
+///                   designated index missing from the set. The relay lane's
+///                   outpoint exclusion is kept; nothing else.
+///   * Invalid       fails one of those pre-signature checks: refused, the
+///                   relay lane's effects revoked.
+enum class IslockVerifyResult : uint8_t {
+    Verified      = 0,
+    BadSignature  = 1,
+    QuorumNotHeld = 2,
+    Invalid       = 3,
+};
+
+struct IslockVerifyOutcome {
+    IslockVerifyResult result{IslockVerifyResult::Invalid};
+    IslockVerifyPass   pass{IslockVerifyPass::None};
+};
+
+/// Dash Core InstantSendLock::MAX_INPUTS = MaxBlockSize() / 41
+/// (instantsend/lock.h:31@v24.0.5), MaxBlockSize() = 2,000,000 with DIP0001
+/// active; the same bound as p2p::MAX_ISDLOCK_INPUTS (decode).
+inline constexpr size_t kIslockMaxInputs = 2'000'000 / 41;
+
+/// The checks Dash Core runs on an isdlock before any signature work
+/// (NetInstantSend::ProcessMessage, instantsend/net_instantsend.cpp:238-288
+/// @v24.0.5), in its order:
+///   * more than MAX_INPUTS inputs (:250-256);
+///   * TriviallyValid (:260 -> :64-72; instantsend/lock.cpp:30-39): a non-null
+///     txid, at least one input, at most MAX_INPUTS, no input twice;
+///   * cycleHash names a block Core knows (:267-272, ResolveCycleHeight
+///     :74-87, LookupBlockIndex). `cycle_height` is that block's height in our
+///     header chain, nullopt when the header chain does not hold it;
+///   * that height is on a dkgInterval boundary of the InstantSend LLMQ
+///     (:274-279, ValidateDeterministicCycleHeight :89-101).
+/// The version byte is checked by the isdlock handler before either lane.
+inline bool islock_passes_prechecks(const LlmqParamsView& p,
+                                    const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                    const uint256& txid,
+                                    std::optional<uint32_t> cycle_height)
+{
+    if (txid.IsNull() || inputs.empty() || inputs.size() > kIslockMaxInputs) return false;
+    if (inputs.size() > 1) {
+        std::vector<std::pair<uint256, uint32_t>> sorted(inputs);
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return false;
+    }
+    if (!cycle_height) return false;
+    if (!p.use_rotation || p.dkg_interval == 0) return false;
+    return *cycle_height % p.dkg_interval == 0;
+}
 
 /// How long a retired rotated quorum stays usable as a candidate: its base
 /// block may be at most this far below the tip. A cycle's quorums sit at
@@ -255,6 +330,42 @@ inline uint32_t previous_cycle_max_age(const LlmqParamsView& p)
 /// cycle before the named one); it widens the candidate pool of Core's first
 /// pass to quorums we no longer hold as active. `verify(pubkey, sign_hash)` is
 /// the BLS check.
+///
+/// The outcome is Verified (with its pass), BadSignature when a quorum was
+/// selected in either pass and no selected quorum verifies the signature, or
+/// QuorumNotHeld when neither pass selects a quorum. No pre-signature checks
+/// here (classify_islock runs them first).
+template <typename ActiveFn, typename PreviousFn, typename VerifyFn>
+    requires std::is_invocable_v<ActiveFn&> && std::is_invocable_v<PreviousFn&>
+IslockVerifyOutcome
+select_and_verify_islock(const LlmqParamsView& p, ActiveFn&& active, PreviousFn&& previous,
+                         uint32_t tip_height, uint32_t cycle_height,
+                         const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                         const uint256& txid, VerifyFn&& verify)
+{
+    bool selected = false;
+    if (auto t = build_islock_sign_target(p, active(), cycle_height, inputs, txid)) {
+        selected = true;
+        if (verify(t->quorum.quorum_public_key, t->sign_hash))
+            return {IslockVerifyResult::Verified, IslockVerifyPass::Active};
+    }
+
+    const std::vector<RotatedQuorumCandidate> retained = previous();
+    std::vector<RotatedQuorumCandidate> recent;
+    recent.reserve(retained.size());
+    const uint32_t max_age = previous_cycle_max_age(p);
+    for (const auto& c : retained)
+        if (c.base_height <= tip_height && tip_height - c.base_height <= max_age)
+            recent.push_back(c);
+    if (auto t = build_islock_sign_target(p, recent, cycle_height, inputs, txid)) {
+        selected = true;
+        if (verify(t->quorum.quorum_public_key, t->sign_hash))
+            return {IslockVerifyResult::Verified, IslockVerifyPass::Previous};
+    }
+    return {selected ? IslockVerifyResult::BadSignature : IslockVerifyResult::QuorumNotHeld,
+            IslockVerifyPass::None};
+}
+
 template <typename PreviousFn, typename VerifyFn>
     requires std::is_invocable_v<PreviousFn&>
 IslockVerifyPass
@@ -265,21 +376,49 @@ verify_islock_two_pass(const LlmqParamsView& p,
                        const std::vector<std::pair<uint256, uint32_t>>& inputs,
                        const uint256& txid, VerifyFn&& verify)
 {
-    if (auto t = build_islock_sign_target(p, active, cycle_height, inputs, txid);
-        t && verify(t->quorum.quorum_public_key, t->sign_hash))
-        return IslockVerifyPass::Active;
+    return select_and_verify_islock(p, [&active]() -> const std::vector<RotatedQuorumCandidate>& {
+                                        return active;
+                                    },
+                                    std::forward<PreviousFn>(previous), tip_height, cycle_height,
+                                    inputs, txid, std::forward<VerifyFn>(verify))
+        .pass;
+}
 
-    const std::vector<RotatedQuorumCandidate> retained = previous();
-    std::vector<RotatedQuorumCandidate> recent;
-    recent.reserve(retained.size());
-    const uint32_t max_age = previous_cycle_max_age(p);
-    for (const auto& c : retained)
-        if (c.base_height <= tip_height && tip_height - c.base_height <= max_age)
-            recent.push_back(c);
-    if (auto t = build_islock_sign_target(p, recent, cycle_height, inputs, txid);
-        t && verify(t->quorum.quorum_public_key, t->sign_hash))
-        return IslockVerifyPass::Previous;
-    return IslockVerifyPass::None;
+/// The verifier's full decision on one isdlock: Dash Core's pre-signature
+/// checks first (islock_passes_prechecks; a failure is Invalid), then the
+/// two-pass selection and BLS check (select_and_verify_islock). The rule that
+/// separates the two refusals: BadSignature needs a quorum we hold to have
+/// been selected for the lock; QuorumNotHeld is only ever the answer when no
+/// quorum we hold could be selected. `active` and `previous` return the
+/// candidate sets and run only for a lock that passes the checks.
+template <typename ActiveFn, typename PreviousFn, typename VerifyFn>
+    requires std::is_invocable_v<ActiveFn&> && std::is_invocable_v<PreviousFn&>
+IslockVerifyOutcome
+classify_islock(const LlmqParamsView& p, ActiveFn&& active, PreviousFn&& previous,
+                uint32_t tip_height, std::optional<uint32_t> cycle_height,
+                const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                const uint256& txid, VerifyFn&& verify)
+{
+    if (!islock_passes_prechecks(p, inputs, txid, cycle_height)) return {};   // Invalid
+    return select_and_verify_islock(p, std::forward<ActiveFn>(active),
+                                    std::forward<PreviousFn>(previous), tip_height,
+                                    *cycle_height, inputs, txid, std::forward<VerifyFn>(verify));
+}
+
+/// Convenience overload: both candidate sets as ready vectors.
+template <typename VerifyFn>
+IslockVerifyOutcome
+classify_islock(const LlmqParamsView& p,
+                const std::vector<RotatedQuorumCandidate>& active,
+                const std::vector<RotatedQuorumCandidate>& previous,
+                uint32_t tip_height, std::optional<uint32_t> cycle_height,
+                const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                const uint256& txid, VerifyFn&& verify)
+{
+    return classify_islock(
+        p, [&active]() -> const std::vector<RotatedQuorumCandidate>& { return active; },
+        [&previous] { return previous; }, tip_height, cycle_height, inputs, txid,
+        std::forward<VerifyFn>(verify));
 }
 
 /// Convenience overload: the retained candidates as a ready vector.
@@ -295,6 +434,22 @@ verify_islock_two_pass(const LlmqParamsView& p,
     return verify_islock_two_pass(p, active, [&previous] { return previous; },
                                   tip_height, cycle_height, inputs, txid,
                                   std::forward<VerifyFn>(verify));
+}
+
+/// Whether the verifier is ready to decide the locks of the current cycle:
+/// the active set holds `rotated_quorums` quorums of the InstantSend LLMQ, at
+/// least a full signing set (`p.signing_active_quorum_count`: 32 quorums,
+/// llmq/params.h:394@v24.0.5), and the header tip is within `slack` blocks
+/// of `peer_height` (a known one; main_dash passes the median start height
+/// of the handshaked peers, CoinClient::median_peer_start_height). The
+/// coin-P2P lock drain and the lock-file read-back wait for it, each with
+/// its own upper bound on the wait.
+inline bool islock_checker_ready(size_t rotated_quorums, const LlmqParamsView& p,
+                                 uint32_t header_height, uint32_t peer_height,
+                                 uint32_t slack = 2)
+{
+    return rotated_quorums >= p.signing_active_quorum_count && peer_height > 0
+        && static_cast<uint64_t>(header_height) + slack >= peer_height;
 }
 
 /// The LLMQ type used for DIP-24 deterministic InstantSend signing:

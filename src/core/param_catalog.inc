@@ -147,8 +147,9 @@ C2P_PARAM("network.testnet", Network, BOOL, MONEY_RESTART, C_DASH|C_LTC|C_BTC|C_
   C2P_ALIAS("network.testnet", BIN_BTC, "--testnet", FLAG)
   C2P_ALIAS("network.testnet", BIN_BCH, "--testnet", FLAG)
 
-C2P_PARAM("network.regtest", Network, BOOL, MONEY_RESTART, C_DASH|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "regtest network identity")
+C2P_PARAM("network.regtest", Network, BOOL, MONEY_RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "regtest network identity")
   C2P_ALIAS("network.regtest", BIN_DASH, "--regtest", FLAG)
+  C2P_ALIAS("network.regtest", BIN_LTC, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_BTC, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_DGB, "--regtest", FLAG)
   C2P_ALIAS("network.regtest", BIN_BCH, "--regtest", FLAG)
@@ -245,11 +246,20 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+  C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--no-discovery", FLAG)
+
 C2P_PARAM("coin_p2p.discover", CoinP2P, BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "scored/diverse coin-P2P discovery")
   C2P_ALIAS("coin_p2p.discover", BIN_DASH, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_BTC, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_DGB, "--coin-p2p-discover", FLAG)
   C2P_ALIAS("coin_p2p.discover", BIN_BCH, "--coin-p2p-discover", FLAG)
+
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_DGB, LIT, "false", NONE, "coin peer pool: dial only the pinned coin peer")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_DGB, "--coin-p2p-exclusive", FLAG)
 
 C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", HEX8_MAGIC, "wire magic override (regtest)")
   C2P_ALIAS("coin_p2p.magic", BIN_DASH, "--coin-p2p-magic", VALUE)
@@ -257,6 +267,9 @@ C2P_PARAM("coin_p2p.magic", CoinP2P, HEX, MONEY_RESTART, C_DASH|C_DGB, LIT, "", 
 
 C2P_PARAM("coin_p2p.peers", CoinP2P, INT64, RESTART, C_DASH, LIT, "8", NONE, "coin-P2P pool peer count (cap 16)")
   C2P_ALIAS("coin_p2p.peers", BIN_DASH, "--coin-p2p-peers", VALUE)
+
+C2P_PARAM("coin_p2p.tip_body_fanout", CoinP2P, INT64, RESTART, C_DASH, LIT, "3", NONE, "new tip body also requested from up to N peers besides the announcer; first complete body is used (0 = off, max 8)")
+  C2P_ALIAS("coin_p2p.tip_body_fanout", BIN_DASH, "--coin-p2p-tip-body-fanout", VALUE)
 
 C2P_PARAM("coin_p2p.zmq_hashblock", CoinP2P, STRING, RESTART, C_DASH, LIT, "", NONE, "opt-in dashd ZMQ hashblock endpoint")
   C2P_ALIAS("coin_p2p.zmq_hashblock", BIN_DASH, "--coin-zmq-hashblock", VALUE)
@@ -336,6 +349,9 @@ C2P_PARAM("stratum.min_diff", Stratum, DBL, LIVE, C_LTC, LIT, "0.0005", NONE, "s
 
 C2P_PARAM("stratum.max_diff", Stratum, DBL, LIVE, C_LTC, LIT, "65536", NONE, "stratum max difficulty")
   C2P_ALIAS("stratum.max_diff", BIN_LTC, "--stratum-max-diff", VALUE)
+
+C2P_PARAM("stratum.start_difficulty", Stratum, DBL, RESTART, C_DASH, LIT, "1", NONE, "first set_difficulty of a session whose miner names no difficulty (no password d=N, no login +N, no mining.suggest_difficulty); 1 or more is rounded down to a power of two; 0 = the vardiff floor (0.0005); vardiff moves it after shares, below it too. A very slow miner without a hint waits for its first share at this difficulty: the password d=N (or +N) sets a lower start")
+  C2P_ALIAS("stratum.start_difficulty", BIN_DASH, "--stratum-start-difficulty", VALUE)
 
 C2P_PARAM("stratum.target_time", Stratum, DBL, LIVE, C_LTC, LIT, "3.0", NONE, "stratum vardiff target seconds")
   C2P_ALIAS("stratum.target_time", BIN_LTC, "--stratum-target-time", VALUE)
@@ -457,11 +473,13 @@ C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-st
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
 
-C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110, NONE, "", NONE, "loopback-only /api/explorer surface (default on)")
+C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_BTC, NONE, "", NONE, "loopback-only /api/explorer surface (default on)")
   C2P_ALIAS("web.explorer", BIN_DASH, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DASH, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--no-explorer", FLAG_NO_PREFIX)
 
 C2P_PARAM("web.cors_origin", WebOps, STRING, LIVE, C_LTC, LIT, "", NONE, "CORS origin")
   C2P_ALIAS("web.cors_origin", BIN_LTC, "--cors-origin", VALUE)
@@ -682,6 +700,9 @@ C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "non
 
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)
+
+C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
+  C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
 
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)

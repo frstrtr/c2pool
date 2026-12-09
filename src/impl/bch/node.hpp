@@ -23,6 +23,7 @@
 #include "config.hpp"
 #include "share.hpp"
 #include "share_tracker.hpp"
+#include "pool_hashrate.hpp"
 #include "peer.hpp"
 #include "messages.hpp"
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
@@ -44,7 +45,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <map>
+#include <vector>
 #include <mutex>
 #include <shared_mutex>
 #include <random>
@@ -146,9 +149,15 @@ protected:
         s.verified_count = static_cast<int>(m_tracker.verified.size());
         s.head_count = static_cast<int>(m_tracker.chain.get_heads().size());
         s.fork_count = s.head_count;
+        s.pool_hashrate = pool_hashrate_estimate();
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
         m_snapshot = s;
     }
+    // Pool hashrate (H/s) for the dashboard: this field was never filled, so
+    // /global_stats pool_hash_rate, the hashrate graph and local_stats read 0
+    // forever with a full sharechain. See pool_hashrate.hpp. Called from
+    // publish_snapshot() under the exclusive tracker lock (run_think).
+    double pool_hashrate_estimate() { return pool_hashrate_hps(m_tracker, m_best_share_hash); }
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
 
@@ -402,6 +411,8 @@ public:
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -483,6 +494,8 @@ public:
     // INLINE for the same vtable reason as the DASH node.
     void connect_failed(const NetService& addr) override
     {
+        // The dial loop's address backs off as an early end does (pool/peer_link_rule.hpp).
+        m_link_records.early_end(addr, std::time(nullptr));
         const bool was_pending = m_pending_outbound.erase(addr) > 0;
         const bool was_outbound =
             !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
@@ -524,8 +537,9 @@ public:
     }
 
     /// One pass over the pins: dial every pin that is neither connected nor
-    /// already being dialed and whose back-off has run out. Returns how many
-    /// dials were started. Driven by a 1 s timer from start_outbound_connections().
+    /// already being dialed, whose back-off has run out and which is not held
+    /// (pin_held). Returns how many dials were started. Driven by a 1 s timer
+    /// from start_outbound_connections().
     size_t maintain_pinned_peers(std::chrono::steady_clock::time_point now)
     {
         size_t dialed = 0;
@@ -533,8 +547,9 @@ public:
         {
             if (pin_connected(addr) || m_pending_outbound.contains(addr))
                 continue;
-            if (pin.next_dial > now)
+            if (pin.next_dial > now || pin_held(addr, pin, now))
                 continue;
+            pin.held_since.reset();
             LOG_INFO << "[Pool] Dialing pinned sharechain peer " << addr.to_string();
             begin_outbound_dial(addr);
             ++dialed;
@@ -975,6 +990,7 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
 
     // Pinned sharechain peers (--sharechain-addnode) and their redial state:
     // twisted ReconnectingClientFactory's delay (seconds) and when the next
@@ -983,6 +999,7 @@ protected:
     {
         double delay_s = PIN_INITIAL_DELAY_S;
         std::chrono::steady_clock::time_point next_dial{};
+        std::optional<std::chrono::steady_clock::time_point> held_since;   // pin_held
     };
     std::map<NetService, PinState> m_pinned_peers;
     std::unique_ptr<core::Timer> m_pin_timer;
@@ -1005,20 +1022,34 @@ protected:
         core::Client::connect(addr);
     }
 
-    // Live connections made by dialing a pin: the endpoint the dial landed on
-    // (a HOST:PORT pin may land on any of its addresses) -> the pin. Filled in
-    // connected() from the socket's dial target, cleared on the drop.
-    std::map<NetService, NetService> m_pin_live;
+    // Live connections serving pins: the endpoint -> each pin it serves. The
+    // pin its own dial was made for (a HOST:PORT pin may land on any of its
+    // addresses; filled in connected() from the socket's dial target), and any
+    // pin of the same node whose dial was refused for it, whose link closed
+    // for it, or whose dial landed on it. One link serves every pin of its
+    // node. Cleared on the drop.
+    std::multimap<NetService, NetService> m_pin_live;
 
-    // The pin a live connection belongs to: the pin its dial was made for, or
-    // the address itself when that is a pin.
-    std::optional<NetService> pin_for(const NetService& live) const
+    void map_pin(const NetService& live, const NetService& pin)
     {
-        if (auto it = m_pin_live.find(live); it != m_pin_live.end())
-            return it->second;
-        if (m_pinned_peers.contains(live))
-            return live;
-        return std::nullopt;
+        auto [b, e] = m_pin_live.equal_range(live);
+        for (auto it = b; it != e; ++it)
+            if (it->second == pin)
+                return;
+        m_pin_live.emplace(live, pin);
+    }
+
+    // The pins a live connection serves, and the address itself when that is
+    // a pin.
+    std::vector<NetService> pins_for(const NetService& live) const
+    {
+        std::vector<NetService> pins;
+        auto [b, e] = m_pin_live.equal_range(live);
+        for (auto it = b; it != e; ++it)
+            pins.push_back(it->second);
+        if (m_pinned_peers.contains(live) && std::find(pins.begin(), pins.end(), live) == pins.end())
+            pins.push_back(live);
+        return pins;
     }
 
 public:
@@ -1047,11 +1078,55 @@ protected:
                                          std::chrono::duration<double>(it->second.delay_s));
     }
 
+    // The pin is served by the live link at `live`, another link of the pin's
+    // node: its dial was refused for that link, or its link closed for it. The
+    // pin is connected while that link lives, alongside any other pin the link
+    // serves; resetDelay, as on a handshake.
+    void serve_pin(const NetService& pin, const NetService& live)
+    {
+        map_pin(live, pin);
+        if (auto it = m_pinned_peers.find(pin); it != m_pinned_peers.end())
+            it->second.delay_s = PIN_INITIAL_DELAY_S;
+    }
+
+    // The pin's address is recorded against a node that has a live link, or is
+    // held after a p2pool link (pool/peer_link_rule.hpp): dialing it would make
+    // a duplicate. A record can name the wrong node (two nodes behind one IP),
+    // so a held pin is still dialed once per PIN_MAX_DELAY_S. The early-end
+    // backoff does not apply: a pin has its own redial clock.
+    bool pin_held(const NetService& addr, PinState& pin, std::chrono::steady_clock::time_point now) const
+    {
+        if (!m_link_records.held(addr, std::time(nullptr), [this](uint64_t n) { return m_peers.contains(n); }))
+        {
+            pin.held_since.reset();
+            return false;
+        }
+        if (!pin.held_since)
+        {
+            pin.held_since = now;
+            LOG_INFO << "[Pool] Pinned sharechain peer " << addr.to_string()
+                     << " is not dialed: a link with its node is live or just ended";
+        }
+        return now - *pin.held_since < std::chrono::duration<double>(PIN_MAX_DELAY_S);
+    }
+
+    // A live link other than `ending` serves the pin.
+    bool pin_served_by_other(const NetService& pin, const NetService& ending) const
+    {
+        if (pin != ending && m_connections.contains(pin))
+            return true;
+        for (const auto& [live, p] : m_pin_live)
+            if (p == pin && live != ending && m_connections.contains(live))
+                return true;
+        return false;
+    }
+
     // resetDelay(), called from proto_connected (version handshake done).
     void note_pin_handshake(const NetService& live)
     {
-        if (auto pin = pin_for(live))
-            m_pinned_peers[*pin].delay_s = PIN_INITIAL_DELAY_S;
+        for (const auto& pin : pins_for(live))
+            if (auto it = m_pinned_peers.find(pin); it != m_pinned_peers.end())
+                it->second.delay_s = PIN_INITIAL_DELAY_S;
     }
 
     void log_failed_dial(const NetService& addr, std::chrono::steady_clock::time_point now)
@@ -1067,7 +1142,7 @@ protected:
         std::string more;
         if (e.suppressed)
             more = " (" + std::to_string(e.suppressed) + " more failures since the last report)";
-        std::string next = "; will retry on the next maintenance pass";
+        std::string next = "; dialed again once its backoff runs out";
         if (is_pinned(addr))
         {
             const double s = pin_seconds_until_redial(addr, now);

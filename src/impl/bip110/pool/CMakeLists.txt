@@ -257,8 +257,12 @@ add_test(NAME bip110_pool_hashrate_kat COMMAND bip110_pool_hashrate_kat)
 # mints the extend share, and asserts generate_share_transaction == that coinbase
 # byte-for-byte — i.e. the Cross-check now PASSES and peers ACCEPT the share. Same
 # heavy link closure as the extend_mint_kat. blake2b.c compiled directly.
+# [KK]: this runner also drives the real Bip110WorkSource::mining_submit on a
+# regtest HeaderChain (a known-key payout mints no share on the share arm or the
+# won-block arm); it compiles stratum/work_source.cpp in, as c2pool-bip110 does.
 add_executable(bip110_multiminer_pplns_kat
     test/bip110_multiminer_pplns_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_multiminer_pplns_kat PRIVATE __C2POOL_COIN_BIP110__=1)
@@ -458,6 +462,36 @@ target_link_libraries(bip110_local_mint_verify_kat
 )
 add_test(NAME bip110_local_mint_verify_kat COMMAND bip110_local_mint_verify_kat)
 
+# bip110_merged_payout_hash_memo_kat: ShareTracker::compute_merged_payout_hash is
+# memoized by (prev share hash, chain_len, network flag); randomised forests, the
+# chain_len cap and reader threads compare the memo with the direct computation
+# (the LTC/BTC/DGB gtest scenarios, sharechain/test/merged_payout_hash_memo_harness.hpp).
+# Same lean ShareTracker link closure as bip110_local_mint_verify_kat.
+add_executable(bip110_merged_payout_hash_memo_kat
+    test/bip110_merged_payout_hash_memo_kat.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+)
+target_compile_definitions(bip110_merged_payout_hash_memo_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_link_libraries(bip110_merged_payout_hash_memo_kat
+    bip110_coin
+    c2pool_payout
+    c2pool_merged_mining
+    c2pool_hashrate
+    core
+    ltc
+    ltc_coin
+    pool
+    sharechain
+    c2pool_storage
+    btclibs
+    yaml-cpp::yaml-cpp
+    nlohmann_json::nlohmann_json
+    ${Boost_LIBRARIES}
+    ${SECP256K1_LIBRARIES}
+    Threads::Threads
+)
+add_test(NAME bip110_merged_payout_hash_memo_kat COMMAND bip110_merged_payout_hash_memo_kat)
+
 # bip110_persistence_roundtrip_kat: FINDING C round-trip. Drives a REAL NodeImpl
 # over an isolated LevelDB dir: mint N (<50) shares -> verify_and_persist each ->
 # shutdown() -> destroy -> reopen -> load_persisted_shares must reload them
@@ -504,11 +538,15 @@ add_test(NAME bip110_persistence_roundtrip_kat COMMAND bip110_persistence_roundt
 # + protocol_actual.cpp + storage link closure as bip110_persistence_roundtrip_kat.
 add_executable(bip110_peer_info_snapshot_kat
     test/bip110_peer_info_snapshot_kat.cpp
+    test/bip110_remembered_txs_cap_kat.cpp
+    test/bip110_listen_port_guard_kat.cpp
+    test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
-target_compile_definitions(bip110_peer_info_snapshot_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_compile_definitions(bip110_peer_info_snapshot_kat PRIVATE __C2POOL_COIN_BIP110__=1
+    BIP110_POOL_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/node.cpp")
 target_link_libraries(bip110_peer_info_snapshot_kat
     bip110_coin
     c2pool_payout

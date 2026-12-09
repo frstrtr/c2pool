@@ -26,6 +26,8 @@
 // moves); this file + rpc.cpp are additive coin-layer source on master.
 // ---------------------------------------------------------------------------
 
+#include <chrono>
+#include <mutex>
 #include "block.hpp"
 #include "rpc_data.hpp"
 #include "node_interface.hpp"
@@ -79,6 +81,41 @@ private:
     bool m_connected = false;
     std::unique_ptr<core::Timer> m_reconnect_timer;
 
+    // One request at a time on the one HTTP stream. Several threads call
+    // this connection: main_dgb's won-block thread (won_block_rpc), which
+    // runs the submitblock of both won-block arms and, after a won share's
+    // submit, record_found_block's getblockheader (the height and time it
+    // records were taken on the thread that found the block); the thread
+    // that fires a won share's m_on_block_found, under the tracker lock (the
+    // sharechain compute thread, or the IO thread for a share minted from a
+    // stratum submission), for that submit and that getblockheader only once
+    // won_block_rpc is closed (teardown); and the IO thread (the
+    // block-verify getblockheader; on regtest, the forced-won seed's
+    // getblocktemplate). The GBT poller has its own connection. Held across
+    // a request's write and read and across every use of m_stream /
+    // m_http_request / m_connected; recursive because the connect check and
+    // a failed request's reconnect send from inside it.
+    std::recursive_mutex m_io_mutex;
+
+    // One deadline on each Send() call, its retry included, so a digibyted
+    // that keeps the socket open but sends nothing cannot hold a caller (and
+    // m_io_mutex, and the other threads behind it) longer. beast's
+    // synchronous read/write ignore tcp_stream's expires_after (an
+    // async-only timer), and a kernel SO_RCVTIMEO does not bound them
+    // either: asio's synchronous recv takes the EAGAIN it gives for
+    // would_block and waits in poll(fd, -1). So the socket is in user
+    // non-blocking mode (apply_socket_timeouts, after every connect) and
+    // Send() reads and writes through a stream that waits for readiness for
+    // at most the time left (rpc.cpp DeadlineStream; BTC's NodeRPC the same).
+    static constexpr int RPC_IO_TIMEOUT_SECONDS = 30;
+    std::chrono::milliseconds m_io_timeout{std::chrono::seconds(RPC_IO_TIMEOUT_SECONDS)};
+    void apply_socket_timeouts();
+    // Closes the stream after a request's last attempt failed: its reply may
+    // still come, and on the same connection the next request would read it
+    // (the id is the constant "curltest" and replies are not matched to
+    // requests). The next Send() then reconnects. Caller holds m_io_mutex.
+    void close_stream();
+
     std::string Send(const std::string &request) override;
     nlohmann::json CallAPIMethod(const std::string& method, const jsonrpccxx::positional_parameter& params = {});
 
@@ -90,6 +127,9 @@ public:
     void connect(NetService address, std::string userpass);
     void reconnect();
     void sync_reconnect();
+    // The per-call deadline (default RPC_IO_TIMEOUT_SECONDS). Tests use a
+    // short one.
+    void set_io_timeout(std::chrono::milliseconds timeout) { m_io_timeout = timeout; }
     bool check();
     bool check_blockheader(uint256 header);
     rpc::WorkData getwork();
@@ -103,6 +143,8 @@ public:
     // param injected by the implementation (V36 Scrypt-only).
     nlohmann::json getblocktemplate(std::vector<std::string> rules);
     nlohmann::json getnetworkinfo();
+    // digibyted's connected peers (the coin peer pool's candidates).
+    nlohmann::json getpeerinfo();
 	nlohmann::json getblockchaininfo();
 	nlohmann::json getdeploymentinfo();
 	nlohmann::json getmininginfo();

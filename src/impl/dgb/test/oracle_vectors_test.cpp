@@ -22,6 +22,7 @@
 // Share.check / generate_transaction (python2 + twisted; not in CI).
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/address_encoding.hpp>
 #include <impl/dgb/coin/coinbase_scriptsig.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
@@ -41,6 +42,8 @@
 #include <core/hash.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
+
+#include "oracle_txset.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -145,9 +148,11 @@ struct OracleRig {
             req.payout_script = payout;
             req.merged_addrs = merged;
             req.next_block_height = block.height;
+            req.segwit_data = dgb::coin::segwit_data_of(block.txs());   // main_dgb's producer
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;
+            req.share_difficulty = block.share_difficulty;
             req.now = now;
             // main_dgb's choice: a split job's own donation, else --give-author's.
             req.donation = core::job_share_donation(block.share_donation, 0.1);   // 0.1 % = 66
@@ -224,8 +229,20 @@ struct OracleRig {
         now = tip_ts() + gap_before(i);
         tip_bits = block_bits_of(i);
         // A new template: rebinding the tip seam drops the work source's TTL cache.
-        ws->set_gbt_tip_fn([this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-            return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", tip_bits, kHeight};
+        // Every fourth job carries digibyted's body: the oracle's 3 legacy + 2
+        // witness transactions with their fees, coinbasevalue = subsidy + fees.
+        const bool with_txs = i % 4 == 1;
+        ws->set_gbt_tip_fn([this, with_txs]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+            dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", tip_bits, kHeight};
+            if (with_txs) {
+                uint64_t fees = 0;
+                for (std::size_t k = 0; k < dgb_test::kOracleTxs.size(); ++k) {
+                    t.transactions.push_back({{"data", dgb_test::kOracleTxs[k].data}, {"fee", 700 * (k + 1)}, {"sigops", 4}});
+                    fees += 700 * (k + 1);
+                }
+                t.coinbasevalue = dgb::CoinParams::subsidy(kHeight) + fees;
+            }
+            return t;
         });
         // Split jobs (donation 32768) and donation-0 jobs
         // among the --give-author (66) ones, through the job's share donation
@@ -249,6 +266,10 @@ struct OracleRig {
         j.prev_share_hash = order.back();
         j.subsidy = cbr.snapshot.subsidy;
         j.frozen_ref = cbr.snapshot.frozen_ref;
+        j.segwit_active = cbr.snapshot.segwit_active;     // as the stratum server copies them
+        j.merkle_branches = cbr.snapshot.merkle_branches;
+        j.tx_data = cbr.snapshot.tx_data;
+        j.witness_root = cbr.snapshot.witness_root;
         char en2[9], ntime[9];
         std::snprintf(en2, sizeof en2, "%08x", static_cast<unsigned>(i));
         std::snprintf(ntime, sizeof ntime, "%08x", cbr.snapshot.frozen_ref.timestamp);
@@ -357,6 +378,18 @@ TEST(DgbOracleVectors, MintedChainPassesOwnChecksAndIsDumped)
         });
     }
 
+    // Coverage: shares with transactions (segwit_data over a non-empty set)
+    // are among the vectors.
+    {
+        int with_txs = 0;
+        for (const auto& h : rig.order)
+            rig.tracker.chain.get(h).share.invoke([&](auto* s) {
+                if constexpr (requires { s->m_segwit_data; })
+                    if (s->m_segwit_data && !s->m_segwit_data->m_txid_merkle_link.m_branch.empty())
+                        ++with_txs;
+            });
+        EXPECT_GE(with_txs, 25) << "too few shares with transactions in the vectors";
+    }
     // Coverage: the retarget and its +-10% clip move
     // max_bits inside the chain, and more than one block-bits value is used.
     {
@@ -384,7 +417,8 @@ TEST(DgbOracleVectors, MintedChainPassesOwnChecksAndIsDumped)
 // generate_transaction / get_share on a genesis-rooted tracker, every payout
 // case python accepts) must verify here with python's hash; the mutated ones
 // python refuses (a whitespace address, the segwit_data none-value,
-// far_share_hash / absheight / abswork) must be refused here too. Runs only
+// far_share_hash / absheight / abswork, a share sent as type 34) must be
+// refused here too. Runs only
 // with DGB_ORACLE_PY_VECTORS=<file> (python 2.7 + twisted; not in CI).
 TEST(DgbOracleReverse, PythonMintedSharesVerifyHere)
 {
@@ -432,6 +466,7 @@ TEST(DgbOracleReverse, PythonMintedSharesVerifyHere)
             const std::string name = n["name"].get<std::string>();
             const char* want = name.find("address") != std::string::npos ? "address"
                                : name.find("segwit") != std::string::npos ? "segwit_data"
+                               : name.find("obsolete") != std::string::npos ? "obsolete share version"
                                                                           : "share_info invalid";
             if (why.empty()) {
                 ADD_FAILURE() << "negative '" << name << "' before share " << i

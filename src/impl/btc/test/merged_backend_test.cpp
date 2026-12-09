@@ -33,25 +33,44 @@ std::vector<unsigned char> p2pkh()
     return s;
 }
 
-TEST(BtcMergedBackend, MergedAddrEntriesMapChainIdAndScript)
+TEST(BtcMergedBackend, MergedAddrEntriesCommitOnlyNamedAddresses)
 {
     std::vector<c2pool::merged::AuxChainConfig> cfgs = {
         parse("NMC:1:127.0.0.1:8336:u:p"),
         parse("XYZ:42:10.0.0.1:9000:a:b:9001"),
     };
-    auto script = p2pkh();
-    auto entries = btc::merged_addr_entries(cfgs, script);
-    ASSERT_EQ(entries.size(), 2u);
+    const auto parent = p2pkh();   // hash160 ab..ab
+    std::vector<unsigned char> named{0x76, 0xa9, 0x14};
+    named.insert(named.end(), 20, 0xcd);
+    named.push_back(0x88);
+    named.push_back(0xac);
+
+    // A named NMC address is committed under its chain; an unconfigured
+    // chain's entry is not.
+    auto entries = btc::merged_addr_entries(cfgs, parent, {{1, named}, {7, named}});
+    ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(entries[0].m_chain_id, 1u);
-    EXPECT_EQ(entries[1].m_chain_id, 42u);
-    EXPECT_EQ(entries[0].m_script.m_data, script);
-    EXPECT_EQ(entries[1].m_script.m_data, script);
+    EXPECT_EQ(entries[0].m_script.m_data, named);
+
+    // The parent key's own auto-derivation is not a named address.
+    EXPECT_TRUE(btc::merged_addr_entries(cfgs, parent, {{1, parent}, {42, parent}}).empty());
+    std::vector<unsigned char> wpkh{0x00, 0x14};
+    wpkh.insert(wpkh.end(), 20, 0xab);
+    EXPECT_TRUE(btc::merged_addr_entries(cfgs, wpkh, {{1, parent}}).empty())
+        << "P2WPKH parent: the P2PKH of its hash160 is derived";
+    std::vector<unsigned char> sh{0xa9, 0x14};
+    sh.insert(sh.end(), 20, 0xab);
+    sh.push_back(0x87);
+    EXPECT_TRUE(btc::merged_addr_entries(cfgs, sh, {{1, sh}}).empty())
+        << "P2SH parent: the same P2SH is derived, never committed (split owner/donation)";
+    // Nothing named: nothing committed.
+    EXPECT_TRUE(btc::merged_addr_entries(cfgs, parent, {}).empty());
 }
 
 TEST(BtcMergedBackend, EmptyConfigsYieldEmptyEntries)
 {
     std::vector<c2pool::merged::AuxChainConfig> none;
-    EXPECT_TRUE(btc::merged_addr_entries(none, p2pkh()).empty());
+    EXPECT_TRUE(btc::merged_addr_entries(none, p2pkh(), {{1, p2pkh()}}).empty());
 }
 
 TEST(BtcMergedBackend, BuildAuxBackendsOnePerConfigCarriesConfig)

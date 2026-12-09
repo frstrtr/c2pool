@@ -44,6 +44,7 @@
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
 #include <core/pow.hpp>       // core::SubsidyFunc — embedded coinbasevalue SSOT feed
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/coin/connection_coinbase.hpp>  // ConnCoinbasePplnsInputs (PPLNS->coinbase SSOT)
 
 #include <atomic>
@@ -52,6 +53,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <span>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -66,6 +68,7 @@ class HeaderChain;
 }  // namespace c2pool::dgb
 namespace dgb::coin {
 class Mempool;
+struct u256;
 }  // namespace dgb::coin
 namespace c2pool::merged {
 class MergedMiningManager;
@@ -128,6 +131,15 @@ public:
         /// The share's donation when its job set one (a split job,
         /// JobSnapshot::share_donation); none: the node's own (--give-author).
         std::optional<uint16_t>    donation;
+        /// The job's transactions (none: coinbase-only): their wtxid merkle
+        /// root (segwit_data, under the P2Pool witness commitment), the
+        /// share's merkle_link branch over their data hashes, and their bytes
+        /// (hex, with witness) for the block.
+        uint256                    witness_root;
+        std::vector<uint256>       share_merkle_branch;
+        std::shared_ptr<const std::vector<std::string>> tx_data;
+        /// The solve also meets the block target (the won-block arm).
+        bool                       won_block = false;
     };
 
     /// Callback invoked when `mining_submit` validates a submission whose
@@ -221,8 +233,9 @@ public:
     // sized by that login's local hash rate (set_local_rate_fn).
     // `share_donation`: decide_job_payout's for the job (a split job), the
     // donation its ref_hash commits to; none: the node's own (--give-author).
-    // `desired_share_difficulty` (the login's "/N") is not used yet: the
-    // share target stays the per-login cap.
+    // `desired_share_difficulty` (the login's "/N"): the job asks for
+    // difficulty_to_target(N) in place of the per-login cap, as python's
+    // get_work does, clipped into the chain's band.
     core::stratum::CoinbaseResult        build_connection_coinbase_for(
         const core::stratum::PayoutKey& login_key,
         const uint256& prev_share_hash,
@@ -252,6 +265,20 @@ public:
         const std::string& ntime, const std::string& nonce,
         const std::string& request_id,
         const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
+        const core::stratum::JobSnapshot* job) override;
+
+    /// The merged (DOGE) check of an accepted submission the stratum session
+    /// does not hand to mining_submit (not a pool share, not a block) and
+    /// whose difficulty is at or above merged_check_difficulty(): the merged
+    /// manager's check_difficulty() while it has a chain, else 0.
+    /// check_merged_submission builds the submission's header, coinbase and
+    /// scrypt as mining_submit does and runs mining_submit's merged submit
+    /// only: no share is minted and no DGB block is sent.
+    double merged_check_difficulty() const override;
+    void check_merged_submission(
+        const std::string& username,
+        const std::string& extranonce1, const std::string& extranonce2,
+        const std::string& ntime, const std::string& nonce,
         const core::stratum::JobSnapshot* job) override;
 
     /// Per-coin PoW-hash difficulty for a pseudoshare. DGB-Scrypt =
@@ -345,12 +372,26 @@ public:
     /// bits, so the PPLNS walk's block target, p2pool generate_transaction's
     /// block_target) and the value its coinbase may claim.
     /// `local_hash_rate`: the login's local hash rate (attempts/s; 0 unknown),
-    /// which sizes the job's share target.
+    /// which sizes the job's share target; `share_difficulty`: the login's
+    /// "/N", which replaces that cap (none: no "/N").
     struct JobBlock {
         uint32_t height = 0;
         uint32_t bits   = 0;
         uint64_t value  = 0;
+        /// The block's transactions: the first `tx_count` of the template's
+        /// parsed body (none: coinbase-only), after python's inclusion rule
+        /// and DigiByte's block limits with this job's coinbase. The
+        /// producer's segwit_data and the job's branches and body all come
+        /// from these.
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+        std::size_t tx_count = 0;
+        std::span<const dgb::coin::JobTx> txs() const
+        {
+            return body ? std::span<const dgb::coin::JobTx>(body->txs.data(), tx_count)
+                        : std::span<const dgb::coin::JobTx>{};
+        }
         double   local_hash_rate = 0.0;
+        std::optional<double> share_difficulty;
         /// The job's share donation (a split job, decide_job_payout); none:
         /// the node's own (--give-author). The ref_hash commits to it.
         std::optional<uint16_t> share_donation;
@@ -377,15 +418,67 @@ public:
     /// dashd_fallback closure (#726). Returns nullopt when the seam is unbound,
     /// no digibyted creds are armed, or the RPC call fails -- both fields then
     /// stay a truthful ABSENCE exactly as before (never a fabricated tip/bits).
-    /// Consumed ONLY when the embedded chain has no tip; a real embedded tip
-    /// always wins (single truthful source, never a prevhash/bits height split).
+    /// Consumed ONLY when the embedded chain serves no tip (none, behind, or one
+    /// appended unchecked: HeaderChain::template_tip_hash); a verified embedded
+    /// tip always wins (single truthful source, never a prevhash/bits height split).
     struct GbtTip {
         std::string previousblockhash;  ///< GBT big-endian display hex (u256_be_display_hex convention)
         std::string bits;               ///< GBT nBits compact hex, daemon-authoritative
         uint32_t    height = 0;         ///< GBT height (the next block's); 0 = unknown: no work
+        /// digibyted's block body: GBT transactions[] ({data, txid, hash,
+        /// fee}, in template order) and coinbasevalue (none: the subsidy at
+        /// `height` and no transactions).
+        nlohmann::json              transactions = nlohmann::json::array();
+        std::optional<uint64_t>     coinbasevalue;
+        /// `transactions` parsed once (publish_gbt / the fallback's cache):
+        /// every job built on this template shares it.
+        std::shared_ptr<const dgb::coin::TemplateBody> parsed;
     };
     using GbtTipFn = std::function<std::optional<GbtTip>()>;
     void set_gbt_tip_fn(GbtTipFn fn);
+    /// digibyted's template published by the GBT poller (its own thread and
+    /// connection, coin::GbtPoller), stamped now. Once a poller is bound
+    /// (set_gbt_poller_bound), the GBT fallback reads only this, never
+    /// waiting on digibyted, and an embedded header whose prevhash and height
+    /// it matches takes its body. A published value counts while at most
+    /// kGbtBodyFreshSec old.
+    void publish_gbt(const GbtTip& tip);
+    void set_gbt_poller_bound(bool on) { gbt_poller_bound_.store(on); }
+    static constexpr int64_t kGbtBodyFreshSec = 4;   // two 2 s poll periods
+    /// Published template changes that move the work (the work generation):
+    /// another block (prevhash, height, bits) at once; another body (the
+    /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
+    /// (python's work refresh, about every 15 s).
+    static constexpr int64_t kGbtTxRefreshSec = 15;
+    /// digibyted's fresh template on the chain's tip (the same prevhash) at
+    /// another height: digibyted's height at once, with that template's body
+    /// (the next height is the parent's; this node's derivation differs),
+    /// logged as an error and counted, whatever the direction.
+    /// digibyted's fresh template for another parent than the embedded
+    /// chain's tip (another prevhash) for kGbtDisagreeSec on end:
+    ///  - digibyted behind (its height below the chain's next height, or its
+    ///    prevhash a retained header below the chain's tip): the chain's tip;
+    ///  - the chain behind (digibyted's height above, its prevhash not
+    ///    below the tip), or competing tips (the same height, another
+    ///    prevhash): digibyted's template (its prevhash, bits, height and
+    ///    body), until they agree again or no fresh template is published.
+    /// The same block with other bits: digibyted's bits at once, logged with
+    /// both values and counted (gbt_cross_stats). Each change logged once.
+    static constexpr int64_t kGbtDisagreeSec = 6;    // three 2 s poll periods
+    struct GbtCrossStats {
+        std::string state = "agree";   // agree | no_template | embedded_behind | digibyted_behind | competing_tips | heights_disagree
+        uint64_t    bits_mismatches = 0;          // blocks served with digibyted's other bits
+        uint32_t    last_mismatch_height = 0;
+        std::string last_embedded_bits;
+        std::string last_digibyted_bits;
+        uint64_t    height_mismatches = 0;        // parents served at digibyted's other height
+        uint64_t    bits_mismatch_episodes = 0;   // mismatch episodes (each logged once as an error)
+        uint64_t    height_mismatch_episodes = 0;
+        std::string last_height_parent;
+        uint32_t    last_height_embedded = 0;     // the header chain's next height
+        uint32_t    last_height_digibyted = 0;
+    };
+    GbtCrossStats gbt_cross_stats() const;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -461,7 +554,25 @@ public:
     /// When set, build_connection_coinbase() splices the cached 44-byte AuxPoW
     /// commitment into the coinbase scriptSig and mining_submit() relays any aux
     /// (DOGE) block a submitted share solves via try_submit_merged_blocks().
-    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm) { mm_manager_ = mm; }
+    /// Binds the merged submit (MergedSubmitFn) to the manager's
+    /// try_submit_merged_blocks, run while it has chains, the coinbase at
+    /// index 0 of the parent merkle tree; null leaves no merged submit. Set
+    /// before the first submission.
+    void set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm);
+
+    /// The merged (DOGE) submit mining_submit runs once per accepted
+    /// submission: the parent header (80 bytes) and coinbase as hex, the job's
+    /// merkle branches (hex, internal byte order; the coinbase is leaf 0) and
+    /// the parent's scrypt PoW hash.
+    using MergedSubmitFn = std::function<void(const std::string& parent_header_hex,
+                                              const std::string& parent_coinbase_hex,
+                                              const std::vector<std::string>& parent_merkle_branch,
+                                              const uint256& parent_hash)>;
+    /// Replace the merged submit set_merged_mining_manager binds (a later
+    /// set_merged_mining_manager binds it again). A replacement runs for
+    /// every accepted submission, with or without a manager. Set before the
+    /// first submission.
+    void set_merged_submit_fn_for_test(MergedSubmitFn fn) { merged_submit_fn_ = std::move(fn); }
 
     /// #961: mark this node as running on the DGB regtest network so the payout
     /// money-path validates a miner's address against the REGTEST address set
@@ -592,18 +703,31 @@ private:
     std::string                 work_hold_;      // under work_hold_mutex_
     mutable std::mutex          summary_mutex_;
     mutable std::optional<TemplateSummary> summary_;   // under summary_mutex_
-    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT
+    mutable std::atomic<int>    tip_state_{-1};   // last logged: 1 at tip, 0 behind/held, 2 behind/GBT, 3 unverified tip
     mutable std::mutex          tip_clock_mutex_;
     std::function<int64_t()>    tip_clock_;      // under tip_clock_mutex_
     int64_t tip_age() const;   // seconds since the chain's median time past
     mutable std::mutex          local_rate_mutex_;
     LocalRateFn                 local_rate_fn_;
     std::function<double()>     node_rate_fn_;   // under local_rate_mutex_
+    /// The template served now, and its parsed body (none: coinbase-only):
+    /// get_current_work_template's choice of header and body. With
+    /// `with_tx_json` false the JSON carries no transactions (the job build
+    /// reads the parsed body).
+    struct TemplateView {
+        nlohmann::json tmpl;
+        std::shared_ptr<const dgb::coin::TemplateBody> body;
+    };
+    TemplateView current_template(bool with_tx_json) const;
+    /// Parse `tip.transactions` into `tip.parsed` unless already done.
+    static void attach_parsed(GbtTip& tip);
+    int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_ (kGbtTxRefreshSec)
     core::stratum::CoinbaseResult build_coinbase(
         const uint256& prev_share_hash, const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
-        double local_hash_rate, const std::optional<uint16_t>& share_donation) const;
+        double local_hash_rate, const std::optional<uint16_t>& share_donation,
+        const std::optional<double>& share_difficulty = std::nullopt) const;
 
     // Embedded DGB-as-DOGE-parent merged-mining manager (set_merged_mining_manager).
     // Non-owning; null unless a --merged DOGE spec armed the aux backend in
@@ -611,6 +735,19 @@ private:
     // submit below are structural no-ops (standalone DGB coinbase, byte-identical
     // to a merged-off node). Mirrors btc::stratum work_source mm_manager_.
     c2pool::merged::MergedMiningManager* mm_manager_ = nullptr;
+    // The merged submit: bound by set_merged_mining_manager, replaced by
+    // set_merged_submit_fn_for_test. Empty: no merged submit.
+    MergedSubmitFn                       merged_submit_fn_;
+
+    /// The merged submit of one submission (mining_submit and
+    /// check_merged_submission): its 80-byte header, its coinbase, the job's
+    /// merkle branches (the coinbase is leaf 0) and its scrypt PoW hash, to
+    /// merged_submit_fn_ (set_merged_mining_manager binds the manager's
+    /// try_submit_merged_blocks, run while it has chains). Unset: nothing.
+    void check_merged_mining(const std::vector<uint8_t>& header,
+                             const std::vector<uint8_t>& coinbase,
+                             const std::vector<std::string>& merkle_branches,
+                             const dgb::coin::u256& pow_hash);
 
     // External-daemon GBT tip fallback (set_gbt_tip_fn). Empty until bound in
     // main_dgb; while empty the embedded-empty-chain path is byte-identical to
@@ -619,17 +756,44 @@ private:
     // template + prevhash accessors can be polled per stratum session heartbeat).
     mutable std::mutex            gbt_tip_mutex_;
     GbtTipFn                      gbt_tip_fn_;
-    mutable std::optional<GbtTip> gbt_tip_cache_;
+    mutable std::shared_ptr<const GbtTip> gbt_tip_cache_;
     mutable int64_t               gbt_tip_cache_time_ = 0;
     mutable int64_t               gbt_tip_fail_time_ = 0;   // last failed GBT (negative cache)
     std::function<int64_t()>      gbt_clock_;               // under gbt_tip_mutex_
     static constexpr int64_t      GBT_TIP_TTL_SECONDS = 5;
+    std::shared_ptr<const GbtTip> published_gbt_;           // under gbt_tip_mutex_
+    int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
+    std::atomic<bool>             gbt_poller_bound_{false};
+    mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    mutable int64_t               disagree_since_ = 0;      // under cross_mutex_: first seen for disagree_prev_ (0: agrees)
+    mutable std::string           disagree_prev_;           // under cross_mutex_: digibyted's prevhash being waited on
+    // Cross-check states (gbt_cross_state_, last logged).
+    static constexpr int kCrossAgree = 0, kCrossNoTemplate = 1, kCrossEmbeddedBehind = 2,
+                         kCrossDigibytedBehind = 3, kCrossCompeting = 4, kCrossHeightsDisagree = 5;
+    mutable std::atomic<int>      gbt_cross_state_{kCrossAgree};
+    mutable std::mutex            cross_mutex_;
+    mutable bool                  bits_mismatch_active_ = false;   // under cross_mutex_
+    mutable bool                  height_mismatch_active_ = false; // under cross_mutex_
+    mutable GbtCrossStats         cross_stats_;                    // under cross_mutex_ (not .state)
+    void set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                         int64_t for_sec) const;
+    void note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const;
+    void note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const;
+    int64_t gbt_now() const;
+    /// The fresh published template when it has been for another block than
+    /// (prevhash, height) for kGbtDisagreeSec (per digibyted prevhash:
+    /// disagree_since_ / disagree_prev_),
+    /// else none. Logs each change once.
+    std::shared_ptr<const GbtTip> gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const;
+    /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
+    std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 
     // Resolve the external-daemon GBT tip fallback (previousblockhash + bits),
     // TTL-cached. Returns nullopt when no seam is bound / RPC unavailable / the
     // call failed. Consumed by get_current_work_template() and
-    // get_current_gbt_prevhash() ONLY when chain_.tip_hash() is nullopt.
-    std::optional<GbtTip> resolve_gbt_tip_fallback() const;
+    // get_current_gbt_prevhash() ONLY when the embedded chain serves no tip
+    // (embedded_chain_serves(): no verified tip, or behind).
+    std::shared_ptr<const GbtTip> resolve_gbt_tip_fallback() const;
 
     // Template cache (filled lazily; invalidated when work_generation_ bumps)
     // Stage 4c populates these.

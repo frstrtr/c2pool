@@ -86,7 +86,9 @@ tip_advance_from_chain(const HeaderChain& chain,
 }
 
 // Subscribe the HeaderChain to Node::new_headers: every batch of headers off
-// the wire is fed to add_headers (X11 PoW + DarkGravityWave validated). Returns
+// the wire is fed to add_headers as one headers message (the work floor over
+// the message, then the anchor, X11 PoW, DGW and time rules per
+// header; a header below the work floor is dropped, not misbehaviour). Returns
 // the subscription handle so the caller controls teardown. The tip-advance
 // republish is driven by HeaderChain::set_on_tip_changed (wired by the caller,
 // so it can also fold the #739 idle-notify) — NOT here, so a batch that does

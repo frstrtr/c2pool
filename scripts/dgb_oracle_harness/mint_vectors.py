@@ -15,9 +15,16 @@ c2pool must verify byte-exact: base58 P2PKH and P2SH, lowercase and
 UPPERCASE bech32, a witness-v1 address of the same program, 32-byte and
 31-byte programs with a leading 0x00, and the donation's own P2PKH address.
 
+Every fourth share (i % 4 == 2) carries transactions: 3 legacy and 2 witness
+transactions given as known_txs with their fees, so python's own
+generate_transaction computes the segwit_data (txid_merkle_link, wtxid root)
+and the share's merkle_link, and the header's merkle root comes from the
+txid link (the subsidy is coinbasevalue: SUBSIDY + fees).
+
 Negatives are valid shares mutated so python refuses them (each is checked
-here to be refused): a whitespace address, the segwit_data none-value, and
-far_share_hash / absheight / abswork changed. c2pool must refuse them too.
+here to be refused): a whitespace address, the segwit_data none-value,
+far_share_hash / absheight / abswork changed, and a share sent as type 34.
+c2pool must refuse them too.
 PoW is not under test: POW_FUNC is replaced by 0. Needs python 2.7 and
 twisted. Exit status 0 when every share and negative behaved in python.
 """
@@ -75,14 +82,30 @@ def main():
     shares, records, negatives = [], [], []
     fails = 0
 
+    # 3 legacy + 2 witness transactions (the c2pool KAT's oracle set).
+    txs = []
+    for k in range(5):
+        tin = dict(previous_output=dict(hash=int(('%02x' % (0x20 + k)) * 32, 16), index=k),
+                   script='' if k in (1, 3) else '\x51' * (k + 1), sequence=None)
+        tout = dict(value=1000 * (k + 1), script='\x76\xa9\x14' + chr(0x40 + k) * 20 + '\x88\xac')
+        if k in (1, 3):
+            txs.append(dict(version=2, marker=0, flag=1, tx_ins=[tin], tx_outs=[tout],
+                            witness=[['\x30' * (70 + k), '\x02' * 33]], lock_time=0))
+        else:
+            txs.append(dict(version=1, tx_ins=[tin], tx_outs=[tout], lock_time=k))
+    tx_hashes = [bitcoin_data.hash256(bitcoin_data.tx_type.pack(t)) for t in txs]
+    tx_map = dict(zip(tx_hashes, txs))
+    tx_fees = [700 * (k + 1) for k in range(5)]
+
     def mint(i, address):
         prev = shares[-1] if shares else None
+        with_txs = i % 4 == 2
         share_data = dict(
             previous_share_hash=prev.hash if prev is not None else None,
             coinbase='\x03' + chr(i % 256) + '\x01\x02' + 'c2pool-dgb-harness',
             nonce=rnd.getrandbits(32),
             address=address,
-            subsidy=72000 * 10**8,
+            subsidy=72000 * 10**8 + (sum(tx_fees) if with_txs else 0),
             donation=DONATIONS[i % len(DONATIONS)],
             stale_info=None,
             desired_version=35,
@@ -90,15 +113,23 @@ def main():
         gap = 15 if i % 9 else 1 + i % 7
         desired_timestamp = (prev.timestamp + gap) if prev is not None else t0
         last_txout_nonce = rnd.getrandbits(64)
-        share_info, gentx, other_tx_hashes, get_share = Share.generate_transaction(
-            tracker, share_data, block_bits.target, desired_timestamp, 2**256 - 1,
-            dict(branch=[], index=0), [], net, known_txs=None,
-            last_txout_nonce=last_txout_nonce, segwit_data=segwit_data)
+        if with_txs:
+            share_info, gentx, other_tx_hashes, get_share = Share.generate_transaction(
+                tracker, share_data, block_bits.target, desired_timestamp, 2**256 - 1,
+                dict(branch=[], index=0), zip(tx_hashes, tx_fees), net, known_txs=tx_map,
+                last_txout_nonce=last_txout_nonce, base_subsidy=72000 * 10**8)
+            link = share_info['segwit_data']['txid_merkle_link']
+        else:
+            share_info, gentx, other_tx_hashes, get_share = Share.generate_transaction(
+                tracker, share_data, block_bits.target, desired_timestamp, 2**256 - 1,
+                dict(branch=[], index=0), [], net, known_txs=None,
+                last_txout_nonce=last_txout_nonce, segwit_data=segwit_data)
+            link = dict(branch=[], index=0)
         header = dict(
             version=0x20000002,   # Scrypt algo bits
             previous_block=rnd.getrandbits(256),
             merkle_root=bitcoin_data.check_merkle_link(
-                bitcoin_data.hash256(bitcoin_data.tx_id_type.pack(gentx)), dict(branch=[], index=0)),
+                bitcoin_data.hash256(bitcoin_data.tx_id_type.pack(gentx)), link),
             timestamp=share_info['timestamp'],
             bits=block_bits,
             nonce=rnd.getrandbits(32),
@@ -147,6 +178,16 @@ def main():
                 else:
                     print 'ok   negative %r before %d: python refused: %s' % (name, i, why[:90])
                 negatives.append(dict(name=name, before=i, type=35, contents=hexc, python_refusal=why))
+            # The same next share sent as type 34: python loads only 35
+            # (load_share: a lower type is an obsolete share).
+            hexc = packed(cand)['contents']
+            why = refused(hexc, 34, tracker)
+            if why is None:
+                print 'FAIL negative %r before %d: python ACCEPTED it' % ('obsolete type 34', i)
+                fails += 1
+            else:
+                print 'ok   negative %r before %d: python refused: %s' % ('obsolete type 34', i, why[:90])
+            negatives.append(dict(name='obsolete type 34', before=i, type=34, contents=hexc, python_refusal=why))
         share, gentx = mint(i, address)
         why = refused(packed(share)['contents'], 35, tracker)
         if why is not None:
@@ -156,14 +197,19 @@ def main():
         shares.append(share)
         rec = packed(share)
         rec.update(index=i, address=address, hash='%064x' % share.hash,
+                   with_txs=bool(share.share_info['segwit_data']['txid_merkle_link']['branch']),
                    gentx=bitcoin_data.tx_id_type.pack(gentx).encode('hex'))
         records.append(rec)
         print 'ok   share %d %016x %s' % (i, share.hash >> 192, address)
 
     json.dump(dict(oracle='frstrtr/p2pool-dgb-scrypt 22761e7', shares=records, negatives=negatives),
               open(out_path, 'w'), indent=1)
-    print 'RESULT %s shares=%d negatives=%d fails=%d' % ('PASS' if fails == 0 else 'FAIL', len(records),
-                                                         len(negatives), fails)
+    with_txs = sum(1 for r in records if r['with_txs'])
+    if with_txs < 25:
+        print 'FAIL only %d shares carry transactions' % with_txs
+        fails += 1
+    print 'RESULT %s shares=%d with_txs=%d negatives=%d fails=%d' % ('PASS' if fails == 0 else 'FAIL', len(records),
+                                                                    with_txs, len(negatives), fails)
     return 0 if fails == 0 else 1
 
 
