@@ -29,10 +29,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <boost/asio/io_context.hpp>
+
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 #include <core/donation.hpp>
 #include <core/address_utils.hpp>
+#include <c2pool/merged/merged_mining.hpp>
 
 using core::MiningInterface;
 
@@ -471,4 +474,164 @@ TEST(FoundBlockRows, PreFixRowsRenderHonestly)
 
     // ... and the finder's DOGE row is on the merged list.
     EXPECT_TRUE(find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock).is_object());
+}
+
+// ── #946 block detail on /recent_merged_blocks ──────────────────────────────
+// A merged row carries tx_count, block_reward (the coinbase value in whole
+// coins) and confirmations under the names /recent_blocks gives a parent row:
+// the ledger row's values, the merged manager's coinbase value for a block
+// only it holds, null where the node holds none.
+
+namespace {
+
+const std::string kDogePeerBlock = "da2714c8e3c4d17214ea4c9daa7d079df8682acbcfea0d9c6068da56e6490001";
+const std::string kDogeNoValue   = "da2714c8e3c4d17214ea4c9daa7d079df8682acbcfea0d9c6068da56e6490002";
+constexpr uint64_t kDogeValue    = 1000117205332ULL;   // 10001.17205332 DOGE
+
+// A peer-learned DOGE block: the merged manager's record only.
+c2pool::merged::DiscoveredMergedBlock peer_doge(const std::string& hash, int height,
+                                                uint64_t coinbase_value)
+{
+    c2pool::merged::DiscoveredMergedBlock d;
+    d.chain_id = 98;
+    d.symbol = "DOGE";
+    d.height = height;
+    d.block_hash = hash;
+    d.parent_hash = kLtcBlock;
+    d.timestamp = 1794498400 + height % 100;
+    d.accepted = true;
+    d.verdict = "accepted";
+    d.coinbase_value = coinbase_value;
+    d.is_local = false;
+    d.miner = kMiner;
+    return d;
+}
+
+// The detail field `key` of a row: present (possibly null), never absent.
+const nlohmann::json& detail(const nlohmann::json& row, const char* key)
+{
+    static const nlohmann::json absent = "<absent>";
+    return row.contains(key) ? row.at(key) : absent;
+}
+
+} // namespace
+
+// The finder's own DOGE block: the ledger row's three fields, as they grow.
+TEST(FoundBlockRows, MergedRowServesTheLedgersBlockDetail)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    record_the_find(mi);
+
+    auto row = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(row.is_object());
+    ASSERT_TRUE(detail(row, "block_reward").is_number()) << row.dump(1);
+    EXPECT_NEAR(detail(row, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_TRUE(detail(row, "tx_count").is_null()) << "no body seen yet: null, not 0";
+    ASSERT_TRUE(detail(row, "confirmations").is_number()) << row.dump(1);
+    EXPECT_EQ(detail(row, "confirmations").get<uint32_t>(), 0u) << "pending";
+
+    // The block body is seen; the DOGE chain holds the block 12 deep.
+    mi.set_found_block_body(kDogeBlock, std::string(64, 'c'), 37u);
+    mi.add_chain_verify_fn("DOGE", [](const std::string& h) { return h == kDogeBlock ? 12 : 0; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), 12);
+
+    row = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(row.is_object());
+    ASSERT_TRUE(detail(row, "tx_count").is_number()) << row.dump(1);
+    EXPECT_EQ(detail(row, "tx_count").get<uint32_t>(), 37u);
+    EXPECT_EQ(detail(row, "confirmations").get<uint32_t>(), 12u);
+    EXPECT_NEAR(detail(row, "block_reward").get<double>(), 10001.17205332, 1e-8);
+
+    // The same values /found_block/<hash> serves for that ledger row.
+    const auto fb = mi.rest_found_block(kDogeBlock);
+    ASSERT_TRUE(fb.is_object());
+    EXPECT_EQ(detail(row, "tx_count"), fb.at("tx_count"));
+    EXPECT_EQ(detail(row, "block_reward"), fb.at("block_reward"));
+    EXPECT_EQ(detail(row, "confirmations"), fb.at("confirmations"));
+}
+
+// A block only the merged manager holds (learned from a peer's share): its
+// coinbase value; no tx count and no confirmation count are held for it.
+TEST(FoundBlockRows, PeerLearnedMergedRowServesTheManagersValueOnly)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    mm.add_discovered_block(peer_doge(kDogeNoValue, 6454802, 0));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+
+    const auto rows = mi.rest_recent_merged_blocks();
+    const auto v = find_row(rows, "pow_hash", kDogePeerBlock);
+    ASSERT_TRUE(v.is_object()) << rows.dump(1);
+    ASSERT_TRUE(detail(v, "block_reward").is_number()) << v.dump(1);
+    EXPECT_NEAR(detail(v, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_TRUE(detail(v, "tx_count").is_null()) << v.dump(1);
+    EXPECT_TRUE(detail(v, "confirmations").is_null())
+        << "no count is held for it: null, never 0 or one read off verified";
+
+    const auto n = find_row(rows, "pow_hash", kDogeNoValue);
+    ASSERT_TRUE(n.is_object());
+    EXPECT_TRUE(detail(n, "block_reward").is_null()) << "no value held: null, not 0";
+    EXPECT_TRUE(detail(n, "tx_count").is_null());
+    EXPECT_TRUE(detail(n, "confirmations").is_null());
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// Both hold the block: the ledger row's value wins (as on
+// /merged_miner_payouts); a ledger row with no value takes the manager's.
+TEST(FoundBlockRows, MergedRowValueIsTheLedgersThenTheManagers)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    mm.add_discovered_block(peer_doge(kDogeBlock, static_cast<int>(kDogeHeight), 999));
+    mm.add_discovered_block(peer_doge(kDogeNoValue, 6454802, kDogeValue));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);                                     // ledger value kDogeValue
+    mi.record_merged_found_block("DOGE", 6454802, kDogeNoValue, /*accepted=*/false, 0);   // no value
+
+    const auto rows = mi.rest_recent_merged_blocks();
+    const auto own = find_row(rows, "pow_hash", kDogeBlock);
+    ASSERT_TRUE(own.is_object());
+    ASSERT_TRUE(detail(own, "block_reward").is_number()) << own.dump(1);
+    EXPECT_NEAR(detail(own, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    const auto fill = find_row(rows, "pow_hash", kDogeNoValue);
+    ASSERT_TRUE(fill.is_object());
+    ASSERT_TRUE(detail(fill, "block_reward").is_number()) << fill.dump(1);
+    EXPECT_NEAR(detail(fill, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_EQ(detail(fill, "confirmations").get<uint32_t>(), 0u) << "a ledger row: its count";
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// The parent route is untouched: the merged block's detail changes nothing
+// on /recent_blocks, whose row keeps its own three values.
+TEST(FoundBlockRows, MergedDetailLeavesTheParentRowAlone)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);
+    const double now = 1794500000.0;
+    const auto before = mi.rest_recent_blocks_at(now);
+
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    mi.set_found_block_body(kDogeBlock, std::string(64, 'c'), 37u);
+    mi.add_chain_verify_fn("DOGE", [](const std::string& h) { return h == kDogeBlock ? 12 : 0; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), 12);
+
+    const auto after = mi.rest_recent_blocks_at(now);
+    EXPECT_EQ(before, after) << before.dump(1) << "\n---\n" << after.dump(1);
+    ASSERT_EQ(after.size(), 1u);
+    const auto& p = after[0];
+    EXPECT_EQ(p.at("hash").get<std::string>(), kLtcBlock);
+    EXPECT_NEAR(p.at("block_reward").get<double>(), 6.25549157, 1e-8);
+    EXPECT_TRUE(p.at("tx_count").is_null());
+    EXPECT_EQ(p.at("confirmations").get<uint32_t>(), 0u);
+    mi.set_merged_mining_manager(nullptr);
 }

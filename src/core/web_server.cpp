@@ -11973,6 +11973,26 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                                                         : "interval_unavailable";
     };
 
+    // #946 block detail, under the names /recent_blocks gives a parent row:
+    //   tx_count       the ledger row's; null until its block body was seen
+    //                  and for a block only the merged manager holds.
+    //   block_reward   the coinbase value in whole coins: the ledger row's
+    //                  subsidy, else the merged manager's coinbase_value (the
+    //                  order /merged_miner_payouts takes them in); null when
+    //                  neither holds one.
+    //   confirmations  the ledger row's last recorded count, as /recent_blocks
+    //                  serves it; null for a block only the merged manager
+    //                  holds (it keeps no count).
+    auto add_detail = [](nlohmann::json& j, const FoundBlock* own, uint64_t manager_value) {
+        j["tx_count"] = own && own->tx_count ? nlohmann::json(*own->tx_count)
+                                             : nlohmann::json(nullptr);
+        const uint64_t value = own && own->subsidy != 0 ? own->subsidy : manager_value;
+        j["block_reward"] = value != 0 ? nlohmann::json(static_cast<double>(value) / 1e8)
+                                       : nlohmann::json(nullptr);
+        j["confirmations"] = own ? nlohmann::json(own->confirmations)
+                                 : nlohmann::json(nullptr);
+    };
+
     std::set<std::string> served;
     for (const auto& blk : discovered) {
         nlohmann::json j;
@@ -11999,6 +12019,7 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                ? nlohmann::json(true) : nlohmann::json(nullptr);
         j["explorer_url"] = explorer_of(blk.symbol, blk.block_hash);
         add_luck(j, blk.block_hash);
+        add_detail(j, own, blk.coinbase_value);
         served.insert(blk.block_hash);
         arr.push_back(std::move(j));
     }
@@ -12025,6 +12046,7 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                                               : nlohmann::json(nullptr);
         j["explorer_url"] = explorer_of(b.chain, b.hash);
         add_luck(j, b.hash);
+        add_detail(j, &b, 0);
         arr.push_back(std::move(j));
     }
     return arr;
