@@ -565,7 +565,7 @@ if (BUILD_TESTING)
     # began to wait, bounded, for the last dials and duplicate closes.)
     # (v37_convergence_soak, #1905, is an undiagnosed safety pin and is NOT
     # retried; see its add_test below.)
-    set(V37_FLAKY_RETRY)
+    set(V37_FLAKY_RETRY "")
     foreach(_gap2_kat xmr_relay_wire_kat)
 
     #   v37_xmr_drops_default_kat   the default XMR build leaves raindrops
