@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace core {
 
@@ -45,9 +46,26 @@ inline std::optional<uint16_t> parse_port_str(std::string_view v)
     return static_cast<uint16_t>(val);
 }
 
-inline HostPort parse_host_port(std::string_view s)
+// split_host_port: the same split as parse_host_port, with the port text
+// returned as written (not validated, possibly empty) so a caller keeps its
+// own port conversion and error handling. port is nullopt when the input has
+// no port separator:
+//
+//   "host" / "1.2.3.4"      -> { host,      nullopt }
+//   "host:p" (one colon)    -> { "host",    "p"     }
+//   "[v6]" / "[v6]x"        -> { "v6",      nullopt }
+//   "[v6]:p"                -> { "v6",      "p"     }
+//   "a:b::c" (2+ colons)    -> { "a:b::c",  nullopt }
+//   "[v6" (no ']')          -> { "v6",      nullopt }
+struct HostPortText
 {
-    HostPort r;
+    std::string                host;
+    std::optional<std::string> port;
+};
+
+inline HostPortText split_host_port(std::string_view s)
+{
+    HostPortText r;
 
     if (!s.empty() && s.front() == '[')
     {
@@ -59,8 +77,8 @@ inline HostPort parse_host_port(std::string_view s)
         }
         r.host = std::string(s.substr(1, rb - 1));
         const auto rest = s.substr(rb + 1);
-        if (rest.size() >= 2 && rest.front() == ':')
-            r.port = parse_port_str(rest.substr(1));
+        if (!rest.empty() && rest.front() == ':')
+            r.port = std::string(rest.substr(1));
         return r;
     }
 
@@ -74,11 +92,50 @@ inline HostPort parse_host_port(std::string_view s)
     {
         // exactly one colon -> host:port
         r.host = std::string(s.substr(0, first));
-        r.port = parse_port_str(s.substr(first + 1));
+        r.port = std::string(s.substr(first + 1));
         return r;
     }
     // >=2 colons, unbracketed -> bare IPv6 literal, no port
     r.host = std::string(s);
+    return r;
+}
+
+inline HostPort parse_host_port(std::string_view s)
+{
+    auto t = split_host_port(s);
+    HostPort r;
+    r.host = std::move(t.host);
+    if (t.port)
+        r.port = parse_port_str(*t.port);
+    return r;
+}
+
+// split_listen_spec: a "[HOST:]PORT" value (bind / listen / settings form).
+// A value with no ':' and no leading '[' is all port (host nullopt). Any
+// other value is split by split_host_port; a host without a port gives an
+// empty port text, so the caller's own rule for a missing port applies.
+//
+//   "9327"           -> { nullopt,    "9327" }
+//   "0.0.0.0:9327"   -> { "0.0.0.0",  "9327" }
+//   "[::]:9327"      -> { "::",       "9327" }
+//   "::" / "[::]"    -> { "::",       ""     }
+struct ListenSpecText
+{
+    std::optional<std::string> host;
+    std::string                port;
+};
+
+inline ListenSpecText split_listen_spec(std::string_view s)
+{
+    ListenSpecText r;
+    if (s.find(':') == std::string_view::npos && (s.empty() || s.front() != '['))
+    {
+        r.port = std::string(s);
+        return r;
+    }
+    auto t = split_host_port(s);
+    r.host = std::move(t.host);
+    r.port = t.port ? std::move(*t.port) : std::string();
     return r;
 }
 
