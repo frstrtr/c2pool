@@ -1,5 +1,6 @@
 #include "addr_store.hpp"
 
+#include <algorithm>
 #include <system_error>
 
 #include <core/common.hpp>
@@ -93,6 +94,24 @@ void AddrStore::update(const NetService& addr, AddrValue new_value)
     std::lock_guard<std::mutex> lk(m_mutex);
     m_data[addr] = new_value;
     save_locked();
+}
+
+bool AddrStore::touch(const NetService& addr, uint64_t services, uint64_t timestamp, size_t cap)
+{
+    std::lock_guard<std::mutex> lk(m_mutex);
+    auto it = m_data.find(addr);
+    if (it != m_data.end())
+    {
+        it->second = {services, it->second.m_first_seen, std::max(it->second.m_last_seen, timestamp)};
+    }
+    else
+    {
+        if (m_data.size() >= cap)
+            return false;
+        m_data[addr] = {services, timestamp, timestamp};
+    }
+    save_locked();
+    return true;
 }
 
 void AddrStore::replace_all(const std::vector<AddrStorePair>& v)

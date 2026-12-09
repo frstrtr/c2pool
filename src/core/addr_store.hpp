@@ -15,9 +15,9 @@ namespace core
 
 struct AddrValue
 {
-    uint64_t m_service;
-    uint64_t m_first_seen;
-    uint64_t m_last_seen;
+    uint64_t m_service{0};
+    uint64_t m_first_seen{0};
+    uint64_t m_last_seen{0};
 
     AddrValue() {}
     AddrValue(uint64_t service, uint64_t first_seen, uint64_t last_seen) : m_service(service), m_first_seen(first_seen), m_last_seen(last_seen) { }
@@ -45,10 +45,12 @@ struct AddrStorePair
 
 };
 
-// Thread-safe: every member that reads or writes the book takes m_mutex, and
-// save() writes addrs.json (through its .tmp sibling) under it, so concurrent
-// add/update/remove/save calls from any thread are serialised and one save
-// never renames another's partly written temp file.
+// Thread-safe within one instance: every member that reads or writes the book
+// takes m_mutex, and save() writes addrs.json (through its .tmp sibling) under
+// it, so concurrent add/update/remove/touch/save calls on one AddrStore are
+// serialised and its saves never rename each other's partly written temp file.
+// Two instances on the same file share that file and its .tmp name; they are
+// not serialised against each other.
 class AddrStore
 {
     static constexpr const char* default_filename = "addrs.json";
@@ -127,6 +129,12 @@ public:
     void add(const NetService& addr, AddrValue value);
     void remove(const NetService& addr);
     void update(const NetService& addr, AddrValue new_value);
+    // One locked step for an address seen at `timestamp` with `services`: a
+    // known address keeps its first_seen, takes `services` and the later
+    // last_seen; an unknown one is added (first_seen = last_seen = timestamp)
+    // only while the book holds fewer than `cap` entries. Returns true when the
+    // book changed (and was saved).
+    bool touch(const NetService& addr, uint64_t services, uint64_t timestamp, size_t cap);
     // for bootstrap
     void load(const std::vector<NetService>& addrs);
 

@@ -279,3 +279,72 @@ TEST_F(AddrStoreSaveTest, ConcurrentAddUpdateSaveKeepTheWholeBook)
     for (const auto& e : fs::directory_iterator(root / kCoin)) { (void)e; ++entries; }
     EXPECT_EQ(entries, 1) << "temp file left behind";
 }
+
+// (#1733) Concurrent writers on separate key ranges plus readers: an adder,
+// a remover of a range added beforehand, check/get readers, and touch() on a
+// shared address. The removed range is gone, the added range is whole, and
+// the shared address keeps its first sighting and the latest last_seen.
+TEST_F(AddrStoreSaveTest, ConcurrentRemoveAndReadersOnSeparateRanges)
+{
+    constexpr int kN = 60;
+    auto addr_of = [](int range, int i) {
+        return NetService("10." + std::to_string(range) + ".1." + std::to_string(i + 1), uint16_t{9999});
+    };
+    core::AddrStore s(kCoin);
+    for (int i = 0; i < kN; ++i)
+        s.add(addr_of(2, i), core::AddrValue(0, kTs, kTs));
+    const NetService shared("10.9.9.9", uint16_t{9999});
+    s.add(shared, core::AddrValue(0, kTs, kTs));
+
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] { for (int i = 0; i < kN; ++i) s.add(addr_of(1, i), core::AddrValue(0, kTs, kTs)); });
+    threads.emplace_back([&] { for (int i = 0; i < kN; ++i) s.remove(addr_of(2, i)); });
+    for (int r = 0; r < 2; ++r)
+        threads.emplace_back([&] {
+            for (int i = 0; i < kN; ++i) {
+                (void)s.check(addr_of(1, i));
+                (void)s.get(addr_of(2, i));
+                (void)s.len();
+            }
+        });
+    for (int t = 0; t < 2; ++t)
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kN; ++i)
+                s.touch(shared, 1, kTs + 1 + static_cast<uint64_t>(i * 2 + t), 10000);
+        });
+    for (auto& th : threads)
+        th.join();
+
+    for (int i = 0; i < kN; ++i) {
+        EXPECT_TRUE(s.check(addr_of(1, i))) << "added range entry " << i;
+        EXPECT_FALSE(s.check(addr_of(2, i))) << "removed range entry " << i;
+    }
+    const auto v = s.get(shared);
+    EXPECT_EQ(v.m_first_seen, kTs);
+    EXPECT_EQ(v.m_last_seen, kTs + 1 + static_cast<uint64_t>((kN - 1) * 2 + 1));
+    EXPECT_EQ(v.m_service, 1u);
+    EXPECT_EQ(s.len(), static_cast<size_t>(kN + 1));
+    EXPECT_TRUE(parses(path));
+}
+
+// touch(): a known address keeps first_seen and takes the later last_seen; a
+// new one is added only under the cap; got_addr's rule in one locked step.
+TEST_F(AddrStoreSaveTest, TouchKeepsFirstSeenAndRespectsTheCap)
+{
+    core::AddrStore s(kCoin);
+    const NetService a("10.3.0.1", uint16_t{9999});
+    const NetService b("10.3.0.2", uint16_t{9999});
+    EXPECT_TRUE(s.touch(a, 5, kTs, 1));
+    EXPECT_FALSE(s.touch(b, 5, kTs, 1)) << "a new address past the cap is not added";
+    EXPECT_FALSE(s.check(b));
+    EXPECT_TRUE(s.touch(a, 7, kTs - 10, 1)) << "a known address is updated even at the cap";
+    auto v = s.get(a);
+    EXPECT_EQ(v.m_service, 7u);
+    EXPECT_EQ(v.m_first_seen, kTs);
+    EXPECT_EQ(v.m_last_seen, kTs) << "an older sighting does not move last_seen back";
+    EXPECT_TRUE(s.touch(a, 7, kTs + 30, 1));
+    EXPECT_EQ(s.get(a).m_last_seen, kTs + 30);
+    EXPECT_EQ(core::AddrValue().m_service, 0u);
+    EXPECT_EQ(core::AddrValue().m_first_seen, 0u);
+    EXPECT_EQ(core::AddrValue().m_last_seen, 0u);
+}
