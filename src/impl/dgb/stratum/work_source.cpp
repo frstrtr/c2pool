@@ -272,6 +272,11 @@ DGBWorkSource::DGBWorkSource(c2pool::dgb::HeaderChain&     chain,
     // A repeated submit of the same header on a job is refused with error 22
     // (p2pool / kr1z1s work.py received_header_hashes).
     config_.reject_duplicate_submits = true;
+    // Case 4 (a login with no payout a share can carry that names a legacy
+    // DOGE address: its DGB parent paid to that address's own script) from
+    // the addresses the login named itself, by the core (login_given_);
+    // decide_job_payout pays the rest.
+    config_.case4_from_login_given = true;
     // Session hygiene, the LTC / BTC / DASH profile (ltc/stratum_defaults.hpp):
     // a NAT-dropped rig's half-open socket and a client that connects and
     // never authorizes would each hold a slot forever, until the node refuses
@@ -480,6 +485,15 @@ void DGBWorkSource::update_stratum_worker(const std::string& session_id,
     it->second.accepted      = accepted;
     it->second.rejected      = rejected;
     it->second.stale         = stale;
+}
+
+void DGBWorkSource::update_stratum_worker_rtt(const std::string& session_id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(session_id);
+    if (it == workers_.end())
+        return;   // an unregistered session's: dropped, never inserted
+    it->second.rtt_ms = rtt_ms;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -773,41 +787,51 @@ std::pair<std::string, std::string> DGBWorkSource::get_coinbase_parts() const
 // chain-98 entry that is the P2PKH of the P2SH payout's own hash. A DOGE
 // address the miner gave (any other key, or a P2SH of the same redeem script)
 // is kept.
+namespace {
+bool payout_carried(const std::vector<unsigned char>& s);
+} // namespace
+
 std::optional<uint16_t> DGBWorkSource::decide_job_payout(
     std::vector<unsigned char>& payout_script,
     std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const
 {
+    // A dgb1 P2WSH / P2TR login is refused at authorize (authorize_refusal);
+    // a job built for one anyway keeps its payout, which no share carries,
+    // and is held (build_coinbase_parts): its work is never redirected.
+    // Case 4 (an empty payout whose login named a legacy DOGE address
+    // itself: its DGB parent paid to that address's own script, the named
+    // entry kept) came from the core already (case4_from_login_given): such
+    // a job arrives with that script as its payout. Split applies only when
+    // nothing usable is named (#2347).
     if (payout_script.empty()) {
-        // Case 4 (p2pool work.py; core::merged_addr::case4_parent): a login
-        // with no DGB payout that names a DOGE address in a legacy form pays
-        // its DGB parent to that address's own script (P2PKH stays P2PKH,
-        // P2SH stays P2SH), with the node's donation, the named entry kept.
-        // Split applies only when nothing usable is named (#2347).
-        for (const auto& [chain_id, script] : merged) {
-            if (chain_id != kDogeChainId)
-                continue;
-            const bool legacy = (script.size() == 25 && script[0] == 0x76 && script[1] == 0xa9 && script[2] == 0x14
-                                 && script[23] == 0x88 && script[24] == 0xac)
-                                || (script.size() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87);
-            if (legacy) {
-                payout_script = script;
-                return std::nullopt;
-            }
-        }
         // --redistribute split (the master default, #2347; dd049e9f1 on this
         // mint): a job with no payout pays the node owner with half its
         // weight to the donation. Its DOGE share follows the owner's DGB key
         // (a P2SH owner: the P2SH-owner rule, aux_doge_payout_provider.hpp).
         std::vector<unsigned char> owner;
+        FallbackPayoutFn fallback;
         {
             std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
             owner = split_owner_script_;
+            fallback = fallback_payout_fn_;
         }
-        if (owner.empty())
-            return std::nullopt;
-        payout_script = std::move(owner);
-        merged.clear();
-        return core::kSplitShareDonation;
+        if (!owner.empty()) {
+            payout_script = std::move(owner);
+            merged.clear();
+            return core::kSplitShareDonation;
+        }
+        // Another --redistribute policy (pplns, fee, boost, donate): its pick
+        // is the job's payout, at the node's donation (main_dgb's
+        // redistribute_payout_script: no pick pays the donation); none here
+        // (the tracker busy): the job is held, as with no policy.
+        if (fallback) {
+            std::vector<unsigned char> picked = fallback();
+            if (payout_carried(picked)) {
+                payout_script = std::move(picked);
+                merged.clear();
+            }
+        }
+        return std::nullopt;
     }
     if (!(payout_script.size() == 23 && payout_script[0] == 0xa9 && payout_script[1] == 0x14
           && payout_script[22] == 0x87))
@@ -828,24 +852,34 @@ void DGBWorkSource::set_split_owner(std::vector<unsigned char> script)
     split_owner_script_ = std::move(script);
 }
 
+bool DGBWorkSource::payout_policy_bound() const
+{
+    std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
+    return !split_owner_script_.empty() || static_cast<bool>(fallback_payout_fn_);
+}
+
+
 namespace {
 // The payouts a DGB share carries: a P2PKH, P2SH or 20-byte P2WPKH script (a
-// V35 share's address, a V36 share's 20-byte payout hash).
+// V35 share's address, a V36 share's 20-byte payout hash), whole:
+// 76a914<20>88ac, a914<20>87, 0014<20>.
 bool payout_carried(const std::vector<unsigned char>& s)
 {
-    return (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14)
-           || (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14)
+    return (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14 && s[23] == 0x88 && s[24] == 0xac)
+           || (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87)
            || (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14);
 }
 } // namespace
 
-// An empty login has no payout a share can carry
-// and DGB does not redistribute one (the DGB split comes with the
-// --redistribute split re-apply), and a V35 DGB share carries only a P2PKH,
-// P2SH or 20-byte P2WPKH address: a dgb1 P2WSH/P2TR login was paid to a P2PKH
-// of the first 20 bytes of its program (burned). Both are refused at
-// authorize, with the reason. Other logins (a DOGE address as the primary, a
-// foreign or undecodable one) are left to the core door.
+// An empty login has no payout a share can carry: with a --redistribute
+// policy bound it is accepted and its work is the policy's
+// (decide_job_payout: split, or the policy's pick, else the donation); with
+// none, refused at authorize, with the reason. A dgb1 P2WSH /
+// P2TR login is refused at authorize whatever the policy: c2pool-dgb pays
+// only P2PKH, P2SH and 20-byte P2WPKH (D..., S..., dgb1q...) addresses, and
+// its work is never redirected to another payout. Other logins (a DOGE
+// address as the primary, a foreign or undecodable one) are left to the
+// core door.
 std::string DGBWorkSource::authorize_refusal(const std::string& username) const
 {
     // The work gate first, as python's preprocess_request runs before the
@@ -853,14 +887,11 @@ std::string DGBWorkSource::authorize_refusal(const std::string& username) const
     if (std::string hold = work_hold(); !hold.empty())
         return hold;
     if (username.empty()) {
-        // --redistribute split armed: an empty login's work pays the node
-        // owner and the donation half and half (decide_job_payout), as
+        // A --redistribute policy bound: an empty login's work is the
+        // policy's (decide_job_payout: split, or the policy's pick), as
         // p2pool pays its node address for one.
-        {
-            std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
-            if (!split_owner_script_.empty())
-                return {};
-        }
+        if (payout_policy_bound())
+            return {};
         return "a DGB payout address is required (DGB_ADDRESS, or DGB_ADDRESS,DOGE_ADDRESS to name the "
                "DOGE payout)";
     }
@@ -884,8 +915,8 @@ std::string DGBWorkSource::authorize_refusal(const std::string& username) const
         return {};
     if (payout_carried(script))
         return {};
-    return "DGB shares carry only a P2PKH (D...), P2SH (S...) or P2WPKH (dgb1q..., 20-byte) address; "
-           "a P2WSH or P2TR address cannot be paid (use one of those)";
+    return "P2WSH/P2TR payout addresses are not supported on this node yet; use a D..., S... or dgb1q... "
+           "(20-byte) address";
 }
 
 void DGBWorkSource::set_node_owner_fee(double pct, std::vector<unsigned char> script)
@@ -1070,12 +1101,13 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // verify. Default (fee 0 / no owner) => eff == payout_script, byte-identical.
     const std::vector<unsigned char> eff_payout_script =
         effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-    // No payout a share can carry (an empty login, a P2WSH/P2TR one: both
-    // refused at authorize; this is the defence in depth, as the stratum
-    // session may still build for a refused login): no job. A share minted
-    // from an empty payout would carry one the submit path redistributes, so
-    // its fields would differ from the ref the coinbase committed to; a
-    // P2WSH/P2TR payout would be paid to a P2PKH of its program's first bytes.
+    // No payout a share can carry: no job. An empty login's job was given
+    // the --redistribute policy's pick (else the donation) or case 4's by
+    // decide_job_payout, so an empty payout here has no policy bound (or the
+    // tracker was busy); a P2WSH/P2TR login is refused at authorize and a job
+    // built for one anyway (the stratum session may still build for a
+    // refused login) keeps that payout: held here, never redirected, never
+    // paid to a P2PKH of its program's first bytes.
     if (!payout_carried(eff_payout_script))
         return held();
 
@@ -1550,22 +1582,10 @@ nlohmann::json DGBWorkSource::mining_submit(
                 merged_addresses.begin(), merged_addresses.end());
             in.merged_addrs = effective_merged_addrs(job_merged, payout_script, in.payout_script);
         }
-        // Redistribute V2 (#307): a miner with empty/broken stratum creds
-        // yields no payout script. When the operator opted into a
-        // --redistribute policy (fallback bound) let it choose the pubkey this
-        // node stamps onto the minted share; else leave it empty (byte-
-        // identical to before). Fail-safe: an empty fallback is left empty.
-        if (in.payout_script.empty()) {
-            FallbackPayoutFn fb;
-            { std::lock_guard<std::mutex> lk(fallback_payout_mutex_); fb = fallback_payout_fn_; }
-            if (fb) {
-                in.payout_script = fb();
-                if (!in.payout_script.empty())
-                    LOG_INFO << tag << " empty payout addr (user=" << username
-                             << ") -> redistribute policy stamped fallback script ("
-                             << in.payout_script.size() << "B)";
-            }
-        }
+        // A job with no payout is held (build_coinbase_parts), so none is
+        // submitted: the --redistribute pick is the job's, made when it was
+        // built (decide_job_payout), never at submit, where it would differ
+        // from the payout the coinbase committed to.
         in.segwit_active   = job->segwit_active;
         // A split job's donation (the core kept decide_job_payout's with the
         // job): the share carries the donation its ref_hash committed to.

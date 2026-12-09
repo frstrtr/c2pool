@@ -91,7 +91,7 @@ struct PerCoinParams {
     std::string redistribute;                   ///< money.redistribute value
     /// The operator chose `redistribute` in the form (not a value loaded from a
     /// settings store written before split became the default). Unset: omitted,
-    /// the binary's default applies (split on LTC/DASH; DGB: no policy).
+    /// the binary's default applies (split on LTC, DASH and DGB).
     bool        redistributeSet = false;
 
     std::string messageBlob;                    ///< global.message_blob_hex
@@ -264,8 +264,8 @@ inline std::vector<std::string> build_percoin_argv(const PerCoinParams& p)
     }
 
     {
-        // Only a mode the operator set, and not split (the LTC/DASH default;
-        // on DGB a spec naming split binds no policy, as without the flag).
+        // Only a mode the operator set, and not split (the LTC, DASH and DGB
+        // default: the binary applies it without the flag).
         const std::string rd = trim(p.redistribute);
         if (p.redistributeSet && !rd.empty() && rd != "split")
             emit_value(a, bin, "money.redistribute", rd);

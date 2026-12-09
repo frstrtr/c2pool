@@ -3442,6 +3442,19 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
                 merged_addrs.push_back({chain_id, std::move(script)});
         }
 
+        // No payout (an accepted empty login) on a lane whose work source
+        // pays it (StratumConfig::case4_from_login_given): case 4's parent
+        // from the addresses this login named itself, as update_case4_parent;
+        // none named: the payout is left to the work source.
+        if (!payout_unusable_ && authorized_ && payout_script.empty()
+            && mining_interface_->get_stratum_config().case4_from_login_given) {
+            auto c4 = core::merged_addr::case4_parent(login_given_, merged_table(), [this](uint32_t id) {
+                return mining_interface_ && mining_interface_->has_merged_chain(id);
+            });
+            if (!c4.script.empty())
+                payout_script = std::move(c4.script);
+        }
+
         // A payout decided here is the job's for good: a share submitted
         // for this job after a re-authorize (the job sent after subscribe,
         // built with no login) carries this payout and donation, not the
