@@ -6408,6 +6408,15 @@ MiningInterface::import_found_blocks(const std::vector<core::found_block_import:
         // aux (DOGE) header chain a merged row -- each against its own root.
         fbi::Header h;
         try { h = lookup->header(r.hash); } catch (...) { h = fbi::Header{}; }
+        if (!h.known && r.height && h.tip_height > 0 && *r.height > h.tip_height
+            && *r.height - h.tip_height <= fbi::kAboveTipMaxBlocks
+            && r.above_tip_waits < fbi::kAboveTipMaxWaits) {
+            // Above the tip: not held YET (fbi::kAboveTipMaxWaits).
+            fbi::Row wait = r;
+            ++wait.above_tip_waits;
+            rep.deferred.push_back(std::move(wait));
+            continue;
+        }
         if (!h.known) {
             uint64_t lowest = 0;
             if (lookup->lowest_height) {
@@ -6870,8 +6879,8 @@ void MiningInterface::start_found_block_import(
                     if (st->passes == 1 || st->passes % 10 == 0)
                         LOG_INFO << "[Pool] found-block import " << name << ": "
                                  << st->file_total.deferred.size()
-                                 << " rows wait for their header chain to sync before they"
-                                    " can be validated; retrying every "
+                                 << " rows wait for their header chain to sync, or to reach"
+                                    " their height, before they can be validated; retrying every "
                                  << st->retry.count() / 1000.0 << " s";
                     st->rows = std::move(st->file_total.deferred);
                     st->file_total.deferred.clear();

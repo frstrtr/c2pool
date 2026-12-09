@@ -1738,7 +1738,9 @@ public:
     /// ONE pass. A row gets in only when the source's header chain for its
     /// chain holds its hash on the best chain; height, time and difficulty
     /// are then the header's. A block the ledger holds is merged fill-only.
-    /// Rows whose header chain is not ready come back in Report::deferred.
+    /// Rows whose header chain is not ready, or whose hash it does not hold
+    /// at a height above its tip (fbi::kAboveTipMaxWaits), come back in
+    /// Report::deferred.
     /// New rows are provenance "imported", confirmed when 6 deep (pending and
     /// verified like a find before), and take part in luck like any row; an
     /// at-find pool rate that is not plausibly the pool's is not stored.

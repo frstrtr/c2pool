@@ -105,6 +105,9 @@ struct Row {
     double                  effort{0.0};            ///< effort
     double                  effort_coverage{0.0};   ///< history_coverage
     std::string             effort_prev_hash;       ///< prev_block_hash ("" = not a hash)
+    /// Passes this row has waited above the tip of its chain
+    /// (import_found_blocks; kAboveTipMaxWaits). Not read from the file.
+    uint32_t                above_tip_waits{0};
 };
 
 /// A parsed import file.
@@ -171,8 +174,20 @@ struct Header {
     uint64_t height{0};
     uint64_t ts{0};              ///< the header's time
     double   difficulty{0.0};    ///< off the header's bits
-    uint64_t tip_height{0};      ///< the best chain's tip
+    uint64_t tip_height{0};      ///< the best chain's tip, also when !known (0: not told)
 };
+
+/// A row whose hash its chain does not hold, at a height above that chain's
+/// tip, is not judged yet: a header chain counts as ready (synced) with a tip
+/// up to a day old, so at startup a block the source found after that tip is
+/// not held yet. Such a row waits like one whose chain is not ready
+/// (Report::deferred) until the tip reaches its height, for at most
+/// kAboveTipMaxWaits passes (an hour at the 30 s retry), and only within
+/// kAboveTipMaxBlocks of the tip (a day of 15-second blocks; a share chain
+/// height in a block's place is millions above). Past either it is judged as
+/// any unknown hash.
+inline constexpr uint32_t kAboveTipMaxWaits  = 120;
+inline constexpr uint64_t kAboveTipMaxBlocks = 5760;
 
 /// One header chain to validate rows against.
 struct ChainLookup {
@@ -279,6 +294,7 @@ ChainLookup header_chain_lookup(const HeaderChainT* hc)
         Header out;
         uint256 h;
         h.SetHex(hash_hex);
+        out.tip_height = static_cast<uint64_t>(hc->height());
         const auto e = hc->get_header(h);
         if (!e) return out;
         out.known = true;
@@ -287,7 +303,6 @@ ChainLookup header_chain_lookup(const HeaderChainT* hc)
         out.difficulty = chain::target_to_difficulty(chain::bits_to_target(e->header.m_bits));
         const auto at = hc->get_header_by_height(e->height);
         out.main_chain = at && at->block_hash == h;
-        out.tip_height = static_cast<uint64_t>(hc->height());
         return out;
     };
     l.ready = [hc]() { return hc->is_synced(); };
