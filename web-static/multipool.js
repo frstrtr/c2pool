@@ -86,7 +86,7 @@
             if (url.indexOf('../') === 0) {
                 url = base + '/' + url.substring(3);
             } else if (url.charAt(0) === '/' && url.indexOf('//') !== 0) {
-                // Absolute path like /ban_stats → base + /ban_stats
+                // Absolute path like /global_stats → base + /global_stats
                 url = base + url;
             }
         }

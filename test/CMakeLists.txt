@@ -493,7 +493,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # bytes, which ids a peer keying txs by instance hash can find, and the REAL
     # send_shares over a loopback socket withholding a share that lists an
     # unlock by its stable txid from such a peer. Same harness and link set.
-    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp)
+    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp test_dash_vote_type_rules.cpp)
     target_link_libraries(test_dash_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -1949,6 +1949,21 @@ if (BUILD_TESTING AND GTest_FOUND)
     )
     target_link_libraries(test_dash_stratum_notify_roundtrip PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
     gtest_add_tests(test_dash_stratum_notify_roundtrip "" AUTO)
+
+    # #866 action 2, coin side: the DASH staged ramp-down controller over the
+    # core drain hooks (#1870). Header-only; links core for StratumServer
+    # because the KAT instantiates the controller against it.
+    add_executable(test_dash_drain_controller test_dash_drain_controller.cpp)
+    target_link_libraries(test_dash_drain_controller PRIVATE
+        GTest::gtest_main GTest::gtest
+        dash_x11 core
+        nlohmann_json::nlohmann_json
+        ${Boost_LIBRARIES}
+    )
+    target_link_libraries(test_dash_drain_controller PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
+    target_compile_definitions(test_dash_drain_controller PRIVATE
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
+    gtest_add_tests(test_dash_drain_controller "" AUTO)
 
     add_executable(test_dash_stratum_extranonce_split test_dash_stratum_extranonce_split.cpp)
     target_link_libraries(test_dash_stratum_extranonce_split PRIVATE

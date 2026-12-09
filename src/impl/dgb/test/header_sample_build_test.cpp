@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cctype>
 #include <iostream>
 #include <map>
 #include <string>
@@ -157,6 +158,28 @@ TEST(MakeHeaderSample, NonScryptHeaderPowHashIsItsAlgosDigest)
     HeaderSample sc = make_header_sample(h, ::dgb::coin::kOdoShapechangeMainnet, false);
     EXPECT_TRUE(sc.pow_hash == make_header_sample(h).pow_hash);
     EXPECT_FALSE(sc.pow_hash.limb[3] == ~uint64_t(0));
+}
+
+// u256_from_be_display_hex is u256_be_display_hex's inverse (either case);
+// any other text is none.
+TEST(HashFormat, BeDisplayHexParsesBack)
+{
+    const ::dgb::coin::u256 t = compact_to_target(0x1a47e953u);
+    const std::string hex = u256_be_display_hex(t);
+    const auto back = ::dgb::coin::u256_from_be_display_hex(hex);
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(*back, t);
+    std::string upper = hex;
+    for (auto& c : upper)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    const auto back_upper = ::dgb::coin::u256_from_be_display_hex(upper);
+    ASSERT_TRUE(back_upper.has_value());
+    EXPECT_EQ(*back_upper, t);
+    const auto id = ::dgb::coin::u256_from_be_display_hex(std::string(48, '0') + "feedface00c0ffee");
+    ASSERT_TRUE(id.has_value());
+    EXPECT_EQ(*id, ::dgb::coin::u256::from_u64(0xfeedface00c0ffeeULL));
+    EXPECT_FALSE(::dgb::coin::u256_from_be_display_hex(hex.substr(1)).has_value());
+    EXPECT_FALSE(::dgb::coin::u256_from_be_display_hex(std::string(63, '0') + "g").has_value());
 }
 
 } // namespace

@@ -194,7 +194,8 @@ fi
 # c2pool-ltc without a YAML config reads the TOML settings file: --settings
 # FILE, else <data dir>/c2pool.toml (--data-dir, default ~/.c2pool). Its
 # web.explorer turns the explorer off unless --explorer is given; any value
-# but true is off, as the node reads it.
+# but true is off, as the node reads it. The node runs in this directory
+# (cd below), so a relative path is relative to it.
 if [ "$COIN" = ltc ] && [ ${#EXPLORER_ARGS[@]} -gt 0 ] && [ "$USE_CONFIG" = 0 ] && [ "$EXPLORER_CLI" != 1 ]; then
     if [ -n "$SETTINGS_ARG" ]; then
         TOML="$SETTINGS_ARG"
@@ -203,6 +204,10 @@ if [ "$COIN" = ltc ] && [ ${#EXPLORER_ARGS[@]} -gt 0 ] && [ "$USE_CONFIG" = 0 ] 
     else
         TOML="${HOME:-.}/.c2pool/c2pool.toml"
     fi
+    case "$TOML" in
+        /*) ;;
+        *) TOML="$DIR/$TOML" ;;
+    esac
     TV=$(python3 -I "$DIR/explorer/c2pool_toml.py" "$TOML" ltc web.explorer 2>/dev/null || true)
     if [ -n "$TV" ] && [ "$(printf '%s' "$TV" | tr '[:upper:]' '[:lower:]')" != true ]; then
         EXPLORER_ARGS=()

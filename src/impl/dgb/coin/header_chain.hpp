@@ -962,6 +962,18 @@ public:
         return std::nullopt;
     }
 
+    // The header at absolute height `height`, if the retained window holds it
+    // (the explorer's getblockhash / getblock; display only).
+    std::optional<HeaderSample> at_height(uint32_t height) const
+    {
+        if (height < m_base_height)
+            return std::nullopt;
+        const uint64_t pos = uint64_t(height) - m_base_height;
+        if (pos >= m_chain.size())
+            return std::nullopt;
+        return m_chain[static_cast<std::size_t>(pos)];
+    }
+
     // Drops every header after position `index` (a reorg onto a fork from
     // m_chain[index]): the header there becomes the tip. Heights stay
     // positional (tip_height() == base + index). cumulative_work is the

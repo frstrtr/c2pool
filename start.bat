@@ -226,7 +226,8 @@ set "EXPLORER_NOTE=not started, Python 3 not found (install it from python.org)"
 rem c2pool-ltc without a YAML config reads the TOML settings file: --settings
 rem FILE, else <data dir>\c2pool.toml (--data-dir, default %APPDATA%\c2pool).
 rem Its web.explorer turns the explorer off unless --explorer is given; any
-rem value but true is off, as the node reads it.
+rem value but true is off, as the node reads it. The node runs in this
+rem directory (cd /d below), so a relative path is relative to it.
 if not defined EXPLORER_ARGS goto toml_done
 if /i not "%COIN%"=="ltc" goto toml_done
 if "%USE_CONFIG%"=="1" goto toml_done
@@ -234,16 +235,19 @@ if "%EXPLORER_CLI%"=="1" goto toml_done
 set "TOML=%APPDATA%\c2pool\c2pool.toml"
 if defined DATADIR_OVR set "TOML=%DATADIR_OVR%\c2pool.toml"
 if defined SETTINGS_OVR set "TOML=%SETTINGS_OVR%"
+pushd "%DIR%"
+for %%F in ("%TOML%") do set "TOML=%%~fF"
+popd
 set "TOML_EXPLORER="
 for /f "usebackq delims=" %%v in (`%PY% "%DIR%explorer\c2pool_toml.py" "%TOML%" ltc web.explorer 2^>nul`) do set "TOML_EXPLORER=%%v"
 if not defined TOML_EXPLORER goto toml_done
 if /i "%TOML_EXPLORER%"=="true" goto toml_done
 set "EXPLORER_ARGS="
-set "EXPLORER_NOTE=off, web.explorer = %TOML_EXPLORER% in %TOML%"
+set "EXPLORER_NOTE=off, web.explorer = "%TOML_EXPLORER%" in "%TOML%""
 :toml_done
 
 echo === %BINNAME% ===
-if "%USE_CONFIG%"=="1" echo Config:   %CONFIG%
+if "%USE_CONFIG%"=="1" echo Config:   "%CONFIG%"
 if "%USE_CONFIG%"=="0" echo Config:   none, built-in defaults
 echo Web:      http://0.0.0.0:%WEB_PORT%
 echo Stratum:  stratum+tcp://0.0.0.0:%STRATUM_PORT%

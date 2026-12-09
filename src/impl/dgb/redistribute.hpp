@@ -28,6 +28,7 @@
 #include <core/log.hpp>
 #include <core/target_utils.hpp>
 #include <core/address_utils.hpp>
+#include <core/hash.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +37,9 @@
 #include <functional>
 #include <map>
 #include <numeric>
+#include <optional>
+#include <type_traits>
+#include <span>
 #include <random>
 #include <set>
 #include <sstream>
@@ -52,6 +56,16 @@ enum class RedistributeMode
     BOOST,   // give to active miners with zero/low PPLNS shares
     DONATE   // 100% to donation script
 };
+
+// A spec token without its surrounding blanks (" boost:70" is boost).
+inline std::string redistribute_trim(const std::string& s)
+{
+    const auto first = s.find_first_not_of(" \t");
+    if (first == std::string::npos)
+        return {};
+    const auto last = s.find_last_not_of(" \t");
+    return s.substr(first, last - first + 1);
+}
 
 inline RedistributeMode parse_single_mode(const std::string& s)
 {
@@ -99,8 +113,8 @@ inline std::vector<HybridWeight> parse_redistribute_spec(const std::string& spec
             auto colon = token.find(':');
             if (colon != std::string::npos)
             {
-                auto mode_str = token.substr(0, colon);
-                auto weight_str = token.substr(colon + 1);
+                auto mode_str = redistribute_trim(token.substr(0, colon));
+                auto weight_str = redistribute_trim(token.substr(colon + 1));
                 auto mode = parse_single_mode(mode_str);
                 uint32_t w = 0;
                 try { w = static_cast<uint32_t>(std::stoul(weight_str)); } catch (...) {}
@@ -112,7 +126,7 @@ inline std::vector<HybridWeight> parse_redistribute_spec(const std::string& spec
 
     // Single mode fallback
     if (result.empty())
-        result.push_back({parse_single_mode(spec), 100});
+        result.push_back({parse_single_mode(redistribute_trim(spec)), 100});
 
     return result;
 }
@@ -128,14 +142,29 @@ inline bool spec_names_split(const std::string& spec)
     std::istringstream ss(spec);
     std::string token;
     while (std::getline(ss, token, ',')) {
-        std::string mode = token.substr(0, token.find(':'));
-        const auto first = mode.find_first_not_of(" \t");
-        const auto last = mode.find_last_not_of(" \t");
-        mode = first == std::string::npos ? std::string() : mode.substr(first, last - first + 1);
-        if (mode == "split")
+        if (redistribute_trim(token.substr(0, token.find(':'))) == "split")
             return true;
     }
     return false;
+}
+
+// A spec without the terms that pay the node owner (the policy a node with
+// no usable owner falls back to, #2347): split and fee dropped, the other
+// hybrid terms kept, trimmed ("split:50, boost:50" -> "boost:50";
+// "split:50,fee:50" -> "pplns"), else "pplns". A fee term would pick the
+// owner's identity, which such a node does not have.
+inline std::string spec_without_split(const std::string& spec)
+{
+    std::istringstream ss(spec);
+    std::string token, out;
+    while (std::getline(ss, token, ',')) {
+        token = redistribute_trim(token);
+        const std::string mode = redistribute_trim(token.substr(0, token.find(':')));
+        if (mode.empty() || mode == "split" || mode == "fee")
+            continue;
+        out += (out.empty() ? "" : ",") + token;
+    }
+    return out.empty() ? std::string("pplns") : out;
 }
 
 // Whether --redistribute SPEC binds a Redistributor: a spec is given, and it
@@ -170,6 +199,64 @@ struct RedistributeResult
     uint160 pubkey_hash;
     uint8_t pubkey_type = 0; // 0=P2PKH, 1=P2WPKH, 2=P2SH
 };
+
+// The pick of a payout script a DGB share carries, by its shape (python's
+// _get_pplns_entries reads the type from the address, get_pubkey_type):
+// 76a914<h>88ac is P2PKH (0), 0014<h> is P2WPKH (1), a914<h>87 is P2SH (2),
+// <h> the script's own 20 bytes. Any other script (P2WSH, a v1 program, an
+// unverified share's mangle), or an all-zero <h> (never paid:
+// redistribute_script_of), is no pick.
+inline std::optional<RedistributeResult> redistribute_pick_of(const std::vector<unsigned char>& s)
+{
+    RedistributeResult r;
+    if (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14 && s[23] == 0x88 && s[24] == 0xac) {
+        std::memcpy(r.pubkey_hash.data(), s.data() + 3, 20);
+        r.pubkey_type = 0;
+    } else if (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14) {
+        std::memcpy(r.pubkey_hash.data(), s.data() + 2, 20);
+        r.pubkey_type = 1;
+    } else if (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87) {
+        std::memcpy(r.pubkey_hash.data(), s.data() + 2, 20);
+        r.pubkey_type = 2;
+    } else {
+        return std::nullopt;
+    }
+    if (r.pubkey_hash.IsNull())
+        return std::nullopt;
+    return r;
+}
+
+// The script a pick pays: P2PKH, P2WPKH or P2SH of its 20 bytes (the raw
+// storage order, .data(); never GetHex(), which is byte-reversed), the
+// inverse of redistribute_pick_of. A null hash or another type: none (the
+// empty script, never a burn output).
+inline std::vector<unsigned char> redistribute_script_of(const RedistributeResult& r)
+{
+    if (r.pubkey_hash.IsNull())
+        return {};
+    const unsigned char* h = r.pubkey_hash.data();
+    std::vector<unsigned char> s;
+    switch (r.pubkey_type) {
+    case 0:
+        s = {0x76, 0xa9, 0x14};
+        s.insert(s.end(), h, h + 20);
+        s.push_back(0x88);
+        s.push_back(0xac);
+        break;
+    case 1:
+        s = {0x00, 0x14};
+        s.insert(s.end(), h, h + 20);
+        break;
+    case 2:
+        s = {0xa9, 0x14};
+        s.insert(s.end(), h, h + 20);
+        s.push_back(0x87);
+        break;
+    default:
+        break;
+    }
+    return s;
+}
 
 // --- V2: Graduated boost entry with scoring ---
 struct GraduatedMinerInfo
@@ -213,6 +300,10 @@ inline StratumPasswordOpts parse_stratum_password(const std::string& password)
     return opts;
 }
 
+// Not thread-safe: rng_, the PPLNS cache and the donation identity are
+// unguarded. Every caller (main_dgb's job-build pick, on the stratum
+// server's io_context thread) must stay on one thread; a pick from another
+// thread needs a lock here first.
 class Redistributor
 {
 public:
@@ -280,7 +371,32 @@ public:
             }
         }
 
+        // The rolled term's pick, as LTC's: none (fee without the
+        // operator's identity, pplns or boost on an empty window without it)
+        // is the donation's (redistribute_payout_script), never another
+        // term's.
         return pick_for_mode(selected_mode, tracker, best_share_hash);
+    }
+
+    bool has_operator_identity() const { return !operator_hash_.IsNull(); }
+    // Whether a term can ever pay someone besides the donation: fee with the
+    // operator's identity, or pplns / boost (the PPLNS window's addresses
+    // once it has shares).
+    bool pays_besides_donation() const
+    {
+        for (const auto& hw : hybrid_weights_)
+            if ((hw.mode == RedistributeMode::FEE && !operator_hash_.IsNull())
+                || hw.mode == RedistributeMode::PPLNS || hw.mode == RedistributeMode::BOOST)
+                return true;
+        return false;
+    }
+    // Whether some term picks the PPLNS window (pplns, boost).
+    bool picks_the_window() const
+    {
+        for (const auto& hw : hybrid_weights_)
+            if (hw.mode == RedistributeMode::PPLNS || hw.mode == RedistributeMode::BOOST)
+                return true;
+        return false;
     }
 
     // Register a callback that returns connected miner stats (V2 graduated).
@@ -379,7 +495,7 @@ private:
                 }
 
                 // Eligible: zero-share miners, threshold-eligible miners, or opt-in miners
-                if (is_zero_share || is_threshold_eligible || m.opt_in_boost)
+                if (!m.pubkey_hash.IsNull() && (is_zero_share || is_threshold_eligible || m.opt_in_boost))
                 {
                     // V2: graduated score = uptime × pseudoshares × difficulty
                     double uptime_w = std::min(m.uptime_hours, 24.0);
@@ -429,7 +545,7 @@ private:
             std::vector<RedistributeResult> zero_miners;
             for (auto& m : connected)
             {
-                if (pplns_addrs.find(m.pubkey_hash) == pplns_addrs.end())
+                if (!m.pubkey_hash.IsNull() && pplns_addrs.find(m.pubkey_hash) == pplns_addrs.end())
                     zero_miners.push_back(m);
             }
             if (!zero_miners.empty())
@@ -494,6 +610,7 @@ private:
             uint160 pk_hash;
             uint8_t pk_type = 0;
             uint64_t work = 0;
+            bool payable = true;
             data.share.invoke([&](auto* obj) {
                 script = get_share_script(obj);
                 auto target = chain::bits_to_target(obj->m_bits);
@@ -506,14 +623,22 @@ private:
                     pk_hash = obj->m_pubkey_hash;
                     pk_type = 0;
                 } else {
-                    if (script.size() == 25 && script[0] == 0x76 && script[1] == 0xa9)
-                        std::memcpy(pk_hash.data(), script.data() + 3, 20);
-                    else if (script.size() >= 22 && script[0] == 0x00 && script[1] == 0x14)
-                        std::memcpy(pk_hash.data(), script.data() + 2, 20);
-                    else if (script.size() >= 20)
-                        std::memcpy(pk_hash.data(), script.data(), 20);
+                    // V34/V35: the address string's script (get_share_script),
+                    // its type by its shape, so a pick pays the recipient's
+                    // own script (a P2SH as P2SH, a P2WPKH as P2WPKH), as
+                    // python's _get_pplns_entries. Another shape: skipped.
+                    if (auto p = redistribute_pick_of(script)) {
+                        pk_hash = p->pubkey_hash;
+                        pk_type = p->pubkey_type;
+                    } else {
+                        payable = false;
+                    }
                 }
             });
+            // A null hash or a type with no script (V36 m_pubkey_type > 2)
+            // is no pick either: redistribute_script_of pays neither.
+            if (!payable || pk_hash.IsNull() || pk_type > 2)
+                continue;
             auto& entry = addr_work[script];
             entry.script = script;
             entry.hash = pk_hash;
@@ -541,12 +666,12 @@ private:
 // address. The type is now read from the classified scriptPubKey SHAPE, never
 // from a version-byte whitelist.
 //
-// Returns true iff the address is an own-coin P2PKH / P2SH address and the
-// identity was set; on empty / foreign-coin / undecodable input, or an own
-// bech32 address (a witness program has no (hash160, type) form the fallback
-// closure's script builder can reproduce), it returns false and leaves the
-// operator identity NULL (fail-safe: --redistribute fee then yields an empty
-// script, never a burn output to the all-zero hash).
+// Returns true iff the address is an own-coin P2PKH, P2SH or P2WPKH (dgb1q,
+// 20-byte) address and the identity was set (types 0, 2, 1: paid back as the
+// same script, redistribute_script_of); on empty / foreign-coin /
+// undecodable input, or a P2WSH / P2TR address (no 20-byte form), it returns
+// false and leaves the operator identity NULL (fail-safe: --redistribute fee
+// then yields an empty script, never a burn output to the all-zero hash).
 //
 // CONSENSUS-SAFE: only selects the pubkey_hash this node stamps onto shares it
 // mints from broken-credential submissions; it touches nothing on the
@@ -560,26 +685,60 @@ inline bool set_operator_identity_from_address(Redistributor& redistributor,
     std::vector<unsigned char> script;
     if (core::classify_address_for_coin(address, acc, script) != core::AddressCoinMatch::Own)
         return false;  // foreign-coin / undecodable: never arm a misdirected identity
-    // Script shape -> type. Matches the fallback closure's script builder in
-    // main_dgb.cpp (0x76a914..88ac for P2PKH vs 0xa914..87 for P2SH) and the ltc
-    // operator-identity convention (2 = P2SH, 0 = P2PKH).
-    const unsigned char* h160 = nullptr;
-    uint8_t type = 0;
-    if (script.size() == 23 && script[0] == 0xa9 && script[1] == 0x14
-            && script[22] == 0x87) {
-        h160 = script.data() + 2;
-        type = 2;
-    } else if (script.size() == 25 && script[0] == 0x76 && script[1] == 0xa9
-            && script[2] == 0x14 && script[23] == 0x88 && script[24] == 0xac) {
-        h160 = script.data() + 3;
-        type = 0;
-    } else {
-        return false;  // own bech32 witness program: not representable here
-    }
-    uint160 op_hash;
-    std::memcpy(op_hash.data(), h160, 20);
-    redistributor.set_operator_identity(op_hash, type);
+    // Script shape -> type (redistribute_pick_of: 0 P2PKH, 1 P2WPKH, 2 P2SH),
+    // paid back as the same script by the fallback closure in main_dgb.cpp
+    // (redistribute_script_of).
+    const auto pick = redistribute_pick_of(script);
+    if (!pick)
+        return false;  // a P2WSH / P2TR program: not representable here
+    redistributor.set_operator_identity(pick->pubkey_hash, pick->pubkey_type);
     return true;
+}
+
+// The donation's pick for a share of `share_version`, the script python
+// p2pool-dgb pays the donation weight to (PoolConfig::get_donation_script):
+//   V35 and before: DONATION_SCRIPT, the forrestv P2PK (4104ffd0...ac,
+//     p2pool-dgb-scrypt data.py DONATION_SCRIPT). A payout to its key's P2PKH
+//     address (donation_script_to_address) is merged into that output
+//     (generate_transaction: amounts[donation_address] -> DONATION_SCRIPT;
+//     pplns_payout_split.hpp), so the pick is that P2PKH: hash160 of the
+//     pubkey, type 0.
+//   V36: COMBINED_DONATION_SCRIPT, the P2SH 1-of-2 (a914 8c62..85 87): its
+//     hash, type 2.
+inline RedistributeResult donation_pick_for(int64_t share_version)
+{
+    const std::vector<unsigned char> ds = PoolConfig::get_donation_script(share_version);
+    if (auto p2sh = redistribute_pick_of(ds))
+        return *p2sh;
+    RedistributeResult r;
+    if (ds.size() >= 3 && ds.back() == 0xac && ds[0] == ds.size() - 2) {
+        CHash160()
+            .Write(std::span<const unsigned char>(ds.data() + 1, ds.size() - 2))
+            .Finalize(std::span<unsigned char>(r.pubkey_hash.data(), 20));
+        r.pubkey_type = 0;
+    }
+    return r;
+}
+
+// The payout script of a job with no payout under a --redistribute policy,
+// as LTC's (main_ltc.cpp pick_locked): the policy's pick, paid as its own
+// script type; no pick (no operator identity, nothing in the window) or a
+// type a share cannot carry: the donation (donation_pick_for the version of
+// the share at `best`, else V35's), never the zero key. A donate term pays
+// the same donation. The tracker must be read-guarded by the caller.
+inline std::vector<unsigned char> redistribute_payout_script(Redistributor& redistributor, ShareTracker& tracker,
+                                                             const uint256& best)
+{
+    int64_t version = 35;
+    if (!best.IsNull() && tracker.chain.contains(best))
+        tracker.chain.get_share(best).invoke(
+            [&](auto* obj) { version = static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version); });
+    const RedistributeResult donation = donation_pick_for(version);
+    redistributor.set_donation_identity(donation.pubkey_hash, donation.pubkey_type);
+    RedistributeResult r = redistributor.pick(tracker, best);
+    if (r.pubkey_hash.IsNull() || r.pubkey_type > 2)
+        r = donation;
+    return redistribute_script_of(r);
 }
 
 } // namespace dgb

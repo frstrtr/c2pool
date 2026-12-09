@@ -21,7 +21,7 @@ custom dashboard, or scraping pool metrics.
 - **Format:** read endpoints return `application/json` (the `/web/*` helpers
   back the bundled dashboard and may return HTML/JSON as noted).
 - **Method:** the public stats/read API is `GET`-only. Mutating routes live
-  under `/control/*` and `/api/admin/*` and are access-gated (see below).
+  under `/api/admin/*` and are access-gated (see below).
 - **CORS:** set `--cors-origin <origin>` (YAML `cors_origin`) to emit an
   `Access-Control-Allow-Origin` header for cross-origin dashboards.
 - **Availability:** the dashboard + REST API are served in `integrated`,
@@ -101,7 +101,6 @@ custom dashboard, or scraping pool metrics.
 | `/peer_list`, `/peer_addresses` | Connected sharechain peers |
 | `/peer_versions`, `/peer_txpool_sizes` | Peer protocol versions / mempool sizes |
 | `/pings` | Peer latency |
-| `/ban_stats` | P2P ban statistics |
 | `/api/coin_peers` | Parent-coin daemon peer info |
 | `/api/node_topology` | Sharechain topology graph |
 | `/p2p_stats` | Per-message-type p2p wire counters + tx-pool and embedded-timestamp gauges |
@@ -236,10 +235,12 @@ tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 
 ## Control & admin endpoints
 
-Mutating and administrative routes exist under `/control/*` (e.g.
-`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban`) and
-`/api/admin/*` (`/api/admin/pool/…`, `/api/admin/coin/…`). These change node
-state and are **not** part of the read-only integration surface — treat them as
-operator-only and keep them off any public binding. Consult
-`src/core/web_server.cpp` for their exact contracts before wiring automation to
-them.
+Mutating and administrative routes exist under `/api/admin/*`
+(`/api/admin/pool/…`, `/api/admin/coin/…`). These change node state and are
+**not** part of the read-only integration surface — treat them as operator-only
+and keep them off any public binding. Consult `src/core/web_server.cpp` for
+their exact contracts before wiring automation to them.
+
+`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and
+`/ban_stats` are removed (#1981); a request for them gets the same answer as
+any unknown path. `/control/*` stays behind the auth-token / local-only gate.

@@ -727,51 +727,85 @@ TEST(StratumHttpSwitch, AutoFollowsTheStratumListenersBind)
 
 // ── Strictly read-only ──────────────────────────────────────────────────────
 
+namespace {
+
+// Pool and coin admin callbacks (/api/admin/*) that count each call that
+// changes node state.
+void wire_counting_admin(core::WebServer& w, std::atomic<int>& changes)
+{
+    auto* mi = w.get_mining_interface();
+    auto change = [&changes]() {
+        ++changes;
+        return json{{"ok", true}};
+    };
+    mi->set_admin_list_bans_fn([]() { return json::array(); });
+    mi->set_admin_ban_ip_fn([change](const std::string&, int) { return change(); });
+    mi->set_admin_unban_ip_fn([change](const std::string&) { return change(); });
+    mi->set_admin_drop_peer_fn([change](const std::string&) { return change(); });
+    mi->set_admin_dial_peer_fn([change](const std::string&, uint16_t) { return change(); });
+    mi->set_admin_whitelist_add_fn([change](const std::string&, uint16_t) { return change(); });
+    mi->set_admin_coin_list_peers_fn([](const std::string&) { return json::array(); });
+    mi->set_admin_coin_add_peer_fn(
+        [change](const std::string&, const std::string&, uint16_t) { return change(); });
+}
+
+}  // namespace
+
 TEST(StratumHttpReadOnly, ATokenOpensNothingOnTheStratumPort)
 {
     WebNode node;
-    ASSERT_TRUE(node.start("0.0.0.0", [](core::WebServer& w) {
+    std::atomic<int> changes{0};
+    ASSERT_TRUE(node.start("0.0.0.0", [&changes](core::WebServer& w) {
         w.get_mining_interface()->set_auth_token("t0k");
+        wire_counting_admin(w, changes);
     }));
     for (const char* method : {"GET", "HEAD"})
-        for (const char* target : {"/control/mining/ban?target=a&token=t0k", "/control/mining/stop?token=t0k",
+        for (const char* target : {"/api/admin/pool/bans/add?ip=203.0.113.1&token=t0k",
+                                   "/api/admin/pool/peers/drop?ip=203.0.113.1&token=t0k",
                                    "/web/log?token=t0k", "/logs/export?scope=all&token=t0k"}) {
             const auto st = exchange("127.0.0.1", node.stratum_port, request(method, target));
             ASSERT_TRUE(st.ok) << method << " " << target << ": '" << st.raw << "'";
             EXPECT_EQ(st.status, 403u) << method << " " << target;
         }
     // HEAD on the web port never runs a route that changes state on GET.
-    const auto head = exchange("127.0.0.1", node.web_port, request("HEAD", "/control/mining/ban?target=b&token=t0k"));
+    const auto head = exchange("127.0.0.1", node.web_port,
+                               request("HEAD", "/api/admin/pool/bans/add?ip=203.0.113.2&token=t0k"));
     ASSERT_TRUE(head.ok);
     EXPECT_EQ(head.status, 405u);
-    EXPECT_EQ(head.header("allow"), "GET");
-    // The token still works on the web port: this is the only ban made.
-    const auto get = exchange("127.0.0.1", node.web_port, request("GET", "/control/mining/ban?target=c&token=t0k"));
+    EXPECT_EQ(head.header("allow"), "GET, POST");
+    // The token still works on the web port.
+    EXPECT_EQ(exchange("127.0.0.1", node.web_port, request("GET", "/web/log")).status, 401u);
+    const auto log = exchange("127.0.0.1", node.web_port, request("GET", "/web/log?token=t0k"));
+    ASSERT_TRUE(log.ok);
+    EXPECT_EQ(log.status, 200u);
+    // A direct local GET on the web port bans: this is the only ban made.
+    const auto get = exchange("127.0.0.1", node.web_port,
+                              request("GET", "/api/admin/pool/bans/add?ip=203.0.113.3&token=t0k"));
     ASSERT_TRUE(get.ok);
     EXPECT_EQ(get.status, 200u);
-    EXPECT_EQ(json::parse(get.body, nullptr, false).value("banned_count", -1), 1) << get.body;
+    EXPECT_EQ(changes.load(), 1) << get.body;
 }
 
 TEST(StratumHttpReadOnly, HeadNeverRunsAStateChangingRoute)
 {
     WebNode node;
-    ASSERT_TRUE(node.start("0.0.0.0"));
+    std::atomic<int> changes{0};
+    ASSERT_TRUE(node.start("0.0.0.0", [&changes](core::WebServer& w) {
+        wire_counting_admin(w, changes);
+    }));
     // Web port, direct local (GET would run these): HEAD is refused.
-    for (const char* target : {"/control/mining/stop", "/control/mining/ban?target=x",
-                               "/control/mining/unban?target=x", "/control/mining/restart"}) {
-        const auto r = exchange("127.0.0.1", node.web_port, request("HEAD", target));
-        ASSERT_TRUE(r.ok) << target;
-        EXPECT_EQ(r.status, 405u) << target;
-        EXPECT_EQ(r.header("allow"), "GET") << target;
-        EXPECT_TRUE(r.body.empty()) << target;
-    }
-    for (const char* target : {"/api/admin/pool/bans/add?ip=1.2.3.4", "/api/admin/pool/peers/drop?ip=1.2.3.4",
+    for (const char* target : {"/api/admin/pool/bans/add?ip=1.2.3.4", "/api/admin/pool/bans/remove?ip=1.2.3.4",
+                               "/api/admin/pool/peers/drop?ip=1.2.3.4",
+                               "/api/admin/pool/peers/dial?host=1.2.3.4:9326",
+                               "/api/admin/pool/whitelist/add?host=1.2.3.4:9326",
                                "/api/admin/coin/peer/add?host=1.2.3.4:9333"}) {
         const auto r = exchange("127.0.0.1", node.web_port, request("HEAD", target));
         ASSERT_TRUE(r.ok) << target;
         EXPECT_EQ(r.status, 405u) << target;
         EXPECT_EQ(r.header("allow"), "GET, POST") << target;
+        EXPECT_TRUE(r.body.empty()) << target;
     }
+    EXPECT_EQ(changes.load(), 0);
     // A read-only route answers HEAD on both ports.
     EXPECT_EQ(exchange("127.0.0.1", node.web_port, request("HEAD", "/global_stats")).status, 200u);
     EXPECT_EQ(exchange("127.0.0.1", node.stratum_port, request("HEAD", "/global_stats")).status, 200u);
@@ -1812,10 +1846,10 @@ TEST(StratumHttpLifetime, LoopbackPeerRefusedOnEveryLocalOnlyRoute)
     WebNode node;
     ASSERT_TRUE(node.start("0.0.0.0"));
     const std::vector<std::string> targets = {
-        "/control/mining/start", "/control/mining/ban?target=1.2.3.4",
         "/web/log", "/logs/export?scope=all&format=csv",
         "/api/config", "/api/config/schema",
         "/api/admin/pool/bans/list", "/api/admin/pool/bans/add?ip=1.2.3.4",
+        "/api/admin/pool/bans/remove?ip=1.2.3.4", "/api/admin/pool/peers/drop?ip=1.2.3.4",
         "/api/admin/coin/peers/list", "/api/admin/coin/peer/add?host=1.2.3.4",
         "/api/tx-inject-status", "/api/tx-inject/ledger",
         "/mempool_entry?txid=" + std::string(64, 'a'), "/api/utxo/scan",

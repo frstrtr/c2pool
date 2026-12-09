@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <c2pool/ltc_explorer_setting.hpp>
+#include <core/param_catalog.hpp>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -150,3 +151,13 @@ TEST(LtcExplorerSetting, MainLtcResolvesEverySourceAndWiresTheWindowAndTheHost)
     EXPECT_TRUE(on.find("web_server.set_explorer_local_only(c2pool::ltc_doge::explorer_host_is_local(explorer_host));") != std::string::npos);
 }
 
+// The settings key web.explorer applies to LTC (other coins' bits beside it),
+// with the c2pool-ltc spellings --explorer and --no-explorer.
+TEST(LtcExplorerSetting, TheCatalogRowAppliesToLtcWithItsFlags)
+{
+    const auto* row = c2pool::catalog::find_by_canon("web.explorer");
+    ASSERT_NE(row, nullptr);
+    EXPECT_TRUE(row->applies_to(c2pool::catalog::C_LTC));
+    EXPECT_EQ(c2pool::catalog::find_by_alias(c2pool::catalog::Bin::BIN_LTC, "--explorer"), row);
+    EXPECT_EQ(c2pool::catalog::find_by_alias(c2pool::catalog::Bin::BIN_LTC, "--no-explorer"), row);
+}

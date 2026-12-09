@@ -376,11 +376,6 @@ public:
     // lookups, and the optional forces the caller to handle "no tip".
     std::optional<SharechainTip> get_sharechain_tip();
     nlohmann::json rest_sharechain_delta(const std::string& since_hash);
-    nlohmann::json rest_control_mining_start();
-    nlohmann::json rest_control_mining_stop();
-    nlohmann::json rest_control_mining_restart();
-    nlohmann::json rest_control_mining_ban(const std::string& target);
-    nlohmann::json rest_control_mining_unban(const std::string& target);
 
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
     nlohmann::json rest_local_stats();
@@ -415,7 +410,6 @@ public:
     /// /luck_stats as of `now` (unix seconds): the open round and the period
     /// windows end there. rest_luck_stats() is this at the wall clock.
     nlohmann::json rest_luck_stats_at(double now);
-    nlohmann::json rest_ban_stats(bool reveal_ips = false);  // /ban_stats — current ban statistics (IP targets masked, #1985)
     nlohmann::json rest_stratum_security();         // /stratum_security — DDoS detection metrics (stub)
     nlohmann::json rest_miner_stats(const std::string& address);  // /miner_stats/<addr> — detailed per-miner stats
     nlohmann::json rest_best_share();               // /best_share — node-wide best share (BitAxe style)
@@ -3018,11 +3012,6 @@ public:
     // Stat log entry (appended every 5 minutes, rolling 24h window for /web/log JSON)
     void update_stat_log();
 private:
-
-    // Lightweight runtime state for MVP mining controls.
-    bool m_mining_enabled{true};
-    std::set<std::string> m_banned_targets;
-    mutable std::mutex m_control_mutex;
 
     // Fallback address resolver for invalid/empty miner addresses (redistribute / DOGE→LTC)
     address_fallback_fn_t m_address_fallback_fn;

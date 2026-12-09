@@ -25,7 +25,7 @@ fail=0
 run() {
     local name=$1 expect=$2; shift 2
     local out got line
-    out=$(cd "$work" && HOME="$work/home" C2POOL_DRY_RUN=1 bash ./start.sh "$@" 2>&1)
+    out=$(cd "${RUN_CWD:-$work}" && HOME="$work/home" C2POOL_DRY_RUN=1 bash "$work/start.sh" "$@" 2>&1)
     line=$(printf '%s\n' "$out" | grep '^explorer:.*explorer\.py' | head -1)
     if [ -n "$line" ]; then
         got="started@$(printf '%s\n' "$line" | sed -n 's/.* --host \([^ ]*\) .*/\1/p')"
@@ -86,6 +86,13 @@ run "--settings FILE explorer = false" off --settings "$work/s/my.toml"
 toml "$work/dd/c2pool.toml" $'[web]\nexplorer = false'
 run "--data-dir DIR explorer = false" off --data-dir "$work/dd"
 run "--data-dir DIR + --explorer" started@127.0.0.1 --data-dir "$work/dd" --explorer
+# A relative path is relative to the install directory (the node runs there),
+# not to the directory start.sh is run from.
+mkdir -p "$work/cwd/s" "$work/cwd/dd"
+toml "$work/cwd/s/my.toml" $'[web]\nexplorer = true'
+toml "$work/cwd/dd/c2pool.toml" $'[web]\nexplorer = true'
+RUN_CWD="$work/cwd" run "relative --settings, run elsewhere" off --settings s/my.toml
+RUN_CWD="$work/cwd" run "relative --data-dir, run elsewhere" off --data-dir dd
 run "no settings file" started@127.0.0.1
 
 # explorer.py takes --host and binds it.
