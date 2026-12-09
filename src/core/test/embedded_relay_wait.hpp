@@ -2,10 +2,10 @@
 #pragma once
 // ---------------------------------------------------------------------------
 // A block taken on an embedded node (MiningInterface::submit_block with no
-// daemon RPC) is relayed on a detached thread that logs after the relay
-// (core/web_server.cpp). A test process that exits while that thread logs
-// aborts in boost.log's thread-local storage. So a test that takes a block on
-// an embedded node waits for the thread before it ends.
+// daemon RPC) is relayed on a thread of its own that logs after the relay
+// (core/web_server.cpp, core/block_relays.hpp). The MiningInterface joins it
+// when it stops; a test whose interface outlives it, or that checks the relay
+// ran, waits for the thread with the token below.
 //
 // The thread's callable holds a copy of the relay callback, and with it the
 // token below, until after its last log line: once the MiningInterface's own

@@ -3,14 +3,23 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <boost/log/core.hpp>
+#include <boost/log/expressions.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
 #include <nlohmann/json.hpp>
 
 #include <core/web_server.hpp>
@@ -269,6 +278,124 @@ TEST(EmbeddedSubmitBlock, WithoutATemplateNothingIsTaken) {
 TEST(EmbeddedSubmitBlock, AHeaderThatIsNotHexIsRefused) {
     EmbeddedFixture f(kEasyBits);
     EXPECT_TRUE(is_error(f.mi.submitblock(std::string(160, 'z'))));
+    EXPECT_TRUE(f.fires.empty());
+}
+
+// ------------------------------ shutdown: the block relays ----------------
+// A block taken on an embedded node is relayed on a thread of its own: P2P
+// first, then the RPC submit if configured. At the stop (stop_background, the
+// ordered shutdown's) a relay still running ends first, an RPC answer after
+// the stop is not logged, and a block taken after it is not relayed.
+
+// Every log record written while it lives.
+class RelayLogCapture {
+public:
+    RelayLogCapture()
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(os_);
+        backend->auto_flush(true);
+        sink_ = boost::make_shared<Sink>(backend);
+        sink_->set_formatter(boost::log::expressions::stream << boost::log::expressions::smessage);
+        boost::log::core::get()->add_sink(sink_);
+    }
+    ~RelayLogCapture() { boost::log::core::get()->remove_sink(sink_); }
+    size_t count(const std::string& needle)
+    {
+        std::string t;
+        {
+            auto backend = sink_->locked_backend();
+            t = os_->str();
+        }
+        size_t n = 0;
+        for (auto p = t.find(needle); p != std::string::npos; p = t.find(needle, p + 1)) ++n;
+        return n;
+    }
+
+private:
+    using Sink = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> os_ = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink_;
+};
+
+template <typename Pred>
+bool within_5s(Pred done)
+{
+    for (int i = 0; i < 500 && !done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return done();
+}
+
+TEST(EmbeddedSubmitBlock, ARelayRunningAtTheStopEndsBeforeTheStopReturns) {
+    EmbeddedFixture f("1d00ffff");
+    struct Seen {
+        std::atomic<bool> entered{false}, stopped{false}, ended{false}, after_stop{false};
+    };
+    const auto seen = std::make_shared<Seen>();
+    f.mi.set_on_block_relay([seen](const std::string&) {
+        seen->entered = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (seen->stopped) seen->after_stop = true;
+        seen->ended = true;
+    });
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    ASSERT_TRUE(within_5s([&] { return seen->entered.load(); }));
+
+    f.mi.stop_background();
+    seen->stopped = true;
+    EXPECT_TRUE(seen->ended) << "the relay was still running when the stop returned";
+    EXPECT_TRUE(within_5s([&] { return seen->ended.load(); }));   // the thread ends before the test
+    EXPECT_FALSE(seen->after_stop) << "the relay callback ran after the stop";
+}
+
+TEST(EmbeddedSubmitBlock, AnRpcAnswerAfterTheStopIsNotLogged) {
+    EmbeddedFixture f("1d00ffff");
+    RelayLogCapture logs;
+    struct Rpc {
+        std::mutex m;
+        std::condition_variable cv;
+        bool entered = false, answer = false;
+        std::atomic<bool> answered{false};
+    };
+    const auto rpc = std::make_shared<Rpc>();
+    f.mi.set_rpc_submit_fallback([rpc](const std::string&) -> std::string {
+        std::unique_lock<std::mutex> lk(rpc->m);
+        rpc->entered = true;
+        rpc->cv.notify_all();
+        rpc->cv.wait_for(lk, std::chrono::seconds(10), [&] { return rpc->answer; });
+        rpc->answered = true;
+        return {};   // accepted
+    });
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    {
+        std::unique_lock<std::mutex> lk(rpc->m);
+        ASSERT_TRUE(rpc->cv.wait_for(lk, std::chrono::seconds(5), [&] { return rpc->entered; }));
+    }
+    // The daemon answers 100 ms after the stop begins: within its wait.
+    std::thread daemon([rpc] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::lock_guard<std::mutex> lk(rpc->m);
+        rpc->answer = true;
+        rpc->cv.notify_all();
+    });
+    f.mi.stop_background();
+    const size_t at_stop = logs.count("submitblock via RPC");
+    daemon.join();
+    EXPECT_TRUE(within_5s([&] { return rpc->answered.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(at_stop, 1u) << "an answer within the stop's wait is logged before it returns";
+    EXPECT_EQ(logs.count("submitblock via RPC"), at_stop) << "a line was logged after the stop";
+}
+
+TEST(EmbeddedSubmitBlock, ABlockTakenAfterTheStopIsNotRelayed) {
+    EmbeddedFixture f("1d00ffff");
+    f.mi.stop_background();
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_TRUE(is_error(f.mi.submitblock(h, "", h)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(*f.relay_count, 0);
     EXPECT_TRUE(f.fires.empty());
 }
 

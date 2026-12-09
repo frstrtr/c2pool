@@ -2926,6 +2926,10 @@ int main(int argc, char* argv[]) {
                 if (ltc_mweb_ext_poller)
                     ltc_mweb_ext_poller->stop();
                 web_server.stop();
+                // A block taken just before: its relay to the coin peers ends
+                // while they are up (bounded); an RPC submit result after it
+                // is not logged.
+                const bool block_relays_done = web_server.get_mining_interface()->drain_block_relays(POOLS_DEADLINE);
                 // The mining interface's background threads run this scope's
                 // callbacks (the PPLNS walk: a detached thread read a freed
                 // MiningInterface at teardown, r16 live harness).
@@ -2941,6 +2945,10 @@ int main(int argc, char* argv[]) {
                 //    connected); then the compute thread, whose think+clean
                 //    cycle takes seconds.
                 std::vector<std::string> still_running = worker_pools.stop_and_join(POOLS_DEADLINE);
+                // A relay still running calls the coin broadcaster: exit as for
+                // a worker past its deadline.
+                if (!block_relays_done)
+                    still_running.push_back("block relay");
                 // The LTC pool's script worker (the DOGE pool's stops with
                 // shutdown_stop_merged): pending checks dropped, joined.
                 if (embedded_pool)
