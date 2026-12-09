@@ -9,7 +9,8 @@
 //      sends are exactly the six served here, and each one, on the URL the
 //      client builds, answers over loopback GET with its data;
 //   2. off: a node without install() answers 404 "Explorer not enabled";
-//      --no-explorer, or web.explorer = false in the settings file, reaches
+//      --no-explorer, or web.explorer = false in the settings file (the
+//      catalog row holds C_BCH), reaches
 //      standup_pool_run, which installs the feeds and opens the store only
 //      under explorer_enabled (the store also needs --http); the full_block
 //      subscription is disposed when no dashboard serves (no MiningInterface,
@@ -480,6 +481,9 @@ void settings_key()
             explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
         return explorer_enabled;
     };
+    // The web.explorer row holds C_BCH (other coins' bits beside it).
+    const auto* row = c2pool::catalog::find_by_canon("web.explorer");
+    CHECK(row != nullptr && row->applies_to(c2pool::catalog::C_BCH));
     bool set = false;
     CHECK(!resolve("[bch.web]\nexplorer = false\n", set) && set);
     CHECK(resolve("[bch.web]\nexplorer = true\n", set) && set);
