@@ -295,22 +295,33 @@ if (BUILD_TESTING)
     #   under GCC and Clang):
     #     v37_owed_retired_fence_kat                         w4_settlement.hpp
     #     v37_owed_retired_fence_kat_<header>                the six others
-    #   v37_owed_retired_fence_ctl builds the SAME seven TUs without the
-    #   definition and must PASS, so each failure above is the fence and nothing
-    #   else. The fence targets are EXCLUDE_FROM_ALL: only these tests build
-    #   them (one at a time: RESOURCE_LOCK; one job: --parallel 1). No
-    #   executable, so no build.yml --target entry: the tests build their own
-    #   targets.
+    #   One control per header, v37_owed_retired_fence_ctl_<header>, builds the
+    #   SAME single TU without the definition and must PASS, so that header's
+    #   fence test fails on the fence and nothing else. All fence and control
+    #   targets are EXCLUDE_FROM_ALL: only these tests build them (one at a
+    #   time: RESOURCE_LOCK; one job: --parallel 1). No executable, so no
+    #   build.yml --target entry: the tests build their own targets.
+    #   The two lists below name the same seven headers (all seven / all but
+    #   w4_settlement, whose fence test keeps the plain name).
+    set(_v37_owed_fence_headers w4_settlement w4_owed_incremental owed_event_log
+                                settle_finalize_driver w5_coinbase btc_settle_store
+                                btc_finalize_driver)
     set(_v37_owed_fence_others w4_owed_incremental owed_event_log settle_finalize_driver
                                w5_coinbase btc_settle_store btc_finalize_driver)
-    set(_v37_owed_fence_ctl_sources "")
-    foreach(_h IN ITEMS w4_settlement ${_v37_owed_fence_others})
+    foreach(_h IN LISTS _v37_owed_fence_headers)
         set(_src ${CMAKE_CURRENT_SOURCE_DIR}/owed_retired_fence/fence_${_h}.cpp)
-        list(APPEND _v37_owed_fence_ctl_sources ${_src})
         add_library(v37_owed_retired_fence_${_h} OBJECT EXCLUDE_FROM_ALL ${_src})
         target_compile_features(v37_owed_retired_fence_${_h} PRIVATE cxx_std_20)
         target_include_directories(v37_owed_retired_fence_${_h} PRIVATE ${CMAKE_SOURCE_DIR}/src)
         target_compile_definitions(v37_owed_retired_fence_${_h} PRIVATE C2POOL_V37_OWED_RETIRED)
+        add_library(v37_owed_retired_fence_ctl_${_h} OBJECT EXCLUDE_FROM_ALL ${_src})
+        target_compile_features(v37_owed_retired_fence_ctl_${_h} PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_fence_ctl_${_h} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        add_test(NAME v37_owed_retired_fence_ctl_${_h}
+                 COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                         --target v37_owed_retired_fence_ctl_${_h} --parallel 1)
+        set_tests_properties(v37_owed_retired_fence_ctl_${_h} PROPERTIES
+            RESOURCE_LOCK v37_owed_retired_fence_build)
     endforeach()
     add_test(NAME v37_owed_retired_fence_kat
              COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
@@ -326,14 +337,6 @@ if (BUILD_TESTING)
             PASS_REGULAR_EXPRESSION "owed-retired fence: ${_h}\\.hpp"
             RESOURCE_LOCK v37_owed_retired_fence_build)
     endforeach()
-    add_library(v37_owed_retired_fence_ctl OBJECT EXCLUDE_FROM_ALL ${_v37_owed_fence_ctl_sources})
-    target_compile_features(v37_owed_retired_fence_ctl PRIVATE cxx_std_20)
-    target_include_directories(v37_owed_retired_fence_ctl PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    add_test(NAME v37_owed_retired_fence_ctl
-             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
-                     --target v37_owed_retired_fence_ctl --parallel 1)
-    set_tests_properties(v37_owed_retired_fence_ctl PROPERTIES
-        RESOURCE_LOCK v37_owed_retired_fence_build)
 
     # Track A2 / RDWR-OQ2 V37.1 CONSENSUS ACTIVATION — proves the SHIPPED default
     # is now V37.1 (the gate ON under the sybil-neutral Combined rule) via the

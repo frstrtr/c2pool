@@ -8,7 +8,7 @@
 // One owed-ledger header, alone. Compiled twice by the v37 test CMake:
 //   with C2POOL_V37_OWED_RETIRED (the definition every v37 product target
 //   carries): the header's own #error must fire (the test matches its text);
-//   without it (v37_owed_retired_fence_ctl): the same TU must compile, so the
-//   failure above is the fence and nothing else.
+//   without it (its own v37_owed_retired_fence_ctl_<header>): the same TU must
+//   compile, so the failure above is the fence and nothing else.
 // ---------------------------------------------------------------------------
 #include <c2pool/v37/settle_finalize_driver.hpp>
