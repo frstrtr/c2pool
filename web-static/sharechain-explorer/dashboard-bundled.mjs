@@ -13,7 +13,7 @@ import {
   createHttpTransport,
   createRealtime,
   createHoverZoomPanel,
-} from './dist/sharechain-explorer.js?v=10b8f190';
+} from './dist/sharechain-explorer.js?v=7e5187f6';
 
 const params   = new URL(location.href).searchParams;
 const qsBase   = params.get('base');
@@ -31,6 +31,7 @@ const refreshBtn    = document.getElementById('refresh');
 const statusEl      = document.getElementById('status');
 const statsEl       = document.getElementById('stats');
 const logEl         = document.getElementById('log');
+const foundEl       = document.getElementById('found-blocks');
 
 // ── Persisted prefs ─────────────────────────────────────────────
 const STORAGE = 'c2p-bundled-prefs';
@@ -115,6 +116,8 @@ async function connect() {
       containerHeight: () => wrap.clientHeight,
       minCellSize: 4,   // default maxCellSize (120) kicks in
       fastAnimation: qsFast,
+      // Found-block strip (#946): /recent_blocks + /recent_merged_blocks.
+      foundBlocksContainer: foundEl,
       onError: (err) => {
         setStatus('error', 'err');
         log('error', err.message, {
@@ -191,6 +194,7 @@ async function disconnect() {
   stopHover();
   setStatus('idle');
   statsEl.textContent = '';
+  foundEl.textContent = '';
 }
 
 async function refresh() {

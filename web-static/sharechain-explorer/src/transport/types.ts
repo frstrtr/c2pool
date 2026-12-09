@@ -27,6 +27,33 @@ export interface WireBlockMarkers {
   doge_blocks?: readonly string[];
 }
 
+/** A /recent_blocks row: the node's found-block ledger for its own
+ *  (parent) chain, newest first. Only the fields the found-block strip
+ *  reads (issue #946); the node serves more. `hash` is the block hash,
+ *  `share` the share that solved it (null when the node has none). */
+export interface WireFoundBlockRow {
+  hash: string;
+  height?: number | null;
+  ts?: number | null;
+  chain?: string;
+  status?: 'pending' | 'confirmed' | 'orphaned' | 'stale';
+  share?: string | null;
+  explorer_url?: string | null;
+}
+
+/** A /recent_merged_blocks row: a found block of a merged-mined (aux)
+ *  chain. `pow_hash` is the aux BLOCK hash. `verified` is true when the
+ *  block is on the aux chain, false when orphaned, null while pending. */
+export interface WireMergedBlockRow {
+  pow_hash: string;
+  symbol?: string;
+  network?: string;
+  height?: number | null;
+  ts?: number | null;
+  verified?: boolean | null;
+  explorer_url?: string | null;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
   /** Additional request headers, mergeable by middleware (e.g. auth). */
@@ -52,6 +79,13 @@ export interface Transport {
   fetchCurrentPayouts(opts?: RequestOptions): Promise<unknown>;
   fetchMinerDetail(address: string, opts?: RequestOptions): Promise<unknown>;
 
+  // Found-block ledger (optional; issue #946). A transport without them
+  // shows no found-block strip.
+  /** /recent_blocks: WireFoundBlockRow[]. */
+  fetchRecentBlocks?(opts?: RequestOptions): Promise<unknown>;
+  /** /recent_merged_blocks: WireMergedBlockRow[]. */
+  fetchRecentMergedBlocks?(opts?: RequestOptions): Promise<unknown>;
+
   // Streaming
   subscribeStream(
     onTip: (ev: TipEvent) => void,
@@ -70,5 +104,7 @@ export const TRANSPORT_OPS = [
   'negotiate',
   'fetchCurrentPayouts',
   'fetchMinerDetail',
+  'fetchRecentBlocks',
+  'fetchRecentMergedBlocks',
 ] as const;
 export type TransportOp = (typeof TRANSPORT_OPS)[number];

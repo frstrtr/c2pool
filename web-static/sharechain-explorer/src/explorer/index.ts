@@ -59,6 +59,24 @@ export {
   type LayoutParams,
 } from './realtime.js';
 export {
+  parseFoundBlocks,
+  parseMergedBlocks,
+  parseFoundBlockRow,
+  parseMergedBlockRow,
+  buildFoundBlockStrip,
+  renderFoundBlockStrip,
+  sameFoundBlockStrip,
+  foundBlockKey,
+  clampFoundBlocksCap,
+  safeBlockExplorerUrl,
+  DEFAULT_FOUND_BLOCKS_CAP,
+  MAX_FOUND_BLOCKS_CAP,
+  type FoundBlockEntry,
+  type FoundBlockKind,
+  type FoundBlockStatus,
+  type FoundBlockStripOptions,
+} from './found-blocks.js';
+export {
   PPLNSPlugin,
   parsePPLNS,
   type PPLNSEntry,

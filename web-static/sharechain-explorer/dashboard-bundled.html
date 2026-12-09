@@ -48,6 +48,21 @@
     overflow-y: auto; white-space: pre-wrap;
   }
   .note { font-size: 12px; color: #8888a0; padding: 6px 16px; }
+  /* Found-block strip (#946): the node's found blocks, by block hash. */
+  #found-blocks { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 16px;
+                  border-bottom: 1px solid #3a3a5a; font: 11px Monaco, Consolas, monospace; }
+  .c2p-found-block { display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px;
+                     background: #1a1a30; border: 1px solid #3a3a5a; border-radius: 4px; }
+  .c2p-found-parent .c2p-fb-chain { color: #ffd700; font-weight: 600; }
+  .c2p-found-merged .c2p-fb-chain { color: #00e5ff; font-weight: 600; }
+  .c2p-fb-hash { color: #8888a0; }
+  a.c2p-fb-hash { color: #7fb2ff; text-decoration: none; }
+  a.c2p-fb-hash:hover { text-decoration: underline; }
+  .c2p-found-confirmed .c2p-fb-status { color: #66bb6a; }
+  .c2p-found-pending   .c2p-fb-status { color: #ffc107; }
+  .c2p-found-orphaned  .c2p-fb-status,
+  .c2p-found-stale     .c2p-fb-status { color: #ff6b6b; }
+  .c2p-found-empty { color: #8888a0; }
 </style>
 </head>
 <body>
@@ -71,10 +86,11 @@
   against the inline one. Deployed at <code>web-static/sharechain-explorer/dashboard-bundled.html</code>;
   no changes to production <code>dashboard.html</code> until parity is verified.
 </div>
+<section id="found-blocks" aria-live="polite"></section>
 <main id="grid-wrap">
   <canvas id="grid" aria-label="Share chain grid"></canvas>
 </main>
 <pre id="log"></pre>
-<script type="module" src="./dashboard-bundled.mjs?v=1e1827e8"></script>
+<script type="module" src="./dashboard-bundled.mjs?v=929d34eb"></script>
 </body>
 </html>
