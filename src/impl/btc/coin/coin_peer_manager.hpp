@@ -33,6 +33,7 @@
 ///
 /// Header-only to match the sibling btc coin leaves (coin/*.hpp).
 
+#include <core/http_get_bounded.hpp>
 #include <string>
 #include <map>
 #include <set>
@@ -1375,30 +1376,17 @@ private:
     {
         std::vector<NetService> result;
         try {
-            boost::asio::io_context tmp_ioc;
-            boost::asio::ip::tcp::resolver resolver(tmp_ioc);
-            auto endpoints = resolver.resolve(host, std::to_string(port));
-
-            boost::asio::ip::tcp::socket sock(tmp_ioc);
-            boost::asio::connect(sock, endpoints);
-
-            // Send HTTP GET
             std::string request =
                 "GET /api/coin_peers HTTP/1.0\r\n"
                 "Host: " + host + "\r\n"
                 "User-Agent: c2pool/0.1\r\n"
                 "Connection: close\r\n\r\n";
-            boost::asio::write(sock, boost::asio::buffer(request));
-
-            // Read response
-            std::string response;
-            boost::system::error_code ec;
-            char buf[4096];
-            while (true) {
-                size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-                if (n > 0) response.append(buf, n);
-                if (ec) break;
-            }
+            // Bounded: a response over core::kHttpGetMaxBytes or not complete by
+            // core::kHttpGetDeadline is dropped.
+            const auto fetched = core::http_get_bounded(host, port, request);
+            if (!fetched.ok)
+                return result;
+            const std::string& response = fetched.response;
 
             // Parse: skip HTTP headers, find JSON body
             auto body_pos = response.find("\r\n\r\n");
