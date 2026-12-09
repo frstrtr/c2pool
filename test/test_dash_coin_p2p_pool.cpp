@@ -62,11 +62,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#ifndef DASH_MAIN_SRC
+#error "DASH_MAIN_SRC must be defined by CMake to src/c2pool/main_dash.cpp"
+#endif
 
 using dash::coin::p2p::CoinClient;
 using dash::coin::p2p::InvDedup;
@@ -94,6 +100,10 @@ struct PoolRig
         , client(&ioc, &coin_state, &config, "COIN-P2P-POOL-KAT")
     {
         config.coin()->m_p2p.prefix = ParseHexBytes("cee2caff");   // testnet magic
+        // The rig is a node past its initial block download, where a
+        // NODE_NETWORK_LIMITED peer is kept (Dash Core protocol.cpp:252-257).
+        // The client's own default is false, as in Core; the IBD KATs clear it.
+        client.set_initial_block_download_completed(true);
     }
 
     // ── simulated clock ──────────────────────────────────────────────────
@@ -1254,8 +1264,11 @@ TEST(DashCoinP2PPool, a_throwing_subscriber_costs_one_message_not_the_pool)
     EXPECT_NO_THROW(rig.deliver(2, PoolRig::block_inv(hash_n(12))));
     EXPECT_EQ(fired, 2);
     ASSERT_NE(rig.session(2), nullptr);
-    rig.deliver(2, rig.version_msg(1234, "/Dash Core:22.0.0/"));
-    EXPECT_EQ(rig.session(2)->subver, "/Dash Core:22.0.0/")
+    // A ping is answered with a pong: the write is the observable (a second
+    // version is ignored, Dash Core net_processing.cpp:3944-3948).
+    const uint64_t sent = rig.session(2)->msgs_sent;
+    rig.deliver(2, p2p::message_ping::make_raw(0x5151));
+    EXPECT_EQ(rig.session(2)->msgs_sent, sent + 1)
         << "inbound dispatch stopped after a handler threw";
 }
 
@@ -2884,8 +2897,9 @@ TEST(DashCoinP2PLockDrain, asks_bloom_peers_best_first_one_at_a_time)
     rig.client.set_tx_pull(true);
     rig.client.set_lock_drain(true);
     rig.handshake_as(1, /*NODE_NETWORK only*/ 1u, 1000);
-    // Not a full node; NODE_NETWORK_LIMITED keeps it (an outbound peer
-    // without block service is disconnected at its version).
+    // Not a full node; NODE_NETWORK_LIMITED keeps it past the initial block
+    // download (an outbound peer without block service is disconnected at
+    // its version).
     rig.handshake_as(2, /*NODE_NETWORK_LIMITED | NODE_BLOOM*/ SVC_LIMITED | (1u << 2), 1000);
     rig.handshake_as(3, kFullBloom, 990);                     // behind the best height
     rig.handshake_as(4, kFullBloom, 1000);
@@ -3282,12 +3296,28 @@ TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
 // OUTBOUND SERVICE FLAGS — Dash Core VERSION HasAllDesirableServiceFlags
 // ══════════════════════════════════════════════════════════════════════════
 //
-// Like Dash Core, an outbound peer that is not a manual connection and
-// advertises neither NODE_NETWORK nor NODE_NETWORK_LIMITED is disconnected at
-// its version: no verack, flagged, counted, and its address is held off the
-// dial plan. A protected peer (pinned key, loopback, private LAN) is our
-// manual connection and is kept. elect_primary() prefers a peer that can
-// serve blocks. The PoolRig addresses (192.0.2.x) are not protected.
+// Oracle: Dash Core v24.0.2.
+//   net_processing.cpp:3972-3977  ExpectServicesFromConn() &&
+//                                 !HasAllDesirableServiceFlags -> fDisconnect
+//   net.h:939-949                 ExpectServicesFromConn: false for inbound,
+//                                 manual and feeler connections
+//   protocol.cpp:12               g_initial_block_download_completed(false)
+//   protocol.cpp:252-257          GetDesirableServiceFlags
+//   protocol.cpp:259-261          SetServiceFlagsIBDCache
+//   protocol.h:383-386            HasAllDesirableServiceFlags
+//   net_processing.cpp:2281       UpdatedBlockTip: SetServiceFlagsIBDCache(!fInitialDownload)
+//   net_processing.cpp:3944-3948  a redundant version is logged and ignored
+//   net_processing.cpp:4186-4190  a message before the version is logged and ignored
+//   net_processing.cpp:4194-4199  a redundant verack is ignored
+//
+// Like Dash Core, an outbound peer that is not a manual connection and does
+// not offer the desirable services is disconnected at its version: no
+// verack, flagged, counted, and its address is held off the dial plan. In the
+// initial block download that means NODE_NETWORK; after it, NODE_NETWORK or
+// NODE_NETWORK_LIMITED. A protected peer (pinned key, loopback, private LAN)
+// is our manual connection and is kept. elect_primary() prefers a peer that
+// can serve blocks. The PoolRig addresses (192.0.2.x) are not protected, and
+// PoolRig stands for a node past its initial block download.
 
 namespace {
 
@@ -3401,7 +3431,8 @@ TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_bloom_is_disconnected
 
 TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_network_limited_is_kept)
 {
-    ServiceRig rig;
+    ServiceRig rig;   // past the initial block download (PoolRig)
+    ASSERT_TRUE(rig.client.initial_block_download_completed());
     const NetService a = PoolRig::peer_addr(1);
     rig.handshake_at(a, SVC_LIMITED_ONLY, /*height=*/5000);
     expect_kept(rig, a, "NODE_NETWORK_LIMITED only");
@@ -3483,4 +3514,210 @@ TEST(DashCoinP2PServiceFlags, elect_primary_falls_back_to_the_oldest_when_none_s
         << "with no block-serving peer left, the oldest handshaked peer is primary";
     EXPECT_FALSE(rig.is_primary(younger));
     EXPECT_TRUE(rig.client.is_handshake_complete());
+}
+
+// ── (a) initial block download: GetDesirableServiceFlags ─────────────────
+//
+// protocol.cpp:12 starts the flag false. protocol.cpp:252-257: a peer that
+// offers NODE_NETWORK_LIMITED needs only that once the initial block download
+// is completed; every other peer needs NODE_NETWORK. protocol.h:383-386:
+// HasAllDesirableServiceFlags = !(desirable & ~services).
+TEST(DashCoinP2PServiceFlags, desirable_service_flags_follow_the_ibd_flag)
+{
+    boost::asio::io_context ioc;
+    dash::interfaces::Node coin_state;
+    dash::Config config("dash-coin-p2p-ibd-flag-kat");
+    CoinClient<dash::Config> c(&ioc, &coin_state, &config, "IBD-FLAG-KAT");
+
+    EXPECT_FALSE(c.initial_block_download_completed()) << "protocol.cpp:12: false at start";
+    EXPECT_EQ(c.desirable_service_flags(0), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_LIMITED_ONLY), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_FULL), SVC_NETWORK);
+    EXPECT_FALSE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY | kSvcBloomOnly));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_NETWORK));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_FULL));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(kSvcBloomOnly));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(0));
+
+    c.set_initial_block_download_completed(true);   // protocol.cpp:259-261
+    EXPECT_TRUE(c.initial_block_download_completed());
+    EXPECT_EQ(c.desirable_service_flags(0), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_NETWORK), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_LIMITED_ONLY), SVC_LIMITED_ONLY);
+    EXPECT_EQ(c.desirable_service_flags(SVC_FULL), SVC_LIMITED_ONLY);
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY | kSvcBloomOnly));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_NETWORK));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_FULL));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(kSvcBloomOnly));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(0));
+    EXPECT_EQ(CoinClient<dash::Config>::services_hex(SVC_LIMITED_ONLY), "00000400");
+}
+
+// In the initial block download (net_processing.cpp:3972-3977 with
+// protocol.cpp:252-257 and the flag false): a NODE_NETWORK_LIMITED-only
+// outbound peer is disconnected; NODE_NETWORK peers are kept, and so is a
+// protected peer with NODE_NETWORK_LIMITED only (net.h:939-949).
+TEST(DashCoinP2PServiceFlags, in_initial_block_download_a_limited_only_peer_is_disconnected)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    const NetService limited = PoolRig::peer_addr(1);
+    const NetService network = PoolRig::peer_addr(2);
+    const NetService both    = PoolRig::peer_addr(3);
+    const NetService local{"127.0.0.1", 19999};
+
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    EXPECT_TRUE(rig.flagged(limited));
+    EXPECT_EQ(rig.count(limited, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(limited));
+    EXPECT_FALSE(rig.is_primary(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    EXPECT_EQ(rig.client.best_peer_height(), 0u);
+
+    rig.handshake_at(network, SVC_NETWORK);
+    EXPECT_FALSE(rig.flagged(network));
+    EXPECT_TRUE(rig.handshaked(network));
+    EXPECT_TRUE(rig.is_primary(network));
+    rig.handshake_at(both, SVC_FULL);
+    EXPECT_FALSE(rig.flagged(both));
+    EXPECT_TRUE(rig.handshaked(both));
+    rig.handshake_at(local, SVC_LIMITED_ONLY);
+    EXPECT_FALSE(rig.flagged(local)) << "a protected peer is exempt";
+    EXPECT_TRUE(rig.handshaked(local));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+}
+
+// After the initial block download (the flag set, protocol.cpp:259-261):
+// NODE_NETWORK_LIMITED is enough; a peer without either flag is still
+// disconnected.
+TEST(DashCoinP2PServiceFlags, after_initial_block_download_a_limited_only_peer_is_kept)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    rig.client.set_initial_block_download_completed(true);
+    const NetService limited = PoolRig::peer_addr(1);
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    expect_kept(rig, limited, "NODE_NETWORK_LIMITED only, after IBD");
+    EXPECT_TRUE(rig.is_primary(limited));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+
+    const NetService none = PoolRig::peer_addr(2);
+    rig.handshake_at(none, kSvcBloomOnly);
+    EXPECT_TRUE(rig.flagged(none));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+}
+
+// main_dash feeds the flag the way PeerManagerImpl::UpdatedBlockTip does
+// (net_processing.cpp:2281, SetServiceFlagsIBDCache(!fInitialDownload)): on
+// every header tip change, from the latched HeaderChain::is_initial_block_
+// download() (validation.cpp:1981-2003; its KATs are in
+// test_dash_header_chain.cpp, DashHeaderChainIbd).
+TEST(DashCoinP2PServiceFlags, main_dash_feeds_the_ibd_flag_on_every_header_tip_change)
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+
+    const auto at = src.find("header_chain->set_on_tip_changed(");
+    ASSERT_NE(at, std::string::npos);
+    const auto end = src.find("\n            });", at);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(at, end - at);
+    EXPECT_NE(body.find("cp = coin_p2p.get()"), std::string::npos);
+    EXPECT_NE(body.find("hc = header_chain.get()"), std::string::npos);
+    EXPECT_NE(body.find(
+                  "if (cp) cp->set_initial_block_download_completed(!hc->is_initial_block_download());"),
+              std::string::npos)
+        << "the tip-changed callback must feed !is_initial_block_download() to the coin client";
+}
+
+// ── (b) a redundant version: net_processing.cpp:3944-3948 ────────────────
+//
+// A version after the accepted one is logged and ignored: no misbehaviour,
+// never the service check, and nothing about the peer changes.
+TEST(DashCoinP2PServiceFlags, redundant_version_after_the_handshake_changes_nothing)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_NETWORK, /*height=*/1000);
+    ASSERT_TRUE(rig.handshaked(a));
+    ASSERT_TRUE(rig.is_primary(a));
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    const std::string subver = s->subver;
+    const uint32_t version = s->version;
+    ASSERT_EQ(rig.height_callbacks, 1);
+
+    rig.client.handle(p2p::message_version::make_raw(
+                          70231, /*services=*/0, 1234567890ull,
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          0x99ull, "/Other:9.9/", /*height=*/9999),
+                      a);
+
+    EXPECT_FALSE(rig.flagged(a)) << "a redundant version never reaches the service check";
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->version, version);
+    EXPECT_EQ(s->subver, subver);
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_EQ(s->misbehavior, 0);
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+    EXPECT_EQ(rig.height_callbacks, 1) << "the height callback does not fire";
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "no second verack";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
+    rig.run_seconds(1);
+    EXPECT_NE(rig.client.peer_session(a.to_string()), nullptr) << "still connected";
+}
+
+// ── (c) messages before the version: net_processing.cpp:4186-4190 ────────
+//
+// A verack, or any other message, from a peer whose version has not been
+// accepted is logged and ignored: the handshake does not advance and no
+// primary is elected. Its version is then checked as usual.
+TEST(DashCoinP2PServiceFlags, verack_before_version_is_ignored_then_the_version_is_checked)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_FALSE(rig.handshaked(a)) << "a verack before the version does not advance the handshake";
+    EXPECT_FALSE(rig.is_primary(a));
+    EXPECT_FALSE(rig.client.is_handshake_complete());
+    rig.client.handle(p2p::message_ping::make_raw(0x77), a);
+    EXPECT_EQ(rig.count(a, "pong"), 0u) << "a ping before the version is not answered";
+
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", /*services=*/0), a);
+    EXPECT_TRUE(rig.flagged(a)) << "disconnected through the service check";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_EQ(rig.count(a, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(a));
+    EXPECT_FALSE(rig.is_primary(a));
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr);
+}
+
+// The order Dash Core expects still completes: version, then verack.
+TEST(DashCoinP2PServiceFlags, verack_after_version_completes_the_handshake)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK), a);
+    EXPECT_EQ(rig.count(a, "verack"), 1u);
+    EXPECT_FALSE(rig.handshaked(a));
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    rig.client.handle(p2p::message_verack::make_raw(), a);   // redundant: ignored
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    rig.client.handle(p2p::message_ping::make_raw(0x78), a);
+    EXPECT_EQ(rig.count(a, "pong"), 1u);
 }

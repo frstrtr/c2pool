@@ -917,6 +917,33 @@ public:
         return (now - it->second.header.m_timestamp) < 86400; // 24 hours
     }
 
+    /// Dash Core max_tip_age default (DEFAULT_MAX_TIP_AGE, 6 h on Dash,
+    /// kernel/chainstatemanager_opts.h:18).
+    static constexpr int64_t IBD_MAX_TIP_AGE_SEC = 6 * 60 * 60;
+
+    /// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003)
+    /// on the header tip. True while there is no tip, while the tip does not
+    /// run through the fast-start anchor (DASH sets no minimum chain work;
+    /// the anchor rule stands in for it, as in is_synced()), or while the tip
+    /// time is more than IBD_MAX_TIP_AGE_SEC before this chain's clock
+    /// (set_clock). The first false is latched and returned from then on, as
+    /// Core latches m_cached_finished_ibd. Core's LoadingBlocks() case has no
+    /// counterpart here.
+    bool is_initial_block_download() const {
+        if (m_cached_finished_ibd.load(std::memory_order_relaxed)) return false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_cached_finished_ibd.load(std::memory_order_relaxed)) return false;
+        if (m_tip.IsNull()) return true;
+        auto it = m_headers.find(m_tip);
+        if (it == m_headers.end()) return true;
+        if (!descends_from_anchor_locked(it->second)) return true;
+        if (static_cast<int64_t>(it->second.header.m_timestamp) < m_now() - IBD_MAX_TIP_AGE_SEC)
+            return true;
+        LOG_INFO << "[EMB-DASH] Leaving InitialBlockDownload (latching to false)";
+        m_cached_finished_ibd.store(true, std::memory_order_relaxed);
+        return false;
+    }
+
     void set_peer_tip_height(uint32_t height) { m_peer_tip_height.store(height); }
 
     /// The PEER-ADVERTISED best height, lock-free. Distinct from height(),
@@ -1637,6 +1664,7 @@ private:
     uint256  m_best_work;
 
     std::atomic<uint32_t> m_peer_tip_height{0};
+    mutable std::atomic<bool> m_cached_finished_ibd{false};   // see is_initial_block_download()
     bool m_refuse_dgw_mismatch{true};   // see set_refuse_dgw_mismatch()
     std::function<int64_t()> m_now{system_now};   // see set_clock()
     uint64_t m_below_work_floor{0};     // see headers_below_work_floor()

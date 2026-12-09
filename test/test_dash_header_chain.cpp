@@ -569,6 +569,43 @@ TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     EXPECT_EQ(chain_rpc::sync_status(*stale.hc, now).synced, stale.hc->is_synced());
 }
 
+// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003) on
+// the header tip, with Dash's max tip age default (DEFAULT_MAX_TIP_AGE, 6 h,
+// kernel/chainstatemanager_opts.h:18): in the initial block download while the
+// tip time is more than 6 h before the chain's clock (validation.cpp:1998
+// compares with <), then out of it for good (the m_cached_finished_ibd latch).
+// main_dash feeds this to the coin client on every header tip change
+// (net_processing.cpp:2281); test_dash_coin_p2p_pool.cpp pins that wiring.
+TEST(DashHeaderChainIbd, LeavesInitialBlockDownloadOnARecentTipAndLatches) {
+    auto mc = build_mined_chain(3, /*tip_time=*/1'800'000'000u);
+    HeaderChain& hc = *mc.hc;
+    const int64_t tip = mc.tip_time;
+    EXPECT_EQ(HeaderChain::IBD_MAX_TIP_AGE_SEC, 6 * 60 * 60);
+
+    set_test_clock(hc, tip + 6 * 60 * 60 + 1);   // older than the max tip age
+    EXPECT_TRUE(hc.is_initial_block_download());
+    EXPECT_TRUE(hc.is_initial_block_download()) << "nothing is latched while in IBD";
+
+    set_test_clock(hc, tip + 6 * 60 * 60);       // exactly the max tip age: not older
+    EXPECT_FALSE(hc.is_initial_block_download());
+
+    set_test_clock(hc, tip + 100 * 60 * 60);     // the tip is old again: latched
+    EXPECT_FALSE(hc.is_initial_block_download());
+}
+
+// No tip, or only the genesis stub (no header time): in the initial block
+// download (validation.cpp:1993-1994 for no tip).
+TEST(DashHeaderChainIbd, NoTipOrAStubTipIsInitialBlockDownload) {
+    const DashChainParams params = make_easy_test_params();
+    HeaderChain none(params, /*db_path=*/"");   // deliberately NOT init()ed
+    EXPECT_TRUE(none.is_initial_block_download());
+
+    HeaderChain stub(params, /*db_path=*/"");
+    ASSERT_TRUE(stub.init());
+    set_test_clock(stub);
+    EXPECT_TRUE(stub.is_initial_block_download());
+}
+
 // getbestblockhash and getblockchaininfo are served by one backend, so they
 // can never report different tips.
 TEST(DashChainRpc, BestBlockHashAgreesWithChainInfo) {

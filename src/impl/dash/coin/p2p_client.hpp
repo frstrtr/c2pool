@@ -105,6 +105,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -157,10 +158,12 @@ inline std::string parse_net_error(const boost::system::error_code& ec)
 //   Connected --on_version()--> VersionReceived (peer version seen, verack sent)
 //   VersionReceived --on_verack()--> Complete   (peer verack seen)
 //
-// verack-before-version is tolerated (Connected --on_verack()--> Complete;
-// some implementations ack eagerly). Events received while Idle are ignored
-// (a stray message must not fabricate a session). reset() returns to Idle on
-// any disconnect/error.
+// verack-before-version is tolerated here (Connected --on_verack()-->
+// Complete; some implementations ack eagerly), but CoinClient never feeds it
+// one: like Dash Core it ignores every message other than version until the
+// peer's version is accepted (CoinClient::handle). Events received while Idle
+// are ignored (a stray message must not fabricate a session). reset() returns
+// to Idle on any disconnect/error.
 class HandshakeTracker
 {
 public:
@@ -172,6 +175,10 @@ private:
 public:
     State state() const { return m_state; }
     bool complete() const { return m_state == State::Complete; }
+    // The peer's version has been accepted (Dash Core pfrom.nVersion != 0).
+    // Complete counts: through CoinClient it is reached only after a version.
+    bool version_received() const
+    { return m_state == State::VersionReceived || m_state == State::Complete; }
 
     void on_connected() { m_state = State::Connected; }
 
@@ -912,13 +919,18 @@ private:
     static constexpr int     DISCOURAGEMENT_THRESHOLD = 100;
     static constexpr int64_t MISBEHAVE_BACKOFF_SEC = 30 * 60;
 public:
-    // Like Dash Core VERSION, an outbound peer that is not protected and
-    // advertises neither NODE_NETWORK nor NODE_NETWORK_LIMITED is disconnected
-    // (version handler). Its address stays off the dial plan this long, the
-    // misbehaving() backoff, so the refill does not dial it again at once.
+    // Like Dash Core VERSION, an outbound peer that is not protected and does
+    // not offer the desirable services (has_all_desirable_service_flags) is
+    // disconnected (version handler). Its address stays off the dial plan this
+    // long, the misbehaving() backoff, so the refill does not dial it again at
+    // once.
     static constexpr int64_t NO_BLOCK_SERVICE_BACKOFF_SEC = MISBEHAVE_BACKOFF_SEC;
 private:
     uint64_t m_no_block_service_disconnects{0};
+    // Dash Core g_initial_block_download_completed (protocol.cpp:12): false
+    // until set_initial_block_download_completed() says the node has left its
+    // initial block download.
+    std::atomic<bool> m_initial_block_download_completed{false};
     std::set<std::string> m_protected_peer_keys;
     uint64_t m_cmpct_requests{0};          // getdata(MSG_CMPCT_BLOCK) sent
     uint64_t m_cmpct_reconstructed{0};     // bodies delivered via cmpctblock
@@ -2162,8 +2174,38 @@ public:
     }
     uint64_t misbehavior_disconnects() const { return m_misbehavior_disconnects; }
     uint64_t misbehavior_spared() const    { return m_misbehavior_spared; }
-    /// Peers disconnected at their version for advertising no block service.
+    /// Peers disconnected at their version for not offering the desirable
+    /// services.
     uint64_t no_block_service_disconnects() const { return m_no_block_service_disconnects; }
+    /// Dash Core SetServiceFlagsIBDCache (protocol.cpp:259-261). Fed the way
+    /// PeerManagerImpl::UpdatedBlockTip feeds it (net_processing.cpp:2281,
+    /// !fInitialDownload on every tip update): main_dash passes
+    /// !HeaderChain::is_initial_block_download() on every header tip change.
+    void set_initial_block_download_completed(bool state)
+    { m_initial_block_download_completed.store(state); }
+    bool initial_block_download_completed() const
+    { return m_initial_block_download_completed.load(); }
+    /// Dash Core GetDesirableServiceFlags (protocol.cpp:252-257): a peer that
+    /// offers NODE_NETWORK_LIMITED needs only that once the initial block
+    /// download is completed; every other peer needs NODE_NETWORK.
+    uint64_t desirable_service_flags(uint64_t services) const
+    {
+        if ((services & NODE_NETWORK_LIMITED) && m_initial_block_download_completed.load())
+            return NODE_NETWORK_LIMITED;
+        return NODE_NETWORK;
+    }
+    /// Dash Core HasAllDesirableServiceFlags (protocol.h:383-386).
+    bool has_all_desirable_service_flags(uint64_t services) const
+    { return !(desirable_service_flags(services) & ~services); }
+    /// Service flags as Dash Core logs them (%08x).
+    static std::string services_hex(uint64_t v)
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string s;
+        do { s.insert(s.begin(), digits[v & 0xf]); v >>= 4; } while (v != 0);
+        if (s.size() < 8) s.insert(0, 8 - s.size(), '0');
+        return s;
+    }
     /// TEST-ONLY: is `key` held off the dial plan right now?
     bool rotation_cooled_for_test(const std::string& key) const
     { return is_rotation_cooled(key, now_sec()); }
@@ -3656,6 +3698,17 @@ public:
                             << "' from " << peer->key << " (flagged for disconnect)";
             return;
         }
+        // Like Dash Core (net_processing.cpp:4186-4190), until the peer's
+        // version is accepted every other message is logged and ignored: a
+        // verack does not advance the handshake, and the message does not
+        // extend the pre-handshake deadline.
+        if (rmsg && rmsg->m_command != "version" && !peer->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] non-version message before version handshake. Message \""
+                            << rmsg->m_command << "\" from peer=" << peer->key;
+            return;
+        }
         m_active = peer;
         // Scope guard: the dispatch below can remove this peer (a handler that
         // errors the socket), and it can throw. m_active must be cleared either
@@ -4803,7 +4856,8 @@ private:
     /// A peer misbehaving() never disconnects: an operator-pinned target
     /// (--coin-p2p-connect, set_protected_peer_keys) or one on a loopback /
     /// private-LAN address (the local dashd). The version handler's service
-    /// check treats it as Dash Core treats a manual connection: exempt.
+    /// check treats it as Dash Core treats a manual connection: exempt
+    /// (ExpectServicesFromConn, net.h:939-949).
     bool is_protected_peer(const PeerSession* p) const
     {
         if (!p) return false;
@@ -5016,8 +5070,7 @@ private:
     /// can serve blocks (dashd CanServeBlocks) is preferred; the oldest
     /// handshaked peer is taken only when none can. The version check drops
     /// every other peer without block service, so that fallback is a protected
-    /// peer that advertises none (or a peer whose verack came before its
-    /// version; the check drops it when the version arrives).
+    /// peer that advertises none.
     void elect_primary()
     {
         if (m_primary) return;
@@ -5987,6 +6040,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:3944-3948), a version after the
+        // accepted one is logged and ignored: no misbehaviour, and nothing
+        // about the peer changes (services, version, subver, start height).
+        if (p->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] redundant version message from peer="
+                            << p->key;
+            return;
+        }
         p->services = msg->m_services;
         p->version = msg->m_version;
         p->subver = msg->m_subversion;
@@ -5996,24 +6058,26 @@ private:
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
                  << " subver=" << msg->m_subversion;
-        // Like Dash Core VERSION (net_processing: !IsInboundConn() &&
-        // !IsManualConn() && !HasAllDesirableServiceFlags -> fDisconnect), an
-        // outbound peer that advertises neither NODE_NETWORK nor
-        // NODE_NETWORK_LIMITED is disconnected. Every coin peer here is
-        // outbound; a protected peer (is_protected_peer) is our manual
-        // connection and is exempt. The peer is flagged like misbehaving()
+        // Like Dash Core (net_processing.cpp:3972-3977), a peer we expect
+        // services from that does not offer the desirable ones is disconnected:
+        // pfrom.ExpectServicesFromConn() && !HasAllDesirableServiceFlags.
+        // ExpectServicesFromConn (net.h:939-949) is false for inbound, manual
+        // and feeler connections. Every coin peer here is outbound; a protected
+        // peer (is_protected_peer) is our manual connection and is exempt.
+        // Until the initial block download is completed NODE_NETWORK is
+        // required; after it NODE_NETWORK_LIMITED is enough
+        // (desirable_service_flags). The peer is flagged like misbehaving()
         // flags one: handle() drops its later messages and the pool tick
         // removes it. It gets no verack, its height is not used, and its
         // address stays off the dial plan for NO_BLOCK_SERVICE_BACKOFF_SEC.
-        // Dash Core also wants NODE_NETWORK during its initial block download;
-        // that case is not modelled here.
-        if (!can_serve_blocks(p) && !is_protected_peer(p))
+        if (!is_protected_peer(p) && !has_all_desirable_service_flags(p->services))
         {
-            LOG_INFO << "[" << m_chain_label << "] peer " << p->key
-                     << " disconnecting: no block service (services=0x"
-                     << std::hex << p->services << std::dec << "), backoff "
-                     << NO_BLOCK_SERVICE_BACKOFF_SEC << "s";
-            p->disconnect_reason = "no block service: neither NODE_NETWORK nor NODE_NETWORK_LIMITED";
+            LOG_INFO << "[" << m_chain_label << "] peer=" << p->key
+                     << " does not offer the expected services ("
+                     << services_hex(p->services) << " offered, "
+                     << services_hex(desirable_service_flags(p->services))
+                     << " expected); disconnecting";
+            p->disconnect_reason = "does not offer the expected services";
             auto& until = m_rotation_cooldown[p->key];
             until = std::max<int64_t>(until, now_sec() + NO_BLOCK_SERVICE_BACKOFF_SEC);
             ++m_no_block_service_disconnects;
@@ -6039,8 +6103,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:4194-4199), a verack after the
+        // handshake is ignored. A verack before the version never gets here
+        // (handle()).
         if (!p->handshake.on_verack())
-            return;   // stray verack outside a session
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] ignoring redundant verack message from peer=" << p->key;
+            return;
+        }
 
         // Arm THIS peer's request matchers. The lambdas capture the session
         // pointer, not `this`+m_peer: a deferred request must be re-issued to
@@ -6106,9 +6177,9 @@ private:
             // First peer to become answerable carries the request/response legs
             // and fires the sync kick — identical to the single-peer behaviour.
             // No other peer is handshaked here, so this is elect_primary()'s
-            // pick. After the version check only a protected peer reaches this
-            // point without block service (or one whose verack came before
-            // its version, dropped when that version arrives); it may still be
+            // pick. A verack is processed only after an accepted version
+            // (handle()), so after the version check only a protected peer
+            // reaches this point without block service; it may still be
             // promoted.
             promote_primary(p);
         }
