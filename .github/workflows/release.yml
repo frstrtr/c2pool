@@ -1196,6 +1196,20 @@ jobs:
               dist/*
           fi
 
+      # This job has no checkout, and a local action resolves from the
+      # workspace: on an ephemeral runner (dl360-ct-*) the workspace starts
+      # empty and the Prune step below failed the job ("SHA256SUMS" on the
+      # v0.2.12.19.1 tag run). Check out .github/actions only, as the last
+      # step before Prune (dist/ is already uploaded). always(), as Prune.
+      - name: Check out .github/actions (for the Prune step)
+        if: always()
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.
       - name: Prune runner workspace
