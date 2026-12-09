@@ -50,7 +50,7 @@ custom dashboard, or scraping pool metrics.
 |----------|---------|
 | `/current_payouts` | Current PPLNS payout distribution |
 | `/pplns/current` | PPLNS window snapshot |
-| `/pplns/miner/<address>` | PPLNS share/weight for one address; `404` for an unknown miner, `400` for a malformed address (both with `{"error":"miner_not_found"}`) |
+| `/pplns/miner/<address>` | PPLNS share/weight for one address; `404` with `{"error":"miner_not_found"}` for an unknown miner, `400` with `{"error":"invalid_address"}` for a malformed address (not 1–128 characters of `[0-9A-Za-z]`) |
 | `/miner_payouts/<address>` | Payout history/estimate for one address |
 | `/payout_addr`, `/payout_addrs` | Configured payout address(es) |
 

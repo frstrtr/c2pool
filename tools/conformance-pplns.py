@@ -315,17 +315,15 @@ def validate_detail(detail: Any, expected_addr: str,
                     f"entry: {s!r}")
 
 
-def validate_not_found(detail: Any, report: Report) -> None:
+def validate_error(detail: Any, code: str, report: Report) -> None:
     if not isinstance(detail, dict):
         report.fail("[§5.2] bogus address returns an object",
                     f"got {type(detail).__name__}")
         return
-    if detail.get("error") == "miner_not_found":
-        report.ok("[§5.2] bogus address returns "
-                  "{error: 'miner_not_found'}")
+    if detail.get("error") == code:
+        report.ok(f"[§5.2] bogus address returns {{error: '{code}'}}")
     else:
-        report.fail("[§5.2] bogus address returns "
-                    "{error: 'miner_not_found'}",
+        report.fail(f"[§5.2] bogus address returns {{error: '{code}'}}",
                     f"got {detail!r}")
 
 
@@ -376,12 +374,13 @@ def main() -> int:
         report.check(True, "/pplns/miner check skipped — no miners in "
                            "current snapshot")
 
-    # 3. Negative cases (#2065) — an unknown well-formed address is 404, a
-    #    malformed one (outside 1..128 chars of [0-9A-Za-z]) is 400; both
-    #    carry {error: 'miner_not_found'}.
+    # 3. Negative cases (#2065) — an unknown well-formed address is 404
+    #    {error: 'miner_not_found'}; a malformed one (outside 1..128 chars of
+    #    [0-9A-Za-z]) is 400 {error: 'invalid_address'}.
     bogus = "zzzzconformanceprobeADDRESSzzzzzzzzzzzzzzzz"
     malformed = "bad!probe"
-    for probe, want in ((bogus, 404), (malformed, 400)):
+    for probe, want, code in ((bogus, 404, "miner_not_found"),
+                              (malformed, 400, "invalid_address")):
         enc = urllib.parse.quote(probe, safe="")
         try:
             status, detail = fetch_json_status(f"{base}/pplns/miner/{enc}")
@@ -391,7 +390,7 @@ def main() -> int:
         report.check(status == want,
                      f"[§5.2] GET /pplns/miner/{probe} is HTTP {want}",
                      f"got HTTP {status}")
-        validate_not_found(detail, report)
+        validate_error(detail, code, report)
 
     report.print(args.verbose)
     return 0 if report.passed else 1

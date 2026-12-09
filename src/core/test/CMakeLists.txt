@@ -244,7 +244,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # as every TU here.
     # web_server_pplns_miner_status_test.cpp: GET /pplns/miner/<addr> is 200
     # for a miner in the window, 404 for an unknown well-formed address, 400
-    # for a malformed one (same JSON error body); /miner_thresholds carries
+    # for a malformed one ({"error":"invalid_address"}); /miner_thresholds carries
     # min_payout / block_subsidy on every coin with the *_ltc keys as equal
     # aliases (#2065). Same fold-into-core_test reasoning as every TU here.
     # web_server_redistribute_type_test.cpp: a share's payout replaced by

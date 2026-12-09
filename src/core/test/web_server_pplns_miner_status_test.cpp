@@ -5,7 +5,8 @@
 //   GET /pplns/miner/<addr>
 //     a miner in the PPLNS window   -> 200, body = rest_pplns_miner(addr)
 //     no miner, well-formed address -> 404, body {"error":"miner_not_found","address":addr}
-//     no miner, malformed address   -> 400, same body ({"error":"miner_not_found"} when empty)
+//     no miner, malformed address   -> 400, body {"error":"invalid_address","address":addr}
+//                                      (invalid UTF-8 in addr replaced by U+FFFD)
 //   "malformed" = the /miner_stats/ rule: not 1..128 chars of [0-9A-Za-z]. A
 //   key found in the window is 200 whatever its form.
 //
@@ -162,7 +163,7 @@ TEST(PplnsMinerStatus, UnknownMinerIs404WithTheErrorBody)
               (nlohmann::json{{"error", "miner_not_found"}, {"address", kUnknown}}));
 }
 
-TEST(PplnsMinerStatus, MalformedAddressIs400WithTheErrorBody)
+TEST(PplnsMinerStatus, MalformedAddressIs400InvalidAddress)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
@@ -172,12 +173,15 @@ TEST(PplnsMinerStatus, MalformedAddressIs400WithTheErrorBody)
     const std::string too_long(129, 'a');
     const Case cases[] = {
         {"/pplns/miner/bad%21address",
-         {{"error", "miner_not_found"}, {"address", "bad!address"}}},
+         {{"error", "invalid_address"}, {"address", "bad!address"}}},
         {"/pplns/miner/L%20space",
-         {{"error", "miner_not_found"}, {"address", "L space"}}},
+         {{"error", "invalid_address"}, {"address", "L space"}}},
         {"/pplns/miner/" + too_long,
-         {{"error", "miner_not_found"}, {"address", too_long}}},
-        {"/pplns/miner/", {{"error", "miner_not_found"}}},
+         {{"error", "invalid_address"}, {"address", too_long}}},
+        {"/pplns/miner/", {{"error", "invalid_address"}, {"address", ""}}},
+        // A byte that is not UTF-8: U+FFFD in the body, still 400.
+        {"/pplns/miner/L%FFx",
+         {{"error", "invalid_address"}, {"address", "L" "\xEF\xBF\xBD" "x"}}},
     };
     for (const auto& c : cases) {
         const auto r = get(port, c.path);

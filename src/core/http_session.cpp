@@ -1021,13 +1021,24 @@ void HttpSession::process_request()
                         url_decode(target.substr(std::string("/pplns/miner/").size()));
                     rest_result = mining_interface_->rest_pplns_miner(addr);
                     // #2065: a miner found in the window is 200 whatever the
-                    // key's form. No miner: 400 when the address is malformed
-                    // (the /miner_stats/ rule: 1..128 chars of [0-9A-Za-z]),
-                    // else 404. The JSON error body is unchanged.
-                    if (rest_result.is_object() && rest_result.contains("error"))
-                        response.result(is_valid_address_chars(addr)
-                                            ? http::status::not_found
-                                            : http::status::bad_request);
+                    // key's form. No miner and a well-formed address (the
+                    // /miner_stats/ rule: 1..128 chars of [0-9A-Za-z]): 404,
+                    // {"error":"miner_not_found","address":...}. No miner and
+                    // any other address: 400, {"error":"invalid_address",
+                    // "address":...}, invalid UTF-8 replaced by U+FFFD.
+                    if (rest_result.is_object() && rest_result.contains("error")) {
+                        if (is_valid_address_chars(addr)) {
+                            response.result(http::status::not_found);
+                        } else {
+                            response.result(http::status::bad_request);
+                            response.body() =
+                                nlohmann::json{{"error", "invalid_address"}, {"address", addr}}
+                                    .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                            response.prepare_payload();
+                            send_response(std::move(response));
+                            return;
+                        }
+                    }
                 }
                 else if (target == "/recent_merged_blocks")
                     rest_result = mining_interface_->rest_recent_merged_blocks();
