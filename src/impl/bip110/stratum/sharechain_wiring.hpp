@@ -398,7 +398,12 @@ struct RoundShareScript {
 /// the task runs again after kRoundRecordRetry, `tries` more times at most.
 inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Node* node,
                                  RoundRecorderPtr recorder, uint256 start, bool minted,
-                                 std::string id_hex, std::vector<unsigned char> payout, int tries)
+                                 std::string id_hex, std::vector<unsigned char> payout, int tries);
+
+namespace detail {
+inline void record_round_segment_once(boost::asio::io_context& ioc, bip110::pool::Node* node,
+                                      RoundRecorderPtr recorder, uint256 start, bool minted,
+                                      std::string id_hex, std::vector<unsigned char> payout, int tries)
 {
     if (!node || !recorder) return;
     // Every found block gets a segment, an empty one included: a row without
@@ -447,6 +452,23 @@ inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Nod
              << ": scripts=" << seg.work.size() << " work=" << seg.total
              << " needed=" << seg.needed << " finder="
              << (seg.finder_script.empty() ? std::string("unknown") : seg.finder_script);
+}
+} // namespace detail
+
+/// The posted record task: walk, then store, one found block's segment.
+/// Display only, so nothing it throws leaves the IO context's handler.
+inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Node* node,
+                                 RoundRecorderPtr recorder, uint256 start, bool minted,
+                                 std::string id_hex, std::vector<unsigned char> payout, int tries)
+{
+    try {
+        detail::record_round_segment_once(ioc, node, std::move(recorder), start, minted,
+                                          std::move(id_hex), std::move(payout), tries);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[BIP110-ROUND] segment record failed: " << e.what();
+    } catch (...) {
+        LOG_WARNING << "[BIP110-ROUND] segment record failed";
+    }
 }
 
 /// The most shares the tracker holds below its head (node.cpp prune rule).

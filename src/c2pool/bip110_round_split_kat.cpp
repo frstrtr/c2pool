@@ -345,6 +345,17 @@ void walker_rules()
             rs_expect("[22r] a removal more than the window below the mark drops the mark and is accumulated",
                       w.on_removed(B, 10, 3, true) && !w.mark().set && w.accumulated_shares() == 1);
         }
+        {   // a removal far below a mark whose share is still held (a trailing fork head)
+            FakeShares fs;
+            for (int i = 998; i <= 1000; ++i) fs.add(i, A, 10);
+            RoundWalker w;
+            w.set_held_window(10);
+            w.snapshot(1000, "1000", true, fs.lookup());
+            const std::function<bool(const std::string&)> held = [](const std::string&) { return true; };
+            rs_expect("[22r] a removal more than the window below a mark whose share is held keeps the mark",
+                      !w.on_removed(B, 10, 3, true, held) && w.mark().set && w.mark().share == "1000"
+                        && w.accumulated_shares() == 0);
+        }
     }
     {   // t: a finder off the best chain
         const std::string F = "0014ff";
@@ -673,6 +684,35 @@ void recorder_rules()
         rs_expect("[22s] it is not accumulated: two shares, the scripts of 1 and 2 only",
                   rec.walker().accumulated_shares() == 2 && !has(0xac) && !has(0xa6)
                     && rec.walker().accumulator().work().size() == 2);
+    }
+    {
+        // (u) A prune far below a held finder: shares 1..6 in a line, the
+        // finder at 6, a held window of 2. Pruning share 1 (5 below the
+        // mark) keeps the mark, and share 1 is not accumulated.
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22u] the LevelDB reopens", db->open());
+        st::RoundSplitRecorder rec(db, "HELD", /*held_window=*/2);
+        bip110::pool::ShareChain chain;
+        for (unsigned n = 1; n <= 6; ++n) {
+            auto* sh = new bip110::pool::MergedMiningShare(id_of(300 + n), n > 1 ? id_of(300 + n - 1) : uint256::ZERO);
+            sh->m_bits = kBits;
+            sh->m_max_bits = kBits;
+            sh->m_absheight = n;
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), 0xb0 + n, 20);
+            chain.add(sh);
+        }
+        chain.on_removed([&](const uint256& h) {
+            rec.on_removed(chain, h, bip110::stratum::RoundShareScript{});
+        });
+        const auto pend = rec.prepare(chain, id_of(306), true, std::string(64, '6'),
+                                      bip110::stratum::RoundShareScript{});
+        rs_expect("[22u] the finder at 6 is the mark", pend.walked && rec.walker().mark().set
+                    && rec.walker().mark().share == id_of(306).GetHex());
+        rs_expect("[22u] share 1 is pruned from the tail", chain.remove(id_of(301)));
+        rs_expect("[22u] the mark stays at the held finder and share 1 is not accumulated",
+                  rec.walker().mark().set && rec.walker().mark().share == id_of(306).GetHex()
+                    && rec.walker().accumulated_shares() == 0);
     }
     std::filesystem::remove_all(dir, ec);
 }

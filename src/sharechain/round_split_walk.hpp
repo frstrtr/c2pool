@@ -33,8 +33,8 @@
 //     needed = total work seen * shares in the round / shares seen
 // (the unseen shares taken at the mean work of the seen ones). Without a
 // previous mark the round's start is unknown and needed is 0, which
-// core::luck::RoundSplit::coverage() reads as complete; a caller that knows
-// the round's work passes it as `needed_hint`.
+// core::luck::RoundSplit::coverage() reads as not covered; a caller that
+// knows the round's work passes it as `needed_hint`.
 //
 // A STALE MARK. A share chain that was reset or resynced lower leaves a
 // stored mark above everything held. The mark is dropped (with the
@@ -42,8 +42,9 @@
 // below the mark and either the mark's share is not held (the caller's
 // `mark_held`) or the mark is more than the held window above it
 // (set_held_window). on_removed() drops a mark more than the held window
-// above the pruned share the same way: a tracker never prunes that far below
-// a finder it recorded.
+// above the pruned share only when the mark's share is not held either: a
+// tracker prunes past that distance while a trailing fork head holds its
+// tail, and the recorded finder above it is still held then.
 //
 // One script has one spelling here: lower-case hex.
 
@@ -189,12 +190,15 @@ public:
     /// The removed signal's body: the share `script`/`work`/`absheight` is
     /// leaving the tracker. `kept_descendants`: it was dropped from the tail
     /// side and shares above it stay held. Counted when that holds and the
-    /// share is above the mark. true: counted.
-    bool on_removed(const std::string& script, double work, uint64_t absheight, bool kept_descendants)
+    /// share is above the mark. `mark_held(id)`: the share a mark names is
+    /// still held (unset: not held). true: counted.
+    bool on_removed(const std::string& script, double work, uint64_t absheight, bool kept_descendants,
+                    const std::function<bool(const std::string&)>& mark_held = {})
     {
         if (!kept_descendants) return false;
         std::lock_guard<std::mutex> lk(m_mutex);
-        if (m_mark.set && beyond_window(absheight)) drop_mark();
+        if (m_mark.set && beyond_window(absheight) && !(mark_held && mark_held(m_mark.share)))
+            drop_mark();
         if (m_mark.set && absheight <= m_mark.absheight) return false;
         if (!m_acc.add(canonical_script(script), work)) return false;
         ++m_acc_shares;

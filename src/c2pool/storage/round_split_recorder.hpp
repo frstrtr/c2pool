@@ -189,7 +189,10 @@ public:
         try {
             if (!round_split_tail_side_removal(chain, hash)) return;
             const auto n = round_split_node(chain, hash, script_of);
-            if (n) m_walker.on_removed(n->script, n->work, n->absheight, true);
+            const std::function<bool(const std::string&)> mark_held = [&](const std::string& id) {
+                return chain.contains(uint256S(id));
+            };
+            if (n) m_walker.on_removed(n->script, n->work, n->absheight, true, mark_held);
         } catch (...) {
         }
     }
