@@ -122,6 +122,7 @@ struct ThinkNode : public ltc::NodeImpl
     using ltc::NodeImpl::m_clean_owed;
     using ltc::NodeImpl::m_think_watchdog_timeout;
     using ltc::NodeImpl::m_think_watchdog_fired;
+    using ltc::NodeImpl::m_think_deadline_ns;
     using ltc::NodeImpl::m_peers;
 
     /// A verified share on `prev` (the caller holds the tracker lock, or no
@@ -517,9 +518,11 @@ TEST(LtcThinkBestChangeNotify, WatchdogFireLeavesTheSlotToTheWedgedCycle)
     EXPECT_EQ(f.notified.load(), 1);
     EXPECT_FALSE(f.node->m_think_running.load());
 
-    // The reports stop when the cycle returns.
+    // The reports stop when the cycle returns: its epilogue (and the recorded
+    // think's) clears the deadline, so a fire still queued reports nothing.
     const auto fired = f.node->m_think_watchdog_fired.load();
     ASSERT_TRUE(settle(*f.node, f.ioc));
+    EXPECT_EQ(f.node->m_think_deadline_ns.load(), 0) << "a returned cycle left its deadline armed";
     EXPECT_EQ(f.node->m_think_watchdog_fired.load(), fired);
 }
 
@@ -651,9 +654,11 @@ TEST(LtcThinkBestChangeNotify, CleanLostToAThinkRunsOnceWhenTheThinkReleases)
     EXPECT_EQ(f.notified.load(), 1);
 }
 
-// The think's epilogue only DISPATCHES the owed clean: with the clean held at
-// its Step 1 decision (under the tracker lock, on the compute thread), the
-// io_context keeps returning from poll() on this thread.
+// The think's epilogue only DISPATCHES the owed clean: its decisions are
+// made on the compute thread, not on this one (all_on_one_thread_not; a clean
+// run inline would stall the poll in the hook and make its decisions here).
+// With the clean held at its Step 1 decision, the io_context keeps returning
+// from poll() on this thread and the clean keeps the slot.
 TEST(LtcThinkBestChangeNotify, ServedCleanDoesNotRunOnTheIoThread)
 {
     QuietLog quiet;

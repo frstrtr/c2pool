@@ -2917,8 +2917,12 @@ void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time
         const auto now = std::chrono::steady_clock::now();
         auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
-        if (now_ns < dl)
-            return;  // not actually overdue (spurious) — let next arm handle it
+        if (now_ns < dl) {
+            // Before the deadline: wait again, so a cycle that stays in
+            // flight is still reported.
+            wait_think_watchdog(gen, started, report);
+            return;
+        }
 
         LOG_ERROR << "[THINK-WATCHDOG] think()/clean cycle in flight for "
                   << std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count()
@@ -2952,7 +2956,11 @@ void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 (now + m_think_watchdog_timeout).time_since_epoch()).count(),
             std::memory_order_relaxed);
-        wait_think_watchdog(gen, started, report + 1);
+        try {
+            wait_think_watchdog(gen, started, report + 1);
+        } catch (const std::exception& e) {
+            LOG_ERROR << "[THINK-WATCHDOG] re-arm failed: " << e.what();
+        }
     });
 }
 
@@ -2971,11 +2979,16 @@ void NodeImpl::abandon_cycle_dispatch(bool clean) noexcept
     const bool rethink = ltc::think::release_think_slot(m_think_running, m_rethink_pending);
     if (clean)
         m_clean_running.store(false);
+    // What was recorded is served first, in its own try: nothing after it
+    // can drop the owed think.
+    try {
+        serve_owed_cycles(rethink);
+    } catch (...) {
+    }
     try {
         disarm_think_watchdog();
         LOG_ERROR << (clean ? "[CLEAN]" : "[ASYNC-THINK]")
                   << " dispatch failed — think slot released";
-        serve_owed_cycles(rethink);
     } catch (...) {
     }
 }

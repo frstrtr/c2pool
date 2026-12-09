@@ -282,15 +282,14 @@ protected:
     //   Compute thread: unique_lock(m_tracker_mutex)     — exclusive, blocking
     //   IO thread reads: shared_lock(try_to_lock)        — non-blocking, skip if busy
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
-    // One compute thread. m_compute_thread_id / is_compute_thread() name THE
-    // thread that holds the exclusive lock, and the watchdog is log-only
-    // because a cycle queued behind a wedged one could not start anyway.
+    // One compute thread: m_compute_thread_id / is_compute_thread() name THE
+    // thread that holds the exclusive lock. The think slot keeps one cycle in
+    // flight whatever the pool size; with one thread a freed slot would also
+    // gain nothing (a cycle queued behind a wedged one cannot start).
     static constexpr std::size_t THINK_POOL_THREADS = 1;
     static_assert(THINK_POOL_THREADS == 1,
                   "m_think_pool must have exactly one thread: m_compute_thread_id / "
-                  "is_compute_thread() identify a single compute thread, and the think "
-                  "watchdog is log-only because a cycle queued behind a wedged one gains "
-                  "nothing from a freed slot");
+                  "is_compute_thread() identify a single compute thread");
     boost::asio::thread_pool m_think_pool{THINK_POOL_THREADS};
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
@@ -364,7 +363,8 @@ protected:
     static constexpr std::size_t MAX_ADMIT_EVICTIONS = 64;
     IngestBudget m_ingest_budget{MAX_INFLIGHT_SHARES, MAX_INFLIGHT_BYTES};
     std::atomic<int64_t>  m_think_deadline_ns{0};
-    // Counts cycles: bumped once per dispatched think()/clean cycle
+    // Counts arms: bumped once per arm_think_watchdog() (a dispatched
+    // think()/clean cycle, or one whose dispatch threw after the arm)
     // (arm_think_watchdog). The watchdog timer carries the value it was armed
     // with, so a late fire never reports a newer cycle.
     std::atomic<uint64_t> m_think_generation{0};
