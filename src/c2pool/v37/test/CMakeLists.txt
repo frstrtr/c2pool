@@ -561,12 +561,11 @@ if (BUILD_TESTING)
     # cmake/RetryTest.cmake, up to 3 tries, so a known race does not block
     # unrelated PRs. The races stay OPEN in their issues; a test that fails
     # all 3 tries still fails. Drop a name when its issue's race is fixed.
-    #   v37_xmr_relay_discovery_kat   #1890 D2: one link per node pair under
-    #                                 load.
+    # (none now: v37_xmr_relay_discovery_kat, #1890, left the list when D2
+    # began to wait, bounded, for the last dials and duplicate closes.)
     # (v37_convergence_soak, #1905, is an undiagnosed safety pin and is NOT
     # retried; see its add_test below.)
-    set(V37_FLAKY_RETRY v37_xmr_relay_discovery_kat)
-    set(V37_FLAKY_ISSUE_v37_xmr_relay_discovery_kat 1890)
+    set(V37_FLAKY_RETRY)
     foreach(_gap2_kat xmr_relay_wire_kat)
 
     #   v37_xmr_drops_default_kat   the default XMR build leaves raindrops

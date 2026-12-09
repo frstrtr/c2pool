@@ -58,6 +58,12 @@ struct DNode {
     std::set<std::string> link_keys() {
         std::set<std::string> s; for (const auto& [k, o] : n->r().ready_links()) { (void)o; s.insert(k); } return s;
     }
+    // One snapshot of the HELLO-ok links: no peer address twice (a second link to one node is closed).
+    bool one_link_per_peer() {
+        const auto v = n->r().ready_links();
+        std::set<std::string> s; for (const auto& [k, o] : v) { (void)o; s.insert(k); }
+        return s.size() == v.size();
+    }
 };
 
 static std::string graph(const std::vector<DNode*>& ns) {
@@ -138,12 +144,29 @@ int main() {
     // Every link not to n0 exists because some node learned the other's address
     // from an FB_ADDR and dialed it (a node may end with only INBOUND learned
     // links: its peers dialed it first).
-    bool via_addr = true; u64 dial_ok = 0;
-    for (auto& n : ns) { via_addr = via_addr && n->relay().stats().addr_learned.load() >= 3; dial_ok += n->relay().stats().disc_dial_ok.load(); }
+    // ">= 3 links each" holds once n1..n4 form a ring, before the last learned
+    // dials finish; and two nodes that dial each other at once hold both links
+    // until the dialer of the higher nonce closes its own (dup_link_rule). Both
+    // finish asynchronously, so D2 waits for them, bounded, and then checks
+    // each one: a duplicate still open after the bound fails D2.
+    bool via_addr = false, one_link = false; u64 dial_ok = 0;
+    auto settled = [&] {
+        via_addr = true; dial_ok = 0; one_link = true;
+        for (auto& n : ns) { via_addr = via_addr && n->relay().stats().addr_learned.load() >= 3; dial_ok += n->relay().stats().disc_dial_ok.load(); }
+        for (auto* n : all) one_link = one_link && n->one_link_per_peer();
+        return via_addr && dial_ok >= 6 && one_link;
+    };
+    const auto t2 = std::chrono::steady_clock::now();
+    (void)wait_until(settled, 15000ms, 50ms);
+    std::printf("    D2 settle wait %lld ms\n",
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count());
+    if (!one_link) {
+        std::printf("    graph now:\n%s", graph(all).c_str());
+        for (auto* n : all)
+            std::printf("      %s: %zu links to %zu peers\n", n->name.c_str(), n->links(), n->link_keys().size());
+    }
     C(via_addr, "D2 n1..n4 each learned >= 3 addresses via FB_ADDR");
     C(dial_ok >= 6, "D2 >= 6 learned dials completed HELLO (the 6 pairs among n1..n4)");
-    bool one_link = true;
-    for (auto* n : all) one_link = one_link && n->link_keys().size() == n->links();
     C(one_link, "D2 at most one link per node pair (duplicates dropped)");
     for (auto* n : all) std::printf("    %s %s\n", n->name.c_str(), n->relay().disc_describe().c_str());
 
