@@ -1,0 +1,5 @@
+meta.data_dir=<DATADIR> source=cli
+money.give_author_pct=0.1 source=compiled
+sharechain.listen=0.0.0.0:9349 source=compiled
+web.external_ip=pool.example.com source=cli
+web.port=0 source=compiled

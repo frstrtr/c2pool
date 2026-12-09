@@ -72,6 +72,15 @@ using tcp = net::ip::tcp;
 class MiningInterface;
 class StratumServer;
 
+/// --external-ip / settings key web.external_ip of c2pool-btc, c2pool-bch and
+/// c2pool-dgb ("" = not given); their web wiring passes it to
+/// MiningInterface::set_external_ip.
+inline std::string& external_ip_setting()
+{
+    static std::string value;
+    return value;
+}
+
 /// How an HttpSession serves its connection. The default is the web port.
 struct HttpSessionOptions {
     /// The connection came in on the stratum port (core/stratum_http.hpp):
@@ -2911,6 +2920,8 @@ public:
     // Port configuration for /node_info
     void set_p2p_port(uint16_t port) { m_p2p_port = port; }
     void set_worker_port(uint16_t port) { m_worker_port = port; }
+    // The configured --external-ip value: an address, or a host name that
+    // auto_detect_external_info() resolves (external_ip(), external_host()).
     void set_external_ip(const std::string& ip) { m_external_ip = ip; }
     void set_pool_version(const std::string& ver) { m_pool_version = ver; }
     // Config-driven coin label (raw --blockchain/cfg string). Only consulted
@@ -2939,16 +2950,35 @@ public:
     const std::string& get_payout_scheme_label() const { return m_payout_scheme_label; }
     const std::string& get_pool_version() const { return m_pool_version; }
 
-    /// Auto-detect public IP and version from external services.
-    /// Runs on detached threads — non-blocking. Only fetches if not
-    /// already configured. Safe to call from any thread.
+    /// One lookup on a detached thread (non-blocking): with a configured
+    /// address, none; with a configured host name, that name's address
+    /// (resolve_host_address); with nothing configured (or "0.0.0.0"), the
+    /// public IPv4 address from ifconfig.me (an answer that is not an IPv4
+    /// address is dropped). Safe to call from any thread.
     void auto_detect_external_info();
-    /// The address /node_info shows: the configured one, else the one the
-    /// probe found, else "0.0.0.0".
+    /// The address /node_info shows: the configured address, else the
+    /// address the configured host name resolved to, else (nothing
+    /// configured) the one the probe found, else "0.0.0.0". A configured
+    /// host name is never shown here, and never replaced by the probe's.
     std::string external_ip() const;
+    /// The configured host name (/node_info external_host); "" when the
+    /// configured value is an address or unset.
+    std::string external_host() const;
+    /// /node_info external_ip_state: "ok" (external_ip is an address),
+    /// "pending" (the lookup is running), "failed" (it ended with no
+    /// address), "offline" (no lookup was started and none is configured).
+    std::string external_ip_state() const;
+    /// The first IPv4 address `host` resolves to, else its first IPv6
+    /// address, else "". Blocking.
+    static std::string resolve_host_address(const std::string& host);
+    /// The first IPv4 address of `addrs`, else the first IPv6 one, else "".
+    static std::string pick_host_address(const std::vector<boost::asio::ip::address>& addrs);
     /// Tests: the fetch auto_detect_external_info() runs on its thread, in
     /// place of the ifconfig.me request. Returns "" when it finds none.
     void set_external_ip_probe(std::function<std::string()> fetch);
+    /// Tests: the lookup of a configured host name, in place of
+    /// resolve_host_address. Returns "" when the name does not resolve.
+    void set_external_host_resolver(std::function<std::string(const std::string&)> resolve);
 
     // Best share difficulty tracking (for /best_share, /miner_stats)
     // share_hash: optional pow-hash of the record-setting share (display only;
@@ -3084,11 +3114,14 @@ private:
     // holds this state, never the MiningInterface.
     struct ExternalIpProbe {
         std::mutex m;
-        std::string ip;        // found; shown while m_external_ip is unset
+        std::string ip;        // found: probed, or the configured host name's address
+        bool started = false;  // auto_detect_external_info() started the lookup
+        bool finished = false; // the lookup ended (with or without an address)
         bool closed = false;   // stop_background(): nothing written or logged after
     };
     std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();
     std::function<std::string()> m_ip_probe_fetch;
+    std::function<std::string(const std::string&)> m_ip_host_resolver;
     std::string m_pool_version{"c2pool/0.1.0-alpha"};
 
     // Best share difficulty tracking

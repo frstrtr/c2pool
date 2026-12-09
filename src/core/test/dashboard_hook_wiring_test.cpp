@@ -11,10 +11,17 @@
 //
 // Known gaps are listed per binary; they are reported, not failed, until that
 // binary's lane wires them (then drop the entry).
+//
+// The same scan pins the public-IP probe call (auto_detect_external_info): once
+// in every binary, gated where the binary has --offline or --regtest, after
+// the configured --external-ip is set. StratumHostRule pins the one stratum
+// URL host rule of the three pages that read /node_info.
 
 #include <gtest/gtest.h>
 
 #include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -22,6 +29,10 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #ifndef C2POOL_SRC_ROOT
 #error "C2POOL_SRC_ROOT must be defined for the source-wiring KAT"
@@ -226,4 +237,189 @@ TEST(DashboardHookWiring, KnownGapsAreCheckedHooks)
     for (const auto& b : kBinaries)
         for (const auto& h : b.known_gaps)
             EXPECT_TRUE(all.count(h)) << b.name << " known gap " << h << " is not a checked hook";
+}
+
+// Every binary runs the public-IP probe on its web MiningInterface
+// (core auto_detect_external_info): with no --external-ip, /node_info
+// external_ip is the probe's answer, and a configured host name is resolved.
+TEST(DashboardHookWiring, EveryBinaryRunsThePublicIpProbe)
+{
+    for (const auto& b : kBinaries)
+        EXPECT_TRUE(sets_hook(wiring_code(b), "auto_detect_external_info"))
+            << b.name << " never calls auto_detect_external_info (/node_info external_ip stays 0.0.0.0)";
+}
+
+// Each binary calls the probe exactly once, under its --offline gate (dgb and
+// bip110: the network plan's public_ip_probe; dgb's is also false under
+// --regtest) and, where #2638 gated it, its --regtest gate; and it sets a
+// configured --external-ip before the call.
+TEST(DashboardHookWiring, EveryBinaryProbesOnceUnderItsGate)
+{
+    const std::map<std::string, std::string> gates = {
+        {"ltc",    "if (!offline)"},
+        {"dash",   "if (!peer.offline)"},
+        {"btc",    "if (!regtest)"},
+        {"bch",    "if (!is_regtest)"},
+        {"dgb",    "if (net_plan.public_ip_probe)"},
+        {"bip110", "if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)"},
+    };
+    ASSERT_EQ(gates.size(), kBinaries.size());
+    for (const auto& b : kBinaries) {
+        const auto gate = gates.find(b.name);
+        ASSERT_NE(gate, gates.end()) << b.name;
+        const std::string code = wiring_code(b);
+        std::size_t calls = 0;
+        for (auto p = code.find("auto_detect_external_info("); p != std::string::npos;
+             p = code.find("auto_detect_external_info(", p + 1))
+            ++calls;
+        EXPECT_EQ(calls, 1u) << b.name;
+        const auto call_at = code.find("auto_detect_external_info(");
+        const auto set_at = code.find("set_external_ip(");
+        EXPECT_NE(set_at, std::string::npos) << b.name << " never passes --external-ip to set_external_ip";
+        EXPECT_LT(set_at, call_at) << b.name << ": set_external_ip comes after the probe call";
+        if (gate->second.empty()) {
+            // Not under a condition: before the call's receiver
+            // (mi->, web_server.get_mining_interface()->) no `if (...)` ends.
+            std::size_t k = call_at;
+            while (k > 0 && (is_ident(code[k - 1]) || std::strchr(".->()", code[k - 1]) != nullptr))
+                --k;
+            while (k > 0 && std::isspace(static_cast<unsigned char>(code[k - 1])))
+                --k;
+            EXPECT_TRUE(k == 0 || code[k - 1] != ')') << b.name << ": the probe call is under a condition";
+            continue;
+        }
+        // The one call is the statement under the gate: the gate's next
+        // statement (up to its ';') holds the call.
+        bool gated = false;
+        for (auto at = code.find(gate->second); at != std::string::npos && !gated;
+             at = code.find(gate->second, at + 1)) {
+            std::size_t j = at + gate->second.size();
+            while (j < code.size() && std::isspace(static_cast<unsigned char>(code[j])))
+                ++j;
+            const auto end = code.find(';', j);
+            gated = j <= call_at && end != std::string::npos && call_at < end
+                && code.compare(end - 27, 27, "auto_detect_external_info()") == 0;
+        }
+        EXPECT_TRUE(gated) << b.name << ": the probe call is not under " << gate->second;
+    }
+}
+
+// --external-ip / web.external_ip reaches the web MiningInterface of the
+// binaries that keep it in core::external_ip_setting().
+TEST(DashboardHookWiring, BtcBchDgbPassTheExternalIpSetting)
+{
+    for (const auto& b : kBinaries) {
+        if (b.name != "btc" && b.name != "bch" && b.name != "dgb")
+            continue;
+        const std::string code = wiring_code(b);
+        EXPECT_NE(code.find("mi->set_external_ip(core::external_ip_setting());"), std::string::npos) << b.name;
+        EXPECT_NE(code.find("\"--external-ip\""), std::string::npos) << b.name;
+        EXPECT_NE(code.find("core::external_ip_setting() = argv[++i];"), std::string::npos) << b.name;
+        EXPECT_NE(code.find("if (rc.file_set(\"web.external_ip\"))"), std::string::npos) << b.name;
+    }
+}
+
+namespace {
+
+// The text of `function name(...) { ... }` in `src`, braces matched.
+std::string js_function(const std::string& src, const std::string& head)
+{
+    const auto at = src.find(head);
+    if (at == std::string::npos)
+        return {};
+    int depth = 0;
+    for (std::size_t i = src.find('{', at); i < src.size(); ++i) {
+        if (src[i] == '{')
+            ++depth;
+        else if (src[i] == '}' && --depth == 0)
+            return src.substr(at, i + 1 - at);
+    }
+    return {};
+}
+
+// Each line with its leading whitespace removed.
+std::string dedent(const std::string& s)
+{
+    std::string out;
+    bool line_start = true;
+    for (char c : s) {
+        if (line_start && (c == ' ' || c == '\t'))
+            continue;
+        line_start = c == '\n';
+        out += c;
+    }
+    return out;
+}
+
+const char* const kStratumPages[] = {"dashboard.html", "dual.html", "multipool.js"};
+const std::string kStratumHostHead = "function stratumHostOf(ni) {";
+
+} // namespace
+
+// The three pages that build a stratum URL from /node_info share one rule:
+// external_host, else external_ip when it is not 0.0.0.0, else the page host.
+TEST(StratumHostRule, ThePagesShareOneRule)
+{
+    const fs::path dir = fs::path(C2POOL_SRC_ROOT) / ".." / "web-static";
+    std::string first;
+    for (const char* page : kStratumPages) {
+        const std::string text = slurp(dir / page);
+        ASSERT_FALSE(text.empty()) << page;
+        const std::string fn = js_function(text, kStratumHostHead);
+        ASSERT_FALSE(fn.empty()) << page << " has no " << kStratumHostHead;
+        std::size_t uses = 0;
+        for (auto p = text.find("stratumHostOf("); p != std::string::npos; p = text.find("stratumHostOf(", p + 1))
+            ++uses;
+        EXPECT_GE(uses, 2u) << page << " defines stratumHostOf but does not use it";
+        if (first.empty())
+            first = dedent(fn);
+        else
+            EXPECT_EQ(dedent(fn), first) << page << "'s stratumHostOf differs from dashboard.html's";
+        EXPECT_NE(fn.find("ni.external_ip !== '0.0.0.0'"), std::string::npos) << page;
+    }
+}
+
+// The rule itself, run under node (when installed) for each page's copy.
+TEST(StratumHostRule, RuleUnderNode)
+{
+#ifdef _WIN32
+    GTEST_SKIP() << "no node harness on Windows";
+#else
+    if (std::system("node -e 'process.exit(0)' >/dev/null 2>&1") != 0)
+        GTEST_SKIP() << "node not installed";
+    const fs::path dir = fs::path(C2POOL_SRC_ROOT) / ".." / "web-static";
+    std::string js = "var window = { location: { hostname: 'page.example' } };\nvar fns = [\n";
+    for (const char* page : kStratumPages) {
+        const std::string fn = js_function(slurp(dir / page), kStratumHostHead);
+        ASSERT_FALSE(fn.empty()) << page;
+        js += "(" + fn + "),\n";
+    }
+    js += R"JS(];
+var cases = [
+    [{external_host: 'pool.example', external_ip: '192.0.2.5'}, 'pool.example'],
+    [{external_host: 'pool.example', external_ip: '0.0.0.0'}, 'pool.example'],
+    [{external_ip: '192.0.2.5'}, '192.0.2.5'],
+    [{external_ip: '0.0.0.0'}, 'page.example'],
+    [{external_ip: '0.0.0.0', external_ip_state: 'failed'}, 'page.example'],
+    [{external_host: '', external_ip: '0.0.0.0'}, 'page.example'],
+    [{}, 'page.example'],
+];
+var bad = 0;
+fns.forEach(function (f, i) {
+    cases.forEach(function (c) {
+        var got = f(c[0]);
+        if (got !== c[1]) { console.log('page ' + i + ': ' + JSON.stringify(c[0]) + ' -> ' + got); ++bad; }
+    });
+});
+process.exit(bad ? 1 : 0);
+)JS";
+    const fs::path tmp = fs::temp_directory_path() / ("stratum_host_rule_" + std::to_string(::getpid()) + ".js");
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << js;
+    }
+    const int rc = std::system(("node '" + tmp.string() + "'").c_str());
+    fs::remove(tmp);
+    EXPECT_EQ(rc, 0) << "a page's stratumHostOf answers a case wrongly (see stdout)";
+#endif
 }

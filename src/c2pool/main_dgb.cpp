@@ -200,7 +200,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
-        << "       [--analytics-id ID]\n"
+        << "       [--analytics-id ID] [--external-ip ADDR]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
@@ -249,6 +249,9 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        back to back (default 5 and 20); --stratum-tls-handshakes N /\n"
         << "        --stratum-tls-handshakes-per-ip N: TLS handshakes in progress at\n"
         << "        once, in total and from one address (default 32 and 8); 0 = no limit.\n"
+        << "        --external-ip ADDR: public IP or host name for /node_info and the\n"
+        << "        dashboard stratum URL (settings key web.external_ip); default: looked\n"
+        << "        up once at start (not with --offline or --regtest).\n"
         << "        --analytics-id ID (Google Analytics GA4, G-XXXXXXXXXX), off by default:\n"
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
@@ -2513,6 +2516,14 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_worker_port(stratum_port);
         // The bound sharechain port; 0 when nothing listens (--offline).
         mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); off under --offline and
+        // --regtest (net_plan).
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (net_plan.public_ip_probe)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here
@@ -3414,6 +3425,9 @@ int main(int argc, char** argv)
                 http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             }
         }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
+        }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
@@ -3594,6 +3608,8 @@ int main(int argc, char** argv)
             c2pool::catalog::C_DGB, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))                 http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
