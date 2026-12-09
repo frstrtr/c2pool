@@ -2317,6 +2317,12 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
                          << busy;
             return;
         }
+        // A share already held is not requested (the version handler asks
+        // for a peer's best share when its own read found the tracker busy).
+        if (m_chain != nullptr && m_chain->contains(target_hash)) {
+            m_downloading_shares.erase(target_hash);
+            return;
+        }
         stops = pool::download::build_stops(m_tracker.chain);
     }
 
