@@ -14,6 +14,14 @@
 //         shares A and B; a job on B announces orphan (253), commits it in the
 //         ref, and the share minted from it carries it; the next job, on that
 //         share, announces nothing;
+//   [22f] the byte is the job's: a job taken on D announces nothing; the node
+//         then mints E beside D, so a job built on D now announces orphan; the
+//         share minted from the first job still carries the job's byte (0);
+//   [22g] a peer accepts the node's shares: the share hash a peer rebuilds from
+//         the share's fields through the hash link (share_init_verify, PoW
+//         included) is the mined hash, and the generation tx a peer rebuilds is
+//         the mined coinbase; both hold only when the share's stale_info is the
+//         byte the job's ref committed (C carries 253, F carries 0);
 //   [22e] main_bip110 hands the ledger to both seams, reads DOA from the block
 //         change, and settles periodically; the work source freezes the byte.
 
@@ -48,6 +56,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -316,9 +325,11 @@ std::set<uint256> heads_of(boost::asio::io_context& ioc, bip110::pool::Node* nod
 
 // One miner session: log in, take the job sent after the login, grind and
 // submit until the node holds `want` new shares. Returns them, in mint order.
+// `after_job` runs once the job is taken, before the first submit.
 std::vector<uint256> mine(boost::asio::io_context& ioc, bip110::pool::Node* node,
                           bip110::stratum::Bip110WorkSource& ws, uint16_t port,
-                          const std::string& login, int want, int session)
+                          const std::string& login, int want, int session,
+                          const std::function<void()>& after_job = {})
 {
     std::vector<uint256> minted;
     Client c(port);
@@ -341,6 +352,7 @@ std::vector<uint256> mine(boost::asio::io_context& ioc, bip110::pool::Node* node
         if (j.contains("method") && j["method"] == "mining.set_difficulty" && j["params"].is_array())
             required = j["params"][0].get<double>();
     const auto p = (*notify)["params"];
+    if (after_job) after_job();
     // A distinct extranonce2 per session keeps every coinbase distinct.
     char en2buf[32];
     std::snprintf(en2buf, sizeof en2buf, "%0*x", en2_size * 2, session);
@@ -390,6 +402,46 @@ uint256 prev_of(boost::asio::io_context& ioc, bip110::pool::Node* node, const ui
     });
 }
 
+// What one mint was handed: the job's frozen byte and the mined coinbase.
+struct MintedJob {
+    int job_byte = -1;
+    std::vector<unsigned char> coinbase;
+};
+
+// A peer's checks on a share it receives. `hash`: the share hash rebuilt from
+// the share's own fields through the hash link is `h` and meets its target
+// (share_init_verify). `gentx`: the generation tx rebuilt from the share and
+// the chain is the mined coinbase (generate_share_transaction). The ref hash
+// in both is computed from the share's fields, stale_info included.
+struct PeerCheck {
+    bool hash = false;
+    bool gentx = false;
+};
+
+PeerCheck peer_check(boost::asio::io_context& ioc, bip110::pool::Node* node, const uint256& h,
+                     const std::vector<unsigned char>& mined_coinbase)
+{
+    return on_io(ioc, [&] {
+        PeerCheck r;
+        auto& tk = node->tracker();
+        tk.chain.get(h).share.invoke([&](auto* s) {
+            try {
+                r.hash = bip110::pool::share_init_verify(*s, /*check_pow=*/true) == h;
+            } catch (const std::exception& e) {
+                std::printf("      share_init_verify threw: %s\n", e.what());
+            }
+            try {
+                std::vector<unsigned char> peer_cb;
+                (void)bip110::pool::generate_share_transaction(*s, tk, false, true, &peer_cb);
+                r.gentx = !peer_cb.empty() && peer_cb == mined_coinbase;
+            } catch (const std::exception& e) {
+                std::printf("      generate_share_transaction threw: %s\n", e.what());
+            }
+        });
+        return r;
+    });
+}
+
 void real_node_announces_its_orphan()
 {
     std::printf("(22d) a real node announces its own orphan in the next share\n");
@@ -424,16 +476,26 @@ void real_node_announces_its_orphan()
     ws->set_donation_script(PoolConfig::get_donation_script(36));
     // The job byte each mint was handed (the frozen ref).
     auto job_bytes = std::make_shared<std::vector<int>>();
+    // Per minted share: its job's byte and its mined coinbase.
+    auto mints = std::make_shared<std::map<uint256, MintedJob>>();
     ws->set_create_share_fn(
-        [node_raw, ledger, job_bytes](const std::vector<unsigned char>& full_coinbase,
-                                      const std::vector<unsigned char>& header_164b,
-                                      const core::stratum::JobSnapshot&  job,
-                                      const std::vector<unsigned char>& payout_script) -> uint256
+        [node_raw, ledger, job_bytes, mints](const std::vector<unsigned char>& full_coinbase,
+                                             const std::vector<unsigned char>& header_164b,
+                                             const core::stratum::JobSnapshot&  job,
+                                             const std::vector<unsigned char>& payout_script) -> uint256
         {
             job_bytes->push_back(job.frozen_ref.stale_info);
-            return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                         job, payout_script, ledger.get(), false);
+            const uint256 h = bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
+                                                                    job, payout_script, ledger.get(), false);
+            if (!h.IsNull()) (*mints)[h] = MintedJob{job.frozen_ref.stale_info, full_coinbase};
+            return h;
         });
+    const auto mint_of = [&ioc, mints](const uint256& h) {
+        return on_io(ioc, [&] {
+            const auto it = mints->find(h);
+            return it == mints->end() ? MintedJob{} : it->second;
+        });
+    };
     // The test elects the best share (A, then B, then C).
     auto best = std::make_shared<uint256>();
     ws->set_best_share_hash_fn([best]() -> uint256 { return *best; });
@@ -497,6 +559,12 @@ void real_node_announces_its_orphan()
             expect("[22d] C's job carried orphan", !job_bytes->empty() && job_bytes->back() == 253);
             expect("[22d] C announces orphan (253)", stale_byte_of(ioc, node_raw, C) == 253);
             expect("[22d] C is verified on the node", on_io(ioc, [&] { return node_raw->tracker().verified.contains(C); }));
+            // A peer rebuilds C from its fields: the ref commits C's byte (253).
+            const MintedJob c_mint = mint_of(C);
+            const PeerCheck c_peer = peer_check(ioc, node_raw, C, c_mint.coinbase);
+            expect("[22g] C's job committed orphan (253)", c_mint.job_byte == 253);
+            expect("[22g] a peer rebuilds C's hash from its fields", c_peer.hash);
+            expect("[22g] a peer's generation tx for C is the mined coinbase", c_peer.gentx);
 
             // C is elected: its own announcement covers A; the next job is clean.
             *best = C;
@@ -507,6 +575,42 @@ void real_node_announces_its_orphan()
                 expect("[22d] D builds on C", prev_of(ioc, node_raw, D) == C);
                 expect("[22d] D announces nothing (A already announced)", stale_byte_of(ioc, node_raw, D) == 0);
                 expect("[22d] the ledger holds four mints", ledger->my_shares() == 4);
+
+                // [22f] D is elected. A job is taken on D (announces nothing);
+                // before its submit the node mints E on C, beside D: a job
+                // built on D now announces orphan. The share from the first
+                // job carries that job's byte.
+                const auto byte_on = [&](const uint256& prev) -> int {
+                    return bip110::stratum::job_ref_hash(node_raw, prev, {0x01, 0x02},
+                                                         std::vector<unsigned char>(22, 0x00), 5000000000ULL,
+                                                         0x207fffff, 1700000000, ledger.get()).stale_info;
+                };
+                *best = D;
+                int at_job = -1, at_submit = -1;
+                std::vector<uint256> beside;
+                const auto late = mine(ioc, node_raw, *ws, port, login, 1, 5, [&] {
+                    at_job = byte_on(D);
+                    *best = C;
+                    beside = mine(ioc, node_raw, *ws, port, login, 1, 6);
+                    *best = D;
+                    at_submit = byte_on(D);
+                });
+                expect("[22f] a share minted beside D while the job on D is out", beside.size() == 1);
+                expect("[22f] the job's share minted", late.size() == 1);
+                if (beside.size() == 1 && late.size() == 1) {
+                    const uint256 E = beside[0], F = late[0];
+                    expect("[22f] E builds on C", prev_of(ioc, node_raw, E) == C);
+                    expect("[22f] F builds on D", prev_of(ioc, node_raw, F) == D);
+                    expect("[22f] at job time a job on D announces nothing", at_job == 0);
+                    expect("[22f] at submit time a job on D announces orphan (253)", at_submit == 253);
+                    const MintedJob f_mint = mint_of(F);
+                    expect("[22f] F's job committed none (0)", f_mint.job_byte == 0);
+                    expect("[22f] F carries its job's byte (0)", stale_byte_of(ioc, node_raw, F) == 0);
+                    const PeerCheck f_peer = peer_check(ioc, node_raw, F, f_mint.coinbase);
+                    expect("[22g] a peer rebuilds F's hash from its fields", f_peer.hash);
+                    expect("[22g] a peer's generation tx for F is the mined coinbase", f_peer.gentx);
+                    expect("[22f] the ledger holds six mints", ledger->my_shares() == 6);
+                }
             }
         }
     }
