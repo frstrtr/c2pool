@@ -2884,7 +2884,9 @@ TEST(DashCoinP2PLockDrain, asks_bloom_peers_best_first_one_at_a_time)
     rig.client.set_tx_pull(true);
     rig.client.set_lock_drain(true);
     rig.handshake_as(1, /*NODE_NETWORK only*/ 1u, 1000);
-    rig.handshake_as(2, /*NODE_BLOOM only*/ 1u << 2, 1000);
+    // Not a full node; NODE_NETWORK_LIMITED keeps it (an outbound peer
+    // without block service is disconnected at its version).
+    rig.handshake_as(2, /*NODE_NETWORK_LIMITED | NODE_BLOOM*/ SVC_LIMITED | (1u << 2), 1000);
     rig.handshake_as(3, kFullBloom, 990);                     // behind the best height
     rig.handshake_as(4, kFullBloom, 1000);
     rig.handshake_as(5, kFullBloom, 1000, "/Satoshi:0.1/");   // other software
@@ -3274,4 +3276,211 @@ TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
         << "the silent fold carrier is the one struck";
     EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(y), 0)
         << "the second tip peer must not be struck for the fold's silence";
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// OUTBOUND SERVICE FLAGS — Dash Core VERSION HasAllDesirableServiceFlags
+// ══════════════════════════════════════════════════════════════════════════
+//
+// Like Dash Core, an outbound peer that is not a manual connection and
+// advertises neither NODE_NETWORK nor NODE_NETWORK_LIMITED is disconnected at
+// its version: no verack, flagged, counted, and its address is held off the
+// dial plan. A protected peer (pinned key, loopback, private LAN) is our
+// manual connection and is kept. elect_primary() prefers a peer that can
+// serve blocks. The PoolRig addresses (192.0.2.x) are not protected.
+
+namespace {
+
+constexpr uint64_t kSvcBloomOnly = 1u << 2;   // NODE_BLOOM: no block service
+
+struct ServiceRig : PoolRig
+{
+    std::map<std::string, std::vector<std::string>> wrote;   // per peer: commands, in order
+    int height_callbacks{0};
+
+    ServiceRig()
+    {
+        use_fake_clock();
+        client.set_max_peers(8);
+        client.set_write_tap_for_test([this](const std::string& k, const RawMessage& m) {
+            wrote[k].push_back(m.m_command);
+        });
+        client.set_on_peer_height([this](uint32_t) { ++height_callbacks; });
+    }
+    /// attach + version + verack for a peer at `a` advertising `services`.
+    void handshake_at(const NetService& a, uint64_t services, uint32_t height = 1000)
+    {
+        client.attach_peer_for_test(a);
+        client.handle(version_msg(height, "/Dash Core:24.0.5/", services), a);
+        client.handle(p2p::message_verack::make_raw(), a);
+    }
+    size_t count(const NetService& a, const std::string& cmd) const
+    {
+        const auto it = wrote.find(a.to_string());
+        if (it == wrote.end()) return 0;
+        return static_cast<size_t>(std::count(it->second.begin(), it->second.end(), cmd));
+    }
+    bool handshaked(const NetService& a) const
+    {
+        const PeerSession* s = client.peer_session(a.to_string());
+        return s && s->handshake.complete();
+    }
+    bool is_primary(const NetService& a) const
+    {
+        const PeerSession* s = client.peer_session(a.to_string());
+        return s && s->primary;
+    }
+    bool flagged(const NetService& a) const
+    {
+        return client.flagged_for_disconnect_for_test(a.to_string());
+    }
+};
+
+/// The peer at `a` was kept: answered with one verack, handshaked, not
+/// flagged, not counted, not on cooldown.
+void expect_kept(const ServiceRig& rig, const NetService& a, const char* what)
+{
+    EXPECT_FALSE(rig.flagged(a)) << what;
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << what;
+    EXPECT_TRUE(rig.handshaked(a)) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u) << what;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+}
+
+/// A non-protected peer advertising `svc` (no block service) at its version.
+void expect_no_block_service_disconnect(uint64_t svc)
+{
+    const std::string what = "services=" + std::to_string(svc);
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, svc, /*height=*/5000);
+
+    EXPECT_TRUE(rig.flagged(a)) << what;
+    EXPECT_EQ(rig.count(a, "version"), 1u) << what << ": our own version went out at attach";
+    EXPECT_EQ(rig.count(a, "verack"), 0u) << what << ": a peer without block service gets no verack";
+    EXPECT_FALSE(rig.handshaked(a)) << what << ": its verack is dropped, the handshake never completes";
+    EXPECT_FALSE(rig.is_primary(a)) << what;
+    EXPECT_FALSE(rig.client.is_handshake_complete()) << what;
+    EXPECT_EQ(rig.client.handshaked_peer_count(), 0u) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u) << what;
+    EXPECT_EQ(rig.client.best_peer_height(), 0u) << what << ": the height of a dropped peer is not used";
+    EXPECT_EQ(rig.height_callbacks, 0) << what;
+
+    // Held off the dial plan for the backoff, from the version on.
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    const int64_t at = rig.fake_now;
+
+    // The pool tick removes it; the cooldown outlives the session.
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr) << what;
+    EXPECT_EQ(rig.client.connected_peer_count(), 0u) << what;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC - 1;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+
+    // A peer that serves blocks is the first primary.
+    const NetService b = PoolRig::peer_addr(2);
+    rig.handshake_at(b, SVC_NETWORK);
+    EXPECT_TRUE(rig.is_primary(b)) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u) << what;
+}
+
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_without_block_service_is_disconnected)
+{
+    expect_no_block_service_disconnect(0);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_bloom_is_disconnected)
+{
+    expect_no_block_service_disconnect(kSvcBloomOnly);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_network_limited_is_kept)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_LIMITED_ONLY, /*height=*/5000);
+    expect_kept(rig, a, "NODE_NETWORK_LIMITED only");
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+    EXPECT_EQ(rig.height_callbacks, 1);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_network_is_kept)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_NETWORK, /*height=*/5000);
+    expect_kept(rig, a, "NODE_NETWORK only");
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+}
+
+TEST(DashCoinP2PServiceFlags, protected_peer_without_block_service_is_kept)
+{
+    {
+        ServiceRig rig;   // operator-pinned (--coin-p2p-connect) key
+        const NetService a = PoolRig::peer_addr(1);
+        rig.client.set_protected_peer_keys({a.to_string()});
+        rig.handshake_at(a, 0);
+        expect_kept(rig, a, "pinned key");
+        // The first answerable peer is still promoted.
+        EXPECT_TRUE(rig.is_primary(a));
+    }
+    {
+        ServiceRig rig;   // loopback
+        const NetService a{"127.0.0.1", 19999};
+        rig.handshake_at(a, 0);
+        expect_kept(rig, a, "loopback");
+        EXPECT_TRUE(rig.is_primary(a));
+    }
+    {
+        ServiceRig rig;   // private LAN
+        const NetService a{"10.0.0.1", 9999};
+        rig.handshake_at(a, kSvcBloomOnly);
+        expect_kept(rig, a, "private LAN");
+    }
+}
+
+TEST(DashCoinP2PServiceFlags, elect_primary_prefers_a_block_serving_peer)
+{
+    ServiceRig rig;
+    const NetService first   = PoolRig::peer_addr(1);   // the first primary
+    const NetService pinned  = PoolRig::peer_addr(2);   // older, protected, no services
+    const NetService serving = PoolRig::peer_addr(3);   // younger, NODE_NETWORK
+    rig.client.set_protected_peer_keys({pinned.to_string()});
+    rig.handshake_at(first, SVC_FULL);
+    rig.handshake_at(pinned, 0);
+    rig.handshake_at(serving, SVC_NETWORK);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+    ASSERT_TRUE(rig.is_primary(first));
+
+    rig.client.error(std::string("KAT: primary lost"), first);
+    EXPECT_TRUE(rig.is_primary(serving))
+        << "the oldest peer that can serve blocks takes over";
+    EXPECT_FALSE(rig.is_primary(pinned))
+        << "an older peer without block service is passed over";
+    EXPECT_EQ(rig.client.peer_key(), serving.to_string());
+}
+
+TEST(DashCoinP2PServiceFlags, elect_primary_falls_back_to_the_oldest_when_none_serves_blocks)
+{
+    ServiceRig rig;
+    const NetService first = PoolRig::peer_addr(1);
+    const NetService older{"127.0.0.1", 19998};   // loopback: protected
+    const NetService younger{"127.0.0.1", 19997};
+    rig.handshake_at(first, SVC_FULL);
+    rig.handshake_at(older, 0);
+    rig.handshake_at(younger, 0);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+
+    rig.client.error(std::string("KAT: primary lost"), first);
+    EXPECT_TRUE(rig.is_primary(older))
+        << "with no block-serving peer left, the oldest handshaked peer is primary";
+    EXPECT_FALSE(rig.is_primary(younger));
+    EXPECT_TRUE(rig.client.is_handshake_complete());
 }
