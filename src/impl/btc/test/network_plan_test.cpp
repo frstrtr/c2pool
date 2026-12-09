@@ -32,6 +32,26 @@ btc::NetworkPlan plan(bool discover, bool offline, std::size_t addnodes = 0, boo
     return btc::plan_network(btc::NetworkPlanInputs{discover, offline, addnodes, port_set});
 }
 
+// The end of the brace block opened at the first '{' at or after `at`.
+std::size_t block_end(const std::string& s, std::size_t at)
+{
+    int depth = 0;
+    for (auto i = s.find('{', at); i < s.size(); ++i) {
+        if (s[i] == '{') ++depth;
+        else if (s[i] == '}' && --depth == 0) return i;
+    }
+    return std::string::npos;
+}
+
+// Every occurrence of `call` lies inside [open, close].
+bool all_inside(const std::string& s, const std::string& call, std::size_t open, std::size_t close)
+{
+    std::size_t n = 0;
+    for (auto at = s.find(call); at != std::string::npos; at = s.find(call, at + 1), ++n)
+        if (at < open || at > close) return false;
+    return n > 0;
+}
+
 std::string slurp(const char* path)
 {
     std::ifstream f(path);
@@ -106,6 +126,11 @@ TEST(BtcNetworkPlan, MainBtcRunsOnThePlan)
               std::string::npos);
     const auto plan_at = s.find("const btc::NetworkPlan net_plan = btc::plan_network(");
     ASSERT_NE(plan_at, std::string::npos);
+    const auto overlay = s.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;");
+    ASSERT_NE(overlay, std::string::npos) << "the settings-file key coin_p2p.offline is applied";
+    EXPECT_LT(overlay, plan_at);
+    EXPECT_NE(s.find("mi->set_p2p_port(p2p_node->core::Server::listen_port_or_none().value_or(0));"), std::string::npos)
+        << "/node_info reports the bound sharechain port, 0 with none";
     EXPECT_NE(s.find("/*sharechain_port_set=*/sharechain_port != 0});", plan_at), std::string::npos);
     const auto discover_at = s.find("coin_p2p_discover = net_plan.coin_discover;", plan_at);
     ASSERT_NE(discover_at, std::string::npos);
@@ -118,6 +143,17 @@ TEST(BtcNetworkPlan, MainBtcRunsOnThePlan)
     const auto nmc_seeds = s.find("if (!regtest && net_plan.merged_discover) {");
     ASSERT_NE(nmc_seeds, std::string::npos);
     EXPECT_LT(nmc_seeds, s.find("nmc::coin::nmc_dns_seeds(testnet)", nmc_seeds));
+    const auto nmc_seeds_end = block_end(s, nmc_seeds);
+    for (const char* call : {"broadcaster->peer_manager().set_dns_seeds(",
+                             "broadcaster->peer_manager().set_fixed_seeds("})
+        EXPECT_TRUE(all_inside(s, call, nmc_seeds, nmc_seeds_end)) << call << " outside the guard";
+    EXPECT_EQ(s.find("broadcaster->peer_manager().set_http_peer_seeds("), std::string::npos);
+    // The coin peer manager's seeds sit inside the planned discovery arm.
+    const auto coin_arm = s.find("if (coin_p2p_discover) {", discover_at);
+    const auto coin_arm_end = block_end(s, coin_arm);
+    for (const char* call : {"coin_peer_mgr->set_dns_seeds(", "coin_peer_mgr->set_fixed_seeds(",
+                             "coin_peer_mgr->set_http_peer_seeds("})
+        EXPECT_TRUE(all_inside(s, call, coin_arm, coin_arm_end)) << call << " outside the discovery arm";
     // Sharechain: no default seed, no escalation, named only, one guarded bind.
     EXPECT_NE(s.find("(!net_plan.sharechain_seeds && sharechain_addnodes.empty())\n            ? btc::SharechainBootstrapMode::RegtestIsolated"),
               std::string::npos);

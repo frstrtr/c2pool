@@ -654,6 +654,7 @@ int main(int argc, char* argv[])
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file"))       rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.network_id")) network_id_hex = rc.get_string("sharechain.network_id").value_or(network_id_hex);
         if (rc.file_set("sharechain.prefix"))     prefix_hex     = rc.get_string("sharechain.prefix").value_or(prefix_hex);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
@@ -3099,7 +3100,8 @@ int main(int argc, char* argv[])
                 return out;
             });
         }
-        mi->set_p2p_port(effective_p2p_port);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(p2p_node->core::Server::listen_port_or_none().value_or(0));
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
         // endpoints (mirror main_ltc :6251). null absent --merged.
