@@ -160,11 +160,30 @@ protected:
             }
         } catch (...) { /* display-only; leave 0 on any transient */ }
 
-        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
-        m_snapshot = s;
+        {
+            std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+            m_snapshot = s;
+        }
+        // Still under the exclusive tracker lock, after the best-share
+        // decision: publish it for best_share_hash()'s busy fallback.
+        (void)best_share_hash_and_publish();
     }
+    /// Elect the best share; the caller holds m_tracker_mutex (either mode).
+    /// `verified` says whether it is a verified head.
+    uint256 best_share_hash_locked(bool& verified);
+    /// Elect and publish (m_published_best); the caller holds the lock.
+    uint256 best_share_hash_and_publish();
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
+    // The last VERIFIED best share best_share_hash() elected under the tracker
+    // lock (the compute thread at each best-share decision, or a reader under
+    // the shared lock); null when the last answer was not a verified head.
+    // Guarded by m_snapshot_mutex.
+    uint256 m_published_best;
+    // m_peers is the IO thread's and not under the tracker lock; this mirror
+    // lets best_share_hash() on the compute thread ask "any peers?" without
+    // touching the map. Stored after every m_peers insert/erase (node.cpp).
+    std::atomic<size_t> m_peer_count{0};
 
     // ── Lock-free peer-info snapshot (display-only) ──────────────────────
     // m_peers / m_outbound_addrs are IO-thread-owned with NO lock; the
@@ -493,6 +512,16 @@ public:
     /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
     /// use advertised_best_share() there.
     uint256 best_share_hash();
+    /// The same under the caller's own read guard (a failed guard gets the
+    /// published best share, never a tracker read).
+    uint256 best_share_hash(const TrackerReadGuard& held);
+    /// The last VERIFIED best share elected under the tracker lock (null when
+    /// none): what best_share_hash() returns while the lock is busy.
+    uint256 published_best_share() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        return m_published_best;
+    }
 
     /// Head advertised to peers (version handshake + re-advertisement ONLY).
     /// Returns our tallest RAW chain head so a connecting peer always learns we
