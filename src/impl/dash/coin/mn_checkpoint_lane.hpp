@@ -866,10 +866,14 @@ public:
         // ORDER MATTERS, and it is measured rather than assumed: whatever is
         // OUTSTANDING is always the more specific answer, so every outstanding
         // -work case is tested BEFORE the resume debt below.
-        if (m_snapshot_pending)
+        if (m_snapshot_pending) {
+            // The resume fold is the list AS OF the restored cursor.
+            if (m_resume_fold_pending)
+                return "resume-fold@h=" + std::to_string(m_restored_at);
             return std::string(m_ondemand_pending ? "ondemand-mnlist-reply@h="
                                                   : "fold-mnlist-reply@h=")
                    + std::to_string(m_snapshot_height);
+        }
         if (!m_position_verified)
             return "header-tip-to-reach-anchor@h="
                    + std::to_string(m_anchor_height);
@@ -957,6 +961,11 @@ public:
     ///     With the cursor ON the tip and a coin-P2P peer handshaked,
     ///     maybe_arm_resume_fold() asks for the list at the restored cursor;
     ///     otherwise, if the ordinary fold schedule lands one first, it counts.
+    ///     The resume fold counts only when it moved nothing: zero
+    ///     flipped_to_invalid, zero flipped_to_valid and zero sml_only. A
+    ///     resume fold that moved any of them is applied like any fold, and
+    ///     the HOLD stays until the next applied block
+    ///     (m_resume_fold_changed).
     ///
     /// Worst case - cursor at the tip and no ready peer, or the ready-peers
     /// seam unwired - this costs one block interval (~2.5 min) waiting for the
@@ -970,7 +979,7 @@ public:
     bool resume_verification_pending() const
     {
         if (!m_cursor_restored) return false;
-        return m_applied == 0 && m_folds == 0;
+        return m_applied == 0 && (m_folds == 0 || m_resume_fold_changed);
     }
 
     /// Load a parsed checkpoint. A !ok checkpoint arms the lane in the
@@ -2195,8 +2204,13 @@ public:
             std::optional<uint256> at;
             if (m_header_hash_at) at = m_header_hash_at(m_restored_at);
             if (tip == m_restored_at && at && *at == m_snapshot_hash) return;
-            abandon_resume_fold("the header tip moved (h=" + std::to_string(tip)
-                                + ")");
+            abandon_resume_fold(
+                !at ? "restored header not held (h="
+                          + std::to_string(m_restored_at) + ")"
+                : tip != m_restored_at
+                    ? "the header tip moved (h=" + std::to_string(tip) + ")"
+                    : "the header chain holds a different block at h="
+                          + std::to_string(m_restored_at) + " (chain switch)");
         }
         // A PAUSED replay is a stopped replay. If the reply never comes (peer
         // dropped it, swapped, or does not serve that height) the bridge would
@@ -3807,6 +3821,26 @@ public:
         m_off_window.fold_complete(m_now());
         if (m_state != State::Bridging) return true;
 
+        // THE RESUME FOLD is the HOLD's evidence only when it moved nothing
+        // in the restored set: flipped_to_invalid == 0, flipped_to_valid == 0
+        // and sml_only == 0. A list that moved any of them is applied as
+        // above, and the HOLD stays until the next applied block.
+        if (resume) {
+            const auto& s = m_last_fold_sync;
+            m_resume_fold_changed = s.flipped_to_invalid != 0
+                                    || s.flipped_to_valid != 0
+                                    || s.sml_only != 0;
+            LOG_INFO << "[MN-CKPT] resume fold at h=" << h
+                     << ": flipped_to_invalid=" << s.flipped_to_invalid
+                     << " flipped_to_valid=" << s.flipped_to_valid
+                     << " sml_only=" << s.sml_only
+                     << (m_resume_fold_changed
+                             ? " — the list moved the restored set: applied,"
+                               " resume HOLD kept until the next block"
+                             : " — the list matches the restored set: resume"
+                               " HOLD released");
+        }
+
         // PR-0 instrumentation (record-only): the arm resumes the embedded
         // template here — the window closes. emit_off_window_seg() prints the
         // arrival/fold split ONLY when the default-OFF flag is armed, so an
@@ -3915,8 +3949,10 @@ private:
     // ordinary per-height fold: begin_fold() (one outstanding request, the
     // cursor is exactly at the height the list describes), then
     // on_historical_snapshot(), which DIP-4-authenticates the reply against
-    // that block's committed cbTx root and applies it with apply_fold(). The
-    // fold counts in m_folds, so publish() releases the HOLD on the reply.
+    // that block's committed cbTx root and applies it with apply_fold(). A
+    // reply that moved nothing (zero flipped_to_invalid, flipped_to_valid and
+    // sml_only) releases the HOLD; a reply that moved any of them is applied
+    // and the HOLD stays until the next applied block.
     //
     // Asked only when ALL of these hold:
     //   * the ready-peers seam is wired and reports at least one handshaked
@@ -4121,6 +4157,7 @@ private:
         }
 
         const auto vr = m_machine.sync_validity_from_sml(sml, height);
+        m_last_fold_sync = vr;   // read by the resume-fold evidence rule
         const size_t after = m_machine.eligible_size();
         if (!m_sml_folded) m_first_fold_height = height;
         m_sml_folded       = true;
@@ -4497,7 +4534,8 @@ public:
                 LOG_INFO << "[MN-CKPT] resume HOLD at h=" << m_restored_at
                          << ": the restored masternode set has not been"
                             " falsified by anything this process fetched yet"
-                            " (applied=0 folds=0). Waiting for the next block,"
+                            " (applied=" << m_applied << " folds=" << m_folds
+                         << "). Waiting for the next block,"
                             " or for the resume fold at the restored cursor"
                             " (asked when the cursor is the header tip and a"
                             " coin-P2P peer is handshaked)."
@@ -4894,6 +4932,8 @@ public:
         // cleared above).
         m_resume_fold_pending  = false;
         m_resume_fold_asked    = false;
+        m_resume_fold_changed  = false;
+        m_last_fold_sync       = {};
         m_restore_defers       = 0;
         m_r7_defers            = 0;
         m_r7_stalled           = 0;
@@ -5193,6 +5233,9 @@ public:
     ReadyPeersFn m_ready_peers;
     bool     m_resume_fold_pending{false};  // the outstanding fold is the resume fold
     bool     m_resume_fold_asked{false};    // asked once for this restore
+    bool     m_resume_fold_changed{false};  // the resume fold moved the set
+    /// The last applied fold's sync_validity_from_sml() counts.
+    MnStateMachine::SyncFromSmlResult m_last_fold_sync{};
 
     // ── RE-ARM bookkeeping. Survives reset_for_arm() by design: if a re-arm
     // cleared its own counters the cap could never fire and the "recovery"

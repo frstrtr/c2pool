@@ -7672,6 +7672,7 @@ TEST(DashMnResumeFold, TipMoveDropsTheOutstandingFoldAndTheBlockEndsTheHold)
     ASSERT_TRUE(lane.resume_fold_pending());
     EXPECT_TRUE(f.r.h.requested.empty());
     EXPECT_FALSE(f.r.h.published);
+    EXPECT_EQ(lane.waiting_for(), "resume-fold@h=1519545");
 
     // A drive with the tip unchanged keeps waiting and asks for nothing more.
     lane.pump();
@@ -7823,4 +7824,140 @@ TEST(DashMnResumeFold, CursorBelowTheTipAsksForNoResumeFold)
     EXPECT_EQ(h.lane.replay_applied(), 1u);
     ASSERT_EQ(f.asked.size(), 1u);
     EXPECT_EQ(f.asked[0], synth_block_hash(1519546));
+}
+
+// ── K7. The header chain holds a different block at the restored height
+// while the resume fold is outstanding, with the tip height unchanged: the
+// fold is dropped, its late reply is claimed and dropped (never folded), and
+// the HOLD stays.
+// Red on the mutant "the *at == m_snapshot_hash test in pump() removed": the
+// fold stays outstanding and the late reply for the replaced block is folded
+// and publishes the set.
+TEST(DashMnResumeFold, HeaderChangeAtTheRestoredHeightDropsTheFoldAndKeepsTheHold)
+{
+    TempCursorStore cs("rf-hdr");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.peers  = 1;
+    f.answer = false;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    ASSERT_EQ(f.asked[0], synth_block_hash(1519545));
+    ASSERT_TRUE(lane.resume_fold_pending());
+
+    // The peer's reply for the asked block, dated h=1519545, built while our
+    // header chain still holds that block there.
+    f.reply_for(synth_block_hash(1519545));
+
+    // Same tip height, a different block at it.
+    f.r.h.headers[1519545] = uint256S(
+        "00000000000000000000000000000000000000000000000000000000feedface");
+    lane.pump();
+
+    EXPECT_FALSE(lane.resume_fold_pending()) << lane.status();
+    EXPECT_FALSE(lane.snapshot_pending());
+    EXPECT_EQ(f.asked.size(), 1u) << "the resume fold is asked once per restore";
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published);
+    EXPECT_EQ(lane.abandoned_folds(), 0u) << "the resume fold is not a fold point";
+
+    // The reply for the replaced block arrives late: claimed, not folded.
+    EXPECT_TRUE(f.deliver(synth_block_hash(1519545)))
+        << "a late reply to the dropped resume fold must stay claimed";
+    EXPECT_EQ(lane.folds_applied(), 0u);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published);
+    EXPECT_EQ(lane.state(), MnCheckpointLane::State::Bridging) << lane.status();
+}
+
+// ── K8. A block body is outstanding when the header tip stands on the
+// restored cursor (the tip went to h=1519546, its body was asked for, then
+// the tip returned to h=1519545): no resume fold is asked, because the
+// outstanding body is the next evidence and one request is outstanding at a
+// time.
+// Red on the mutant "the m_requested_through >= m_next test in
+// maybe_arm_resume_fold() removed": pump() asks for the list at h=1519545.
+TEST(DashMnResumeFold, OutstandingBodyAtTheRestoredTipAsksForNoResumeFold)
+{
+    TempCursorStore cs("rf-body-out");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    auto& h = f.r.h;
+    f.r.run();   // no handshaked peer yet: nothing asked
+    ASSERT_TRUE(h.lane.cursor_restored()) << h.lane.restore_verdict();
+    ASSERT_TRUE(f.asked.empty());
+
+    h.auto_deliver = false;   // the peer hears the getdata, the body is late
+    h.tip = 1519546;
+    h.lane.pump();
+    ASSERT_EQ(h.requested.size(), 1u) << h.lane.status();
+    ASSERT_EQ(h.requested[0], 1519546u);
+
+    h.tip   = 1519545;
+    f.peers = 1;
+    h.lane.pump();
+    h.lane.service_tick();
+    EXPECT_TRUE(f.asked.empty())
+        << "a resume fold was asked while a block body is outstanding";
+    EXPECT_FALSE(h.lane.snapshot_pending());
+    EXPECT_FALSE(h.published);
+    EXPECT_TRUE(h.lane.resume_verification_pending());
+    EXPECT_EQ(h.lane.waiting_for(), "block-bodies@h=1519546..1519546");
+}
+
+// ── K9. A resume fold whose authenticated list moves one validity bit (Q6
+// attested banned, held valid by the restored set) is applied, and it is not
+// the HOLD's evidence: nothing is published, the fold is not asked again, and
+// the next block body ends the HOLD with Q6 published banned.
+// Red on the mutant "resume_verification_pending() without the
+// m_resume_fold_changed term": the set publishes at h=1519545 on the fold.
+TEST(DashMnResumeFold, ResumeFoldThatMovesAValidityBitKeepsTheHoldUntilTheNextBlock)
+{
+    TempCursorStore cs("rf-moved");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    const uint256 q6 = uint256S(kQ6);
+    bool flipped = false;
+    for (auto& [hash, valid] : f.attest) {
+        if (hash != q6) continue;
+        ASSERT_TRUE(valid) << "Q6 must be valid in the restored set";
+        valid   = false;
+        flipped = true;
+    }
+    ASSERT_TRUE(flipped) << "Q6 is not in the restored set";
+    f.peers = 1;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(f.asked[0], synth_block_hash(1519545));
+    EXPECT_EQ(lane.state(), MnCheckpointLane::State::Bridging) << lane.status();
+    EXPECT_EQ(lane.folds_applied(), 1u) << "the list is applied as any fold is";
+    EXPECT_FALSE(lane.resume_fold_pending());
+    EXPECT_EQ(lane.replay_applied(), 0u);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published) << lane.status();
+    EXPECT_EQ(lane.waiting_for(), "resume-falsification@h=1519545");
+
+    lane.service_tick();
+    lane.pump();
+    EXPECT_EQ(f.asked.size(), 1u) << "the resume fold is asked once per restore";
+    EXPECT_FALSE(f.r.h.published);
+
+    // The next block body ends the HOLD.
+    f.r.h.tip = 1519546;
+    lane.pump();
+    EXPECT_EQ(lane.replay_applied(), 1u) << lane.status();
+    EXPECT_FALSE(lane.resume_verification_pending());
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519546u);
+    const auto got = as_map(f.r.h.published_set);
+    ASSERT_TRUE(got.count(q6));
+    EXPECT_FALSE(got.at(q6).isValid) << "the applied fold's ban must stand";
 }
