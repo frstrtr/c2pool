@@ -11,8 +11,9 @@ hold.
 
 Every rule below is cited from **litecoind v0.21.5.8**,
 github.com/litecoin-project/litecoin commit
-`ec1b6489a900d09cf5991e220dce089c77a232a2` (tag object `ee2aea3f`). Paths are
-relative to its `src/`; `libmw/` is `src/libmw/`.
+`ec1b6489a900d09cf5991e220dce089c77a232a2` (tag object `ee2aea3f` peels to
+this commit, and its `src/secp256k1-zkp` is tree `55a3b6c4`, the vendored
+tree). Paths are relative to its `src/`; `libmw/` is `src/libmw/`.
 
 v0.21.5.x adds consensus rules that v0.21.4 (beae01d62, the release the
 canary referee runs today) does not enforce. A native node must follow the
@@ -31,6 +32,11 @@ newer set, or it can build blocks that current nodes reject:
 The hybrid's own wire walker (`src/impl/ltc/coin/mweb_tx_wire.hpp`) cites
 v0.21.4 libmw models; the serialization did not change between the two
 releases.
+
+**Prerequisite for every verdict comparison** (offline vectors, regtest runs,
+the advisory canary of P3a, the exit window of section 7): the canary referee
+and the LAN litecoind run v0.21.5.8. Moving them is a node change outside this
+work; no comparison against a 0.21.4 verdict counts.
 
 ## 2. What c2pool has today
 
@@ -200,6 +206,11 @@ Bootstrap options, all checked against the PoW-committed MWEB header
 - **B3 pinned snapshot** shipped like the DASH anchors, checked the same way.
   Fallback if B2 peers are scarce.
 
+Before P3 starts, two measurements decide the bootstrap: the state size and
+the bootstrap time on the LAN node, and the number of mainnet
+`NODE_MWEB_LIGHT_CLIENT` peers (B2). P1 and P2 need no chain state and do not
+wait for them.
+
 ## 5. Phases
 
 Sizes are estimates of new c2pool lines (code + tests), excluding vendored
@@ -208,14 +219,16 @@ upstream bytes.
 | phase | content | size | exit |
 |---|---|---|---|
 | **P0 vendoring** (this PR) | secp256k1-zkp from litecoind v0.21.5.8, unmodified (146 files, 31,705 lines), MANIFEST + verify, static lib not linked by any binary, KAT on mainnet bulletproofs | ~570 + this note and MANIFEST | KAT green; MANIFEST verify green |
-| **P1 crypto layer** | prefix the library's exported `secp256k1_*` names (wrapper TU + rename header, `nm` guard that every global symbol carries the prefix) so it can share a binary with the system libsecp256k1; C++ wrappers matching `libmw/src/crypto/` (Pedersen sums, blind sums, Schnorr batch, bulletproof batch, public-key sums) | ~900 + ~500 tests | every signature, proof and both sums of the mainnet fixture blocks verify; one mutant per check red |
-| **P2 parse + context-free validation** | owning models for Kernel/Input/Output/TxBody/Transaction/Header/Block (ids, hashes, sorts), section 3.2, 3.3, 3.4 except UTXO lookups, block items 1-8 and 10 of 3.1 | ~1,600 + ~1,200 tests | litecoind's verdict == ours on every fixture and every regtest vector (section 6); mempool still refuses MWEB txs (counters unchanged) |
-| **P3 MWEB chain state** | section 4: UTXO index, leafset, PMMR peaks, undo; bootstrap B2 (B3 fallback); 3.1 items 9, 11-13 per connected block; reorg | ~2,200 + ~1,300 tests | roots equal the header on every block of a 10,000-block mainnet replay window and across a regtest reorg; mempool admits MWEB txs (3.4 complete) |
-| **P4 assembly** | section 3.5 in `template_builder.hpp`: MWEB weight budget, input budget, HogEx inputs/outputs, fees and sigops split, aggregate + BuildNextBlock, N4 frozen-job path, compact-block/relay of MWEB txs | ~1,300 + ~900 tests | template MWEB extension byte-equal to litecoind's for the same tx set; regtest blocks with MWEB txs accepted by litecoind v0.21.5.8 |
+| **P1 crypto layer** | prefix the library's exported `secp256k1_*` names (wrapper TU + rename header, `nm` guard that every global symbol carries the prefix) so it can share a binary with the system libsecp256k1; a ctest that links the prefixed library and the system libsecp256k1 (`libsecp256k1.so.1` on Linux) into one binary and shows both resolve: a fixed ECDSA vector verifies through the system library and the mainnet bulletproofs verify through the vendored one; C++ wrappers matching `libmw/src/crypto/` (Pedersen sums, blind sums, Schnorr batch, bulletproof batch, public-key sums) | ~900 + ~500 tests | every signature, proof and both sums of the mainnet fixture blocks verify; one mutant per check red; the two-library ctest green |
+| **P2 parse + context-free validation** | owning models for Kernel/Input/Output/TxBody/Transaction/Header/Block (ids, hashes, sorts), section 3.2, 3.3, 3.4 except UTXO lookups, block items 1-8 and 10 of 3.1; verdicts are advisory (logged and counted, nothing rejected) until P3a ends | ~1,600 + ~1,200 tests | litecoind's verdict == ours on every fixture and every regtest vector (section 6); mempool still refuses MWEB txs (counters unchanged) |
+| **P3 MWEB chain state** | section 4: UTXO index, leafset, PMMR peaks, undo; bootstrap B2 (B3 fallback); 3.1 items 9, 11-13 per connected block; reorg; still advisory | ~2,200 + ~1,300 tests | roots equal the header on every block of a 10,000-block mainnet replay window and across a regtest reorg; the full 3.4 admission verdict computed and counted, MWEB txs still refused |
+| **P3a advisory canary** | native validation runs live on every block and every relayed MWEB tx, logs each verdict and counts it against the v0.21.5.8 referee's verdict for the same object; it never rejects, admits or changes a template | ~300 + ~200 tests | 7 consecutive days at 0 mismatches, then validation enforces: MWEB txs are admitted by the native verdict and the node does not build on a block it rejects. Any mismatch restarts the 7 days |
+| **P4 assembly** | section 3.5 in `template_builder.hpp`: MWEB weight budget, input budget, HogEx inputs/outputs, fees and sigops split, aggregate + BuildNextBlock, the frozen-job path, compact-block/relay of MWEB txs; runtime self-check: before a template is served, the native validator (3.1, 3.2) runs over its MWEB extension and HogEx, and on failure the template is rebuilt without MWEB txs (empty body, as today) and the failure is counted | ~1,400 + ~1,000 tests | template MWEB extension byte-equal to litecoind's for the same tx set; regtest blocks with MWEB txs accepted by litecoind v0.21.5.8; a mutant extension trips the self-check and yields the no-MWEB template |
 | **P5 retire the hybrid** | canary window (section 7), then `ltc_mweb_ext: litecoind` deprecated, then removed with `mweb_ext_import.hpp`, `mweb_ext_poller.hpp` and their tests | -2,700 +200 | section 7 |
 
 Phase gates follow the issue: design review, implementation, independent
-review, canary.
+review, canary. P4 starts only after P3a has switched validation to
+enforcing.
 
 ## 6. Test vectors
 
@@ -258,8 +271,8 @@ Every KAT ships with at least one mutant that turns it red.
 ## 7. Exit criteria for the hybrid
 
 The hybrid stays until all of these hold over a fresh canary window of at
-least 7 days, measured by the referee against litecoind **v0.21.5.8** (the
-referee moves off 0.21.4 first):
+least 7 days after P4, measured by the referee against litecoind **v0.21.5.8**
+(the prerequisite in section 1):
 
 - fee capture median >= 99 % of litecoind's (issue #2137), p10 reported;
 - 100 % proposal validity in litecoind's `getblocktemplate` proposal mode,
@@ -271,15 +284,17 @@ referee moves off 0.21.4 first):
 - `ltc_mempool.rejected` `mweb_pegin`, `mweb_pegout`, `mweb_only` at 0 for
   valid txs;
 - with the hybrid configured, `ltc_mweb_ext.fallback` never fires because
-  the native result was wrong.
+  the native result was wrong;
+- the P4 self-check never falls back to the no-MWEB template.
 
 Then: one release with `ltc_mweb_ext: litecoind` accepted and logged as
 deprecated (native result used), one release with it removed.
 
 ## 8. Open questions
 
-- Referee and LAN litecoind move to v0.21.5.8 before P2 vectors are taken.
-- B2 needs `NODE_MWEB_LIGHT_CLIENT` peers on mainnet: count them before P3.
-- Unspent MWEB output count on mainnet (sizes the UTXO index).
+- When the referee and the LAN litecoind move to v0.21.5.8 (section 1; a node
+  change).
+- Unspent MWEB output count on mainnet (sizes the UTXO index; part of the
+  pre-P3 measurement in section 4).
 - P1 prefixing approach (rename header vs `objcopy --redefine-syms`) is
   decided in its review.
