@@ -8933,12 +8933,13 @@
             }
             
             d3.json(endpoints[currentGraphPeriod], function(data) {
-                hashrateData = data;
-                if (!data || data.length === 0) {
+                hashrateData = data || [];
+                if (hashrateData.length === 0) {
+                    // Shown until the render draws the other series; it stays
+                    // only when none of them has a point either.
                     setGraphHistoryNote('hashrate-graph-note', [], 0);
                     document.getElementById('hashrate-graph').innerHTML = 
                         '<div style="text-align:center; color: var(--text-muted); padding: 100px 0;">No data available for this period</div>';
-                    return;
                 }
                 tryRender();
             });
@@ -10403,6 +10404,28 @@
             el.style.display = '';
         }
 
+        // The hashrate graphs' time window, in ms: the pool series' first and
+        // last point. A node with no pool rate history yet takes it from the
+        // other series it plots (its own hashrate, miner counts), so those and
+        // the block markers inside it still draw. null when no series has a
+        // point.
+        function c2pGraphTimeRange(poolData, otherSeries) {
+            var times = [];
+            if (poolData.length > 0) {
+                times.push(poolData[0][0] * 1000, poolData[poolData.length - 1][0] * 1000);
+            } else {
+                otherSeries.forEach(function(series) {
+                    series.forEach(function(d) { if (d) times.push(d[0] * 1000); });
+                });
+            }
+            times = times.filter(function(t) { return isFinite(t); });
+            if (times.length === 0) return null;
+            return {
+                min: times.reduce(function(a, t) { return Math.min(a, t); }, Infinity),
+                max: times.reduce(function(a, t) { return Math.max(a, t); }, -Infinity)
+            };
+        }
+
         function renderHashrateGraph(data, minerData, uniqueMinersData, connectedData, blocks, networkDiffSamples, localSamples, localDeadSamples) {
             var container = document.getElementById('hashrate-graph');
             blocks = blocks || [];
@@ -10423,7 +10446,7 @@
                 hashrateChart = null;
             }
             
-            if (!data || data.length === 0) return;
+            data = data || [];
             
             // Parse data - d[1] is an object {good: x, orphan: y, null: z} or null
             var hashrate = [];
@@ -10433,11 +10456,12 @@
             var values = [];
             var doaValues = [];
             
-            // Get time range for filtering blocks
-            var firstTime = data[0][0] * 1000;
-            var lastTime = data[data.length - 1][0] * 1000;
-            var minTime = Math.min(firstTime, lastTime);
-            var maxTime = Math.max(firstTime, lastTime);
+            // Get time range for filtering blocks (c2pGraphTimeRange)
+            var timeRange = c2pGraphTimeRange(data, [minerData, uniqueMinersData, connectedData,
+                                                     localSamples || [], localDeadSamples || []]);
+            if (!timeRange) return;
+            var minTime = timeRange.min;
+            var maxTime = timeRange.max;
             
             data.forEach(function(d) {
                 var timestamp = d[0] * 1000;
@@ -10533,16 +10557,17 @@
                 // Check if block is within selected time window (exact range for alignment)
                 if (blockTime >= minTime && blockTime <= maxTime) {
                     // Find closest hashrate value for y position
-                    var closestIdx = 0;
-                    var closestDiff = Math.abs(data[0][0] * 1000 - blockTime);
-                    for (var i = 1; i < data.length; i++) {
-                        var diff = Math.abs(data[i][0] * 1000 - blockTime);
+                    // (the node's own line when the pool series is empty)
+                    var yLine = hashrate.length > 0 ? hashrate : localRate;
+                    var yVal = 0;
+                    var closestDiff = Infinity;
+                    for (var i = 0; i < yLine.length; i++) {
+                        var diff = Math.abs(yLine[i][0] - blockTime);
                         if (diff < closestDiff) {
                             closestDiff = diff;
-                            closestIdx = i;
+                            yVal = yLine[i][1] || 0;
                         }
                     }
-                    var yVal = (data[closestIdx][1] && data[closestIdx][1].good) ? data[closestIdx][1].good : 0;
                     // Use a minimum y value so block is visible even if hashrate is 0
                     if (yVal === 0 && values.length > 0) {
                         yVal = Math.max.apply(null, values) * 0.1 || 1000000000;
@@ -10586,7 +10611,7 @@
             var current = values[values.length - 1] || 0;
             var sum = values.reduce(function(a, b) { return a + b; }, 0);
             var avg = values.length > 0 ? sum / values.length : 0;
-            var peak = Math.max.apply(null, values) || 0;
+            var peak = values.length > 0 ? (Math.max.apply(null, values) || 0) : 0;
             
             document.getElementById('graph-current').textContent = format_hashrate(current);
             document.getElementById('graph-average').textContent = format_hashrate(avg);
@@ -10989,10 +11014,7 @@
                 fullscreenChart = null;
             }
             
-            if (!data || data.length === 0) {
-                container.innerHTML = '<div style="text-align:center; color: var(--text-muted); padding: 100px 0;">No data available</div>';
-                return;
-            }
+            data = data || [];
             
             // Parse data
             var hashrate = [];
@@ -11002,11 +11024,15 @@
             var values = [];
             var doaValues = [];
             
-            // Get time range for filtering blocks
-            var firstTime = data[0][0] * 1000;
-            var lastTime = data[data.length - 1][0] * 1000;
-            var minTime = Math.min(firstTime, lastTime);
-            var maxTime = Math.max(firstTime, lastTime);
+            // Get time range for filtering blocks (c2pGraphTimeRange)
+            var timeRange = c2pGraphTimeRange(data, [minerData, uniqueMinersData, connectedData,
+                                                     localSamples || [], localDeadSamples || []]);
+            if (!timeRange) {
+                container.innerHTML = '<div style="text-align:center; color: var(--text-muted); padding: 100px 0;">No data available</div>';
+                return;
+            }
+            var minTime = timeRange.min;
+            var maxTime = timeRange.max;
             
             data.forEach(function(d) {
                 var timestamp = d[0] * 1000;
@@ -11089,16 +11115,17 @@
                 // Check if block is within selected time window (exact range for alignment)
                 if (blockTime >= minTime && blockTime <= maxTime) {
                     // Find closest hashrate value for y position
-                    var closestIdx = 0;
-                    var closestDiff = Math.abs(data[0][0] * 1000 - blockTime);
-                    for (var i = 1; i < data.length; i++) {
-                        var diff = Math.abs(data[i][0] * 1000 - blockTime);
+                    // (the node's own line when the pool series is empty)
+                    var yLine = hashrate.length > 0 ? hashrate : localRate;
+                    var yVal = 0;
+                    var closestDiff = Infinity;
+                    for (var i = 0; i < yLine.length; i++) {
+                        var diff = Math.abs(yLine[i][0] - blockTime);
                         if (diff < closestDiff) {
                             closestDiff = diff;
-                            closestIdx = i;
+                            yVal = yLine[i][1] || 0;
                         }
                     }
-                    var yVal = (data[closestIdx][1] && data[closestIdx][1].good) ? data[closestIdx][1].good : 0;
                     // Use a minimum y value so block is visible even if hashrate is 0
                     if (yVal === 0 && values.length > 0) {
                         yVal = Math.max.apply(null, values) * 0.1 || 1000000000;
@@ -11134,7 +11161,7 @@
             var current = values[values.length - 1] || 0;
             var sum = values.reduce(function(a, b) { return a + b; }, 0);
             var avg = values.length > 0 ? sum / values.length : 0;
-            var peak = Math.max.apply(null, values) || 0;
+            var peak = values.length > 0 ? (Math.max.apply(null, values) || 0) : 0;
             var doaSum = doaValues.reduce(function(a, b) { return a + b; }, 0);
             var doaAvg = doaValues.length > 0 ? doaSum / doaValues.length : 0;
             var doaPercent = avg > 0 ? ((doaAvg / (avg + doaAvg)) * 100).toFixed(2) : '0.00';
