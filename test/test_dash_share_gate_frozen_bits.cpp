@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -64,6 +65,7 @@ struct Rig {
     dash::coin::NodeCoinState cs;
     std::unique_ptr<dash::stratum::DASHWorkSource> ws;
     bool producer_declines = false;   // the producer gives no job (tracker busy)
+    std::vector<std::optional<double>> share_diffs;   // the "/N" each producer job was asked with
     Rig()
     {
         auto fallback = []() -> dash::coin::DashWorkData { return gate_work(); };
@@ -73,8 +75,9 @@ struct Rig {
         // A producer job per payout, sized by that payout's miner (Cap 1).
         ws->set_producer_job_fn(
             [this](const uint256&, const std::vector<unsigned char>& payout,
-                   const dash::coin::DashWorkData&)
+                   const dash::coin::DashWorkData&, const std::optional<double>& share_diff)
                 -> std::optional<dash::stratum::DASHWorkSource::ProducerJob> {
+                share_diffs.push_back(share_diff);
                 if (producer_declines)
                     return std::nullopt;
                 dash::stratum::DASHWorkSource::ProducerJob pj;
@@ -134,4 +137,25 @@ TEST(DashShareGateFrozenBits, NonProducerJobFreezesNothing)
     EXPECT_EQ(plain.snapshot.frozen_ref.max_bits, 0u);
     EXPECT_EQ(core::stratum::pool_share_bits(plain.snapshot.frozen_ref.bits, r.ws->get_share_bits()),
               BIG_BITS) << "a job without frozen bits is gated by the live bits";
+}
+
+// #865: a stratum connection's job comes through build_connection_coinbase_for
+// with its login's "/N" (StratumSession::send_notify_work); the producer job
+// is asked with that "/N", so its share target is difficulty_to_target(N) in
+// place of Cap 1 (p2pool-dash work.py:312). No "/N", or the plain
+// build_connection_coinbase: none.
+TEST(DashShareGateFrozenBits, LoginShareDifficultyReachesTheProducerJob)
+{
+    Rig r;
+    const core::stratum::IWorkSource& source = *r.ws;   // as the stratum session calls it
+    const core::stratum::PayoutKey login{};
+    (void)source.build_connection_coinbase_for(login, uint256::ZERO, "00000000", p2pkh(0x5a), {},
+                                               std::nullopt, 512.0);
+    (void)source.build_connection_coinbase_for(login, uint256::ZERO, "00000001", p2pkh(0x5a), {});
+    (void)source.build_connection_coinbase(uint256::ZERO, "00000002", p2pkh(0x5a), {});
+    ASSERT_EQ(r.share_diffs.size(), 3u);
+    ASSERT_TRUE(r.share_diffs[0].has_value()) << "the login's \"/512\" did not reach the producer job";
+    EXPECT_EQ(*r.share_diffs[0], 512.0);
+    EXPECT_FALSE(r.share_diffs[1].has_value());
+    EXPECT_FALSE(r.share_diffs[2].has_value());
 }

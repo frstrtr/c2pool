@@ -567,6 +567,37 @@ TEST(DashProducerJobCache, SweepsByAgeAtAnySize)
     EXPECT_EQ(cache.size(), 0u);
 }
 
+// #865: the login's "/N" sets a job's share target, so it is part of the cache
+// key: one payout on one tip with "/512", with "/1024" and without "/N" are
+// three jobs, and none is served for another.
+TEST(DashProducerJobCache, LoginShareDifficultyIsPartOfTheKey)
+{
+    using dash::mint::ProducerJobCache;
+    ProducerJobCache cache;
+    const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    dash::coin::DashWorkData wd;
+    wd.m_previous_block = tip(1);
+    wd.m_height         = 50;
+    wd.m_payment_amount = 7;
+    wd.m_tx_hashes      = {key(77)};
+    auto build = std::make_shared<dash::mint::ProducerJobBuild>();
+    build->frozen.payment_amount    = 7;
+    build->frozen.desired_tx_hashes = {key(77)};
+    const ProducerJobCache::Key with512{share(1), {0x01}, 512.0};
+    const ProducerJobCache::Key with1024{share(1), {0x01}, 1024.0};
+    const ProducerJobCache::Key none{share(1), {0x01}};
+
+    cache.store(with512, build, tip(1), 50, t0);
+    EXPECT_EQ(cache.find(none, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::miss)
+        << "a job asked with \"/512\" is not served to a login without \"/N\"";
+    EXPECT_EQ(cache.find(with1024, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::miss);
+    EXPECT_EQ(cache.find(with512, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::hit);
+
+    cache.store(none, build, tip(1), 50, t0);
+    cache.store(with1024, build, tip(1), 50, t0);
+    EXPECT_EQ(cache.size(), 3u);
+}
+
 // ── Second pass: brake release, interleaving, reorg back, late session,
 //    bounded eviction pass, soft backstop ───────────────────────────────────
 

@@ -1049,6 +1049,136 @@ TEST(DashMintRunloopPoolShareCap, FrozenDesiredTargetIsTheModulatedOne)
         "000000000000016635c48b2e932ea609a3b4aa32cefaa1ba023ea945da766f85");
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// (8b) A login "/N" replaces the 1.67% cap (#865).
+//
+// Oracle frstrtr/p2pool-dash @7a872265 work.py:312-317: Cap 1 runs only
+// `if desired_share_target is None`; get_user_details (work.py:205-207) sets it
+// from a "/N" login parameter, desired_share_target = difficulty_to_target(N)
+// (dash/data.py:240-243). Then generate_transaction clips it into
+// [pre_target3//30, pre_target3] and from_target_upper_bound encodes the bits.
+// Expected values from that oracle code, run under python3 -I on the same
+// inputs (same fixture as (8): empty chain, pre_target3 = MAX_TARGET, band
+// bdiff [1, 30], SHARE_PERIOD 20):
+//   d2t = lambda d: min(int((0xffff0000 * 2**(256-64) + 1)/d - 1 + 0.5), 2**256-1)
+//   rate 1e8, no "/N"   -> Cap 1 (bdiff 27.88)          bits 0x1c092e50
+//   rate 1e8, "/4"      -> d2t(4)   (easier than Cap 1) bits 0x1c3fffc0
+//   rate 1e8, "/29"     -> d2t(29)  (harder than Cap 1) bits 0x1c08d3d3
+//   rate 0,   "/4"      -> d2t(4)                       bits 0x1c3fffc0
+//   rate 1e8, "/1000"   -> d2t(1000), past the band     bits 0x1c088880
+//   rate 43e12, "/0.5"  -> d2t(0.5), easier than pool   bits 0x1d00ffff
+// With the cap applied whatever "/N" says, the last five would be 0x1c092e50,
+// 0x1c092e50, 0x1d00ffff, 0x1c092e50 and 0x1c088880.
+// ═════════════════════════════════════════════════════════════════════════════
+
+namespace {
+std::optional<dash::mint::ProducerJobBuild> job_with_login_diff(
+    double local_hash_rate, const std::optional<double>& share_difficulty)
+{
+    const core::CoinParams params = dash::make_coin_params(false);
+    dash::ShareTracker tracker;
+    tracker.m_coin_params = params;
+    auto wd = make_workdata();
+    const auto payout_script = dash::pubkey_hash_to_script2(h160_uniform(0x63));
+    return build_producer_job(tracker.chain, params, uint256(), payout_script, wd,
+                              wd.m_curtime, /*share_nonce=*/7, /*donation=*/0, "c2pool",
+                              local_hash_rate, /*message_data=*/{}, share_difficulty);
+}
+
+uint32_t login_job_bits(double local_hash_rate, const std::optional<double>& share_difficulty)
+{
+    const auto built = job_with_login_diff(local_hash_rate, share_difficulty);
+    return built ? built->job.share_bits : 0;
+}
+}  // namespace
+
+TEST(DashMintLoginShareDiff, AbsentKeepsTheCap)
+{
+    EXPECT_EQ(login_job_bits(1e8, std::nullopt), 0x1c092e50u);
+    EXPECT_EQ(login_job_bits(1e8, std::nullopt), job_share_bits(1e8));
+    EXPECT_EQ(login_job_bits(43e12, std::nullopt), 0x1c088880u);
+}
+
+TEST(DashMintLoginShareDiff, BelowTheCapIsTaken)
+{
+    EXPECT_EQ(login_job_bits(1e8, 4.0), 0x1c3fffc0u);
+}
+
+TEST(DashMintLoginShareDiff, AboveTheCapIsTaken)
+{
+    EXPECT_EQ(login_job_bits(1e8, 29.0), 0x1c08d3d3u);
+}
+
+TEST(DashMintLoginShareDiff, TakenWithoutARate)
+{
+    EXPECT_EQ(login_job_bits(0.0, 4.0), 0x1c3fffc0u);
+}
+
+// "/N" is a desired target like any other: the band clips it.
+TEST(DashMintLoginShareDiff, BandClipsIt)
+{
+    uint32_t max_bits = 0;
+    (void)job_share_bits(1e8, &max_bits);
+    EXPECT_EQ(login_job_bits(1e8, 1000.0), 0x1c088880u) << "harder than pre_target3//30";
+    EXPECT_EQ(login_job_bits(43e12, 0.5), 0x1d00ffffu) << "easier than pre_target3";
+    const auto built = job_with_login_diff(43e12, 0.5);
+    ASSERT_TRUE(built.has_value());
+    EXPECT_EQ(built->job.share_max_bits, max_bits) << "the band itself is unchanged";
+}
+
+// The desired target a "/N" job commits to (and the mint-time rebuild reads
+// from the frozen job) is difficulty_to_target(N), bit for bit with python's;
+// a value python's difficulty_to_target raises on sets no target: the cap.
+TEST(DashMintLoginShareDiff, DesiredTargetIsDifficultyToTarget)
+{
+    const core::CoinParams params = dash::make_coin_params(false);
+    EXPECT_EQ(dash::mint::desired_share_target(params, 1e8, 4.0).GetHex(),
+              "000000003fffc000000000000000000000000000000000000000000000000000");
+    EXPECT_EQ(dash::mint::desired_share_target(params, 1e8, 29.0).GetHex(),
+              "0000000008d3d3dcb08d3e000000000000000000000000000000000000000000");
+    EXPECT_EQ(dash::mint::desired_share_target(params, 0.0, 1000.0).GetHex(),
+              "00000000004188f5c28f5c280000000000000000000000000000000000000000");
+    EXPECT_EQ(dash::mint::desired_share_target(params, 1e8, 1e-241).GetHex(),
+              dash::mint::desired_share_target(params, 1e8).GetHex())
+        << "python raises on d2t(1e-241): no target, Cap 1";
+    EXPECT_EQ(dash::mint::desired_share_target(params, 1e8, std::nullopt).GetHex(),
+              dash::mint::desired_share_target(params, 1e8).GetHex());
+
+    const auto built = job_with_login_diff(1e8, 29.0);
+    ASSERT_TRUE(built.has_value());
+    EXPECT_EQ(built->frozen.desired_target.GetHex(),
+              "0000000008d3d3dcb08d3e000000000000000000000000000000000000000000");
+}
+
+// [MINT-CAP] bound=: which bound set the committed bits. #865's live reading:
+// pool floor difficulty 8843 (pre_target3 = d2t(8843)), a 41.2 TH/s miner;
+// Cap 1 asks for bdiff 11487995, the band's hard edge is bdiff 265290. Bits
+// from the oracle's clip + from_target_upper_bound (python3 -I):
+//   Cap 1 at 41.2e12 -> 0x1a3f3d75 (pre_target3//30), "/100000" -> 0x1b00a7c5,
+//   "/0.5" -> 0x1b076933 (pre_target3).
+TEST(DashMintLoginShareDiff, MintCapBinding)
+{
+    const core::CoinParams params = dash::make_coin_params(false);
+    const uint256 pre3 = *chain::difficulty_to_target(8843.0);
+    auto bits_for = [&](const uint256& desired) {
+        return dash::producer::compute_share_target_pure(
+                   /*have_lookbehind=*/false, uint288(), uint256(), desired,
+                   static_cast<uint32_t>(params.share_period), /*max_target=*/pre3)
+            .bits;
+    };
+    const uint256 capped = dash::mint::desired_share_target(params, 41.2e12);
+    ASSERT_EQ(bits_for(capped), 0x1a3f3d75u);
+    EXPECT_STREQ(dash::mint::mint_cap_binding(capped, 0x1a3f3d75u), "band-hard");
+
+    const uint256 login = dash::mint::desired_share_target(params, 41.2e12, 100000.0);
+    ASSERT_EQ(bits_for(login), 0x1b00a7c5u);
+    EXPECT_STREQ(dash::mint::mint_cap_binding(login, 0x1b00a7c5u), "desired");
+
+    const uint256 easy = dash::mint::desired_share_target(params, 41.2e12, 0.5);
+    ASSERT_EQ(bits_for(easy), 0x1b076933u);
+    EXPECT_STREQ(dash::mint::mint_cap_binding(easy, 0x1b076933u), "band-easy");
+}
+
 
 // ── (11-13) --redistribute pplns+boost port KATs ─────────────────────────────
 //
