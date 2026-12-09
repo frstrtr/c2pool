@@ -6149,18 +6149,33 @@
         // #2601: a peer's TxPool cell, from /peer_txpool_sizes keyed by the
         // same address string /peer_list gives the row (both masked the same
         // way for a non-local viewer). No entry, or no number, shows "–",
-        // never 0.
-        function peerTxpoolText(sizes, address) {
+        // never 0. A masked address can stand for more than one peer (the
+        // mask drops the port), so an address that appears on more than one
+        // row shows "–" too: the map holds one number for all of them.
+        function peerTxpoolText(sizes, address, addressCounts) {
             if (!sizes || typeof sizes !== 'object' || typeof address !== 'string')
                 return '\u2013';
             if (!Object.prototype.hasOwnProperty.call(sizes, address))
+                return '\u2013';
+            if (addressCounts && addressCounts[address] > 1)
                 return '\u2013';
             var n = sizes[address];
             return (typeof n === 'number' && isFinite(n)) ? String(n) : '\u2013';
         }
 
         function loadPeers() {
-            d3.json('../peer_txpool_sizes', function(txpoolSizes) {
+            // Both requests go out at once. The rows never wait on
+            // /peer_txpool_sizes: they render with "–" and the TxPool cells
+            // are filled when (and if) the sizes arrive.
+            var txpoolSizes = null, peersShown = false, addressCounts = {};
+            function fillTxpool() {
+                d3.select('#peers_tbody').selectAll('td.peer-txpool')
+                    .text(function(p) { return peerTxpoolText(txpoolSizes, p.address, addressCounts); });
+            }
+            d3.json('../peer_txpool_sizes', function(sizes) {
+                txpoolSizes = sizes;
+                if (peersShown) fillTxpool();
+            });
             d3.json('../peer_list', function(peers) {
                 d3.select('#peers_loading').style('display', 'none');
                 d3.select('#peers_tbody').selectAll('tr').remove();
@@ -6192,7 +6207,13 @@
                             '<span style="color: var(--info)">⬆ Outgoing</span>';
                     });
                 tr.append('td').text(function(p) { return format_duration(p.uptime || 0); });
-                tr.append('td').text(function(p) { return peerTxpoolText(txpoolSizes, p.address); });
+                tr.append('td').attr('class', 'peer-txpool').text('\u2013');
+                peers.forEach(function(p) {
+                    if (p && typeof p.address === 'string')
+                        addressCounts[p.address] = (addressCounts[p.address] || 0) + 1;
+                });
+                peersShown = true;
+                fillTxpool();
                 
                 // Update P2Pool peer count and stats
                 d3.select('#p2pool_peers_count').text(peers.length);
@@ -6200,7 +6221,6 @@
                 var outgoing = peers.length - incoming;
                 d3.select('#p2pool_connections').text(peers.length);
                 d3.select('#p2pool_direction').text(incoming + ' / ' + outgoing);
-            });
             });
         }
         
