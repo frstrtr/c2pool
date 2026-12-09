@@ -3,6 +3,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # collision with src/impl/ltc/test (both subdirs build in the same tree).
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
+        auto_ratchet_origin_test.cpp
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
         aux_witness_commitment_test.cpp

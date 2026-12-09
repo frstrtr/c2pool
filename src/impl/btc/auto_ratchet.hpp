@@ -30,15 +30,72 @@
 #include "config_pool.hpp"
 #include "share_tracker.hpp"
 #include <core/log.hpp>
+#include <core/netaddress.hpp>   // NetService (share peer_addr = reception origin)
 
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <set>
 #include <string>
 
 namespace btc
 {
+
+// Distinct-origin precondition (#920; the LTC guard, #930 + #1362, in the
+// form DASH took in #2052). A 95% supermajority is necessary but not
+// sufficient to activate: the YES-votes in the window must trace to at least
+// MIN_DISTINCT_ORIGINS distinct origins. An origin is the self node (every
+// YES-vote this node minted, or restored from its own database, is ONE
+// origin) plus each distinct peer IP address among the received YES-votes.
+//
+// Without it, a node alone on its sharechain (a fresh chain, a testnet, a
+// partitioned segment, a node whose peers all dropped) is 100% of its own
+// window and activates V36 on a supermajority it authored itself; the same
+// holds when every YES-vote arrived from one peer. Counting self as one
+// origin and requiring >= 2 holds activation in both cases. A crossing
+// between two operators still activates: self + the other node = 2.
+//
+// The guard can only DELAY this node's own V36 mint. peer_addr is transient
+// reception metadata, never serialized into the share hash, and the accept
+// path keys V36 off each share's own version, not the ratchet state, so no
+// share's validity or work changes.
+//
+// SCOPE: origins are counted by reception IP address. The rule raises the
+// minimum from 1 origin to 2; it is not an identity check.
+inline constexpr int MIN_DISTINCT_ORIGINS = 2;
+
+// Self origin == port 0, i.e. not received from a peer. A share minted here
+// carries NetService{} or 0.0.0.0:0, and a share restored from LevelDB at
+// startup carries NetService{"database", 0} (node.cpp); a share received from
+// a peer carries that connection's remote endpoint, whose port is never 0.
+// Restored shares therefore count as self, so after a restart a node alone on
+// its chain still sees ONE origin across the restored and the newly minted
+// part of the window.
+inline bool is_self_origin(const NetService& peer_addr)
+{
+    return peer_addr.port() == 0;
+}
+
+// The distinct origins of a window's YES-votes. Self counts once; every other
+// origin is keyed by its IP address alone, so one peer seen on several ports
+// (a reconnect from a new ephemeral port) is one origin.
+class YesVoteOrigins
+{
+public:
+    void add(const NetService& peer_addr)
+    {
+        if (is_self_origin(peer_addr))
+            self_ = true;
+        else
+            peer_ips_.insert(peer_addr.address());
+    }
+    int count() const { return static_cast<int>(peer_ips_.size()) + (self_ ? 1 : 0); }
+
+private:
+    bool self_ = false;
+    std::set<std::string> peer_ips_;
+};
 
 enum class RatchetState : uint8_t
 {
@@ -162,14 +219,17 @@ private:
         int32_t target_votes = 0;   // shares voting desired_version >= target
         int32_t target_shares = 0;  // shares actually IN target format
         int32_t total = 0;
+        YesVoteOrigins yes_origins; // #920: the origins of those YES-votes
 
         auto chain_view = tracker.chain.get_chain(best_share_hash, sample);
         for (auto [hash, data] : chain_view)
         {
             ++total;
             data.share.invoke([&](auto* obj) {
-                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_)
+                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
+                    yes_origins.add(obj->peer_addr);
+                }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;
             });
@@ -234,12 +294,25 @@ private:
                 bool tail_ok = !(tail_target <
                                  (tail_total * uint32_t(SWITCH_THRESHOLD)) / uint32_t(100));
 
+                // #920: no activation on a supermajority whose YES-votes trace
+                // to a single origin (see MIN_DISTINCT_ORIGINS).
+                const int distinct_origins = yes_origins.count();
+
                 if (!tail_ok) {
                     static int tail_log = 0;
                     if (tail_log++ % 20 == 0)
                         LOG_INFO << "[AutoRatchet] VOTING: full window " << vote_pct
                                  << "% >= " << ACTIVATION_THRESHOLD << "% but oldest 10% work-weighted V"
                                  << target_version_ << " desire < " << SWITCH_THRESHOLD << "%) — waiting";
+                    // Don't transition yet
+                }
+                else if (distinct_origins < MIN_DISTINCT_ORIGINS) {
+                    static int origin_log = 0;
+                    if (origin_log++ % 20 == 0)
+                        LOG_INFO << "[AutoRatchet] VOTING: blocked-by=single-origin: full window "
+                                 << vote_pct << "% >= " << ACTIVATION_THRESHOLD << "% vote V"
+                                 << target_version_ << " but distinct_origins=" << distinct_origins
+                                 << " (need " << MIN_DISTINCT_ORIGINS << ") — waiting";
                     // Don't transition yet
                 }
                 else
@@ -268,7 +341,7 @@ private:
                              << retroactive << " >= " << confirmation_window << ")";
                 }
                 save();
-                } // else (tail guard passed)
+                } // else (tail guard and origin guard passed)
             }
         }
         else if (state_ == RatchetState::ACTIVATED)
