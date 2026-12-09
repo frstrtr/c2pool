@@ -751,24 +751,22 @@ TEST(IpMask, CoinPeerRowsMaskPeerAndRemoteKeys)
     expect_no_raw(rows.dump(), {"example.org"});
 }
 
-// NetService::to_string() writes an IPv6 peer with no brackets. With a
-// five-digit port or eight groups before the port the string is an IP
-// endpoint under any key, in an array and as an object key, and its token is
-// the token of the bracketed form. Known limit, pinned: "2001:db8::5:9999"
-// is itself an IPv6 literal, so its token is taken over the whole string,
-// port included, and is not the token of "[2001:db8::5]:9999"; the value is
-// masked all the same and the raw string never appears.
+// NetService::to_string() writes an IPv6 peer with no brackets. In the coin
+// peer rows such a string is read as "v6:port" under any key, in an array and
+// as an object key, with a four-digit port too ("2001:db8::5:9999", which is
+// also an IPv6 literal): its token is the token of the bracketed form, and
+// the raw string never appears.
 TEST(IpMask, CoinPeerRowsMaskUnbracketedIpv6WithPort)
 {
     nlohmann::json rows = unbracketed_ipv6_rows();
     core::mask_coin_peer_rows(rows);
 
     ASSERT_EQ(rows.size(), 8u) << rows.dump();
-    EXPECT_EQ(rows[0]["addr"], core::mask_ip_endpoint("2001:db8::5:9999"));
+    EXPECT_EQ(rows[0]["addr"], core::mask_ip_endpoint("[2001:db8::5]:9999"));
     EXPECT_EQ(rows[1]["addr"], core::mask_ip_endpoint("[2001:db8::22]:22556"));
-    EXPECT_EQ(rows[2]["source"], core::mask_ip_endpoint("2001:db8::5:9999"));
+    EXPECT_EQ(rows[2]["source"], core::mask_ip_endpoint("[2001:db8::5]:9999"));
     EXPECT_EQ(keys(rows[3]["by_peer"]),
-              (std::set<std::string>{core::mask_ip_endpoint("2001:db8::5:9999")}));
+              (std::set<std::string>{core::mask_ip_endpoint("[2001:db8::5]:9999")}));
     EXPECT_EQ(rows[4]["source"], core::mask_ip_endpoint("[2001:db8::22]:22556"));
     EXPECT_EQ(rows[5]["seen"], (nlohmann::json::array({core::mask_ip_endpoint("2001:db8::22"),
                                                        core::mask_ip_endpoint("2001:db8:1:2:3:4:5:6")})));
@@ -779,6 +777,118 @@ TEST(IpMask, CoinPeerRowsMaskUnbracketedIpv6WithPort)
                           rows[7]["source"]})
         EXPECT_TRUE(is_token(v.get<std::string>())) << v.dump();
     expect_no_raw(rows.dump(), {"2001:db8"});
+}
+
+// One host has one token in every written form: the port is dropped, an IP
+// host is hashed in its canonical text, an IPv4-mapped IPv6 address as its
+// IPv4 address. That token is the mask_ip_endpoint() token of the host, the
+// one the other routes give.
+TEST(IpMask, CoinPeerEndpointTokenIsTheHostsInEveryForm)
+{
+    // 203.0.113.7: IPv4, IPv4-mapped IPv6 (dotted and hex, cb00:7107),
+    // bracketed with a port, unbracketed with a four-digit and a five-digit
+    // port, and different ports.
+    const std::string v4 = core::mask_ip_endpoint("203.0.113.7");
+    ASSERT_TRUE(is_token(v4)) << v4;
+    for (const char* form : {"203.0.113.7", "203.0.113.7:9999", "203.0.113.7:8333",
+                             "::ffff:203.0.113.7", "::FFFF:203.0.113.7",
+                             "[::ffff:203.0.113.7]", "[::ffff:203.0.113.7]:9999",
+                             "[::ffff:203.0.113.7]:19999", "::ffff:203.0.113.7:9999",
+                             "::ffff:203.0.113.7:19999",
+                             "[::ffff:cb00:7107]:8333", "::ffff:cb00:7107:9999",
+                             "::ffff:cb00:7107:19999", "0:0:0:0:0:ffff:cb00:7107:9999"})
+        EXPECT_EQ(core::mask_coin_peer_endpoint(form), v4) << form;
+
+    // 2001:db8::5: bare, bracketed, unbracketed with a four-digit and a
+    // five-digit port, different ports, upper case and uncompressed.
+    const std::string v6 = core::mask_ip_endpoint("2001:db8::5");
+    ASSERT_TRUE(is_token(v6)) << v6;
+    EXPECT_NE(v6, v4);
+    for (const char* form : {"2001:db8::5", "[2001:db8::5]", "[2001:db8::5]:9999",
+                             "[2001:db8::5]:8333", "2001:db8::5:9999", "2001:db8::5:8333",
+                             "2001:db8::5:19999", "2001:db8::5:22556", "2001:DB8::5:9999",
+                             "2001:DB8:0:0:0:0:0:5",
+                             "[2001:0db8:0000:0000:0000:0000:0000:0005]:9999",
+                             "2001:db8:0:0:0:0:0:5:9999"})
+        EXPECT_EQ(core::mask_coin_peer_endpoint(form), v6) << form;
+
+    // Another host: another token.
+    for (const char* other : {"203.0.113.8:9999", "::ffff:203.0.113.8:9999", "2001:db8::6:9999",
+                              "[2001:db8::6]:9999"}) {
+        EXPECT_NE(core::mask_coin_peer_endpoint(other), v4) << other;
+        EXPECT_NE(core::mask_coin_peer_endpoint(other), v6) << other;
+        EXPECT_TRUE(is_token(core::mask_coin_peer_endpoint(other))) << other;
+    }
+    EXPECT_EQ(core::mask_coin_peer_endpoint("::ffff:203.0.113.8:9999"),
+              core::mask_ip_endpoint("203.0.113.8"));
+    EXPECT_EQ(core::mask_coin_peer_endpoint("2001:db8::6:9999"),
+              core::mask_ip_endpoint("2001:db8::6"));
+
+    // A trailing field that is not a port (0, above 65535, hex) is part of
+    // the address; an address with no port is read whole.
+    EXPECT_EQ(core::mask_coin_peer_endpoint("2001:db8::5:0"),
+              core::mask_ip_endpoint("2001:db8::5:0"));
+    EXPECT_NE(core::mask_coin_peer_endpoint("2001:db8::5:0"), v6);
+    EXPECT_EQ(core::mask_coin_peer_endpoint("2001:db8::5:abcd"),
+              core::mask_ip_endpoint("2001:db8::5:abcd"));
+    EXPECT_NE(core::mask_coin_peer_endpoint("2001:db8::5:abcd"), v6);
+    EXPECT_EQ(core::mask_coin_peer_endpoint("::1"), core::mask_ip_endpoint("::1"));
+    EXPECT_EQ(core::mask_coin_peer_endpoint("2001:db8:1:2:3:4:5:6"),
+              core::mask_ip_endpoint("2001:db8:1:2:3:4:5:6"));
+
+    // A host name: hashed as written, without its port.
+    EXPECT_EQ(core::mask_coin_peer_endpoint("seed.example.org:9999"),
+              core::mask_ip_endpoint("seed.example.org"));
+    EXPECT_EQ(core::mask_coin_peer_endpoint("seed.example.org:8333"),
+              core::mask_coin_peer_endpoint("seed.example.org"));
+    EXPECT_NE(core::mask_coin_peer_endpoint("seed2.example.org:9999"),
+              core::mask_coin_peer_endpoint("seed.example.org:9999"));
+
+    // mask_ip_endpoint() itself is unchanged: it reads an unbracketed string
+    // that is an IPv6 literal as that literal.
+    EXPECT_NE(core::mask_ip_endpoint("2001:db8::5:9999"), v6);
+}
+
+// The same forms in the rows: every row of one host carries one token, as a
+// value under an address key, under another key, as an array element and as
+// an object key (the keys of one host keep one entry).
+TEST(IpMask, CoinPeerRowsGiveOneTokenPerHost)
+{
+    nlohmann::json rows = nlohmann::json::array({
+        {{"addr", "203.0.113.7:9999"}},
+        {{"addr", "::ffff:203.0.113.7:9999"}},
+        {{"addr", "[::ffff:203.0.113.7]:8333"}},
+        {{"source", "::ffff:cb00:7107:9999"}},
+        {{"seen", nlohmann::json::array({"::ffff:203.0.113.7:19999", "203.0.113.7"})}},
+        {{"by_peer", {{"203.0.113.7:9999", 1}, {"::ffff:203.0.113.7:9999", 2},
+                      {"[::ffff:cb00:7107]:8333", 3}}}},
+        {{"addr", "2001:db8::5:9999"}},
+        {{"addr", "2001:db8::5:19999"}},
+        {{"addr", "[2001:db8::5]:8333"}},
+        {{"source", "2001:DB8:0:0:0:0:0:5"}},
+        {{"by_peer", {{"2001:db8::5:9999", 1}, {"[2001:db8::5]:9999", 2},
+                      {"2001:db8::5:19999", 3}}}},
+        {{"addr", "2001:db8::6:9999"}},
+    });
+    core::mask_coin_peer_rows(rows);
+
+    const std::string v4 = core::mask_ip_endpoint("203.0.113.7");
+    const std::string v6 = core::mask_ip_endpoint("2001:db8::5");
+    ASSERT_EQ(rows.size(), 12u) << rows.dump();
+    EXPECT_EQ(rows[0]["addr"], v4);
+    EXPECT_EQ(rows[1]["addr"], v4);
+    EXPECT_EQ(rows[2]["addr"], v4);
+    EXPECT_EQ(rows[3]["source"], v4);
+    EXPECT_EQ(rows[4]["seen"], (nlohmann::json::array({v4, v4})));
+    EXPECT_EQ(keys(rows[5]["by_peer"]), (std::set<std::string>{v4})) << rows[5].dump();
+    EXPECT_EQ(rows[6]["addr"], v6);
+    EXPECT_EQ(rows[7]["addr"], v6);
+    EXPECT_EQ(rows[8]["addr"], v6);
+    EXPECT_EQ(rows[9]["source"], v6);
+    EXPECT_EQ(keys(rows[10]["by_peer"]), (std::set<std::string>{v6})) << rows[10].dump();
+    EXPECT_EQ(rows[11]["addr"], core::mask_ip_endpoint("2001:db8::6"));
+    EXPECT_NE(rows[11]["addr"], v6);
+    expect_no_raw(rows.dump(), {"203.0.113.", "2001:db8", "2001:DB8", "cb00:7107"});
 }
 
 // A key with a port whose host is not a host name (a space, a '/') is kept;

@@ -41,4 +41,23 @@ std::string mask_ip_endpoint(std::string_view endpoint);
 /// unbracketed IPv6 literal followed by ":port" (see mask_ip_endpoint).
 bool is_ip_endpoint(std::string_view s);
 
+/// The token of a coin peer endpoint (core::mask_coin_peer_rows()): the token
+/// of the host alone, the same for every written form of one host.
+///   - Any ":port" is dropped. A coin peer row carries "address:port", and
+///     NetService::to_string() writes an IPv6 peer with no brackets, so an
+///     unbracketed string whose trailing field is a port (decimal, 1..65535)
+///     after an IPv6 literal is read as "v6:port" first: "2001:db8::5:9999"
+///     is the host 2001:db8::5, as "[2001:db8::5]:9999" is.
+///   - An IP host is hashed in its canonical text, the form
+///     boost::asio::ip::address::to_string() writes: "2001:DB8:0:0:0:0:0:5"
+///     and "2001:db8::5" give one token.
+///   - An IPv4-mapped IPv6 address is hashed as its IPv4 address:
+///     "::ffff:203.0.113.7" gives the token of "203.0.113.7".
+///   - A host name is hashed as written, without its port.
+/// For "ip", "ip:port" and "[v6]:port" in canonical text this is the
+/// mask_ip_endpoint() token of the same host. Known limit: a bare IPv6
+/// address with no port whose last group is decimal after a "::" earlier in
+/// the address ("2001:db8::5:9999" meant as an address) is read as "v6:port".
+std::string mask_coin_peer_endpoint(std::string_view endpoint);
+
 }  // namespace core

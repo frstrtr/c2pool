@@ -12118,15 +12118,15 @@ void mask_coin_peer_object(nlohmann::json& obj)
     for (auto it = obj.begin(); it != obj.end(); ++it) {
         nlohmann::json value = std::move(it.value());
         mask_coin_peer_value(value, is_coin_peer_address_key(it.key()));
-        const std::string key = is_coin_peer_endpoint_key(it.key()) ? core::mask_ip_endpoint(it.key()) : it.key();
+        const std::string key = is_coin_peer_endpoint_key(it.key()) ? core::mask_coin_peer_endpoint(it.key()) : it.key();
         out[key] = std::move(value);
     }
     obj = std::move(out);
 }
 
 // One value of the coin peer rows. A string under an address key becomes its
-// token, and so does any other string that is an IP endpoint; "" and
-// "private" are kept. Under an address key a value that is not a string is
+// core::mask_coin_peer_endpoint() token, and so does any other string that
+// is an IP endpoint; "" and "private" are kept. Under an address key a value that is not a string is
 // null. Arrays and objects are walked; numbers, booleans and null under
 // other keys are kept.
 void mask_coin_peer_value(nlohmann::json& j, bool address_key)
@@ -12136,7 +12136,7 @@ void mask_coin_peer_value(nlohmann::json& j, bool address_key)
         if (v.empty() || v == "private")
             return;
         if (address_key || core::is_ip_endpoint(v))
-            j = core::mask_ip_endpoint(v);
+            j = core::mask_coin_peer_endpoint(v);
     } else if (address_key) {
         j = nullptr;
     } else if (j.is_array()) {
