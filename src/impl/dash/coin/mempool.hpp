@@ -1146,6 +1146,9 @@ public:
         return r;
     }
 
+    /// The FIFO bound of the prioritisation deltas (MAX_FEE_DELTAS), for KATs.
+    static constexpr size_t fee_delta_cap() { return MAX_FEE_DELTAS; }
+
     /// How many confirmed injects are kept (diagnostics, KATs).
     size_t confirmed_injects_kept() const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1720,8 +1723,15 @@ private:
     /// W5-B: bounded mapDeltas (dashd CTxMemPool::mapDeltas). FIFO-evicted
     /// beyond the cap (relay is untrusted input, same posture as the islock
     /// maps); confirmed txids are pruned by remove_for_block.
+    ///
+    /// A txid has at most one FIFO entry (#2122). remove_for_block and the
+    /// add_inject refusals erase the map entry and leave its FIFO entry; a new
+    /// delta for that txid first removes it, so the new delta's own entry is
+    /// the only one, and no stale entry ends it when it reaches the front.
     void record_fee_delta_locked(const uint256& txid, uint64_t delta)
     {
+        if (!m_fee_deltas.count(txid))
+            erase_fee_delta_order_locked(txid);
         while (m_fee_delta_order.size() >= MAX_FEE_DELTAS
                && !m_fee_delta_order.empty()) {
             m_fee_deltas.erase(m_fee_delta_order.front());
@@ -1732,19 +1742,25 @@ private:
         if (inserted) m_fee_delta_order.push_back(txid);
     }
 
-    /// Erase `txid`'s delta if it is INJECT_FEE_DELTA, with its place in the
-    /// FIFO (#2122): a later record of the same txid then starts a new
-    /// lifetime at the back, where a stale FIFO entry would end it when that
-    /// entry reached the front. Returns true if a delta was erased.
+    /// Remove every FIFO entry of `txid` (#2122).
+    void erase_fee_delta_order_locked(const uint256& txid)
+    {
+        m_fee_delta_order.erase(
+            std::remove(m_fee_delta_order.begin(), m_fee_delta_order.end(), txid),
+            m_fee_delta_order.end());
+    }
+
+    /// Erase `txid`'s delta if it is INJECT_FEE_DELTA, with every FIFO entry
+    /// of it (#2122): its slot in the bounded FIFO is free at once, and a
+    /// later record of the same txid starts at the back. Returns true if a
+    /// delta was erased.
     bool erase_inject_delta_locked(const uint256& txid)
     {
         auto d = m_fee_deltas.find(txid);
         if (d == m_fee_deltas.end() || d->second != INJECT_FEE_DELTA)
             return false;
         m_fee_deltas.erase(d);
-        auto o = std::find(m_fee_delta_order.begin(), m_fee_delta_order.end(), txid);
-        if (o != m_fee_delta_order.end())
-            m_fee_delta_order.erase(o);
+        erase_fee_delta_order_locked(txid);
         return true;
     }
 
@@ -1770,8 +1786,11 @@ public:
     /// outside a block (size trim, age sweep, an islock conflict) or was
     /// evicted by a block keeps its delta while the ledger holds its released
     /// record, so a relayed copy is re-tracked with its original expiry; once
-    /// the record is pruned, reconcile drops the delta through
-    /// drop_inject_delta_outside_pool.
+    /// the record is pruned or trimmed, reconcile drops the delta through
+    /// drop_inject_delta_outside_pool. Two cases come here before that: a
+    /// copy whose retrack the caps refuse is withdrawn while its released
+    /// record stays, and a released record whose expiry the next block passes
+    /// is dropped and its txid withdrawn, as for a tracked one.
     void withdraw_inject(const uint256& txid)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1844,10 +1863,9 @@ public:
 
         // W5-B: a confirmed tx no longer needs its prioritisation delta
         // (dashd also clears mapDeltas on block connect). Its txid stays in
-        // m_fee_delta_order until the FIFO pops it. If the same txid is
-        // recorded again before that, the stale entry ends the new delta
-        // when it reaches the front: MAX_FEE_DELTAS bounds the map, it does
-        // not set a lifetime.
+        // m_fee_delta_order until the FIFO pops it, or until the same txid is
+        // recorded again: record_fee_delta_locked removes the stale entry
+        // first (#2122), so it never ends the new delta.
         for (const auto& mtx : block.m_txs)
             m_fee_deltas.erase(dash_txid(mtx));
 

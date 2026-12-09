@@ -24,13 +24,15 @@
 /// RELEASE ON CONFIRM (#2121). An inject that left the mempool (confirmed by a
 /// block, or conflict-evicted by one) leaves the ACTIVE set through release():
 /// its bytes stop counting against the caps at once. Its metadata moves to a
-/// bounded RELEASED ledger that size() / total_bytes() / would_admit() never
-/// count, kept as deep as the mempool's confirmed-inject keep: a rewind that
-/// puts the tx back into the mempool (Mempool::readmit_disconnected_injects)
-/// is re-tracked with its original flags / expiry / size / submit time
-/// (retrack(), through the same caps as a fresh admit). still_wanted() is the
-/// predicate the rewind asks. An expired inject (reap_expired) never enters
-/// the released ledger: it is never wanted back.
+/// RELEASED ledger that size() / total_bytes() / would_admit() never count,
+/// kept as deep as the mempool's confirmed-inject keep and bounded by
+/// trim_released(): a rewind that puts the tx back into the mempool
+/// (Mempool::readmit_disconnected_injects) is re-tracked with its original
+/// flags / expiry / size / submit time (retrack(), through the same caps as a
+/// fresh admit). still_wanted() is the predicate the rewind asks.
+/// reap_expired() drops an expired record from both sets (#2122): an expired
+/// inject never enters the released ledger and an expired released record
+/// leaves it, since neither is ever wanted back.
 ///
 /// REWARD SAFETY: this structure holds txids + metadata ONLY. It has NO write
 /// path to the coinbase, subsidy, PPLNS, donation, payee queue, or give_author —
@@ -83,8 +85,8 @@ public:
     static constexpr size_t kMaxInjectTotalBytes = 400000;
     /// Per-tx size cap (mirrors Mempool::kMaxInjectTxBytes / bad-txns-oversize).
     static constexpr size_t kMaxInjectTxBytes = 100000;
-    /// Bound of the released ledger (release()): the oldest record is dropped
-    /// past it. Same count as the active cap.
+    /// Bound of the released ledger (trim_released()): the oldest record is
+    /// dropped past it. Same count as the active cap.
     static constexpr size_t kMaxReleased = INJECT_POOL_MAX_ENTRIES;
 
     /// Every admission refusal is NAMED (DEF3 discipline).
@@ -176,8 +178,11 @@ public:
 
     /// An active inject left the mempool (confirmed, or conflict-evicted):
     /// it leaves the active set and its bytes leave the caps; its metadata
-    /// moves to the released ledger (oldest dropped past kMaxReleased) so a
-    /// rewind can re-track it. Returns true if it was tracked.
+    /// moves to the released ledger so a rewind can re-track it. It never
+    /// drops a record (#2122): the inject ledger's reconcile trims the ledger
+    /// with trim_released() after its re-track step, so a record whose tx is
+    /// back in the mempool is re-tracked before a trim can reach it. Returns
+    /// true if it was tracked.
     bool release(const uint256& txid, uint32_t at_height) {
         auto it = m_entries.find(txid);
         if (it == m_entries.end()) return false;
@@ -190,11 +195,18 @@ public:
         if (m_released.count(txid)) erase_released_order(txid);
         m_released[txid] = r;
         m_released_order.push_back(txid);
+        return true;
+    }
+
+    /// Bound the released ledger: drop the oldest records past kMaxReleased.
+    /// Returns how many were dropped.
+    size_t trim_released() {
+        size_t dropped = 0;
         while (m_released.size() > kMaxReleased && !m_released_order.empty()) {
-            m_released.erase(m_released_order.front());
+            dropped += m_released.erase(m_released_order.front());
             m_released_order.pop_front();
         }
-        return true;
+        return dropped;
     }
 
     /// What retrack(txid) would answer, without mutating: NotTracked when
@@ -259,8 +271,12 @@ public:
     }
 
     /// Drop injects whose expiry_height has passed (height > expiry_height, for
-    /// entries with expiry_height != 0). Returns the dropped txids so the caller
-    /// can evict them from the mempool too. Also compacts the FIFO order deque.
+    /// entries with expiry_height != 0), tracked and released records alike
+    /// (#2122): an expired released record is never wanted back
+    /// (still_wanted), and a copy relayed back must not be re-tracked from it.
+    /// Returns the dropped txids, tracked ones first, so the caller can
+    /// withdraw them from the mempool too. Also compacts both FIFO order
+    /// deques.
     std::vector<uint256> reap_expired(int32_t height) {
         std::vector<uint256> dropped;
         std::deque<uint256> keep;
@@ -277,6 +293,19 @@ public:
             }
         }
         m_order.swap(keep);
+        std::deque<uint256> keep_released;
+        for (const uint256& id : m_released_order) {
+            auto it = m_released.find(id);
+            if (it == m_released.end()) continue;
+            const int32_t expiry = it->second.e.expiry_height;
+            if (expiry != 0 && height > expiry) {
+                m_released.erase(it);
+                dropped.push_back(id);
+            } else {
+                keep_released.push_back(id);
+            }
+        }
+        m_released_order.swap(keep_released);
         return dropped;
     }
 

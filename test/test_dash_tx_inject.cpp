@@ -1445,6 +1445,99 @@ TEST(DashTxInject, ReleasedInjectRelayedBackWithinTheKeepIsReTracked)
     EXPECT_EQ(ie->expiry_height, 5000) << "with its original expiry";
 }
 
+// (#2122) A released record whose expiry the next block passes is dropped,
+// and its priority delta with it, as for a tracked inject. A copy a peer
+// relays back after that is an ordinary tx, and the reconcile does not
+// re-track it.
+TEST(DashTxInject, ExpiredReleasedRecordIsDroppedWithItsDelta)
+{
+    Key k(0xab);
+    uint256 prev = prevhash(0x7b);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/110, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+
+    // It leaves the pool outside a block at tip 105; the reconcile releases it.
+    st.set_tip(105, prevhash(0x15), 0x1d00ffff, 0, 76, 16);
+    st.mempool().remove_tx(id);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+    ASSERT_TRUE(st.inject_pool().has_released(id));
+
+    // Tip 109: the next block (110) does not pass the expiry. Record and
+    // delta stay.
+    st.set_tip(109, prevhash(0x19), 0x1d00ffff, 0, 76, 16);
+    EXPECT_TRUE(st.inject_pool().has_released(id));
+    const auto held = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(held.begin(), held.end(), id), 1);
+
+    // Tip 110: the next block (111) passes it.
+    st.set_tip(110, prevhash(0x1a), 0x1d00ffff, 0, 76, 16);
+    EXPECT_FALSE(st.inject_pool().has_released(id)) << "no released record";
+    const auto after = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(after.begin(), after.end(), id), 0) << "no delta";
+
+    // A peer relays the same tx back at tip 120.
+    st.set_tip(120, prevhash(0x20), 0x1d00ffff, 0, 76, 16);
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fee_delta, 0u) << "no inject priority left";
+    EXPECT_TRUE(st.mempool().inject_txids_in_pool().empty());
+    st.reconcile_inject_pool();
+    EXPECT_EQ(st.inject_pool_size(), 0u) << "the inject ledger does not track it again";
+    EXPECT_FALSE(st.inject_entry(id).has_value());
+}
+
+// (#2122) A copy relayed back while the released record stands carries the
+// delta. When the next reconcile is the one whose next block passes the
+// record's expiry, that copy is withdrawn (out of the mempool, no delta). It
+// is not re-tracked from the record, and not tracked fresh with expiry 0.
+TEST(DashTxInject, ExpiredReleasedRecordWithdrawsItsRelayedCopy)
+{
+    Key k(0xac);
+    uint256 prev = prevhash(0x7c);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/110, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+    st.mempool().remove_tx(id);
+    st.reconcile_inject_pool();
+    ASSERT_TRUE(st.inject_pool().has_released(id));
+
+    // A peer relays it back; no reconcile runs before the tip reaches 110.
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    {
+        const auto back = st.mempool().get_entry(id);
+        ASSERT_TRUE(back.has_value());
+        ASSERT_EQ(back->fee_delta, Mempool::INJECT_FEE_DELTA) << "the delta stood with the record";
+    }
+    st.set_tip(110, prevhash(0x1a), 0x1d00ffff, 0, 76, 16);   // next block 111 > expiry 110
+    EXPECT_FALSE(st.inject_entry(id).has_value()) << "not tracked";
+    EXPECT_EQ(st.inject_pool_size(), 0u);
+    EXPECT_FALSE(st.inject_pool().has_released(id));
+    EXPECT_FALSE(st.mempool().get_entry(id).has_value()) << "withdrawn from the mempool";
+    const auto held = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(held.begin(), held.end(), id), 0) << "no delta";
+
+    // Relayed again, it is an ordinary tx.
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fee_delta, 0u);
+    st.reconcile_inject_pool();
+    EXPECT_FALSE(st.inject_entry(id).has_value());
+}
+
 // (S2) The full UTXO set prices an inject whose input is older than any
 // forward view (the 71-of-170 case): the same tx is inject-unpriceable on an
 // accrual view and admitted against the full set; a fee-paying one is refused
@@ -2187,7 +2280,9 @@ TEST(DashTxInject, ReleasedLedgerIsBoundedAndPruned)
     }
     EXPECT_EQ(pool.size(), 0u);
     EXPECT_EQ(pool.total_bytes(), 0u);
-    EXPECT_LE(pool.released_size(), TxInjectPool::kMaxReleased);
+    // (#2122) release() keeps every record; trim_released() bounds the ledger.
+    EXPECT_EQ(pool.released_size(), n);
+    EXPECT_EQ(pool.trim_released(), n - TxInjectPool::kMaxReleased);
     EXPECT_EQ(pool.released_size(), TxInjectPool::kMaxReleased);
     EXPECT_FALSE(pool.still_wanted(nth_id(0), int32_t(h + 1))) << "the oldest record was dropped";
     EXPECT_TRUE(pool.still_wanted(nth_id(n - 1), int32_t(h + 1))) << "a kept record is wanted";
@@ -2209,6 +2304,18 @@ TEST(DashTxInject, ReleasedLedgerIsBoundedAndPruned)
     ASSERT_EQ(pool.admit(x, 0, 0, 250), TxInjectPool::Admit::Ok);
     EXPECT_EQ(pool.released_size(), 0u);
     EXPECT_TRUE(pool.still_wanted(x, 151)) << "active is always wanted";
+
+    // (#2122) reap_expired drops an expired released record too.
+    const uint256 y = nth_id(5001);
+    ASSERT_EQ(pool.admit(y, 0, /*expiry_height=*/150, 250), TxInjectPool::Admit::Ok);
+    ASSERT_TRUE(pool.release(y, h));
+    EXPECT_TRUE(pool.reap_expired(150).empty());
+    EXPECT_TRUE(pool.has_released(y));
+    const auto reaped = pool.reap_expired(151);
+    ASSERT_EQ(reaped.size(), 1u);
+    EXPECT_EQ(reaped[0], y);
+    EXPECT_FALSE(pool.has_released(y));
+    EXPECT_TRUE(pool.contains(x)) << "an active record with expiry 0 stays";
 }
 
 // (#2121 A8) A retrack goes through the same count/byte caps as a fresh
@@ -2824,6 +2931,23 @@ TEST(DashTxInject, RefusedRetrackTakesItsUntrackedChildWithIt)
     EXPECT_FALSE(f.st.inject_entry(idC).has_value()) << "C is refused with its parent";
     EXPECT_FALSE(f.st.mempool().get_entry(idC).has_value());
     EXPECT_EQ(f.st.inject_pool_bytes(), TxInjectPool::kMaxInjectTotalBytes - room + sX);
+
+    // (#2122) Both refusals withdrew the inject: P (the caps) and its
+    // untracked child C (parent refused). Copies a peer relays back are
+    // ordinary txs, with no priority and no inject-ledger entry.
+    ASSERT_TRUE(f.st.mempool().add_tx(P));
+    ASSERT_TRUE(f.st.mempool().add_tx(C));
+    const auto live = f.st.mempool().inject_txids_in_pool();
+    for (const uint256& id : {idP, idC}) {
+        const auto e = f.st.mempool().get_entry(id);
+        ASSERT_TRUE(e.has_value());
+        EXPECT_EQ(e->fee_delta, 0u) << "no inject priority left on " << id.GetHex().substr(0, 16);
+        EXPECT_EQ(std::count(live.begin(), live.end(), id), 0);
+    }
+    f.st.reconcile_inject_pool();
+    EXPECT_FALSE(f.st.inject_entry(idP).has_value());
+    EXPECT_FALSE(f.st.inject_entry(idC).has_value());
+    EXPECT_TRUE(f.st.inject_entry(idX).has_value());
 }
 
 // (#2121 A-L2, A13) A child already back and tracked (an earlier rewind took
@@ -2891,6 +3015,190 @@ TEST(DashTxInject, RefusedRetrackEvictsItsTrackedChild)
     EXPECT_FALSE(f.st.inject_entry(idP).has_value());
     EXPECT_FALSE(f.st.inject_entry(idC).has_value());
     EXPECT_TRUE(f.st.inject_entry(idX).has_value());
+}
+
+// (#2122) A record whose tx a peer relayed back is re-tracked before the
+// released ledger is trimmed. The ledger is full (kMaxReleased records, X's
+// the oldest), X's copy is back in the mempool, and in the same reconcile
+// another inject Y is released past the bound. X is re-tracked from its
+// record with its expiry, never tracked fresh with expiry 0. The trim at the
+// end of a reconcile then holds the bound.
+TEST(DashTxInject, ARelayedCopyIsReTrackedBeforeTheReleasedLedgerIsTrimmed)
+{
+    constexpr size_t kMax = TxInjectPool::kMaxReleased;
+    Key k(0xae);
+    // X, F0, kMax - 2 more fillers and Y: kMax + 1 txs, one coin each.
+    UTXOViewCache utxo(nullptr);
+    std::vector<MutableTransaction> txs;
+    txs.reserve(kMax + 1);
+    for (uint32_t i = 0; i < kMax + 1; ++i) {
+        const uint256 prev = nth_id(i, 0x7d);
+        utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+        txs.push_back(make_signed_spend(k, prev, 100'000));   // fee 0
+    }
+    const MutableTransaction X = txs.front();
+    const uint256 idX = dash_txid(X);
+    const uint256 idF0 = dash_txid(txs[1]);
+    const uint256 idY = dash_txid(txs.back());
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+
+    // X (expiry 5000), then F0, leave the pool outside a block: the two
+    // oldest records.
+    auto r = st.submit_inject(X, 0, /*expiry_height=*/5000, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+    st.mempool().remove_tx(idX);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.mempool().add_inject(txs[1]), Mempool::InjectGate::Ok);
+    st.reconcile_inject_pool();   // F0 is tracked fresh
+    st.mempool().remove_tx(idF0);
+    st.reconcile_inject_pool();   // and released after X
+    // The rest enter as injects; all but Y leave the pool.
+    for (size_t i = 2; i < txs.size(); ++i)
+        ASSERT_EQ(st.mempool().add_inject(txs[i]), Mempool::InjectGate::Ok);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), kMax - 1);
+    for (size_t i = 2; i + 1 < txs.size(); ++i)
+        st.mempool().remove_tx(dash_txid(txs[i]));
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), 1u);
+    ASSERT_TRUE(st.inject_entry(idY).has_value());
+    ASSERT_EQ(st.inject_pool().released_size(), kMax) << "the released ledger is full";
+    ASSERT_TRUE(st.inject_pool().has_released(idX));
+
+    // A peer relays X back (its delta stood with the record) and Y leaves the
+    // pool. One reconcile releases Y past the bound and re-tracks X.
+    ASSERT_TRUE(st.mempool().add_tx(X));
+    st.mempool().remove_tx(idY);
+    st.reconcile_inject_pool();
+    const auto e = st.inject_entry(idX);
+    ASSERT_TRUE(e.has_value()) << "X is tracked";
+    EXPECT_EQ(e->expiry_height, 5000) << "from its record, not fresh with expiry 0";
+    EXPECT_TRUE(st.mempool().get_entry(idX).has_value());
+    EXPECT_FALSE(st.inject_pool().has_released(idX));
+    EXPECT_TRUE(st.inject_pool().has_released(idY));
+    EXPECT_EQ(st.inject_pool().released_size(), kMax) << "Y in, X out";
+
+    // X leaves the pool again: one record past the bound. The reconcile's
+    // trim drops the oldest (F0), and the closing sweep drops F0's delta.
+    st.mempool().remove_tx(idX);
+    st.reconcile_inject_pool();
+    EXPECT_EQ(st.inject_pool().released_size(), kMax);
+    EXPECT_FALSE(st.inject_pool().has_released(idF0)) << "the oldest record is trimmed";
+    EXPECT_TRUE(st.inject_pool().has_released(idX));
+    const auto held = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(held.begin(), held.end(), idF0), 0);
+    EXPECT_EQ(std::count(held.begin(), held.end(), idX), 1);
+}
+
+namespace {
+
+// Record `n` new prioritisation deltas in `mp`: the DSTX deltas of distinct
+// txs (inputs nth_id(first ..):0). add_dstx records the delta before it
+// admits the tx, so each call adds one FIFO entry.
+void record_fee_deltas(Mempool& mp, uint32_t first, uint32_t n) {
+    for (uint32_t i = first; i < first + n; ++i) {
+        MutableTransaction tx;
+        tx.version = 1; tx.type = 0; tx.locktime = 0;
+        TxIn in;
+        in.prevout.hash = nth_id(i, 0x7e);
+        in.prevout.index = 0;
+        in.sequence = 0xffffffffu;
+        tx.vin.push_back(in);
+        TxOut out;
+        out.value = 1000;
+        tx.vout.push_back(out);
+        mp.add_dstx(tx);
+    }
+}
+
+} // namespace
+
+// (#2122) A txid has one FIFO entry in the prioritisation deltas. A block
+// erases a confirmed inject's delta and leaves its FIFO entry; when a rewind
+// records the delta again, that stale entry is removed first, so it cannot
+// end the new delta when it reaches the front of the FIFO.
+TEST(DashTxInject, ARewoundInjectDeltaOutlivesItsStaleFifoEntry)
+{
+    constexpr size_t kCap = Mempool::fee_delta_cap();
+    Key k(0xaf);
+    const uint256 prevX = prevhash(0x7f), prevS = prevhash(0x80);
+    const auto X = make_signed_spend(k, prevX, 100'000);   // fee 0
+    const auto S = make_signed_spend(k, prevS, 100'000);   // fee 0
+    const uint256 idX = dash_txid(X), idS = dash_txid(S);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prevX, 0), Coin(100'000, to_script(k.spk), 1, false));
+    utxo.add_coin(Outpoint(prevS, 0), Coin(100'000, to_script(k.spk), 1, false));
+    Mempool mp; mp.set_utxo(&utxo);
+    arm_script_check(mp);
+
+    ASSERT_EQ(mp.add_inject(X), Mempool::InjectGate::Ok);
+    dash::coin::BlockType b;
+    b.m_txs.push_back(X);
+    mp.remember_confirmed_injects(b, 101);
+    mp.remove_for_block(b);
+    ASSERT_TRUE(mp.inject_txids_in_pool().empty()) << "the block took X's delta";
+
+    // S: an inject that left the pool outside a block. Its delta stays, and
+    // inject_delta_txids_outside_pool shows when the FIFO ends it.
+    ASSERT_EQ(mp.add_inject(S), Mempool::InjectGate::Ok);
+    mp.remove_tx(idS);
+    record_fee_deltas(mp, 0, 100);
+
+    const auto back = mp.readmit_disconnected_injects(101);
+    ASSERT_EQ(back.readmitted.size(), 1u) << "a rewind puts X back with its delta";
+    ASSERT_EQ(mp.inject_txids_in_pool().size(), 1u);
+
+    // The FIFO holds S, 100 fillers, X. kCap - 50 more deltas end S and 51
+    // fillers; X's delta stands. A stale entry of X ahead of S would have
+    // ended X's delta first.
+    record_fee_deltas(mp, 100, static_cast<uint32_t>(kCap - 50));
+    const auto out = mp.inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(out.begin(), out.end(), idS), 0) << "the FIFO moved past S";
+    const auto live = mp.inject_txids_in_pool();
+    EXPECT_EQ(std::count(live.begin(), live.end(), idX), 1) << "X's delta, recorded after S, stands";
+}
+
+// (#2122) The same with a withdraw between: confirmed, put back by a rewind,
+// withdrawn, then resubmitted. The resubmit's delta keeps its full FIFO
+// lifetime; no FIFO entry of the earlier deltas is left to end it.
+TEST(DashTxInject, AWithdrawnRewoundInjectResubmitKeepsItsDelta)
+{
+    constexpr size_t kCap = Mempool::fee_delta_cap();
+    Key k(0xb0);
+    const uint256 prevX = prevhash(0x81), prevS = prevhash(0x82);
+    const auto X = make_signed_spend(k, prevX, 100'000);   // fee 0
+    const auto S = make_signed_spend(k, prevS, 100'000);   // fee 0
+    const uint256 idX = dash_txid(X), idS = dash_txid(S);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prevX, 0), Coin(100'000, to_script(k.spk), 1, false));
+    utxo.add_coin(Outpoint(prevS, 0), Coin(100'000, to_script(k.spk), 1, false));
+    Mempool mp; mp.set_utxo(&utxo);
+    arm_script_check(mp);
+
+    ASSERT_EQ(mp.add_inject(X), Mempool::InjectGate::Ok);
+    dash::coin::BlockType b;
+    b.m_txs.push_back(X);
+    mp.remember_confirmed_injects(b, 101);
+    mp.remove_for_block(b);
+    const auto back = mp.readmit_disconnected_injects(101);
+    ASSERT_EQ(back.readmitted.size(), 1u);
+    mp.withdraw_inject(idX);
+    ASSERT_FALSE(mp.get_entry(idX).has_value());
+    const auto none = mp.inject_delta_txids_outside_pool();
+    ASSERT_EQ(std::count(none.begin(), none.end(), idX), 0) << "withdrawn with its delta";
+
+    ASSERT_EQ(mp.add_inject(S), Mempool::InjectGate::Ok);
+    mp.remove_tx(idS);
+    record_fee_deltas(mp, 0, 100);
+    ASSERT_EQ(mp.add_inject(X), Mempool::InjectGate::Ok) << "resubmitted";
+
+    // The FIFO holds S, 100 fillers, X: as above.
+    record_fee_deltas(mp, 100, static_cast<uint32_t>(kCap - 50));
+    const auto out = mp.inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(out.begin(), out.end(), idS), 0) << "the FIFO moved past S";
+    const auto live = mp.inject_txids_in_pool();
+    EXPECT_EQ(std::count(live.begin(), live.end(), idX), 1) << "the resubmit's delta stands";
 }
 
 // ── N3 (c2wallet Scan & Plan): POST /api/tx-inject/validate, the dry run ────
