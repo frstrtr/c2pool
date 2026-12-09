@@ -1174,6 +1174,29 @@ TEST(FoundBlockImport, ARowAboveTheTipWaitsForTheChainToReachIt)
     EXPECT_EQ(r2["height"].get<uint64_t>(), 3200105u);
 }
 
+// header_chain_lookup, the lookup every embedded header chain gets, tells
+// the tip for a hash its chain does not hold: the rule above reads it.
+TEST(FoundBlockImport, TheHeaderChainLookupTellsTheTipForAnUnknownHash)
+{
+    struct TinyChain {
+        struct Entry {
+            uint32_t height{0};
+            uint256 block_hash;
+            struct { uint32_t m_timestamp{0}; uint32_t m_bits{0}; } header;
+        };
+        std::optional<Entry> get_header(const uint256&) const { return std::nullopt; }
+        std::optional<Entry> get_header_by_height(uint32_t) const { return std::nullopt; }
+        uint32_t height() const { return 812; }
+        bool is_synced() const { return true; }
+        uint32_t lowest_height() const { return 0; }
+    };
+    const TinyChain chain;
+    const auto lookup = fbi::header_chain_lookup(&chain);
+    const fbi::Header h = lookup.header(hash_of(0x51));
+    EXPECT_FALSE(h.known);
+    EXPECT_EQ(h.tip_height, 812u);
+}
+
 // The wait is bounded: a row more than kAboveTipMaxBlocks above the tip (a
 // share chain height in a block's place) is refused at once, a row past
 // kAboveTipMaxWaits passes is refused, and a row without a height cannot be
