@@ -9,7 +9,9 @@
 //
 //   [1] a lock not owned: nothing sent;
 //   [2] a lock on another mutex: nothing sent;
-//   [3] source: send_shares' body takes no lock on m_tracker_mutex;
+//   [3] source: send_shares' code names m_tracker_mutex only in the guard
+//       and calls no locking tracker accessor (read_tracker,
+//       tracker_shared_lock);
 //   [4] source: broadcast_share and readvertise_best_share each take the
 //       shared lock with try_to_lock and pass it to send_shares.
 //
@@ -106,9 +108,24 @@ int run_bip110_send_shares_lock_checks()
         const std::string send = body_of(src, "std::vector<uint256> NodeImpl::send_shares(");
         sexpect("[3] send_shares checks the caller's lock",
                 send.find("if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)") != std::string::npos);
-        sexpect("[3] send_shares takes no lock on m_tracker_mutex",
-                !send.empty() && send.find("lock(m_tracker_mutex") == std::string::npos
-                    && send.find("m_tracker_mutex.") == std::string::npos);
+        // Code only (// comments stripped): m_tracker_mutex appears once, in
+        // the guard; no tracker accessor that locks.
+        std::string code;
+        {
+            std::istringstream lines(send);
+            std::string line;
+            while (std::getline(lines, line))
+                code += line.substr(0, line.find("//")) + "\n";
+        }
+        std::size_t mentions = 0;
+        for (auto at = code.find("m_tracker_mutex"); at != std::string::npos;
+             at = code.find("m_tracker_mutex", at + 1))
+            ++mentions;
+        sexpect("[3] send_shares takes no lock on m_tracker_mutex (named only in the guard)",
+                !code.empty() && mentions == 1);
+        sexpect("[3] send_shares calls no locking tracker accessor",
+                code.find("read_tracker(") == std::string::npos
+                    && code.find("tracker_shared_lock(") == std::string::npos);
 
         const std::string take = "std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);";
         const std::string pass = "send_shares(peer, to_send, lock)";
