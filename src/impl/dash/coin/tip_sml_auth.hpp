@@ -109,6 +109,62 @@ inline TipHeaderLookup classify_tip_header(uint32_t best_height,
     return r;
 }
 
+/// The base of a getmnlistd whose target is a tip. Dash Core answers a
+/// getmnlistd only when its base is on its active chain and not above the
+/// target (evo/smldiff.cpp BuildSimplifiedMNListDiff); for any other base it
+/// sends no reply (net_processing.cpp).
+struct TipAskPlan {
+    enum class Kind : uint8_t {
+        Skip,         // send no getmnlistd
+        Incremental,  // base = the held block
+        Full,         // base = ZERO: the full list at the target
+    };
+    Kind    kind{Kind::Full};
+    uint256 base;   // the held block for Incremental, ZERO otherwise
+};
+
+inline const char* tip_ask_kind_name(TipAskPlan::Kind k)
+{
+    switch (k) {
+    case TipAskPlan::Kind::Skip:        return "skip";
+    case TipAskPlan::Kind::Incremental: return "incremental";
+    case TipAskPlan::Kind::Full:        return "full";
+    }
+    return "unknown";
+}
+
+/// The plan for the next tip getmnlistd. `held` is the block the SML is
+/// current at (ZERO: nothing held). `held_status` is the best-chain lookup of
+/// (held, held height); nullopt when it cannot be read (lookup unset, or the
+/// held height is not known).
+///   nothing held                 -> Full (the cold path);
+///   NotYetHeld (the held height
+///   is above the best header)    -> Skip: the held list is ahead of the
+///                                   headers, and a base above the target is
+///                                   never answered;
+///   NotOnBestChain (another
+///   header at the held height)   -> Full: a base off the best chain is never
+///                                   answered;
+///   Held, or no status           -> Incremental from the held block.
+inline TipAskPlan plan_tip_ask(const uint256& held,
+                               const std::optional<TipHeaderLookup::Status>& held_status)
+{
+    TipAskPlan p;
+    p.kind = TipAskPlan::Kind::Full;
+    p.base = uint256::ZERO;
+    if (held.IsNull()) return p;
+    if (held_status) {
+        switch (*held_status) {
+        case TipHeaderLookup::Status::NotYetHeld:     p.kind = TipAskPlan::Kind::Skip; return p;
+        case TipHeaderLookup::Status::NotOnBestChain: return p;
+        case TipHeaderLookup::Status::Held:           break;
+        }
+    }
+    p.kind = TipAskPlan::Kind::Incremental;
+    p.base = held;
+    return p;
+}
+
 /// Result of the cbTx checks, in the order they run.
 enum class CbTxProof : uint8_t {
     Proven,

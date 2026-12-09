@@ -9632,15 +9632,24 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // longer strand the request base ahead of the cursor (the
                 // reception-time sml_base tracker's latch); the next advance
                 // re-requests the same contiguous span and is accepted.
+                // The base comes from the maintainer's plan (next_tip_ask),
+                // never from sml_current_hash() directly: Dash Core answers a
+                // getmnlistd only when its base is on its active chain and
+                // not above the target. Held block above the header tip (a
+                // warm restart before the headers catch up): no ask. Another
+                // header at the held height: the full list (ZERO base), one
+                // at a time. Otherwise incremental from the held block.
                 if (cp && m) {
-                    cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                    const dash::coin::TipAskPlan ask = m->next_tip_ask();
+                    const bool send_ask = ask.kind != dash::coin::TipAskPlan::Kind::Skip;
+                    if (send_ask) cp->send_getmnlistd(ask.base, new_tip);
                     // A second peer at the same moment: the primary may not
                     // have the block yet and then never answers (see
                     // CoinClient::send_getmnlistd_second). Only at the live
                     // tip: during header catch-up each batch tip would double
                     // a diff that can span days.
-                    if (hc->is_synced())
-                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
+                    if (send_ask && hc->is_synced())
+                        cp->send_getmnlistd_second(ask.base, new_tip);
                 }
                 // #739 + stale-payee window close: event-driven stale-work
                 // notify. INVALIDATE the template cache FIRST (mirrors the
@@ -9911,7 +9920,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // handshake the maintainer is cold (cursor == ZERO) so this is
                 // the full cold snapshot; a reconnect after some sync re-requests
                 // from exactly what the SML has applied, never a stranded base.
-                cp->send_getmnlistd(maint ? maint->sml_current_hash() : uint256::ZERO, tip);
+                // The base follows the maintainer's plan (next_tip_ask), as on
+                // a header tip change: no ask while a restored SML is above the
+                // header tip, the full list when its block is off the best chain.
+                dash::coin::TipAskPlan hs_ask;   // no maintainer: Full, ZERO base
+                if (maint) hs_ask = maint->next_tip_ask();
+                if (hs_ask.kind != dash::coin::TipAskPlan::Kind::Skip)
+                    cp->send_getmnlistd(hs_ask.base, tip);
                 // E-SUPERBLOCK govsync PRIME: NOT driven from here. The prime is
                 // emitted per session by the coin-P2P verack handler, beside its
                 // getsporks leg (routing class 3), so EVERY handshaked peer — the

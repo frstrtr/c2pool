@@ -900,8 +900,8 @@ TEST(DashCoinStateMaintainer, MainDashWiresClockTickAndSecondTipAsk) {
     // cannot stop the clock (the first async_wait is the one in the handler).
     EXPECT_LT(rearm, tick) << "re-arm the timer before calling on_clock_tick()";
     // The second tip ask only at the live tip (not during header catch-up).
-    EXPECT_NE(code.find("if (hc->is_synced())\n"
-                        "                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip)"),
+    EXPECT_NE(code.find("if (send_ask && hc->is_synced())\n"
+                        "                        cp->send_getmnlistd_second(ask.base, new_tip)"),
               std::string::npos)
         << "the tip-change path must ask a second peer, and only when synced";
 }
