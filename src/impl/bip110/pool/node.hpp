@@ -12,6 +12,7 @@
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
+#include <pool/share_download.hpp>
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -487,6 +489,12 @@ public:
     void schedule_download_retry(const uint256& target_hash);
     void run_download_retries();
     void arm_download_retry_timer();
+
+    /// Whether the share chain holds `hash`, read under the tracker's reader
+    /// discipline: the compute thread directly, any other thread under a
+    /// shared try-lock (never a wait). nullopt while the lock is busy. The
+    /// caller must not hold m_tracker_mutex unless it is the compute thread.
+    std::optional<bool> chain_contains(const uint256& hash);
 
     /// Return the best VERIFIED share head for work/template selection, or
     /// uint256::ZERO when no verified chain exists yet and peers are connected
