@@ -45,6 +45,7 @@
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/ltc/catalog_defaults.hpp>  // M0b L0 compiled defaults
+#include <impl/ltc/host_port_args.hpp>  // stratum.bind [HOST:]PORT split (#965)
 #include <impl/ltc/stratum_defaults.hpp>  // LTC StratumConfig before CLI/YAML (zombie protections)
 #include <core/log.hpp>
 #include <core/uint256.hpp>
@@ -2480,11 +2481,8 @@ int main(int argc, char* argv[]) {
                                                    stratum_http_limits.per_ip);
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind")) {
-            std::string v = rc.get_string("stratum.bind").value_or("");
-            auto colon = v.rfind(':'); std::string p = (colon == std::string::npos) ? v : v.substr(colon + 1);
-            if (!p.empty()) stratum_port = std::stoi(p);
-        }
+        if (rc.file_set("stratum.bind"))   // [HOST:]PORT, port used (#965)
+            ltc::stratum_bind_port_setting(rc.get_string("stratum.bind").value_or(""), stratum_port);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.give_author_pct"))    dev_donation   = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);

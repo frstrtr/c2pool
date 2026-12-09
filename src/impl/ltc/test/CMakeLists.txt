@@ -638,6 +638,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
         header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
+        host_port_args_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
