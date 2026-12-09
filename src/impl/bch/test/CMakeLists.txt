@@ -404,6 +404,14 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # #2250 stale_info report KAT (stale_report_kat_test.cpp): the oracle table,
+    # the DOA rule, the ledger over a parent map and a real bch::ShareTracker,
+    # and the pool_entrypoint / work_source wiring. Same target; main() calls
+    # run_stale_report_checks(). The verify-side commitment case lives in
+    # v35_gentx_kat_test.cpp (LocalShareCommitsItsStaleInfo).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE stale_report_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_WORK_SOURCE_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/stratum/work_source.cpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,

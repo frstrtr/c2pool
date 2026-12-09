@@ -88,6 +88,7 @@ int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
+int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 
 int main() {
     boost::asio::io_context ioc;
@@ -217,6 +218,9 @@ int main() {
 
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
+
+    // #2250: own orphan/DOA report in the stale_info byte of minted shares.
+    failures += run_stale_report_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

@@ -43,6 +43,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef BCH_V35_KAT_DIR
@@ -393,6 +394,73 @@ void LocalShareIsVerifiable()
     CHECK(refused.IsNull(), "a P2WPKH payout must not be minted into a v35 share");
 }
 
+// #2250: a share's stale_info byte is committed by its ref_hash. Our own
+// share minted with 253 (orphan) or 254 (doa) carries the byte and passes
+// verify_share(); the same share with any other byte does not (the rebuilt
+// gentx no longer matches the header the share's hash commits to).
+void LocalShareCommitsItsStaleInfo()
+{
+    const std::pair<bch::StaleInfo, bch::StaleInfo> cases[] = {
+        {bch::StaleInfo::orphan, bch::StaleInfo::none},
+        {bch::StaleInfo::doa,    bch::StaleInfo::orphan},
+    };
+    for (const auto& [minted_byte, other_byte] : cases)
+    {
+        bch::ShareTracker tracker;
+        build(tracker, dup_rows(), /*with_tip=*/false);
+        const uint256 prev = u256(kParentHash);
+
+        bch::coin::SmallBlockHeaderType hdr;
+        hdr.m_version = 0x20000000;
+        hdr.m_previous_block = u256("000000000000000001a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708");
+        hdr.m_timestamp = static_cast<uint32_t>(std::time(nullptr));
+        hdr.m_bits = kBlockBits;
+        const BaseScript coinbase(std::vector<unsigned char>{0x03, 0x6e, 0xf0, 0x0e, 0x04, 's', 't', 'l', '!'});
+        constexpr uint32_t kEasyBits = 0x207fffff;
+
+        uint256 created;
+        for (uint32_t nonce = 0; nonce < 128 && created.IsNull(); ++nonce)
+        {
+            hdr.m_nonce = nonce;
+            created = bch::create_local_share_v35(
+                tracker, hdr, coinbase, kSubsidy, prev, {}, unhex(X_SCRIPT), /*donation*/ 66,
+                minted_byte, false, {}, {}, uint256(), kEasyBits, kEasyBits);
+        }
+        REQUIRE(!created.IsNull(), "create_local_share_v35 produced no share in 128 nonces");
+
+        bool ran = false;
+        tracker.chain.get_share(created).invoke([&](auto* obj) {
+            using ST = std::remove_pointer_t<decltype(obj)>;
+            if constexpr (std::is_same_v<ST, bch::PaddingBugfixShare>)
+            {
+                ran = true;
+                CHECK(obj->m_stale_info == minted_byte,
+                      "the share carries byte " << static_cast<int>(minted_byte));
+                uint256 verified;
+                try {
+                    verified = bch::verify_share(*obj, tracker);
+                } catch (const std::exception& e) {
+                    CHECK(false, "verify_share threw on the share as minted: " << e.what());
+                }
+                CHECK(verified == created, "byte " << static_cast<int>(minted_byte)
+                      << ": recomputed " << verified.GetHex() << " != created " << created.GetHex());
+
+                ST other = *obj;
+                other.m_stale_info = other_byte;
+                bool refused = false;
+                try {
+                    refused = !(bch::verify_share(other, tracker) == created);
+                } catch (const std::exception&) {
+                    refused = true;
+                }
+                CHECK(refused, "the share with byte " << static_cast<int>(other_byte)
+                      << " instead of " << static_cast<int>(minted_byte) << " still verifies");
+            }
+        });
+        CHECK(ran, "created share is not a v35 share");
+    }
+}
+
 void run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -415,5 +483,6 @@ int run_v35_gentx_kat_checks()
     run_case("RealShareGentxMatchesPublicNode", RealShareGentxMatchesPublicNode);
     run_case("TwoAddressesOneScriptStaySeparate", TwoAddressesOneScriptStaySeparate);
     run_case("LocalShareIsVerifiable", LocalShareIsVerifiable);
+    run_case("LocalShareCommitsItsStaleInfo", LocalShareCommitsItsStaleInfo);
     return g_failures;
 }
