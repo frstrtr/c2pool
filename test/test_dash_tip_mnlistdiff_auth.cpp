@@ -2139,7 +2139,7 @@ TEST(DashTipMnlistdiffAuth, K8_ShadowHeldOffBestChainHealsOnlyWithAProvenFullLis
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// P1-P4: park and retry.
+// P1-P5, N11: park and retry.
 // ════════════════════════════════════════════════════════════════════════
 TEST(DashTipMnlistdiffAuth, P1_ParkedThenAppliedWhenHeaderConnects)
 {
@@ -2305,6 +2305,110 @@ TEST(DashTipMnlistdiffAuth, P5_HeightAboveBestHeaderTakesTheParkSlot)
     EXPECT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync);
 }
 
+// N11: a parked diff retried after the header tip moved past its target. A
+// warm restore with no stored height (restore_sml_height(0)): an SML is held
+// at H, its height unpaired, and the held block is the best-chain header at
+// H. A diff we asked for, (held, T1) with T1 at H+1, arrives before its
+// header and is parked. One header tip change then brings T1 and T2 (H+2),
+// so the header tip is T2 when the parked diff is retried. It is no longer a
+// diff asked for the header tip:
+//   * refused NotNewer, counted as solicited; nothing else is counted;
+//   * state unchanged: no SML, quorum or height change, the height still
+//     unpaired, no persist, no notify, no copy, no re-ask, no full resync,
+//     nothing parked, the re-ask budget unchanged;
+//   * the header tip ask main_dash sends next (next_tip_ask for T2) goes out,
+//     Incremental from the held block, and its reply (held, T2), asked for
+//     and to the header tip, is applied and pairs the height at H+2.
+// Control: the same parked diff retried while the header tip is T1 is
+// applied and pairs the height at H+1.
+TEST(DashTipMnlistdiffAuth, N11_ParkedDiffRetriedAfterTheHeaderTipMovedRefused)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    Rig done;
+    apply_fixture(done, fx);
+    const CSimplifiedMNListDiff t1 = no_change_incremental(fx, h256(0xF9), kFixHeight + 1);
+    const CSimplifiedMNListDiff t2 = no_change_incremental(fx, h256(0xFA), kFixHeight + 2);
+
+    {   // control: the header tip is T1 at the retry
+        Rig ctl;
+        warm_restore(ctl, done, fx.blockHash, 0);
+        ASSERT_FALSE(ctl.m.sml_height_paired());
+        ctl.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));
+        ctl.ctx = TipDiffContext{"peerA:19999", true};
+        ctl.m.on_mnlistdiff(t1);   // its header is not held yet
+        ASSERT_TRUE(ctl.m.has_parked_tip_diff());
+        ctl.chain.hold(kFixHeight + 1, t1.blockHash, proof_root(t1));
+        ASSERT_EQ(ctl.chain.tip_hash(), t1.blockHash);
+        ctl.m.on_header_tip_changed();
+        EXPECT_EQ(ctl.st.sml_current_hash(), t1.blockHash);
+        EXPECT_EQ(ctl.m.sml_current_height(), kFixHeight + 1);
+        EXPECT_TRUE(ctl.m.sml_height_paired());
+        EXPECT_FALSE(ctl.m.has_parked_tip_diff());
+        const auto& c = ctl.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.park_retries, 1u);
+        EXPECT_EQ(total_refusals(c), 0u);
+        EXPECT_EQ(c.copies, 1u);
+    }
+
+    Rig r;
+    warm_restore(r, done, fx.blockHash, 0);
+    ASSERT_FALSE(r.m.sml_height_paired());
+    r.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));   // the held block is on the best chain
+    ASSERT_EQ(r.chain.tip_hash(), fx.blockHash);
+
+    const Snap before = snap(r);
+    const int persists0 = r.persists;
+    const int dirty0    = r.dirty;
+    r.ctx = TipDiffContext{"peerA:19999", true};
+    r.m.on_mnlistdiff(t1);   // its header is not held yet: parked
+    ASSERT_TRUE(r.m.has_parked_tip_diff());
+    ASSERT_EQ(r.m.parked_tip_diff_height(), kFixHeight + 1);
+    expect_unchanged(before, snap(r));
+
+    // One header tip change brings T1 and T2: the header tip is T2.
+    r.chain.hold(kFixHeight + 1, t1.blockHash, proof_root(t1));
+    r.chain.hold(kFixHeight + 2, t2.blockHash, proof_root(t2));
+    ASSERT_EQ(r.chain.tip_hash(), t2.blockHash);
+    r.now += 5;
+    r.m.on_header_tip_changed();
+
+    expect_unchanged(before, snap(r));
+    EXPECT_EQ(r.st.sml_current_hash(), fx.blockHash);
+    EXPECT_FALSE(r.m.sml_height_paired());
+    EXPECT_EQ(r.persists, persists0);
+    EXPECT_EQ(r.dirty, dirty0);
+    EXPECT_FALSE(r.m.has_parked_tip_diff());
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.parked, 1u);
+        EXPECT_EQ(c.park_retries, 1u);
+        EXPECT_EQ(c.proven, 1u);
+        EXPECT_EQ(c.refused_not_newer, 1u);
+        EXPECT_EQ(c.refused_unsolicited, 0u);
+        EXPECT_EQ(total_refusals(c), 1u);
+        EXPECT_EQ(c.copies, 0u);
+    }
+    EXPECT_EQ(r.rerequests, 0);
+    EXPECT_EQ(r.full_resyncs, 0);
+    EXPECT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync);
+
+    // The header tip ask for T2, sent by main_dash after on_header_tip_changed().
+    const TipAskPlan ask = r.m.next_tip_ask(t2.blockHash);
+    EXPECT_EQ(ask.kind, TipAskPlan::Kind::Incremental);
+    EXPECT_EQ(ask.base, fx.blockHash);
+    // Its reply: asked for, and its target is the header tip.
+    r.ctx = TipDiffContext{"peerA:19999", true};
+    r.m.on_mnlistdiff(t2);
+    EXPECT_EQ(r.st.sml_current_hash(), t2.blockHash);
+    EXPECT_EQ(r.m.sml_current_height(), kFixHeight + 2);
+    EXPECT_TRUE(r.m.sml_height_paired());
+    const auto& c = r.m.tip_diff_auth_counters();
+    EXPECT_EQ(c.refused_not_newer, 1u);
+    EXPECT_EQ(total_refusals(c), 1u);
+    EXPECT_EQ(c.copies, 1u);
+    EXPECT_EQ(r.rerequests, 0);
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // S1-S3: Shadow behaves exactly like master and only counts.
 // ════════════════════════════════════════════════════════════════════════
@@ -2428,6 +2532,33 @@ TEST(DashTipMnlistdiffAuth, S6_ShadowUnparseableTailWithUnbackedHeightStillWipes
     EXPECT_EQ(c.shadow_checked, 2u);
     EXPECT_EQ(c.shadow_unsolicited, 1u);
     EXPECT_EQ(total_refusals(c), 0u);
+}
+
+// S7: Shadow reads the diff's own context for its two counters that depend
+// on it. A proven-shape diff whose header is not held yet counts in
+// shadow_would_park only when it was asked for (Strict parks a solicited diff
+// and drops an unsolicited one), and shadow_unsolicited counts only a diff
+// that was not asked for. Nothing is parked or refused in Shadow.
+TEST(DashTipMnlistdiffAuth, S7_ShadowParkAndUnsolicitedCountsReadTheDiffContext)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    for (const bool solicited : {false, true}) {
+        SCOPED_TRACE(solicited ? "asked for" : "not asked for");
+        Rig r(SmlAuthMode::Shadow);
+        apply_fixture(r, fx);   // asked for (the Rig default context)
+        r.ctx = TipDiffContext{"peerA:19999", solicited};
+        r.m.on_mnlistdiff(no_change_incremental(fx, h256(0xFB), kFixHeight + 1));   // header not held
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.shadow_checked, 2u);
+        EXPECT_EQ(c.shadow_would_park, solicited ? 1u : 0u);
+        EXPECT_EQ(c.shadow_unsolicited, solicited ? 0u : 1u);
+        EXPECT_EQ(c.shadow_would_refuse_proof, 0u);
+        EXPECT_EQ(c.shadow_would_refuse_not_best, 0u);
+        EXPECT_EQ(c.parked, 0u);
+        EXPECT_EQ(c.dropped_unsolicited_not_held, 0u);
+        EXPECT_FALSE(r.m.has_parked_tip_diff());
+        EXPECT_EQ(total_refusals(c), 0u);
+    }
 }
 
 TEST(DashTipMnlistdiffAuth, S3_ShadowTailFailureStillWipesAndResyncs)
@@ -2561,7 +2692,7 @@ TEST(DashTipMnlistdiffAuth, A4_BoundEvictsOldest)
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// W1/W2: source pins.
+// W1-W5: source pins.
 // ════════════════════════════════════════════════════════════════════════
 TEST(DashTipMnlistdiffAuth, W1_MainDashWiresTheProofHookAndRetry)
 {
@@ -2651,4 +2782,24 @@ TEST(DashTipMnlistdiffAuth, W4_MainDashStatesThePurposeOfEveryGetmnlistd)
         << "every send with a purpose argument states it";
     EXPECT_EQ(count_of(code, "dash::coin::AskPurpose::Historical"), 4u)
         << "the four historical sends, and no other, are Historical";
+}
+
+// W5: source pin over the two NotNewer inputs main_dash sets and no unit
+// harness reaches. The header tip source returns the hash of
+// HeaderChain::tip(), and a null hash when there is no tip. The warm restore
+// takes the SML height from SMLDb's stored best height. Each is set in one
+// place.
+TEST(DashTipMnlistdiffAuth, W5_MainDashHeaderTipSourceAndRestoredHeight)
+{
+    const std::string code = without_whitespace(read_source(DASH_MAIN_SRC));
+    for (const char* needle : {
+             "maintainer->set_best_header_tip_fn([hc=header_chain.get()](){"
+             "autotip_entry=hc->tip();"
+             "returntip_entry?tip_entry->hash:uint256::ZERO;});",
+             "maintainer->restore_sml_height(sml_db->get_best_height());",
+         }) {
+        EXPECT_NE(code.find(needle), std::string::npos) << "main_dash.cpp lacks: " << needle;
+    }
+    EXPECT_EQ(count_of(code, "set_best_header_tip_fn("), 1u);
+    EXPECT_EQ(count_of(code, "restore_sml_height("), 1u);
 }
