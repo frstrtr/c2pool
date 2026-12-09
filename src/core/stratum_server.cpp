@@ -1166,6 +1166,15 @@ size_t StratumServer::get_session_count() const
     return sessions_.size();
 }
 
+size_t StratumServer::get_live_session_count() const
+{
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    size_t n = 0;
+    for (const auto& s : sessions_)
+        if (s->is_connected()) ++n;
+    return n;
+}
+
 size_t StratumServer::drop_sessions(size_t n)
 {
     if (n == 0) return 0;
