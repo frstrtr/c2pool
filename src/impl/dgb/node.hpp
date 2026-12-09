@@ -186,6 +186,15 @@ protected:
         NetService addr;
     };
     std::vector<PendingShareBatch> m_pending_adds;
+    // Cap on m_pending_adds (the LTC/BTC value). The queue is drained only by
+    // a cycle's IO phase, so a slow or stuck think() used to let it grow with
+    // every batch a peer sent, each holding its deserialised shares. At the
+    // cap the OLDEST queued batch is dropped for the incoming one (as LTC):
+    // the newest batches extend the current tip, and the dropped shares are
+    // asked for again when think() next finds their children without parents.
+    static constexpr size_t MAX_PENDING_ADDS = 256;
+    // Batches dropped at the cap (0 on a healthy node). IO thread.
+    uint64_t m_pending_adds_dropped = 0;
 
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).

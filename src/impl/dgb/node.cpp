@@ -539,6 +539,24 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // clean_tracker() freed from it. Released just before run_think().
     std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
+        // Backpressure: the queue is bounded (MAX_PENDING_ADDS, node.hpp).
+        // At the cap the OLDEST queued batch makes room for this one.
+        if (m_pending_adds.size() >= MAX_PENDING_ADDS) {
+            auto& oldest = m_pending_adds.front();
+            LOG_WARNING << "[ASYNC-DEFER] BACKPRESSURE: pending_adds at cap ("
+                        << m_pending_adds.size() << "/" << MAX_PENDING_ADDS
+                        << "), dropping OLDEST queued batch (" << oldest.data->m_items.size()
+                        << " shares from " << oldest.addr.to_string() << ") to admit "
+                        << data.m_items.size() << " newer shares from " << addr.to_string()
+                        << " — think() may be slow";
+            // A queued batch was never offered to the tracker: it is the only
+            // owner of its share objects, so they are freed with it.
+            for (auto& dropped : oldest.data->m_items)
+                dropped.destroy();
+            m_pending_adds.erase(m_pending_adds.begin());
+            ++m_pending_adds_dropped;
+            // fall through: the incoming batch is queued below
+        }
         LOG_INFO << "[ASYNC-DEFER] processing_shares_phase2: mutex busy, queuing "
                  << data.m_items.size() << " shares from " << addr.to_string()
                  << " (pending=" << m_pending_adds.size() + 1 << ")";
