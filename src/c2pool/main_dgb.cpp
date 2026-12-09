@@ -896,7 +896,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             if (rpc_conf.port == 0)
                 rpc_conf.port = testnet ? dgb::CoinParams::TESTNET_RPC_PORT
                                         : dgb::CoinParams::MAINNET_RPC_PORT;
-            dgb::coin::apply_endpoint_override(rpc_endpoint, rpc_conf);
+            if (auto warn = dgb::coin::apply_endpoint_override(rpc_endpoint, rpc_conf))
+                LOG_WARNING << "[DGB] --coin-rpc " << rpc_endpoint << ": " << *warn;
         }
     }
     std::unique_ptr<dgb::coin::NodeRPC> rpc;
@@ -906,7 +907,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                                                   /*dev_relax_algo_softforks=*/dev_relax_algo_softforks);
         rpc->connect(NetService(rpc_conf.host, rpc_conf.port), rpc_conf.userpass());
         std::cout << "[DGB] external-daemon submit arm ARMED: NodeRPC -> "
-                  << rpc_conf.host << ":" << rpc_conf.port
+                  << core::format_host_port(rpc_conf.host, rpc_conf.port)
                   << " (creds from digibyte.conf)" << std::endl;
     } else {
         std::cout << "[DGB] external-daemon submit arm UNARMED "
@@ -1863,7 +1864,7 @@ int run_node(const core::CoinParams& params, bool testnet,
             });
         work_source->set_gbt_poller_bound(true);
         gbt_poller->start();
-        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << rpc_conf.host << ":" << rpc_conf.port
+        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << core::format_host_port(rpc_conf.host, rpc_conf.port)
                   << ", every 2 s): its template, and its transactions when it agrees with the header chain"
                   << std::endl;
     } else {

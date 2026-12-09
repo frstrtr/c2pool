@@ -1151,15 +1151,19 @@ int main(int argc, char* argv[])
                               : (testnet4 ? 48332
                                           : (testnet ? 18332 : 8332));
             }
-            btc::coin::apply_endpoint_override(rpc_endpoint, rpc_conf);
-        } else {
-            // No conf creds; --coin-rpc alone still lets an operator point the
-            // endpoint, but without user/pass the arm cannot fire.
-            btc::coin::apply_endpoint_override(rpc_endpoint, rpc_conf);
         }
+        // --coin-rpc HOST[:PORT] / [V6]:PORT. Without conf creds it still sets the
+        // endpoint, but without user/pass the arm cannot fire.
+        if (auto warn = btc::coin::apply_endpoint_override(rpc_endpoint, rpc_conf))
+            LOG_WARNING << "[BTC] --coin-rpc " << rpc_endpoint << ": " << *warn;
         if (rpc_conf.armed()) {
             coin_node.arm_submit_rpc(NetService(rpc_conf.host, rpc_conf.port),
                                      rpc_conf.userpass());
+        } else if (!rpc_endpoint.empty()) {
+            LOG_INFO << "[BTC] submitblock RPC backup UNARMED: --coin-rpc "
+                     << core::format_host_port(rpc_conf.host, rpc_conf.port)
+                     << " set, no bitcoin.conf creds; embedded P2P relay is the only "
+                        "broadcast arm";
         } else {
             LOG_INFO << "[BTC] submitblock RPC backup UNARMED "
                         "(no bitcoin.conf creds; embedded P2P relay is the only "

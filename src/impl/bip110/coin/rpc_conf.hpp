@@ -20,8 +20,10 @@
 // ---------------------------------------------------------------------------
 
 #include <core/host_port.hpp>
+#include <core/host_port_diag.hpp>
 #include <cstdint>
 #include <fstream>
+#include <optional>
 #include <string>
 
 namespace bip110
@@ -103,15 +105,18 @@ inline bool load_rpc_conf(const std::string& path, RpcConf& out)
 // no secret, so it is safe on the process table. Split by core::parse_host_port:
 // "HOST:PORT", "[V6]:PORT", "[V6]", a bare "HOST" and a bare "V6" (two or more
 // colons, no brackets) are accepted; a form without a port leaves the port at
-// whatever the conf/default supplied; an empty argument is a no-op.
-inline void apply_endpoint_override(const std::string& hostport, RpcConf& out)
+// whatever the conf/default supplied; an empty argument is a no-op. Returns
+// core::host_port_warning(hostport): the part of the value that was ignored
+// (a rejected port, an unclosed '[', text after ']'), for the caller to log.
+inline std::optional<std::string> apply_endpoint_override(const std::string& hostport, RpcConf& out)
 {
-    if (hostport.empty()) return;
+    if (hostport.empty()) return std::nullopt;
     const auto hp = core::parse_host_port(hostport);
     out.host = hp.host;
     // Junk port (e.g. --coin-rpc host:notaport) is IGNORED, never a throw/abort:
     // the port stays unchanged so the conf/default value stands.
     if (hp.port) out.port = *hp.port;
+    return core::host_port_warning(hostport);
 }
 
 } // namespace coin

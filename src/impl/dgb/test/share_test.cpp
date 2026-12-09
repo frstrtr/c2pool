@@ -519,6 +519,43 @@ TEST(DGB_rpc_conf, EndpointOverrideIPv6)
     EXPECT_TRUE(c.armed());
 }
 
+// #965: ":PORT" sets an empty host and the port (Core: ":8333" -> "", 8333);
+// a value with an ignored part returns the warning main_dgb logs.
+TEST(DGB_rpc_conf, EndpointOverrideColonPortAndWarnings)
+{
+    dgb::coin::RpcConf c;
+    c.user = "u"; c.pass = "p"; c.port = 14024; c.host = "127.0.0.1";
+
+    EXPECT_FALSE(dgb::coin::apply_endpoint_override(":15001", c).has_value());
+    EXPECT_EQ(c.host, "");
+    EXPECT_EQ(c.port, 15001u);
+
+    EXPECT_FALSE(dgb::coin::apply_endpoint_override("[2001:db8::7]:15002", c).has_value());
+    EXPECT_EQ(c.port, 15002u);
+    EXPECT_FALSE(dgb::coin::apply_endpoint_override("example.host", c).has_value());
+
+    auto w = dgb::coin::apply_endpoint_override("10.0.0.9:+80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "port \"+80\" ignored (not 1..65535)");
+    EXPECT_EQ(c.host, "10.0.0.9");
+    EXPECT_EQ(c.port, 15002u);
+
+    w = dgb::coin::apply_endpoint_override("10.0.0.9: 80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(c.port, 15002u);
+
+    w = dgb::coin::apply_endpoint_override("[::1]x80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "text after ']' ignored");
+    EXPECT_EQ(c.host, "::1");
+
+    w = dgb::coin::apply_endpoint_override("[::1", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "unclosed '['");
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 15002u);
+}
+
 // ----------------------------------------------------------------------------
 // AutoRatchet (mint-side share-version ratchet) — Phase B pool/share.
 // Bucket-2 v36-native shared structure (standardized cross-coin toward v37).

@@ -14,9 +14,11 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include <core/host_port.hpp>
+#include <core/host_port_diag.hpp>
 #include <impl/bip110/coin/rpc_conf.hpp>
 
 namespace {
@@ -179,6 +181,59 @@ TEST(HostPort, BitcoinCoreSplitHostPortVectors)
     }
 }
 
+// Port text with a sign or a space, and garbled brackets: no port; the host
+// is the text before the separating colon / inside the brackets.
+TEST(HostPort, SignSpaceAndBracketEdges)
+{
+    auto r = parse_host_port("host:+80");
+    EXPECT_EQ(r.host, "host");
+    EXPECT_FALSE(r.port.has_value());
+    r = parse_host_port("host: 80");
+    EXPECT_EQ(r.host, "host");
+    EXPECT_FALSE(r.port.has_value());
+    r = parse_host_port("[::1]x80");
+    EXPECT_EQ(r.host, "::1");
+    EXPECT_FALSE(r.port.has_value());
+    r = parse_host_port("[::1");
+    EXPECT_EQ(r.host, "::1");
+    EXPECT_FALSE(r.port.has_value());
+    r = parse_host_port("[::1]:");
+    EXPECT_EQ(r.host, "::1");
+    EXPECT_FALSE(r.port.has_value());
+}
+
+TEST(HostPort, WarningNamesTheIgnoredPart)
+{
+    using core::host_port_warning;
+    EXPECT_EQ(host_port_warning("[::1"), std::optional<std::string>("unclosed '['"));
+    EXPECT_EQ(host_port_warning("[::1]x80"), std::optional<std::string>("text after ']' ignored"));
+    EXPECT_EQ(host_port_warning("host:+80"),
+              std::optional<std::string>("port \"+80\" ignored (not 1..65535)"));
+    EXPECT_EQ(host_port_warning("host: 80"),
+              std::optional<std::string>("port \" 80\" ignored (not 1..65535)"));
+    EXPECT_EQ(host_port_warning("10.0.0.9:notaport"),
+              std::optional<std::string>("port \"notaport\" ignored (not 1..65535)"));
+    EXPECT_EQ(host_port_warning("[::1]:0"),
+              std::optional<std::string>("port \"0\" ignored (not 1..65535)"));
+    EXPECT_EQ(host_port_warning("host:70000"),
+              std::optional<std::string>("port \"70000\" ignored (not 1..65535)"));
+    // nothing ignored: no warning (an empty port is "no port")
+    for (const char* ok : {"", "host", "host:80", "1.2.3.4:8332", ":18332", "[::1]",
+                           "[::1]:8332", "::1", "2001:db8::1:8332", "host:", "[::1]:"})
+    {
+        SCOPED_TRACE(ok);
+        EXPECT_FALSE(host_port_warning(ok).has_value());
+    }
+}
+
+TEST(HostPort, FormatBracketsV6)
+{
+    EXPECT_EQ(core::format_host_port("1.2.3.4", 8332), "1.2.3.4:8332");
+    EXPECT_EQ(core::format_host_port("node.example", 80), "node.example:80");
+    EXPECT_EQ(core::format_host_port("2001:db8::1", 8332), "[2001:db8::1]:8332");
+    EXPECT_EQ(core::format_host_port("::1", 18443), "[::1]:18443");
+}
+
 // Call-site pin: bip110::coin::apply_endpoint_override (--coin-rpc). The bip110
 // lane has no gtest target and the header depends on std + core/host_port.hpp
 // only, so its pin rides core_test.
@@ -217,6 +272,20 @@ TEST(HostPort, Bip110CoinRpcEndpointOverride)
     bip110::coin::apply_endpoint_override("", c);
     EXPECT_EQ(c.host, "10.0.0.9");
     EXPECT_EQ(c.port, 8332);
+
+    // ":PORT": empty host, port set (Core: ":8333" -> "", 8333)
+    EXPECT_FALSE(bip110::coin::apply_endpoint_override(":18332", c).has_value());
+    EXPECT_EQ(c.host, "");
+    EXPECT_EQ(c.port, 18332);
+
+    // the ignored part comes back for the caller to log
+    EXPECT_TRUE(bip110::coin::apply_endpoint_override("[::1]x80", c).has_value());
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 18332);
+    EXPECT_TRUE(bip110::coin::apply_endpoint_override("10.0.0.9:+80", c).has_value());
+    EXPECT_EQ(c.host, "10.0.0.9");
+    EXPECT_EQ(c.port, 18332);
+    EXPECT_FALSE(bip110::coin::apply_endpoint_override("[2001:db8::7]:8332", c).has_value());
 }
 
 }  // namespace
