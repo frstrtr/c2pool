@@ -323,8 +323,12 @@ jobs:
 
   # ════════════════════════════════════════════════════════════════════════════
   # macOS universal (arm64 + x86_64) — operator decision 2026-06-11.
-  # Both arches build on the Apple Silicon build host (c2pool-mac-arm; the
-  # GitHub-hosted fallback is macos-14, also Apple Silicon). The Intel build
+  # Both arches build on the Apple Silicon build host (c2pool-mac-arm). The
+  # GitHub-hosted fallback (fork PRs, force-github-hosted) is macos-26, also
+  # Apple Silicon: it ships Xcode 26 with the macOS 26 SDKs and runs macOS 26,
+  # so it can build for the pinned minimum macOS 26.0 and start the result.
+  # macos-14 was retired on 2026-11-02; macos-15 runs macOS 15, where a
+  # binary with minimum macOS 26.0 does not start. The Intel build
   # runner is retired (operator decision 2026-11-13). arm64 builds natively;
   # x86_64 is a cross build (Conan -s:h arch=x86_64, clang -arch x86_64) whose
   # binary is started under Rosetta 2 here and again in macos-universal.
@@ -336,7 +340,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   macos:
     name: ${{ matrix.coin }} ${{ matrix.arch }} (macOS build)
-    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-14' }}
+    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-26' }}
     # Pinned minimum macOS of every slice; must equal os.version in
     # ci/conan/macos-clang.profile (provision-macos-deps fails otherwise).
     # Without the pin it would follow the build host's SDK, and an x86_64
@@ -603,7 +607,7 @@ jobs:
     name: ${{ matrix.coin }} package (macOS universal)
     needs: macos
     if: always()
-    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-14' }}
+    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-26' }}
     # Pinned minimum macOS of every slice; must equal os.version in
     # ci/conan/macos-clang.profile (provision-macos-deps fails otherwise).
     # Without the pin it would follow the build host's SDK, and an x86_64

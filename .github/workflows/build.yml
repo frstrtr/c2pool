@@ -2170,7 +2170,7 @@ jobs:
 
   # ════════════════════════════════════════════════════════════════════════════
   # macOS (matrix). Both arches run on the Apple Silicon build host
-  # (c2pool-mac-arm) on push/internal-branch PRs, with GitHub-hosted macos-14
+  # (c2pool-mac-arm) on push/internal-branch PRs, with GitHub-hosted macos-26
   # (also Apple Silicon) as the fork fallback. The Intel build runner is retired
   # (operator decision 2026-11-13): the x86_64 leg is a cross build on the same
   # host and its binary is started under Rosetta 2. sccache caches across
@@ -2238,7 +2238,7 @@ jobs:
     # (c2pool-mac-intel) is retired; nothing targets its labels any more, and
     # the old MAC_INTEL_OFFLINE / MAC_INTEL_PAUSED repo variables are no longer
     # read by any workflow.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-14' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-26' }}
     # Pinned minimum macOS, same value as release.yml and os.version in
     # ci/conan/macos-clang.profile (provision-macos-deps fails otherwise).
     env:

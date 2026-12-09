@@ -5,7 +5,9 @@ Every macOS package c2pool ships is a universal binary (arm64 + x86_64). Since
 the Apple Silicon build host (self-hosted runner labels `self-hosted, macOS,
 ARM64, c2pool-mac-arm`). It builds both slices of every coin, around the clock.
 Fork PRs, and release runs dispatched with `force-github-hosted`, use the
-GitHub-hosted `macos-14` image instead, which is also Apple Silicon.
+GitHub-hosted `macos-26` image instead, which is also Apple Silicon and has the
+macOS 26 SDK the pinned minimum macOS (26.0) needs. `macos-14` was retired on
+2026-11-02.
 
 ## Intel Macs
 
@@ -109,5 +111,5 @@ Universal job (`macos-universal` in `release.yml`):
   they run on pushes to master and in every `release.yml` run.
 - The macOS legs are serialized on one host, so a full release run takes
   longer than when two machines shared the work.
-- GitHub-hosted fallback runners (`macos-14`) install Rosetta 2 on demand and
+- GitHub-hosted fallback runners (`macos-26`) install Rosetta 2 on demand and
   build the whole Conan set from source on a cold cache.
