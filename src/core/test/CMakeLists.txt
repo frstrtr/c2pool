@@ -242,6 +242,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # coinbase value, bits and donation it was computed for (also with a
     # refresher racing four job builders). Same fold-into-core_test reasoning
     # as every TU here.
+    # web_server_pplns_miner_status_test.cpp: GET /pplns/miner/<addr> is 200
+    # for a miner in the window, 404 for an unknown well-formed address, 400
+    # for a malformed one (same JSON error body); /miner_thresholds carries
+    # min_payout / block_subsidy on every coin with the *_ltc keys as equal
+    # aliases (#2065). Same fold-into-core_test reasoning as every TU here.
     # web_server_redistribute_type_test.cpp: a share's payout replaced by
     # --redistribute (Case 3) or the node fee draw keeps its recipient's own
     # script type (P2SH as P2SH, P2WPKH as P2WPKH; never a script hash as
@@ -479,6 +484,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_merged_payout_source_test.cpp
         web_server_mweb_hogex_test.cpp
         web_server_pplns_no_burn_test.cpp
+        web_server_pplns_miner_status_test.cpp
         web_server_redistribute_type_test.cpp
         web_server_relay_block_test.cpp
         web_server_rpc_refresh_test.cpp

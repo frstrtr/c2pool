@@ -50,7 +50,7 @@ custom dashboard, or scraping pool metrics.
 |----------|---------|
 | `/current_payouts` | Current PPLNS payout distribution |
 | `/pplns/current` | PPLNS window snapshot |
-| `/pplns/miner/<address>` | PPLNS share/weight for one address |
+| `/pplns/miner/<address>` | PPLNS share/weight for one address; `404` for an unknown miner, `400` for a malformed address (both with `{"error":"miner_not_found"}`) |
 | `/miner_payouts/<address>` | Payout history/estimate for one address |
 | `/payout_addr`, `/payout_addrs` | Configured payout address(es) |
 
@@ -64,6 +64,13 @@ custom dashboard, or scraping pool metrics.
 | `/miner_thresholds` | Minimum viable hashrate and dust range |
 | `/stratum_security` | Stratum connection/security posture |
 | `/users`, `/user_stales`, `/stale_rates` | Per-user list and stale-share rates |
+
+### `/miner_thresholds` keys
+
+`block_subsidy` (the current template's coinbase value) and `min_payout`
+(`block_subsidy / chain_length`) are in the node's own coin. The older keys
+`block_subsidy_ltc` and `min_payout_ltc` carry the same values on every coin
+and are deprecated aliases.
 
 ## Blocks & luck
 

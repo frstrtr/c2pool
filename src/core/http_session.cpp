@@ -1015,28 +1015,19 @@ void HttpSession::process_request()
                 else if (target == "/pplns/current")
                     rest_result = mining_interface_->rest_pplns_current();
                 else if (target.rfind("/pplns/miner/", 0) == 0) {
-                    // /pplns/miner/<address> — extract address from path.
-                    std::string addr = target.substr(std::string("/pplns/miner/").size());
-                    // URL-decode (spec §5.2 "MUST be URL-encoded by the client").
-                    std::string decoded;
-                    decoded.reserve(addr.size());
-                    for (size_t i = 0; i < addr.size(); ++i) {
-                        if (addr[i] == '%' && i + 2 < addr.size()) {
-                            auto hex = addr.substr(i + 1, 2);
-                            try {
-                                decoded.push_back(static_cast<char>(
-                                    std::stoi(hex, nullptr, 16)));
-                                i += 2;
-                            } catch (...) {
-                                decoded.push_back(addr[i]);
-                            }
-                        } else if (addr[i] == '+') {
-                            decoded.push_back(' ');
-                        } else {
-                            decoded.push_back(addr[i]);
-                        }
-                    }
-                    rest_result = mining_interface_->rest_pplns_miner(decoded);
+                    // /pplns/miner/<address>, URL-decoded (spec §5.2 "MUST be
+                    // URL-encoded by the client").
+                    const std::string addr =
+                        url_decode(target.substr(std::string("/pplns/miner/").size()));
+                    rest_result = mining_interface_->rest_pplns_miner(addr);
+                    // #2065: a miner found in the window is 200 whatever the
+                    // key's form. No miner: 400 when the address is malformed
+                    // (the /miner_stats/ rule: 1..128 chars of [0-9A-Za-z]),
+                    // else 404. The JSON error body is unchanged.
+                    if (rest_result.is_object() && rest_result.contains("error"))
+                        response.result(is_valid_address_chars(addr)
+                                            ? http::status::not_found
+                                            : http::status::bad_request);
                 }
                 else if (target == "/recent_merged_blocks")
                     rest_result = mining_interface_->rest_recent_merged_blocks();

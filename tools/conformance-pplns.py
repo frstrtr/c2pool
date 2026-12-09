@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -66,6 +67,16 @@ def fetch_json(url: str, timeout: float = 10.0) -> Any:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read()
     return json.loads(body)
+
+
+def fetch_json_status(url: str, timeout: float = 10.0) -> tuple[int, Any]:
+    """(HTTP status, parsed JSON body), also for a 4xx with a JSON body."""
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
 
 
 # ── /pplns/current validators (§5.1) ──────────────────────────────
@@ -365,13 +376,21 @@ def main() -> int:
         report.check(True, "/pplns/miner check skipped — no miners in "
                            "current snapshot")
 
-    # 3. Negative case — bogus address should return miner_not_found.
+    # 3. Negative cases (#2065) — an unknown well-formed address is 404, a
+    #    malformed one (outside 1..128 chars of [0-9A-Za-z]) is 400; both
+    #    carry {error: 'miner_not_found'}.
     bogus = "zzzzconformanceprobeADDRESSzzzzzzzzzzzzzzzz"
-    try:
-        detail = fetch_json(f"{base}/pplns/miner/{bogus}")
-    except Exception as exc:
-        report.fail(f"GET /pplns/miner/{bogus} reachable", str(exc))
-    else:
+    malformed = "bad!probe"
+    for probe, want in ((bogus, 404), (malformed, 400)):
+        enc = urllib.parse.quote(probe, safe="")
+        try:
+            status, detail = fetch_json_status(f"{base}/pplns/miner/{enc}")
+        except Exception as exc:
+            report.fail(f"GET /pplns/miner/{probe} reachable", str(exc))
+            continue
+        report.check(status == want,
+                     f"[§5.2] GET /pplns/miner/{probe} is HTTP {want}",
+                     f"got HTTP {status}")
         validate_not_found(detail, report)
 
     report.print(args.verbose)
