@@ -1787,15 +1787,37 @@ public:
     /// evicted by a block keeps its delta while the ledger holds its released
     /// record, so a relayed copy is re-tracked with its original expiry; once
     /// the record is pruned or trimmed, reconcile drops the delta through
-    /// drop_inject_delta_outside_pool. Two cases come here before that: a
-    /// copy whose retrack the caps refuse is withdrawn while its released
-    /// record stays, and a released record whose expiry the next block passes
-    /// is dropped and its txid withdrawn, as for a tracked one.
+    /// drop_inject_delta_outside_pool. Two cases come here before that, and
+    /// in both the released record stays: a copy whose retrack the caps
+    /// refuse, and an untracked child refused with its parent
+    /// (inject-pool-parent-refused). Both are withdrawn, entry and delta.
+    ///
+    /// A released record whose expiry the next block passes does not come
+    /// here: reconcile drops the record and calls withdraw_inject_copy, which
+    /// removes the pool entry only when the txid carries INJECT_FEE_DELTA.
     void withdraw_inject(const uint256& txid)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         remove_tx_locked(txid);
         erase_inject_delta_locked(txid);
+    }
+
+    /// The expiry of a RELEASED inject record (#2122). The pool entry of
+    /// `txid` is removed only when m_fee_deltas holds INJECT_FEE_DELTA for
+    /// it: that entry is the inject's copy (inject_txids_in_pool lists it).
+    /// The delta goes with it, also when there is no pool entry. A pool entry
+    /// without the inject delta is an ordinary tx (a copy relayed after
+    /// withdraw_inject dropped the delta, while the released record stood):
+    /// it stays in the pool, as a copy relayed after the expiry does.
+    /// Returns true if a pool entry was removed.
+    bool withdraw_inject_copy(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!erase_inject_delta_locked(txid))
+            return false;
+        const bool had_entry = m_pool.count(txid) != 0;
+        remove_tx_locked(txid);
+        return had_entry;
     }
 
     /// The txids that carry INJECT_FEE_DELTA and have no pool entry (#2122).

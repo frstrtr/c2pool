@@ -1035,9 +1035,12 @@ public:
     /// mempool is tracked. Five steps, io thread:
     ///   1. expiry: reap the records the next block passes (expiry_height != 0
     ///      && next height > expiry_height), tracked and released alike
-    ///      (#2122), and evict their txs from the mempool. Every eviction here
-    ///      is Mempool::withdraw_inject, which also drops the priority delta,
-    ///      so a relayed copy comes back as an ordinary tx (#2122);
+    ///      (#2122), and evict their txs from the mempool. A tracked one goes
+    ///      through Mempool::withdraw_inject, which also drops the priority
+    ///      delta, so a relayed copy comes back as an ordinary tx (#2122). A
+    ///      released one goes through Mempool::withdraw_inject_copy: its pool
+    ///      entry leaves only when it carries INJECT_FEE_DELTA, and an
+    ///      ordinary copy of the same txid (no inject delta) stays;
     ///   2. read the injects live in the mempool;
     ///   3. release every tracked inject that is not live (confirmed or
     ///      conflict-evicted by a block); its record stays in the released
@@ -1060,9 +1063,18 @@ public:
     void reconcile_inject_pool() {
         const int32_t next_h = next_block_height();
         // (1) Expiry against our own tip, tracked and released records alike.
+        //     A tracked inject is withdrawn, entry and delta. A released
+        //     record has no tracked pool entry: only a copy that carries the
+        //     inject delta is removed with it; a pool entry without that delta
+        //     is an ordinary tx and stays.
         if (m_prev_height != 0) {
+            const std::vector<uint256> tracked = m_inject_pool.tracked_ids();
+            const std::set<uint256> was_tracked(tracked.begin(), tracked.end());
             for (const auto& id : m_inject_pool.reap_expired(next_h)) {
-                m_mempool.withdraw_inject(id);
+                if (was_tracked.count(id))
+                    m_mempool.withdraw_inject(id);
+                else
+                    m_mempool.withdraw_inject_copy(id);
             }
         }
         // (2) The injects live in the mempool.

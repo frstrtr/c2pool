@@ -1538,6 +1538,64 @@ TEST(DashTxInject, ExpiredReleasedRecordWithdrawsItsRelayedCopy)
     EXPECT_FALSE(st.inject_entry(id).has_value());
 }
 
+// (#2122) An expired released record removes only a copy that carries the
+// inject delta. Here the released record stands while the pool holds an
+// ordinary copy of the same txid with no inject delta (the state after a
+// refused retrack: the delta is gone, the record stays, and a peer relays the
+// tx). When the next block passes the record's expiry the record goes and the
+// copy stays in the pool as an ordinary tx, as a copy relayed after the
+// expiry does.
+TEST(DashTxInject, ExpiredReleasedRecordLeavesAnOrdinaryCopyInThePool)
+{
+    Key k(0xad);
+    uint256 prev = prevhash(0x7d);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/110, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+
+    // It leaves the pool outside a block; the reconcile releases it.
+    st.mempool().remove_tx(id);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+    ASSERT_TRUE(st.inject_pool().has_released(id));
+
+    // The delta goes while the record stays, then a peer relays the tx.
+    ASSERT_TRUE(st.mempool().drop_inject_delta_outside_pool(id));
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    {
+        const auto copy = st.mempool().get_entry(id);
+        ASSERT_TRUE(copy.has_value());
+        ASSERT_EQ(copy->fee_delta, 0u) << "an ordinary copy";
+    }
+    ASSERT_TRUE(st.mempool().inject_txids_in_pool().empty());
+
+    // Tip 109: the next block (110) does not pass the expiry. The record
+    // stands, the copy is not tracked, and it stays.
+    st.set_tip(109, prevhash(0x19), 0x1d00ffff, 0, 76, 16);
+    ASSERT_TRUE(st.inject_pool().has_released(id));
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+    ASSERT_TRUE(st.mempool().get_entry(id).has_value());
+
+    // Tip 110: the next block (111) passes it. The record goes, the copy
+    // stays.
+    st.set_tip(110, prevhash(0x1a), 0x1d00ffff, 0, 76, 16);
+    EXPECT_FALSE(st.inject_pool().has_released(id)) << "no released record";
+    EXPECT_FALSE(st.inject_entry(id).has_value()) << "not tracked";
+    EXPECT_EQ(st.inject_pool_size(), 0u);
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value()) << "the ordinary copy stays in the pool";
+    EXPECT_EQ(e->fee_delta, 0u);
+    EXPECT_EQ(e->modified_fee(), e->fee);
+    EXPECT_TRUE(st.mempool().inject_txids_in_pool().empty());
+    const auto held = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(held.begin(), held.end(), id), 0) << "no delta";
+}
+
 // (S2) The full UTXO set prices an inject whose input is older than any
 // forward view (the 71-of-170 case): the same tx is inject-unpriceable on an
 // accrual view and admitted against the full set; a fee-paying one is refused
@@ -2931,6 +2989,11 @@ TEST(DashTxInject, RefusedRetrackTakesItsUntrackedChildWithIt)
     EXPECT_FALSE(f.st.inject_entry(idC).has_value()) << "C is refused with its parent";
     EXPECT_FALSE(f.st.mempool().get_entry(idC).has_value());
     EXPECT_EQ(f.st.inject_pool_bytes(), TxInjectPool::kMaxInjectTotalBytes - room + sX);
+    // (#2122) A refusal keeps the released record: P's (the caps refused its
+    // retrack) and C's (refused with its parent, never asked for a retrack).
+    EXPECT_TRUE(f.st.inject_pool().has_released(idP)) << "P's released record stays";
+    EXPECT_TRUE(f.st.inject_pool().has_released(idC)) << "C's released record stays";
+    EXPECT_FALSE(f.st.inject_pool().has_released(idX)) << "X was re-tracked from its record";
 
     // (#2122) Both refusals withdrew the inject: P (the caps) and its
     // untracked child C (parent refused). Copies a peer relays back are
@@ -3015,6 +3078,55 @@ TEST(DashTxInject, RefusedRetrackEvictsItsTrackedChild)
     EXPECT_FALSE(f.st.inject_entry(idP).has_value());
     EXPECT_FALSE(f.st.inject_entry(idC).has_value());
     EXPECT_TRUE(f.st.inject_entry(idX).has_value());
+}
+
+// (#2122) An expired released record is not brought back by a rewind below
+// its expiry. X (expiry kB+2) is confirmed at kB+1 and released; at tip kB+2
+// the next block passes the expiry and the record is dropped. The tip then
+// moves back to kB, where the next block (kB+1) does not pass the expiry: the
+// ledger still holds no record of X, so the rewind's readmit reports the
+// confirmed X as not wanted and does not put it back.
+TEST(DashTxInject, ARewindBelowItsExpiryDoesNotBringBackAnExpiredReleasedInject)
+{
+    constexpr uint32_t kB = RewindCapsFixture::kB;
+    const uint256 prevX = prevhash(0xc6);
+    RewindCapsFixture f(0xef, "rewind-below-expiry", {prevX});
+    ASSERT_TRUE(f.ok);
+    TxOut toK; toK.value = 100'000; toK.scriptPubKey = to_script(f.k.spk);
+    const auto X = make_signed_spend_outs(f.k, prevX, {toK});
+    const uint256 idX = dash_txid(X);
+
+    const auto r = f.st.submit_inject(X, 0, /*expiry_height=*/static_cast<int32_t>(kB + 2),
+                                      NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+    const uint256 a1 = f.connect(kB + 1, f.base_hash, {X}, 3001);
+    ASSERT_EQ(f.st.inject_pool_size(), 0u);
+    ASSERT_TRUE(f.st.inject_pool().has_released(idX))
+        << "tip kB+1: the next block (kB+2) does not pass the expiry";
+    ASSERT_EQ(f.st.mempool().confirmed_injects_kept(), 1u);
+
+    // Tip kB+2: the next block (kB+3) passes the expiry.
+    f.connect(kB + 2, a1, {}, 3002);
+    ASSERT_FALSE(f.st.inject_pool().has_released(idX)) << "the expired record is dropped";
+    ASSERT_EQ(f.st.mempool().confirmed_injects_kept(), 1u) << "the mempool still keeps the body";
+
+    // The tip moves back below the expiry, then the rewind asks for the
+    // injects confirmed at kB+1 and above.
+    f.st.set_tip(kB, f.base_hash, 0x1b104be3u, 1'700'000'000u, 76, 16);
+    ASSERT_FALSE(f.st.inject_pool().has_released(idX));
+    const auto back = f.st.mempool().readmit_disconnected_injects(kB + 1);
+    ASSERT_EQ(back.not_wanted.size(), 1u) << "no record: not wanted";
+    EXPECT_EQ(back.not_wanted[0], idX);
+    EXPECT_TRUE(back.readmitted.empty());
+    EXPECT_TRUE(back.refused.empty());
+    EXPECT_EQ(f.st.mempool().confirmed_injects_kept(), 0u);
+    EXPECT_FALSE(f.st.mempool().get_entry(idX).has_value()) << "not put back";
+    EXPECT_TRUE(f.st.mempool().inject_txids_in_pool().empty());
+    const auto held = f.st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(held.begin(), held.end(), idX), 0) << "no delta";
+    f.st.reconcile_inject_pool();
+    EXPECT_EQ(f.st.inject_pool_size(), 0u);
+    EXPECT_FALSE(f.st.inject_entry(idX).has_value());
 }
 
 // (#2122) A record whose tx a peer relayed back is re-tracked before the
