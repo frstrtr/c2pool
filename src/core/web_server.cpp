@@ -12090,16 +12090,19 @@ bool is_coin_peer_address_key(const std::string& key)
     return false;
 }
 
-// An object key that names a peer: an IP endpoint ("203.0.113.7",
-// "203.0.113.7:9999", "[2001:db8::5]:9999"), or a host name with a port
-// ("seed.example.org:9999": one colon, a port in 1..65535, a host of
-// letters, digits, '.', '-' and '_').
-bool is_coin_peer_endpoint_key(const std::string& key)
+// A string that names a peer, as an object key or as a value: an IP endpoint
+// ("203.0.113.7", "203.0.113.7:9999", "[2001:db8::5]:9999"), a host name
+// with a port ("seed.example.org:9999", "<56 base32>.onion:9999": one colon,
+// a port in 1..65535, a host of letters, digits, '.', '-' and '_'), or an
+// I2P host with port 0 ("<52 base32>.b32.i2p:0", the form Bitcoin Core
+// writes for an I2P peer). Port 0 on any other host is not a peer.
+bool is_coin_peer_endpoint(const std::string& s)
 {
-    if (core::is_ip_endpoint(key))
+    if (core::is_ip_endpoint(s))
         return true;
-    const core::HostPort hp = core::parse_host_port(key);
-    if (!hp.port || hp.host.empty())
+    const core::HostPort hp = core::parse_host_port(s);
+    const bool i2p_port0 = !hp.port && s.ends_with(".i2p:0");
+    if (!(hp.port || i2p_port0) || hp.host.empty())
         return false;
     for (const char c : hp.host)
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_')
@@ -12118,7 +12121,7 @@ void mask_coin_peer_object(nlohmann::json& obj)
     for (auto it = obj.begin(); it != obj.end(); ++it) {
         nlohmann::json value = std::move(it.value());
         mask_coin_peer_value(value, is_coin_peer_address_key(it.key()));
-        const std::string key = is_coin_peer_endpoint_key(it.key()) ? core::mask_coin_peer_endpoint(it.key()) : it.key();
+        const std::string key = is_coin_peer_endpoint(it.key()) ? core::mask_coin_peer_endpoint(it.key()) : it.key();
         out[key] = std::move(value);
     }
     obj = std::move(out);
@@ -12126,8 +12129,10 @@ void mask_coin_peer_object(nlohmann::json& obj)
 
 // One value of the coin peer rows. A string under an address key becomes its
 // core::mask_coin_peer_endpoint() token, and so does any other string that
-// is an IP endpoint; "" and "private" are kept. Under an address key a value that is not a string is
-// null. Arrays and objects are walked; numbers, booleans and null under
+// names a peer (is_coin_peer_endpoint(): an IP endpoint, "name:port", an
+// onion or I2P endpoint), as a row, an array element or under any key; ""
+// and "private" are kept. Under an address key a value that is not a string
+// is null. Arrays and objects are walked; numbers, booleans and null under
 // other keys are kept.
 void mask_coin_peer_value(nlohmann::json& j, bool address_key)
 {
@@ -12135,7 +12140,7 @@ void mask_coin_peer_value(nlohmann::json& j, bool address_key)
         const std::string v = j.get<std::string>();
         if (v.empty() || v == "private")
             return;
-        if (address_key || core::is_ip_endpoint(v))
+        if (address_key || is_coin_peer_endpoint(v))
             j = core::mask_coin_peer_endpoint(v);
     } else if (address_key) {
         j = nullptr;

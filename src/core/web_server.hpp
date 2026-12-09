@@ -213,11 +213,13 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 ///   - The string value of an address key (addr, address, addrlocal,
 ///     addrbind, host, ip, endpoint, peer, remote) becomes its
 ///     core::mask_coin_peer_endpoint() token, a host name too.
-///   - Any other string that is an IP endpoint (an object value or an array
-///     element) becomes its token as well.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), or an I2P
+///     host with port 0 ("<b32>.b32.i2p:0").
 ///   - Under an address key a value that is not a string (a number, an
 ///     object such as PeerEndpoint's {"host","port"}, an array) is null.
-///   - An object key that is an IP endpoint or "name:port" becomes its token.
+///   - An object key that names a peer (the same rule) becomes its token.
 ///   - "" and the literal "private" (a row with no routable address) are kept,
 ///     and so are numbers, booleans, null and other strings under other keys.
 /// A token is the token of the host alone (core::mask_coin_peer_endpoint()):

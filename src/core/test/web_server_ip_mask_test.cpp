@@ -21,10 +21,12 @@
 // that is not direct local every row goes through core::mask_coin_peer_rows(),
 // at every depth: the string value of an address key (addr, address,
 // addrlocal, addrbind, host, ip, endpoint, peer, remote) becomes a token, a
-// host name too, and so does any other string that is an IP literal; a value
-// under an address key that is not a string is null; an object key that is
-// an IP endpoint or "name:port" becomes a token. "" and "private" are kept.
-// A direct local viewer sees the raw rows.
+// host name too, and so does any other string that names a peer (an IP
+// endpoint, "name:port", an onion endpoint, "<b32>.b32.i2p:0"); a value under
+// an address key that is not a string is null; an object key that names a
+// peer becomes a token. "" and "private" are kept. A direct local viewer sees
+// the raw rows; a viewer on a non-loopback address with no proxy header gets
+// the masked rows.
 //
 // The no-IP checks are scoped: the address-carrying fields must each be a
 // token, and the whole-body IPv4 / IPv6 patterns are written so that the
@@ -39,6 +41,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
@@ -70,13 +79,16 @@ const std::regex kIpv6("[0-9A-Fa-f]*:[0-9A-Fa-f]*:");
 
 bool is_token(const std::string& s) { return std::regex_match(s, kToken); }
 
-std::string fetch(uint16_t port, const std::string& target, const Headers& headers = {})
+// GET `target` from a server on `ip`. The client connects to `ip`, so the
+// server sees `ip` as the peer address.
+std::string fetch_at(const std::string& ip, uint16_t port, const std::string& target,
+                     const Headers& headers = {})
 {
     net::io_context ioc;
     tcp::socket sock(ioc);
-    sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    sock.connect(tcp::endpoint(net::ip::make_address(ip), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
-    req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::host, ip);
     for (const auto& [name, value] : headers)
         req.set(name, value);
     http::write(sock, req);
@@ -86,6 +98,39 @@ std::string fetch(uint16_t port, const std::string& target, const Headers& heade
     beast::error_code ec;
     sock.shutdown(tcp::socket::shutdown_both, ec);
     return res.body();
+}
+
+std::string fetch(uint16_t port, const std::string& target, const Headers& headers = {})
+{
+    return fetch_at("127.0.0.1", port, target, headers);
+}
+
+// A non-loopback IPv4 address of this host, or "" when there is none (a
+// network-less container): the tests that need one then skip.
+std::string this_host_non_loopback_ipv4()
+{
+#ifndef _WIN32
+    ifaddrs* ifs = nullptr;
+    if (getifaddrs(&ifs) != 0)
+        return "";
+    std::string out;
+    for (ifaddrs* i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET)
+            continue;
+        if ((i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP))
+            continue;
+        char buf[INET_ADDRSTRLEN] = {};
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(i->ifa_addr);
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+            out = buf;
+            break;
+        }
+    }
+    freeifaddrs(ifs);
+    return out;
+#else
+    return "";
+#endif
 }
 
 std::string post(uint16_t port, const std::string& body, const Headers& headers = {})
@@ -906,6 +951,87 @@ TEST(IpMask, CoinPeerRowsKeepLabelKeysAndMergeOneHostKeys)
     expect_no_raw(rows.dump(), {"203.0.113."});
 }
 
+namespace {
+
+// An onion v3 host (56 base32) and an I2P host (52 base32 + ".b32.i2p").
+const std::string kOnionHost = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion";
+const std::string kI2pHost = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p";
+
+}  // namespace
+
+// A host name, an onion and an I2P endpoint name a peer wherever they appear:
+// as a row, as an array element and under a key that is not an address key.
+// Each becomes the token of its host.
+TEST(IpMask, CoinPeerRowsMaskNamedEndpointsAnywhere)
+{
+    const std::vector<std::pair<std::string, std::string>> named{
+        {"seed.example.org:9999", "seed.example.org"},
+        {kOnionHost + ":9999", kOnionHost},
+        {kI2pHost + ":0", kI2pHost},
+    };
+    for (const auto& [endpoint, host] : named) {
+        const std::string token = core::mask_ip_endpoint(host);
+        ASSERT_TRUE(is_token(token));
+        EXPECT_EQ(core::mask_coin_peer_endpoint(endpoint), token) << endpoint;
+        nlohmann::json rows = nlohmann::json::array({
+            endpoint,
+            {{"seen", nlohmann::json::array({endpoint, "text"})}},
+            {{"source", endpoint}, {"subver", "/Dash Core:24.0.3/"}},
+        });
+        core::mask_coin_peer_rows(rows);
+        ASSERT_EQ(rows.size(), 3u) << rows.dump();
+        EXPECT_EQ(rows[0], token) << endpoint;
+        EXPECT_EQ(rows[1]["seen"], (nlohmann::json::array({token, "text"}))) << endpoint;
+        EXPECT_EQ(rows[2]["source"], token) << endpoint;
+        EXPECT_EQ(rows[2]["subver"], "/Dash Core:24.0.3/");
+        EXPECT_EQ(rows.dump().find(host), std::string::npos) << rows.dump();
+    }
+}
+
+// Bitcoin Core writes an I2P peer with port 0: "<b32>.b32.i2p:0" is a peer
+// as an object key too. Port 0 on a host that is not .i2p names no peer.
+TEST(IpMask, CoinPeerRowsMaskI2pKeyWithPortZero)
+{
+    nlohmann::json keyed{{kI2pHost + ":0", {{"connected", true}}},
+                         {"seed.example.org:0", {{"connected", false}}}};
+    core::mask_coin_peer_rows(keyed);
+    EXPECT_EQ(keyed, (nlohmann::json{{core::mask_ip_endpoint(kI2pHost), {{"connected", true}}},
+                                     {"seed.example.org:0", {{"connected", false}}}}))
+        << keyed.dump();
+
+    nlohmann::json rows = nlohmann::json::array({{{"by_peer", {{kI2pHost + ":0", 1}}}}});
+    core::mask_coin_peer_rows(rows);
+    EXPECT_EQ(rows[0]["by_peer"], (nlohmann::json{{core::mask_ip_endpoint(kI2pHost), 1}}));
+    EXPECT_EQ(rows.dump().find(kI2pHost), std::string::npos) << rows.dump();
+}
+
+// The "name:port" rule: a host of letters, digits, '.', '-' and '_', never
+// empty (":9999" names no peer). addrbind is an address key: a host name with
+// no port under it is masked, under another key it is kept.
+TEST(IpMask, CoinPeerRowsNameRuleCharsetEmptyHostAndAddrbind)
+{
+    nlohmann::json rows = nlohmann::json::array({
+        {{"by_peer", {{"seed-a.example.org:9999", 1}, {"seed_b.example.org:9999", 2},
+                      {":9999", 3}}},
+         {"source", ":9999"}},
+        {{"addrbind", "node.example.org"}, {"source", "node.example.org"}},
+        ":9999",
+        nlohmann::json::array({":9999", "seed-a.example.org:9999"}),
+    });
+    core::mask_coin_peer_rows(rows);
+
+    ASSERT_EQ(rows.size(), 4u) << rows.dump();
+    EXPECT_EQ(rows[0]["by_peer"], (nlohmann::json{{core::mask_ip_endpoint("seed-a.example.org"), 1},
+                                                  {core::mask_ip_endpoint("seed_b.example.org"), 2},
+                                                  {":9999", 3}}))
+        << rows.dump();
+    EXPECT_EQ(rows[0]["source"], ":9999");
+    EXPECT_EQ(rows[1]["addrbind"], core::mask_ip_endpoint("node.example.org"));
+    EXPECT_EQ(rows[1]["source"], "node.example.org");
+    EXPECT_EQ(rows[2], ":9999");
+    EXPECT_EQ(rows[3], (nlohmann::json::array({":9999", core::mask_ip_endpoint("seed-a.example.org")})));
+}
+
 // The direct local view of the shapes above: the raw rows, byte for byte,
 // from rest_broadcaster_status(true) and over HTTP with no proxy header.
 TEST(IpMask, BroadcasterStatusRawForDirectLocalViewerOnEveryShape)
@@ -969,6 +1095,42 @@ TEST(IpMask, BroadcasterStatusMaskedForProxiedViewer)
             EXPECT_TRUE(is_token(row["addr"].get<std::string>())) << arr << " " << row.dump();
     EXPECT_EQ(j["running"], true);
     EXPECT_EQ(j["target_height"], 2588002);
+}
+
+// A viewer on a non-loopback address with no proxy header is not direct
+// local. The server listens on a non-loopback IPv4 address of this host and
+// the client connects to it, so the peer address the server sees is that
+// address: /broadcaster_status carries tokens only.
+TEST(IpMask, BroadcasterStatusMaskedForNonLoopbackViewer)
+{
+    const std::string lan = this_host_non_loopback_ipv4();
+    if (lan.empty())
+        GTEST_SKIP() << "no non-loopback IPv4 on this runner";
+    net::io_context ioc;
+    core::WebServer ws(ioc, lan, 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
+    mi->set_coin_sync_status_fn([] { return coin_sync_status(); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+    {
+        net::io_context probe_ioc;
+        tcp::socket probe(probe_ioc);
+        boost::system::error_code ec;
+        probe.connect(tcp::endpoint(net::ip::make_address(lan), port), ec);
+        if (ec)
+            GTEST_SKIP() << "the web port is not reachable on " << lan << ": " << ec.message();
+    }
+
+    const std::string body = fetch_at(lan, port, "/broadcaster_status");
+    expect_no_raw(body, kCoinRaw);
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_EQ(j["peers"].size(), 2u) << body;
+    EXPECT_EQ(j["peers"][0]["addr"], core::mask_ip_endpoint("203.0.113.7"));
+    EXPECT_EQ(j["peers"][1]["addr"], core::mask_ip_endpoint("2001:db8::5"));
+    ASSERT_EQ(j["connected_peers"].size(), 3u) << body;
+    EXPECT_EQ(j["connected_peers"][1]["addr"], core::mask_ip_endpoint("seed.example.org"));
 }
 
 TEST(IpMask, BroadcasterStatusRawForDirectLocalViewerAndSameShape)
