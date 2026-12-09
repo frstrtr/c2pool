@@ -30,14 +30,18 @@
 //       best share;
 //   [5] with peers and no verified chain, ZERO; without peers, the raw head
 //       (the peer-count mirror);
-//   [6] readers on three threads against a compute thread adding verified
-//       shares and moving the best share only ever see null or a share
-//       already verified when they look, and end on the compute thread's
-//       last best share. ThreadSanitizer-clean (red before: the unlocked
-//       verified / best reads);
+//   [6] readers on three threads (two electing, one advertising) against a
+//       compute thread adding verified shares, moving the best share and
+//       pruning the oldest shares only ever see null or a share already
+//       verified when they look, and end on the compute thread's last best
+//       share. ThreadSanitizer-clean (red before: the unlocked verified /
+//       best reads against the prune); CI has no TSan job, so in CI it is a
+//       smoke test;
 //   [7] source pins: the election never touches m_peers and every m_peers
-//       insert/erase stores the mirror; clean_tracker publishes the decision
-//       before its prune; the entrypoint callers that hold the lock pass it.
+//       insert/erase stores the mirror; the constructor seeds the published
+//       value after loading persisted shares; clean_tracker publishes the
+//       decision before its prune; the entrypoint callers that hold the lock
+//       pass it.
 //
 // HARNESS: plain main()/CHECK; run_best_share_hash_lock_checks() rides the
 // already-allowlisted bch_embedded_block_broadcast_test executable, which
@@ -116,6 +120,14 @@ public:
     void verify(const uint256& hash)
     {
         this->m_tracker.verified.add(this->m_tracker.chain.get_share(hash));
+    }
+    /// clean_tracker's removal of one share (verified borrows, chain owns).
+    void prune(const uint256& hash)
+    {
+        if (this->m_tracker.verified.contains(hash))
+            this->m_tracker.verified.remove(hash, /*owns_data=*/false);
+        if (this->m_tracker.chain.contains(hash))
+            this->m_tracker.chain.remove(hash);
     }
     bool is_verified(const uint256& hash) { return this->m_tracker.verified.contains(hash); }
 
@@ -334,10 +346,11 @@ void PeerMirrorGatesTheRawHead()
     CHECK(node.best_share_hash() == H(2), "no peers again: the raw head");
 }
 
-// [6] Three reader threads (the stratum job build, the work source hook, the
-// HTTP thread) against the compute thread adding verified shares and moving
-// the best share, sometimes onto a share not verified yet (the fallback walks
-// the verified heads).
+// [6] Three reader threads (a stratum job build, a web hook with its read
+// guard, the version advert) against the compute thread adding verified
+// shares, moving the best share, sometimes onto a share not verified yet (the
+// fallback walks the verified heads), and pruning the oldest share every 5th
+// round (clean_tracker's chain.remove under a reader: the crash class).
 void ReadersAgainstTheComputeThread()
 {
     PrivateDataDir dir;
@@ -362,8 +375,12 @@ void ReadersAgainstTheComputeThread()
 
     std::atomic<bool> done{false};
     std::atomic<bool> writer_waiting{false};
+    std::atomic<int> readers_started{0};
+    uint64_t oldest = 1;
     std::thread compute([&] {
         node.become_compute_thread();
+        while (readers_started.load() < 3)
+            std::this_thread::yield();
         for (uint64_t r = 1; r <= kRounds; ++r) {
             writer_waiting = true;
             std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
@@ -377,13 +394,17 @@ void ReadersAgainstTheComputeThread()
                 mark_verified(H(h - 1));
             if (r % 3 != 0)
                 mark_verified(H(h));
+            if (r % 5 == 0 && h - oldest > kInitial / 2)
+                node.prune(H(oldest++));   // the tail, under the lock
             node.decide();
             (void)node.best_share_hash();   // the compute thread reads directly
             lk.unlock();
             std::this_thread::yield();
         }
         // Verify whatever is left so the end state is fully verified.
+        writer_waiting = true;
         std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
+        writer_waiting = false;
         for (uint64_t i = kInitial + 1; i <= kInitial + kRounds; ++i)
             if (!node.is_verified(H(i)))
                 mark_verified(H(i));
@@ -394,6 +415,7 @@ void ReadersAgainstTheComputeThread()
 
     std::atomic<int> bad{0}, nonnull{0}, calls{0};
     auto reader = [&](int mode) {
+        ++readers_started;
         while (!done.load()) {
             if (writer_waiting.load()) {
                 std::this_thread::yield();
@@ -419,16 +441,17 @@ void ReadersAgainstTheComputeThread()
             }
         }
     };
-    std::thread stratum(reader, 0), http(reader, 1), advert(reader, 2);
+    std::thread stratum(reader, 0), web(reader, 1), advert(reader, 2);
     compute.join();
     stratum.join();
-    http.join();
+    web.join();
     advert.join();
 
     CHECK(bad.load() == 0, bad.load() << " best shares that were not verified yet");
     CHECK(nonnull.load() > 0, "no reader got a best share");
     CHECK(calls.load() > 0, "the readers never ran");
     CHECK(node.best_share_hash() == H(kInitial + kRounds), "the compute thread's last best share");
+    CHECK(oldest > 1, "the compute thread never pruned");
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +507,10 @@ void ElectionNeverTouchesThePeerMap()
         }
     }
     CHECK(sites == 3, "m_peers insert/erase sites in node.cpp: " << sites);
+    // node.hpp mutates m_peers nowhere (its inline members only read it).
+    const auto hpp = read_file(BCH_NODE_HPP_SRC);
+    for (const char* op : {"m_peers[", "m_peers.erase(", "m_peers.emplace(", "m_peers.insert(", "m_peers.clear("})
+        CHECK(hpp.find(op) == std::string::npos, "node.hpp mutates m_peers: " << op);
     // refuse_duplicate erases from m_peers too (pool/peer_link_rule.hpp).
     const auto ver = function_body(src, "NodeImpl::handle_version(");
     const auto rd = ver.find("refuse_duplicate(");
@@ -496,6 +523,11 @@ void ElectionNeverTouchesThePeerMap()
 void DecisionsArePublishedUnderTheLock()
 {
     const auto hpp = read_file(BCH_NODE_HPP_SRC);
+    const auto load = hpp.find("        load_persisted_shares();\n");
+    const auto seed = hpp.find("(void)best_share_hash_and_publish();", load);
+    const auto next = hpp.find("m_tracker.m_on_share_verified", load);
+    CHECK(load != std::string::npos && seed != std::string::npos && seed < next,
+          "the constructor seeds the published value right after loading persisted shares");
     const auto ps = hpp.find("void publish_snapshot() {");
     REQUIRE(ps != std::string::npos, "publish_snapshot found");
     const auto ps_end = hpp.find("\n    }\n", ps);

@@ -443,6 +443,10 @@ public:
                                                   : "bitcoincash";
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // Seed best_share_hash()'s busy fallback from the restored verified
+        // chain (single-threaded here, no lock needed): otherwise a job built
+        // while the first think holds the lock would get ZERO.
+        (void)best_share_hash_and_publish();
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
@@ -744,8 +748,9 @@ public:
     /// m_tracker_mutex: on the compute thread directly (the exclusive lock is
     /// held), elsewhere under a shared try-lock; while the lock is busy, the
     /// last verified best share published under the lock (ZERO if none). Its
-    /// callers are the stratum job builds (IO thread), the work source's
-    /// version and PPLNS hooks and the HTTP thread.
+    /// callers are the stratum job builds, the work source's version and PPLNS
+    /// hooks and the web hooks (all on the IO thread, which holds no tracker
+    /// lock between tasks).
     uint256 best_share_hash();
     /// The same for a caller that already holds the tracker lock through
     /// `held` (a std::shared_mutex must not be locked twice by one thread).
@@ -760,6 +765,9 @@ public:
     /// Returns our tallest RAW chain head so a connecting peer always learns we
     /// have a chain and pulls it; unlike best_share_hash() it does not collapse
     /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.
+    /// Reads the tracker under the same discipline as best_share_hash()
+    /// (compute thread direct, else a shared try-lock); while the lock is
+    /// busy, the published verified best share (ZERO if none).
     uint256 advertised_best_share();
 
     /// Load persisted shares from LevelDB storage into the tracker.

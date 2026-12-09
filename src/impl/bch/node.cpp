@@ -1103,6 +1103,11 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // chain nodes -> SIGSEGV (kr1z1s LTC/DGB). try_to_lock keeps the IO thread
     // non-blocking; if think()/clean holds the lock we skip the inline verify —
     // the share is already in-chain and run_think() below will score it next cycle.
+    // This IO-thread section holds the lock EXCLUSIVELY without being the
+    // compute thread: nothing it fires (m_on_share_verified, m_on_block_found)
+    // may call best_share_hash(), advertised_best_share() or read_tracker()
+    // -- their shared try-lock of a mutex this thread holds is refused (and
+    // undefined). Pass the tracker down instead.
     {
         std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
         if (lock.owns_lock() && m_tracker.chain.contains(share_hash))
