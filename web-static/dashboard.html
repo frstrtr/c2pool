@@ -10404,6 +10404,28 @@
             el.style.display = '';
         }
 
+        // The hashrate graphs' time window, in ms: the pool series' first and
+        // last point. A node with no pool rate history yet takes it from the
+        // other series it plots (its own hashrate, miner counts), so those and
+        // the block markers inside it still draw. null when no series has a
+        // point.
+        function c2pGraphTimeRange(poolData, otherSeries) {
+            var times = [];
+            if (poolData.length > 0) {
+                times.push(poolData[0][0] * 1000, poolData[poolData.length - 1][0] * 1000);
+            } else {
+                otherSeries.forEach(function(series) {
+                    series.forEach(function(d) { if (d) times.push(d[0] * 1000); });
+                });
+            }
+            times = times.filter(function(t) { return isFinite(t); });
+            if (times.length === 0) return null;
+            return {
+                min: times.reduce(function(a, t) { return Math.min(a, t); }, Infinity),
+                max: times.reduce(function(a, t) { return Math.max(a, t); }, -Infinity)
+            };
+        }
+
         function renderHashrateGraph(data, minerData, uniqueMinersData, connectedData, blocks, networkDiffSamples, localSamples, localDeadSamples) {
             var container = document.getElementById('hashrate-graph');
             blocks = blocks || [];
@@ -10434,24 +10456,12 @@
             var values = [];
             var doaValues = [];
             
-            // Get time range for filtering blocks: the pool series' first and
-            // last point. A node with no pool rate history yet takes it from
-            // the series it does have (its own hashrate, miner counts), so
-            // those and the block markers inside it still draw.
-            var minTime = Infinity;
-            var maxTime = -Infinity;
-            var widenRange = function(t) {
-                if (isFinite(t)) { minTime = Math.min(minTime, t); maxTime = Math.max(maxTime, t); }
-            };
-            if (data.length > 0) {
-                widenRange(data[0][0] * 1000);
-                widenRange(data[data.length - 1][0] * 1000);
-            } else {
-                [minerData, uniqueMinersData, connectedData, localSamples || [], localDeadSamples || []].forEach(function(series) {
-                    series.forEach(function(d) { if (d) widenRange(d[0] * 1000); });
-                });
-            }
-            if (!(minTime <= maxTime)) return;
+            // Get time range for filtering blocks (c2pGraphTimeRange)
+            var timeRange = c2pGraphTimeRange(data, [minerData, uniqueMinersData, connectedData,
+                                                     localSamples || [], localDeadSamples || []]);
+            if (!timeRange) return;
+            var minTime = timeRange.min;
+            var maxTime = timeRange.max;
             
             data.forEach(function(d) {
                 var timestamp = d[0] * 1000;
@@ -11014,27 +11024,15 @@
             var values = [];
             var doaValues = [];
             
-            // Get time range for filtering blocks: the pool series' first and
-            // last point. A node with no pool rate history yet takes it from
-            // the series it does have (its own hashrate, miner counts), so
-            // those and the block markers inside it still draw.
-            var minTime = Infinity;
-            var maxTime = -Infinity;
-            var widenRange = function(t) {
-                if (isFinite(t)) { minTime = Math.min(minTime, t); maxTime = Math.max(maxTime, t); }
-            };
-            if (data.length > 0) {
-                widenRange(data[0][0] * 1000);
-                widenRange(data[data.length - 1][0] * 1000);
-            } else {
-                [minerData, uniqueMinersData, connectedData, localSamples || [], localDeadSamples || []].forEach(function(series) {
-                    series.forEach(function(d) { if (d) widenRange(d[0] * 1000); });
-                });
-            }
-            if (!(minTime <= maxTime)) {
+            // Get time range for filtering blocks (c2pGraphTimeRange)
+            var timeRange = c2pGraphTimeRange(data, [minerData, uniqueMinersData, connectedData,
+                                                     localSamples || [], localDeadSamples || []]);
+            if (!timeRange) {
                 container.innerHTML = '<div style="text-align:center; color: var(--text-muted); padding: 100px 0;">No data available</div>';
                 return;
             }
+            var minTime = timeRange.min;
+            var maxTime = timeRange.max;
             
             data.forEach(function(d) {
                 var timestamp = d[0] * 1000;
