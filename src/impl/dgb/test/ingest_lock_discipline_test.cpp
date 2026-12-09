@@ -217,6 +217,7 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
 
     std::atomic<bool> done{false};
     std::atomic<size_t> holds{0};  // times the other thread held the lock
+    std::atomic<size_t> missed{0}; // times it found the lock held (by phase 2)
     std::vector<size_t> seen;      // the chain size at each hold (read after join)
     std::thread compute([&] {
         while (!done.load()) {
@@ -225,6 +226,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
                 if (l.owns_lock()) {
                     seen.push_back(node.m_tracker.chain.size());
                     holds.fetch_add(1);
+                } else {
+                    missed.fetch_add(1);
                 }
             }
             std::this_thread::yield();
@@ -241,8 +244,10 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
         }
         return true;
     };
-    // The other thread is running and taking the lock before the batch starts,
-    // so it is trying for the lock while the batch is added.
+    // The other thread is running and has held the lock before the batch
+    // starts. It keeps trying while the batch is added, unless the host does
+    // not schedule it then: such a run checks no instant inside the batch
+    // (`missed` in the message below says how often it found phase 2 holding).
     const bool started = held_after(0);
     // Phase 2 on this thread (the IO thread); a batch deferred because the
     // other thread held the lock at that instant is taken back and retried.
@@ -263,6 +268,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
     ASSERT_TRUE(node.m_pending_adds.empty()) << "the batch was never admitted";
     ASSERT_EQ(node.m_tracker.chain.size(), N);
     ASSERT_FALSE(seen.empty());
+    EXPECT_EQ(seen.front(), 0u) << "the first hold was not before the batch";
+    EXPECT_EQ(seen.back(), N) << "the last hold was not after the batch";
     size_t partial = 0, example = 0;
     for (size_t n : seen)
         if (n != 0 && n != N) {
@@ -270,7 +277,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
             example = n;
         }
     EXPECT_EQ(partial, 0u) << "the other thread held the tracker lock with " << example << " of the "
-                           << N << " shares added (" << partial << " of " << seen.size() << " holds)";
+                           << N << " shares added (" << partial << " of " << seen.size()
+                           << " holds; found it held " << missed.load() << " times)";
 }
 
 // (2) With the tracker free, download_shares builds its stops and sends the
