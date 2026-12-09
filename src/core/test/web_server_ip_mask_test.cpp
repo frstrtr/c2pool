@@ -173,6 +173,13 @@ TEST(IpMask, PortDroppedAndFamiliesNormalised)
     EXPECT_TRUE(is_token(b)) << b;
     EXPECT_EQ(b, core::mask_ip_endpoint("2001:db8::5"));
     EXPECT_NE(a, b);
+
+    // An unbracketed "v6:port" that is not itself an IPv6 literal: the port
+    // is dropped as for the bracketed form.
+    EXPECT_EQ(core::mask_ip_endpoint("2001:db8::22:22556"),
+              core::mask_ip_endpoint("[2001:db8::22]:22556"));
+    EXPECT_EQ(core::mask_ip_endpoint("2001:db8:1:2:3:4:5:6:9999"),
+              core::mask_ip_endpoint("2001:db8:1:2:3:4:5:6"));
 }
 
 TEST(IpMask, IpLiteralDetection)
@@ -181,6 +188,19 @@ TEST(IpMask, IpLiteralDetection)
     EXPECT_TRUE(core::is_ip_endpoint("203.0.113.7:3333"));
     EXPECT_TRUE(core::is_ip_endpoint("[2001:db8::5]:3333"));
     EXPECT_TRUE(core::is_ip_endpoint("2001:db8::5"));
+    // NetService::to_string() of an IPv6 peer: no brackets. A five-digit
+    // port, or eight groups before the port.
+    EXPECT_TRUE(core::is_ip_endpoint("2001:db8::22:22556"));
+    EXPECT_TRUE(core::is_ip_endpoint("2001:db8:1:2:3:4:5:6:9999"));
+    // The trailing field is not a port (0, above 65535, six digits, hex).
+    EXPECT_FALSE(core::is_ip_endpoint("2001:db8:1:2:3:4:5:6:0"));
+    EXPECT_FALSE(core::is_ip_endpoint("2001:db8::22:65536"));
+    EXPECT_FALSE(core::is_ip_endpoint("2001:db8:1:2:3:4:5:6:100000"));
+    EXPECT_FALSE(core::is_ip_endpoint("2001:db8:1:2:3:4:5:6:abcd"));
+    // Labels and times with colons are not IP endpoints.
+    EXPECT_FALSE(core::is_ip_endpoint("12:34:56"));
+    EXPECT_FALSE(core::is_ip_endpoint("bip9:13"));
+    EXPECT_FALSE(core::is_ip_endpoint("[2001:db8::22:22556"));
     EXPECT_FALSE(core::is_ip_endpoint("LTCpayoutAddr"));
     EXPECT_FALSE(core::is_ip_endpoint("LTCpayoutAddr.rig1"));
     EXPECT_FALSE(core::is_ip_endpoint(""));
@@ -623,6 +643,10 @@ nlohmann::json unbracketed_ipv6_rows()
         {{"addr", "2001:db8::22:22556"}, {"connected", true}},
         {{"source", "2001:db8::5:9999"}},
         {{"by_peer", {{"2001:db8::5:9999", 1}}}},
+        {{"source", "2001:db8::22:22556"}},
+        {{"seen", nlohmann::json::array({"2001:db8::22:22556", "2001:db8:1:2:3:4:5:6:9999"})}},
+        {{"by_peer", {{"2001:db8::22:22556", 2}, {"2001:db8:1:2:3:4:5:7:8333", 3}}}},
+        {{"source", "2001:db8:1:2:3:4:5:6:9999"}},
     });
 }
 
@@ -727,24 +751,49 @@ TEST(IpMask, CoinPeerRowsMaskPeerAndRemoteKeys)
     expect_no_raw(rows.dump(), {"example.org"});
 }
 
-// Known limit, pinned: NetService::to_string() writes an IPv6 peer with no
-// brackets ("2001:db8::5:9999"). The token is taken over the whole string,
-// port included, so it is not the token of "[2001:db8::5]:9999"; the value
-// is masked all the same and the raw string never appears.
+// NetService::to_string() writes an IPv6 peer with no brackets. With a
+// five-digit port or eight groups before the port the string is an IP
+// endpoint under any key, in an array and as an object key, and its token is
+// the token of the bracketed form. Known limit, pinned: "2001:db8::5:9999"
+// is itself an IPv6 literal, so its token is taken over the whole string,
+// port included, and is not the token of "[2001:db8::5]:9999"; the value is
+// masked all the same and the raw string never appears.
 TEST(IpMask, CoinPeerRowsMaskUnbracketedIpv6WithPort)
 {
     nlohmann::json rows = unbracketed_ipv6_rows();
     core::mask_coin_peer_rows(rows);
 
-    ASSERT_EQ(rows.size(), 4u) << rows.dump();
+    ASSERT_EQ(rows.size(), 8u) << rows.dump();
     EXPECT_EQ(rows[0]["addr"], core::mask_ip_endpoint("2001:db8::5:9999"));
-    EXPECT_EQ(rows[1]["addr"], core::mask_ip_endpoint("2001:db8::22:22556"));
+    EXPECT_EQ(rows[1]["addr"], core::mask_ip_endpoint("[2001:db8::22]:22556"));
     EXPECT_EQ(rows[2]["source"], core::mask_ip_endpoint("2001:db8::5:9999"));
     EXPECT_EQ(keys(rows[3]["by_peer"]),
               (std::set<std::string>{core::mask_ip_endpoint("2001:db8::5:9999")}));
-    for (const auto& v : {rows[0]["addr"], rows[1]["addr"], rows[2]["source"]})
+    EXPECT_EQ(rows[4]["source"], core::mask_ip_endpoint("[2001:db8::22]:22556"));
+    EXPECT_EQ(rows[5]["seen"], (nlohmann::json::array({core::mask_ip_endpoint("2001:db8::22"),
+                                                       core::mask_ip_endpoint("2001:db8:1:2:3:4:5:6")})));
+    EXPECT_EQ(rows[6]["by_peer"], (nlohmann::json{{core::mask_ip_endpoint("2001:db8::22"), 2},
+                                                  {core::mask_ip_endpoint("2001:db8:1:2:3:4:5:7"), 3}}));
+    EXPECT_EQ(rows[7]["source"], core::mask_ip_endpoint("[2001:db8:1:2:3:4:5:6]:9999"));
+    for (const auto& v : {rows[0]["addr"], rows[1]["addr"], rows[2]["source"], rows[4]["source"],
+                          rows[7]["source"]})
         EXPECT_TRUE(is_token(v.get<std::string>())) << v.dump();
     expect_no_raw(rows.dump(), {"2001:db8"});
+}
+
+// A key with a port whose host is not a host name (a space, a '/') is kept;
+// two keys that give one token keep one entry, the last in key order.
+TEST(IpMask, CoinPeerRowsKeepLabelKeysAndMergeOneHostKeys)
+{
+    nlohmann::json rows = nlohmann::json::array({
+        {{"by_agent", {{"Dash Core:9999", 1}, {"a/b:9999", 2}}}},
+        {{"by_peer", {{"203.0.113.7:8333", 1}, {"203.0.113.7:9999", 2}}}},
+    });
+    core::mask_coin_peer_rows(rows);
+
+    EXPECT_EQ(rows[0]["by_agent"], (nlohmann::json{{"Dash Core:9999", 1}, {"a/b:9999", 2}}));
+    EXPECT_EQ(rows[1]["by_peer"], (nlohmann::json{{core::mask_ip_endpoint("203.0.113.7"), 2}}));
+    expect_no_raw(rows.dump(), {"203.0.113."});
 }
 
 // The direct local view of the shapes above: the raw rows, byte for byte,

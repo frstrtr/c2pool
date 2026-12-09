@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <fstream>
 #include <optional>
+#include <string>
 
 #include <errno.h>
 #if defined(__linux__)
@@ -85,20 +86,62 @@ std::string mask_host_with_key(const unsigned char* key, std::size_t key_len,
     return std::string("h:") + std::string(hex, 8);
 }
 
+namespace {
+
+// The IP host of `s`, or nullopt when `s` is not an IP endpoint. The host
+// part from parse_host_port() is tried first. An unbracketed IPv6 address
+// followed by ":port", as NetService::to_string() writes an IPv6 peer, is
+// not itself an IPv6 literal when, for example, the port has five digits
+// ("2001:db8::22:22556") or the address has eight groups
+// ("2001:db8:1:2:3:4:5:6:9999"); there a trailing ":port" (1..65535) is
+// dropped and the rest must be an IPv6 literal.
+std::optional<std::string> ip_host(std::string_view s)
+{
+    boost::system::error_code ec;
+    std::string host = parse_host_port(s).host;
+    boost::asio::ip::make_address(host, ec);
+    if (!ec)
+        return host;
+    if (s.empty() || s.front() == '[')
+        return std::nullopt;
+    const auto last = s.rfind(':');
+    if (last == std::string_view::npos || s.find(':') == last)
+        return std::nullopt;  // fewer than two colons
+    const std::string_view port = s.substr(last + 1);
+    if (port.empty() || port.size() > 5)
+        return std::nullopt;
+    unsigned long n = 0;
+    for (const char c : port) {
+        if (c < '0' || c > '9')
+            return std::nullopt;
+        n = n * 10 + static_cast<unsigned long>(c - '0');
+    }
+    if (n == 0 || n > 65535)
+        return std::nullopt;
+    // `rest` keeps at least one colon, so only an IPv6 literal parses.
+    std::string rest(s.substr(0, last));
+    ec.clear();
+    boost::asio::ip::make_address(rest, ec);
+    if (ec)
+        return std::nullopt;
+    return rest;
+}
+
+}  // namespace
+
 std::string mask_ip_endpoint(std::string_view endpoint)
 {
     const auto& key = process_key();
     if (!key)
         return "h:unavailable";
+    const auto ip = ip_host(endpoint);
     return mask_host_with_key(key->data(), key->size(),
-                              parse_host_port(endpoint).host);
+                              ip ? *ip : parse_host_port(endpoint).host);
 }
 
 bool is_ip_endpoint(std::string_view s)
 {
-    boost::system::error_code ec;
-    boost::asio::ip::make_address(parse_host_port(s).host, ec);
-    return !ec;
+    return ip_host(s).has_value();
 }
 
 }  // namespace core

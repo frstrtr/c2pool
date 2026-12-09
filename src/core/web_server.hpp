@@ -220,10 +220,13 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 ///   - An object key that is an IP endpoint or "name:port" becomes its token.
 ///   - "" and the literal "private" (a row with no routable address) are kept,
 ///     and so are numbers, booleans, null and other strings under other keys.
-/// Known limit: NetService::to_string() writes an IPv6 peer as
-/// "2001:db8::5:9999" (no brackets), and the producers put it under "addr".
-/// Its token is taken over the whole string, port included: the value is
-/// masked, but its token is not the token of "[2001:db8::5]:9999".
+/// NetService::to_string() writes an IPv6 peer with no brackets. With a
+/// five-digit port ("2001:db8::22:22556") or eight groups before the port it
+/// is an IP endpoint anywhere (value, array element or key) and its token is
+/// that of "[2001:db8::22]:22556". Known limit: a form that is also an IPv6
+/// literal ("2001:db8::5:9999") is read as that literal, so its token is
+/// taken over the whole string, port included; it is masked all the same,
+/// but its token is not the token of "[2001:db8::5]:9999".
 void mask_coin_peer_rows(nlohmann::json& rows);
 
 /// Best-tip snapshot of the sharechain.
