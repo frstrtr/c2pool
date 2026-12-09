@@ -216,28 +216,49 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
         batch.add(var(mk(H(i), i == 1 ? uint256() : H(i - 1), static_cast<uint32_t>(i))), {});
 
     std::atomic<bool> done{false};
-    std::vector<size_t> seen;
+    std::atomic<size_t> holds{0};  // times the other thread held the lock
+    std::vector<size_t> seen;      // the chain size at each hold (read after join)
     std::thread compute([&] {
         while (!done.load()) {
             {
                 std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex, std::try_to_lock);
-                if (l.owns_lock())
+                if (l.owns_lock()) {
                     seen.push_back(node.m_tracker.chain.size());
+                    holds.fetch_add(1);
+                }
             }
             std::this_thread::yield();
         }
     });
+    // Waits until the other thread has held the lock once more than `n`
+    // times; false after 10 s.
+    const auto held_after = [&](size_t n) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (holds.load() <= n) {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    // The other thread is running and taking the lock before the batch starts,
+    // so it is trying for the lock while the batch is added.
+    const bool started = held_after(0);
     // Phase 2 on this thread (the IO thread); a batch deferred because the
     // other thread held the lock at that instant is taken back and retried.
-    for (int tries = 0; tries < 10000; ++tries) {
+    for (int tries = 0; started && tries < 10000; ++tries) {
         node.processing_shares_phase2(batch, NetService{});
         if (node.m_pending_adds.empty())
             break;
         batch = std::move(*node.m_pending_adds.back().data);
         node.m_pending_adds.pop_back();
     }
+    // And it holds the lock once after the batch.
+    const bool after = started && held_after(holds.load());
     done.store(true);
     compute.join();
+    ASSERT_TRUE(started) << "the other thread never took the tracker lock";
+    ASSERT_TRUE(after) << "the other thread did not take the tracker lock after the batch";
 
     ASSERT_TRUE(node.m_pending_adds.empty()) << "the batch was never admitted";
     ASSERT_EQ(node.m_tracker.chain.size(), N);
