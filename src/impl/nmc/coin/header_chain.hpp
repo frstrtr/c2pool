@@ -105,15 +105,21 @@ struct Uint256Hasher {
 /// (namecoin-core CPureBlockHeader::VERSION_AUXPOW).
 inline constexpr int32_t VERSION_AUXPOW = 1 << 8;
 
+/// The chain id's unit in a block version (namecoin-core
+/// CPureBlockHeader::VERSION_CHAIN_START).
+inline constexpr int32_t VERSION_CHAIN_START = 1 << 16;
+
 /// Whether `header`'s version carries the AuxPoW flag.
 inline bool has_auxpow_flag(const BlockHeaderType& header) {
     return (static_cast<int32_t>(header.m_version) & VERSION_AUXPOW) != 0;
 }
 
-/// The chain id in `header`'s version: its bits 16 and up (namecoin-core
-/// CPureBlockHeader::GetChainId, nVersion >> 16).
+/// The chain id in `header`'s version (namecoin-core
+/// CPureBlockHeader::GetChainId, nVersion / VERSION_CHAIN_START). It is 1
+/// exactly for versions 0x10000 to 0x1ffff; a negative version gives a
+/// negative id or 0 (the division truncates toward zero).
 inline int32_t version_chain_id(const BlockHeaderType& header) {
-    return static_cast<int32_t>(header.m_version) >> 16;
+    return static_cast<int32_t>(header.m_version) / VERSION_CHAIN_START;
 }
 
 /// A legacy header: full version 1 (namecoin-core CPureBlockHeader::IsLegacy).

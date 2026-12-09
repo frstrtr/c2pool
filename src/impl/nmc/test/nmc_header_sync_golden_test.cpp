@@ -346,6 +346,9 @@ TEST(NmcHeaderSyncGolden, AHeaderCarriesThisChainsId) {
     };
     for (const auto& c : cases) {
         NMCChainParams strict = NMCChainParams::regtest();
+        // The chain-id rule alone: regtest's late-legacy rule (no legacy
+        // header from height 0) would refuse the legacy row's child.
+        strict.legacy_blocks_before = -1;
         ASSERT_TRUE(strict.strict_chain_id);
         ASSERT_EQ(strict.aux_chain_id, 1);
         NMCChainParams any = strict;
@@ -357,6 +360,21 @@ TEST(NmcHeaderSyncGolden, AHeaderCarriesThisChainsId) {
     }
     EXPECT_TRUE(NMCChainParams::mainnet().strict_chain_id);
     EXPECT_FALSE(NMCChainParams::testnet().strict_chain_id);
+
+    // The id is nVersion / VERSION_CHAIN_START, as namecoin-core's GetChainId
+    // (division, truncating toward zero), also for a negative version.
+    const auto id_of = [](uint32_t version) {
+        BlockHeaderType h{};
+        h.m_version = version;
+        return nmc::coin::version_chain_id(h);
+    };
+    EXPECT_EQ(id_of(0x00010104u), 1);
+    EXPECT_EQ(id_of(0x0001ffffu), 1);
+    EXPECT_EQ(id_of(0x00020000u), 2);
+    EXPECT_EQ(id_of(0x20000000u), 0x2000);
+    EXPECT_EQ(id_of(0xffff0001u), 0);        // -65535 / 65536
+    EXPECT_EQ(id_of(0xfffe0000u), -2);       // -131072 / 65536
+    EXPECT_EQ(id_of(0x80010000u), -32767);
 }
 
 // ── The tip-age rule: the tip-age part of Namecoin Core's IsInitialBlockDownload
