@@ -206,9 +206,9 @@ void NodeImpl::disconnect_ip(const std::string& ip)
     for (const auto& [service, peer] : m_connections)
         if (service.address() == ip)
             to_close.push_back(service);
-    // error(), not close_connection(): error() also drops the peer's nonce
-    // entry from m_peers, so a reconnect after the ban expires is not refused
-    // as a duplicate, and it cancels the peer's pending share requests.
+    // error() logs the reason. Like close_connection() it drops the peer's
+    // nonce entry from m_peers, so a reconnect after the ban expires is not
+    // refused as a duplicate, and it cancels the peer's pending share requests.
     for (const auto& service : to_close)
         error("misbehaviour score crossed the ban threshold", service);
     for (auto it = m_pending_outbound.begin(); it != m_pending_outbound.end(); )
