@@ -556,8 +556,9 @@ TEST(DashChainRpc, ChainInfoNoTipWithholdsEveryTipDerivedField) {
 
 // Anti-drift guard. chain_rpc::sync_status() reimplements the freshness
 // predicate over HeaderChain's PUBLIC api so header_chain.hpp needs no edit.
-// If someone changes HeaderChain::is_synced()'s window (or ours) without the
-// other, this goes red instead of the two silently disagreeing.
+// If someone changes HeaderChain::is_synced()'s window or the sign of its tip
+// age (or ours) without the other, this goes red instead of the two silently
+// disagreeing.
 TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
 
@@ -568,6 +569,33 @@ TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     auto stale = build_mined_chain(2, /*tip_time=*/now - 200'000u);  // ~55 h old
     EXPECT_FALSE(stale.hc->is_synced());
     EXPECT_EQ(chain_rpc::sync_status(*stale.hc, now).synced, stale.hc->is_synced());
+
+    // A tip 1 min ahead of the clock: negative age, synced in both.
+    auto ahead = build_mined_chain(2, /*tip_time=*/now + 60);
+    EXPECT_TRUE(ahead.hc->is_synced());
+    EXPECT_EQ(chain_rpc::sync_status(*ahead.hc, now).synced, ahead.hc->is_synced());
+
+    // A tip 25 h old: just past the 24 h window, synced in neither.
+    auto past_window = build_mined_chain(2, /*tip_time=*/now - 90'000u);
+    EXPECT_FALSE(past_window.hc->is_synced());
+    EXPECT_EQ(chain_rpc::sync_status(*past_window.hc, now).synced,
+              past_window.hc->is_synced());
+}
+
+// A tip stamped ahead of the clock is synced. Admission takes a header up to
+// MAX_TIME_AHEAD (2 h) past the clock; such a tip has a negative age, as
+// chain_rpc::sync_status reads it. is_synced reads the system clock (the
+// store's set_clock is the admission clock), so the tips are timed from
+// std::time with a margin.
+TEST(DashHeaderChain, IsSyncedCountsATipAheadOfTheClock) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    for (const uint32_t ahead : {60u, 3600u}) {
+        auto mc = build_mined_chain(2, /*tip_time=*/now + ahead);
+        ASSERT_TRUE(mc.hc->tip().has_value());
+        ASSERT_EQ(mc.hc->tip()->hash, mc.hashes.back()) << "fixture: the mined tip is the tip";
+        ASSERT_EQ(mc.tip_time, now + ahead) << "fixture";
+        EXPECT_TRUE(mc.hc->is_synced()) << "tip " << ahead << " s ahead of the clock";
+    }
 }
 
 // ─── #1046: the coin-p2p arm's bestblock announcement ───────────────────────
@@ -585,6 +613,21 @@ TEST(DashBestblockAnnounce, SyncedTipAnnouncesItsOwnHeader) {
     EXPECT_EQ(x11_hash(*hdr), mc.hashes.back())
         << "the announced header is the new tip's header";
     EXPECT_EQ(hdr->m_previous_block, mc.hashes[2]);
+}
+
+// A tip ahead of the clock (admission allows up to 2 h) is synced, so it is
+// announced.
+TEST(DashBestblockAnnounce, TipAheadOfTheClockIsAnnounced) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    for (const uint32_t ahead : {60u, 3600u}) {
+        auto mc = build_mined_chain(3, /*tip_time=*/now + ahead);
+
+        auto hdr = bestblock_to_announce(*mc.hc, mc.hashes.back());
+        ASSERT_TRUE(hdr.has_value())
+            << "a tip " << ahead << " s ahead of the clock must be announced";
+        EXPECT_EQ(x11_hash(*hdr), mc.hashes.back());
+        EXPECT_EQ(hdr->m_timestamp, now + ahead);
+    }
 }
 
 TEST(DashBestblockAnnounce, TipOutsideTheSyncWindowAnnouncesNothing) {

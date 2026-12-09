@@ -913,8 +913,12 @@ public:
         // A tip that does not run through the fast-start anchor is never a
         // synced tip, however fresh its timestamp.
         if (!descends_from_anchor_locked(it->second)) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        return (now - it->second.header.m_timestamp) < 86400; // 24 hours
+        // Signed tip age, as chain_rpc::sync_status computes it. Admission
+        // takes a header up to MAX_TIME_AHEAD past the clock; such a tip has
+        // a negative age and counts as synced.
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t age = now - static_cast<int64_t>(it->second.header.m_timestamp);
+        return age < 86400; // 24 hours
     }
 
     void set_peer_tip_height(uint32_t height) { m_peer_tip_height.store(height); }
