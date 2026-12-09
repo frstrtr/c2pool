@@ -28,9 +28,7 @@
 // standard deviation 1/sqrt(400) = 5 %. Tolerance 15 % (3 sigma). Fixed
 // std::mt19937_64 seed.
 //
-// The sink lives in impl/dash/dashboard_best_share.hpp
-// (qt/dash-display-fixes, c4fe76621 + 5eb47fece). Without that header the
-// case is skipped.
+// The sink: impl/dash/dashboard_best_share.hpp (#2629).
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -45,11 +43,7 @@
 
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
-
-#if __has_include(<impl/dash/dashboard_best_share.hpp>)
 #include <impl/dash/dashboard_best_share.hpp>
-#define C2POOL_TEST_HAVE_DASH_STRATUM_SINK 1
-#endif
 
 namespace {
 
@@ -75,10 +69,6 @@ std::string hex64(uint64_t v)
 
 TEST(DashPplnsHashrateCrossCheck, PplnsRateMatchesStratumRate)
 {
-#ifndef C2POOL_TEST_HAVE_DASH_STRATUM_SINK
-    GTEST_SKIP() << "needs dash::dashboard::record_stratum_best_share "
-                    "(impl/dash/dashboard_best_share.hpp, qt/dash-display-fixes)";
-#else
     MiningInterface mi(/*testnet=*/false, nullptr, c2pool::address::Blockchain::DASH);
     // /pplns/miner answers for the miner.
     mi.set_current_payouts_fn([] { return nlohmann::json{{kMiner, 1.0}}; });
@@ -122,5 +112,4 @@ TEST(DashPplnsHashrateCrossCheck, PplnsRateMatchesStratumRate)
     EXPECT_NEAR(ratio, 1.0, kTolerance)
         << "/pplns " << pplns_rate << " H/s vs stratum " << stratum_rate << " H/s ("
         << shares << " shares of " << kSubmits << " submissions)";
-#endif
 }
