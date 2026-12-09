@@ -10,7 +10,9 @@
 //             the default start, --selftest, --mock-smoke, and every input of
 //             the c2pool-v37-btc-dash parser (with a value where it took one);
 //             each is refused with the exact text, alone, with --help added
-//             before or after it, and with every other input added
+//             before or after it (a non-empty start only: the empty start
+//             plus --help is the help request), and with every other input
+//             added
 //   unknown   unknown flags, a --version (neither binary had one), -h, a typo
 //             of --help, an empty argument and a positional are refused
 //   help      exactly one argument --help is the only start not refused; the
@@ -102,6 +104,9 @@ void refused(const std::vector<std::string>& args, const std::string& what) {
 void case_refused_btc() {
     for (const auto& s : kBtcStarts) {
         refused(s, "c2pool-v37-btc");
+        // The empty start plus --help IS the help request ({"--help"}); case_help
+        // checks that one. Add --help only to a non-empty start.
+        if (s.empty()) continue;
         auto a = s; a.insert(a.begin(), "--help"); refused(a, "c2pool-v37-btc +--help before");
         auto b = s; b.push_back("--help");          refused(b, "c2pool-v37-btc +--help after");
     }
