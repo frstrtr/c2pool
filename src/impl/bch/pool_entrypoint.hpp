@@ -925,9 +925,13 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         // rather than a truthful-0 or a template constant.
         mi->set_worker_port(stratum_port);
         mi->set_p2p_port(PoolConfig::P2P_PORT);
-        // /node_info external_ip: the core public-IP probe (one lookup on a
-        // detached thread, as main_ltc / main_dash).
-        mi->auto_detect_external_info();
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); no probe under --regtest.
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (!is_regtest)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (bch.voidbind, same UI as LTC/DASH). This lane
