@@ -48,6 +48,7 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <cctype>
@@ -161,6 +162,16 @@ struct CapNode : public bip110::pool::Node
 
     // IO thread only (posted by the test).
     std::size_t known() const { return this->m_known_txs.size(); }
+    static constexpr std::size_t kWindow = bip110::pool::NodeImpl::kTemplateRetainCap;
+    // The peer-learned txs: the cache minus the template window's.
+    std::size_t learned() const
+    {
+        std::set<uint256> owned;
+        for (const auto& set : this->m_template_recent_sets)
+            for (const auto& h : set)
+                if (this->m_known_txs.contains(h)) owned.insert(h);
+        return this->m_known_txs.size() - owned.size();
+    }
     bool knows(const uint256& h) const { return this->m_known_txs.contains(h); }
 };
 
@@ -450,17 +461,19 @@ int run_bip110_known_txs_cap_checks()
             done.get_future().wait();
         }
         stratum.join();
-        std::promise<std::pair<std::size_t, bool>> fin;
+        std::promise<std::tuple<std::size_t, std::size_t, bool>> fin;
         boost::asio::post(ioc, [&] {
             node->evict_known_txs_io_phase();
             bool kept = true;
             for (const auto& h : last_template)
                 kept = kept && node->knows(h);
-            fin.set_value({node->known(), kept});
+            fin.set_value({node->known(), node->learned(), kept});
         });
-        const auto [size, kept] = fin.get_future().get();
-        std::printf("      node cache: %zu tx(s), cap %zu\n", size, kNodeCap);
-        kexpect("[7] with template txs registered concurrently, the IO-phase pass holds the cap", size <= kNodeCap);
+        const auto [size, learned, kept] = fin.get_future().get();
+        std::printf("      node cache: %zu tx(s), %zu peer-learned, cap %zu\n", size, learned, kNodeCap);
+        kexpect("[7] with template txs registered concurrently, the peer-learned txs stay at the cap", learned == kNodeCap);
+        kexpect("[7] the rest is the template window (8 templates x 3 txs at most)",
+                size - learned <= CapNode::kWindow * 3);
         kexpect("[7] the newest template's txs stay (the retention window owns them)", kept);
         kexpect("[7] every remember_tx round stored its txs (the handler path)", stored_by_peer == kRounds);
         kexpect("[7] the peer was never dropped", node->closed.empty());
