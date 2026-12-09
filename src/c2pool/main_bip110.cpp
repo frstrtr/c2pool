@@ -550,6 +550,10 @@ int run_embedded(bool coin_p2p_discover,
     // block, so weak_from_this() returns EMPTY — exactly the silent no-op that
     // made the e527abfe guard inert. Flag-ON exercises this hard (beacon :9337
     // self-dial + coin-P2P + ioc.stop() mid-resolve). All .get() sites unchanged.
+    // #1830 round segments (display only): set with the sharechain when their
+    // LevelDB opens. Declared before the node, so they outlive its tracker.
+    std::shared_ptr<core::LevelDBStore>                    round_split_db;
+    std::shared_ptr<c2pool::storage::RoundSplitRecorder>   round_split;
     std::shared_ptr<bip110::pool::Node>   sharechain_node;
     if (sharechain_enabled) {
         sharechain_cfg  = std::make_unique<bip110::pool::Config>();          // (1) lifetime >= node
@@ -601,6 +605,39 @@ int run_embedded(bool coin_p2p_discover,
         sharechain_node->set_lifetime(sharechain_node);
         assert(sharechain_node->lifetime_armed() &&
                "sharechain node dial/accept lifetime failed to arm");
+
+        // #1830 round segments (display only; bip110/stratum/sharechain_wiring.hpp).
+        // The removal watcher is registered here: after the node's own (its
+        // constructor), on this thread, before the IO context runs and so
+        // before the first think.
+        // TODO(#1830 slice 2): record blocks found by a peer's share, and keep
+        // this lane's found-block rows across restarts.
+        {
+            const std::string rs_path = (core::filesystem::config_path()
+                / "mainnet" / "bip110" / "round_split_db").string();
+            std::error_code rs_ec;
+            std::filesystem::create_directories(
+                std::filesystem::path(rs_path).parent_path(), rs_ec);
+            round_split_db = std::make_shared<core::LevelDBStore>(rs_path, core::LevelDBOptions{});
+            if (!round_split_db->open()) {
+                LOG_WARNING << "[EMB-BIP110] round_split_db open failed at " << rs_path
+                            << " -- found blocks are recorded without a round segment";
+                round_split_db.reset();
+            } else {
+                round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
+                    *round_split_db, "BIP110");
+                bip110::stratum::watch_round_removals(node_raw, round_split);
+                work_source->set_block_share_fn(
+                    [&ioc, node_raw, round_split](
+                        const std::vector<unsigned char>& header_164b, uint32_t /*height*/,
+                        const core::stratum::JobSnapshot& job, const uint256& share_hash,
+                        const std::vector<unsigned char>& payout_script) {
+                        bip110::stratum::report_block_share(ioc, node_raw, round_split, header_164b,
+                                                            job, share_hash, payout_script);
+                    });
+                LOG_INFO << "[EMB-BIP110] round segments -> " << rs_path;
+            }
+        }
 
         node_raw->set_target_outbound_peers(
             sharechain_addnodes.empty() ? 4 : std::max<size_t>(1, sharechain_addnodes.size()));
@@ -2776,6 +2813,7 @@ int run_embedded(bool coin_p2p_discover,
     // Guarded on sharechain_node: flag-OFF (M2, no sharechain) stays a no-op.
     std::shared_ptr<io::steady_timer> think_timer;
     std::shared_ptr<io::steady_timer> hb_timer;
+    std::shared_ptr<io::steady_timer> round_flush_timer;
     if (sharechain_node) {
         auto* scn = sharechain_node.get();
 
@@ -2817,6 +2855,12 @@ int run_embedded(bool coin_p2p_discover,
         static std::shared_ptr<std::function<void()>> hb_keepalive;
         hb_keepalive = hb_loop;
 
+        // #1830: save the round accumulator every 30 s.
+        if (round_split) {
+            round_flush_timer = std::make_shared<io::steady_timer>(ioc);
+            bip110::stratum::arm_round_flush(round_flush_timer, round_split);
+        }
+
         LOG_INFO << "[EMB-BIP110] sharechain think/clean tick (5s) + heartbeat (30s) armed";
     }
 
@@ -2827,10 +2871,14 @@ int run_embedded(bool coin_p2p_discover,
     // so a clean SIGTERM lost every verified share minted since the last flush.
     // Flag-OFF: sharechain_node is null, so this is a no-op (M2 unchanged). The
     // capture keeps a shared_ptr copy so the node outlives the flush call.
-    signals.async_wait([&ioc, sharechain_node](const boost::system::error_code&, int) {
+    signals.async_wait([&ioc, sharechain_node, round_split](const boost::system::error_code&, int) {
         LOG_INFO << "[EMB-BIP110] shutdown signal — stopping";
         if (sharechain_node)
             sharechain_node->shutdown();
+        // #1830: the round accumulator (its own mutex, no tracker lock).
+        if (round_split) {
+            try { round_split->flush(); } catch (...) {}
+        }
         ioc.stop();
     });
 

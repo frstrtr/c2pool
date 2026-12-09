@@ -990,6 +990,8 @@ nlohmann::json Bip110WorkSource::mining_submit(
         // the won-block arm. Unset in M2 (default OFF) => byte-identical to today.
         // Uses the NON-witness coinbase (the txid/hash-link basis), NOT the
         // BIP144 witness coinbase_block reassembled above.
+        uint256 block_share = uint256::ZERO;
+        std::vector<unsigned char> block_share_payout;
         if (create_share_fn_) {
             std::vector<unsigned char> mint_cb;
             {
@@ -1008,8 +1010,21 @@ nlohmann::json Bip110WorkSource::mining_submit(
                     LOG_WARNING << "[BIP110-STRATUM] REJECTED known-key payout (user="
                                 << username << "): " << core::known_key_payout_refusal(username)
                                 << " (block relayed, no share minted)";
-                else
-                    create_share_fn_(mint_cb, hdr, *job, payout_script);
+                else {
+                    block_share = create_share_fn_(mint_cb, hdr, *job, payout_script);
+                    if (!block_share.IsNull()) block_share_payout = payout_script;
+                }
+            }
+        }
+        // Display only (#1830): the won block and the share minted on it,
+        // after the submit fn returned and after the mint. Nothing it throws
+        // reaches the submit's result.
+        if (block_share_fn_) {
+            try {
+                block_share_fn_(hdr, f.height, *job, block_share, block_share_payout);
+            } catch (...) {
+                LOG_WARNING << "[BIP110-WS] won-block share report threw (height=" << f.height
+                            << "); the block and its share are unaffected";
             }
         }
         return nlohmann::json(true);
