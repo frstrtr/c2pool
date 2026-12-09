@@ -15222,10 +15222,10 @@ void WebServer::execute_debounced_work_refresh(core::RefreshCause cause)
     // keeps no such work on its new-work path (p2pool work.py:1099,
     // stratum.py:463). Until the pass runs, the HTTP readers see the previous
     // complete state of each cache (each is swapped under its own mutex).
-    post_tip_caches(std::move(prev_tip_hash), to_json(refreshed_tip).dump());
+    post_tip_caches(std::move(prev_tip_hash));
 }
 
-void WebServer::post_tip_caches(std::string prev_tip_hash, std::string sse_event)
+void WebServer::post_tip_caches(std::string prev_tip_hash)
 {
     if (!m_tip_caches)
         return;   // the server is being destroyed
@@ -15234,21 +15234,23 @@ void WebServer::post_tip_caches(std::string prev_tip_hash, std::string sse_event
     // later one followed before it ran would compute the later tip's snapshot
     // a second time and push a tip the miners have already left. It runs
     // nothing; the later event's handler, queued behind it, does the pass.
-    m_tip_caches->schedule([this, prev_tip_hash = std::move(prev_tip_hash),
-                            sse_event = std::move(sse_event)]() {
-        return run_tip_caches(prev_tip_hash, sse_event);
+    m_tip_caches->schedule([this, prev_tip_hash = std::move(prev_tip_hash)]() {
+        return run_tip_caches(prev_tip_hash);
     });
 }
 
-bool WebServer::run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event)
+bool WebServer::run_tip_caches(const std::string& prev_tip_hash)
 {
-    // The feeds read the tracker through a try-lock. A best-share change
-    // calls the refresh where the lock is free (a node's IO phase); this
-    // handler runs after that phase, and a think() cycle dispatched in between
-    // holds the lock exclusively: the tip feed then answers without a hash and
-    // the other feeds answer {}. A busy answer is not a cache refresh: nothing
-    // runs, no cache is dropped, nothing is pushed, and the pass runs again
-    // LatestEventPass::kRetryInterval later.
+    // The feeds read the tracker through a try-lock, and a think() cycle
+    // holds the lock exclusively: the tip feed then answers without a hash
+    // and the other feeds answer {}. Only a best-share change calls the
+    // refresh where the lock is free (a node's IO phase), and its handler
+    // here runs after that phase; the header, aux-work and UTXO callers and
+    // the trailing debounce timer run at any point of a cycle. A busy answer
+    // is not a cache refresh: on a busy probe nothing runs, no cache is
+    // dropped, nothing is pushed, and the pass runs again
+    // LatestEventPass::kRetryInterval later. The probe reads the feed past
+    // the HTTP tip cache (MiningInterface::tip_feed_busy).
     if (mining_interface_->tip_feed_busy())
         return false;
 
@@ -15268,16 +15270,24 @@ bool WebServer::run_tip_caches(const std::string& prev_tip_hash, const std::stri
     // tip notification — this single-entry cache gives ~100% hit rate.
     mining_interface_->precompute_delta(prev_tip_hash);
 
-    // A think() cycle that took the lock inside the pass: some of the answers
-    // above may be a busy feed's. The pass runs again and replaces them; the
-    // push waits for that run.
-    if (mining_interface_->tip_feed_busy())
+    // Busy at the probe after the pass: a think() cycle took the lock inside
+    // it and some of the answers above may be a busy feed's. The pass runs
+    // again; the push waits for that run. The two probes are the whole test:
+    // a cycle that takes and releases the lock between them is not seen, and
+    // the {} it left in a cache stays until the next pass.
+    const auto tip = mining_interface_->sharechain_tip_uncached();
+    if (MiningInterface::tip_is_busy(tip))
         return false;
 
-    // Push SSE event to RealTime subscribers: the tip this event refreshed
-    // the work for, one push per completed pass.
+    // The pass is complete. /sharechain/tip gets the live tip: a refresh made
+    // on a busy sharechain stored a hashless one there.
+    (void)mining_interface_->get_sharechain_tip();
+
+    // Push SSE event to RealTime subscribers, one push per completed pass:
+    // the tip read by the probe above, never the one read at refresh time (a
+    // refresh on a busy sharechain reads a hashless tip).
     if (mining_interface_->sse_subscriber_count() > 0)
-        mining_interface_->sse_push(sse_event);
+        mining_interface_->sse_push(to_json(tip).dump());
     return true;
 }
 
@@ -15323,7 +15333,9 @@ void WebServer::trigger_work_refresh_debounced(core::RefreshCause cause)
         if (ec || !running_) return;
         // Event gate: only refresh on a real work change. If the sharechain
         // tip is still what the last executed refresh saw, the coalesced
-        // calls were redundant (already covered by the leading edge).
+        // calls were redundant (already covered by the leading edge). A
+        // hashless tip (busy sharechain) is an unknown tip, not an unchanged
+        // one: it differs from a recorded hash and the miners are refreshed.
         auto tip = mining_interface_->get_sharechain_tip();
         std::string tip_hash = tip ? tip->hash : std::string{};
         if (tip_hash == m_last_refresh_tip_hash)

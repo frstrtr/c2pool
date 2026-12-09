@@ -34,6 +34,12 @@
 //         snapshot;
 //   (v)   a sharechain that turns busy inside the pass: the pass runs again.
 //         RED without the rule: the busy answers stay;
+//   (vi)  the busy probe reads the tip feed past the HTTP tip cache: while
+//         the sharechain is busy /sharechain/tip keeps the last tip with a
+//         hash. RED without the rule: every probe stores the hashless tip;
+//   (vii) a refresh made on a busy sharechain reads a hashless tip. The
+//         completed pass pushes the SSE event of the live tip and stores it
+//         for /sharechain/tip. RED without the rule: {"hash":""} is pushed;
 //   a handler still queued when the server goes away runs nothing.
 // ---------------------------------------------------------------------------
 
@@ -169,6 +175,9 @@ struct Rig {
         std::this_thread::sleep_for(core::LatestEventPass::kRetryInterval + milliseconds(50));
         return run_queued();
     }
+    // HTTP-thread reads get the caches, main-thread reads the feeds: what
+    // main_ltc / main_dash set at web-server standup.
+    void http_reads_the_caches() { mi->set_io_context(&ioc); }
     std::size_t snapshots() const
     {
         return static_cast<std::size_t>(std::count_if(log.begin(), log.end(),
@@ -198,6 +207,55 @@ struct Rig {
     {
         const auto p = mi->get_pplns_for_tip(short16(t));
         return p.is_object() && !p.empty();
+    }
+};
+
+// What an HTTP thread reads on /sharechain/tip: the tip cache, not the feed
+// (the mining interface needs its main loop set: Rig::http_reads_the_caches).
+nlohmann::json http_tip(Rig& r)
+{
+    nlohmann::json out;
+    std::thread reader([&] { out = r.mi->rest_sharechain_tip(); });
+    reader.join();
+    return out;
+}
+
+// An SSE subscriber: a connected loopback pair, the served end registered
+// with the mining interface.
+struct SseSubscriber {
+    boost::asio::ip::tcp::acceptor acceptor;
+    boost::asio::ip::tcp::socket client;
+
+    explicit SseSubscriber(Rig& r)
+        : acceptor(r.ioc, boost::asio::ip::tcp::endpoint(
+                              boost::asio::ip::make_address("127.0.0.1"), 0))
+        , client(r.ioc)
+    {
+        client.connect(acceptor.local_endpoint());
+        auto served = std::make_shared<boost::asio::ip::tcp::socket>(r.ioc);
+        acceptor.accept(*served);
+        r.mi->sse_register(served);
+        client.non_blocking(true);
+    }
+
+    // Everything pushed so far; waits up to `wait` for the first byte.
+    std::string received(Rig& r, milliseconds wait)
+    {
+        std::string out;
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        for (;;) {
+            r.run_queued();
+            char buf[1024];
+            boost::system::error_code ec;
+            const std::size_t n = client.read_some(boost::asio::buffer(buf), ec);
+            if (!ec && n > 0) {
+                out.append(buf, n);
+                continue;
+            }
+            if (!out.empty() || std::chrono::steady_clock::now() >= deadline)
+                return out;
+            std::this_thread::sleep_for(milliseconds(5));
+        }
     }
 };
 
@@ -327,8 +385,8 @@ TEST(TipCachesAfterRefresh, ABusySharechainKeepsTheCachesAndThePassRunsAgain)
 }
 
 // (v) The sharechain turns busy inside the pass (the cycle takes the lock
-// between two feeds): the answers of that pass may be busy ones, so it runs
-// again and replaces them.
+// between two feeds, and holds it at the probe after the pass): the answers
+// of that pass may be busy ones, so it runs again.
 TEST(TipCachesAfterRefresh, ASharechainBusyInsideThePassRunsItAgain)
 {
     Rig r;
@@ -346,6 +404,49 @@ TEST(TipCachesAfterRefresh, ASharechainBusyInsideThePassRunsItAgain)
     EXPECT_EQ(r.mi->rest_sharechain_delta(short16(tip_hex('a'))).value("since", std::string{}),
               short16(tip_hex('a')))
         << "the delta cache holds a busy feed's answer";
+}
+
+// (vi) The busy probe stores nothing: /sharechain/tip keeps the last tip with
+// a hash for as long as the pass waits.
+TEST(TipCachesAfterRefresh, ABusyProbeLeavesTheHttpTipCacheAlone)
+{
+    Rig r;
+    r.http_reads_the_caches();
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();   // the lock is free: the tip cache holds a
+    ASSERT_EQ(http_tip(r).value("hash", std::string{"?"}), short16(tip_hex('a')));
+
+    r.busy = true;
+    r.run_queued();                           // the probe before the pass
+    r.run_retry();                            // and the retry's
+    EXPECT_EQ(http_tip(r).value("hash", std::string{"?"}), short16(tip_hex('a')))
+        << "a busy probe stored its hashless tip for /sharechain/tip";
+    EXPECT_EQ(r.snapshots(), 0u);
+}
+
+// (vii) A refresh made on a busy sharechain (a header, aux-work or UTXO
+// caller, the trailing debounce timer) reads a hashless tip. Nothing is
+// pushed while the pass waits; the completed pass pushes the live tip and
+// stores it for /sharechain/tip.
+TEST(TipCachesAfterRefresh, ARefreshOnABusySharechainPushesTheLiveTipOnceFree)
+{
+    Rig r;
+    r.http_reads_the_caches();
+    SseSubscriber sse(r);
+    r.tip = tip_hex('a');
+    r.busy = true;
+    r.ws->trigger_work_refresh_debounced();
+    r.run_queued();
+    EXPECT_EQ(sse.received(r, milliseconds(50)), "") << "an SSE event was pushed by a busy pass";
+
+    r.busy = false;
+    r.run_retry();
+    const std::string event = sse.received(r, milliseconds(1000));
+    EXPECT_NE(event.find("\"hash\":\"" + short16(tip_hex('a')) + "\""), std::string::npos)
+        << "the SSE event of a refresh made on a busy sharechain: " << event;
+    EXPECT_EQ(event.find("\"hash\":\"\""), std::string::npos) << event;
+    EXPECT_EQ(http_tip(r).value("hash", std::string{"?"}), short16(tip_hex('a')))
+        << "/sharechain/tip kept the hashless tip of the refresh after a completed pass";
 }
 
 // A later event while a busy pass waits: the waiting pass runs nothing, the
