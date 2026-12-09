@@ -11,7 +11,11 @@
 //   - forget_tx refunds exactly what remember_tx charged;
 //   - the largest standing set our sender keeps plus the largest share bracket
 //     it sends on top stay below the cap of our receiver;
-//   - transactions learned from peers stay within MAX_PEER_KNOWN_TXS_BYTES.
+//   - transactions learned from peers stay within MAX_PEER_KNOWN_TXS_BYTES;
+//   - past that budget, the oldest entries that no connected peer remembers
+//     and no retained template lists go first, and eviction stops once the
+//     window is within the budget. This runs on every remember_tx, after every
+//     peer removal (close_connection, error) and in the clean cycle (#1948).
 
 #include <gtest/gtest.h>
 
@@ -154,8 +158,9 @@ struct CapNode : dash::Node {
     {
         m_recent_template_tx_sets.emplace_back(hashes.begin(), hashes.end());
     }
-    void drop_templates() { m_recent_template_tx_sets.clear(); }
     void close(const NetService& a) { close_connection(a); }
+    // The shrink the clean cycle's IO phase runs (node.cpp clean_tracker).
+    void shrink() { shrink_peer_known_txs(); }
     static constexpr std::size_t kCap = MAX_REMEMBERED_TXS_SIZE;
     static constexpr std::size_t kStandingLimit = MAX_STANDING_REMEMBERED_SIZE;
     static constexpr std::size_t kHeadroom = STANDING_BRACKET_HEADROOM;
@@ -163,43 +168,62 @@ struct CapNode : dash::Node {
 };
 
 // One node and one loopback connection attached through connected(), as an
-// accepted socket is on the live path.
+// accepted socket is on the live path (a second one on attach_second()).
 struct CapRig {
     TmpDataDir dir{"dash-remembered-cap-kat"};
     boost::asio::io_context ioc;
     dash::Config cfg{"dash-remembered-cap-kat"};
     StubCommunicator stub;
     LoopbackPair pair;   // outlives the node: the peer's socket runs on its context
+    std::unique_ptr<LoopbackPair> pair2;   // attach_second(); outlives the node too
     std::unique_ptr<CapNode> node;
     dash::NodeImpl::peer_ptr peer;
+    dash::NodeImpl::peer_ptr peer2;
     NetService addr;
+    NetService addr2;
     bool actual_arm;
 
     explicit CapRig(bool actual) : actual_arm(actual)
     {
         cfg.pool()->m_prefix = test_prefix();
         node = std::make_unique<CapNode>(&ioc, &cfg);
-        auto sock = std::make_shared<core::Socket>(
-            std::move(pair.ours), core::outgoing, &stub,
-            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
-        sock->init();
-        addr = sock->get_addr();
-        node->connected(sock);
-        peer = node->connection(addr);
-        EXPECT_TRUE(peer) << "fixture: the connection is attached";
-        if (peer)
-            peer->stable(actual ? pool::PeerConnectionType::actual
-                                : pool::PeerConnectionType::legacy, 100);
+        peer = attach(pair, addr);
     }
     ~CapRig()
     {
         peer.reset();
+        peer2.reset();
         node.reset();
         ioc.restart();
         ioc.poll();   // deferred peer releases, while the socket's context lives
     }
 
+    // Attach the node end of `p` through connected() and mark it stable on
+    // this rig's arm. Its address goes to `at`.
+    dash::NodeImpl::peer_ptr attach(LoopbackPair& p, NetService& at)
+    {
+        auto sock = std::make_shared<core::Socket>(
+            std::move(p.ours), core::outgoing, &stub,
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        at = sock->get_addr();
+        node->connected(sock);
+        auto attached = node->connection(at);
+        EXPECT_TRUE(attached) << "fixture: the connection is attached";
+        if (attached)
+            attached->stable(actual_arm ? pool::PeerConnectionType::actual
+                                        : pool::PeerConnectionType::legacy, 100);
+        return attached;
+    }
+    // A second connection on the same node.
+    void attach_second()
+    {
+        pair2 = std::make_unique<LoopbackPair>();
+        peer2 = attach(*pair2, addr2);
+    }
+
     bool connected() const { return node->has_connection(addr); }
+    bool connected_second() const { return node->has_connection(addr2); }
     std::size_t total() const { return peer->m_remembered_ledger.total; }
 
     void remember(const std::vector<MutableTransaction>& bodies,
@@ -218,6 +242,16 @@ struct CapRig {
             node->actual().handle_message(std::move(msg), peer);
         else
             node->legacy().handle_message(std::move(msg), peer);
+    }
+    // A remember_tx of `bodies` from `from`, another connection on this node.
+    void remember_from(const dash::NodeImpl::peer_ptr& from,
+                       const std::vector<MutableTransaction>& bodies)
+    {
+        auto msg = dash::message_remember_tx::make_raw(std::vector<uint256>{}, bodies);
+        if (actual_arm)
+            node->actual().handle_message(std::move(msg), from);
+        else
+            node->legacy().handle_message(std::move(msg), from);
     }
 };
 
@@ -353,75 +387,184 @@ TEST(DashRememberedCap, PeerKnownWindowKeepsHeldEntries)
     EXPECT_TRUE(known.contains(uint256(uint64_t{10})));
 }
 
-// (#1948) Held entries keep the peer-learned window past its byte budget only
-// while something holds them. Once the templates that listed them rotate out,
-// the next peer removal brings the window back within the budget, with no
-// further remember_tx. Both removal paths: close_connection and error().
+// (#1948) Peer-learned entries past the window's byte budget stay only while
+// something holds them: a connected peer remembers them, or a retained
+// template lists them. The shrink drops the oldest unheld entries and stops
+// once the window is within MAX_PEER_KNOWN_TXS_BYTES. It runs after every peer
+// removal (close_connection and error()) and in the clean cycle's IO phase.
 namespace {
-// 25 rounds of 2 MB remembered then forgotten, every tx listed by a retained
-// template: 50 MB learned, all held, none dropped. Returns the known count.
-std::size_t fill_held_window(CapRig& rig, std::uint32_t salt)
+
+enum class Removal { close, error };
+
+// The window, oldest first:
+//   - one 100 kB tx a second connected peer remembers;
+//   - 20 rounds of 1.95 MB (39 MB) that retained templates list, each
+//     remembered by the first peer and then released again;
+//   - one 2 MB round (20 txs of 100 kB) the first peer remembers and keeps.
+// 41.1 MB learned, every entry held, none dropped. With the first peer's
+// round unheld, 1.1 MB of it must go: its oldest 11 entries.
+constexpr std::size_t kOtherBytes = 100000;
+constexpr std::uint32_t kTemplateRounds = 20;
+constexpr std::size_t kTemplateRoundBytes = 1950000;
+constexpr std::size_t kOwnBytes = 2000000;
+constexpr std::size_t kHeldBytes = kOtherBytes + kTemplateRounds * kTemplateRoundBytes + kOwnBytes;
+static_assert(kHeldBytes > CapNode::kPeerKnownCap, "the held window is past its budget");
+static_assert(kHeldBytes - kOwnBytes < CapNode::kPeerKnownCap - 100000,
+              "the budget falls inside the first peer's round, more than one entry above "
+              "what the templates and the second peer hold");
+
+struct HeldWindow {
+    std::vector<uint256> other;            // the second peer's entry
+    std::vector<uint256> templated;        // listed by retained templates
+    std::vector<uint256> own;              // the first peer's kept round, oldest first
+    std::vector<std::size_t> own_charges;  // their charges, same order
+};
+
+HeldWindow fill_held_window(CapRig& rig, std::uint32_t salt)
 {
-    for (std::uint32_t round = 0; round < 25; ++round) {
-        const auto txs = txs_totalling(salt + round * 100, 2000000);
+    HeldWindow w;
+    rig.attach_second();
+    const std::vector<MutableTransaction> other{tx_charged(salt, kOtherBytes)};
+    rig.remember_from(rig.peer2, other);
+    w.other = ids(other);
+    for (std::uint32_t round = 0; round < kTemplateRounds; ++round) {
+        const auto txs = txs_totalling(salt + 100 + round * 100, kTemplateRoundBytes);
         const auto h = ids(txs);
         rig.node->hold_in_template(h);
         rig.remember(txs);
         rig.forget(h);
-        EXPECT_TRUE(rig.connected()) << "round " << round;
+        w.templated.insert(w.templated.end(), h.begin(), h.end());
     }
-    EXPECT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
-        << "fixture: held entries keep the window past its budget";
-    return rig.node->known();
+    const auto own = txs_totalling(salt + 100 + kTemplateRounds * 100, kOwnBytes);
+    rig.remember(own);
+    w.own = ids(own);
+    for (const auto& tx : own)
+        w.own_charges.push_back(charge_of(tx));
+    EXPECT_TRUE(rig.connected()) << "fixture: the first peer stays under its cap";
+    EXPECT_TRUE(rig.connected_second()) << "fixture: the second peer is connected";
+    EXPECT_EQ(rig.total(), kOwnBytes) << "fixture: the first peer remembers its last round";
+    EXPECT_EQ(rig.node->peer_known_bytes(), kHeldBytes) << "fixture: every entry is held, none dropped";
+    return w;
+}
+
+// After the shrink: exactly the oldest entries of the first peer's round that
+// bring the window within its budget are gone. Its newer entries, every entry
+// a template lists and the second peer's entry stay.
+void expect_window_back_at_budget(CapRig& rig, const HeldWindow& w)
+{
+    std::size_t expected = kHeldBytes;
+    std::size_t dropped = 0;
+    while (expected > CapNode::kPeerKnownCap && dropped < w.own.size())
+        expected -= w.own_charges[dropped++];
+    ASSERT_GT(dropped, 0u);
+    ASSERT_LT(dropped, w.own.size()) << "fixture: the budget falls inside the first peer's round";
+
+    for (std::size_t i = 0; i < w.own.size(); ++i)
+        EXPECT_EQ(rig.node->knows(w.own[i]), i >= dropped)
+            << "first peer's entry " << i << ": the oldest " << dropped << " go, the rest stay";
+    std::size_t templated_missing = 0;
+    for (const auto& h : w.templated)
+        templated_missing += rig.node->knows(h) ? 0u : 1u;
+    EXPECT_EQ(templated_missing, 0u) << "an entry a retained template lists stays";
+    EXPECT_TRUE(rig.node->knows(w.other.front())) << "an entry a connected peer remembers stays";
+
+    EXPECT_EQ(rig.node->peer_known_bytes(), expected);
+    EXPECT_LE(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
+        << "the window is back within its budget";
+    EXPECT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap - 100000)
+        << "eviction stops at the budget and leaves the rest of the window";
+}
+
+// The first peer is removed while it still remembers its round; no remember_tx
+// follows. The removal is what brings the window back to its budget.
+void held_window_shrinks_on_removal(bool actual_arm, Removal how)
+{
+    CapRig rig(actual_arm);
+    const HeldWindow w = fill_held_window(rig, 20000);
+    ASSERT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap);
+
+    if (how == Removal::close)
+        rig.node->close(rig.addr);
+    else
+        rig.node->error(std::string("test: peer error"), rig.addr);
+    ASSERT_FALSE(rig.connected());
+    ASSERT_TRUE(rig.connected_second()) << "the second peer stays connected";
+    expect_window_back_at_budget(rig, w);
+}
+
+// Offset of the first `needle` at or after `from` that starts a code line:
+// only blanks before it on its line, and not inside a /* */ block. A
+// commented-out statement does not count.
+std::size_t find_code_line(const std::string& src, const std::string& needle, std::size_t from)
+{
+    for (auto pos = src.find(needle, from); pos != std::string::npos; pos = src.find(needle, pos + 1)) {
+        const auto nl = src.rfind('\n', pos);
+        const std::size_t bol = nl == std::string::npos ? 0 : nl + 1;
+        if (src.find_first_not_of(" \t", bol) != pos)
+            continue;
+        const auto block_open = src.rfind("/*", pos);
+        const auto block_close = src.rfind("*/", pos);
+        if (block_open != std::string::npos
+            && (block_close == std::string::npos || block_close < block_open))
+            continue;
+        return pos;
+    }
+    return std::string::npos;
 }
 } // namespace
 
-TEST(DashRememberedCap, HeldWindowShrinksWhenThePeerCloses)
+TEST(DashRememberedCap, LegacyHeldWindowShrinksWhenThePeerCloses) { held_window_shrinks_on_removal(false, Removal::close); }
+TEST(DashRememberedCap, ActualHeldWindowShrinksWhenThePeerCloses) { held_window_shrinks_on_removal(true, Removal::close); }
+TEST(DashRememberedCap, LegacyHeldWindowShrinksWhenThePeerErrors) { held_window_shrinks_on_removal(false, Removal::error); }
+TEST(DashRememberedCap, ActualHeldWindowShrinksWhenThePeerErrors) { held_window_shrinks_on_removal(true, Removal::error); }
+
+// (#1948) The clean cycle's IO phase runs the same shrink with no peer removed
+// (CleanCycleIoPhaseShrinksPeerKnownTxs pins the call). Nothing goes while
+// every entry is held. Once the first peer releases its round (it stays
+// connected), the shrink drops the oldest of that round down to the budget;
+// what the templates and the second peer hold stays.
+TEST(DashRememberedCap, CleanCycleShrinkDropsOnlyUnheldEntriesDownToTheBudget)
 {
     CapRig rig(false);
-    const std::size_t known_before = fill_held_window(rig, 20000);
-    ASSERT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap);
+    const HeldWindow w = fill_held_window(rig, 40000);
+    rig.node->shrink();
+    EXPECT_EQ(rig.node->peer_known_bytes(), kHeldBytes) << "nothing goes while every entry is held";
+    for (const auto& h : w.own)
+        EXPECT_TRUE(rig.node->knows(h)) << "the connected first peer still remembers its round";
 
-    rig.node->drop_templates();   // the templates rotate out; no remember_tx follows
-    rig.node->close(rig.addr);
-    ASSERT_FALSE(rig.connected());
-    EXPECT_LE(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
-        << "the peer's removal brings the window back within its budget";
-    EXPECT_LT(rig.node->known(), known_before);
-}
-
-TEST(DashRememberedCap, HeldWindowShrinksWhenThePeerErrors)
-{
-    CapRig rig(false);
-    const std::size_t known_before = fill_held_window(rig, 30000);
-    ASSERT_GT(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap);
-
-    rig.node->drop_templates();
-    rig.node->error(std::string("test: peer error"), rig.addr);
-    ASSERT_FALSE(rig.connected());
-    EXPECT_LE(rig.node->peer_known_bytes(), CapNode::kPeerKnownCap)
-        << "the peer's removal on error brings the window back within its budget";
-    EXPECT_LT(rig.node->known(), known_before);
+    rig.forget(w.own);
+    ASSERT_TRUE(rig.connected());
+    ASSERT_EQ(rig.total(), 0u);
+    rig.node->shrink();   // what the clean cycle's IO phase runs
+    expect_window_back_at_budget(rig, w);
 }
 
 // (#1948) The clean cycle runs the same shrink in its IO phase (the IO thread
 // owns m_known_txs), after drain_pending_adds and before the slot is released;
-// never in the compute phase. Source guard over node.cpp.
+// never in the compute phase. Source guard over node.cpp: every anchor must
+// start a code line, so a commented-out call does not satisfy it.
 TEST(DashRememberedCap, CleanCycleIoPhaseShrinksPeerKnownTxs)
 {
+    const std::string call = "shrink_peer_known_txs();";
+    EXPECT_EQ(find_code_line("    // shrink_peer_known_txs();\n", call, 0), std::string::npos);
+    EXPECT_EQ(find_code_line("    x(); // shrink_peer_known_txs();\n", call, 0), std::string::npos);
+    EXPECT_EQ(find_code_line("    /* shrink_peer_known_txs(); */\n", call, 0), std::string::npos);
+    EXPECT_EQ(find_code_line("/*\n    shrink_peer_known_txs();\n*/\n", call, 0), std::string::npos);
+    EXPECT_EQ(find_code_line("    x();\n    shrink_peer_known_txs();\n", call, 0), 13u);
+
     std::ifstream f(DASH_NODE_CPP_SRC);
     ASSERT_TRUE(f.good()) << DASH_NODE_CPP_SRC;
     const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const auto clean = src.find("void NodeImpl::clean_tracker()");
+    const auto clean = find_code_line(src, "void NodeImpl::clean_tracker()", 0);
     ASSERT_NE(clean, std::string::npos);
-    const auto io = src.find("boost::asio::post(*m_context, [this, clean_best_changed]()", clean);
+    const auto io = find_code_line(src, "boost::asio::post(*m_context, [this, clean_best_changed]()", clean);
     ASSERT_NE(io, std::string::npos);
-    const auto drain = src.find("drain_pending_adds();", io);
+    const auto drain = find_code_line(src, "drain_pending_adds();", io);
     const auto release = src.find("io_slot.release()", io);
     ASSERT_NE(drain, std::string::npos);
     ASSERT_NE(release, std::string::npos);
-    const auto shrink = src.find("shrink_peer_known_txs();", clean);
+    const auto shrink = find_code_line(src, call, clean);
     ASSERT_NE(shrink, std::string::npos) << "the clean cycle shrinks the window";
     EXPECT_GT(shrink, drain) << "in the IO-phase post, after drain_pending_adds";
-    EXPECT_LT(shrink, release) << "before the slot is released";
+    EXPECT_LT(shrink, release) << "a code line before the slot is released";
 }
