@@ -304,6 +304,61 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     EXPECT_TRUE(rt.is_synced());
 }
 
+// ── A header's own chain id: namecoin-core CheckAuxPowProofOfWork ──────────
+// With fStrictChainId (main, regtest), a header that is not legacy (full
+// version 1) carries chain id 0x0001 in its version bits 16 and up, with or
+// without an AuxPoW; without fStrictChainId (testnet) any id is taken.
+static bool mined_child_admitted(const NMCChainParams& params, uint32_t version, bool with_auxpow) {
+    HeaderChain rt(params);
+    if (!rt.add_header(NMCChainParams::regtest_genesis_header())) return false;
+    const uint32_t bits = 0x207fffffu;   // the regtest pow limit
+    const uint256 target = chain::bits_to_target(bits);
+    BlockHeaderType h{};
+    h.m_version        = version;
+    h.m_previous_block = rt.tip()->block_hash;
+    h.m_timestamp      = static_cast<uint32_t>(std::time(nullptr));
+    h.m_bits           = bits;
+    h.m_nonce          = 0;
+    bool admitted;
+    if (with_auxpow) {
+        AuxPow ap = complete_proof(block_hash(h), /*parent_own_bits=*/0x1d00ffffu);
+        if (!mine_parent(ap, target)) return false;
+        admitted = rt.add_auxpow_header(h, ap);
+    } else {
+        while (pow_hash(h) > target) ++h.m_nonce;
+        admitted = rt.add_header(h);
+    }
+    EXPECT_EQ(rt.height(), admitted ? 1u : 0u);
+    return admitted;
+}
+
+TEST(NmcHeaderSyncGolden, AHeaderCarriesThisChainsId) {
+    struct Case { uint32_t version; bool auxpow; bool strict_admits; };
+    const Case cases[] = {
+        {0x00010101u, true,  true},    // chain id 1, AuxPoW
+        {0x00020101u, true,  false},   // chain id 2, AuxPoW
+        {0x00000101u, true,  false},   // chain id 0, AuxPoW
+        {0x00010001u, false, true},    // chain id 1, own proof of work
+        {0x00620001u, false, false},   // chain id 0x62
+        {0x00000004u, false, false},   // chain id 0, version 4
+        {0x00000002u, false, false},   // chain id 0, version 2
+        {0x00000001u, false, true},    // legacy: full version 1
+    };
+    for (const auto& c : cases) {
+        NMCChainParams strict = NMCChainParams::regtest();
+        ASSERT_TRUE(strict.strict_chain_id);
+        ASSERT_EQ(strict.aux_chain_id, 1);
+        NMCChainParams any = strict;
+        any.strict_chain_id = false;
+        EXPECT_EQ(mined_child_admitted(strict, c.version, c.auxpow), c.strict_admits)
+            << "strict, version 0x" << std::hex << c.version;
+        EXPECT_TRUE(mined_child_admitted(any, c.version, c.auxpow))
+            << "not strict, version 0x" << std::hex << c.version;
+    }
+    EXPECT_TRUE(NMCChainParams::mainnet().strict_chain_id);
+    EXPECT_FALSE(NMCChainParams::testnet().strict_chain_id);
+}
+
 // ── The tip-age rule: the tip-age part of Namecoin Core's IsInitialBlockDownload
 // Synced unless the tip's timestamp is more than 86400 s before the clock
 // (the age is signed). A tip dated more than 7200 s after the clock (a header

@@ -765,10 +765,9 @@ public:
                     *obj, m_coin_params, /*check_pow=*/obj->m_hash.IsNull());
                 (void)computed_hash;
 
-                // Phase 2: chain-relative version-transition gate (mint<->accept
-                // version coupling: 95%-weighted v36 obsolescence + 60%-weighted
-                // successor). Was KAT-proven in isolation but had ZERO accept-path
-                // consumers until wired here (mirrors btc/dgb live coupling).
+                // Phase 2: chain-relative share-type rule (Share.check(): the
+                // parent must be the same share type; desired_version is not
+                // read).
                 dash::verify_version_transition(
                     *obj, chain, SharechainConfig::chain_length());
 
@@ -1764,8 +1763,8 @@ public:
                     // only with header bits bound to the network target
                     // (block_credit_of). F10/(b): the non-canonical
                     // 95%-version-obsolescence punish is dropped — the version
-                    // gate is the check() 60% weighted switch rule
-                    // (share_check), not head-scoring.
+                    // rule is the check() share-type rule (share_check), not
+                    // head-scoring.
                     const int32_t reason =
                         head_punish_reason(block_credit_of(hh, head_idx), head_idx->naughty);
 

@@ -173,23 +173,33 @@ public:
     uint64_t                            get_work_generation() const override;
     bool                                has_merged_chain(uint32_t chain_id) const override;
     // A DGB P2SH payout's auto-derived DOGE entry is dropped (its DOGE share
-    // takes the operator's P2SH split); see work_source.cpp. --redistribute
-    // split (set_split_owner): a job with no payout script (an empty login,
-    // the job sent before the login) pays the node owner, and its shares
-    // carry core::kSplitShareDonation (returned): PPLNS gives the owner and
-    // the donation half of their weight each. Decided when the job is built,
-    // so the share minted from it carries the payout and donation its
-    // coinbase committed to.
+    // takes the operator's P2SH split); see work_source.cpp. A job with no
+    // payout (an empty login, the job sent before the login) arrives as case
+    // 4 from the core when the login named a legacy DOGE address itself
+    // (case4_from_login_given), else is the node's --redistribute policy's
+    // (a dgb1 P2WSH/P2TR login is refused at authorize; a job built for one
+    // keeps its payout and is held, never redirected): split (set_split_owner) pays the node owner,
+    // its shares carrying core::kSplitShareDonation (returned: PPLNS gives
+    // the owner and the donation half of their weight each); another policy
+    // (set_fallback_payout_fn: pplns, fee, boost, donate) picks the payout,
+    // at the node's donation. Decided when the job is built, so the share
+    // minted from it carries the payout and donation its coinbase committed
+    // to.
     std::optional<uint16_t> decide_job_payout(
         std::vector<unsigned char>& payout_script,
         std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override;
 
     /// --redistribute split: the node owner's DGB script (P2PKH / P2SH) the
-    /// jobs with no payout pay. Empty: off (an empty login is refused at
-    /// authorize, as before).
+    /// jobs with no payout pay. Empty: off.
     void set_split_owner(std::vector<unsigned char> script);
-    // An empty login, or a DGB address a V35 share cannot carry (P2WSH,
-    // P2TR): refused at authorize, with the reason.
+    /// Whether a --redistribute policy pays the jobs with no payout (split,
+    /// or a fallback picker).
+    bool payout_policy_bound() const;
+
+    // An empty login with no --redistribute policy bound (with one, its work
+    // is the policy's), or a DGB address no share carries (P2WSH, P2TR:
+    // whatever the policy, never redirected): refused at authorize, with the
+    // reason.
     std::string                         authorize_refusal(const std::string& username) const override;
 
     // ── IWorkSource: per-connection bookkeeping ──────────────────────────
@@ -206,6 +216,9 @@ public:
     void update_stratum_worker(const std::string& session_id,
                                double hashrate, double dead_hashrate, double difficulty,
                                uint64_t accepted, uint64_t rejected, uint64_t stale) override;
+    /// A submit's round-trip time for a registered session (the dashboard's
+    /// worker RTT); an unregistered session's is dropped.
+    void update_stratum_worker_rtt(const std::string& session_id, double rtt_ms) override;
 
     // ── IWorkSource: work generation ─────────────────────────────────────
     nlohmann::json                       get_current_work_template() const override;
@@ -328,13 +341,11 @@ public:
     /// silently dropping an accepted share.
     void set_mint_share_fn(MintShareFn fn);
 
-    /// Optional node-local fallback payout selector (Redistribute V2, #307).
-    /// Invoked by the ShareAccept mint path when a submission's stratum
-    /// username yields NO valid payout script (empty/broken credentials): it
-    /// returns the scriptPubKey this node stamps onto the minted share per the
-    /// operator's --redistribute policy. Empty until bound (opt-in only);
-    /// while unbound the empty-credential path is byte-identical to before.
-    /// Consensus-safe: chooses only this node's own stamp, not sharechain rules.
+    /// Optional node-local fallback payout selector (Redistribute V2, #307):
+    /// the --redistribute policy's pick (pplns, fee, boost, donate; no pick:
+    /// the donation) for an empty-login job, made when the job is built
+    /// (decide_job_payout); an empty script: none now, the job held. Empty
+    /// until bound. Consensus-safe: chooses only this node's own stamp.
     using FallbackPayoutFn = std::function<std::vector<unsigned char>()>;
     void set_fallback_payout_fn(FallbackPayoutFn fn);
 
@@ -439,6 +450,35 @@ public:
     /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
     /// (python's work refresh, about every 15 s).
     static constexpr int64_t kGbtTxRefreshSec = 15;
+    /// digibyted's fresh template on the chain's tip (the same prevhash) at
+    /// another height: digibyted's height at once, with that template's body
+    /// (the next height is the parent's; this node's derivation differs),
+    /// logged as an error and counted, whatever the direction.
+    /// digibyted's fresh template for another parent than the embedded
+    /// chain's tip (another prevhash) for kGbtDisagreeSec on end:
+    ///  - digibyted behind (its height below the chain's next height, or its
+    ///    prevhash a retained header below the chain's tip): the chain's tip;
+    ///  - the chain behind (digibyted's height above, its prevhash not
+    ///    below the tip), or competing tips (the same height, another
+    ///    prevhash): digibyted's template (its prevhash, bits, height and
+    ///    body), until they agree again or no fresh template is published.
+    /// The same block with other bits: digibyted's bits at once, logged with
+    /// both values and counted (gbt_cross_stats). Each change logged once.
+    static constexpr int64_t kGbtDisagreeSec = 6;    // three 2 s poll periods
+    struct GbtCrossStats {
+        std::string state = "agree";   // agree | no_template | embedded_behind | digibyted_behind | competing_tips | heights_disagree
+        uint64_t    bits_mismatches = 0;          // blocks served with digibyted's other bits
+        uint32_t    last_mismatch_height = 0;
+        std::string last_embedded_bits;
+        std::string last_digibyted_bits;
+        uint64_t    height_mismatches = 0;        // parents served at digibyted's other height
+        uint64_t    bits_mismatch_episodes = 0;   // mismatch episodes (each logged once as an error)
+        uint64_t    height_mismatch_episodes = 0;
+        std::string last_height_parent;
+        uint32_t    last_height_embedded = 0;     // the header chain's next height
+        uint32_t    last_height_digibyted = 0;
+    };
+    GbtCrossStats gbt_cross_stats() const;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -634,8 +674,8 @@ private:
     MintShareFn                 mint_share_fn_;
 
     // Node-local --redistribute fallback payout selector (#307). Empty until
-    // bound in main_dgb; consumed by the ShareAccept mint path when a
-    // submitted username carries no valid payout address.
+    // bound in main_dgb; consumed when a job with no payout is built
+    // (decide_job_payout).
     mutable std::mutex          fallback_payout_mutex_;
     FallbackPayoutFn            fallback_payout_fn_;
     std::vector<unsigned char>  split_owner_script_;   // --redistribute split (under fallback_payout_mutex_)
@@ -725,6 +765,26 @@ private:
     int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
     std::atomic<bool>             gbt_poller_bound_{false};
     mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    mutable int64_t               disagree_since_ = 0;      // under cross_mutex_: first seen for disagree_prev_ (0: agrees)
+    mutable std::string           disagree_prev_;           // under cross_mutex_: digibyted's prevhash being waited on
+    // Cross-check states (gbt_cross_state_, last logged).
+    static constexpr int kCrossAgree = 0, kCrossNoTemplate = 1, kCrossEmbeddedBehind = 2,
+                         kCrossDigibytedBehind = 3, kCrossCompeting = 4, kCrossHeightsDisagree = 5;
+    mutable std::atomic<int>      gbt_cross_state_{kCrossAgree};
+    mutable std::mutex            cross_mutex_;
+    mutable bool                  bits_mismatch_active_ = false;   // under cross_mutex_
+    mutable bool                  height_mismatch_active_ = false; // under cross_mutex_
+    mutable GbtCrossStats         cross_stats_;                    // under cross_mutex_ (not .state)
+    void set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                         int64_t for_sec) const;
+    void note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const;
+    void note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const;
+    int64_t gbt_now() const;
+    /// The fresh published template when it has been for another block than
+    /// (prevhash, height) for kGbtDisagreeSec (per digibyted prevhash:
+    /// disagree_since_ / disagree_prev_),
+    /// else none. Logs each change once.
+    std::shared_ptr<const GbtTip> gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const;
     /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
     std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 
