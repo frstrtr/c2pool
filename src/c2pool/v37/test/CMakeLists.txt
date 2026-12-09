@@ -252,6 +252,18 @@ if (BUILD_TESTING)
     target_include_directories(f1_finalize_kat_btc PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME f1_finalize_kat_btc COMMAND f1_finalize_kat_btc)
 
+    # OWED RETIRED -- v37_owed_retired_refusal_kat
+    #   The owed payout is retired and Path B is the only v37 mode. The pure
+    #   refusal c2pool-v37-btc and c2pool-v37-btc-dash call first
+    #   (c2pool/v37/v37_owed_retired.hpp): every start they accepted before is
+    #   refused with the exact text, only --help alone is not, the text names no
+    #   mechanism, and the exit status is free in both binaries. Stdlib-only.
+    #   SAME HOLLOW-GREEN GUARD: listed in BOTH build.yml --target lists.
+    add_executable(v37_owed_retired_refusal_kat v37_owed_retired_refusal_kat.cpp)
+    target_compile_features(v37_owed_retired_refusal_kat PRIVATE cxx_std_20)
+    target_include_directories(v37_owed_retired_refusal_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    add_test(NAME v37_owed_retired_refusal_kat COMMAND v37_owed_retired_refusal_kat)
+
     # Track A2 / RDWR-OQ2 V37.1 CONSENSUS ACTIVATION — proves the SHIPPED default
     # is now V37.1 (the gate ON under the sybil-neutral Combined rule) via the
     # add-only LaneParams version marker (LaneParams::v37_0()/v37_1()/shipped(),
