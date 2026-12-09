@@ -541,6 +541,7 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_remembered_txs_cap_kat.cpp
     test/bip110_listen_port_guard_kat.cpp
     test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
+    test/bip110_known_txs_cap_kat.cpp       # the m_known_txs cap on the live clean pass
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c

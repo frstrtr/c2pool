@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <core/known_txs_eviction.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -163,6 +164,21 @@ inline std::size_t broadcast_and_mark(MarkedSet& marked, Peers& peers,
     for (const auto& h : actually_sent)
         marked.insert(h);
     return actually_sent.size();
+}
+
+// Cap enforcement for the remember_tx-fed m_known_txs cache: oldest-first down
+// to `cap` (core::evict_known_txs_to_cap), once per clean_tracker() cycle from
+// its IO-phase post (NodeImpl::evict_known_txs_io_phase). Returns how many map
+// entries were evicted.
+template <typename Map, typename Key>
+inline std::size_t enforce_known_txs_cap(Map& known_txs, std::deque<Key>& order,
+                                         std::size_t cap)
+{
+    if (known_txs.size() <= cap)
+        return 0;
+    const std::size_t before = known_txs.size();
+    core::evict_known_txs_to_cap(known_txs, order, cap);
+    return before - known_txs.size();
 }
 
 } // namespace bip110::pool

@@ -2057,26 +2057,35 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
     // Cache cleanup (kept from original)
     if (m_shared_share_hashes.size() > m_max_shared_hashes)
         m_shared_share_hashes.clear();
-    // Recency-preserving bounded eviction (was: wholesale clear()). Dropping the
-    // whole cache at once destroyed every forwardable tx byte, so a share relay
-    // that referenced a just-dropped tx could no longer remember_tx-forward it
-    // and the canonical peer disconnected with "referenced unknown transaction".
-    // Evict oldest-first down to the cap, keeping the most-recently-learned txs.
-    if (m_known_txs.size() > m_max_known_txs)
-        core::evict_known_txs_to_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    // The m_known_txs cap is enforced by evict_known_txs_io_phase(), once per
+    // clean_tracker() cycle on the IO thread.
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+        m_raw_share_cache.clear();
+}
+
+void NodeImpl::evict_known_txs_io_phase()
+{
+    // IO thread (clean_tracker's IO-phase post): remember_tx inserts into
+    // m_known_txs on this thread without a lock; register_template_txs writes
+    // it from the stratum thread under the exclusive tracker lock, so this
+    // takes that lock without blocking and skips the cycle when it is held.
+    // Oldest-first down to m_max_known_txs, keeping the most recently learned
+    // txs (a wholesale clear would drop every forwardable tx at once).
+    // Tx-forward cache only; no consensus, mint or payout state.
+    std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
+    if (!lk.owns_lock())
+        return;
+    bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
 
     // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
-    // dashboard reporting TXPOOL=0 for us. Published here because prune_shares
-    // is the periodic pass that already touches both containers. Relaxed
-    // stores, no lock, no consensus/mint/payout state read or written.
+    // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus, mint
+    // or payout state read or written.
     core::obs::p2p_stats().known_txs_size.store(
         m_known_txs.size(), std::memory_order_relaxed);
     core::obs::p2p_stats().known_txs_order_size.store(
         static_cast<std::int64_t>(m_known_txs_order.size()), std::memory_order_relaxed);
     core::obs::p2p_stats().known_txs_updated_at.store(
         static_cast<std::int64_t>(core::timestamp()), std::memory_order_relaxed);
-    if (m_raw_share_cache.size() > m_max_raw_shares)
-        m_raw_share_cache.clear();
 }
 
 // (old phases 5-7 removed — replaced by p2pool-style pruning above)
@@ -2868,6 +2877,9 @@ void NodeImpl::clean_tracker()
       // (handle_get_share, send_shares) are never blocked.
       boost::asio::post(*m_context, [this, clean_best_changed,
                                      clean_desired = std::move(clean_desired)]() {
+        // The m_known_txs cap, once per clean cycle; on the IO thread (see
+        // evict_known_txs_io_phase).
+        evict_known_txs_io_phase();
         if (clean_best_changed && m_on_best_share_changed) {
             LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
             m_on_best_share_changed();
