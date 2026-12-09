@@ -1034,7 +1034,10 @@ public:
     /// left the mempool counts against the caps, and every inject in the
     /// mempool is tracked. Five steps, io thread:
     ///   1. expiry: reap the injects the next block passes (expiry_height != 0
-    ///      && next height > expiry_height) and evict them from the mempool;
+    ///      && next height > expiry_height) and evict them from the mempool.
+    ///      Every eviction here is Mempool::withdraw_inject, which also drops
+    ///      the priority delta, so a relayed copy comes back as an ordinary tx
+    ///      (#2122);
     ///   2. read the injects live in the mempool;
     ///   3. release every tracked inject that is not live (confirmed or
     ///      conflict-evicted by a block); its record stays in the released
@@ -1054,7 +1057,7 @@ public:
         // (1) Expiry against our own tip.
         if (m_prev_height != 0) {
             for (const auto& id : m_inject_pool.reap_expired(next_h)) {
-                m_mempool.remove_tx(id);
+                m_mempool.withdraw_inject(id);
             }
         }
         // (2) The injects live in the mempool.
@@ -1097,7 +1100,7 @@ public:
             }
             if (!cause.empty()) {
                 refused.insert(id);
-                m_mempool.remove_tx(id);
+                m_mempool.withdraw_inject(id);
                 LOG_WARNING << "[MEMPOOL] inject readmit refused txid=" << id.GetHex().substr(0, 16)
                             << " cause=" << cause
                             << "; evicted from the mempool, resubmit it if it is still wanted";
@@ -1115,16 +1118,24 @@ public:
                 if (!spends_one_of(id, refused)) continue;
                 refused.insert(id);
                 m_inject_pool.forget(id);
-                m_mempool.remove_tx(id);
+                m_mempool.withdraw_inject(id);
                 LOG_WARNING << "[MEMPOOL] inject evicted txid=" << id.GetHex().substr(0, 16)
                             << " cause=inject-pool-parent-refused"
                             << "; resubmit it with its parent if it is still wanted";
                 more = true;
             }
         }
-        // (5) Released records a rewind can no longer reach.
+        // (5) Released records a rewind can no longer reach. Then (#2122) the
+        //     inject deltas of txids the ledger holds no record of: an inject
+        //     that left the pool outside a block kept its delta while its
+        //     released record stood (a relayed copy is re-tracked with its
+        //     original expiry); with the record pruned, or dropped past
+        //     kMaxReleased, a relayed copy is an ordinary tx.
         if (m_prev_height != 0)
             m_inject_pool.prune_released(m_prev_height, Mempool::kConfirmedInjectDepth);
+        for (const auto& id : m_mempool.inject_delta_txids_outside_pool())
+            if (!m_inject_pool.contains(id) && !m_inject_pool.has_released(id))
+                m_mempool.drop_inject_delta_outside_pool(id);
         publish_inject_status();
         // S4: the read-only per-inject ledger follows the active set: the
         // re-tracked / fresh entries are (re)inserted, everything else that

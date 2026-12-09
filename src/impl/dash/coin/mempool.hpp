@@ -1732,11 +1732,74 @@ private:
         if (inserted) m_fee_delta_order.push_back(txid);
     }
 
+    /// Erase `txid`'s delta if it is INJECT_FEE_DELTA, with its place in the
+    /// FIFO (#2122): a later record of the same txid then starts a new
+    /// lifetime at the back, where a stale FIFO entry would end it when that
+    /// entry reached the front. Returns true if a delta was erased.
+    bool erase_inject_delta_locked(const uint256& txid)
+    {
+        auto d = m_fee_deltas.find(txid);
+        if (d == m_fee_deltas.end() || d->second != INJECT_FEE_DELTA)
+            return false;
+        m_fee_deltas.erase(d);
+        auto o = std::find(m_fee_delta_order.begin(), m_fee_delta_order.end(), txid);
+        if (o != m_fee_delta_order.end())
+            m_fee_delta_order.erase(o);
+        return true;
+    }
+
 public:
     void remove_tx(const uint256& txid)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         remove_tx_locked(txid);
+    }
+
+    /// Withdraw an inject (#2122): remove the entry AND drop its inject
+    /// priority delta, so a copy a peer relays back later is an ordinary
+    /// mempool tx (no priority; inject_txids_in_pool does not list it, so the
+    /// inject ledger does not track it again). The delta is dropped whether or
+    /// not the entry is still in the pool. Only INJECT_FEE_DELTA is dropped;
+    /// a txid whose delta was replaced after the inject (add_dstx records
+    /// with insert_or_assign) keeps that delta. Used by the inject ledger's
+    /// reconcile for expiry and for refused or evicted injects.
+    ///
+    /// Injects that leave the pool another way do not come here. A confirmed
+    /// one already lost its delta in remove_for_block; a rewind gets it back
+    /// through readmit_disconnected_injects -> add_inject. One that left
+    /// outside a block (size trim, age sweep, an islock conflict) or was
+    /// evicted by a block keeps its delta while the ledger holds its released
+    /// record, so a relayed copy is re-tracked with its original expiry; once
+    /// the record is pruned, reconcile drops the delta through
+    /// drop_inject_delta_outside_pool.
+    void withdraw_inject(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        remove_tx_locked(txid);
+        erase_inject_delta_locked(txid);
+    }
+
+    /// The txids that carry INJECT_FEE_DELTA and have no pool entry (#2122).
+    std::vector<uint256> inject_delta_txids_outside_pool() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<uint256> out;
+        for (const auto& [txid, delta] : m_fee_deltas)
+            if (delta == static_cast<decltype(delta)>(INJECT_FEE_DELTA) && !m_pool.count(txid))
+                out.push_back(txid);
+        return out;
+    }
+
+    /// Drop `txid`'s INJECT_FEE_DELTA while `txid` has no pool entry (#2122).
+    /// The inject ledger's reconcile calls it for a txid it holds no record
+    /// of (neither tracked nor released), so a copy a peer relays later is an
+    /// ordinary tx. Returns true if a delta was dropped.
+    bool drop_inject_delta_outside_pool(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pool.count(txid))
+            return false;
+        return erase_inject_delta_locked(txid);
     }
 
     /// Eviction on block confirm. Two phases:
@@ -1780,10 +1843,11 @@ public:
         }
 
         // W5-B: a confirmed tx no longer needs its prioritisation delta
-        // (dashd also clears mapDeltas on block connect). Stale txids left
-        // in m_fee_delta_order are harmless — the FIFO eviction in
-        // record_fee_delta_locked erases them from the (already-pruned)
-        // map as it pops.
+        // (dashd also clears mapDeltas on block connect). Its txid stays in
+        // m_fee_delta_order until the FIFO pops it. If the same txid is
+        // recorded again before that, the stale entry ends the new delta
+        // when it reaches the front: MAX_FEE_DELTAS bounds the map, it does
+        // not set a lifetime.
         for (const auto& mtx : block.m_txs)
             m_fee_deltas.erase(dash_txid(mtx));
 

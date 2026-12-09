@@ -113,6 +113,8 @@ public:
     size_t total_bytes() const { return m_total_bytes; }
     bool   empty() const { return m_entries.empty(); }
     size_t released_size() const { return m_released.size(); }
+    /// True while the released ledger holds a record of `txid`.
+    bool   has_released(const uint256& txid) const { return m_released.count(txid) != 0; }
 
     /// The active (tracked) txids, in admission order.
     std::vector<uint256> tracked_ids() const {

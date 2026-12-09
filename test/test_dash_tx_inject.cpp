@@ -1333,6 +1333,118 @@ TEST(DashTxInject, ExpiredInjectReapedOnTipAdvance)
     EXPECT_FALSE(st.mempool().get_entry(dash_txid(tx)).has_value()) << "and evicted from the mempool";
 }
 
+// (#2122) An expired inject that a peer relays back is an ordinary mempool tx.
+// The expiry withdrew its priority delta along with the entry, so the copy has
+// no priority, and the inject ledger does not track it again (the operator's
+// expiry_height holds).
+TEST(DashTxInject, ExpiredInjectRelayedBackIsAnOrdinaryTx)
+{
+    Key k(0xa8);
+    uint256 prev = prevhash(0x78);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/101, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+    ASSERT_EQ(st.mempool().inject_txids_in_pool().size(), 1u);
+    st.set_tip(101, prevhash(0x11), 0x1d00ffff, 0, 76, 16);   // next block 102 > expiry 101
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+    ASSERT_FALSE(st.mempool().get_entry(id).has_value());
+
+    // A peer relays the same tx back.
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fee_delta, 0u) << "no inject priority left";
+    EXPECT_EQ(e->modified_fee(), e->fee);
+    EXPECT_TRUE(st.mempool().inject_txids_in_pool().empty());
+    st.reconcile_inject_pool();
+    EXPECT_EQ(st.inject_pool_size(), 0u) << "the inject ledger does not track it again";
+    EXPECT_FALSE(st.inject_entry(id).has_value());
+}
+
+// (#2122) An inject that leaves the pool outside a block (size trim, age
+// sweep, an islock conflict: remove_tx here) keeps its priority delta while
+// the ledger holds its released record, so a copy relayed back within the
+// undo-keep depth is re-tracked. Once the record is pruned the delta goes
+// too, and a copy relayed back after that is an ordinary tx.
+TEST(DashTxInject, PrunedReleasedInjectRelayedBackIsAnOrdinaryTx)
+{
+    Key k(0xa9);
+    uint256 prev = prevhash(0x79);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/0, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+
+    // It leaves the pool outside a block; the reconcile releases it.
+    st.mempool().remove_tx(id);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+    const auto held = st.mempool().inject_delta_txids_outside_pool();
+    ASSERT_EQ(std::count(held.begin(), held.end(), id), 1)
+        << "the delta stays while the released record stands";
+
+    // At the last tip the record is still kept, the delta stays.
+    const uint32_t d = Mempool::kConfirmedInjectDepth;
+    st.set_tip(100 + d, prevhash(0x12), 0x1d00ffff, 0, 76, 16);
+    const auto still = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(still.begin(), still.end(), id), 1);
+
+    // One block further the record is pruned and the delta with it.
+    st.set_tip(100 + d + 1, prevhash(0x13), 0x1d00ffff, 0, 76, 16);
+    const auto after = st.mempool().inject_delta_txids_outside_pool();
+    EXPECT_EQ(std::count(after.begin(), after.end(), id), 0)
+        << "no record, no delta";
+
+    // A peer relays the same tx back.
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fee_delta, 0u) << "no inject priority left";
+    EXPECT_TRUE(st.mempool().inject_txids_in_pool().empty());
+    st.reconcile_inject_pool();
+    EXPECT_EQ(st.inject_pool_size(), 0u) << "the inject ledger does not track it again";
+}
+
+// (#2122) Within the undo-keep depth the same relayed copy is the inject
+// again: its delta stood, and the reconcile re-tracks it from the released
+// record.
+TEST(DashTxInject, ReleasedInjectRelayedBackWithinTheKeepIsReTracked)
+{
+    Key k(0xaa);
+    uint256 prev = prevhash(0x7a);
+    auto tx = make_signed_spend(k, prev, 100'000);   // fee 0
+    const uint256 id = dash_txid(tx);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    NodeCoinState st; arm_ncs(st, utxo);
+    st.set_tip(100, prevhash(0x10), 0x1d00ffff, 0, 76, 16);
+    auto r = st.submit_inject(tx, 0, /*expiry_height=*/5000, NodeCoinState::InjectOrigin::Local, /*max_fee=*/0);
+    ASSERT_TRUE(r.ok) << r.cause;
+    st.mempool().remove_tx(id);
+    st.reconcile_inject_pool();
+    ASSERT_EQ(st.inject_pool_size(), 0u);
+
+    st.set_tip(101, prevhash(0x11), 0x1d00ffff, 0, 76, 16);
+    ASSERT_TRUE(st.mempool().add_tx(tx));
+    const auto e = st.mempool().get_entry(id);
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fee_delta, Mempool::INJECT_FEE_DELTA) << "the delta stood";
+    st.reconcile_inject_pool();
+    EXPECT_EQ(st.inject_pool_size(), 1u) << "re-tracked from the released record";
+    const auto ie = st.inject_entry(id);
+    ASSERT_TRUE(ie.has_value());
+    EXPECT_EQ(ie->expiry_height, 5000) << "with its original expiry";
+}
+
 // (S2) The full UTXO set prices an inject whose input is older than any
 // forward view (the 71-of-170 case): the same tx is inject-unpriceable on an
 // accrual view and admitted against the full set; a fee-paying one is refused
@@ -2762,6 +2874,23 @@ TEST(DashTxInject, RefusedRetrackEvictsItsTrackedChild)
     EXPECT_FALSE(f.st.inject_entry(idC).has_value()) << "the tracked child is evicted with its parent";
     EXPECT_FALSE(f.st.mempool().get_entry(idC).has_value());
     EXPECT_EQ(f.st.inject_pool_bytes(), TxInjectPool::kMaxInjectTotalBytes - room + sX - sC);
+
+    // (#2122) Both evictions withdrew the inject: the refused P (readmit
+    // refused) and its tracked child C (parent refused). Copies a peer relays
+    // back are ordinary txs, with no priority and no inject-ledger entry.
+    ASSERT_TRUE(f.st.mempool().add_tx(P));
+    ASSERT_TRUE(f.st.mempool().add_tx(C));
+    const auto live = f.st.mempool().inject_txids_in_pool();
+    for (const uint256& id : {idP, idC}) {
+        const auto e = f.st.mempool().get_entry(id);
+        ASSERT_TRUE(e.has_value());
+        EXPECT_EQ(e->fee_delta, 0u) << "no inject priority left on " << id.GetHex().substr(0, 16);
+        EXPECT_EQ(std::count(live.begin(), live.end(), id), 0);
+    }
+    f.st.reconcile_inject_pool();
+    EXPECT_FALSE(f.st.inject_entry(idP).has_value());
+    EXPECT_FALSE(f.st.inject_entry(idC).has_value());
+    EXPECT_TRUE(f.st.inject_entry(idX).has_value());
 }
 
 // ── N3 (c2wallet Scan & Plan): POST /api/tx-inject/validate, the dry run ────
