@@ -27,9 +27,11 @@ name: Release matrix
 # Triggers: tags, workflow_dispatch for a full-matrix dry run from any
 # ref, and a nightly schedule on master that builds the macOS and Windows
 # packages of every coin (no Linux cells, no checksums job, no release).
-# PR and master CI build the coin binaries on Linux only (coin-matrix.yml)
-# and only the `c2pool` target on Windows, so the nightly run is where a
-# macOS- or Windows-only compile error in a coin binary shows before a tag.
+# PR and master CI build the coin binaries on Linux (coin-matrix.yml) and the
+# `c2pool` target on Windows; a pull request also compiles, on Windows, the
+# binary of each coin whose build inputs it changes (build.yml windows-coin,
+# serial-queue label). The nightly run is where a macOS-only compile error in
+# a coin binary, or a Windows one that no PR leg built, shows before a tag.
 # This workflow is intentionally NOT wired to pull_request (15 cells).
 #
 # Publishing: the checksums job assembles all packages and, on tags,
