@@ -371,6 +371,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
+    # mining_interface_header_test.cpp: core::MiningInterface and
+    # core::SharechainTip are defined in core/mining_interface.hpp (included by
+    # core/web_server.hpp); core/stratum_server.{hpp,cpp}, the sharechain
+    # dashboard views and mining_interface.hpp reach no core/web_server.hpp
+    # through their project includes (source scans under C2POOL_SRC_ROOT).
+    # Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
         peer_link_rule_test.cpp
@@ -419,6 +425,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         sharechain_unverify_test.cpp
         listener_family_test.cpp
         merged_aux_target_le_test.cpp
+        mining_interface_header_test.cpp
         netgroup_test.cpp
         muhash_chacha20_test.cpp
         netaddress_resolution_test.cpp

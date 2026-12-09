@@ -27,7 +27,7 @@
 #include <core/target_utils.hpp>       // chain::bits_to_target, target_to_difficulty
 #include <core/uint256.hpp>
 #include <core/view_block_hashes.hpp>  // core::found_block_hashes_in
-#include <core/web_server.hpp>         // core::SharechainTip
+#include <core/mining_interface.hpp>   // core::SharechainTip
 
 #include <btclibs/util/strencodings.h> // HexStr
 
