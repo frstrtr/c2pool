@@ -13,7 +13,10 @@
 // --sharechain-addnode (LAN / loopback test setups). A named DOGE daemon
 // (--doge-p2p-address) and --coin-daemon are still dialed. --offline wins over
 // --coin-p2p-discover, which is reported as ignored. DGB has no coin P2P
-// inbound listener; the sharechain listener stays up.
+// inbound listener. The sharechain listener is off too, unless its port is
+// given (--sharechain-port, or sharechain.listen in the settings file): as
+// Dash Core's -connect, which sets -listen=0 unless -listen is given
+// (init.cpp InitParameterInteraction, v24.0.5 src/init.cpp:1021-1027).
 //
 // Without --offline nothing changes.
 
@@ -32,6 +35,7 @@ struct NetworkPlanInputs
     bool offline = false;                  // --offline / --no-discovery
     std::size_t sharechain_addnodes = 0;   // --sharechain-addnode count
     bool regtest = false;                  // --regtest (no public sharechain seed either way)
+    bool sharechain_port_set = false;      // --sharechain-port / sharechain.listen given
 };
 
 struct NetworkPlan
@@ -40,6 +44,7 @@ struct NetworkPlan
     bool doge_discover = false;            // the embedded DOGE node's peer discovery (where it runs)
     bool sharechain_default_seeds = false; // the public DEFAULT_BOOTSTRAP_HOSTS
     bool sharechain_named_only = false;    // sharechain dials only the --sharechain-addnode peers
+    bool sharechain_listener = false;      // bind the sharechain listener
     bool discover_ignored = false;         // --coin-p2p-discover given with --offline
 };
 
@@ -48,10 +53,12 @@ inline NetworkPlan plan_network(const NetworkPlanInputs& in)
     NetworkPlan p;
     if (in.offline) {
         p.sharechain_named_only = true;
+        p.sharechain_listener = in.sharechain_port_set;
         p.discover_ignored = in.coin_p2p_discover;
         return p;
     }
     p.coin_discover = in.coin_p2p_discover;
+    p.sharechain_listener = true;
     p.doge_discover = true;
     p.sharechain_default_seeds = in.sharechain_addnodes == 0 && !in.regtest;
     return p;

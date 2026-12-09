@@ -11,7 +11,9 @@
 //   - main_dgb parses both spellings, calls plan_network before anything
 //     dials, gates the coin peer manager, the DOGE seeds and the default
 //     sharechain seed on it, dials only the named sharechain peers offline,
-//     and logs the offline line.
+//     and logs the offline line;
+//   - --offline binds no sharechain listener unless --sharechain-port (or
+//     sharechain.listen) is given, and main_dgb binds it only on the plan.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -25,9 +27,10 @@
 
 namespace {
 
-dgb::NetworkPlan plan(bool discover, bool offline, std::size_t addnodes = 0, bool regtest = false)
+dgb::NetworkPlan plan(bool discover, bool offline, std::size_t addnodes = 0, bool regtest = false,
+                     bool sharechain_port_set = false)
 {
-    return dgb::plan_network(dgb::NetworkPlanInputs{discover, offline, addnodes, regtest});
+    return dgb::plan_network(dgb::NetworkPlanInputs{discover, offline, addnodes, regtest, sharechain_port_set});
 }
 
 std::string main_src()
@@ -47,6 +50,7 @@ TEST(DgbNetworkPlan, RunAloneSeedsTheSharechainAndDiscoversNoCoinPeers)
     EXPECT_TRUE(p.doge_discover);
     EXPECT_TRUE(p.sharechain_default_seeds);
     EXPECT_FALSE(p.sharechain_named_only);
+    EXPECT_TRUE(p.sharechain_listener);
     EXPECT_FALSE(p.discover_ignored);
 }
 
@@ -72,7 +76,18 @@ TEST(DgbNetworkPlan, OfflineTurnsEveryDiscoveryOff)
     EXPECT_FALSE(p.doge_discover);
     EXPECT_FALSE(p.sharechain_default_seeds);
     EXPECT_TRUE(p.sharechain_named_only) << "offline with no named peer dials nothing";
+    EXPECT_FALSE(p.sharechain_listener) << "offline binds no sharechain listener";
     EXPECT_FALSE(p.discover_ignored);
+}
+
+TEST(DgbNetworkPlan, OfflineListensOnlyOnAGivenSharechainPort)
+{
+    EXPECT_FALSE(plan(false, true, 1).sharechain_listener);
+    EXPECT_FALSE(plan(true, true, 0, true).sharechain_listener);
+    EXPECT_TRUE(plan(false, true, 1, false, /*sharechain_port_set=*/true).sharechain_listener)
+        << "--sharechain-port keeps the listener under --offline (loopback pairs)";
+    EXPECT_TRUE(plan(false, false).sharechain_listener) << "without --offline the listener is always bound";
+    EXPECT_TRUE(plan(false, false, 2, true, true).sharechain_listener);
 }
 
 TEST(DgbNetworkPlan, OfflineWinsOverCoinP2pDiscover)
@@ -123,4 +138,15 @@ TEST(DgbNetworkPlan, MainDgbRunsOnThePlan)
     EXPECT_LT(named, s.find("p2p_node.set_outbound_named_only(std::move(named));", named));
     EXPECT_LT(named, s.find("p2p_node.start_outbound_connections();")) << "named-only is set before the first dial";
     EXPECT_NE(s.find("v36_ratchet,\n                        coin_p2p_exclusive,\n                        offline,\n"), std::string::npos) << "--offline reaches run_node";
+    // The sharechain listener follows the plan: --sharechain-port reaches it,
+    // and the one bind is guarded by it.
+    EXPECT_NE(s.find("/*sharechain_port_set=*/sharechain_port != 0});", plan_at), std::string::npos);
+    const auto listen_guard = s.find("if (net_plan.sharechain_listener)\n        p2p_node.core::Server::listen(effective_p2p_port);");
+    ASSERT_NE(listen_guard, std::string::npos) << "the sharechain bind is guarded by the plan";
+    const auto guarded = s.find("p2p_node.core::Server::listen(", listen_guard);
+    EXPECT_EQ(s.find("p2p_node.core::Server::listen("), guarded)
+        << "no unguarded sharechain bind before the guarded one";
+    EXPECT_EQ(s.find("p2p_node.core::Server::listen(", guarded + 1), std::string::npos)
+        << "no second sharechain bind";
+    EXPECT_NE(s.find("\"; no sharechain listener\")", plan_at), std::string::npos);
 }

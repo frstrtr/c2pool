@@ -246,7 +246,7 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
-C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed; dash/ltc/btc/dgb/bch: no sharechain listener unless its port is given")
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)

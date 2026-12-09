@@ -216,7 +216,8 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "                   no default sharechain seed; the sharechain dials only the\n"
         << "                   --sharechain-addnode peers (LAN / loopback setups). Wins\n"
         << "                   over --coin-p2p-discover; the coin peer pool dials its\n"
-        << "                   --coin-daemon pin only. Alias --no-discovery\n"
+        << "                   --coin-daemon pin only; no sharechain listener unless\n"
+        << "                   --sharechain-port is given. Alias --no-discovery\n"
         << "  --data-dir PATH  root all per-instance state here (default ~/.c2pool);\n"
         << "                   isolates co-located instances\n"
         << "Status: pool/sharechain pillars live (Phase B); run-loop up\n"
@@ -370,11 +371,15 @@ int run_node(const core::CoinParams& params, bool testnet,
     // turns off coin and DOGE peer discovery and the default sharechain seed;
     // the sharechain dials only the --sharechain-addnode peers.
     const dgb::NetworkPlan net_plan = dgb::plan_network(dgb::NetworkPlanInputs{
-        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest});
+        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest,
+        /*sharechain_port_set=*/sharechain_port != 0});
     if (offline)
         std::cout << "[DGB] offline: coin P2P discovery off, no coin inbound listener, no DOGE peer "
                      "discovery, no default sharechain seed; the sharechain dials only "
                   << sharechain_addnodes.size() << " named peer(s)"
+                  << (net_plan.sharechain_listener ? "; sharechain listener on --sharechain-port "
+                                                   : "; no sharechain listener")
+                  << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string())
                   << (net_plan.discover_ignored ? "; --coin-p2p-discover ignored" : "") << "\n";
     coin_p2p_discover = net_plan.coin_discover;
     io::io_context ioc;
@@ -1014,10 +1019,14 @@ int run_node(const core::CoinParams& params, bool testnet,
     // touching the default or any shared-base constant.
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
-    p2p_node.core::Server::listen(effective_p2p_port);
+    // --offline without --sharechain-port: no listener (network_plan.hpp).
+    if (net_plan.sharechain_listener)
+        p2p_node.core::Server::listen(effective_p2p_port);
     // listen() logs a failed bind and returns; it does not throw. Report what
     // actually happened, so a failed bind is not followed by a "listening" line.
-    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+    if (!net_plan.sharechain_listener)
+        std::cout << "[DGB] sharechain NOT listening (--offline), outbound only, no addrme" << std::endl;
+    else if (const auto bound = p2p_node.core::Server::listen_port_or_none())
         std::cout << "[DGB] sharechain peer listening on port "
                   << *bound
                   << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
