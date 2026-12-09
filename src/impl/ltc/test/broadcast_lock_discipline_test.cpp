@@ -32,7 +32,10 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <vector>
+
+#include <boost/asio/io_context.hpp>
 
 #include <core/uint256.hpp>
 #include <impl/ltc/node.hpp>
@@ -174,6 +177,48 @@ TEST(LtcBroadcastLockDiscipline, NullAndUnknownShareHashesAreRejectedNotWalked)
 
     node->broadcast_share(tip);      // still works for a live hash
     EXPECT_EQ(node->broadcast_reached_send_count(), 1u);
+}
+
+// broadcast_bestblock posts its walk over m_peers to the io_context; a caller
+// on another thread (the HTTP JSON-RPC thread: submitblock, mining.submit) does
+// not run the walk.
+struct ContextNode : public TestNode
+{
+    void attach(boost::asio::io_context* ctx) { m_context = ctx; }
+};
+
+TEST(LtcBroadcastBestblock, ThePeerWalkRunsOnTheIoContextNotTheCallersThread)
+{
+    boost::asio::io_context ioc;
+    ContextNode node;
+    node.attach(&ioc);
+
+    ltc::coin::BlockHeaderType header;
+    header.m_timestamp = 1792690954;
+
+    std::thread::id caller_id;
+    std::thread caller([&] {                       // e.g. the HTTP JSON-RPC thread
+        caller_id = std::this_thread::get_id();
+        node.broadcast_bestblock(header);
+    });
+    caller.join();
+    EXPECT_EQ(node.bestblock_walk_count(), 0u)
+        << "the caller's thread walked m_peers (an io-thread-owned map with no lock)";
+
+    EXPECT_EQ(ioc.poll(), 1u) << "exactly one handler was posted";
+    EXPECT_EQ(node.bestblock_walk_count(), 1u) << "the walk ran on the io_context";
+    EXPECT_EQ(node.bestblock_last_walk_thread(), std::this_thread::get_id())
+        << "the walk ran on the thread that runs the io_context";
+    EXPECT_NE(node.bestblock_last_walk_thread(), caller_id)
+        << "the walk ran on the caller's thread";
+}
+
+TEST(LtcBroadcastBestblock, WithoutAnIoContextTheWalkRunsInline)
+{
+    ContextNode node;   // unit-test construction: no io_context
+    ltc::coin::BlockHeaderType header;
+    node.broadcast_bestblock(header);
+    EXPECT_EQ(node.bestblock_walk_count(), 1u);
 }
 
 } // namespace

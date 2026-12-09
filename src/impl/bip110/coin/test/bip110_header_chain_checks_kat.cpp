@@ -19,7 +19,9 @@
 //   [I] a root with its header is rule-checked;
 //   [J] a checkpoint height requires its block;
 //   [K] [L] a store under an older rules version is cleared; a placeholder
-//       root takes its pinned header in place.
+//       root takes its pinned header in place;
+//   [W] headers of a chain with too little work are not stored
+//       (core/coin/header_work_floor.hpp).
 // Synthetic v1 (SHA256d) chains on easy-target params (small retarget
 // interval), mined in the test. Rides bip110_explorer_getblock_kat.
 
@@ -956,6 +958,76 @@ void explorer_time_is_block_time()
           "[BT] explorer, a v1 header: time nTime, no time_offset");
 }
 
+// `n` headers on `b`'s last one, 10 minutes apart.
+std::vector<BlockHeaderType> extend_by(Branch& b, size_t n, uint32_t salt = 0)
+{
+    std::vector<BlockHeaderType> out;
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(b.extend(b.entries.back().header.m_timestamp + 600, salt));
+    return out;
+}
+
+void a_chain_needs_work_to_be_stored()
+{
+    const auto p = easy_params(2016);
+    const uint32_t t0 = 1700000000;
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[W] init");
+    Branch b = start_branch(chain, p, t0, kStartBits);
+    const auto low = make_header(root_hash(), t0, kEasyBits, true, 9);
+    CHECK(chain.add_headers(extend_by(b, 299)) == 299 && chain.height() == 300, "[W] 300 headers");
+
+    const auto tip = chain.tip()->block_hash;
+    CHECK(chain.add_headers({low}) == 0 && !chain.add_header(low) && !chain.has_header(block_hash(low)),
+          "[W] a header far below the tip's work is not stored");
+    CHECK(chain.tip()->block_hash == tip, "[W] ... and the tip stays");
+
+    Branch side{{b.entries.begin(), b.entries.begin() + (300 - 144)}, &p};
+    bool all = true;
+    for (const auto& h : extend_by(side, 145, 5))
+        all = chain.add_header(h) && all;
+    CHECK(all && chain.height() == 301 && chain.tip()->block_hash == side.entries.back().block_hash,
+          "[W] a chain switch of 144 blocks is taken header by header");
+
+    Branch deep{{b.entries.begin(), b.entries.begin() + 100}, &p};
+    const auto headers = extend_by(deep, 202, 6);
+    CHECK(!chain.add_header(headers[0]) && chain.add_headers(headers) == 202 && chain.height() == 302,
+          "[W] a deeper one is taken in one message");
+
+    CHECK(BTCChainParams::mainnet().minimum_chain_work.GetHex()
+              == "0000000000000000000000000000000000000000dee8e2a309ad8a9820433c68",
+          "[W] mainnet's pinned minimum (Knots chainparams.cpp:134)");
+}
+
+// A header at the BLAKE2b fork's rules is judged by the same work rule.
+void a_v2_chain_needs_work_to_be_stored()
+{
+    auto p = easy_params(2016, 10);
+    p.blake2b_height = 11;
+    p.blake2b_target_shift = 0;
+    const uint32_t t0 = 1700000000;
+    HeaderChain chain(p);
+    CHECK(chain.init(), "[W] v2: init");
+    uint256 prev = root_hash();
+    bool all = true;
+    for (uint32_t i = 0; i < 200; ++i) {
+        const auto h = make_v2_header(prev, t0 + 600 * i, kStartBits, static_cast<int32_t>(11 + i), 1);
+        all = chain.add_header(h) && all;
+        prev = block_hash(h);
+    }
+    CHECK(all && chain.height() == 210, "[W] v2: 200 headers");
+    const auto low = make_v2_header(root_hash(), t0, kEasyBits, 11, 2);
+    CHECK(!chain.add_header(low) && !chain.has_header(block_hash(low)),
+          "[W] v2: a header far below the tip's work is not stored");
+
+    // Work counts with the header format its height has: a v1 header past the
+    // fork proves none.
+    const auto v1 = make_header(block_hash(low), t0 + 600, 0x1f00ffffu);
+    CHECK(get_block_proof(v1.m_bits) > get_block_proof(kStartBits), "[W] v2: the v1 header claims enough");
+    CHECK(chain.add_headers({low, v1}) == 0 && !chain.has_header(block_hash(low)),
+          "[W] v2: a v1 header past the fork proves no work");
+}
+
 } // namespace
 
 int run_header_chain_checks_kat()
@@ -990,5 +1062,7 @@ int run_header_chain_checks_kat()
     min_difficulty_reads_block_time();
     time_too_new_reads_block_time();
     block_json_time_is_block_time();
+    a_chain_needs_work_to_be_stored();
+    a_v2_chain_needs_work_to_be_stored();
     return g_fail;
 }

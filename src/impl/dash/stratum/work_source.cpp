@@ -2209,6 +2209,26 @@ void DASHWorkSource::note_served_height(uint32_t h) const
                              std::memory_order_relaxed);
 }
 
+// Tip-body latency line (coin-P2P client): the first serve on each template
+// tip. One mutex-guarded compare per serve; the callback runs outside the lock
+// and can never change what is served.
+void DASHWorkSource::note_tip_template_served(const coin::DashWorkData& wd) const
+{
+    if (!on_tip_template_served_ || wd.m_height == 0 || wd.m_previous_block.IsNull())
+        return;
+    {
+        std::lock_guard<std::mutex> lk(tip_template_served_mutex_);
+        if (tip_template_served_prev_ == wd.m_previous_block) return;
+        tip_template_served_prev_ = wd.m_previous_block;
+    }
+    try {
+        on_tip_template_served_(wd.m_height, wd.m_previous_block,
+                                coin::diag::steady_now_ms());
+    } catch (...) {
+        // Diagnostics only: never let the report end a serve.
+    }
+}
+
 namespace {
 // Index <-> name for the observed-height source. An index keeps the whole
 // staleness block lock-free (a std::string cannot be an atomic), and naming the
@@ -2551,6 +2571,7 @@ nlohmann::json DASHWorkSource::get_current_work_template() const
     // would have agreed with the freeze all hour. Two relaxed stores; no lock,
     // no allocation, no effect on the returned template.
     note_served_height(wd->m_height);
+    note_tip_template_served(*wd);
 
     nlohmann::json tmpl;
     tmpl["previousblockhash"] = wd->m_previous_block.GetHex();

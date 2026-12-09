@@ -38,6 +38,9 @@
 #include "../local_addr.hpp"           // LocalAddrTable, SelfNonceRegistry
 #include "../p2p_node.hpp"             // NodeP2P (seam compile-proof), COIN_NODE_BLAKE2B
 #include "../inbound_listener.hpp"     // InboundListener (seam compile-proof)
+#include "../network_plan.hpp"         // t8: --offline
+#include <fstream>
+#include <sstream>
 
 using bip110::coin::p2p::LocalAddrTable;
 using bip110::coin::p2p::SelfNonceRegistry;
@@ -301,6 +304,59 @@ void t7_seam_wiring_compile_proof()
                  "LocalAddrTable/SelfNonceRegistry/relay seams\n";
 }
 
+// t8 — --offline (alias --no-discovery): with no --peer the node dials nothing,
+// discovers nothing and listens on no coin port. A staging `--run` with no
+// --peer fell back to public discovery and dialed public peers.
+void t8_offline_network_plan()
+{
+    using bip110::coin::plan_network;
+    // The dials a plan makes: explicit peers, plus discovery's; plus the
+    // sharechain's explicit addnodes, plus its default beacon.
+    auto coin_dials = [](const bip110::coin::NetworkPlan& p, std::size_t peers) {
+        return peers + (p.discover ? 1 : 0);
+    };
+    auto sharechain_dials = [](const bip110::coin::NetworkPlan& p, std::size_t addnodes) {
+        return addnodes + (p.sharechain_beacon ? 1 : 0);
+    };
+
+    // --run alone (the default the staging run hit): discovery, listener, beacon.
+    auto p = plan_network({false, false, 0, 0});
+    CHECK(p.discover && p.inbound_listener && p.sharechain_beacon);
+
+    // --run --offline, no --peer: the dial set is empty, no discovery, no listener.
+    p = plan_network({false, true, 0, 0});
+    CHECK(coin_dials(p, 0) == 0 && sharechain_dials(p, 0) == 0);
+    CHECK(!p.discover && !p.inbound_listener && !p.sharechain_beacon && !p.discover_ignored);
+
+    // --offline wins over --coin-p2p-discover (reported as ignored).
+    p = plan_network({true, true, 0, 0});
+    CHECK(!p.discover && !p.inbound_listener && p.discover_ignored);
+
+    // --offline with explicit peers: only those are dialed (LAN / regtest).
+    p = plan_network({false, true, 2, 1});
+    CHECK(coin_dials(p, 2) == 2 && sharechain_dials(p, 1) == 1);
+    CHECK(!p.discover && !p.inbound_listener && !p.sharechain_beacon);
+
+    // Without --offline, --peer alone does not turn discovery on.
+    p = plan_network({false, false, 1, 0});
+    CHECK(!p.discover && !p.inbound_listener && p.sharechain_beacon);
+
+    // main_bip110 goes through the plan: discovery (and with it the :8333
+    // listener) from plan.discover, and no default beacon under --offline.
+#ifdef BIP110_MAIN_SRC
+    std::ifstream in(BIP110_MAIN_SRC);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    CHECK(!src.empty());
+    CHECK(src.find("arg == \"--offline\" || arg == \"--no-discovery\"") != std::string::npos);
+    CHECK(src.find("bip110::coin::plan_network(") != std::string::npos);
+    CHECK(src.find("return run_embedded(plan.discover,") != std::string::npos);
+    CHECK(src.find("(offline && sharechain_addnodes.empty())") != std::string::npos);
+    CHECK(src.find("coin_p2p_discover = true;\n") == std::string::npos);   // the old --run fallback is gone
+#endif
+}
+
 } // namespace
 
 int main()
@@ -313,6 +369,7 @@ int main()
     t5_getaddr_self_and_services();
     t6_relay_fresh_batch();
     t7_seam_wiring_compile_proof();
+    t8_offline_network_plan();
 
     if (g_failures) {
         std::cerr << "\nbip110_coin_reachability_kat: " << g_failures << " CHECK(s) FAILED\n";

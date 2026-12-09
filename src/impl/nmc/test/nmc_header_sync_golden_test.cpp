@@ -303,6 +303,61 @@ TEST(NmcHeaderSyncGolden, IsSyncedFlipsOnFreshAuxpowTip) {
     EXPECT_TRUE(rt.is_synced());
 }
 
+// ── A header's own chain id: namecoin-core CheckAuxPowProofOfWork ──────────
+// With fStrictChainId (main, regtest), a header that is not legacy (full
+// version 1) carries chain id 0x0001 in its version bits 16 and up, with or
+// without an AuxPoW; without fStrictChainId (testnet) any id is taken.
+static bool mined_child_admitted(const NMCChainParams& params, uint32_t version, bool with_auxpow) {
+    HeaderChain rt(params);
+    if (!rt.add_header(NMCChainParams::regtest_genesis_header())) return false;
+    const uint32_t bits = 0x207fffffu;   // the regtest pow limit
+    const uint256 target = chain::bits_to_target(bits);
+    BlockHeaderType h{};
+    h.m_version        = version;
+    h.m_previous_block = rt.tip()->block_hash;
+    h.m_timestamp      = static_cast<uint32_t>(std::time(nullptr));
+    h.m_bits           = bits;
+    h.m_nonce          = 0;
+    bool admitted;
+    if (with_auxpow) {
+        AuxPow ap = complete_proof(block_hash(h), /*parent_own_bits=*/0x1d00ffffu);
+        if (!mine_parent(ap, target)) return false;
+        admitted = rt.add_auxpow_header(h, ap);
+    } else {
+        while (pow_hash(h) > target) ++h.m_nonce;
+        admitted = rt.add_header(h);
+    }
+    EXPECT_EQ(rt.height(), admitted ? 1u : 0u);
+    return admitted;
+}
+
+TEST(NmcHeaderSyncGolden, AHeaderCarriesThisChainsId) {
+    struct Case { uint32_t version; bool auxpow; bool strict_admits; };
+    const Case cases[] = {
+        {0x00010101u, true,  true},    // chain id 1, AuxPoW
+        {0x00020101u, true,  false},   // chain id 2, AuxPoW
+        {0x00000101u, true,  false},   // chain id 0, AuxPoW
+        {0x00010001u, false, true},    // chain id 1, own proof of work
+        {0x00620001u, false, false},   // chain id 0x62
+        {0x00000004u, false, false},   // chain id 0, version 4
+        {0x00000002u, false, false},   // chain id 0, version 2
+        {0x00000001u, false, true},    // legacy: full version 1
+    };
+    for (const auto& c : cases) {
+        NMCChainParams strict = NMCChainParams::regtest();
+        ASSERT_TRUE(strict.strict_chain_id);
+        ASSERT_EQ(strict.aux_chain_id, 1);
+        NMCChainParams any = strict;
+        any.strict_chain_id = false;
+        EXPECT_EQ(mined_child_admitted(strict, c.version, c.auxpow), c.strict_admits)
+            << "strict, version 0x" << std::hex << c.version;
+        EXPECT_TRUE(mined_child_admitted(any, c.version, c.auxpow))
+            << "not strict, version 0x" << std::hex << c.version;
+    }
+    EXPECT_TRUE(NMCChainParams::mainnet().strict_chain_id);
+    EXPECT_FALSE(NMCChainParams::testnet().strict_chain_id);
+}
+
 // ── The tip-age rule: the tip-age part of Namecoin Core's IsInitialBlockDownload
 // Synced unless the tip's timestamp is more than 86400 s before the clock
 // (the age is signed). A tip dated more than 7200 s after the clock (a header
@@ -361,13 +416,7 @@ TEST(NmcHeaderSyncGolden, IsSyncedOnATipAheadOfTheClock) {
 
 // Feeds one parsed 'headers' batch as main_btc's sink does; the new headers.
 static int take_batch(HeaderChain& chain, const std::vector<WireHeader>& batch) {
-    int acc = 0;
-    for (auto& wh : batch) {
-        bool ok = wh.auxpow ? chain.add_auxpow_header(wh.header, *wh.auxpow)
-                            : chain.add_header(wh.header);
-        if (ok) ++acc;
-    }
-    return acc;
+    return chain.add_headers(batch);
 }
 
 // A header already stored is answered before its proof is checked: a batch a
@@ -987,6 +1036,144 @@ TEST(NmcHeaderRules, StoreFromOlderRulesIsCleared) {
         EXPECT_EQ(chain.size(), 1u) << "a store under these rules keeps its headers";
     }
     std::filesystem::remove_all(dir);
+}
+
+// ── The work a chain of headers needs (core/coin/header_work_floor.hpp) ────
+
+constexpr uint32_t kWorkBits = 0x207fffffu;
+constexpr uint32_t kWorkT0   = 1600000000u;
+
+// Every header carries kWorkBits; AuxPoW may appear from height 0.
+static NMCChainParams work_params() {
+    NMCChainParams p = NMCChainParams::mainnet();
+    p.pow_limit.SetHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    p.no_retargeting = true;
+    p.auxpow_activation_height = 0;
+    p.minimum_chain_work = uint256::ZERO;
+    return p;
+}
+
+// `n` headers on `prev`, the first at height `height`; AuxPoW ones when `aux`.
+static std::vector<WireHeader> headers_on(uint256 prev, uint32_t height, uint32_t n, uint32_t salt, bool aux = false) {
+    std::vector<WireHeader> out;
+    for (uint32_t i = 0; i < n; ++i) {
+        WireHeader wh;
+        const uint32_t time = kWorkT0 + 600 * (height + i);
+        if (aux) {
+            wh.header.m_version        = 0x10101;
+            wh.header.m_previous_block = prev;
+            wh.header.m_merkle_root    = leaf_of(static_cast<unsigned char>(salt));
+            wh.header.m_timestamp      = time;
+            wh.header.m_bits           = kWorkBits;
+            wh.auxpow = complete_proof(block_hash(wh.header), 0x1d00ffffu);
+            EXPECT_TRUE(mine_parent(*wh.auxpow, chain::bits_to_target(kWorkBits)));
+        } else {
+            wh.header = plain_on(prev, time, kWorkBits, salt);
+        }
+        prev = block_hash(wh.header);
+        out.push_back(std::move(wh));
+    }
+    return out;
+}
+
+static BlockHeaderType work_root() { return plain_on(uint256(), kWorkT0, kWorkBits); }
+
+// The root and `n` headers on it; their hashes by height.
+static std::vector<uint256> work_chain(HeaderChain& chain, const BlockHeaderType& root, uint32_t n = 200) {
+    std::vector<uint256> hashes{block_hash(root)};
+    EXPECT_TRUE(chain.add_header(root));
+    const auto main = headers_on(hashes[0], 1, n, 1);
+    EXPECT_EQ(chain.add_headers(main), static_cast<int>(n));
+    for (const auto& wh : main)
+        hashes.push_back(block_hash(wh.header));
+    EXPECT_EQ(chain.height(), n);
+    return hashes;
+}
+
+TEST(NmcHeaderWork, AChainWithTooLittleWorkIsNotStored) {
+    HeaderChain chain(work_params());
+    const auto hashes = work_chain(chain, work_root());
+    const auto low = headers_on(hashes[10], 11, 20, 2);
+    EXPECT_EQ(chain.add_headers(low), 0) << "a message of them";
+    EXPECT_FALSE(chain.add_header(low[0].header)) << "a single one";
+    for (const auto& wh : low)
+        EXPECT_FALSE(chain.has_header(block_hash(wh.header)));
+    EXPECT_EQ(chain.tip()->block_hash, hashes[200]);
+    EXPECT_EQ(chain.size(), 201u);
+}
+
+TEST(NmcHeaderWork, AChainSwitchOf144BlocksIsTakenHeaderByHeader) {
+    HeaderChain chain(work_params());
+    const auto hashes = work_chain(chain, work_root());
+    // A header 145 blocks below the tip.
+    EXPECT_FALSE(chain.add_header(headers_on(hashes[54], 55, 1, 4)[0].header));
+    const auto side = headers_on(hashes[56], 57, 145, 3);
+    for (const auto& wh : side)
+        ASSERT_TRUE(chain.add_header(wh.header));
+    EXPECT_EQ(chain.tip()->block_hash, block_hash(side.back().header));
+    EXPECT_EQ(chain.height(), 201u);
+}
+
+TEST(NmcHeaderWork, ADeeperChainSwitchIsTakenInOneMessage) {
+    HeaderChain chain(work_params());
+    const auto hashes = work_chain(chain, work_root());
+    const auto side = headers_on(hashes[10], 11, 191, 3);
+    EXPECT_EQ(chain.add_headers(side), 191);
+    EXPECT_EQ(chain.tip()->block_hash, block_hash(side.back().header));
+}
+
+// An AuxPoW header's work is proven by its parent block.
+TEST(NmcHeaderWork, AnAuxpowChainIsProvenByItsParentBlocks) {
+    HeaderChain chain(work_params());
+    const auto hashes = work_chain(chain, work_root());
+    const auto side = headers_on(hashes[10], 11, 191, 5, /*aux=*/true);
+
+    // The fifth header's parent block without the work its nBits ask.
+    auto unproven = side;
+    auto& parent = unproven[4].auxpow->parent_header;
+    while (!(pow_hash(parent) > chain::bits_to_target(kWorkBits)))
+        ++parent.m_nonce;
+    EXPECT_EQ(chain.add_headers(unproven), 0);
+    EXPECT_FALSE(chain.has_header(block_hash(side[0].header)));
+
+    EXPECT_FALSE(chain.add_auxpow_header(side[0].header, *side[0].auxpow)) << "a single one";
+
+    // Known headers first, then a plain header on the AuxPoW ones.
+    std::vector<WireHeader> message = headers_on(hashes[0], 1, 10, 1);
+    message.insert(message.end(), side.begin(), side.end());
+    message.push_back(headers_on(block_hash(side.back().header), 202, 1, 5)[0]);
+    EXPECT_EQ(chain.add_headers(message), 192);
+    EXPECT_EQ(chain.tip()->block_hash, block_hash(message.back().header));
+}
+
+TEST(NmcHeaderWork, TheMinimumChainWorkCountsFromGenesis) {
+    // The mainnet value is pinned (namecoin-core ba124bac7 chainparams.cpp:176).
+    EXPECT_EQ(NMCChainParams::mainnet().minimum_chain_work.GetHex(),
+              "0000000000000000000000000000000000000000c4359afc65ff5ca49a7fd1d9");
+
+    const BlockHeaderType root = work_root();
+    for (const bool from_genesis : {true, false}) {
+        auto p = work_params();
+        for (int i = 0; i < 150; ++i)
+            p.minimum_chain_work = p.minimum_chain_work + nmc::coin::get_block_proof(kWorkBits);
+        if (from_genesis) p.genesis_hash = block_hash(root);
+        HeaderChain chain(p);
+        const auto hashes = work_chain(chain, root, 100);
+        // The tip has less than 144 blocks' work: no floor yet.
+        EXPECT_EQ(chain.add_headers(headers_on(hashes[10], 11, 1, 6)), 1);
+        ASSERT_EQ(chain.add_headers(headers_on(hashes[100], 101, 100, 1)), 100);
+        // Within 144 blocks of the tip, below the minimum.
+        EXPECT_EQ(chain.add_headers(headers_on(hashes[100], 101, 1, 7)), from_genesis ? 0 : 1);
+    }
+}
+
+TEST(NmcHeaderWork, AMinimumDifficultyNetworkHasNoFloor) {
+    auto p = work_params();
+    p.allow_min_difficulty = true;
+    p.min_difficulty_since = 0xffffffffll;
+    HeaderChain chain(p);
+    const auto hashes = work_chain(chain, work_root());
+    EXPECT_EQ(chain.add_headers(headers_on(hashes[10], 11, 1, 8)), 1);
 }
 
 }  // namespace

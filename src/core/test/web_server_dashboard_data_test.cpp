@@ -25,6 +25,9 @@
 #include <core/uint256.hpp>
 
 #include <cctype>
+#include <cmath>
+#include <map>
+#include <memory>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -2272,4 +2275,203 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
     }
     std::remove(log_path.c_str());
     std::remove(side.c_str());
+}
+
+// #1142 item 11: /network_difficulty?period= windows the history the way
+// p2pool-dash does instead of ignoring the query and returning everything.
+TEST(DashboardData, NetworkDifficultyPeriodWindowsAndAnchorsTheHistory)
+{
+    const double now = 1'000'000.0;
+    const std::vector<std::pair<double, double>> samples = {
+        {now - 7200, 10.0},   // before the hour window: the anchor value
+        {now - 1800, 20.0},
+        {now - 600,  30.0},
+    };
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 40.0);
+    ASSERT_EQ(arr.size(), 4u);
+    EXPECT_DOUBLE_EQ(arr[0]["ts"].get<double>(), now - 3600);
+    EXPECT_DOUBLE_EQ(arr[0]["network_diff"].get<double>(), 10.0);
+    EXPECT_EQ(arr[0]["source"], "window_start");
+    EXPECT_DOUBLE_EQ(arr[1]["network_diff"].get<double>(), 20.0);
+    EXPECT_DOUBLE_EQ(arr[2]["network_diff"].get<double>(), 30.0);
+    EXPECT_DOUBLE_EQ(arr[3]["ts"].get<double>(), now);
+    EXPECT_DOUBLE_EQ(arr[3]["network_diff"].get<double>(), 40.0);
+    EXPECT_EQ(arr[3]["source"], "current");
+
+    // "day" keeps the pre-hour sample; an unknown period reads as "day".
+    EXPECT_EQ(MiningInterface::window_network_difficulty(samples, now, "day", 40.0).size(), 4u);
+    EXPECT_EQ(MiningInterface::window_network_difficulty(samples, now, "bogus", 40.0),
+              MiningInterface::window_network_difficulty(samples, now, "day", 40.0));
+}
+
+TEST(DashboardData, NetworkDifficultyPeriodInterpolatesAnEmptyWindow)
+{
+    const double now = 1'000'000.0;
+    // Only a pre-window sample: hold 10 at the start, ramp to the live 70.
+    const std::vector<std::pair<double, double>> samples = {{now - 7200, 10.0}};
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 70.0);
+    ASSERT_EQ(arr.size(), 7u);   // start + 5 fills + current
+    double last_ts = -1;
+    for (const auto& p : arr) {
+        EXPECT_GT(p["ts"].get<double>(), last_ts);
+        last_ts = p["ts"].get<double>();
+    }
+    EXPECT_EQ(arr[3]["source"], "interpolated");
+    EXPECT_DOUBLE_EQ(arr[3]["ts"].get<double>(), now - 1800);
+    EXPECT_DOUBLE_EQ(arr[3]["network_diff"].get<double>(), 40.0);
+
+    // Nothing known at all: an empty array, never a fabricated zero line.
+    EXPECT_TRUE(MiningInterface::window_network_difficulty({}, now, "hour", 0.0).empty());
+}
+
+TEST(DashboardData, NetworkDifficultyPeriodDownsamplesKeepingBothEnds)
+{
+    const double now = 1'000'000.0;
+    std::vector<std::pair<double, double>> samples;
+    for (int i = 0; i < 300; ++i)
+        samples.emplace_back(now - 3500 + i * 10, 1.0 + i);
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 0.0);
+    EXPECT_LE(arr.size(), 31u);
+    EXPECT_DOUBLE_EQ(arr.front()["network_diff"].get<double>(), 1.0);
+    EXPECT_DOUBLE_EQ(arr.back()["network_diff"].get<double>(), 300.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// No miners on THIS node: notice while the share chain has pool hashrate,
+// warning only when the share chain shows none.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+bool has_text(const nlohmann::json& arr, const std::string& needle)
+{
+    if (!arr.is_array()) return false;
+    for (const auto& w : arr)
+        if (w.is_string() && w.get<std::string>().find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST(DashboardData, NoLocalMinersWhilePoolHashesIsANoticeNotAWarning)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    auto stats = mi.rest_local_stats();
+
+    EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+    EXPECT_FALSE(has_text(stats["warnings"], "No miners"));
+    ASSERT_TRUE(stats.contains("notices"));
+    EXPECT_TRUE(has_text(stats["notices"], "No miners on this node"));
+    EXPECT_TRUE(has_text(stats["notices"], "the pool is active on other nodes"));
+}
+
+TEST(DashboardData, NoLocalMinersAndNoPoolHashrateKeepsTheIdleWarning)
+{
+    // No provider wired, and a provider reporting 0 or a non-finite value:
+    // the share chain shows no hashrate, so the idle warning stays.
+    for (int variant = 0; variant < 3; ++variant) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        if (variant == 1) mi.set_pool_hashrate_fn([]() { return 0.0; });
+        if (variant == 2) mi.set_pool_hashrate_fn([]() { return std::nan(""); });
+        auto stats = mi.rest_local_stats();
+        EXPECT_TRUE(has_text(stats["warnings"], "pool is idle")) << "variant " << variant;
+        ASSERT_TRUE(stats.contains("notices")) << "variant " << variant;
+        EXPECT_TRUE(stats["notices"].is_array() && stats["notices"].empty())
+            << "variant " << variant;
+    }
+}
+
+TEST(DashboardData, SoloModeOrLocalMinersShowNeitherIdleWarningNorNotice)
+{
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_solo_mode(true);
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+        EXPECT_FALSE(has_text(stats["notices"], "No miners"));
+    }
+    for (double pool_hr : {0.0, 4.9e13}) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_pool_hashrate_fn([pool_hr]() { return pool_hr; });
+        mi.set_stratum_workers_fn([]() {
+            std::map<std::string, core::stratum::WorkerInfo> m;
+            core::stratum::WorkerInfo w;
+            w.username = "XdgF55miner";
+            w.worker_name = "rig1";
+            w.hashrate = 1.0e12;
+            m["s1"] = w;
+            return m;
+        });
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle")) << pool_hr;
+        EXPECT_FALSE(has_text(stats["notices"], "No miners")) << pool_hr;
+    }
+}
+
+TEST(DashboardData, NonzeroRateOnAShareChainThatStoppedKeepsTheIdleWarning)
+{
+    // Most lanes compute the pool rate from the stored head with no "now",
+    // so a share chain that stopped can keep a nonzero rate. Tip never moves:
+    // the warning stays and no notice claims the pool is active.
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    const uint256 tip = uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382");
+    mi.set_best_share_hash_fn([tip]() { return tip; });
+    for (int i = 0; i < 3; ++i) {
+        auto stats = mi.rest_local_stats();
+        EXPECT_TRUE(has_text(stats["warnings"], "pool is idle")) << "call " << i;
+        EXPECT_FALSE(has_text(stats["notices"], "No miners on this node")) << "call " << i;
+    }
+}
+
+TEST(DashboardData, MovingShareChainTipTurnsTheIdleWarningIntoANotice)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    auto tip = std::make_shared<uint256>(
+        uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382"));
+    mi.set_best_share_hash_fn([tip]() { return *tip; });
+
+    auto first = mi.rest_local_stats();   // baseline only
+    EXPECT_TRUE(has_text(first["warnings"], "pool is idle"));
+
+    *tip = uint256S("0000000000018c6480487c742f4f10962f92d6d33afa67e1622255a68aa1ac45");
+    auto moved = mi.rest_local_stats();
+    EXPECT_FALSE(has_text(moved["warnings"], "pool is idle"));
+    EXPECT_TRUE(has_text(moved["notices"], "No miners on this node"));
+}
+
+TEST(DashboardData, ShareChainLivenessWindowAndNullTips)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    // No provider wired: the rate alone decides.
+    EXPECT_TRUE(mi.observe_share_chain_live(100));
+
+    auto tip = std::make_shared<uint256>();   // null
+    mi.set_best_share_hash_fn([tip]() { return *tip; });
+    const uint256 a = uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382");
+    const uint256 b = uint256S("0000000000018c6480487c742f4f10962f92d6d33afa67e1622255a68aa1ac45");
+
+    EXPECT_FALSE(mi.observe_share_chain_live(1000));   // null: nothing seen
+    *tip = a;
+    EXPECT_FALSE(mi.observe_share_chain_live(1010));   // first hash: baseline, not a change
+    *tip = uint256();
+    EXPECT_FALSE(mi.observe_share_chain_live(1020));   // null never counts as a change
+    *tip = a;
+    EXPECT_FALSE(mi.observe_share_chain_live(1030));   // same as baseline
+    *tip = b;
+    EXPECT_TRUE(mi.observe_share_chain_live(2000));    // changed at 2000
+    EXPECT_TRUE(mi.observe_share_chain_live(2900));    // 900 s: still live
+    EXPECT_FALSE(mi.observe_share_chain_live(2901));   // past the window
+    *tip = a;
+    EXPECT_TRUE(mi.observe_share_chain_live(3000));    // moved again
 }
