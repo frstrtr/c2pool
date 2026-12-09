@@ -625,14 +625,27 @@ int run_embedded(bool coin_p2p_discover,
         // (2) MINT on the stratum submit path. Mirrors main_btc.cpp:2215-2411,
         // adapted to bip110 (164B v2 header; BLAKE2b compute_share_hash inside
         // create_local_share). Drops the EXCLUSIVE tracker lock BEFORE broadcast.
+        // #2250: this node's own minted shares and their fate (p2pool work.py
+        // my_share_hashes / my_doa_share_hashes / get_stale_counts). The ref
+        // hash reads it for the stale_info byte a job announces; every mint is
+        // recorded. Settled once a minute too, so an idle node (no job built)
+        // folds a share on the best chain before the tracker prunes it.
+        auto stale_ledger = std::make_shared<bip110::pool::stale::LocalStaleLedger>();
+        bip110::stratum::arm_stale_settle(std::make_shared<boost::asio::steady_timer>(ioc),
+                                          stale_ledger, node_raw);
         work_source->set_create_share_fn(
-            [node_raw](const std::vector<unsigned char>& full_coinbase,
+            [node_raw, stale_ledger, ws = work_source.get()](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<unsigned char>& header_164b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script) -> uint256
             {
+                // Dead on arrival: the block changed since the job (the core's
+                // own DOA comparison; p2pool work.py on_time).
+                const bool solve_doa = bip110::pool::stale::prevhash_changed(
+                    job.gbt_prevhash, ws->get_current_gbt_prevhash());
                 return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                             job, payout_script);
+                                                             job, payout_script, stale_ledger.get(),
+                                                             solve_doa);
             });
 
         // (6b) M3 PR-C: the coinbase's donation output (p2pool-canonical SECOND-
@@ -712,14 +725,14 @@ int run_embedded(bool coin_p2p_discover,
         //     matching create_local_share's ordering (share_check.hpp:2256-2269) so
         //     the (bits,max_bits) the ref commits equal what peers derive.
         work_source->set_ref_hash_fn(
-            [node_raw](const uint256& prev_share_hash,
+            [node_raw, stale_ledger](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
                        uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
             -> core::stratum::RefHashResult
             {
                 return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                     subsidy, block_bits, timestamp);
+                                                     subsidy, block_bits, timestamp, stale_ledger.get());
             });
 
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"

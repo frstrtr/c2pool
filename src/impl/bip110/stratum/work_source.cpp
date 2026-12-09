@@ -821,6 +821,7 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
         s.frozen_ref.max_bits          = rh_result.max_bits;
         s.frozen_ref.timestamp         = rh_result.timestamp;
         s.frozen_ref.merged_payout_hash = rh_result.merged_payout_hash;
+        s.frozen_ref.stale_info        = rh_result.stale_info;   // the job's committed orphan/DOA byte (#2250)
         s.frozen_ref.share_version     = 36;   // v36-genesis (no AutoRatchet)
         s.frozen_ref.desired_version   = 36;
         // Coinbase-only: no merged mining. frozen_merkle_branches /
