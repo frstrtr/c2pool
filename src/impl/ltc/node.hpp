@@ -288,21 +288,30 @@ protected:
     // A run_think() skipped because a cycle held m_think_running: the cycle's
     // epilogue posts one run_think() for it (think_gate.hpp).
     std::atomic<bool> m_rethink_pending{false};
+    // A clean_tracker() skipped because a think cycle held m_think_running:
+    // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
+    std::atomic<bool> m_clean_owed{false};
     mutable std::shared_mutex m_tracker_mutex;
 
-    // ── think()/clean watchdog (mirrors btc/node) ────────────────────────
-    // Best-effort recovery if a think()/clean cycle wedges while holding the
-    // exclusive tracker lock (the unbudgeted Phase-1 reorg-walk storm, .157
-    // 2026-06-19 19:53). The pre-existing io_context-liveness watchdog is BLIND
-    // to this: the IO thread only ever try_to_locks, so io_context stays
-    // responsive while the compute thread spins under the exclusive lock. This
-    // watchdog keys on a compute-thread deadline instead — an atomic ns-deadline
-    // polled by an IO-thread steady_timer that NEVER touches m_tracker_mutex
-    // (it would itself block on the stuck compute thread). On expiry it logs +
-    // dumps a backtrace, clears the deadline, and resets m_think_running so a
-    // fresh cycle can be scheduled. It does NOT forcibly unwind the wedged
-    // compute thread (unsafe); the stuck cycle, if it ever returns, finds the
-    // flag already false and its idempotent IO-phase drain runs harmlessly.
+    // ── think()/clean watchdog ────────────────────────────────────────────
+    // Reports a think()/clean cycle that holds the exclusive tracker lock for
+    // longer than m_think_watchdog_timeout. The io_context-liveness watchdog
+    // cannot see that: the IO thread only ever try_to_locks, so io_context
+    // stays responsive while the compute thread spins under the lock. This
+    // one keys on a compute-thread deadline: an atomic ns-deadline polled by
+    // an IO-thread steady_timer that NEVER touches m_tracker_mutex (it would
+    // block on the stuck compute thread).
+    //
+    // LOG-ONLY. On expiry it logs, dumps a backtrace, clears the deadline and
+    // counts the fire. It never releases m_think_running: the slot is
+    // released by the cycle that owns it and by nothing else. m_think_pool
+    // has ONE thread, so a cycle dispatched over a wedged one cannot start
+    // until the wedged one returns; freeing the slot buys no progress and
+    // gives two owners of one slot: the returning cycle's release clears the
+    // newer cycle's slot, and its IO phase reads the tracker while the newer
+    // cycle writes it under the exclusive lock.
+    // Requests made while a cycle is overdue are recorded (m_rethink_pending,
+    // m_clean_owed) and served when it releases.
     static constexpr int THINK_WATCHDOG_SECONDS = 30;
     // MAX_PENDING_ADDS caps the deferred queue so a stuck/slow think() cannot
     // grow memory without bound — over the cap new batches are dropped with a
@@ -343,7 +352,16 @@ protected:
     static constexpr std::size_t MAX_ADMIT_EVICTIONS = 64;
     IngestBudget m_ingest_budget{MAX_INFLIGHT_SHARES, MAX_INFLIGHT_BYTES};
     std::atomic<int64_t>  m_think_deadline_ns{0};
+    // Counts cycles: bumped once per dispatched think()/clean cycle
+    // (arm_think_watchdog). The watchdog timer carries the value it was armed
+    // with, so a late fire never reports a newer cycle.
     std::atomic<uint64_t> m_think_generation{0};
+    // The overdue mark. A member so a test can shorten it; production keeps
+    // THINK_WATCHDOG_SECONDS.
+    std::chrono::milliseconds m_think_watchdog_timeout{
+        std::chrono::seconds(THINK_WATCHDOG_SECONDS)};
+    // How many cycles the watchdog reported overdue.
+    std::atomic<uint64_t> m_think_watchdog_fired{0};
     std::unique_ptr<boost::asio::steady_timer> m_watchdog_timer;
     void arm_think_watchdog();
     void disarm_think_watchdog();

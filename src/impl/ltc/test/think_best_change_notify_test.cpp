@@ -27,6 +27,14 @@
 //   - The think path: a best change made by run_think() is notified exactly
 //     once, and a cycle that changes nothing notifies nothing (GREEN before
 //     and after; it pins that the fixes add no spurious refresh).
+//   - The think watchdog is log-only. A cycle wedged under the tracker lock
+//     past the overdue mark keeps the slot: no second cycle is dispatched
+//     over it, so its release cannot clear a newer cycle's slot and its IO
+//     phase cannot run while a newer cycle holds the tracker lock. RED
+//     when the fire frees the slot: the next run_think() is dispatched.
+//   - A clean_tracker() that loses the slot to a think is owed: the think's
+//     epilogue runs one clean (for any number of lost attempts), ahead of the
+//     think it owes. RED when a lost clean is dropped.
 //   - Peers learn a best share moved by a clean the way they learn one moved
 //     by a think: the clean's IO phase re-pushes the head walk
 //     (readvertise_best_share) to a connected peer, here a real loopback
@@ -97,6 +105,9 @@ struct ThinkNode : public ltc::NodeImpl
     using ltc::NodeImpl::m_clean_running;
     using ltc::NodeImpl::m_rethink_pending;
     using ltc::NodeImpl::m_think_generation;
+    using ltc::NodeImpl::m_clean_owed;
+    using ltc::NodeImpl::m_think_watchdog_timeout;
+    using ltc::NodeImpl::m_think_watchdog_fired;
     using ltc::NodeImpl::m_peers;
 
     /// A verified share on `prev` (the caller holds the tracker lock, or no
@@ -423,6 +434,167 @@ TEST(LtcThinkBestChangeNotify, ShareMintedOnTheHttpThreadDuringCleanIsElected)
     ASSERT_TRUE(settle(*f.node, f.ioc));
     EXPECT_EQ(f.node->best_locked(), H(11));
     EXPECT_EQ(f.notified.load(), 2);
+}
+
+// ── the watchdog reports a wedged cycle and leaves it the slot ─────────────
+
+// Cycle 1 is wedged under the tracker lock (held in the locked-best hook) past
+// the overdue mark, and the watchdog fires. The slot is still cycle 1's: a
+// run_think() made then is recorded, not dispatched. When cycle 1 returns,
+// its IO phase runs with no other cycle in existence (so none under the
+// tracker lock), its release frees its own slot, and the recorded think runs
+// once.
+TEST(LtcThinkBestChangeNotify, WatchdogFireLeavesTheSlotToTheWedgedCycle)
+{
+    QuietLog quiet;
+    std::atomic<int> decided{0};
+    std::atomic<bool> go{false};   // outlive the node: its hook reads them
+    Fixture f;
+    const uint256 tip = f.node->build_trunk(10);
+    f.node->m_think_watchdog_timeout = std::chrono::milliseconds(20);
+    f.node->set_locked_best_hook([&](ltc::ShareTracker&, const uint256&) {
+        if (decided.fetch_add(1) == 0)
+            (void)wait_for([&] { return go.load(); });   // cycle 1 only
+    });
+    // Cycle 1's IO phase (its work refresh): the cycles dispatched by then,
+    // and whether cycle 1 still owned the slot.
+    std::atomic<uint64_t> generation_at_io_phase{0};
+    std::atomic<bool> slot_held_at_io_phase{false};
+    f.node->set_on_best_share_changed([&] {
+        if (f.notified.fetch_add(1) == 0) {
+            generation_at_io_phase = f.node->m_think_generation.load();
+            slot_held_at_io_phase = f.node->m_think_running.load();
+        }
+    });
+    const auto gen0 = f.node->m_think_generation.load();
+
+    f.node->run_think();
+    ASSERT_TRUE(wait_for([&] { return decided.load() >= 1; })) << "cycle 1 never decided";
+
+    // Only the watchdog timer can run here: cycle 1 posts no epilogue until go.
+    ASSERT_TRUE(wait_for([&] {
+        f.ioc.restart();
+        f.ioc.poll();
+        return f.node->m_think_watchdog_fired.load() >= 1;
+    })) << "the watchdog never reported the wedged cycle";
+    // The cycles that follow are not timed.
+    f.node->m_think_watchdog_timeout = std::chrono::seconds(30);
+
+    EXPECT_TRUE(f.node->m_think_running.load())
+        << "the watchdog freed a slot its owner still holds: the next cycle is dispatched "
+           "over the wedged one, whose release then clears that cycle's slot";
+    f.node->run_think();
+    EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 1)
+        << "a second cycle was dispatched while the wedged one holds the tracker lock";
+    EXPECT_TRUE(f.node->m_rethink_pending.load()) << "the request is recorded for the owner";
+
+    go = true;
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+
+    EXPECT_EQ(generation_at_io_phase.load(), gen0 + 1)
+        << "the wedged cycle's IO phase ran with a newer cycle dispatched";
+    EXPECT_TRUE(slot_held_at_io_phase.load())
+        << "the wedged cycle's IO phase ran without owning the slot";
+    EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 2)
+        << "the recorded run_think() runs exactly once after the wedged cycle released";
+    EXPECT_EQ(f.node->m_think_watchdog_fired.load(), 1u) << "one report per overdue cycle";
+    EXPECT_EQ(f.node->best_locked(), tip);
+    EXPECT_EQ(f.notified.load(), 1);
+    EXPECT_FALSE(f.node->m_think_running.load());
+}
+
+// ── a clean that loses the slot to a think runs when the think releases ────
+
+namespace {
+
+// Records, for every best-share decision (think: one; clean: Step 1 and
+// Step 4), whether a clean cycle made it; holds the first until `go`.
+struct CycleLog {
+    std::atomic<bool> go{false};
+    std::atomic<int> decided{0};
+    std::mutex mutex;
+    std::string kinds;   // 'T' a think's decision, 'C' a clean's
+
+    void attach(ThinkNode& node)
+    {
+        node.set_locked_best_hook([this, &node](ltc::ShareTracker&, const uint256&) {
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                kinds += node.m_clean_running.load() ? 'C' : 'T';
+            }
+            if (decided.fetch_add(1) == 0)
+                (void)wait_for([this] { return go.load(); });
+        });
+    }
+    std::string seen()
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        return kinds;
+    }
+};
+
+} // namespace
+
+// Three clean_tracker() calls land while a think holds the slot. The think's
+// epilogue runs exactly one clean for all of them; nothing else is owed.
+TEST(LtcThinkBestChangeNotify, CleanLostToAThinkRunsOnceWhenTheThinkReleases)
+{
+    QuietLog quiet;
+    CycleLog cycles;                 // outlives the node: its hook reads it
+    Fixture f;
+    const uint256 tip = f.node->build_trunk(10);
+    cycles.attach(*f.node);
+    const auto gen0 = f.node->m_think_generation.load();
+
+    f.node->run_think();
+    ASSERT_TRUE(wait_for([&] { return cycles.decided.load() >= 1; })) << "the think never decided";
+    f.node->clean_tracker();       // lost
+    f.node->clean_tracker();       // lost
+    f.node->clean_tracker();       // lost
+    EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 1) << "no clean while the think holds the slot";
+    EXPECT_FALSE(f.node->m_clean_running.load());
+    EXPECT_TRUE(f.node->m_clean_owed.load()) << "the lost clean was not recorded";
+
+    cycles.go = true;
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+
+    EXPECT_EQ(cycles.seen(), "TCC")
+        << "one think, then one clean (Step 1 + Step 4) for the three lost attempts "
+           "(\"T\": the lost clean was dropped)";
+    EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 2);
+    EXPECT_FALSE(f.node->m_clean_owed.load());
+    EXPECT_FALSE(f.node->m_think_running.load());
+    EXPECT_FALSE(f.node->m_clean_running.load());
+    EXPECT_EQ(f.node->best_locked(), tip);
+    EXPECT_EQ(f.notified.load(), 1);
+}
+
+// The think stream: a run_think() is skipped during the cycle too, so the
+// epilogue owes a think and a clean. The clean takes the slot first; the
+// think runs after it. With the think first, every cycle of a stream posts
+// the next and the clean never gets the slot.
+TEST(LtcThinkBestChangeNotify, OwedCleanRunsBeforeTheOwedThink)
+{
+    QuietLog quiet;
+    CycleLog cycles;                 // outlives the node: its hook reads it
+    Fixture f;
+    f.node->build_trunk(10);
+    cycles.attach(*f.node);
+    const auto gen0 = f.node->m_think_generation.load();
+
+    f.node->run_think();
+    ASSERT_TRUE(wait_for([&] { return cycles.decided.load() >= 1; })) << "the think never decided";
+    f.node->run_think();           // skipped: the stream's next think
+    f.node->clean_tracker();       // lost
+    ASSERT_TRUE(f.node->m_rethink_pending.load());
+
+    cycles.go = true;
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+
+    EXPECT_EQ(cycles.seen(), "TCCT") << "think, the owed clean, then the owed think";
+    EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 3);
+    EXPECT_FALSE(f.node->m_clean_owed.load());
+    EXPECT_FALSE(f.node->m_rethink_pending.load());
 }
 
 // ── a clean best change re-advertises the head, as a think's does ──────────
