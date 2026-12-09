@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <fstream>
 
 #include <core/log.hpp>
@@ -44,10 +45,15 @@ struct AddrStorePair
 
 };
 
+// Thread-safe: every member that reads or writes the book takes m_mutex, and
+// save() writes addrs.json (through its .tmp sibling) under it, so concurrent
+// add/update/remove/save calls from any thread are serialised and one save
+// never renames another's partly written temp file.
 class AddrStore
 {
     static constexpr const char* default_filename = "addrs.json";
 
+    mutable std::mutex m_mutex;
     std::map<NetService, AddrValue> m_data;
     std::filesystem::path m_path;
 
@@ -101,9 +107,22 @@ private:
 
 public:
 
-    void save() const;
-    bool check(const NetService& addr) const { return m_data.contains(addr); }
-    AddrValue get(const NetService& addr) const { return check(addr) ? m_data.at(addr) : AddrValue{}; }
+    void save() const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        save_locked();
+    }
+    bool check(const NetService& addr) const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_data.contains(addr);
+    }
+    AddrValue get(const NetService& addr) const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = m_data.find(addr);
+        return it != m_data.end() ? it->second : AddrValue{};
+    }
 
     void add(const NetService& addr, AddrValue value);
     void remove(const NetService& addr);
@@ -113,6 +132,7 @@ public:
 
     std::vector<AddrStorePair> get_all() const
     {
+        std::lock_guard<std::mutex> lk(m_mutex);
         std::vector<AddrStorePair> all;
         for (auto kv : m_data)
         {
@@ -121,7 +141,15 @@ public:
         return all;
     }
 
-    size_t len() const { return m_data.size(); }
+    size_t len() const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_data.size();
+    }
+
+private:
+    // Writes addrs.json; the caller holds m_mutex.
+    void save_locked() const;
 };
 
 } // namespace core

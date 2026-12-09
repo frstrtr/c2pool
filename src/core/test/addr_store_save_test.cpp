@@ -21,6 +21,8 @@
 //   5. from_json()'s legacy unwrap ("size 1 and element 0 is an array") also
 //      matched a CURRENT one-entry book [[k,v]], unwrapped it to [k,v], and
 //      failed the parse: a store holding exactly one peer never reloaded.
+//   6. (#1733) concurrent add/update/save from several threads raced on the
+//      book and on the one addrs.json.tmp name (no lock).
 
 #include <gtest/gtest.h>
 
@@ -30,6 +32,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -236,6 +239,42 @@ TEST_F(AddrStoreSaveTest, ReplaceAllRoundTripsOnReload)
     EXPECT_FALSE(reloaded.check(peer(1))) << "replace_all kept an entry of the old set";
     EXPECT_EQ(reloaded.get(peer(5)).m_last_seen, 0u);
 
+    int entries = 0;
+    for (const auto& e : fs::directory_iterator(root / kCoin)) { (void)e; ++entries; }
+    EXPECT_EQ(entries, 1) << "temp file left behind";
+}
+
+// (#1733) AddrStore is shared by threads of one process: concurrent add(),
+// update() and save() calls must leave every entry in the book, a parseable
+// addrs.json holding all of them, and no temp file. Unsynchronised, the
+// threads race on the std::map and on the one addrs.json.tmp name.
+TEST_F(AddrStoreSaveTest, ConcurrentAddUpdateSaveKeepTheWholeBook)
+{
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 40;
+    {
+        core::AddrStore s(kCoin);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&s, t] {
+                for (int i = 0; i < kPerThread; ++i) {
+                    const NetService a("10." + std::to_string(t) + ".0." + std::to_string(i + 1), uint16_t{9999});
+                    s.add(a, core::AddrValue(0, kTs, kTs));
+                    s.update(a, core::AddrValue(1, kTs, kTs + 1));
+                    if (i % 8 == 0)
+                        s.save();
+                    (void)s.get_all();
+                }
+            });
+        }
+        for (auto& th : threads)
+            th.join();
+        EXPECT_EQ(s.len(), static_cast<size_t>(kThreads * kPerThread));
+        EXPECT_TRUE(parses(path)) << "concurrent saves left an unparsable file";
+    }
+    core::AddrStore reloaded(kCoin);
+    EXPECT_EQ(reloaded.len(), static_cast<size_t>(kThreads * kPerThread));
+    EXPECT_EQ(reloaded.get(NetService("10.7.0.40", uint16_t{9999})).m_service, 1u);
     int entries = 0;
     for (const auto& e : fs::directory_iterator(root / kCoin)) { (void)e; ++entries; }
     EXPECT_EQ(entries, 1) << "temp file left behind";

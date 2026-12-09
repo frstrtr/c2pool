@@ -6,7 +6,7 @@
 namespace core
 {
 
-void AddrStore::save() const
+void AddrStore::save_locked() const
 {
     // Write the whole document to a sibling temp file, then rename it over
     // addrs.json (#1719). The old std::fstream(m_path) opened in|out with no
@@ -70,38 +70,43 @@ void AddrStore::from_json(std::string j_str)
 
 void AddrStore::add(const NetService& addr, AddrValue value)
 {
-    if (check(addr)) 
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (m_data.contains(addr))
         return;
     
     m_data[addr] = value;
-    save();
+    save_locked();
 }
 
 void AddrStore::remove(const NetService& addr)
 {
-    if (!check(addr))
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (!m_data.contains(addr))
         return;
     
     m_data.erase(addr);
-    save();
+    save_locked();
 }
 
 void AddrStore::update(const NetService& addr, AddrValue new_value)
 {
+    std::lock_guard<std::mutex> lk(m_mutex);
     m_data[addr] = new_value;
-    save();
+    save_locked();
 }
 
 void AddrStore::replace_all(const std::vector<AddrStorePair>& v)
 {
+    std::lock_guard<std::mutex> lk(m_mutex);
     m_data.clear();
     for (const auto& p : v)
         m_data[p.addr] = p.value;
-    save();
+    save_locked();
 }
 
 void AddrStore::load(const std::vector<NetService>& addrs)
 {
+    std::lock_guard<std::mutex> lk(m_mutex);
     for (const NetService& addr : addrs)
     {
         m_data[addr] = {0, core::timestamp(), core::timestamp()};
