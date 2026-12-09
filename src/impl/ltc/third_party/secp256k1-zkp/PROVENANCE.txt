@@ -37,7 +37,10 @@ Layout
   CMakeLists.txt    c2pool's build of the static library ltc_secp256k1_zkp
   PROVENANCE.txt    this file
 CMakeLists.txt, verify.py, verify_manifest.cmake and this file are c2pool's
-own (AGPL-3.0-or-later); upstream/ stays MIT.
+own (AGPL-3.0-or-later); upstream/ stays MIT, except that
+upstream/src/java/org/bitcoin/NativeSecp256k1.java, NativeSecp256k1Util.java
+and Secp256k1Context.java carry Apache-2.0 headers (NativeSecp256k1Test.java
+and the JNI .c/.h files carry none). Nothing under upstream/src/java is built.
 
 Not vendored
 ------------

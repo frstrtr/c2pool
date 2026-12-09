@@ -295,6 +295,13 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/ci-logs"
           cmake --build build_ci --target c2pool -j"${BUILD_J:-8}" 2>&1 | tee "${GITHUB_WORKSPACE}/ci-logs/build.log"
 
+      # Vendored secp256k1-zkp (src/impl/ltc/third_party/secp256k1-zkp): every
+      # file's sha256 and git blob id, and both git tree ids, against MANIFEST.
+      # Stdlib python3, under a second. Building ltc_secp256k1_zkp repeats the
+      # sha256 part (verify_manifest.cmake).
+      - name: Vendored secp256k1-zkp matches MANIFEST
+        run: python3 -I src/impl/ltc/third_party/secp256k1-zkp/verify.py
+
       - name: Build tests
         shell: bash          # pipefail: see the Build step note above
         run: |

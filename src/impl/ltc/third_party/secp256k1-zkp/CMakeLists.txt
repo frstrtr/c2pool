@@ -90,7 +90,9 @@ int main(void) {
   return 0;
 }" C2POOL_ZKP_HAVE_X86_64_ASM)
 endif()
-if(C2POOL_ZKP_HAVE_X86_64_ASM)
+# The check result is cached; the -fsanitize test is repeated here so a build
+# dir reconfigured with sanitizer C flags drops the asm too.
+if(C2POOL_ZKP_HAVE_X86_64_ASM AND NOT CMAKE_C_FLAGS MATCHES "-fsanitize=")
     target_compile_definitions(ltc_secp256k1_zkp PRIVATE USE_ASM_X86_64=1)
 endif()
 
