@@ -3847,8 +3847,8 @@ public:
         // stays in both with isValid=false.
         //
         // The block this reply describes is the block the tip still holds:
-        // pump() drops the resume fold on any header change at or above the
-        // restored height, and HeaderChain calls on_tip_changed (and main_dash
+        // pump() drops the resume fold on any tip change, and HeaderChain
+        // calls on_tip_changed (and main_dash
         // pump() in it) synchronously on the io thread that also delivers
         // this reply, so no reply is handled between a header change and
         // that pump().
