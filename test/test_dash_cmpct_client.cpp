@@ -12,8 +12,8 @@
 //     another body is in flight, never with --embedded-compact-blocks=false;
 //   * solicited only: a cmpctblock is processed only as the answer to our own
 //     getdata to that peer, for a header already in the chain; nothing from a
-//     cmpctblock ever reaches the header chain; we send no sendcmpct and
-//     serve nothing;
+//     cmpctblock ever reaches the header chain; our sendcmpct is (0, 1) and
+//     we serve no getdata;
 //   * getblocktxn / blocktxn round trip, parks per (peer, block), a blocktxn
 //     of the wrong size ignored (never punished);
 //   * hostile input: InitData INVALID, duplicate short ids, Misbehaving(100)
@@ -21,6 +21,9 @@
 //   * bind first: a body that does not bind to its header touches nothing;
 //   * credit only for the asked peer, and no peer takes another's ask;
 //   * the lost-body watchdog as the compact timeout; disconnect().
+//   * #968 (DashCmpctAnnounce): a block we find goes as cmpctblock first to
+//     a peer that sent sendcmpct(1, 1) and as the full block to every peer;
+//     getblocktxn for it is answered; nothing compact for any other peer.
 
 #include <gtest/gtest.h>
 
@@ -34,9 +37,12 @@
 #include <core/netaddress.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (wire-magic bytes)
+#include <btclibs/crypto/sha256.h>       // short ids recomputed by hand (#968)
+#include <btclibs/crypto/siphash.h>
 
 #include <boost/asio.hpp>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <span>
@@ -373,22 +379,33 @@ std::unique_ptr<RawMessage> raw_cmpct(const BlockHeaderType& h, const std::vecto
 
 } // namespace
 
-// ── we send nothing, we serve nothing ───────────────────────────────────────
+// ── what we send at verack, and what we do not serve ────────────────────────
 
-TEST(DashCmpctClient, NoSendcmpctEverAndNothingServed)
+// #968: sendcmpct(0, 1) at verack to every peer (dashcore VERACK branch,
+// net_processing.cpp:4224-4231), never with the announce flag set, also to a
+// peer that sent none. getdata is not served, and getblocktxn only for a
+// block we found and announced (DashCmpctAnnounce below).
+TEST(DashCmpctClient, SendcmpctLowBandwidthAtVerackAndNothingElseServed)
 {
     CmpctRig rig;
     rig.handshake(1);
     rig.handshake(2);
+    rig.handshake(3, /*peer_sends_sendcmpct=*/false);
     rig.warm(1);
     const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
     rig.add_to_pool(b1, {1, 2});
     rig.announce(2, b1);
     rig.cmpct(2, b1);
     ASSERT_EQ(rig.delivered.size(), 2u);
-    EXPECT_EQ(rig.sent_cmd("sendcmpct"), 0u)
-        << "no sendcmpct: receiving by getdata(MSG_CMPCT_BLOCK) needs none, and we serve none";
-    // A peer asking us for a compact block or its txs gets nothing.
+    const std::vector<unsigned char> low_v1{0x00, 0x01, 0, 0, 0, 0, 0, 0, 0};
+    EXPECT_EQ(rig.sent_cmd("sendcmpct"), 3u) << "one per handshake";
+    for (int n : {1, 2, 3}) {
+        auto sc = rig.sent_to(n, "sendcmpct");
+        ASSERT_EQ(sc.size(), 1u) << "peer " << n;
+        EXPECT_EQ(sc[0].payload, low_v1) << "announce=0, version=1";
+    }
+    // A peer asking us for a compact block, or for the txs of a block we did
+    // not find, gets nothing.
     rig.sent.clear();
     rig.deliver(2, p2p::message_getdata::make_raw(
         {p2p::inventory_type(p2p::DASH_MSG_CMPCT_BLOCK, hash_of(rig.b0))}));
@@ -1211,4 +1228,340 @@ TEST(DashCmpctClient, UnaskedNonBindingBodyIsOnlyDropped)
     EXPECT_EQ(rig.delivered.back(), h1);
     EXPECT_EQ(rig.client.unbound_blamed(), 0u) << "only asked answerers are remembered";
     EXPECT_EQ(rig.client.misbehavior_for_test(CmpctRig::key(3)), 0);
+}
+
+// ── #968: blocks we find, announced compactly ───────────────────────────────
+//
+// dashcore NewPoWValidBlock + GETBLOCKTXN (compact_announce.hpp). The won
+// block still reaches EVERY handshaked peer as `block`, as before; only a
+// peer that sent sendcmpct(1, 1) gets the cmpctblock, and gets it first.
+
+namespace {
+
+struct AnnounceSwitchGuard
+{
+    bool saved{dash::coin::embedded_compact_announce_enabled()};
+    ~AnnounceSwitchGuard() { dash::coin::set_embedded_compact_announce_enabled(saved); }
+};
+
+std::vector<unsigned char> raw_of(const BlockType& b) { return bytes_of(pack(b)); }
+
+// The peer picked us as one of its high-bandwidth announcers.
+void hb(CmpctRig& rig, int n) { rig.deliver(n, p2p::message_sendcmpct::make_raw(true, 1)); }
+
+// The block-carrying messages written to peer n, in order.
+std::vector<std::string> relay_cmds(const CmpctRig& rig, int n)
+{
+    std::vector<std::string> out;
+    for (const auto& s : rig.sent)
+        if (s.key == CmpctRig::key(n) && (s.cmd == "cmpctblock" || s.cmd == "block"))
+            out.push_back(s.cmd);
+    return out;
+}
+
+// Position in rig.sent of the first `cmd` to peer n (npos if none).
+size_t first_index(const CmpctRig& rig, int n, const std::string& cmd)
+{
+    for (size_t i = 0; i < rig.sent.size(); ++i)
+        if (rig.sent[i].key == CmpctRig::key(n) && rig.sent[i].cmd == cmd) return i;
+    return std::string::npos;
+}
+
+v::CBlockHeaderAndShortTxIDs cmpct_of(const Sent& s)
+{
+    PackStream ps(s.payload);
+    v::CBlockHeaderAndShortTxIDs c;
+    ps >> c;
+    return c;
+}
+
+v::BlockTransactions blocktxn_of(const Sent& s)
+{
+    PackStream ps(s.payload);
+    v::BlockTransactions t;
+    ps >> t;
+    return t;
+}
+
+// BIP 152 short ids recomputed by hand from the payload: k0/k1 are the first
+// two little-endian words of SHA256(header || nonce), id = SipHash-2-4 over
+// the tx's instance hash, low 48 bits.
+std::vector<uint64_t> expected_short_ids(const std::vector<unsigned char>& payload, const BlockType& b)
+{
+    unsigned char d[32];
+    CSHA256().Write(payload.data(), 88).Finalize(d);
+    uint64_t k0 = 0, k1 = 0;
+    for (int i = 0; i < 8; ++i) {
+        k0 |= static_cast<uint64_t>(d[i]) << (8 * i);
+        k1 |= static_cast<uint64_t>(d[8 + i]) << (8 * i);
+    }
+    std::vector<uint64_t> ids;
+    for (size_t i = 1; i < b.m_txs.size(); ++i)
+        ids.push_back(SipHashUint256(k0, k1, dash::coin::dash_instance_hash(b.m_txs[i]))
+                      & 0xffffffffffffULL);
+    return ids;
+}
+
+std::vector<uint64_t> payload_short_ids(const std::vector<unsigned char>& payload, size_t* end = nullptr)
+{
+    PackStream ps(std::vector<unsigned char>(payload.begin() + 88, payload.end()));
+    const uint64_t n = ReadCompactSize(ps);
+    std::vector<uint64_t> ids;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint8_t b6[6];
+        ps.read(std::as_writable_bytes(std::span{b6}));
+        uint64_t v = 0;
+        for (int k = 0; k < 6; ++k) v |= static_cast<uint64_t>(b6[k]) << (8 * k);
+        ids.push_back(v);
+    }
+    if (end) *end = 88 + (n < 253 ? 1 : 3) + 6 * n;   // header+nonce, CompactSize, ids
+    return ids;
+}
+
+v::MempoolShortIdProvider pool_of(const BlockType& b, std::vector<size_t> idx)
+{
+    std::vector<std::pair<uint256, MutableTransaction>> snap;
+    for (size_t i : idx) snap.emplace_back(dash::coin::dash_instance_hash(b.m_txs[i]), b.m_txs[i]);
+    return [snap](const v::MempoolTxVisitor& visit) {
+        for (const auto& [k, tx] : snap)
+            if (!visit(k, tx)) return;
+    };
+}
+
+} // namespace
+
+TEST(DashCmpctAnnounce, WonBlockGoesCompactFirstToTheHighBandwidthPeer)
+{
+    CmpctRig rig;
+    rig.handshake(1);                                  // sendcmpct(0, 1): low bandwidth
+    rig.handshake(2);
+    rig.handshake(3, /*peer_sends_sendcmpct=*/false);  // never sent sendcmpct
+    rig.warm(1);
+    hb(rig, 2);
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 5);
+    const auto raw = raw_of(b1);
+    rig.sent.clear();
+
+    EXPECT_EQ(rig.client.submit_block_p2p_raw(raw), 3u) << "every handshaked peer";
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"cmpctblock", "block"}));
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(relay_cmds(rig, 3), (std::vector<std::string>{"block"}));
+    for (int n : {1, 2, 3})
+        EXPECT_EQ(rig.sent_to(n, "block").at(0).payload, raw) << "peer " << n;
+    EXPECT_LT(first_index(rig, 1, "block"), first_index(rig, 2, "cmpctblock"));
+    EXPECT_LT(first_index(rig, 3, "block"), first_index(rig, 2, "cmpctblock"))
+        << "building the cmpctblock never delays another peer's block";
+
+    // The cmpctblock: b1's header, the nonce, one short id per non-coinbase
+    // tx (BIP 152 / dashcore CBlockHeaderAndShortTxIDs(block)), then the
+    // coinbase prefilled at index 0.
+    const Sent cs = rig.sent_to(2, "cmpctblock").at(0);
+    ASSERT_GE(cs.payload.size(), 88u);
+    EXPECT_TRUE(std::equal(cs.payload.begin(), cs.payload.begin() + 80, raw.begin()))
+        << "the 80-byte header";
+    size_t after_ids = 0;
+    const auto ids = payload_short_ids(cs.payload, &after_ids);
+    EXPECT_EQ(ids, expected_short_ids(cs.payload, b1));
+    std::vector<unsigned char> prefilled{0x01, 0x00};
+    const auto cb = bytes_of(pack(b1.m_txs[0]));
+    prefilled.insert(prefilled.end(), cb.begin(), cb.end());
+    EXPECT_EQ(std::vector<unsigned char>(cs.payload.begin() + after_ids, cs.payload.end()), prefilled)
+        << "one prefilled tx: the coinbase at index 0";
+
+    // A peer holding every other tx rebuilds b1 byte for byte, no round trip.
+    dash::coin::CompactBlockReceiver rx(pool_of(b1, {1, 2, 3, 4}), dash::coin::DASH_MAX_BLOCK_SIZE);
+    auto vd = rx.on_cmpctblock("dashd", cmpct_of(cs), hash_of(b1));
+    ASSERT_EQ(vd.kind, dash::coin::CompactReceiveVerdict::Kind::Complete) << vd.reason;
+    EXPECT_EQ(raw_of(vd.block), raw);
+    EXPECT_EQ(rig.client.cmpct_announced_blocks(), 1u);
+    EXPECT_EQ(rig.client.cmpct_announced(), 1u);
+    EXPECT_NE(rig.client.compact_status().find("announced_blocks=1"), std::string::npos);
+}
+
+// The old path, unchanged, for every peer that did not ask for high-bandwidth
+// announcements: low bandwidth, no sendcmpct, a version we do not speak, or
+// high bandwidth withdrawn again (sendcmpct(0, 1) after (1, 1)).
+TEST(DashCmpctAnnounce, NoCompactForAPeerThatDidNotAskForIt)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2, false);
+    rig.handshake(3, false);
+    rig.handshake(4);
+    rig.warm(1);
+    rig.deliver(3, p2p::message_sendcmpct::make_raw(true, 2));
+    hb(rig, 4);
+    rig.deliver(4, p2p::message_sendcmpct::make_raw(false, 1));
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 4);
+    rig.sent.clear();
+    EXPECT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 4u);
+    for (int n = 1; n <= 4; ++n)
+        EXPECT_EQ(relay_cmds(rig, n), (std::vector<std::string>{"block"})) << "peer " << n;
+    EXPECT_EQ(rig.sent_cmd("cmpctblock"), 0u);
+    EXPECT_EQ(rig.client.cmpct_announced(), 0u);
+}
+
+TEST(DashCmpctAnnounce, GetblocktxnRoundTripReturnsTheMissingTxs)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 6);
+    const uint256 h1 = hash_of(b1);
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+    const auto c = cmpct_of(rig.sent_to(2, "cmpctblock").at(0));
+
+    // Peer 2 holds txs 1 and 4 and asks for the rest.
+    dash::coin::CompactBlockReceiver rx(pool_of(b1, {1, 4}), dash::coin::DASH_MAX_BLOCK_SIZE);
+    auto vd = rx.on_cmpctblock("dashd", c, h1);
+    ASSERT_EQ(vd.kind, dash::coin::CompactReceiveVerdict::Kind::NeedTxn) << vd.reason;
+    EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{2, 3, 5}));
+    rig.sent.clear();
+    rig.deliver(2, p2p::message_getblocktxn::make_raw(vd.request));
+    auto bt = rig.sent_to(2, "blocktxn");
+    ASSERT_EQ(bt.size(), 1u);
+    const auto resp = blocktxn_of(bt[0]);
+    EXPECT_EQ(resp.blockhash, h1);
+    ASSERT_EQ(resp.txn.size(), 3u);
+    for (size_t k = 0; k < 3; ++k)
+        EXPECT_EQ(dash::coin::dash_txid(*resp.txn[k]), dash::coin::dash_txid(b1.m_txs[vd.request.indexes[k]]));
+    auto done = rx.on_blocktxn("dashd", resp);
+    ASSERT_EQ(done.kind, dash::coin::CompactReceiveVerdict::Kind::Complete) << done.reason;
+    EXPECT_EQ(raw_of(done.block), raw_of(b1));
+    EXPECT_EQ(rig.client.cmpct_txn_served(), 1u);
+    // dashcore answers any peer from m_most_recent_block, not only the ones
+    // it pushed the cmpctblock to.
+    rig.deliver(1, p2p::message_getblocktxn::make_raw(vd.request));
+    EXPECT_EQ(rig.sent_to(1, "blocktxn").size(), 1u);
+}
+
+TEST(DashCmpctAnnounce, GetblocktxnPastTheBlockMisbehavesOtherBlocksGetNothing)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+    rig.sent.clear();
+    v::BlockTransactionsRequest past;
+    past.blockhash = hash_of(b1);
+    past.indexes = {1, 3};                       // the block has 3 txs
+    rig.deliver(2, p2p::message_getblocktxn::make_raw(past));
+    EXPECT_TRUE(rig.sent_to(2, "blocktxn").empty());
+    EXPECT_EQ(rig.client.misbehavior_for_test(CmpctRig::key(2)), 100)
+        << "dashcore SendBlockTransactions: Misbehaving(100)";
+    v::BlockTransactionsRequest other;
+    other.blockhash = hash_of(rig.b0);           // not a block we found
+    other.indexes = {1};
+    rig.deliver(1, p2p::message_getblocktxn::make_raw(other));
+    EXPECT_TRUE(rig.sent_to(1, "blocktxn").empty());
+    EXPECT_EQ(rig.client.misbehavior_for_test(CmpctRig::key(1)), 0);
+}
+
+// dashcore NewPoWValidBlock: only a block on top of the best block, at most
+// once per height. The full block goes to every peer every time regardless.
+TEST(DashCmpctAnnounce, OncePerHeightAndOnlyOnTopOfTheBestBody)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+    EXPECT_EQ(rig.client.cmpct_announced(), 1u);
+
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"})) << "the same block again";
+    rig.sent.clear();
+    const BlockType sibling = mk_block(hash_of(rig.b0), 9, 3);
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(sibling)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"})) << "same height";
+    rig.sent.clear();
+    const BlockType off_tip = mk_block(hash_of(b1), 2, 3);   // b1 is not our best body yet
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(off_tip)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"})) << "not on our best body";
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 3u);
+
+    // b1 comes back from the network and becomes the best body: the next
+    // height goes out compact again.
+    rig.announce(1, b1);
+    rig.deliver(1, p2p::message_block::make_raw(b1));
+    ASSERT_EQ(rig.delivered.back(), hash_of(b1));
+    rig.sent.clear();
+    const BlockType b2 = mk_block(hash_of(b1), 2, 3);
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b2)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"cmpctblock", "block"}));
+    EXPECT_EQ(rig.client.cmpct_announced(), 2u);
+}
+
+// A block whose parent is not our best body (validation.cpp:4845) goes whole
+// even as the first block announced at its height.
+TEST(DashCmpctAnnounce, BlockNotOnOurBestBodyGoesWholeOnly)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    uint256 elsewhere;
+    elsewhere.data()[0] = 0x5a;
+    const BlockType bx = mk_block(elsewhere, 3, 3);
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(bx)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 1u);
+    // The block on top of the best body still goes compact afterwards.
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"cmpctblock", "block"}));
+}
+
+TEST(DashCmpctAnnounce, ColdNodeSendsTheFullBlockOnly)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    hb(rig, 1);
+    const BlockType b1 = mk_block(uint256(), 1, 3);   // no best body yet
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 1u);
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 1u);
+}
+
+// --embedded-compact-announce=false, and --embedded-compact-blocks=false:
+// no sendcmpct, no cmpctblock, no blocktxn; the won block goes out whole.
+TEST(DashCmpctAnnounce, SwitchesOffGiveTheOldPath)
+{
+    for (int which = 0; which < 2; ++which) {
+        CompactSwitchGuard g1;
+        AnnounceSwitchGuard g2;
+        if (which == 0) dash::coin::set_embedded_compact_announce_enabled(false);
+        else            dash::coin::set_embedded_compact_blocks_enabled(false);
+        CmpctRig rig;
+        rig.handshake(1);
+        rig.handshake(2);
+        EXPECT_FALSE(rig.client.compact_announce_enabled());
+        EXPECT_EQ(rig.sent_cmd("sendcmpct"), 0u) << "switch " << which;
+        rig.warm(1);
+        hb(rig, 2);
+        const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+        rig.sent.clear();
+        ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
+        EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"})) << "switch " << which;
+        v::BlockTransactionsRequest req;
+        req.blockhash = hash_of(b1);
+        req.indexes = {1};
+        rig.deliver(2, p2p::message_getblocktxn::make_raw(req));
+        EXPECT_TRUE(rig.sent_to(2, "blocktxn").empty()) << "switch " << which;
+        EXPECT_NE(rig.client.compact_status().find("announce=0"), std::string::npos);
+    }
 }

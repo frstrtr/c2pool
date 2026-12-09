@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <impl/dash/coin/compact_block_receive.hpp>
+#include <impl/dash/coin/compact_announce.hpp>
 #include <impl/dash/coin/compact_negotiation.hpp>
 #include <impl/dash/coin/compact_mempool_provider.hpp>
 #include <impl/dash/coin/mempool.hpp>
@@ -993,4 +994,176 @@ TEST(DashCompactShortId, CoreHashWriterHashesSilently) {
     EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
     auto ps = pack(v);
     EXPECT_EQ(got, ::Hash(ps.get_span())) << "double SHA-256 of the 32 bytes";
+}
+
+// ── #968: the SEND half (compact_announce.hpp) ──────────────────────────────
+// dashcore NewPoWValidBlock / GETBLOCKTXN / SendBlockTransactions. The golden
+// cases rebuild dashd's own bytes from the same fixture: the cmpctblock it
+// pushed (and the one it answered to getdata) from the full block and the
+// wire nonce, and its blocktxn from our announcer.
+
+namespace {
+
+// The nonce of a cmpctblock on the wire: bytes 80..87, little endian.
+uint64_t wire_nonce(const std::vector<unsigned char>& raw) {
+    uint64_t n = 0;
+    for (int k = 0; k < 8; ++k) n |= static_cast<uint64_t>(raw.at(80 + k)) << (8 * k);
+    return n;
+}
+
+uint256 x11(const BlockType& b) {
+    auto hp = pack(static_cast<const BlockHeaderType&>(b));
+    return dash::crypto::hash_x11(hp.get_span());
+}
+
+v::BlockTransactionsRequest req_of(const uint256& h, std::vector<uint16_t> idx) {
+    v::BlockTransactionsRequest r;
+    r.blockhash = h;
+    r.indexes = std::move(idx);
+    return r;
+}
+
+} // namespace
+
+TEST(DashCompactAnnounce, EncoderReproducesDashCoreV24CmpctblockBytes) {
+    auto fx = load_fixture("dash_testnet_cmpctblock_1590326.txt");
+    ASSERT_FALSE(fx["block"].empty()) << "fixture missing";
+    const BlockType block = unpack_bytes<BlockType>(unhex(fx["block"]));
+    for (const char* key : {"pushed_cmpctblock", "getdata_cmpctblock"}) {
+        const auto raw = unhex(fx[key]);
+        const v::CBlockHeaderAndShortTxIDs ours(block, wire_nonce(raw));
+        EXPECT_EQ(bytes_of(pack(ours)), raw) << key << ": header, nonce, short ids, prefilled coinbase";
+    }
+}
+
+TEST(DashCompactAnnounce, AnnouncerAnswersGetblocktxnWithDashCoreV24Bytes) {
+    auto fx = load_fixture("dash_testnet_cmpctblock_1590326.txt");
+    ASSERT_FALSE(fx["block"].empty()) << "fixture missing";
+    const BlockType block = unpack_bytes<BlockType>(unhex(fx["block"]));
+    const auto raw_pushed = unhex(fx["pushed_cmpctblock"]);
+    const auto raw_txn = unhex(fx["blocktxn"]);
+    const uint256 hash = x11(block);
+    const size_t ntx = block.m_txs.size();
+
+    CompactAnnouncer a;
+    a.set_nonce_fn_for_test([&] { return wire_nonce(raw_pushed); });
+    std::string why;
+    auto c = a.announce(block, hash, /*builds_on_tip=*/true,
+                        static_cast<uint32_t>(std::stoul(fx["height"])), why);
+    ASSERT_TRUE(c) << why;
+    EXPECT_EQ(bytes_of(pack(*c)), raw_pushed) << "the cmpctblock dashd pushed for this block";
+
+    // dashd answered a getblocktxn for every non-prefilled index with raw_txn.
+    std::vector<uint16_t> all;
+    for (size_t i = 1; i < ntx; ++i) all.push_back(static_cast<uint16_t>(i));
+    auto ans = a.on_getblocktxn(req_of(hash, all));
+    ASSERT_EQ(ans.kind, CompactAnnouncer::TxnKind::Answer);
+    EXPECT_EQ(bytes_of(pack(ans.resp)), raw_txn) << "byte-identical to dashd's blocktxn";
+
+    // A peer with an empty mempool: cmpctblock -> getblocktxn -> blocktxn -> block.
+    CompactBlockReceiver rx(nullptr, DASH_MAX_BLOCK_SIZE);
+    auto vd = rx.on_cmpctblock(kPeer, unpack_bytes<v::CBlockHeaderAndShortTxIDs>(bytes_of(pack(*c))), hash);
+    ASSERT_EQ(vd.kind, Kind::NeedTxn) << vd.reason;
+    auto served = a.on_getblocktxn(vd.request);
+    ASSERT_EQ(served.kind, CompactAnnouncer::TxnKind::Answer);
+    auto done = rx.on_blocktxn(kPeer, unpack_bytes<v::BlockTransactions>(bytes_of(pack(served.resp))));
+    ASSERT_EQ(done.kind, Kind::Complete) << done.reason;
+    EXPECT_EQ(bytes_of(pack(done.block)), unhex(fx["block"]));
+}
+
+TEST(DashCompactAnnounce, GetblocktxnRoundTripReturnsTheMissingTxs) {
+    const BlockType b = mk_block(6);
+    const uint256 h = bhash(61);
+    CompactAnnouncer a;
+    std::string why;
+    auto c = a.announce(b, h, true, 1000, why);
+    ASSERT_TRUE(c) << why;
+    // The peer holds txs 1 and 4; it asks for 2, 3 and 5.
+    CompactBlockReceiver rx(pool_of(b, {1, 4}), kMaxTx);
+    auto vd = rx.on_cmpctblock(kPeer, unpack_bytes<v::CBlockHeaderAndShortTxIDs>(bytes_of(pack(*c))), h);
+    ASSERT_EQ(vd.kind, Kind::NeedTxn) << vd.reason;
+    EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{2, 3, 5}));
+    auto ans = a.on_getblocktxn(vd.request);
+    ASSERT_EQ(ans.kind, CompactAnnouncer::TxnKind::Answer);
+    ASSERT_EQ(ans.resp.txn.size(), 3u);
+    EXPECT_EQ(ans.resp.blockhash, h);
+    for (size_t k = 0; k < 3; ++k)
+        EXPECT_EQ(txid(*ans.resp.txn[k]), txid(b.m_txs[vd.request.indexes[k]])) << "in the asked order";
+    auto done = rx.on_blocktxn(kPeer, unpack_bytes<v::BlockTransactions>(bytes_of(pack(ans.resp))));
+    ASSERT_EQ(done.kind, Kind::Complete) << done.reason;
+    EXPECT_EQ(bytes_of(pack(done.block)), bytes_of(pack(b)));
+}
+
+TEST(DashCompactAnnounce, GetblocktxnOnlyForTheLastAnnouncedBlockAndInBounds) {
+    const BlockType b = mk_block(4);
+    const uint256 h = bhash(62);
+    CompactAnnouncer a;
+    EXPECT_EQ(a.on_getblocktxn(req_of(h, {1})).kind, CompactAnnouncer::TxnKind::NotOurs)
+        << "nothing announced yet";
+    std::string why;
+    ASSERT_TRUE(a.announce(b, h, true, 1000, why)) << why;
+    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(63), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+    // dashcore SendBlockTransactions: index >= vtx.size() is Misbehaving(100).
+    EXPECT_EQ(a.on_getblocktxn(req_of(h, {1, 4})).kind, CompactAnnouncer::TxnKind::OutOfBounds);
+    EXPECT_EQ(a.on_getblocktxn(req_of(h, {3})).kind, CompactAnnouncer::TxnKind::Answer);
+    EXPECT_EQ(a.on_getblocktxn(req_of(h, {0})).kind, CompactAnnouncer::TxnKind::Answer)
+        << "dashcore serves the prefilled coinbase too if asked";
+}
+
+TEST(DashCompactAnnounce, OneFastAnnouncePerHeight) {
+    const BlockType b1 = mk_block(3);
+    BlockType b1x = mk_block(3);
+    b1x.m_nonce = 8;
+    const BlockType b2 = mk_block(5);
+    CompactAnnouncer a;
+    std::string why;
+    ASSERT_TRUE(a.announce(b1, bhash(71), true, 1001, why)) << why;
+    EXPECT_FALSE(a.announce(b1, bhash(71), true, 1001, why)) << "the same block again";
+    EXPECT_FALSE(a.announce(b1x, bhash(72), true, 1001, why)) << "a sibling at the same height";
+    EXPECT_FALSE(a.announce(b2, bhash(73), true, 1000, why)) << "a lower height";
+    EXPECT_EQ(a.recent_hash(), bhash(71));
+    ASSERT_TRUE(a.announce(b2, bhash(73), true, 1002, why)) << why;
+    EXPECT_EQ(a.recent_hash(), bhash(73));
+    EXPECT_EQ(a.highest_fast_announce(), 1002);
+}
+
+TEST(DashCompactAnnounce, OffTipBlockIsNotAnnouncedAndLatchesNothing) {
+    const BlockType b = mk_block(3);
+    CompactAnnouncer a;
+    std::string why;
+    EXPECT_FALSE(a.announce(b, bhash(81), /*builds_on_tip=*/false, 1001, why));
+    EXPECT_EQ(a.highest_fast_announce(), 0);
+    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(81), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+    EXPECT_TRUE(a.announce(b, bhash(81), true, 1001, why)) << why;
+}
+
+// Two identical txs share a short id: a peer's InitData would fail
+// (READ_STATUS_FAILED). Such a block goes out as the full block only.
+TEST(DashCompactAnnounce, BlockAPeerCouldNotRebuildIsNotAnnounced) {
+    BlockType b = mk_block(4);
+    b.m_txs[2] = b.m_txs[1];
+    std::vector<uint256> ids;
+    for (const auto& t : b.m_txs) ids.push_back(txid(t));
+    b.m_merkle_root = compute_merkle_root(ids);
+    CompactAnnouncer a;
+    std::string why;
+    EXPECT_FALSE(a.announce(b, bhash(91), true, 1001, why));
+    EXPECT_NE(why.find("collision"), std::string::npos) << why;
+    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(91), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+}
+
+TEST(DashCompactAnnounce, BodyThatDoesNotBindIsNotAnnounced) {
+    BlockType b = mk_block(3);
+    b.m_merkle_root = bhash(1);
+    CompactAnnouncer a;
+    std::string why;
+    EXPECT_FALSE(a.announce(b, bhash(92), true, 1001, why));
+    EXPECT_NE(why.find("bind"), std::string::npos) << why;
+}
+
+TEST(DashCompactAnnounce, SwitchDefaultsOn) {
+    EXPECT_TRUE(embedded_compact_announce_enabled());
+    set_embedded_compact_announce_enabled(false);
+    EXPECT_FALSE(embedded_compact_announce_enabled());
+    set_embedded_compact_announce_enabled(true);
 }

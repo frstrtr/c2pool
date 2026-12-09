@@ -13,7 +13,10 @@
 // m_provides_cmpctblocks, net_processing.cpp:3254). A dashcore peer sends us
 // sendcmpct(0, 1) at VERACK (4224-4231).
 //
-// OUTBOUND: we send NO sendcmpct at all.
+// OUTBOUND: sendcmpct(0, 1) at verack, as dashcore sends it (4224-4231),
+// so a peer can pick us as a high-bandwidth announcer for the blocks we
+// find (#968, compact_announce.hpp). The announce flag is always 0: we never
+// ask a peer to push cmpctblock to us.
 //   * Receiving does not need it. dashcore answers getdata(MSG_CMPCT_BLOCK)
 //     in ProcessGetBlockData (2741; the MSG_CMPCT_BLOCK branch 2870-2884)
 //     with no check of anything we sent: the only gates are that it holds
@@ -25,13 +28,15 @@
 //     6492). Checked live: a v24.0.0 testnet node answered our
 //     getdata(MSG_CMPCT_BLOCK) with a cmpctblock on a connection where we
 //     never sent sendcmpct.
-//   * No high-bandwidth mode. A high-bandwidth peer pushes cmpctblock from
-//     NewPoWValidBlock (validation.cpp:4843), after the header and PoW checks
-//     but BEFORE the block is connected, so the block is not known to be
-//     valid. Our bodies come only from getdata for blocks a peer announced
-//     by inv, which it sends after connecting the block.
-//   * Nothing to serve. A sendcmpct v1 tells the peer we provide compact
-//     blocks; we serve none (we hold no block store), so we never claim it.
+//   * We never ask for high-bandwidth mode. A high-bandwidth peer pushes
+//     cmpctblock from NewPoWValidBlock (validation.cpp:4843), after the
+//     header and PoW checks but BEFORE the block is connected, so the block
+//     is not known to be valid. Our bodies come only from getdata for blocks
+//     a peer announced by inv, which it sends after connecting the block.
+//   * What we serve: the blocks we find, pushed as cmpctblock to a peer
+//     that sent us sendcmpct(1, 1), and getblocktxn for the last of them
+//     (compact_announce.hpp). We hold no block store, so getdata for a
+//     block is not served.
 //
 // Pure logic, keyed by peer string like CompactBlockReceiver, so the KAT
 // drives it without sockets.
@@ -82,8 +87,9 @@ public:
         return state(peer).supports_desired_version;
     }
 
-    // The peer asked US for high-bandwidth push (it sent sendcmpct(1, 1)).
-    // Recorded only; we never push.
+    // The peer asked US for high-bandwidth push (it sent sendcmpct(1, 1),
+    // dashcore m_requested_hb_cmpctblocks): a block we find goes to it as
+    // cmpctblock first (CoinClient::submit_block_p2p_raw).
     bool prefers_compact_announce(const std::string& peer) const
     {
         return state(peer).prefer_header_and_ids;
