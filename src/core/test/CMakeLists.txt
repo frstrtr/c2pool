@@ -247,6 +247,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # for a malformed one ({"error":"invalid_address"}); /miner_thresholds carries
     # min_payout / block_subsidy on every coin with the *_ltc keys as equal
     # aliases (#2065). Same fold-into-core_test reasoning as every TU here.
+    # dash_pplns_hashrate_crosscheck_test.cpp: a synthetic DASH window, one
+    # miner: the /pplns/miner hashrate (ring fed by verified-share targets and
+    # the DASH stratum sink) is within 15 % of the stratum rate (d x 2^32 per
+    # accepted submission) over the same 120 s (#2065 item 2). Skipped without
+    # impl/dash/dashboard_best_share.hpp. Same fold-into-core_test reasoning
+    # as every TU here.
     # web_server_redistribute_type_test.cpp: a share's payout replaced by
     # --redistribute (Case 3) or the node fee draw keeps its recipient's own
     # script type (P2SH as P2SH, P2WPKH as P2WPKH; never a script hash as
@@ -485,6 +491,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_mweb_hogex_test.cpp
         web_server_pplns_no_burn_test.cpp
         web_server_pplns_miner_status_test.cpp
+        dash_pplns_hashrate_crosscheck_test.cpp
         web_server_redistribute_type_test.cpp
         web_server_relay_block_test.cpp
         web_server_rpc_refresh_test.cpp
