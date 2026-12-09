@@ -788,7 +788,8 @@ TEST(BestShareAtTime, TrackerShareHooksDoNotFeedTheBestShare)
 // The stratum Best Share sinks measure the parent legs against the job's
 // block bits: the BTC and BCH set_best_pseudoshare_fn lambdas pass
 // bits_hex_to_difficulty(nbits_hex) to update_best_difficulty, and the DASH
-// set_on_share_difficulty_fn lambda passes it to record_share_difficulty.
+// set_on_share_difficulty_fn lambda passes it to record_stratum_best_share
+// (impl/dash/dashboard_best_share.hpp).
 // The sinks are lambdas inside the mains, so this checks their source.
 TEST(BestShareAtTime, StratumSinksPassTheJobsBlockBits)
 {
@@ -804,7 +805,7 @@ TEST(BestShareAtTime, StratumSinksPassTheJobsBlockBits)
     const Sink sinks[] = {
         {"c2pool/main_btc.cpp", "set_best_pseudoshare_fn", "update_best_difficulty", 5, 4},
         {"impl/bch/pool_entrypoint.hpp", "set_best_pseudoshare_fn", "update_best_difficulty", 5, 4},
-        {"c2pool/main_dash.cpp", "set_on_share_difficulty_fn", "record_share_difficulty", 5, 4},
+        {"c2pool/main_dash.cpp", "set_on_share_difficulty_fn", "record_stratum_best_share", 5, 4},
     };
     for (const auto& sk : sinks) {
         const fs::path p = src / sk.file;
