@@ -8,7 +8,8 @@
 // run_download_retries) read the share chain. On the IO thread each read
 // takes m_tracker_mutex shared with try_lock, never a wait; the compute
 // thread reads directly. While the lock is busy the hash goes to the retry
-// set and the 1 s retry timer re-issues it.
+// set (at most 256 hashes) and the 1 s retry timer re-issues it; each busy
+// deferral is counted.
 //
 //   [1] tracker busy: download_shares sends no request, the hash is not left
 //       in flight and waits in the retry set;
@@ -18,7 +19,11 @@
 //       run_download_retries keeps it queued and sends nothing;
 //   [5] a writer thread adds shares under the exclusive lock while this
 //       thread runs the downloader paths (run under TSan: 0 races);
-//   [6] source: each downloader path reads the chain only under the lock.
+//   [6] source: each downloader path reads the chain only under the lock;
+//   [7] 200 busy retry cycles: the hash stays queued, each cycle is counted,
+//       and the first free cycle requests it;
+//   [8] tracker busy: the retry set holds at most 256 hashes; the rest are
+//       dropped and counted.
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_download_stops_lock_checks().
@@ -134,6 +139,8 @@ struct DlNode : public bip110::pool::Node
     std::size_t requests() const { return m_pending_share_reqs.size(); }
     bool in_flight(const uint256& h) const { return m_downloading_shares.contains(h); }
     bool queued(const uint256& h) const { return m_download_retry_pending.contains(h); }
+    std::size_t queued_count() const { return m_download_retry_pending.size(); }
+    static constexpr std::size_t kCap = bip110::pool::NodeImpl::kDownloadRetryPendingCap;
     void clear_download_state()
     {
         m_downloading_shares.clear();
@@ -242,8 +249,10 @@ int run_bip110_download_stops_lock_checks()
         {
             Holder busy(node->tracker_mutex());
             const uint256 target(1001);
+            const uint64_t before = node->download_busy_deferrals();
             node->download_shares(nullptr, target);
             dexpect("[1] tracker busy: no request sent", node->requests() == 0);
+            dexpect("[1] tracker busy: the deferral is counted once", node->download_busy_deferrals() == before + 1);
             dexpect("[1] tracker busy: the hash is not left in flight", !node->in_flight(target));
             dexpect("[1] tracker busy: the hash waits in the retry set", node->queued(target));
 
@@ -269,6 +278,45 @@ int run_bip110_download_stops_lock_checks()
             const auto miss = node->chain_contains(uint256(9999));
             dexpect("[3] tracker free: chain_contains finds the head", have.has_value() && *have);
             dexpect("[3] tracker free: chain_contains misses an unknown hash", miss.has_value() && !*miss);
+        }
+
+        // [7] A long run of busy retry cycles, then the lock frees.
+        {
+            node->clear_download_state();
+            const std::size_t sent_before = node->requests();
+            const uint256 target(3001);
+            const uint64_t before = node->download_busy_deferrals();
+            {
+                Holder busy(node->tracker_mutex());
+                node->download_shares(nullptr, target);
+                bool kept = true;
+                for (int i = 0; i < 200; ++i) {
+                    node->run_download_retries();
+                    kept = kept && node->queued(target) && node->requests() == sent_before;
+                }
+                dexpect("[7] 200 busy retry cycles: the hash stays queued and nothing is sent", kept);
+                dexpect("[7] each busy step is counted (1 + 200)", node->download_busy_deferrals() == before + 201);
+            }
+            node->run_download_retries();
+            dexpect("[7] the first free cycle requests the hash",
+                    node->requests() == sent_before + 1 && node->in_flight(target) && !node->queued(target));
+        }
+
+        // [8] The retry set is bounded while the tracker is busy.
+        {
+            node->clear_download_state();
+            const uint64_t dropped = node->download_retry_dropped();
+            const uint64_t before = node->download_busy_deferrals();
+            {
+                Holder busy(node->tracker_mutex());
+                for (std::size_t i = 0; i < 2 * DlNode::kCap; ++i)
+                    node->download_shares(nullptr, uint256(7'000'000 + i));
+            }
+            dexpect("[8] the retry set holds at most 256 hashes", node->queued_count() == DlNode::kCap);
+            dexpect("[8] the hashes past the bound are dropped and counted",
+                    node->download_retry_dropped() == dropped + DlNode::kCap);
+            dexpect("[8] every busy deferral is counted", node->download_busy_deferrals() == before + 2 * DlNode::kCap);
+            dexpect("[8] the first queued hashes are kept", node->queued(uint256(7'000'000)));
         }
 
         // [5] A writer adds shares under the exclusive lock while this thread

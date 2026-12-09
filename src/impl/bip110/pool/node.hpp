@@ -496,6 +496,18 @@ public:
     /// caller must not hold m_tracker_mutex unless it is the compute thread.
     std::optional<bool> chain_contains(const uint256& hash);
 
+    /// The tracker lock was busy for `hash`: count it, and queue the hash for
+    /// the 1 s retry timer (at most kDownloadRetryPendingCap queued; past that
+    /// it is dropped and counted, and think/clean's next desired list asks
+    /// for it again). IO thread.
+    void defer_tracker_busy(const uint256& hash);
+
+    /// IO-thread counters (read on the IO thread): downloader steps deferred
+    /// because the tracker lock was busy, and hashes the full retry set
+    /// dropped.
+    uint64_t download_busy_deferrals() const { return m_download_busy_deferrals; }
+    uint64_t download_retry_dropped() const { return m_download_retry_dropped; }
+
     /// Return the best VERIFIED share head for work/template selection, or
     /// uint256::ZERO when no verified chain exists yet and peers are connected
     /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
@@ -761,6 +773,10 @@ protected:
     std::set<uint256> m_download_retry_pending;
     std::unique_ptr<boost::asio::steady_timer> m_download_retry_timer;
     bool m_download_retry_armed = false;
+    // The retry set holds at most this many hashes.
+    static constexpr std::size_t kDownloadRetryPendingCap = 256;
+    uint64_t m_download_busy_deferrals = 0;   // IO thread
+    uint64_t m_download_retry_dropped = 0;    // IO thread
 
     // Track req_id → peer addr for selective cancellation on disconnect.
     // p2pool has per-peer get_shares (GenericDeferrer), so connectionLost calls

@@ -431,7 +431,7 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
             const auto known = chain_contains(msg->m_best_share);
             if (!known) {
                 // Tracker busy: the retry timer re-checks in ~1 s.
-                schedule_download_retry(msg->m_best_share);
+                defer_tracker_busy(msg->m_best_share);
             } else if (!*known) {
                 // Start downloading shares we don't have
                 download_shares(peer, msg->m_best_share);
@@ -1444,12 +1444,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
         std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
         if (!is_compute_thread() && !lock.try_lock()) {
             m_downloading_shares.erase(target_hash);
-            static std::atomic<uint64_t> stops_busy{0};
-            const uint64_t busy = stops_busy.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (busy % 100 == 1)
-                LOG_INFO << "[Pool] stops build deferred (tracker busy), retried in ~1 s; count="
-                         << busy;
-            schedule_download_retry(target_hash);
+            defer_tracker_busy(target_hash);
             return;
         }
         stops = pool::download::build_stops(m_tracker.chain);
@@ -1526,7 +1521,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             if (!oldest_parent.IsNull()) {
                 const auto known = chain_contains(oldest_parent);
                 if (!known)
-                    schedule_download_retry(oldest_parent);   // tracker busy
+                    defer_tracker_busy(oldest_parent);
                 else if (!*known)
                     download_shares(nullptr, oldest_parent);
             }
@@ -1566,13 +1561,38 @@ std::optional<bool> NodeImpl::chain_contains(const uint256& hash)
     return m_chain && m_chain->contains(hash);
 }
 
+void NodeImpl::defer_tracker_busy(const uint256& hash)
+{
+    const uint64_t busy = ++m_download_busy_deferrals;
+    if (busy % 100 == 1)
+        LOG_INFO << "[Pool] download deferred (tracker busy), retried in ~1 s; count=" << busy
+                 << " queued=" << m_download_retry_pending.size()
+                 << " dropped=" << m_download_retry_dropped;
+    if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
+        && !m_download_retry_pending.contains(hash)) {
+        ++m_download_retry_dropped;
+        return;
+    }
+    m_download_retry_pending.insert(hash);
+    arm_download_retry_timer();
+}
+
 void NodeImpl::schedule_download_retry(const uint256& target_hash)
 {
     // Already arrived via another peer/path → nothing to retry. Tracker busy:
     // queue it; run_download_retries re-checks under the lock.
     const auto known = chain_contains(target_hash);
-    if (known && *known)
+    if (!known) {
+        defer_tracker_busy(target_hash);
         return;
+    }
+    if (*known)
+        return;
+    if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
+        && !m_download_retry_pending.contains(target_hash)) {
+        ++m_download_retry_dropped;
+        return;
+    }
     m_download_retry_pending.insert(target_hash);
     arm_download_retry_timer();
 }
@@ -1586,6 +1606,7 @@ void NodeImpl::run_download_retries()
     // the pending set and re-arm.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
     if (!is_compute_thread() && !lock.try_lock()) {
+        ++m_download_busy_deferrals;
         arm_download_retry_timer();
         return;
     }
