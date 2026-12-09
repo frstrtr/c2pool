@@ -88,6 +88,7 @@
 #include <impl/dgb/coin/gbt_poller.hpp> // GbtPoller: digibyted GBT on its own thread
 #include <impl/dgb/coin/rpc.hpp>        // NodeRPC — external-daemon submitblock arm (#82)
 #include <impl/dgb/coin/rpc_conf.hpp>   // digibyte.conf creds resolution (rpcpassword off argv)
+#include <impl/dgb/host_port_args.hpp>   // --stratum/--http/--sharechain-addnode/--coin-daemon/sharechain.listen split (#965)
 #include <impl/dgb/network_plan.hpp>          // dgb::plan_network — what --run reaches out to (--offline)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
 #include <impl/dgb/coin/coin_peer_pool_p2p.hpp> // dgb::coin::CoinPool — up to 20 coin peers, the --coin-daemon pin kept
@@ -1574,14 +1575,10 @@ int run_node(const core::CoinParams& params, bool testnet,
         w.on_peer_gone = [header_state](const std::string& key) { header_state->forget(key); };
         std::string pin_text = "no pin";
         if (!coin_daemon.empty()) {
-            const auto colon = coin_daemon.rfind(':');
-            const std::string host = coin_daemon.substr(0, colon);
             // LTC seam (main_ltc.cpp coind_p2p_port): an explicit --coind-p2p-port (>0)
             // is the authoritative P2P dial port, so --coin-daemon may carry the RPC :PORT
             // (the VM115 14022-vs-18444 mismatch) while we still dial the real P2P port.
-            const uint16_t port = coind_p2p_port > 0
-                ? static_cast<uint16_t>(coind_p2p_port)
-                : static_cast<uint16_t>(std::stoi(coin_daemon.substr(colon + 1)));
+            const auto [host, port] = dgb::coin_daemon_target(coin_daemon, coind_p2p_port);
             const NetService target(host, port);
             config.coin()->m_p2p.address = target;
             if (PeerEndpoint::from(target)) {
@@ -3383,26 +3380,12 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--run") == 0)      want_run = true;
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
-            const std::string ep = argv[++i];
-            const auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
-            }
+            dgb::split_bind_arg(argv[++i], stratum_addr, stratum_port);
         }
         else if (std::strcmp(argv[i], "--http") == 0 && i + 1 < argc) {
             // --http [HOST:]PORT — bind the operator dashboard + graph_db stats
             // persistence (H-STATS.944). Omit to disable (mirrors --stratum).
-            const std::string ep = argv[++i];
-            const auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                http_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                http_addr = ep.substr(0, colon);
-                http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
-            }
+            dgb::split_bind_arg(argv[++i], http_addr, http_port);
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
@@ -3468,21 +3451,20 @@ int main(int argc, char** argv)
         }
         else if (std::strcmp(argv[i], "--sharechain-addnode") == 0 && i + 1 < argc) {
             // --sharechain-addnode HOST:PORT -- repeatable; pin explicit
-            // sharechain (pool P2P) peer(s). HOST:PORT split via rfind(':')
-            // (IPv6-safe enough for the numeric-IP/hostname seeds we pin).
-            // Reject a bare HOST with no port (matches main_bch.cpp). Seeds
+            // sharechain (pool P2P) peer(s). HOST:PORT or [V6]:PORT, split by
+            // dgb::split_required_host_port (host_port_args.hpp). Reject a
+            // value with no port (matches main_bch.cpp). Seeds
             // m_bootstrap_addrs (public defaults suppressed) so a public DGB
             // node joins the kr1z1s DGB sharechain -- e.g.
             // --sharechain-addnode 92.53.224.27:5024.
             std::string ep = argv[++i];
-            const auto c = ep.rfind(':');
-            if (c == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!dgb::split_required_host_port(ep, ep_host, ep_port)) {
                 std::cerr << "--sharechain-addnode requires HOST:PORT\n";
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, c),
-                static_cast<uint16_t>(std::stoi(ep.substr(c + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
         else if (std::strcmp(argv[i], "--merged") == 0 && i + 1 < argc) {
             merged_chain_specs.emplace_back(argv[++i]);  // SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]
@@ -3599,9 +3581,7 @@ int main(int argc, char** argv)
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("sharechain.listen")) {
-            std::string v = rc.get_string("sharechain.listen").value_or("");
-            auto colon = v.rfind(':'); std::string p = (colon == std::string::npos) ? v : v.substr(colon + 1);
-            if (!p.empty()) sharechain_port = static_cast<uint16_t>(std::stoi(p));
+            dgb::listen_port_setting(rc.get_string("sharechain.listen").value_or(""), sharechain_port);
         }
         if (rc.file_set("coin_p2p.producer_target")) coin_daemon   = rc.get_string("coin_p2p.producer_target").value_or(coin_daemon);
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
