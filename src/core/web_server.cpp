@@ -9292,15 +9292,18 @@ std::string MiningInterface::resolve_host_address(const std::string& host)
         boost::asio::ip::resolver_base::flags(), ec);
     if (ec)
         return {};
-    std::string v6;
-    for (const auto& entry : results) {
-        const auto addr = entry.endpoint().address();
+    std::vector<boost::asio::ip::address> addrs;
+    for (const auto& entry : results)
+        addrs.push_back(entry.endpoint().address());
+    return pick_host_address(addrs);
+}
+
+std::string MiningInterface::pick_host_address(const std::vector<boost::asio::ip::address>& addrs)
+{
+    for (const auto& addr : addrs)
         if (addr.is_v4())
             return addr.to_string();
-        if (v6.empty())
-            v6 = addr.to_string();
-    }
-    return v6;
+    return addrs.empty() ? std::string() : addrs.front().to_string();
 }
 
 void MiningInterface::set_external_ip_probe(std::function<std::string()> fetch)
@@ -9319,6 +9322,18 @@ std::string MiningInterface::external_ip() const
         return m_external_ip;
     std::lock_guard<std::mutex> lk(m_ip_probe->m);
     return m_ip_probe->ip.empty() ? "0.0.0.0" : m_ip_probe->ip;
+}
+
+std::string MiningInterface::external_ip_state() const
+{
+    if (is_configured_address(m_external_ip))
+        return "ok";
+    std::lock_guard<std::mutex> lk(m_ip_probe->m);
+    if (!m_ip_probe->ip.empty())
+        return "ok";
+    if (!m_ip_probe->started)
+        return "offline";
+    return m_ip_probe->finished ? "failed" : "pending";
 }
 
 std::string MiningInterface::external_host() const
@@ -9348,6 +9363,10 @@ void MiningInterface::auto_detect_external_info()
     } else {
         lookup = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
     }
+    {
+        std::lock_guard<std::mutex> lk(probe->m);
+        probe->started = true;
+    }
     std::thread([probe, lookup, host]() {
         std::string ip, failure;
         try {
@@ -9355,9 +9374,17 @@ void MiningInterface::auto_detect_external_info()
         } catch (const std::exception& e) {
             failure = e.what();
         }
+        if (host.empty() && !ip.empty()) {
+            // The probe's answer is kept only when it is an IPv4 address.
+            boost::system::error_code parse_ec;
+            const auto addr = boost::asio::ip::make_address(ip, parse_ec);
+            if (parse_ec || !addr.is_v4())
+                ip.clear();
+        }
         std::lock_guard<std::mutex> lk(probe->m);
         if (probe->closed)
             return;
+        probe->finished = true;
         if (!ip.empty())
             probe->ip = ip;
         if (!host.empty()) {
@@ -9744,6 +9771,7 @@ nlohmann::json MiningInterface::rest_node_info()
     nlohmann::json result = nlohmann::json::object();
     result["version"] = m_pool_version;
     result["external_ip"] = external_ip();
+    result["external_ip_state"] = external_ip_state();
     // --external-ip given as a host name: the name, beside its address.
     if (const std::string host = external_host(); !host.empty())
         result["external_host"] = host;

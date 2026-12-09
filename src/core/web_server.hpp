@@ -72,6 +72,15 @@ using tcp = net::ip::tcp;
 class MiningInterface;
 class StratumServer;
 
+/// --external-ip / settings key web.external_ip of c2pool-btc, c2pool-bch and
+/// c2pool-dgb ("" = not given); their web wiring passes it to
+/// MiningInterface::set_external_ip.
+inline std::string& external_ip_setting()
+{
+    static std::string value;
+    return value;
+}
+
 /// How an HttpSession serves its connection. The default is the web port.
 struct HttpSessionOptions {
     /// The connection came in on the stratum port (core/stratum_http.hpp):
@@ -2944,7 +2953,8 @@ public:
     /// One lookup on a detached thread (non-blocking): with a configured
     /// address, none; with a configured host name, that name's address
     /// (resolve_host_address); with nothing configured (or "0.0.0.0"), the
-    /// public IPv4 address from ifconfig.me. Safe to call from any thread.
+    /// public IPv4 address from ifconfig.me (an answer that is not an IPv4
+    /// address is dropped). Safe to call from any thread.
     void auto_detect_external_info();
     /// The address /node_info shows: the configured address, else the
     /// address the configured host name resolved to, else (nothing
@@ -2954,9 +2964,15 @@ public:
     /// The configured host name (/node_info external_host); "" when the
     /// configured value is an address or unset.
     std::string external_host() const;
+    /// /node_info external_ip_state: "ok" (external_ip is an address),
+    /// "pending" (the lookup is running), "failed" (it ended with no
+    /// address), "offline" (no lookup was started and none is configured).
+    std::string external_ip_state() const;
     /// The first IPv4 address `host` resolves to, else its first IPv6
     /// address, else "". Blocking.
     static std::string resolve_host_address(const std::string& host);
+    /// The first IPv4 address of `addrs`, else the first IPv6 one, else "".
+    static std::string pick_host_address(const std::vector<boost::asio::ip::address>& addrs);
     /// Tests: the fetch auto_detect_external_info() runs on its thread, in
     /// place of the ifconfig.me request. Returns "" when it finds none.
     void set_external_ip_probe(std::function<std::string()> fetch);
@@ -3099,6 +3115,8 @@ private:
     struct ExternalIpProbe {
         std::mutex m;
         std::string ip;        // found: probed, or the configured host name's address
+        bool started = false;  // auto_detect_external_info() started the lookup
+        bool finished = false; // the lookup ended (with or without an address)
         bool closed = false;   // stop_background(): nothing written or logged after
     };
     std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();

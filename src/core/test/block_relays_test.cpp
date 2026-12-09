@@ -381,4 +381,96 @@ TEST(ExternalIpProbe, TheValueOrder)
     }
 }
 
+// The probe's answer is kept only when it is an IPv4 address; anything else
+// (empty, a page, an IPv6 address) leaves 0.0.0.0 and logs the warning.
+TEST(ExternalIpProbe, AnAnswerThatIsNotIpv4IsDroppedAndLogged)
+{
+    for (const char* answer : {"", "<html>portal.example</html>", "2001:db8::1", "203.0.113.7.example"}) {
+        SCOPED_TRACE(answer);
+        ProbeLogCapture logs;
+        core::MiningInterface mi(/*testnet=*/true);
+        const std::string a = answer;
+        mi.set_external_ip_probe([a] { return a; });
+        mi.auto_detect_external_info();
+        EXPECT_TRUE(within_5s([&] { return logs.has("Public IP detection failed: no IPv4 address in the answer"); }));
+        EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+        EXPECT_EQ(mi.external_ip_state(), "failed");
+        EXPECT_FALSE(logs.has("Public IP detected"));
+    }
+}
+
+TEST(ExternalIpProbe, ANameThatDoesNotResolveIsLogged)
+{
+    ProbeLogCapture logs;
+    core::MiningInterface mi(/*testnet=*/true);
+    mi.set_external_host_resolver([](const std::string&) { return std::string(); });
+    mi.set_external_ip("pool.example");
+    mi.auto_detect_external_info();
+    EXPECT_TRUE(within_5s([&] { return logs.has("External host pool.example does not resolve"); }));
+    EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+    EXPECT_EQ(mi.external_ip_state(), "failed");
+    const auto ni = mi.rest_node_info();
+    EXPECT_EQ(ni["external_ip_state"], "failed");
+    EXPECT_EQ(ni["external_host"], "pool.example");
+}
+
+// /node_info external_ip_state: offline (no lookup started, nothing
+// configured), pending (the lookup runs), ok (an address), failed (the
+// lookup ended with none).
+TEST(ExternalIpProbe, TheStateField)
+{
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        EXPECT_EQ(mi.external_ip_state(), "offline");
+        EXPECT_EQ(mi.rest_node_info()["external_ip_state"], "offline");
+        mi.set_external_ip("pool.example");
+        EXPECT_EQ(mi.external_ip_state(), "offline") << "a name no lookup resolved";
+    }
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip("198.51.100.1");
+        EXPECT_EQ(mi.external_ip_state(), "ok");
+        mi.auto_detect_external_info();
+        EXPECT_EQ(mi.external_ip_state(), "ok");
+    }
+    {
+        auto asked = std::make_shared<Latch>();
+        auto answer = std::make_shared<Latch>();
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip_probe([asked, answer] {
+            asked->release();
+            answer->wait();
+            return std::string("203.0.113.7");
+        });
+        mi.auto_detect_external_info();
+        ASSERT_TRUE(asked->wait());
+        EXPECT_EQ(mi.external_ip_state(), "pending");
+        EXPECT_EQ(mi.rest_node_info()["external_ip_state"], "pending");
+        answer->release();
+        EXPECT_TRUE(within_5s([&] { return mi.external_ip_state() == "ok"; }));
+        EXPECT_EQ(mi.external_ip(), "203.0.113.7");
+    }
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip_probe([] { return std::string(); });
+        mi.auto_detect_external_info();
+        EXPECT_TRUE(within_5s([&] { return mi.external_ip_state() == "failed"; }));
+    }
+}
+
+// The address picked from a lookup's answer: the first IPv4 one in the
+// answer's order, else the first IPv6 one.
+TEST(ExternalIpProbe, PickHostAddressTakesTheFirstIpv4)
+{
+    using boost::asio::ip::make_address;
+    using core::MiningInterface;
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("2001:db8::1"), make_address("192.0.2.1"),
+                                                  make_address("192.0.2.2")}), "192.0.2.1");
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("192.0.2.9"), make_address("2001:db8::1")}),
+              "192.0.2.9");
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("2001:db8::2"), make_address("2001:db8::1")}),
+              "2001:db8::2");
+    EXPECT_EQ(MiningInterface::pick_host_address({}), "");
+}
+
 } // namespace
