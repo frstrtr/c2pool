@@ -431,11 +431,17 @@ public:
 
     /// Send a set of shares (with any needed txs) to a single peer, and return
     /// the subset actually written (F2). Shares dropped by the tx-completeness
-    /// gate, or the whole batch when the tracker lock is unavailable, are
-    /// reported as NOT sent, so the caller leaves them un-marked and retries
-    /// them on the next broadcast.
+    /// gate are reported as NOT sent, so the caller leaves them un-marked and
+    /// retries them on the next broadcast.
+    ///
+    /// Runs under its caller's tracker lock: `held` is the caller's shared
+    /// lock on m_tracker_mutex (broadcast_share, readvertise_best_share). A
+    /// thread must not lock a std::shared_mutex twice, so send_shares takes
+    /// no lock of its own. A lock not owned, or on another mutex: nothing is
+    /// sent, with a rate-limited warning.
     std::vector<uint256> send_shares(peer_ptr peer,
-                                     const std::vector<uint256>& share_hashes);
+                                     const std::vector<uint256>& share_hashes,
+                                     const std::shared_lock<std::shared_mutex>& held);
 
     /// F3: retain a freshly-minted share's TEMPLATE tx set so every referenced
     /// new-tx is forwardable (remember_tx) and the share is backable. Called

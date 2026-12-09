@@ -845,23 +845,27 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
               << m_template_recent_sets.size();
 }
 
-std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
+std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // Returns the hashes of the shares actually WRITTEN to this peer (F2). The
     // caller marks only those as broadcast, so a share skipped here — by the
-    // try_to_lock miss below or by the F3 tx-completeness gate — is re-offered
-    // on the next broadcast instead of being silently dropped forever.
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // F3 tx-completeness gate — is re-offered on the next broadcast instead of
+    // being silently dropped forever.
+    //
+    // Runs under the caller's shared tracker lock (broadcast_share,
+    // readvertise_best_share took it without blocking, per the architectural
+    // rule, node.hpp:67). Locking m_tracker_mutex again here would lock a
+    // std::shared_mutex twice on one thread, which is undefined. Without the
+    // caller's lock nothing is sent; the shares stay un-marked and the next
+    // broadcast re-offers them.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static std::atomic<uint64_t> refused{0};
+        if (refused.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the caller's shared lock on "
+                           "the tracker mutex: nothing sent"
+                        << (peer ? " to " + peer->addr().to_string() : std::string());
         return {};
     }
 
@@ -1174,7 +1178,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     auto now = std::chrono::steady_clock::now();
     broadcast_and_mark(m_shared_share_hashes, m_peers, to_send, [&](peer_ptr& peer) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         // Record what we ACTUALLY wrote, not what we offered: a peer that drops
         // within 10s marks this record's hashes rejected, and a rejected hash is
         // never re-broadcast. Blaming a share we withheld would turn a transient
@@ -1369,7 +1373,7 @@ void NodeImpl::readvertise_best_share()
     // forever.
     auto now = std::chrono::steady_clock::now();
     for (auto& [nonce, peer] : m_peers) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         if (!sent.empty())
             m_last_broadcast_to[peer->addr()] = {sent, now};
     }
