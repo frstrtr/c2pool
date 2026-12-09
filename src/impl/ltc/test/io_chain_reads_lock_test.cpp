@@ -50,6 +50,7 @@ struct TestNode : public ltc::NodeImpl
     using ltc::NodeImpl::reply_should_ask_parent;
     using ltc::NodeImpl::m_tracker;
     using ltc::NodeImpl::m_io_chain_busy;
+    using ltc::NodeImpl::TrackerLockHolderMark;
 
     void add_share(const uint256& hash, const uint256& prev)
     {
@@ -67,7 +68,8 @@ std::unique_ptr<TestNode> make_node()
 }
 
 // The tracker lock held exclusively on another thread, as think() holds it on
-// the compute thread, until destruction.
+// the compute thread, until destruction (3 s at most: a read that blocks on
+// the lock fails the test instead of hanging it).
 class ComputeHold
 {
 public:
@@ -80,7 +82,7 @@ public:
               }
               m_cv.notify_all();
               std::unique_lock<std::mutex> g(m_mu);
-              m_cv.wait(g, [this] { return m_release; });
+              m_cv.wait_for(g, std::chrono::seconds(3), [this] { return m_release; });
           })
     {
         std::unique_lock<std::mutex> g(m_mu);
@@ -154,15 +156,37 @@ TEST(LtcIoChainReads, ABusyTrackerIsNotReadAndNothingWaits)
     EXPECT_EQ(node->m_io_chain_busy.load(), 3u) << "a read with the lock free counted as busy";
 }
 
-// Run under ThreadSanitizer: the compute thread adds and removes shares under
-// the exclusive lock while the IO thread reads. Every read is either refused
-// (busy) or sees the base shares; none races the writer.
+TEST(LtcIoChainReads, AThreadHoldingTheLockReadsDirectly)
+{
+    auto node = make_node();
+    std::unique_lock<std::shared_mutex> exclusive(node->tracker_mutex());
+    TestNode::TrackerLockHolderMark mark(node.get());
+
+    EXPECT_EQ(node->io_chain_contains(H(2)), std::optional<bool>(true));
+    EXPECT_EQ(node->io_chain_contains(H(9)), std::optional<bool>(false));
+    EXPECT_EQ(node->m_io_chain_busy.load(), 0u) << "the lock's own holder was refused";
+}
+
+// A manual ThreadSanitizer run (CI builds share_test without it): the compute
+// thread adds and removes shares under the exclusive lock while the IO thread
+// reads. Every read is either refused (busy) or sees the base shares; none
+// races the writer. The writer waits (5 s at most) for a locked read before
+// round 0 and round 100, so reads interleave with the churn.
 TEST(LtcIoChainReads, ReadsDuringChainChurnRaceNothing)
 {
     auto node = make_node();
     std::atomic<bool> done{false};
+    std::atomic<uint64_t> hits{0};
+    auto wait_for_a_read = [&hits] {
+        const uint64_t seen = hits.load();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hits.load() == seen && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
     std::thread compute([&] {
         for (uint64_t round = 0; round < 200; ++round) {
+            if (round == 0 || round == 100)
+                wait_for_a_read();
             {
                 std::unique_lock<std::shared_mutex> exclusive(node->tracker_mutex());
                 for (uint64_t k = 0; k < 40; ++k)
@@ -175,23 +199,25 @@ TEST(LtcIoChainReads, ReadsDuringChainChurnRaceNothing)
         done.store(true);
     });
 
-    uint64_t reads = 0, refused = 0;
     bool wrong = false;
-    while (!done.load()) {
+    do {
         const auto base = node->io_chain_contains(H(2));
-        if (!base)
-            ++refused;
-        else if (!*base)
-            wrong = true;
-        (void)node->peer_best_share_held(H(1050));
-        (void)node->reply_should_ask_parent(H(1051));
-        ++reads;
-    }
+        if (base) {
+            hits.fetch_add(1);
+            if (!*base)
+                wrong = true;
+        }
+        (void)node->peer_best_share_held(H(1005));
+        (void)node->reply_should_ask_parent(H(1005));
+    } while (!done.load());
     compute.join();
 
     EXPECT_FALSE(wrong) << "a read saw the chain without its base share";
-    EXPECT_GT(reads, refused) << "no read ever got the lock: nothing was exercised";
-    EXPECT_EQ(node->io_chain_contains(H(1050)), std::optional<bool>(false));
+    EXPECT_GT(hits.load(), 0u) << "no read ever got the lock: nothing was exercised";
+    EXPECT_EQ(node->io_chain_contains(H(1005)), std::optional<bool>(false))
+        << "a share the churn removed is still held";
+    EXPECT_EQ(node->io_chain_contains(H(1000 + 199 * 100 + 39)), std::optional<bool>(false));
+    EXPECT_EQ(node->io_chain_contains(H(2)), std::optional<bool>(true));
 }
 
 TEST(LtcIoChainReads, TheHandlersReadTheChainThroughTheTryLock)
@@ -202,6 +228,17 @@ TEST(LtcIoChainReads, TheHandlersReadTheChainThroughTheTryLock)
         << "the version handler decides download vs think through the try-lock read";
     EXPECT_NE(src.find("if (reply_should_ask_parent(oldest_parent))"), std::string::npos)
         << "the share reply asks for a parent through the try-lock read";
-    EXPECT_EQ(src.find("m_chain->contains(msg->m_best_share)"), std::string::npos);
-    EXPECT_EQ(src.find("m_chain->contains(oldest_parent)"), std::string::npos);
+    // No other membership read in either block.
+    const auto block = [&src](const std::string& from, const std::string& to) {
+        const auto a = src.find(from);
+        const auto b = a == std::string::npos ? a : src.find(to, a);
+        return b == std::string::npos ? std::string() : src.substr(a, b - a);
+    };
+    const std::string version_block = block("if (!msg->m_best_share.IsNull())", "run_think();");
+    const std::string reply_block = block("const std::uint64_t next_depth = walk_depth + reply_count;",
+                                          "walk_may_continue(");
+    ASSERT_FALSE(version_block.empty());
+    ASSERT_FALSE(reply_block.empty());
+    EXPECT_EQ(version_block.find("contains("), std::string::npos) << version_block;
+    EXPECT_EQ(reply_block.find("contains("), std::string::npos) << reply_block;
 }

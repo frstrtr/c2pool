@@ -2168,6 +2168,11 @@ std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash) const
     // IO-thread read of the share chain: think() and clean_tracker() change it
     // on the compute thread under the exclusive tracker lock. try_to_lock, as
     // the stops build below: the IO thread never waits for the compute thread.
+    // A thread that already holds the lock (the compute thread, or one marked
+    // by TrackerLockHolderMark) reads directly: a std::shared_mutex must not be
+    // shared-locked by a thread that owns it.
+    if (holds_tracker_lock())
+        return m_chain != nullptr && m_chain->contains(hash);
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
         const uint64_t busy = ++m_io_chain_busy;
