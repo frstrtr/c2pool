@@ -1,4 +1,9 @@
 #pragma once
+
+#if defined(C2POOL_V37_OWED_RETIRED)
+#error "owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
+#endif
+
 // V37 — the OWED-EVENT instance of the generic record log (record_log.hpp).
 //
 // CONSUMER-tree code (src/c2pool/v37/). It adds ONE thing to the generic

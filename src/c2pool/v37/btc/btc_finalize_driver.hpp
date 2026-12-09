@@ -47,6 +47,10 @@
 // ===========================================================================
 #pragma once
 
+#if defined(C2POOL_V37_OWED_RETIRED)
+#error "owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
+#endif
+
 #include <cstdint>
 #include <functional>
 #include <map>

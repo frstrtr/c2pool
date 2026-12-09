@@ -281,6 +281,54 @@ if (BUILD_TESTING)
                                                      $<TARGET_FILE:c2pool-v37-btc-dash>)
     endif()
 
+    # OWED RETIRED -- the fence: v37_owed_retired_fence_kat (+ one per header)
+    #   Every v37 product target carries C2POOL_V37_OWED_RETIRED (the configure-
+    #   time assertion in src/c2pool/CMakeLists.txt), and each owed-ledger header
+    #   stops the compile with #error under it. One OBJECT target per header
+    #   (owed_retired_fence/fence_<header>.cpp: that header alone) carries the
+    #   definition; its test builds it and must FAIL (WILL_FAIL):
+    #     v37_owed_retired_fence_kat                         w4_settlement.hpp
+    #     v37_owed_retired_fence_kat_<header>                the six others
+    #   v37_owed_retired_fence_ctl builds the SAME seven TUs without the
+    #   definition and must PASS, so each failure above is the fence and nothing
+    #   else. The fence targets are EXCLUDE_FROM_ALL: only these tests build
+    #   them (one at a time: RESOURCE_LOCK; one job: --parallel 1). No
+    #   executable, so no build.yml --target entry: the tests build their own
+    #   targets.
+    set(_v37_owed_fence_others w4_owed_incremental owed_event_log settle_finalize_driver
+                               w5_coinbase btc_settle_store btc_finalize_driver)
+    set(_v37_owed_fence_ctl_sources "")
+    foreach(_h IN ITEMS w4_settlement ${_v37_owed_fence_others})
+        set(_src ${CMAKE_CURRENT_SOURCE_DIR}/owed_retired_fence/fence_${_h}.cpp)
+        list(APPEND _v37_owed_fence_ctl_sources ${_src})
+        add_library(v37_owed_retired_fence_${_h} OBJECT EXCLUDE_FROM_ALL ${_src})
+        target_compile_features(v37_owed_retired_fence_${_h} PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_fence_${_h} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        target_compile_definitions(v37_owed_retired_fence_${_h} PRIVATE C2POOL_V37_OWED_RETIRED)
+    endforeach()
+    add_test(NAME v37_owed_retired_fence_kat
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                     --target v37_owed_retired_fence_w4_settlement --parallel 1)
+    set_tests_properties(v37_owed_retired_fence_kat PROPERTIES
+        WILL_FAIL TRUE
+        RESOURCE_LOCK v37_owed_retired_fence_build)
+    foreach(_h IN LISTS _v37_owed_fence_others)
+        add_test(NAME v37_owed_retired_fence_kat_${_h}
+                 COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                         --target v37_owed_retired_fence_${_h} --parallel 1)
+        set_tests_properties(v37_owed_retired_fence_kat_${_h} PROPERTIES
+            WILL_FAIL TRUE
+            RESOURCE_LOCK v37_owed_retired_fence_build)
+    endforeach()
+    add_library(v37_owed_retired_fence_ctl OBJECT EXCLUDE_FROM_ALL ${_v37_owed_fence_ctl_sources})
+    target_compile_features(v37_owed_retired_fence_ctl PRIVATE cxx_std_20)
+    target_include_directories(v37_owed_retired_fence_ctl PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    add_test(NAME v37_owed_retired_fence_ctl
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                     --target v37_owed_retired_fence_ctl --parallel 1)
+    set_tests_properties(v37_owed_retired_fence_ctl PROPERTIES
+        RESOURCE_LOCK v37_owed_retired_fence_build)
+
     # Track A2 / RDWR-OQ2 V37.1 CONSENSUS ACTIVATION — proves the SHIPPED default
     # is now V37.1 (the gate ON under the sybil-neutral Combined rule) via the
     # add-only LaneParams version marker (LaneParams::v37_0()/v37_1()/shipped(),

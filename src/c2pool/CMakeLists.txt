@@ -924,6 +924,7 @@ add_executable(c2pool-v37 v37/main_v37.cpp)
 c2pool_wire_version(c2pool-v37)
 target_include_directories(c2pool-v37 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37 Threads::Threads)
+target_compile_definitions(c2pool-v37 PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 
 # ── Track A2 / W6: compile-only type-check of the LevelDB-backed persistence ──
 # HONESTY GUARD (bch-embedded #1506 review). The W6 persistence binding
@@ -981,6 +982,7 @@ target_include_directories(c2pool-v37-xmr PRIVATE
     ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/vendor
     ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/compat)
 target_compile_definitions(c2pool-v37-xmr PRIVATE V37_XMR_HAVE_MONERO_CRYPTO)
+target_compile_definitions(c2pool-v37-xmr PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 c2pool_xmr_drops_default(c2pool-v37-xmr)   # V37_XMR_DROPS_DEFAULT (default OFF; see the helper)
 target_compile_features(c2pool-v37-xmr PRIVATE cxx_std_20)
 # xmr_template carries the clean-room block template + the authored primitive
@@ -1079,6 +1081,7 @@ add_executable(c2pool-v37-btc v37/main_v37_btc.cpp)
 c2pool_wire_version(c2pool-v37-btc)
 target_include_directories(c2pool-v37-btc PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37-btc Threads::Threads)
+target_compile_definitions(c2pool-v37-btc PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 
 # c2pool-v37-btc-dash: the same refusal-only entrypoint. Its former link set
 # (core, pool, sharechain, c2pool_node_enhanced, dash, c2pool_payout,
@@ -1093,6 +1096,39 @@ c2pool_wire_version(c2pool-v37-btc-dash)
 target_compile_features(c2pool-v37-btc-dash PRIVATE cxx_std_20)
 target_include_directories(c2pool-v37-btc-dash PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37-btc-dash Threads::Threads)
+target_compile_definitions(c2pool-v37-btc-dash PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
+
+# ── OWED RETIRED: the fence on every v37 product target ──────────────────────
+# The owed payout is retired and Path B is the only v37 mode. Every v37 product
+# target carries C2POOL_V37_OWED_RETIRED, and each owed-ledger header
+# (v37/w4_settlement.hpp, v37/w4_owed_incremental.hpp, v37/owed_event_log.hpp,
+# v37/settle_finalize_driver.hpp, v37/w5_coinbase.hpp with the owed payout
+# floor, v37/btc/btc_settle_store.hpp, v37/btc/btc_finalize_driver.hpp) stops
+# the compile with #error under it: no product can include owed code. Test
+# targets of that code do not carry it while the code still exists
+# (v37_owed_retired_fence_kat* prove the fence fires). This configure-time
+# assertion fails unless every listed product target, and every executable
+# target named c2pool-v37*, carries the definition.
+set(C2POOL_V37_PRODUCT_TARGETS c2pool-v37 c2pool-v37-xmr c2pool-v37-btc c2pool-v37-btc-dash)
+set(_c2pool_v37_fence_targets ${C2POOL_V37_PRODUCT_TARGETS})
+get_property(_c2pool_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t IN LISTS _c2pool_dir_targets)
+    get_target_property(_tt ${_t} TYPE)
+    if (_t MATCHES "^c2pool-v37" AND _tt STREQUAL "EXECUTABLE")
+        list(APPEND _c2pool_v37_fence_targets ${_t})
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES _c2pool_v37_fence_targets)
+foreach(_t IN LISTS _c2pool_v37_fence_targets)
+    if (NOT TARGET ${_t})
+        message(FATAL_ERROR "v37 product target ${_t} is listed but not defined")
+    endif()
+    get_target_property(_defs ${_t} COMPILE_DEFINITIONS)
+    if (NOT _defs OR NOT "C2POOL_V37_OWED_RETIRED" IN_LIST _defs)
+        message(FATAL_ERROR "v37 product target ${_t} does not carry C2POOL_V37_OWED_RETIRED: "
+                            "the owed payout is retired and no v37 product may build owed code")
+    endif()
+endforeach()
 
 # W0 HAND-WIRES its consumer-side test dir explicitly. Test wiring in this repo
 # is hand-listed add_subdirectory/add_test — there is no file(GLOB) over

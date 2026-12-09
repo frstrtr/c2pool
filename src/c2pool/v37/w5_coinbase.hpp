@@ -1,4 +1,9 @@
 #pragma once
+
+#if defined(C2POOL_V37_OWED_RETIRED)
+#error "owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
+#endif
+
 // V37 coinbase assembly — Track A2 bring-up step W5. CONSUMER-tree code: it
 // lives here (src/c2pool/v37/), NOT in src/sharechain/v37/ (the pure
 // header-only consensus module). W5 is a READER of W4's OWED ledger and the

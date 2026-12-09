@@ -1,4 +1,9 @@
 #pragma once
+
+#if defined(C2POOL_V37_OWED_RETIRED)
+#error "owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
+#endif
+
 // V37 per-lane settlement — Track A2 bring-up step W4. CONSUMER-tree code:
 // it lives here (src/c2pool/v37/), NOT in src/sharechain/v37/, which stays the
 // pure header-only consensus module. W4 is a READER of the W0/W1 engine seam
