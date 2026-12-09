@@ -3,10 +3,14 @@
 
 // A plain-HTTP request over TCP (seed peer lists, the external-IP lookup) with
 // two limits: the response may hold at most `max_bytes` (status line, headers
-// and body), and resolve, connect, write and read together take at most
-// `deadline`. A response over the cap, or one not complete (EOF) by the
-// deadline, is dropped: `ok` is false, `error` says which limit ended it, and
-// one warning is logged.
+// and body; exactly `max_bytes` is accepted), and connect, write and read
+// together take at most `deadline` in total, however slowly the bytes arrive.
+// Name resolution is bounded by the system resolver: asio runs getaddrinfo on
+// its resolver thread, which the io_context joins on destruction. A response
+// over the cap, or one not complete (EOF) by the deadline, is dropped: `ok` is
+// false, `error` says which limit ended it, and one warning is logged.
+// `ipv4_only` resolves A records only (a host whose IPv6 route is dead then
+// does not spend the budget on it).
 
 #include <core/log.hpp>
 
@@ -35,7 +39,8 @@ struct HttpGetResult
 inline HttpGetResult http_get_bounded(const std::string& host, uint16_t port,
                                       const std::string& request,
                                       std::size_t max_bytes = kHttpGetMaxBytes,
-                                      std::chrono::milliseconds deadline = kHttpGetDeadline)
+                                      std::chrono::milliseconds deadline = kHttpGetDeadline,
+                                      bool ipv4_only = false)
 {
     HttpGetResult r;
     boost::asio::io_context ioc;
@@ -75,7 +80,7 @@ inline HttpGetResult http_get_bounded(const std::string& host, uint16_t port,
                 read_more();
             });
     };
-    resolver.async_resolve(host, std::to_string(port),
+    auto on_resolved =
         [&](const boost::system::error_code& ec,
             const boost::asio::ip::tcp::resolver::results_type& results) {
             if (done)
@@ -103,7 +108,11 @@ inline HttpGetResult http_get_bounded(const std::string& host, uint16_t port,
                             read_more();
                         });
                 });
-        });
+        };
+    if (ipv4_only)
+        resolver.async_resolve(boost::asio::ip::tcp::v4(), host, std::to_string(port), on_resolved);
+    else
+        resolver.async_resolve(host, std::to_string(port), on_resolved);
 
     ioc.run_for(deadline);
     if (!done) {

@@ -32,25 +32,42 @@ namespace {
 using tcp = boost::asio::ip::tcp;
 
 // A one-connection server on 127.0.0.1:<port> running `serve` on the accepted
-// socket in its own thread.
+// socket in its own thread. A client that never connects within 5 s fails the
+// test (the accept gives up) instead of hanging it.
 template <typename Serve>
 struct OneShotServer {
     boost::asio::io_context ioc;
     tcp::acceptor acc{ioc, {boost::asio::ip::make_address("127.0.0.1"), 0}};
     std::thread th;
+    std::atomic<bool> accepted{false};
     explicit OneShotServer(Serve serve)
     {
+        acc.non_blocking(true);
         th = std::thread([this, serve] {
             tcp::socket s(ioc);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             boost::system::error_code ec;
-            acc.accept(s, ec);
-            if (!ec)
-                serve(s);
+            for (;;) {
+                acc.accept(s, ec);
+                if (ec != boost::asio::error::would_block && ec != boost::asio::error::try_again)
+                    break;
+                if (std::chrono::steady_clock::now() > until)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (ec)
+                return;
+            accepted = true;
+            s.non_blocking(false, ec);
+            serve(s);
         });
     }
     uint16_t port() const { return acc.local_endpoint().port(); }
     ~OneShotServer()
     {
+        if (th.joinable())
+            th.join();
+        EXPECT_TRUE(accepted.load()) << "the client never connected";
         boost::system::error_code ec;
         acc.close(ec);
         if (th.joinable())
@@ -113,6 +130,91 @@ TEST(HttpGetBounded, SilentServerStopsAtTheDeadline)
     EXPECT_EQ(r.error, "deadline");
     EXPECT_GE(took, std::chrono::milliseconds(700));
     EXPECT_LT(took, std::chrono::seconds(3));
+    // The client closed its socket: the server's read returns.
+    for (int i = 0; i < 100 && !released; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_TRUE(released.load()) << "the dropped connection was not released";
+}
+
+TEST(HttpGetBounded, SlowDripStopsAtTheTotalDeadline)
+{
+    // One byte every 100 ms keeps each read short; the deadline is total.
+    std::atomic<bool> stop{false};
+    OneShotServer srv([&stop](tcp::socket& s) {
+        drain_request(s);
+        boost::system::error_code ec;
+        boost::asio::write(s, boost::asio::buffer(std::string("HTTP/1.0 200 OK\r\n\r\n")), ec);
+        while (!ec && !stop) {
+            boost::asio::write(s, boost::asio::buffer(std::string("x")), ec);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = core::http_get_bounded("127.0.0.1", srv.port(), kReq, 64 * 1024, std::chrono::milliseconds(800));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    stop = true;
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.error, "deadline");
+    EXPECT_GE(took, std::chrono::milliseconds(700));
+    EXPECT_LT(took, std::chrono::seconds(3));
+}
+
+TEST(HttpGetBounded, OversizeHeadersAloneHitTheCap)
+{
+    OneShotServer srv([](tcp::socket& s) {
+        drain_request(s);
+        std::string headers = "HTTP/1.0 200 OK\r\n";
+        while (headers.size() < 8 * 1024)
+            headers += "X-Pad: " + std::string(100, 'p') + "\r\n";
+        boost::system::error_code ec;
+        boost::asio::write(s, boost::asio::buffer(headers), ec);   // no blank line, no body
+        char buf[64];
+        s.read_some(boost::asio::buffer(buf), ec);
+    });
+    const auto r = core::http_get_bounded("127.0.0.1", srv.port(), kReq, 4 * 1024, std::chrono::seconds(5));
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.error, "response too large");
+}
+
+// The cap is inclusive: a response of exactly max_bytes is returned, one byte
+// more is dropped.
+TEST(HttpGetBounded, ExactlyTheCapIsAcceptedOneMoreIsNot)
+{
+    constexpr std::size_t kCap = 2048;
+    auto serve_n = [](std::size_t n) {
+        return [n](tcp::socket& s) {
+            drain_request(s);
+            const std::string head = "HTTP/1.0 200 OK\r\n\r\n";
+            const std::string resp = head + std::string(n - head.size(), 'b');
+            boost::system::error_code ec;
+            boost::asio::write(s, boost::asio::buffer(resp), ec);
+            s.shutdown(tcp::socket::shutdown_both, ec);
+            s.close(ec);
+        };
+    };
+    {
+        OneShotServer srv(serve_n(kCap));
+        const auto r = core::http_get_bounded("127.0.0.1", srv.port(), kReq, kCap, std::chrono::seconds(5));
+        EXPECT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(r.response.size(), kCap);
+    }
+    {
+        OneShotServer srv(serve_n(kCap + 1));
+        const auto r = core::http_get_bounded("127.0.0.1", srv.port(), kReq, kCap, std::chrono::seconds(5));
+        EXPECT_FALSE(r.ok);
+        EXPECT_EQ(r.error, "response too large");
+    }
+}
+
+// The public-IP lookup reports a failed fetch (the probe logs the reason).
+TEST(HttpGetBounded, PublicIpFailureIsReported)
+{
+    const std::string src = read_src("core/web_server.cpp");
+    const auto fn = src.find("static std::string fetch_public_ip()");
+    ASSERT_NE(fn, std::string::npos);
+    const std::string body = src.substr(fn, src.find("\n}\n", fn) - fn);
+    EXPECT_NE(body.find("if (!fetched.ok)\n        throw std::runtime_error(fetched.error);"), std::string::npos);
+    EXPECT_NE(body.find("/*ipv4_only=*/true"), std::string::npos);
 }
 
 TEST(HttpGetBounded, WellFormedPeerListIsReturnedWhole)

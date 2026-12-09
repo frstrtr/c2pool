@@ -9240,16 +9240,17 @@ nlohmann::json MiningInterface::rest_stale_rates()
 static std::string fetch_public_ip()
 {
     // Bounded: a response over 16 KiB or not complete by core::kHttpGetDeadline
-    // is dropped.
+    // is dropped; A records only. A failure throws, so the probe logs it.
     const std::string req =
         "GET /ip HTTP/1.0\r\n"
         "Host: ifconfig.me\r\n"
         "User-Agent: curl/8.0\r\n"
         "Accept: text/plain\r\n"
         "Connection: close\r\n\r\n";
-    const auto fetched = core::http_get_bounded("ifconfig.me", 80, req, 16 * 1024);
+    const auto fetched = core::http_get_bounded("ifconfig.me", 80, req, 16 * 1024,
+                                                core::kHttpGetDeadline, /*ipv4_only=*/true);
     if (!fetched.ok)
-        return {};
+        throw std::runtime_error(fetched.error);
     const std::string& response = fetched.response;
 
     auto body_pos = response.find("\r\n\r\n");
