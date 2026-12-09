@@ -82,11 +82,14 @@ nmc::coin::BlockHeaderType nmc_plain_header(const uint256& prev, int32_t version
 }
 
 // NMC mainnet params with the pow limit at kEasyBits, so the rig's headers
-// can be mined in the test.
-nmc::coin::NMCChainParams easy_nmc_mainnet()
+// can be mined in the test. strict_chain_id false: a chain without the
+// strict chain-id rule (fStrictChainId off, as on testnet), whose headers
+// may carry any version.
+nmc::coin::NMCChainParams easy_nmc_mainnet(bool strict_chain_id = true)
 {
     auto p = nmc::coin::NMCChainParams::mainnet();
     p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.strict_chain_id = strict_chain_id;
     return p;
 }
 
@@ -110,7 +113,7 @@ bool committed_root(const std::vector<unsigned char>& script, uint256& root, uin
 // The NMC side: a synced two-header chain on easy bits, its embedded backend
 // (relay captured), and a manager paying one P2PKH script.
 struct NmcRig {
-    nmc::coin::NMCChainParams params = easy_nmc_mainnet();
+    nmc::coin::NMCChainParams params;
     nmc::coin::HeaderChain    chain{params};
     nmc::coin::Mempool        pool;
     boost::asio::io_context   ioc;
@@ -118,7 +121,8 @@ struct NmcRig {
     std::vector<std::string>  relayed;
     int64_t                   clock{1000};
 
-    explicit NmcRig(int32_t tip_version)
+    explicit NmcRig(int32_t tip_version, bool strict_chain_id = true)
+        : params(easy_nmc_mainnet(strict_chain_id))
     {
         const auto now = static_cast<uint32_t>(std::time(nullptr));
         uint256 z;
@@ -233,12 +237,15 @@ bool find_block(NmcRig& nmc, BtcRig& btc, Found& out)
 
 // The template's version is namecoin-core's (SetBaseVersion(4, nChainId)),
 // whatever the tip's. (The rig's tip is a plain header, so its version has
-// no AuxPoW flag.)
+// no AuxPoW flag.) A mainnet tip carries chain id 1 or is legacy (version
+// 1); 0x20000000 (chain id 0x2000) is a tip only where the strict chain-id
+// rule is off.
 TEST(NmcAuxBlock, TemplateVersionIsBaseFourChainOne)
 {
-    for (int32_t tip_version : {0x00010004, 0x20000000, 1}) {
-        SCOPED_TRACE(tip_version);
-        NmcRig rig(tip_version);
+    struct Tip { int32_t version; bool strict_chain_id; };
+    for (const Tip tip : {Tip{0x00010004, true}, Tip{0x00010002, true}, Tip{1, true}, Tip{0x20000000, false}}) {
+        SCOPED_TRACE(tip.version);
+        NmcRig rig(tip.version, tip.strict_chain_id);
         const auto work = rig.mm.get_current_work();
         ASSERT_EQ(work.count(kNmcChainId), 1u);
         const auto& tmpl = work.at(kNmcChainId).block_template;
@@ -250,7 +257,7 @@ TEST(NmcAuxBlock, TemplateVersionIsBaseFourChainOne)
 // carries) is the AuxPoW header, and its hash is the committed root.
 TEST(NmcAuxBlock, FrozenHeaderIsAuxpowVersionAndHashesToTheCommitment)
 {
-    NmcRig rig(0x20000000);
+    NmcRig rig(0x00010002);
     const auto [infos, commitment] = rig.mm.get_cached_header_infos_and_commitment();
     ASSERT_EQ(infos.size(), 1u);
     ASSERT_EQ(infos[0].block_header.size(), 80u);
