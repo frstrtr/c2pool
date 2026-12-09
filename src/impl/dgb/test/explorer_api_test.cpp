@@ -498,8 +498,11 @@ TEST(DgbExplorer, MainDgbWiresTheExplorer)
     // The ring outlives the web server (declared first, destroyed last).
     EXPECT_LT(s.find("dgb::coin::ExplorerBlockRing explorer_ring;"), s.find("std::unique_ptr<core::WebServer> web_server;"));
 
+    // The web.explorer row's coin mask holds C_DGB (other coins' bits beside it).
     const std::string cat = read_file(repo_root() / "src" / "core" / "param_catalog.inc");
-    EXPECT_NE(cat.find("C2P_PARAM(\"web.explorer\", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB,"),
-              std::string::npos);
+    const auto row = cat.find("C2P_PARAM(\"web.explorer\", WebOps, TRISTATE_BOOL, RESTART, ");
+    ASSERT_NE(row, std::string::npos);
+    const std::string mask = cat.substr(row, cat.find(',', cat.find("RESTART, ", row) + 9) - row);
+    EXPECT_TRUE(std::regex_search(mask, std::regex(R"(RESTART, (C_[A-Z0-9]+\|)*C_DGB(\|C_[A-Z0-9]+)*$)"))) << mask;
     EXPECT_NE(cat.find("C2P_ALIAS(\"web.explorer\", BIN_DGB, \"--no-explorer\", FLAG_NO_PREFIX)"), std::string::npos);
 }
