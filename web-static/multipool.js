@@ -278,32 +278,37 @@
         });
     }
 
-    // ── Sibling coin nodes (optional nodes.json) ─────────────────────────
+    // ── Coin switcher (optional nodes.json) ──────────────────────────────
     // A nodes.json beside the page (the node's --dashboard-dir) lists the
     // operator's coin nodes, the same file on every node:
     //   [{"coin": "LTC", "url": "https://ltc.example.org"},
     //    {"coin": "DASH", "url": "https://dash.example.org"}]
-    // On a page that reads its own node (direct mode, no ?api= pin) each
-    // listed coin is a tab in list order: this node's coin is the active tab
-    // rendered above, every other coin a plain link to its url. An entry whose
+    // On a page with #pool-tabs that reads its own node (direct mode, no
+    // ?api= pin), a button at the coin name opens a dropdown of coins. This
+    // node's own coins (/api/node_topology, or the page's coin alone when
+    // that is unavailable) are "this node" entries, marked current and not
+    // links; a merged child the list gives a url is a link instead. Every
+    // other listed coin is a link to its node's dashboard. An entry whose
     // coin or url breaks the rules below is skipped. A missing, unreadable or
-    // malformed file, or one with no other valid coin, leaves the tabs as
-    // renderTabs() drew them.
+    // malformed file, a reply other than 200, or a list with no link leaves
+    // the strip exactly as renderTabs() drew it.
     var NODE_COIN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
-    // http(s)://host[:port][/path|?query|#frag] (no user part), or a path on
-    // this origin (/..., not //...).
-    var NODE_URL_RE = /^(https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?([\/?#][^\s\x00-\x1f\x7f"'<>`\\]*)?|\/(?![\/\\])[^\s\x00-\x1f\x7f"'<>`\\]*)$/i;
+    // http(s)://host[:port] with an optional /path, ?query or #frag; no user part.
+    var NODE_URL_RE = /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?([\/?#][^\s\x00-\x1f\x7f"'<>`\\]*)?$/i;
     var NODE_URL_MAX = 2048;
     var NODE_ENTRIES_MAX = 16;
 
-    // nodeTabs(list, own) -> [{symbol, url, active}] or null. One tab per coin:
-    // coins compare case-insensitively and the first entry of a coin wins. The
-    // entry of `own` (this node's coin) is the active tab; without one an
-    // active `own` tab comes first. Only the first NODE_ENTRIES_MAX entries are
-    // read. Fewer than two tabs -> null.
-    function nodeTabs(list, own) {
+    // nodeMenu(list, own, local) -> [{symbol, url, current}] or null.
+    // `own` is the page's coin, `local` this node's coins from node_topology.
+    // One entry per coin (coins compare case-insensitively, the first entry
+    // of a coin wins), in list order; only the first NODE_ENTRIES_MAX entries
+    // are read. `own` is current (url ''), first when the list lacks it. This
+    // node's other coins the list does not give a url follow `own` as current
+    // entries. No link entry -> null.
+    function nodeMenu(list, own, local) {
         if (!Array.isArray(list) || typeof own !== 'string' || !NODE_COIN_RE.test(own)) return null;
-        var tabs = [], seen = Object.create(null), ownKey = own.toUpperCase(), hasOwn = false;
+        var ownKey = own.toUpperCase();
+        var entries = [], seen = Object.create(null), links = 0;
         for (var i = 0; i < list.length && i < NODE_ENTRIES_MAX; i++) {
             var e = list[i];
             if (!e || typeof e !== 'object') continue;
@@ -313,50 +318,127 @@
             var key = coin.toUpperCase();
             if (seen[key]) continue;
             seen[key] = true;
-            var active = key === ownKey;
-            if (active) hasOwn = true;
-            tabs.push({ symbol: active ? own : coin, url: url, active: active });
+            if (key === ownKey) {
+                entries.push({ symbol: own, url: '', current: true });
+            } else {
+                entries.push({ symbol: coin, url: url, current: false });
+                links++;
+            }
         }
-        if (!hasOwn) tabs.unshift({ symbol: own, url: '', active: true });
-        return tabs.length >= 2 ? tabs : null;
-    }
-
-    // Lays the tabs out in nodeTabs() order: the active tab is the element
-    // renderTabs() made for this node, the others are links (text and href
-    // set as text and attribute, never as HTML).
-    function renderNodeTabs(tabs) {
-        var container = document.getElementById('pool-tabs');
-        var own = container && container.querySelector('.pool-tab.active');
-        if (!own) return;
-        var els = tabs.map(function(t) {
-            if (t.active) return own;
-            var a = document.createElement('a');
-            a.className = 'pool-tab';
-            a.setAttribute('href', t.url);
-            a.title = t.symbol + ' — ' + t.url;
-            a.style.textDecoration = 'none';
-            a.textContent = t.symbol;
-            return a;
+        if (!links) return null;
+        if (!seen[ownKey]) {
+            seen[ownKey] = true;
+            entries.unshift({ symbol: own, url: '', current: true });
+        }
+        var at = 0;
+        while (!entries[at].current || entries[at].symbol !== own) at++;
+        (Array.isArray(local) ? local : []).forEach(function(c) {
+            if (typeof c !== 'string' || !NODE_COIN_RE.test(c) || seen[c.toUpperCase()]) return;
+            seen[c.toUpperCase()] = true;
+            entries.splice(++at, 0, { symbol: c, url: '', current: true });
         });
-        container.textContent = '';
-        els.forEach(function(el) { container.appendChild(el); });
+        return entries;
     }
 
-    function loadNodeTabs(own) {
+    // The button after this node's tab and its dropdown. Entries are written
+    // as text and attributes, never as HTML. A plain click on a link opens that
+    // node's dashboard; a click outside or Escape closes the dropdown.
+    function renderNodeMenu(entries) {
+        var box = document.getElementById('pool-tabs');
+        var own = box && box.querySelector('.pool-tab.active');
+        if (!own || box.querySelector('.pool-switch')) return;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pool-tab pool-switch';
+        btn.textContent = '\u25BE';
+        btn.title = 'Switch coin';
+        btn.setAttribute('aria-label', 'Switch coin');
+        btn.setAttribute('aria-haspopup', 'true');
+        btn.setAttribute('aria-expanded', 'false');
+        btn.style.font = 'inherit';
+        btn.style.padding = '4px 8px';
+        var menu = document.createElement('div');
+        menu.className = 'pool-menu';
+        menu.setAttribute('role', 'menu');
+        menu.hidden = true;
+        var ms = menu.style;
+        ms.position = 'absolute'; ms.top = '100%'; ms.left = '0'; ms.marginTop = '4px'; ms.zIndex = '1000';
+        ms.minWidth = '140px'; ms.maxWidth = 'calc(100vw - 32px)'; ms.maxHeight = '60vh'; ms.overflowY = 'auto';
+        ms.padding = '4px 0'; ms.borderRadius = '6px'; ms.boxShadow = '0 4px 16px rgba(0,0,0,0.4)';
+        ms.background = 'var(--card-bg, #1e2230)'; ms.border = '1px solid var(--border, rgba(255,255,255,0.15))';
+        function setMenu(open) {
+            menu.hidden = !open;
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+        entries.forEach(function(t) {
+            var item = document.createElement(t.current ? 'span' : 'a');
+            item.className = 'pool-menu-item' + (t.current ? ' current' : '');
+            item.setAttribute('role', 'menuitem');
+            var s = item.style;
+            s.display = 'block'; s.padding = '6px 14px'; s.whiteSpace = 'nowrap'; s.overflow = 'hidden';
+            s.textOverflow = 'ellipsis'; s.textDecoration = 'none'; s.color = 'var(--text, #e8e8e8)';
+            if (t.current) {
+                item.setAttribute('aria-current', 'true');
+                s.fontWeight = '700';
+                item.textContent = t.symbol + ' \u00B7 this node';
+                item.addEventListener('click', function() { setMenu(false); });
+            } else {
+                item.setAttribute('href', t.url);
+                item.title = t.url;
+                item.textContent = t.symbol;
+                item.addEventListener('click', function(e) {
+                    if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                    if (e.preventDefault) e.preventDefault();
+                    setMenu(false);
+                    window.location.assign(t.url);
+                });
+            }
+            menu.appendChild(item);
+        });
+        function toggle() { setMenu(menu.hidden); }
+        btn.addEventListener('click', toggle);
+        own.addEventListener('click', toggle);
+        document.addEventListener('click', function(e) {
+            if (!menu.hidden && !box.contains(e.target)) setMenu(false);
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && !menu.hidden) { setMenu(false); btn.focus(); }
+        });
+        box.style.position = 'relative';
+        box.appendChild(btn);
+        box.appendChild(menu);
+    }
+
+    // GET a same-origin JSON document: cb(value) on a 200 reply that parses,
+    // cb(null) on anything else. An exception in cb is dropped.
+    function getJson(url, cb) {
+        function done(v) { try { cb(v); } catch (e) { /* keep the strip */ } }
         try {
             var xhr = new XMLHttpRequest();
-            xhr.open('GET', 'nodes.json', true);
+            xhr.open('GET', url, true);
             xhr.setRequestHeader('Cache-Control', 'no-cache');
             xhr.timeout = 3000;
             xhr.onload = function() {
-                if (xhr.status !== 200) return;
-                try {
-                    var tabs = nodeTabs(JSON.parse(xhr.responseText), own);
-                    if (tabs) renderNodeTabs(tabs);
-                } catch (e) { /* malformed file: keep the tabs */ }
+                var v = null;
+                if (xhr.status === 200) {
+                    try { v = JSON.parse(xhr.responseText); } catch (e) { v = null; }
+                }
+                done(v);
             };
+            xhr.onerror = xhr.ontimeout = function() { done(null); };
             xhr.send();
-        } catch (e) { /* no XHR: keep the tabs */ }
+        } catch (e) { /* no XHR: keep the strip */ }
+    }
+
+    function loadNodeMenu(own) {
+        getJson('nodes.json', function(list) {
+            if (!nodeMenu(list, own, [])) return;
+            getJson('../api/node_topology', function(topo) {
+                var coins = topo && Array.isArray(topo.coins) ? topo.coins : [];
+                var entries = nodeMenu(list, own, coins.map(function(c) { return c && c.coin; }));
+                if (entries) renderNodeMenu(entries);
+            });
+        });
     }
 
     // ── Proxy mode flag ──────────────────────────────────────────────────
@@ -461,7 +543,7 @@
             }
 
             renderTabs();
-            if (config.activePool === poolId) loadNodeTabs(info.symbol);
+            if (config.activePool === poolId && document.getElementById('pool-tabs')) loadNodeMenu(info.symbol);
         });
     }
 
@@ -480,7 +562,7 @@
         switchToPool: switchToPool,
         renderTabs: renderTabs,
         getChainColor: getChainColor,
-        nodeTabs: nodeTabs
+        nodeMenu: nodeMenu
     };
 
 })();

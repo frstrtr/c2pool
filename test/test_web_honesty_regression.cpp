@@ -2326,17 +2326,18 @@ TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
 }
 
 // ===========================================================================
-// #926: the header tab strip (#pool-tabs) as a sibling-coin switcher. An
+// #926: a coin switcher at the coin name in the header (#pool-tabs). An
 // optional nodes.json beside the page (the node's --dashboard-dir) lists the
-// operator's coin nodes, [{"coin": "LTC", "url": "https://..."}, ...];
-// multipool.js renders each listed coin as a tab, this node's coin active and
-// the others plain links. No file, an unreadable or malformed file, or no other
-// valid coin: the strip is exactly what it is without the feature. The DOM
-// behaviour (no file / two coins / malformed file / bad entries) runs against
-// multipool.js itself in
+// operator's coin nodes, [{"coin": "LTC", "url": "https://..."}, ...]. On a
+// page with #pool-tabs that reads its own node, multipool.js adds a button
+// after the coin name that opens a dropdown: this node's own coins
+// (/api/node_topology) are current entries and not links, every other listed
+// coin a link to its node. No file, a reply other than 200, a malformed file
+// or a list with no link: the strip is exactly what it is without the
+// feature. The DOM behaviour runs against multipool.js itself in
 // web-static/sharechain-explorer/tests/unit/multipool-node-tabs.test.ts; these
-// KATs pin the same rules in the C++ suite and run the link rules through the
-// regexes multipool.js uses.
+// KATs pin the same rules in the C++ suite and run the url and coin rules
+// through the regexes multipool.js uses.
 // ===========================================================================
 namespace {
 // `var <name> = /<body>/<flags>;` in `src` -> the regex, ECMAScript grammar.
@@ -2361,83 +2362,103 @@ std::string section(const std::string& src, const std::string& from, const std::
     if (a == std::string::npos || b == std::string::npos) return {};
     return src.substr(a, b - a);
 }
+size_t count_of(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (auto p = s.find(what); p != std::string::npos; p = s.find(what, p + 1)) ++n;
+    return n;
+}
 } // namespace
 
 // No nodes.json: the page keeps today's strip. The static markup is the one
 // active label, and multipool.js draws today's strip (renderTabs) before it
-// asks for nodes.json, only on a page that reads its own node.
+// asks for nodes.json, only on a page with #pool-tabs that reads this node.
 TEST(DashboardPoolTabs, NoNodesJsonKeepsTodaysSingleActiveLabel) {
     const auto html = read_dashboard();
-    const std::string open = "<div class=\"pool-tabs\" id=\"pool-tabs\">";
-    const auto inner = section(html, open, "</div>");
+    const auto inner = section(html, "<div class=\"pool-tabs\" id=\"pool-tabs\">", "</div>");
     EXPECT_NE(inner.find("<span class=\"pool-tab active\" id=\"currency-symbol\">...</span>"),
               std::string::npos)
         << "#pool-tabs must hold the single active label as its static markup";
-    size_t spans = 0;
-    for (auto p = inner.find("<span"); p != std::string::npos; p = inner.find("<span", p + 1)) ++spans;
-    EXPECT_EQ(spans, 1u) << inner;
-    EXPECT_EQ(inner.find("<a "), std::string::npos) << "no static link tab: " << inner;
+    EXPECT_EQ(count_of(inner, "<span"), 1u) << inner;
+    EXPECT_EQ(inner.find("<a "), std::string::npos) << inner;
+    EXPECT_EQ(inner.find("<button"), std::string::npos) << inner;
 
     const auto js = read_web_static("multipool.js");
     EXPECT_NE(js.find("            renderTabs();\n"
-                      "            if (config.activePool === poolId) loadNodeTabs(info.symbol);\n"),
+                      "            if (config.activePool === poolId && document.getElementById('pool-tabs')) "
+                      "loadNodeMenu(info.symbol);\n"),
               std::string::npos)
-        << "nodes.json is read after today's strip is drawn, and only when the page "
-           "reads this node (direct mode, this node's coin active)";
-    size_t calls = 0;
-    for (auto p = js.find("loadNodeTabs("); p != std::string::npos; p = js.find("loadNodeTabs(", p + 1)) ++calls;
-    EXPECT_EQ(calls, 2u) << "loadNodeTabs: one definition, one call (direct mode only)";
+        << "nodes.json is read after today's strip is drawn, only on a page with "
+           "#pool-tabs that reads this node (direct mode, this node's coin active)";
+    EXPECT_EQ(count_of(js, "loadNodeMenu("), 2u) << "one definition, one call (direct mode only)";
 }
 
-// Two coins -> two tabs: the active tab is the element renderTabs() made for
-// this node; every other coin is a link whose text and href are set as text
-// and attribute. Malformed file -> parse and render sit inside one try, so a
-// bad file leaves the strip and throws nothing.
-TEST(DashboardPoolTabs, SiblingTabsComeOnlyFromSameOriginNodesJson) {
+// Only a 200 reply that parses is a list; anything else, or an exception on
+// the way, leaves the strip. node_topology is asked only when the list has a
+// link.
+TEST(DashboardPoolTabs, SwitcherComesOnlyFromA200NodesJson) {
     const auto js = read_web_static("multipool.js");
-    const auto load = section(js, "function loadNodeTabs(own)", "// ── Proxy mode flag");
-    EXPECT_NE(load.find("xhr.open('GET', 'nodes.json', true);"), std::string::npos)
-        << "nodes.json is fetched from beside the page (same origin), nothing else";
-    size_t opens = 0;
-    for (auto p = load.find(".open("); p != std::string::npos; p = load.find(".open(", p + 1)) ++opens;
-    EXPECT_EQ(opens, 1u);
-    EXPECT_NE(load.find("if (xhr.status !== 200) return;"), std::string::npos);
-    EXPECT_NE(load.find("try {\n"
-                        "                    var tabs = nodeTabs(JSON.parse(xhr.responseText), own);\n"
-                        "                    if (tabs) renderNodeTabs(tabs);\n"
-                        "                } catch (e)"),
+    const auto get = section(js, "function getJson(url, cb)", "function loadNodeMenu(own)");
+    EXPECT_NE(get.find("function done(v) { try { cb(v); } catch (e)"), std::string::npos);
+    EXPECT_NE(get.find("if (xhr.status === 200) {\n"
+                       "                    try { v = JSON.parse(xhr.responseText); } catch (e) { v = null; }"),
               std::string::npos)
-        << "a malformed nodes.json must neither throw nor touch the strip";
+        << "a reply other than 200, or a body that does not parse, is no list";
+    EXPECT_NE(get.find("xhr.onerror = xhr.ontimeout = function() { done(null); };"), std::string::npos);
+    EXPECT_EQ(count_of(get, ".open("), 1u);
 
-    const auto render = section(js, "function renderNodeTabs(tabs)", "function loadNodeTabs(own)");
-    EXPECT_NE(render.find("container.querySelector('.pool-tab.active')"), std::string::npos);
-    EXPECT_NE(render.find("if (t.active) return own;"), std::string::npos)
-        << "the active tab is this node's own tab as renderTabs() drew it";
-    EXPECT_NE(render.find("a.setAttribute('href', t.url);"), std::string::npos);
-    EXPECT_NE(render.find("a.textContent = t.symbol;"), std::string::npos);
-    const auto feature = section(js, "// ── Sibling coin nodes (optional nodes.json)", "// ── Proxy mode flag");
-    EXPECT_EQ(feature.find("innerHTML"), std::string::npos)
-        << "nodes.json data must never be written as HTML";
-    EXPECT_NE(feature.find("var NODE_URL_MAX = 2048;"), std::string::npos);
-    EXPECT_NE(feature.find("var NODE_ENTRIES_MAX = 16;"), std::string::npos);
-    EXPECT_NE(feature.find("return tabs.length >= 2 ? tabs : null;"), std::string::npos)
-        << "a list with no other coin must leave today's strip";
+    const auto load = section(js, "function loadNodeMenu(own)", "// ── Proxy mode flag");
+    EXPECT_NE(load.find("getJson('nodes.json', function(list) {\n"
+                        "            if (!nodeMenu(list, own, [])) return;\n"
+                        "            getJson('../api/node_topology', function(topo) {"),
+              std::string::npos)
+        << "nodes.json beside the page first; node_topology only for a list with a link";
+    EXPECT_EQ(count_of(js, "getJson('"), 2u) << "no other request";
 }
 
-// The link and coin rules, run through multipool.js's own regexes: an
-// http(s) URL with a host and no user part, or a path on this origin; a short
-// plain coin symbol. Anything else renders no tab.
-TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrlsAndSameOriginPaths) {
+// The dropdown: this node's coins are current entries without href; other
+// coins are links whose text and href are set as text and attribute; a plain
+// click opens the chosen node. Closed until asked; floats and scrolls.
+TEST(DashboardPoolTabs, DropdownWritesTextNeverHtml) {
+    const auto js = read_web_static("multipool.js");
+    const auto feature = section(js, "// ── Coin switcher (optional nodes.json)", "// ── Proxy mode flag");
+    EXPECT_EQ(feature.find("innerHTML"), std::string::npos)
+        << "nodes.json and node_topology data must never be written as HTML";
+    EXPECT_NE(feature.find("var NODE_URL_MAX = 2048;"), std::string::npos);
+    EXPECT_NE(feature.find("url.length > NODE_URL_MAX"), std::string::npos);
+    EXPECT_NE(feature.find("var NODE_ENTRIES_MAX = 16;"), std::string::npos);
+    EXPECT_NE(feature.find("if (!links) return null;"), std::string::npos)
+        << "a list with no link must leave today's strip";
+
+    const auto render = section(js, "function renderNodeMenu(entries)", "function getJson(url, cb)");
+    EXPECT_NE(render.find("var item = document.createElement(t.current ? 'span' : 'a');"), std::string::npos)
+        << "a current (this node) entry is never a link";
+    EXPECT_NE(render.find("item.setAttribute('aria-current', 'true');"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol + ' \\u00B7 this node';"), std::string::npos);
+    EXPECT_NE(render.find("item.setAttribute('href', t.url);"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol;"), std::string::npos);
+    EXPECT_NE(render.find("window.location.assign(t.url);"), std::string::npos);
+    EXPECT_NE(render.find("menu.hidden = true;"), std::string::npos) << "closed until asked";
+    EXPECT_NE(render.find("btn.setAttribute('aria-haspopup', 'true');"), std::string::npos);
+    for (const char* s : {"ms.position = 'absolute';", "ms.maxHeight = '60vh';", "ms.overflowY = 'auto';",
+                          "ms.maxWidth = 'calc(100vw - 32px)';"})
+        EXPECT_NE(render.find(s), std::string::npos) << "phone-safe dropdown: " << s;
+}
+
+// The link and coin rules, run through multipool.js's own regexes: an http(s)
+// URL with a host and no user part; a short plain coin symbol. Anything else
+// renders no entry.
+TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
     const auto js = read_web_static("multipool.js");
     const auto url_re = js_regex_var(js, "NODE_URL_RE");
     const auto coin_re = js_regex_var(js, "NODE_COIN_RE");
     for (const char* ok : {"https://dash.example.org", "http://10.0.0.5:8082/",
                            "HTTPS://DASH.EXAMPLE.ORG/dashboard.html", "https://dash.example.org/?a=1#x",
-                           "/", "/dash/dashboard.html"})
+                           "https://dash.example.org#top"})
         EXPECT_TRUE(std::regex_match(std::string(ok), url_re)) << ok;
     for (const std::string bad : {std::string("javascript:alert(1)"), std::string("JavaScript:alert(1)"),
                                   std::string("data:text/html,x"), std::string("vbscript:x"),
-                                  std::string("//evil.example"), std::string("/\\evil.example"),
+                                  std::string("//evil.example"), std::string("/"),
+                                  std::string("/dash/dashboard.html"), std::string("/\\evil.example"),
                                   std::string("\\\\evil.example"), std::string("https://user@evil.example"),
                                   std::string("https://a:b@evil.example/"),
                                   std::string("https://dash.example.org/\"><script>x</script>"),
