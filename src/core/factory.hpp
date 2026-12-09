@@ -248,6 +248,9 @@ private:
 	std::weak_ptr<INetwork> m_lifetime;
 	bool m_has_lifetime{false};
 
+	// Given to every accepted socket (Socket::set_max_message_length).
+	uint32_t m_max_message_length{Socket::DEFAULT_MAX_MESSAGE_LENGTH};
+
 protected:
 	void accept()
     {
@@ -309,6 +312,7 @@ protected:
 
 				auto tcp_socket = std::make_unique<io::ip::tcp::socket>(std::move(io_socket));
 				auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::incoming, node_ptr);
+				socket->set_max_message_length(m_max_message_length);
 				socket->init();
 				if (socket->status()) {
 					node_ptr->connected(socket);
@@ -331,6 +335,11 @@ public:
 
 	// See Client::lifetime_locked — same contract for the inbound (accept) path.
 	bool lifetime_locked() const { return m_has_lifetime && m_lifetime.lock() != nullptr; }
+
+	// The payload length cap of every socket accepted from here on (default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH). Call before listen().
+	void set_max_message_length(uint32_t n) { m_max_message_length = n; }
+	uint32_t max_message_length() const { return m_max_message_length; }
 
 	Server(io::io_context* context, INetwork* node, const std::string& /*label*/ = "")
 		: m_node(node)
@@ -441,6 +450,9 @@ private:
 	std::weak_ptr<INetwork> m_lifetime;
 	bool m_has_lifetime{false};
 
+	// Given to every dialled socket (Socket::set_max_message_length).
+	uint32_t m_max_message_length{Socket::DEFAULT_MAX_MESSAGE_LENGTH};
+
 	// strong / weak_node / was_managed are CAPTURED BY resolve() while the node
 	// was provably alive (before async_resolve) and threaded through here. Do NOT
 	// re-derive them by dereferencing m_node: on the dial-teardown race m_node may
@@ -470,6 +482,7 @@ private:
 
 		auto tcp_socket = std::make_unique<io::ip::tcp::socket>(*m_context);
 		auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::outgoing, live_node);
+		socket->set_max_message_length(m_max_message_length);
 
 		// Every attempt has a connect deadline; in a mixed A+AAAA list every
 		// attempt but the last also has the shorter family-fallback deadline so a
@@ -635,6 +648,11 @@ public:
 	// fails LOUDLY in CI/soak instead of SEGV'ing in prod.
 	bool lifetime_locked() const { return m_has_lifetime && m_lifetime.lock() != nullptr; }
 
+	// The payload length cap of every socket dialled from here on (default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH). Call before connect().
+	void set_max_message_length(uint32_t n) { m_max_message_length = n; }
+	uint32_t max_message_length() const { return m_max_message_length; }
+
 	Client(io::io_context* context, INetwork* node, const std::string& label = "Net")
 		: m_node(node), m_context(context), m_label(label)
 	{
@@ -683,6 +701,14 @@ public:
 	bool lifetime_armed() const
 	{
 		return (Components::lifetime_locked() && ...);
+	}
+
+	// The payload length cap of every socket this node dials or accepts from
+	// here on, applied to EVERY component (Client and/or Server). Default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH; call before connect()/listen().
+	void set_max_message_length(uint32_t n)
+	{
+		(Components::set_max_message_length(n), ...);
 	}
 };
 

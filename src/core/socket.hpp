@@ -58,8 +58,27 @@ struct ICommunicator
 
 class Socket : public std::enable_shared_from_this<Socket>
 {
+public:
+    // Largest payload a message header may declare before the connection is
+    // dropped, unless set_max_message_length() changes it for this socket.
+    static constexpr uint32_t DEFAULT_MAX_MESSAGE_LENGTH = 32u * 1024u * 1024u;
+
+    // A payload is read in pieces of at most this many bytes, and its buffer
+    // grows only as those bytes arrive. A payload of at most this size is read
+    // in one piece of exactly its length.
+    static constexpr size_t PAYLOAD_READ_CHUNK = 64u * 1024u;
+
+private:
+    friend struct SocketTestAccess;
+
     std::unique_ptr<boost::asio::ip::tcp::socket> m_socket;
     connection_type m_conn_type {unknown};
+
+    // Largest payload length a header may declare (see read_length).
+    uint32_t m_max_message_length {DEFAULT_MAX_MESSAGE_LENGTH};
+
+    // The message being read, for tests that look at its payload buffer.
+    std::weak_ptr<const Packet> m_inbound;
 
     // Node lifetime tracking — fundamental fix for the Bug 9 / Bug-3-family
     // UAF class (see frstrtr/the/docs/c2pool-socket-lifecycle-fundamental-fix.md).
@@ -189,6 +208,11 @@ public:
 
     const std::optional<NetService>& dial_target() const { return m_dial_target; }
     void set_dial_target(const NetService& target) { m_dial_target = target; }
+
+    // Largest payload length a message header may declare; a header declaring
+    // more ends the connection with an error. Set before init().
+    uint32_t max_message_length() const { return m_max_message_length; }
+    void set_max_message_length(uint32_t n) { m_max_message_length = n; }
 
     bool status() const
     {
