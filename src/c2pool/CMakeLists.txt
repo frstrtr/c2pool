@@ -1101,8 +1101,8 @@ target_compile_definitions(c2pool-v37-btc-dash PRIVATE C2POOL_V37_OWED_RETIRED) 
 # the compile with #error under it: no product can include owed code. Test
 # targets of that code do not carry it while the code still exists
 # (v37_owed_retired_fence_kat* prove the fence fires). This configure-time
-# assertion fails unless every listed product target, and every executable
-# target named c2pool-v37*, carries the definition.
+# assertion fails unless every listed product target, and every c2pool-v37*
+# executable defined in src/c2pool/CMakeLists.txt, carries the definition.
 set(C2POOL_V37_PRODUCT_TARGETS c2pool-v37 c2pool-v37-w6-leveldb-compile-check c2pool-v37-xmr
                                c2pool-v37-btc c2pool-v37-btc-dash)
 set(_c2pool_v37_fence_targets ${C2POOL_V37_PRODUCT_TARGETS})
