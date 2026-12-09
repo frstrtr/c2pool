@@ -254,13 +254,11 @@ protected:
     //     shared lock on the reader alone does NOT make it safe: a shared lock
     //     gives no protection against a writer that takes no lock. The
     //     remember_tx insert would have to come under the same lock first.
-    //   * Residual, PRE-EXISTING and not addressed here: prune_shares() evicts
-    //     from this map on the COMPUTE thread under the exclusive tracker lock,
-    //     which the unlocked io-thread insert does not respect. That race exists
-    //     independently of anything above and wants its own fix.
+    //   * The eviction runs on the io thread too: evict_caches_io_phase(), in
+    //     clean_tracker's io-phase handler. No writer runs off the io thread.
     std::map<uint256, coin::Transaction> m_known_txs;
     // Insertion-order recency sidecar for m_known_txs. Recorded at each NEW
-    // remember_tx insert; consumed by prune_shares to evict OLDEST-first down to
+    // remember_tx insert; consumed by evict_caches_io_phase to evict OLDEST-first down to
     // m_max_known_txs instead of the old wholesale clear() (which dropped every
     // forwardable tx byte at once -> canonical "referenced unknown transaction"
     // disconnect). Tx-forwarding only; no consensus/mint state. See
@@ -1004,7 +1002,14 @@ public:
     /// bytes we do not hold (F3 tx-completeness gate).
     /// Returns the hashes ACTUALLY written to that peer; broadcast_share marks
     /// only those as shared (F2), so an abandoned or gated batch is retried.
-    std::vector<uint256> send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes);
+    ///
+    /// Runs under its caller's tracker lock: `held` is the caller's shared
+    /// lock on m_tracker_mutex (broadcast_share, readvertise_best_share). A
+    /// thread must not lock a std::shared_mutex twice, so send_shares takes no
+    /// lock of its own. A lock not owned, or on another mutex: nothing is sent
+    /// (rate-limited warning).
+    std::vector<uint256> send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                     const std::shared_lock<std::shared_mutex>& held);
 
     /// Broadcast a locally-generated (or newly-received) share to all peers.
     ///
@@ -1140,12 +1145,12 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is mutated by the COMPUTE thread inside prune_shares()
-        // (core::evict_known_txs_to_cap) under the exclusive tracker lock. This
-        // runs on the IO thread, so take the same NON-BLOCKING shared lock the
-        // other IO-thread readers use (the #828 freed-memory GP-fault class)
-        // and simply skip if the compute thread is mid-cycle — the next sweep
-        // carries the identical delta 10s later.
+        // m_known_txs is written only on the IO thread, the thread this runs
+        // on: remember_tx inserts (protocol_actual.cpp / protocol_legacy.cpp)
+        // and the clean_tracker IO-phase eviction (evict_caches_io_phase). The
+        // NON-BLOCKING shared lock is the IO-thread reader discipline (the #828
+        // freed-memory GP-fault class); skip if the compute thread is
+        // mid-cycle — the next sweep carries the identical delta 10s later.
         std::set<uint256> current;
         {
             std::shared_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
