@@ -121,7 +121,7 @@ void print_banner(const char* argv0)
         << "  --external-ip ADDR        public IP or host name for /node_info and the\n"
         << "                            dashboard stratum URL (settings key\n"
         << "                            web.external_ip); default: looked up once at\n"
-        << "                            start (not with --regtest).\n"
+        << "                            start (not with --regtest or --offline).\n"
         << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         << "                            off by default. Every HTML page --http serves then\n"
         << "                            shows a consent bar; only after a visitor accepts\n"

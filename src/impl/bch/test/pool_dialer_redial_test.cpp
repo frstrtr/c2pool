@@ -689,6 +689,8 @@ void OfflineWiring()
           "the one sharechain bind is the guarded one");
     CHECK(ep.find("mi->set_p2p_port(node.core::Server::listen_port_or_none().value_or(0));") != std::string::npos,
           "/node_info reports the bound sharechain port, 0 with none");
+    CHECK(ep.find("if (!is_regtest && !offline)\n            mi->auto_detect_external_info();") != std::string::npos,
+          "no public-IP probe under --offline (or --regtest)");
 }
 
 void run_case(const char* name, void (*fn)())

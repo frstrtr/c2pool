@@ -196,7 +196,8 @@ static void print_usage()
         "                  address (default 32 and 8; 0 = no limit).\n"
         "  --external-ip ADDR  public IP or host name for /node_info and the\n"
         "                  dashboard stratum URL (settings key web.external_ip);\n"
-        "                  default: looked up once at start (not with --regtest).\n"
+        "                  default: looked up once at start (not with --regtest\n"
+        "                  or --offline).\n"
         "  --analytics-id ID  Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         "                  off by default. Every HTML page --http serves then shows a\n"
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
@@ -3113,10 +3114,11 @@ int main(int argc, char* argv[])
         mi->set_p2p_port(p2p_node->core::Server::listen_port_or_none().value_or(0));
         // /node_info external_ip: --external-ip (an address, or a name that
         // is resolved), else the core public-IP probe (one lookup on a
-        // detached thread, as main_ltc / main_dash); no probe under --regtest.
+        // detached thread, as main_ltc / main_dash); no probe under --regtest
+        // or --offline.
         if (!core::external_ip_setting().empty())
             mi->set_external_ip(core::external_ip_setting());
-        if (!regtest)
+        if (!regtest && !offline)
             mi->auto_detect_external_info();
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged

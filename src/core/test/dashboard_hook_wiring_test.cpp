@@ -258,8 +258,8 @@ TEST(DashboardHookWiring, EveryBinaryProbesOnceUnderItsGate)
     const std::map<std::string, std::string> gates = {
         {"ltc",    "if (!offline)"},
         {"dash",   "if (!peer.offline)"},
-        {"btc",    "if (!regtest)"},
-        {"bch",    "if (!is_regtest)"},
+        {"btc",    "if (!regtest && !offline)"},
+        {"bch",    "if (!is_regtest && !offline)"},
         {"dgb",    "if (net_plan.public_ip_probe)"},
         {"bip110", "if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)"},
     };

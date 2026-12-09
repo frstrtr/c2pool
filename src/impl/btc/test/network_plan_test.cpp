@@ -131,6 +131,8 @@ TEST(BtcNetworkPlan, MainBtcRunsOnThePlan)
     EXPECT_LT(overlay, plan_at);
     EXPECT_NE(s.find("mi->set_p2p_port(p2p_node->core::Server::listen_port_or_none().value_or(0));"), std::string::npos)
         << "/node_info reports the bound sharechain port, 0 with none";
+    EXPECT_NE(s.find("if (!regtest && !offline)\n            mi->auto_detect_external_info();"), std::string::npos)
+        << "no public-IP probe under --offline (or --regtest)";
     EXPECT_NE(s.find("/*sharechain_port_set=*/sharechain_port != 0});", plan_at), std::string::npos);
     const auto discover_at = s.find("coin_p2p_discover = net_plan.coin_discover;", plan_at);
     ASSERT_NE(discover_at, std::string::npos);
