@@ -86,6 +86,7 @@
 #include <core/config_endpoint.hpp>  // M1 control-plane READ-ONLY endpoints
 #include <core/filesystem.hpp>      // config_path() for the graph_db location
 #include <core/found_block_lookups.hpp> // header-bits difficulty by block hash
+#include <impl/bch/found_block_ledger.hpp> // found_blocks_db persistence + --import-found-blocks
 #include <core/hash.hpp>               // Hash (SHA256d) for the Best Share card hash
 #include <functional>
 #include <ctime>       // std::time (found-block record timestamp)
@@ -150,6 +151,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // --abla-backfill-kbps: byte cap of the ABLA body
                              // catch-up between the anchor and the tip (0 = off).
                              uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS,
+                             // --import-found-blocks: the files to import into
+                             // the found-block ledger (canonical, in order).
+                             const std::vector<std::string>& import_found_blocks = {},
                              // --explorer / --no-explorer: /api/explorer
                              // (direct local requests only) and its body
                              // store (default on; the store needs --http).
@@ -1296,7 +1300,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 mi->record_found_block(
                     height, block_hash,
                     static_cast<uint64_t>(std::time(nullptr)),
-                    "BCH", miner, hash_hex,
+                    bch::found_block_ledger::kChainLabel, miner, hash_hex,
                     mi->get_network_difficulty(),
                     /*share_difficulty=*/0.0, pool_hr, subsidy);
                 mi->schedule_block_verification(hash_hex);
@@ -1397,6 +1401,32 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             LOG_INFO << "[BCH-POOL] graph_db stats persistence -> " << graph_db_path;
         }
 
+        // Found-block ledger persistence: the /recent_blocks rows were held in
+        // memory only and lost on every restart. A LevelDB beside this
+        // network's embedded_headers (<data>/bitcoincash/found_blocks_db;
+        // bitcoincash_testnet, bitcoincash_testnet4, bitcoincash_regtest).
+        // Restored after the stat log (the network-difficulty seed reads it)
+        // and after the verify fn above, so a row still pending at the last
+        // shutdown gets its confirm/orphan checks again. Display only.
+        {
+            const std::string fblk_db_path =
+                bch::found_block_ledger::db_path(chain_state_dir).string();
+            if (bch::found_block_ledger::enable_persistence(*mi, fblk_db_path))
+                LOG_INFO << "[BCH-POOL] found-block persistence enabled at " << fblk_db_path
+                         << " (" << mi->get_found_blocks().size() << " rows restored)";
+            else
+                LOG_WARNING << "[BCH-POOL] found-block LevelDB at " << fblk_db_path
+                            << " could not be opened -- the ledger is kept in memory only";
+            mi->reverify_pending_found_blocks();
+        }
+
+        // --import-found-blocks: the pool's found-block history from another
+        // node (core/found_block_import.hpp). Every block is validated against
+        // the embedded BCH header chain, once it is synced; rows the ledger
+        // holds only gain missing fields. Display only.
+        if (!import_found_blocks.empty())
+            bch::found_block_ledger::start_import(*mi, import_found_blocks, &daemon.chain());
+
         // A failed bind keeps the server (dashboard_start.hpp): the hooks
         // installed above hold `mi` for the whole run.
         if (start_dashboard(web_server, http_addr, http_port)) {
@@ -1422,6 +1452,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         } // if (mi != nullptr)
     } else {
         LOG_INFO << "[BCH-POOL] dashboard disabled (no --http bind given).";
+        if (!import_found_blocks.empty())
+            LOG_WARNING << "[BCH-POOL] --import-found-blocks: the found-block ledger is the"
+                           " dashboard's and --http is not given; nothing is imported";
     }
     // HTTP on the stratum port (--stratum-http; auto follows the --http bind).
     if (stratum_server)
