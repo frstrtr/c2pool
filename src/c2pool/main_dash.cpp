@@ -13904,9 +13904,9 @@ int main(int argc, char** argv)
         // #968 --embedded-compact-announce[=false] (default ON): sendcmpct(0, 1)
         // at verack; a block we find goes as cmpctblock first to the peers that
         // asked for high-bandwidth announcements, then whole to every peer;
-        // getblocktxn for it is answered. =false: no sendcmpct, no cmpctblock,
-        // the won block goes out exactly as before. Process-wide flag
-        // (compact_announce.hpp).
+        // one getblocktxn per such peer is answered. =false: no sendcmpct, no
+        // cmpctblock, the won block goes out exactly as before. Process-wide
+        // flag (compact_announce.hpp).
         else if (std::strcmp(argv[i], "--embedded-compact-announce") == 0)
             dash::coin::set_embedded_compact_announce_enabled(true);
         else if (std::strcmp(argv[i], "--embedded-compact-announce=false") == 0)

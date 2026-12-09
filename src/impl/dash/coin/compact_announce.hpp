@@ -35,16 +35,17 @@
 //     (ProcessBlock 3722-3734: not a new block) and a blocktxn it no longer
 //     waits for (ProcessCompactBlockTxns 3763-3766) without penalty.
 //   * We keep no block store. getblocktxn is answered only for the most
-//     recent block we announced (dashcore's m_most_recent_block branch); for
-//     any other hash nothing is sent (dashcore would read it from disk).
+//     recent block we announced (dashcore's m_most_recent_block branch), only
+//     to a peer that block was pushed to as cmpctblock, and at most once per
+//     peer and block. Anything else gets nothing (dashcore would also answer
+//     other peers, repeats, and older blocks from disk).
 //   * PeerHasHeader is not tracked per peer, so every high-bandwidth peer
 //     gets the cmpctblock. A peer that lacks the parent asks getheaders; one
 //     that already has the block returns at BLOCK_HAVE_DATA (5140).
 //   * Before anything is sent, the encoding is decoded and rebuilt the way a
 //     peer with every tx in its mempool rebuilds it (InitData + FillBlock,
-//     compact_rebuilds_block below). If that does not give back the same
-//     block bytes, no cmpctblock goes out and every peer gets the full block
-//     only.
+//     compact_rebuilds_block below). If that fails, no cmpctblock goes out
+//     and every peer gets the full block only.
 //
 // Pure logic, no sockets, so the KAT drives it directly.
 
@@ -63,6 +64,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,19 +82,12 @@ inline bool& embedded_compact_announce_flag_ref() { static bool f = true; return
 inline bool  embedded_compact_announce_enabled() { return embedded_compact_announce_flag_ref(); }
 inline void  set_embedded_compact_announce_enabled(bool v) { embedded_compact_announce_flag_ref() = v; }
 
-namespace detail {
-inline bool same_bytes(PackStream a, PackStream b)
-{
-    auto sa = a.get_span();
-    auto sb = b.get_span();
-    return sa.size() == sb.size() && std::equal(sa.begin(), sa.end(), sb.begin());
-}
-} // namespace detail
-
 // Decodes `cmpct` from its own wire bytes and rebuilds the block the way a
 // peer holding every non-coinbase tx of `block` in its mempool would
-// (vendored dashcore InitData + FillBlock). True when that gives back
-// `block` byte for byte and the body binds to the header merkle root.
+// (vendored dashcore InitData + FillBlock). True when every tx is rebuilt
+// (each matched by instance hash, the hash of its full serialization, so the
+// rebuilt txs are the block's own) and the result binds to the header merkle
+// root.
 inline bool compact_rebuilds_block(const BlockType& block,
                                    const vendor::CBlockHeaderAndShortTxIDs& cmpct,
                                    std::string& why)
@@ -136,10 +131,6 @@ inline bool compact_rebuilds_block(const BlockType& block,
         why = "FillBlock failed";
         return false;
     }
-    if (!detail::same_bytes(pack(out), pack(block))) {
-        why = "rebuilt block differs from the block";
-        return false;
-    }
     if (!block_body_binds_to_header(out)) {
         why = "body does not bind to the header merkle root";
         return false;
@@ -154,9 +145,11 @@ public:
 
     // dashcore NewPoWValidBlock for a block we found. `builds_on_tip`: its
     // parent is our best block (validation.cpp 4845). `height`: its height.
-    // Returns the cmpctblock to push to every high-bandwidth peer, or null
-    // with `why` set. A non-null return also makes the block the one
-    // getblocktxn is answered from.
+    // The height is latched before the cmpctblock is built (dashcore
+    // 2239-2241), so a failed build also uses up the height. Returns the
+    // cmpctblock to push to every high-bandwidth peer, or null with `why`
+    // set. A non-null return also makes the block the one getblocktxn is
+    // answered from and empties the pushed / served peer sets.
     std::shared_ptr<const vendor::CBlockHeaderAndShortTxIDs>
     announce(const BlockType& block, const uint256& hash, bool builds_on_tip,
              uint32_t height, std::string& why)
@@ -185,22 +178,55 @@ public:
 
         m_recent_hash = hash;
         m_recent_block = std::make_shared<const BlockType>(block);
+        m_pushed.clear();
+        m_served.clear();
         return cmpct;
     }
 
-    enum class TxnKind { Answer, NotOurs, OutOfBounds };
+    // The cmpctblock of the last announced block was written to `peer`.
+    void note_pushed(const std::string& peer)
+    {
+        if (m_recent_block) m_pushed.insert(peer);
+    }
+    void on_disconnect(const std::string& peer)
+    {
+        m_pushed.erase(peer);
+        m_served.erase(peer);
+    }
+    void clear_peers()
+    {
+        m_pushed.clear();
+        m_served.clear();
+    }
+    bool pushed_to(const std::string& peer) const { return m_pushed.count(peer) != 0; }
+
+    //   Answer      blocktxn with the asked txs, in the asked order
+    //   NotOurs     not the last announced block: nothing
+    //   NotPushed   that block was not pushed to this peer: nothing
+    //   Repeat      this peer already had its request for that block: nothing
+    //   OutOfBounds an index past the block: Misbehaving(100), nothing
+    enum class TxnKind { Answer, NotOurs, NotPushed, Repeat, OutOfBounds };
     struct TxnAnswer
     {
         TxnKind kind{TxnKind::NotOurs};
         vendor::BlockTransactions resp;
     };
 
-    // dashcore GETBLOCKTXN (m_most_recent_block branch) + SendBlockTransactions.
-    TxnAnswer on_getblocktxn(const vendor::BlockTransactionsRequest& req) const
+    // dashcore GETBLOCKTXN (m_most_recent_block branch) + SendBlockTransactions,
+    // limited to the peers the cmpctblock went to, one request each.
+    TxnAnswer on_getblocktxn(const std::string& peer, const vendor::BlockTransactionsRequest& req)
     {
         TxnAnswer a;
         if (!m_recent_block || req.blockhash != m_recent_hash)
             return a;
+        if (!m_pushed.count(peer)) {
+            a.kind = TxnKind::NotPushed;
+            return a;
+        }
+        if (!m_served.insert(peer).second) {
+            a.kind = TxnKind::Repeat;
+            return a;
+        }
         a.resp = vendor::BlockTransactions(req);
         for (size_t i = 0; i < req.indexes.size(); ++i) {
             if (req.indexes[i] >= m_recent_block->m_txs.size()) {
@@ -224,6 +250,8 @@ private:
     int64_t m_highest_fast_announce{0};   // dashcore m_highest_fast_announce
     uint256 m_recent_hash;                 // dashcore m_most_recent_block_hash
     std::shared_ptr<const BlockType> m_recent_block;   // dashcore m_most_recent_block
+    std::set<std::string> m_pushed;   // peers the last announced block was pushed to
+    std::set<std::string> m_served;   // of those, the ones whose getblocktxn was handled
     NonceFn m_nonce;
 };
 

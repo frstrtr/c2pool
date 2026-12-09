@@ -1054,9 +1054,11 @@ TEST(DashCompactAnnounce, AnnouncerAnswersGetblocktxnWithDashCoreV24Bytes) {
     EXPECT_EQ(bytes_of(pack(*c)), raw_pushed) << "the cmpctblock dashd pushed for this block";
 
     // dashd answered a getblocktxn for every non-prefilled index with raw_txn.
+    a.note_pushed("dashd-a");
+    a.note_pushed("dashd-b");
     std::vector<uint16_t> all;
     for (size_t i = 1; i < ntx; ++i) all.push_back(static_cast<uint16_t>(i));
-    auto ans = a.on_getblocktxn(req_of(hash, all));
+    auto ans = a.on_getblocktxn("dashd-a", req_of(hash, all));
     ASSERT_EQ(ans.kind, CompactAnnouncer::TxnKind::Answer);
     EXPECT_EQ(bytes_of(pack(ans.resp)), raw_txn) << "byte-identical to dashd's blocktxn";
 
@@ -1064,7 +1066,7 @@ TEST(DashCompactAnnounce, AnnouncerAnswersGetblocktxnWithDashCoreV24Bytes) {
     CompactBlockReceiver rx(nullptr, DASH_MAX_BLOCK_SIZE);
     auto vd = rx.on_cmpctblock(kPeer, unpack_bytes<v::CBlockHeaderAndShortTxIDs>(bytes_of(pack(*c))), hash);
     ASSERT_EQ(vd.kind, Kind::NeedTxn) << vd.reason;
-    auto served = a.on_getblocktxn(vd.request);
+    auto served = a.on_getblocktxn("dashd-b", vd.request);
     ASSERT_EQ(served.kind, CompactAnnouncer::TxnKind::Answer);
     auto done = rx.on_blocktxn(kPeer, unpack_bytes<v::BlockTransactions>(bytes_of(pack(served.resp))));
     ASSERT_EQ(done.kind, Kind::Complete) << done.reason;
@@ -1079,11 +1081,12 @@ TEST(DashCompactAnnounce, GetblocktxnRoundTripReturnsTheMissingTxs) {
     auto c = a.announce(b, h, true, 1000, why);
     ASSERT_TRUE(c) << why;
     // The peer holds txs 1 and 4; it asks for 2, 3 and 5.
+    a.note_pushed(kPeer);
     CompactBlockReceiver rx(pool_of(b, {1, 4}), kMaxTx);
     auto vd = rx.on_cmpctblock(kPeer, unpack_bytes<v::CBlockHeaderAndShortTxIDs>(bytes_of(pack(*c))), h);
     ASSERT_EQ(vd.kind, Kind::NeedTxn) << vd.reason;
     EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{2, 3, 5}));
-    auto ans = a.on_getblocktxn(vd.request);
+    auto ans = a.on_getblocktxn(kPeer, vd.request);
     ASSERT_EQ(ans.kind, CompactAnnouncer::TxnKind::Answer);
     ASSERT_EQ(ans.resp.txn.size(), 3u);
     EXPECT_EQ(ans.resp.blockhash, h);
@@ -1095,19 +1098,47 @@ TEST(DashCompactAnnounce, GetblocktxnRoundTripReturnsTheMissingTxs) {
 }
 
 TEST(DashCompactAnnounce, GetblocktxnOnlyForTheLastAnnouncedBlockAndInBounds) {
+    using TK = CompactAnnouncer::TxnKind;
     const BlockType b = mk_block(4);
     const uint256 h = bhash(62);
     CompactAnnouncer a;
-    EXPECT_EQ(a.on_getblocktxn(req_of(h, {1})).kind, CompactAnnouncer::TxnKind::NotOurs)
-        << "nothing announced yet";
+    a.note_pushed("p1");
+    EXPECT_EQ(a.on_getblocktxn("p1", req_of(h, {1})).kind, TK::NotOurs) << "nothing announced yet";
     std::string why;
     ASSERT_TRUE(a.announce(b, h, true, 1000, why)) << why;
-    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(63), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+    for (const char* k : {"p1", "p2", "p3", "p4"}) a.note_pushed(k);
+    EXPECT_EQ(a.on_getblocktxn("p1", req_of(bhash(63), {1})).kind, TK::NotOurs);
     // dashcore SendBlockTransactions: index >= vtx.size() is Misbehaving(100).
-    EXPECT_EQ(a.on_getblocktxn(req_of(h, {1, 4})).kind, CompactAnnouncer::TxnKind::OutOfBounds);
-    EXPECT_EQ(a.on_getblocktxn(req_of(h, {3})).kind, CompactAnnouncer::TxnKind::Answer);
-    EXPECT_EQ(a.on_getblocktxn(req_of(h, {0})).kind, CompactAnnouncer::TxnKind::Answer)
+    EXPECT_EQ(a.on_getblocktxn("p2", req_of(h, {1, 4})).kind, TK::OutOfBounds);
+    EXPECT_EQ(a.on_getblocktxn("p3", req_of(h, {3})).kind, TK::Answer);
+    EXPECT_EQ(a.on_getblocktxn("p4", req_of(h, {0})).kind, TK::Answer)
         << "dashcore serves the prefilled coinbase too if asked";
+}
+
+// Only a peer the cmpctblock went to, once per block; a new announce starts
+// over; a disconnected peer is forgotten.
+TEST(DashCompactAnnounce, GetblocktxnOnlyToPushedPeersOncePerBlock) {
+    using TK = CompactAnnouncer::TxnKind;
+    const BlockType b1 = mk_block(4);
+    const BlockType b2 = mk_block(5);
+    CompactAnnouncer a;
+    std::string why;
+    ASSERT_TRUE(a.announce(b1, bhash(64), true, 1001, why)) << why;
+    a.note_pushed("hb");
+    a.note_pushed("gone");
+    EXPECT_EQ(a.on_getblocktxn("other", req_of(bhash(64), {1})).kind, TK::NotPushed);
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(64), {1})).kind, TK::Answer);
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(64), {1})).kind, TK::Repeat);
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(64), {2})).kind, TK::Repeat)
+        << "once per peer and block, whatever it asks";
+    a.on_disconnect("gone");
+    EXPECT_EQ(a.on_getblocktxn("gone", req_of(bhash(64), {1})).kind, TK::NotPushed);
+    ASSERT_TRUE(a.announce(b2, bhash(65), true, 1002, why)) << why;
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(65), {1})).kind, TK::NotPushed)
+        << "not pushed the new block yet";
+    a.note_pushed("hb");
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(65), {1})).kind, TK::Answer);
+    EXPECT_EQ(a.on_getblocktxn("hb", req_of(bhash(64), {1})).kind, TK::NotOurs);
 }
 
 TEST(DashCompactAnnounce, OneFastAnnouncePerHeight) {
@@ -1133,7 +1164,7 @@ TEST(DashCompactAnnounce, OffTipBlockIsNotAnnouncedAndLatchesNothing) {
     std::string why;
     EXPECT_FALSE(a.announce(b, bhash(81), /*builds_on_tip=*/false, 1001, why));
     EXPECT_EQ(a.highest_fast_announce(), 0);
-    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(81), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+    EXPECT_EQ(a.on_getblocktxn(kPeer, req_of(bhash(81), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
     EXPECT_TRUE(a.announce(b, bhash(81), true, 1001, why)) << why;
 }
 
@@ -1149,7 +1180,9 @@ TEST(DashCompactAnnounce, BlockAPeerCouldNotRebuildIsNotAnnounced) {
     std::string why;
     EXPECT_FALSE(a.announce(b, bhash(91), true, 1001, why));
     EXPECT_NE(why.find("collision"), std::string::npos) << why;
-    EXPECT_EQ(a.on_getblocktxn(req_of(bhash(91), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
+    EXPECT_EQ(a.highest_fast_announce(), 1001)
+        << "the height is used up before the build (dashcore 2239-2241)";
+    EXPECT_EQ(a.on_getblocktxn(kPeer, req_of(bhash(91), {1})).kind, CompactAnnouncer::TxnKind::NotOurs);
 }
 
 TEST(DashCompactAnnounce, BodyThatDoesNotBindIsNotAnnounced) {
@@ -1159,6 +1192,32 @@ TEST(DashCompactAnnounce, BodyThatDoesNotBindIsNotAnnounced) {
     std::string why;
     EXPECT_FALSE(a.announce(b, bhash(92), true, 1001, why));
     EXPECT_NE(why.find("bind"), std::string::npos) << why;
+}
+
+// v24 short ids are over the instance hash; a v2 asset unlock's txid is not
+// its instance hash. The rebuild check must key by instance hash too, or
+// such blocks never go compact.
+TEST(DashCompactAnnounce, BlockWithV2AssetUnlockIsAnnounced) {
+    const MutableTransaction mined = mk_unlock_v2(0xbb);
+    ASSERT_NE(dash_txid(mined), dash_instance_hash(mined));
+    const BlockType b = block_with({mk_tx(8802), mined});
+    CompactAnnouncer a;
+    std::string why;
+    auto c = a.announce(b, bhash(93), true, 1001, why);
+    ASSERT_TRUE(c) << why;
+    // A peer holding a re-signed instance asks for the unlock and gets ours.
+    const MutableTransaction resigned = mk_unlock_v2(0xaa);
+    CompactBlockReceiver rx(walk_of({{dash_instance_hash(b.m_txs[1]), b.m_txs[1]},
+                                     {dash_instance_hash(resigned), resigned}}), kMaxTx);
+    auto vd = rx.on_cmpctblock(kPeer, unpack_bytes<v::CBlockHeaderAndShortTxIDs>(bytes_of(pack(*c))), bhash(93));
+    ASSERT_EQ(vd.kind, Kind::NeedTxn) << vd.reason;
+    EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{2}));
+    a.note_pushed(kPeer);
+    auto ans = a.on_getblocktxn(kPeer, vd.request);
+    ASSERT_EQ(ans.kind, CompactAnnouncer::TxnKind::Answer);
+    auto done = rx.on_blocktxn(kPeer, ans.resp);
+    ASSERT_EQ(done.kind, Kind::Complete) << done.reason;
+    EXPECT_EQ(dash_instance_hash(done.block.m_txs[2]), dash_instance_hash(mined));
 }
 
 TEST(DashCompactAnnounce, SwitchDefaultsOn) {

@@ -22,8 +22,10 @@
 //   * credit only for the asked peer, and no peer takes another's ask;
 //   * the lost-body watchdog as the compact timeout; disconnect().
 //   * #968 (DashCmpctAnnounce): a block we find goes as cmpctblock first to
-//     a peer that sent sendcmpct(1, 1) and as the full block to every peer;
-//     getblocktxn for it is answered; nothing compact for any other peer.
+//     a peer that sent sendcmpct(1, 1) and as the full block to every peer,
+//     also when building the cmpctblock throws; getblocktxn for it is
+//     answered once, only to a peer it was pushed to; nothing compact for
+//     any other peer.
 
 #include <gtest/gtest.h>
 
@@ -45,7 +47,9 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <new>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1376,6 +1380,8 @@ TEST(DashCmpctAnnounce, WonBlockGoesCompactFirstToTheHighBandwidthPeer)
     EXPECT_EQ(rig.client.cmpct_announced_blocks(), 1u);
     EXPECT_EQ(rig.client.cmpct_announced(), 1u);
     EXPECT_NE(rig.client.compact_status().find("announced_blocks=1"), std::string::npos);
+    EXPECT_EQ(rig.client.cmpct_announcer_for_test().highest_fast_announce(), 1001)
+        << "b1's height: our best body (b0, 1000) + 1";
 }
 
 // The old path, unchanged, for every peer that did not ask for high-bandwidth
@@ -1432,10 +1438,16 @@ TEST(DashCmpctAnnounce, GetblocktxnRoundTripReturnsTheMissingTxs)
     ASSERT_EQ(done.kind, dash::coin::CompactReceiveVerdict::Kind::Complete) << done.reason;
     EXPECT_EQ(raw_of(done.block), raw_of(b1));
     EXPECT_EQ(rig.client.cmpct_txn_served(), 1u);
-    // dashcore answers any peer from m_most_recent_block, not only the ones
-    // it pushed the cmpctblock to.
+    // Once per peer and block: the same request again gets nothing.
+    rig.sent.clear();
+    rig.deliver(2, p2p::message_getblocktxn::make_raw(vd.request));
+    EXPECT_TRUE(rig.sent_to(2, "blocktxn").empty()) << "second request from a pushed peer";
+    // A peer the cmpctblock did not go to gets nothing.
     rig.deliver(1, p2p::message_getblocktxn::make_raw(vd.request));
-    EXPECT_EQ(rig.sent_to(1, "blocktxn").size(), 1u);
+    EXPECT_TRUE(rig.sent_to(1, "blocktxn").empty()) << "peer 1 was not pushed the cmpctblock";
+    EXPECT_EQ(rig.client.cmpct_txn_served(), 1u);
+    EXPECT_EQ(rig.client.misbehavior_for_test(CmpctRig::key(1)), 0);
+    EXPECT_EQ(rig.client.misbehavior_for_test(CmpctRig::key(2)), 0);
 }
 
 TEST(DashCmpctAnnounce, GetblocktxnPastTheBlockMisbehavesOtherBlocksGetNothing)
@@ -1523,6 +1535,89 @@ TEST(DashCmpctAnnounce, BlockNotOnOurBestBodyGoesWholeOnly)
     rig.sent.clear();
     ASSERT_EQ(rig.client.submit_block_p2p_raw(raw_of(b1)), 2u);
     EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"cmpctblock", "block"}));
+}
+
+// The local rebuild check fails (here the body does not bind to its header):
+// the full block only, and the height is used up all the same (dashcore
+// latches m_highest_fast_announce before building, 2239-2241).
+TEST(DashCmpctAnnounce, RebuildFailureSendsTheFullBlockOnly)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    BlockType bad = mk_block(hash_of(rig.b0), 1, 3);
+    bad.m_merkle_root.data()[0] ^= 0x01;
+    const auto raw = raw_of(bad);
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw), 2u);
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(rig.sent_to(2, "block").at(0).payload, raw);
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 1u);
+    EXPECT_EQ(rig.client.cmpct_announcer_for_test().highest_fast_announce(), 1001);
+}
+
+// The submitted bytes must be exactly what the block re-encodes to; extra
+// bytes after the block: the bytes go out as submitted, no cmpctblock.
+TEST(DashCmpctAnnounce, BytesThatDoNotReencodeGoWholeOnly)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.warm(1);
+    hb(rig, 1);
+    auto raw = raw_of(mk_block(hash_of(rig.b0), 1, 3));
+    raw.push_back(0x00);
+    rig.sent.clear();
+    ASSERT_EQ(rig.client.submit_block_p2p_raw(raw), 1u);
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(rig.sent_to(1, "block").at(0).payload, raw);
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 1u);
+}
+
+// Anything thrown while the cmpctblock is built: no cmpctblock, and the full
+// block still goes to the high-bandwidth peer.
+TEST(DashCmpctAnnounce, ThrowWhileBuildingStillSendsEveryFullBlock)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 2);
+    rig.client.cmpct_announcer_for_test().set_nonce_fn_for_test(
+        []() -> uint64_t { throw std::runtime_error("encoder fault"); });
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    const auto raw = raw_of(b1);
+    rig.sent.clear();
+    size_t n = 0;
+    EXPECT_NO_THROW(n = rig.client.submit_block_p2p_raw(raw));
+    EXPECT_EQ(n, 2u);
+    EXPECT_EQ(relay_cmds(rig, 1), (std::vector<std::string>{"block"}));
+    EXPECT_EQ(relay_cmds(rig, 2), (std::vector<std::string>{"block"}))
+        << "the high-bandwidth peer still gets the full block";
+    EXPECT_EQ(rig.client.cmpct_announce_skipped(), 1u);
+}
+
+// Every handshaked peer is high-bandwidth and the build runs out of memory:
+// the full block still goes to every peer.
+TEST(DashCmpctAnnounce, AllPeersHighBandwidthThrowStillSendsEveryFullBlock)
+{
+    CmpctRig rig;
+    rig.handshake(1);
+    rig.handshake(2);
+    rig.warm(1);
+    hb(rig, 1);
+    hb(rig, 2);
+    rig.client.cmpct_announcer_for_test().set_nonce_fn_for_test(
+        []() -> uint64_t { throw std::bad_alloc(); });
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    rig.sent.clear();
+    size_t n = 0;
+    EXPECT_NO_THROW(n = rig.client.submit_block_p2p_raw(raw_of(b1)));
+    EXPECT_EQ(n, 2u);
+    EXPECT_EQ(rig.sent_cmd("block"), 2u) << "full block to every handshaked peer";
+    EXPECT_EQ(rig.sent_cmd("cmpctblock"), 0u);
 }
 
 TEST(DashCmpctAnnounce, ColdNodeSendsTheFullBlockOnly)

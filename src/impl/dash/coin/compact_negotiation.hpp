@@ -34,9 +34,9 @@
 //     is not known to be valid. Our bodies come only from getdata for blocks
 //     a peer announced by inv, which it sends after connecting the block.
 //   * What we serve: the blocks we find, pushed as cmpctblock to a peer
-//     that sent us sendcmpct(1, 1), and getblocktxn for the last of them
-//     (compact_announce.hpp). We hold no block store, so getdata for a
-//     block is not served.
+//     that sent us sendcmpct(1, 1), and one getblocktxn per such peer for
+//     the last of them (compact_announce.hpp). getdata for a block is not
+//     served.
 //
 // Pure logic, keyed by peer string like CompactBlockReceiver, so the KAT
 // drives it without sockets.

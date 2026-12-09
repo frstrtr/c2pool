@@ -1721,6 +1721,7 @@ public:
         // stay.
         m_cmpct_rx.clear_parked();
         m_cmpct_neg.clear();
+        m_cmpct_tx.clear_peers();
         m_cmpct_requested.clear();
     }
 
@@ -3629,15 +3630,35 @@ public:
         std::size_t compact_sent = 0;
         if (!hb_keys.empty())
         {
+            // Anything thrown while the cmpctblock is built means no
+            // cmpctblock; the loop below still writes the full block to every
+            // marked peer.
             std::string why;
-            const auto cmpct = prepare_compact_announce(raw_block, why);
+            std::shared_ptr<const dash::coin::vendor::CBlockHeaderAndShortTxIDs> cmpct;
             std::vector<unsigned char> cmpct_bytes;
+            try
+            {
+                cmpct = prepare_compact_announce(raw_block, why);
+                if (cmpct)
+                {
+                    auto ps = pack(*cmpct);
+                    auto sp = ps.get_span();
+                    const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+                    cmpct_bytes.assign(b, b + sp.size());
+                }
+            } catch (const std::exception& e)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = std::string("cmpctblock build threw: ") + e.what();
+            } catch (...)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = "cmpctblock build threw";
+            }
             if (cmpct)
             {
-                auto ps = pack(*cmpct);
-                auto sp = ps.get_span();
-                const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
-                cmpct_bytes.assign(b, b + sp.size());
                 ++m_cmpct_announced_blocks;
             }
             else
@@ -3655,6 +3676,7 @@ public:
                 {
                     auto cmsg = std::make_unique<RawMessage>("cmpctblock", PackStream(cmpct_bytes));
                     p->write(cmsg);
+                    m_cmpct_tx.note_pushed(p->key);
                     ++m_cmpct_announced;
                     ++compact_sent;
                 }
@@ -3693,6 +3715,16 @@ public:
         {
             why = std::string("block does not decode: ") + e.what();
             return nullptr;
+        }
+        {
+            auto re = pack(block);
+            auto sp = re.get_span();
+            const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+            if (sp.size() != raw_block.size() || !std::equal(b, b + sp.size(), raw_block.begin()))
+            {
+                why = "re-encoded block differs from the submitted bytes";
+                return nullptr;
+            }
         }
         auto hp = pack(static_cast<const BlockHeaderType&>(block));
         const uint256 hash = dash::crypto::hash_x11(hp.get_span());
@@ -5065,6 +5097,7 @@ private:
         // watchdog, which re-asks another peer.
         m_cmpct_rx.on_disconnect(key);
         m_cmpct_neg.on_disconnect(key);
+        m_cmpct_tx.on_disconnect(key);
         for (auto cit = m_cmpct_requested.begin(); cit != m_cmpct_requested.end();)
             if (cit->second.key == key) cit = m_cmpct_requested.erase(cit);
             else ++cit;
@@ -7232,9 +7265,10 @@ private:
 
     // #968: dashcore GETBLOCKTXN, the m_most_recent_block branch
     // (net_processing.cpp:4722-4737), and SendBlockTransactions (3118-3129).
-    // Only the last block we found and pushed as cmpctblock is served; for
-    // any other hash nothing is sent (we hold no block store). An index past
-    // that block is Misbehaving(100) and gets no answer.
+    // Served only for the last block we found and pushed as cmpctblock, only
+    // to a peer it was pushed to, at most once per peer and block; anything
+    // else gets nothing. An index past that block is Misbehaving(100) and
+    // gets no answer.
     ADD_P2P_HANDLER(getblocktxn)
     {
         PeerSession* p = m_active;
@@ -7248,7 +7282,7 @@ private:
             return;
         }
         using TK = dash::coin::CompactAnnouncer::TxnKind;
-        auto a = m_cmpct_tx.on_getblocktxn(req);
+        auto a = m_cmpct_tx.on_getblocktxn(p->key, req);
         switch (a.kind)
         {
         case TK::Answer:
@@ -7256,13 +7290,21 @@ private:
             auto out = message_blocktxn::make_raw(a.resp);
             p->write(out);
             ++m_cmpct_txn_served;
-            LOG_INFO << "[" << m_chain_label << "] blocktxn " << tag << "... to " << p->key
-                     << ": " << req.indexes.size() << " tx";
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] blocktxn " << tag << "... to "
+                            << p->key << ": " << req.indexes.size() << " tx";
             break;
         }
         case TK::NotOurs:
             LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
                             << p->key << ": not the block we last announced, nothing sent";
+            break;
+        case TK::NotPushed:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": its cmpctblock did not go to this peer, nothing sent";
+            break;
+        case TK::Repeat:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": already answered once, nothing sent";
             break;
         case TK::OutOfBounds:
             misbehaving(p, 100, "getblocktxn with out-of-bounds tx indices");
