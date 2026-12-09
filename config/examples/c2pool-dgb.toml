@@ -61,6 +61,7 @@
 [dgb.coin_p2p]
 discover = true             # daemonless DigiByte peer discovery; default false. Must be exactly true (lower case)
 # producer_target = "127.0.0.1:12024"   # one explicit digibyted P2P endpoint HOST:PORT for the embedded coin feed (CLI --coin-daemon); default none
+# exclusive = false         # the coin peer pool dials only the producer_target pin (CLI --coin-p2p-exclusive); default false: the pin, kept connected outside the target, and up to 20 discovered peers. Must be exactly true (lower case)
 
 [dgb.sharechain]
 listen = "0.0.0.0:5024"     # sharechain (pool P2P) listener; default port 5024. Only the PORT part is used

@@ -45,9 +45,6 @@ using dgb::coin::compute_txid;
 
 namespace {
 
-// The sending peer's key new_tx carries (its address).
-const std::string kPeer = "127.0.0.1:12024";
-
 // A minimal, distinct tx tagged by its prevout index so each has a distinct
 // txid (mirrors the builder in dgb_embedded_tx_select_test).
 MutableTransaction tagged_tx(uint32_t index)
@@ -87,7 +84,7 @@ TEST(MempoolIngest, AnnouncedTxIsIngested)
     auto sub = wire_mempool_ingest(node, pool);
 
     auto mt = tagged_tx(0);
-    node.new_tx.happened(Transaction(mt), kPeer);
+    node.new_tx.happened(Transaction(mt));
 
     EXPECT_EQ(pool.size(), 1u);
     EXPECT_TRUE(pool.contains(compute_txid(mt)));
@@ -102,8 +99,8 @@ TEST(MempoolIngest, DistinctRelaysAccumulate)
 
     auto a = tagged_tx(0);
     auto b = tagged_tx(1);
-    node.new_tx.happened(Transaction(a), kPeer);
-    node.new_tx.happened(Transaction(b), kPeer);
+    node.new_tx.happened(Transaction(a));
+    node.new_tx.happened(Transaction(b));
 
     EXPECT_EQ(pool.size(), 2u);
     EXPECT_TRUE(pool.contains(compute_txid(a)));
@@ -119,8 +116,8 @@ TEST(MempoolIngest, DuplicateRelayIsRejected)
     auto sub = wire_mempool_ingest(node, pool);
 
     auto mt = tagged_tx(0);
-    node.new_tx.happened(Transaction(mt), kPeer);
-    node.new_tx.happened(Transaction(mt), kPeer);  // same txid
+    node.new_tx.happened(Transaction(mt));
+    node.new_tx.happened(Transaction(mt));  // same txid
 
     EXPECT_EQ(pool.size(), 1u);
 }
@@ -132,7 +129,7 @@ TEST(MempoolIngest, UnwiredNodeIngestsNothing)
     Mempool pool;
     dgb::interfaces::Node node;  // deliberately NOT wired
 
-    node.new_tx.happened(Transaction(tagged_tx(0)), kPeer);
+    node.new_tx.happened(Transaction(tagged_tx(0)));
 
     EXPECT_EQ(pool.size(), 0u);
 }
@@ -187,7 +184,7 @@ TEST(MempoolIngest, NoUtxoViewLeavesSelectionEmpty)
     dgb::interfaces::Node node;
     auto sub = c2pool::dgb::wire_mempool_ingest(node, pool, /*utxo=*/nullptr);
 
-    node.new_tx.happened(Transaction(spending_tx(/*index=*/0, /*out_value=*/50'000)), kPeer);
+    node.new_tx.happened(Transaction(spending_tx(/*index=*/0, /*out_value=*/50'000)));
     ASSERT_EQ(pool.size(), 1u);  // the tx IS in the pool (feed works)...
 
     auto sel = make_mempool_tx_source(pool, /*max_weight=*/4'000'000)();
@@ -209,7 +206,7 @@ TEST(MempoolIngest, UtxoViewFeeProvesTxIntoSelection)
     dgb::interfaces::Node node;
     auto sub = c2pool::dgb::wire_mempool_ingest(node, pool, &utxo);  // ingest-time view
 
-    node.new_tx.happened(Transaction(spending_tx(/*index=*/0, /*out_value=*/50'000)), kPeer);
+    node.new_tx.happened(Transaction(spending_tx(/*index=*/0, /*out_value=*/50'000)));
     ASSERT_EQ(pool.size(), 1u);
 
     auto sel = make_mempool_tx_source(pool, /*max_weight=*/4'000'000)();
@@ -233,8 +230,8 @@ TEST(MempoolIngest, MultipleFeeProvedTxsSumFees)
     dgb::interfaces::Node node;
     auto sub = c2pool::dgb::wire_mempool_ingest(node, pool, &utxo);
 
-    node.new_tx.happened(Transaction(spending_tx(0, 50'000)), kPeer);
-    node.new_tx.happened(Transaction(spending_tx(1, 50'000)), kPeer);
+    node.new_tx.happened(Transaction(spending_tx(0, 50'000)));
+    node.new_tx.happened(Transaction(spending_tx(1, 50'000)));
     ASSERT_EQ(pool.size(), 2u);
 
     auto sel = make_mempool_tx_source(pool, /*max_weight=*/4'000'000)();

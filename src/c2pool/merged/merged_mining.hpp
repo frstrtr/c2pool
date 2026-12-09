@@ -473,6 +473,15 @@ public:
     // Check if any aux chains are configured
     bool has_chains() const { return !m_chains.empty(); }
 
+    // The difficulty of the easiest current aux target, a hair below it
+    // (kCheckDifficultyMargin) so that double rounding never puts a parent
+    // hash that meets the target under it; 0 while no chain has a target.
+    // A parent hash at or above it is worth try_submit_merged_blocks (which
+    // compares exactly). Lock-free: the stratum session reads it for every
+    // pseudoshare. Moves with each chain's work (update_check_difficulty).
+    double check_difficulty() const { return m_check_difficulty.load(std::memory_order_acquire); }
+    static constexpr double kCheckDifficultyMargin = 1e-9;
+
     // Number of registered chains
     size_t chain_count() const { return m_chains.size(); }
 
@@ -888,6 +897,10 @@ private:
     BlockRelayFn m_block_relay_fn;
     MergedBlockFoundFn m_on_merged_block_found;
     WorkChangedFn m_on_work_changed;
+
+    // check_difficulty(): set under m_mutex with each chain's work.
+    std::atomic<double> m_check_difficulty{0.0};
+    void update_check_difficulty();
 
     // Parent coinbase shape for the aux size budget (set_parent_coinbase_shape).
     std::atomic<uint32_t> m_parent_coinbase_bytes{0};

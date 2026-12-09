@@ -12,6 +12,7 @@
 //       NetService; the advertised addr_from port is set to 12024 to match.
 // Neither is consensus; both are P2P-layer. run_node passes the real target.
 
+#include <chrono>
 #include "p2p_messages.hpp"
 #include "p2p_connection.hpp"
 #include "node_interface.hpp"
@@ -24,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <boost/asio.hpp>
@@ -47,7 +49,28 @@ namespace coin
 namespace p2p
 {
 
+/// A won block goes to a peer as a compact block (BIP 152 v2) when the peer
+/// took compact blocks, unless the driver relays full blocks (a pinned
+/// digibyted: a compact block it cannot rebuild would wait on a getdata for
+/// the missing transactions, which this driver does not answer).
+inline bool won_block_as_compact(bool full_block_relay, bool peer_cmpct, uint64_t peer_cmpct_version)
+{
+    return !full_block_relay && peer_cmpct && peer_cmpct_version >= 2;
+}
+
 std::string parse_net_error(const boost::system::error_code& ec);
+
+// Whether a message is the current connection's: core::Socket hands every
+// message it reads with a reference to its own address member, so `from`
+// is the reading socket's identity, and `current` the current connection's
+// (Connection::socket_addr; null when none). Only then is it handled. A
+// message whose socket read completed before its connection was dropped,
+// delivered after, is not -- even when the next connection is to the same
+// IP:port (a different socket).
+inline bool from_current_peer(const NetService* current, const NetService& from)
+{
+    return current != nullptr && current == &from;
+}
 
 //-core::ICommmunicator:
 // void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) = 0;
@@ -80,6 +103,25 @@ private:
     std::unique_ptr<core::Timer> m_timeout_timer;
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of an older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    std::function<std::chrono::steady_clock::time_point()> m_now = [] { return std::chrono::steady_clock::now(); };
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
+    uint64_t m_connection_generation = 0;
+    uint64_t m_stale_messages = 0;   // messages from a connection no longer current, dropped
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
@@ -115,7 +157,7 @@ private:
     // disconnect).
     TxRequestTracker m_tx_requests;
     uint64_t m_unsolicited_tx_dropped{0};   // `tx` messages no request of ours asked for
-    uint64_t m_tx_requests_refused{0};      // tx invs not requested: kMaxTracked pending
+    uint64_t m_tx_requests_refused{0};      // txs not requested: kMaxTracked pending
     // The address of the peer whose message is being handled (handle()).
     NetService m_msg_from;
 
@@ -132,6 +174,23 @@ private:
     using RawBlockParser = std::function<BlockType(const uint8_t*, size_t)>;
     RawBlockParser m_raw_block_parser;
 
+    // Pooled use (coin_peer_pool_p2p.hpp): the fetch filter is asked before
+    // the getdata for an announced block (inv, or a headers announcement of
+    // at most 3) or transaction (inv); false skips that item. With a fetch
+    // filter set the pool asks for headers and bodies, so this driver sends
+    // no getheaders of its own (no walk-forward, no on_block_inv). Unset:
+    // every announced item is fetched, as before.
+    using FetchFilter = std::function<bool(const uint256& hash, bool is_block)>;
+    FetchFilter m_fetch_filter;
+    // Called with the entry count of every headers message, an empty one
+    // included (new_headers fires only for a non-empty one). Unset: nothing.
+    using HeadersMessageCallback = std::function<void(size_t count)>;
+    HeadersMessageCallback m_on_headers_message;
+    // Called with the hash of each block the peer answered notfound for.
+    std::function<void(const uint256& hash)> m_on_not_found;
+    // Won blocks as a full block message (won_block_as_compact).
+    bool m_full_block_relay{false};
+
 public:
     NodeP2P(io::io_context* context, dgb::interfaces::Node* coin, config_t* config,
             const std::string& chain_label = "CoinP2P")
@@ -141,27 +200,74 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight. After stop(), nothing.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    /// A dial is in flight: started, not yet ended, and younger than
+    /// DIAL_IN_FLIGHT_MAX.
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0 && m_now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+    }
+
+    /// Tests: the reconnect tick (default 30 s), before connect(); the clock
+    /// the in-flight expiry reads.
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    void set_clock(std::function<std::chrono::steady_clock::time_point()> now) { m_now = std::move(now); }
+    bool stopped() const { return m_stopped; }
+
+    /// No more reconnecting to the current target (a peer dropped for
+    /// misbehaving); the next connect() sets a new one.
+    void stop_reconnect() { m_reconnect_enabled = false; }
+
+    /// The current connection's generation (incremented at each connect):
+    /// what the header ingest scores a peer by.
+    uint64_t connection_generation() const { return m_connection_generation; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
+        // Dialed for a target the owner has since moved this driver off (the
+        // standalone failover dials the next coin peer while the previous
+        // dial is still pending): closed unused, so the previous target never
+        // becomes the connection the owner's current target is judged by.
+        if (socket->dial_target() && *socket->dial_target() != m_target_addr) {
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
+        ++m_connection_generation;   // a new connection: its messages are its own
         m_handshake_complete = false;
         m_tx_requests.clear();
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
@@ -202,6 +308,14 @@ public:
         m_handshake_complete = false;
         m_peer.reset();
         m_tx_requests.clear();
+    }
+
+    // A dial that did not connect (refused, unreachable, resolve failed): it
+    // ends, whether or not the driver was stopped meanwhile, so the next tick
+    // dials again. This driver has no dial-failure hook for its owner.
+    void connect_failed(const NetService& /*addr*/) override
+    {
+        dial_ended();
     }
 
     /// Send a getheaders request to the connected peer.
@@ -261,6 +375,13 @@ public:
 
     void handle(std::unique_ptr<RawMessage> rmsg, const NetService& service) override
     {
+        // A message read on a connection already dropped (its socket's read
+        // completed before the close, delivered after) is not the current
+        // peer's: dropped, never charged to or acted on for the next peer.
+        if (!from_current_peer(m_peer ? m_peer->socket_addr() : nullptr, service)) {
+            ++m_stale_messages;
+            return;
+        }
         on_activity();
         m_msg_from = service;
 
@@ -353,6 +474,49 @@ public:
 
     /// Set callback for received addr messages (peer discovery).
     void set_addr_callback(AddrCallback cb) { m_addr_callback = std::move(cb); }
+    /// Pooled use: the fetch filter for announced blocks and transactions.
+    void set_fetch_filter(FetchFilter f) { m_fetch_filter = std::move(f); }
+    bool pooled() const { return static_cast<bool>(m_fetch_filter); }
+    /// The entry count of every headers message (pooled use).
+    void set_on_headers_message(HeadersMessageCallback cb) { m_on_headers_message = std::move(cb); }
+    /// Fired with each block hash the peer answers notfound for.
+    void set_on_not_found(std::function<void(const uint256&)> cb) { m_on_not_found = std::move(cb); }
+    /// The address this driver dials.
+    const NetService& target_address() const { return m_target_addr; }
+    /// Won blocks to this peer as a full block message, never compact.
+    void set_full_block_relay(bool on) { m_full_block_relay = on; }
+    bool full_block_relay() const { return m_full_block_relay; }
+
+    /// Request a transaction with its witness (MSG_WITNESS_TX), as
+    /// request_tx(std::vector) does.
+    void request_tx(const uint256& txid)
+    {
+        request_tx(std::vector<uint256>{txid});
+    }
+
+    /// Request transactions with their witness in one getdata (the coin peer
+    /// pool's asks: its retries and a caller's own fetches). Each is noted as
+    /// a request of this connection, so its `tx` answer is taken; one the
+    /// tracker refuses (kMaxTracked pending) is not asked, and is counted.
+    void request_tx(const std::vector<uint256>& txids)
+    {
+        if (!m_peer || txids.empty())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<inventory_type> inv;
+        inv.reserve(txids.size());
+        for (const auto& id : txids) {
+            if (!m_tx_requests.note(id, now)) {
+                ++m_tx_requests_refused;
+                continue;
+            }
+            inv.emplace_back(inventory_type::witness_tx, id);
+        }
+        if (inv.empty())
+            return;
+        auto msg = message_getdata::make_raw(inv);
+        m_peer->write(msg);
+    }
     /// Set callback for peer's reported chain height (from version message).
     void set_on_peer_height(PeerHeightCallback cb) { m_on_peer_height = std::move(cb); }
     /// Set custom raw headers parser (for DOGE AuxPoW extended headers).
@@ -429,8 +593,8 @@ public:
     uint64_t unsolicited_tx_dropped() const { return m_unsolicited_tx_dropped; }
     /// Txs requested of this connection and not yet received.
     std::size_t tx_requests_pending() const { return m_tx_requests.size(); }
-    /// Tx invs not requested since start: TxRequestTracker::kMaxTracked
-    /// requests were pending.
+    /// Txs not requested since start (announced, or asked by the pool):
+    /// TxRequestTracker::kMaxTracked requests were pending.
     uint64_t tx_requests_refused() const { return m_tx_requests_refused; }
 
     /// Enable BIP 35 mempool request after handshake.
@@ -439,12 +603,13 @@ public:
 
     /// Relay a pre-serialized block via P2P.
     /// Uses compact block format (BIP 152 v2) for peers that support it,
-    /// falling back to full block otherwise.
-    void submit_block_raw(const std::vector<unsigned char>& block_bytes)
+    /// falling back to full block otherwise; a full block always with
+    /// set_full_block_relay. True: written to the peer.
+    bool submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
-        if (!m_peer) return;
+        if (!m_peer) return false;
 
-        if (m_peer_supports_cmpct && m_peer_cmpct_version >= 2) {
+        if (won_block_as_compact(m_full_block_relay, m_peer_supports_cmpct, m_peer_cmpct_version)) {
             // Deserialize the block to build a compact representation
             try {
                 PackStream ps(block_bytes);
@@ -466,7 +631,7 @@ public:
                          << blockhash.GetHex()
                          << " (" << cb.short_ids.size() << " short IDs, "
                          << cb.prefilled_txns.size() << " prefilled)";
-                return;
+                return true;
             } catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_chain_label
                             << "] Compact block build failed (block_size=" << block_bytes.size()
@@ -481,6 +646,7 @@ public:
 
         // Fallback: send full block
         submit_block_full(block_bytes);
+        return true;
     }
 
     /// Send a full block message (legacy relay).
@@ -515,6 +681,24 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    bool wants_fetch(const uint256& hash, bool is_block) const
+    {
+        return !m_fetch_filter || m_fetch_filter(hash, is_block);
+    }
+
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = m_now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
     }
 
     void stop_timeout_timer()
@@ -673,7 +857,7 @@ private:
             // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
             // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
             if (inv.m_type == inventory_type::wtx) {
-                if (request_tx(inv.m_hash))
+                if (wants_fetch(inv.m_hash, false) && request_tx(inv.m_hash))
                     vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 continue;
             }
@@ -685,18 +869,20 @@ private:
                 // transactions arrive with their witness data intact.
                 // Without this, P2WPKH/P2WSH spends arrive stripped and
                 // fail CheckQueue when included in blocks.
-                if (request_tx(inv.m_hash))
+                if (wants_fetch(inv.m_hash, false) && request_tx(inv.m_hash))
                     vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
-                if (m_on_block_inv)
+                // Pooled: the pool asks the announcer for headers.
+                if (m_on_block_inv && !pooled())
                     m_on_block_inv();
                 // BTC advertises NODE_WITNESS — getdata for blocks must use
                 // MSG_WITNESS_BLOCK (0x40000002) per BIP 144, otherwise the
                 // peer drops witness data on the wire.
-                vinv.push_back(inventory_type(
-                    inventory_type::witness_block, inv.m_hash));
+                if (wants_fetch(inv.m_hash, true))
+                    vinv.push_back(inventory_type(
+                        inventory_type::witness_block, inv.m_hash));
                 break;
             case inventory_type::filtered_block:
             case inventory_type::cmpct_block:
@@ -720,7 +906,8 @@ private:
     {
         // Taken only as the answer to a getdata of ours on this connection
         // (by its txid, or its wtxid for MSG_WTX); any other `tx` is dropped
-        // and counted. new_tx carries the sending peer's key (its address).
+        // and counted. Pooled, the coin peer pool hands each sender's key on
+        // (on_tx_from) for the announce quorum.
         const uint256 txid = compute_txid(msg->m_tx);
         uint256 wtxid = txid;
         if (msg->m_tx.HasWitness()) {
@@ -735,7 +922,7 @@ private:
                             << m_unsolicited_tx_dropped << " dropped since start)";
             return;
         }
-        m_coin->new_tx.happened(Transaction(msg->m_tx), m_msg_from.to_string());
+        m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
     ADD_P2P_HANDLER(block)
@@ -803,6 +990,25 @@ private:
                 } catch (const std::invalid_argument&) {}
                 vheaders.push_back(header);
             }
+        }
+
+        if (m_on_headers_message)
+            m_on_headers_message(vheaders.size());
+
+        if (!vheaders.empty() && pooled()) {
+            // Pooled: the pool asks for headers and bodies. Only an
+            // announcement (at most 3 headers) asks this peer for its blocks,
+            // where the fetch filter wants them (BIP 130).
+            m_coin->new_headers.happened(vheaders);
+            if (vheaders.size() <= 3 && m_peer) {
+                for (auto& hdr : vheaders) {
+                    auto packed = pack(hdr);
+                    const uint256 bhash = Hash(packed.get_span());
+                    if (wants_fetch(bhash, true))
+                        request_full_block(bhash);
+                }
+            }
+            return;
         }
 
         if (!vheaders.empty()) {
@@ -894,6 +1100,8 @@ private:
                 try {
                     m_peer->get_header(inv.m_hash, BlockHeaderType{});
                 } catch (...) {}
+                if (m_on_not_found)
+                    m_on_not_found(inv.m_hash);
                 break;
             default:
                 break;

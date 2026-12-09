@@ -148,6 +148,12 @@ target_link_libraries(c2pool
 )
 target_link_libraries(c2pool c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# Script verification (core_script_verify -> btclibs_script, the vendored
+# Bitcoin Core interpreter) is linked into no binary yet. Build it with this
+# target anyway: the Windows and macOS CI jobs build only `c2pool`, and this is
+# how they compile the interpreter against their own libsecp256k1. Build order
+# only; the c2pool binary is unchanged.
+add_dependencies(c2pool core_script_verify)
 
 # Enhanced version with explicit name (for backward compatibility)
 add_executable(c2pool_enhanced main_ltc.cpp)
@@ -188,6 +194,12 @@ target_link_libraries(c2pool-ltc
 )
 target_link_libraries(c2pool-ltc c2pool_hashrate pool)  # OBJECT-lib SCC direct-naming (#22/#39)
 target_link_libraries(c2pool-ltc core_utxo)  # --utxo-stats (Dogecoin Core 1.14.9 gettxoutsetinfo)
+# core_script_verify: the LTC and DOGE pools check the scripts of the txs
+# they admit (Mempool::set_script_flags with core::coin::verify_tx_scripts).
+target_link_libraries(c2pool-ltc core_script_verify)
+# c2pool and c2pool_enhanced build main_ltc.cpp too.
+target_link_libraries(c2pool core_script_verify)
+target_link_libraries(c2pool_enhanced core_script_verify)
 
 # c2pool-btc: BTC SPV embedded p2pool — Phase B0 scaffold (stub entry).
 # Library `btc` is a clone of `ltc` with namespace renamed and CMake targets
@@ -532,8 +544,13 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
 # coinbase-only.
+# Also (19): with the share chain on, a job waits for the miner's login, an
+# empty login is refused, and a share on either arm carries the payout its
+# job's coinbase ref committed.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
+    bip110_relay_template_kat.cpp
+    bip110_template_finality_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
@@ -819,7 +836,14 @@ endif()
 # ltc_doge_chain_net.hpp is pure policy (standard library only) -> links nothing.
 add_executable(ltc_doge_regtest_net_kat ltc_doge_regtest_net_kat.cpp)
 target_include_directories(ltc_doge_regtest_net_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ltc_doge_regtest_net_kat PRIVATE MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp")
 add_test(NAME ltc_doge_regtest_net_kat COMMAND ltc_doge_regtest_net_kat)
+# Behaviour: c2pool-ltc --regtest --help exits 0 (the real argument loop).
+if(UNIX)
+  add_test(NAME ltc_regtest_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_regtest_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant

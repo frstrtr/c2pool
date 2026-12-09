@@ -9,8 +9,8 @@
 // the ViewTipFn seam (the in-memory view reports best block 0) and an
 // eligibility hook the test sets to accept every tx (production installs
 // coin::announce_quorum_unwired, which refuses every tx):
-//   - a tx relayed on new_tx (with its peer key) and priced against the view
-//     is in the next job with JobTx.fee == Σin − Σout; an unpriced tx is not;
+//   - a tx relayed on new_tx and priced against the view is in the next job
+//     with JobTx.fee == Σin − Σout; an unpriced tx is not;
 //   - coinbasevalue == subsidy(h) + Σ fee(every included tx), on the job's
 //     subsidy and on the decoded coinbase's outputs, also after a
 //     fitting_prefix cut (the fees of the kept prefix only);
@@ -468,10 +468,10 @@ std::size_t count_of(const std::string& s, const std::string& needle)
 
 } // namespace
 
-// A tx relayed on new_tx (with the sending peer's key) and priced against
-// the view is in the next job: JobTx.fee == Σin − Σout, the job claims
-// subsidy + that fee, and the header commits to it. A relayed tx whose input
-// the view does not hold stays unpriced and is not in the body.
+// A tx relayed on new_tx and priced against the view is in the next job:
+// JobTx.fee == Σin − Σout, the job claims subsidy + that fee, and the header
+// commits to it. A relayed tx whose input the view does not hold stays
+// unpriced and is not in the body.
 TEST(DgbMempoolJobBody, ARelayedPricedTxIsInTheNextJobWithItsFee)
 {
     Rig r;
@@ -486,8 +486,8 @@ TEST(DgbMempoolJobBody, ARelayedPricedTxIsInTheNextJobWithItsFee)
     const uint256 txid_a = compute_txid(a);
     const uint256 txid_b = compute_txid(b);
     r.fee_of[txid_a] = 50'000;
-    node.new_tx.happened(dgb::coin::Transaction(a), std::string("203.0.113.7:12024"));
-    node.new_tx.happened(dgb::coin::Transaction(b), std::string("198.51.100.9:12024"));
+    node.new_tx.happened(dgb::coin::Transaction(a));
+    node.new_tx.happened(dgb::coin::Transaction(b));
     ASSERT_TRUE(r.mempool.contains(txid_a));
     ASSERT_TRUE(r.mempool.contains(txid_b));
     ASSERT_FALSE(r.mempool.get_entry(txid_b)->fee_known) << "B's input is in no view: it must stay unpriced";

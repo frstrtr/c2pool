@@ -16,6 +16,8 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 ## Latest releases
 
+- **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
+- **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
 - **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
 - **[v0.2.12.15](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.15)** — LTC/DOGE miner page: the merged-mining panel lists the miner's merged blocks, and LTC blocks recorded before v0.2.12.7 count for their miner. BTC: found blocks are kept across restarts, and `--import-found-blocks` as on LTC. DASH: previous-cycle InstantSend locks keep verifying through a reorg.
 - **[v0.2.12.14](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.14)** — All coins: the read-only web API can also answer on the stratum port (`--stratum-http`, off by default), and the web port answers `HEAD`. Dashboard: local hashrate counts only sessions that are currently submitting. DASH: the superblock payment total is checked against the budget at every step.
@@ -48,10 +50,12 @@ c2pool-dash builds valid Dash mainnet blocks from embedded coin-state. The
 deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
-into the node, so a daemon-less pool has no dashd to upgrade. v24 signalling
-started at block 2,576,448 (2026-11-22): the earliest lock-in is block 2,580,480
-and the earliest activation block 2,584,512 (around 2026-12-07). c2pool is
-compatible with Dash Core 24.0.2 peers.
+into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
+signalling started at block 2,576,448: the first window did not lock in, so the
+earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
+the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
+peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
@@ -359,6 +363,10 @@ c2pool is an independent C++ implementation of the P2Pool sharechain concept ori
 
 Development is supported by Anthropic's [Claude for Open Source](https://claude.com/contact-sales/claude-for-oss) program (2026). The design, the consensus rules, and responsibility for every byte shipped remain with the maintainers.
 
+Found by the c2pool project: an overflow in Dash Core's superblock payment check (IsSuperblockValid), reported privately to security@dash.org on 2026-11-23 and fixed upstream in [dashpay/dash#8229](https://github.com/dashpay/dash/pull/8229) (c2pool's own fix: [#2312](https://github.com/frstrtr/c2pool/pull/2312)).
+
+> **LTC + DOGE twin block found by c2pool** (2026-12-03 01:04:24 UTC) LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) — one proof of work, 6.257 LTC + 10,033 DOGE, found by a public c2pool node at 84% of the expected effort (pool at about 187 GH/s). Both blocks are confirmed.
+>
 > **Two Dash blocks in a row from the daemonless pool, a third time** (2026-11-27 11:42:07 and 11:43:12 UTC) — [#2579253](https://blockchair.com/dash/block/2579253) and [#2579254](https://blockchair.com/dash/block/2579254), 65 seconds apart. Both were built from embedded coin-state with no Dash Core node on the serve path, and both are confirmed.
 >
 > **Two Dash blocks in a row from the daemonless pool, again** (2026-11-23 02:37:02 and 02:37:35 UTC) — [#2576844](https://blockchair.com/dash/block/2576844) and [#2576845](https://blockchair.com/dash/block/2576845), 33 seconds apart. Both were built from embedded coin-state with no Dash Core node on the serve path, and both are confirmed.
@@ -781,9 +789,10 @@ for per-worker hashrate, accepted shares, and connection time.
 ### Stratum difficulty (`+N`, `d=N`, `mining.suggest_difficulty`)
 
 Every connection has its own pseudoshare difficulty (vardiff). It starts at
-the vardiff floor and moves toward one pseudoshare every target time (3 s;
-10 s on `c2pool-dash`). A miner can set it in three ways. They use two
-different units:
+the vardiff floor (0.0005 by default); on `c2pool-dash` it starts at 1
+instead (`--stratum-start-difficulty`), and its floor stays 0.0005. It moves
+toward one pseudoshare every target time (3 s; 10 s on `c2pool-dash`). A
+miner can set it in three ways. They use two different units:
 
 - **Internal units**: the node's difficulty, as python p2pool reads
   `ADDRESS+N`. Logins carried over from p2pool keep their meaning.
@@ -1126,6 +1135,8 @@ publishes only the stratum port: if the web port is closed that way, do not
 use `auto`; keep `--stratum-http=false` (the default). The startup log says which:
 `stratum HTTP: ON (web bound to 0.0.0.0)` or
 `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
+
+**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, and `/control/*`, `/web/log`, `/logs/export` when no auth token is set) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
 
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS
@@ -1486,6 +1497,7 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--coin-p2p-connect H:P` (repeatable) | — | Pin explicit DASH coin-network peers (port 9999). |
 | `--coin-p2p-discover` | off | Seed-based (dnsseed.dash.org + fixed), scored, group-diverse coin-peer discovery — the network-standalone arm. Pinned peers are kept alongside. |
 | `--coin-p2p-peers N` | 8 (cap 16) | Concurrent coin-network peers held. An evidence knob: `qfcommit`/`clsig` are announced once, so more peers = lower miss probability. |
+| `--coin-p2p-tip-body-fanout N` | 3 (0 = off, max 8) | The body of a new tip block is also requested (`getdata` block) from up to N peers besides the announcer, at once, in parallel with the compact-block request; the first complete body that binds to its header is used, later copies are dropped. Peers that announced the block go first, then the fastest tip-body deliverers. |
 | `--coin-p2p-magic HEX` | mainnet `bf0c6bbd` | Wire-magic override (testnet `cee2caff`, regtest `fcc1b7dc`). |
 | `--embedded-fresh-datum-race[=false]`, `--embedded-fresh-datum-race-k N` (2) | off (`fresh_datum_race.hpp`: `static bool f = false`; the catalog help string says "default ON" — the code is authoritative) | Race the freshest `getmnlistd` to K distinct netgroups; fold the first self-checked reply. |
 | `--embedded-getmnlistd-tracker[=false]` | off (`getmnlistd_tracker.hpp`: `static bool f = false`; same catalog/code mismatch) | Fixed 10 s per-slot re-ask tracker for the MnListDiff class. |
@@ -1551,6 +1563,7 @@ dashd-attached default OFF)
 | `--stratum-http[=true\|false\|auto]` | false | Also answer the read-only JSON API on the Stratum port (python p2pool parity); auto = on when `--web-host` is `::`, is `0.0.0.0` with an IPv4 Stratum bind, or is the same non-loopback address as the Stratum bind. |
 | `--stratum-http-budget N` | 16 | HTTP requests in progress on the Stratum port at once, at most N and at most max_stratum_connections - 1; others are answered 503 (0 = every HTTP request on the Stratum port is answered 503). |
 | `--stratum-http-per-ip N` | 6 | HTTP requests in progress on the Stratum port at once from one address, one /64 for IPv6: at most N; others are answered 503 (0 = no limit below `--stratum-http-budget`). |
+| `--stratum-start-difficulty N` | 1 | First `mining.set_difficulty` of a session whose miner names no difficulty (no password `d=N`, no `+N`, no `mining.suggest_difficulty`); firmware that reads it as an integer reads a smaller value as 0 and never submits. 1 or more is rounded down to a power of two; 0 = the vardiff floor (0.0005). Vardiff moves it after shares, below it too. A very slow miner without a hint waits for its first share at this difficulty: the password `d=N` sets a lower start (so does the login suffix `+N`, which also fixes the difficulty). Settings key `stratum.start_difficulty`. |
 | `--stratum-tls [HOST:]PORT` | off | Second Stratum listener speaking TLS (`stratum+ssl://`); PORT alone binds the `--stratum` host; same sessions and limits as the Stratum port (see [Ports](#ports)). Needs the two flags below. |
 | `--stratum-tls-cert FILE` | — | PEM certificate chain (leaf first); re-read with the key when either file changes and on SIGHUP. |
 | `--stratum-tls-key FILE` | — | PEM private key (no passphrase). |

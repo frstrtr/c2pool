@@ -34,10 +34,10 @@
 // (never overstated). This is the tx analog of BTC main_btc.cpp new_tx ->
 // add_tx(mtx, &utxo_cache).
 //
-// PEER KEY: new_tx carries the key of the peer that sent each tx (its address,
-// NetService::to_string()). The pool takes the tx alone; the announce quorum
-// (a tx announced by at least 2 peers in distinct netgroups) subscribes to the
-// same event to record the peers per wtxid (of the copy each peer sent).
+// PEER KEY: new_tx carries the tx alone (as for every coin). The announce
+// quorum (a tx announced by at least 2 peers in distinct netgroups) takes
+// each sender's key from the coin peer pool (CoinPoolHost::on_tx_from), and
+// records the peers per wtxid (of the copy each peer sent).
 //
 // LIFETIME: the handler captures `pool` by reference, so `pool` MUST outlive
 // `node`. The returned EventDisposable lets a caller tear the subscription down
@@ -45,7 +45,6 @@
 // ===========================================================================
 
 #include <memory>
-#include <string>
 
 #include <core/events.hpp>
 
@@ -76,7 +75,7 @@ wire_mempool_ingest(::dgb::interfaces::Node& node, ::dgb::coin::Mempool& pool,
                     core::coin::UTXOViewCache* utxo = nullptr)
 {
     return node.new_tx.subscribe(
-        [&pool, utxo](const ::dgb::coin::Transaction& tx, const std::string& /*peer*/)
+        [&pool, utxo](const ::dgb::coin::Transaction& tx)
         {
             pool.add_tx(::dgb::coin::MutableTransaction(tx), utxo);
         });

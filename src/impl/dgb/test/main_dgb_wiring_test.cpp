@@ -177,7 +177,108 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
                              "work_source->set_gbt_poller_bound(true);",
                              "ws->publish_gbt(tip);",
                              "if (gbt_poller) gbt_poller->stop();",
-                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());"})
+                             "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());",
+                             "req.share_difficulty  = block.share_difficulty;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
+}
+
+// The coin peer pool: built with a --coin-daemon pin or --coin-p2p-discover;
+// the pin protected in the peer set; the peer set filled unless pins-only,
+// digibyted's getpeerinfo asked once (never on the io thread); the dashboard
+// reads the pool; the pool stops before the stratum server goes.
+TEST(DgbMainWiring, TheCoinPeerPoolIsWired)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    for (const char* line : {
+             "if (coin_p2p_discover || (!coin_daemon.empty() && !coin_pool_pins_only)) {",
+             "dgb::coin::coin_pool_pins_only(coin_p2p_exclusive || offline, regtest, coin_p2p_discover);",
+             "if (!coin_daemon.empty() || coin_p2p_discover) {",
+             "coin_p2p = std::make_unique<dgb::coin::CoinPool<dgb::Config>>(std::move(w));",
+             "coin_peer_mgr->set_local_node(target);   // protected: never penalised",
+             "w.pins.push_back(target);",
+             "w.pin_to_resolve = target;",
+             "w.pins_only = coin_pool_pins_only;",
+             "w.manager = coin_peer_mgr.get();",
+             "r[\"dgb_peers\"]  = coin_p2p ? coin_p2p->live_count() : 0;",
+             "coin_p2p ? coin_p2p->rows() : std::vector<btc::coin::CoinPeerRow>{}, {});",
+             "else if (std::strcmp(argv[i], \"--coin-p2p-exclusive\") == 0) coin_p2p_exclusive = true;",
+             "rc.get_string(\"coin_p2p.exclusive\").value_or(\"\") == \"true\") coin_p2p_exclusive = true;"})
+        EXPECT_NE(s.find(line), std::string::npos) << line;
+    // The manager is built after digibyted's RPC (its getpeerinfo), before
+    // the pool.
+    const auto rpc = s.find("std::unique_ptr<dgb::coin::NodeRPC> rpc;");
+    const auto mgr = s.find("std::unique_ptr<dgb::coin::DgbCoinPeerManager> coin_peer_mgr;");
+    const auto pool = s.find("coin_p2p = std::make_unique<dgb::coin::CoinPool<dgb::Config>>(std::move(w));");
+    ASSERT_NE(rpc, std::string::npos);
+    ASSERT_NE(mgr, std::string::npos);
+    EXPECT_LT(rpc, mgr);
+    EXPECT_LT(mgr, pool);
+    // getpeerinfo: once, its answer kept.
+    const auto gpi = s.find("coin_peer_mgr->set_getpeerinfo_fn([&rpc, coin_port, coind_peers]() {");
+    ASSERT_NE(gpi, std::string::npos);
+    const std::string body = s.substr(gpi, s.find("});", gpi) - gpi);
+    EXPECT_NE(body.find("if (*coind_peers)\n                    return **coind_peers;"), std::string::npos);
+    EXPECT_NE(body.find("*coind_peers = out;"), std::string::npos);
+    EXPECT_NE(body.find("if (p.value(\"inbound\", false))"), std::string::npos);
+    EXPECT_LT(body.find("if (*coind_peers)"), body.find("rpc->getpeerinfo()"));
+    // Teardown: stopped once the run loop is over, before the stratum server
+    // goes (the HTTP functions read an empty pool from then on).
+    const auto run = s.find("    ioc.run();");
+    const auto stop = s.find("if (coin_p2p) coin_p2p->stop();", run);
+    ASSERT_NE(run, std::string::npos);
+    ASSERT_NE(stop, std::string::npos);
+    EXPECT_LT(stop, s.find("    stratum_server.reset();\n", run));
+    // Gone: the single-driver arms.
+    for (const char* old : {"dial_standalone_peer", "stop_coin_header_driver", "coin_getheaders_timer",
+                            "standalone_driver_keepalive", "header_opts.request_headers"})
+        EXPECT_EQ(s.find(old), std::string::npos) << old;
+    // Regtest needs block 0 to place block 1: refused in main(), before
+    // run_node starts anything.
+    const auto genesis_check = s.find(
+        "if (want_run && regtest && coin_genesis.IsNull() && (!coin_daemon.empty() || coin_p2p_discover)) {");
+    ASSERT_NE(genesis_check, std::string::npos);
+    EXPECT_LT(genesis_check, s.find("    if (want_run)\n        return run_node("));
+    EXPECT_GT(genesis_check, s.find("int run_node("));
+}
+
+// A coin peer misbehaving on headers: the ingest's state and callback bound;
+// the coin peer pool drops it off the peer's own handler (posted), reports it
+// disconnected, then penalises it in the peer set; a pin is kept; each
+// pooled peer has its own score (the sender of the headers read), and a slot
+// that leaves the pool takes its score with it.
+TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto state = s.find("header_opts.state = header_state;");
+    const auto cb = s.find("header_opts.on_misbehaving = [coin_peer_misbehaving, header_state]");
+    const auto ingest = s.find("c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts)");
+    ASSERT_NE(state, std::string::npos);
+    ASSERT_NE(cb, std::string::npos);
+    EXPECT_LT(state, ingest);
+    EXPECT_LT(cb, ingest);
+    const auto set = s.find("*coin_peer_misbehaving = [&ioc, &coin_p2p, &coin_peer_mgr, header_state]");
+    ASSERT_NE(set, std::string::npos) << "the coin peer pool keeps a misbehaving peer";
+    const std::string body = s.substr(set, s.find("};", s.find("});", set)) - set);
+    for (const char* line : {"boost::asio::post(ioc,", "coin_p2p->current_peer()",
+                             "coin_p2p->drop_peer(peer, \"misbehaving on headers\");",
+                             "coin_peer_mgr->notify_misbehaving(peer);",
+                             "if (coin_p2p->is_pin(peer) || (coin_peer_mgr && coin_peer_mgr->is_protected(peer))) {",
+                             "header_state->forget(peer);   // kept: its headers are read again"})
+        EXPECT_NE(body.find(line), std::string::npos) << line;
+    EXPECT_LT(body.find("coin_p2p->drop_peer(peer"), body.find("coin_peer_mgr->notify_misbehaving(peer);"))
+        << "the disconnect's backoff would replace the day-long one";
+    // The sender is read before the post (inside the ingest's delivery).
+    EXPECT_LT(body.find("coin_p2p->current_peer()"), body.find("boost::asio::post(ioc,"));
+    // Each pooled peer's own score.
+    const auto peer = s.find("header_opts.peer = [&coin_p2p]() -> std::string {");
+    ASSERT_NE(peer, std::string::npos);
+    EXPECT_LT(peer, ingest);
+    EXPECT_NE(s.find("return coin_p2p ? coin_p2p->current_peer() : std::string();", peer), std::string::npos);
+    EXPECT_NE(s.find("w.on_peer_gone = [header_state](const std::string& key) { header_state->forget(key); };"),
+              std::string::npos);
+    EXPECT_EQ(s.find("header_opts.connection_generation"), std::string::npos)
+        << "one score for every pooled peer";
 }

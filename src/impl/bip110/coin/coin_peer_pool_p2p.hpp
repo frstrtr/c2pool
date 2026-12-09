@@ -85,6 +85,9 @@ public:
     void request_block(const uint256& hash) override { m_inner->request_block(hash); }
     void request_tx(const uint256& txid) override { m_inner->request_tx(txid); }
     void request_txs(const std::vector<uint256>& txids) override { m_inner->request_txs(txids); }
+    bool wtxidrelay() const override { return m_inner->wtxidrelay(); }
+    void request_wtxs(const std::vector<uint256>& wtxids) override { m_inner->request_wtxs(wtxids); }
+    bool witness() const override { return m_inner->witness(); }
 
 private:
     std::unique_ptr<Inner> m_inner;

@@ -3,8 +3,9 @@
 // The DGB coin P2P node takes a `tx` only as the answer to its own getdata on
 // the connection (coin/p2p_node.hpp, coin/tx_request_tracker.hpp; rides
 // dgb_mempool_ingest_test):
-//   - a tx announced (inv) and requested is delivered on new_tx with the
-//     sending peer's key (its address), and reaches the pool;
+//   - a tx announced (inv) and requested is delivered on new_tx, and
+//     reaches the pool; so is one the coin peer pool asks for (request_tx);
+//   - a tx the pool's fetch filter does not want is not requested;
 //   - a tx no request of ours asked for is dropped and counted: unannounced,
 //     a second answer to one request, or the answer to a request made on a
 //     connection that has since ended (by a disconnect, a peer error or a new
@@ -12,8 +13,9 @@
 //   - a MSG_WTX announcement is answered by the tx whose wtxid it named;
 //   - a request is answered at most TxRequestTracker::kExpiry after it, and
 //     at most kMaxTracked requests are pending.
-// The node runs with a connection that has no socket (connected(nullptr)):
-// its getdata goes nowhere.
+// Each connection is a socket that is not open: its getdata goes nowhere,
+// and its messages are handled with the socket's own address (the node
+// takes a message only from its current connection).
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -27,6 +29,7 @@
 
 #include <core/hash.hpp>
 #include <core/pack.hpp>
+#include <core/socket.hpp>
 #include <core/uint256.hpp>
 
 #include <boost/asio.hpp>
@@ -36,7 +39,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -89,33 +91,42 @@ std::unique_ptr<RawMessage> inv_of(p2p::inventory_type::inv_type type, const uin
     return p2p::message_inv::make_raw({p2p::inventory_type(type, hash)});
 }
 
-// A node with a socketless connection, its new_tx deliveries recorded.
+// A node with a connection, its new_tx deliveries (txids) recorded.
 struct RelayRig {
     boost::asio::io_context ioc;
     KatP2PConfig cfg;
     dgb::interfaces::Node sink;
     std::shared_ptr<KatNode> node;
-    std::vector<std::pair<uint256, std::string>> delivered;   // (txid, peer key)
+    std::shared_ptr<core::Socket> socket;   // the current connection's
+    std::vector<uint256> delivered;
     std::shared_ptr<EventDisposable> sub;
-    const NetService peer = NetService("127.0.0.1", 12024);
 
     RelayRig()
     {
         node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
-        node->connected(nullptr);
-        sub = sink.new_tx.subscribe([this](const Transaction& tx, const std::string& from) {
-            delivered.emplace_back(compute_txid(MutableTransaction(tx)), from);
+        connect();
+        sub = sink.new_tx.subscribe([this](const Transaction& tx) {
+            delivered.push_back(compute_txid(MutableTransaction(tx)));
         });
     }
-    void announce(const uint256& txid) { node->handle(inv_of(p2p::inventory_type::tx, txid), peer); }
-    void send(const MutableTransaction& tx) { node->handle(p2p::message_tx::make_raw(tx), peer); }
+    /// A new connection (over the current one, if any).
+    void connect()
+    {
+        socket = std::make_shared<core::Socket>(std::make_unique<boost::asio::ip::tcp::socket>(ioc),
+                                                core::outgoing, node.get(),
+                                                std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        node->connected(socket);
+    }
+    const NetService& peer() const { return socket->get_addr(); }
+    void announce(const uint256& txid) { node->handle(inv_of(p2p::inventory_type::tx, txid), peer()); }
+    void send(const MutableTransaction& tx) { node->handle(p2p::message_tx::make_raw(tx), peer()); }
 };
 
 } // namespace
 
-// A tx the node requested (it was announced by inv) is delivered on new_tx
-// with the sending peer's key, and the pool wired to new_tx takes it.
-TEST(DgbTxRelay, ARequestedTxIsDeliveredWithItsPeer)
+// A tx the node requested (it was announced by inv) is delivered on new_tx,
+// and the pool wired to new_tx takes it.
+TEST(DgbTxRelay, ARequestedTxIsDelivered)
 {
     RelayRig r;
     dgb::coin::Mempool pool;
@@ -127,8 +138,7 @@ TEST(DgbTxRelay, ARequestedTxIsDeliveredWithItsPeer)
     EXPECT_EQ(r.node->tx_requests_pending(), 1u) << "an announced tx was not requested";
     r.send(tx);
     ASSERT_EQ(r.delivered.size(), 1u) << "a requested tx was not delivered";
-    EXPECT_EQ(r.delivered[0].first, txid);
-    EXPECT_EQ(r.delivered[0].second, r.peer.to_string()) << "new_tx does not carry the sending peer's key";
+    EXPECT_EQ(r.delivered[0], txid);
     EXPECT_EQ(r.node->unsolicited_tx_dropped(), 0u);
     EXPECT_EQ(r.node->tx_requests_pending(), 0u) << "the answered request is still pending";
     EXPECT_TRUE(pool.contains(txid)) << "the delivered tx did not reach the pool";
@@ -162,7 +172,7 @@ TEST(DgbTxRelay, AnUnrequestedTxIsDroppedAndCounted)
     r.announce(compute_txid(c));
     EXPECT_EQ(r.node->tx_requests_pending(), 1u);
     r.node->disconnect();
-    r.node->connected(nullptr);
+    r.connect();
     EXPECT_EQ(r.node->tx_requests_pending(), 0u) << "requests outlived their connection";
     r.send(c);
     EXPECT_EQ(r.delivered.size(), 1u) << "the answer to an ended connection's request was delivered";
@@ -183,14 +193,14 @@ TEST(DgbTxRelay, RequestsEndWithTheirConnection)
         const uint64_t dropped = r.node->unsolicited_tx_dropped();
         end();
         EXPECT_EQ(r.node->tx_requests_pending(), 0u) << how << ": requests outlived their connection";
-        r.node->connected(nullptr);
+        r.connect();
         r.send(tx);
         EXPECT_TRUE(r.delivered.empty()) << how << ": the answer to an ended connection's request was delivered";
         EXPECT_EQ(r.node->unsolicited_tx_dropped(), dropped + 1) << how;
     };
     ends("disconnect", [&] { r.node->disconnect(); }, 20);
-    ends("peer error", [&] { r.node->error(std::string("kat"), r.peer); }, 21);
-    ends("a new connection", [&] { r.node->connected(nullptr); }, 22);
+    ends("peer error", [&] { r.node->error(std::string("kat"), r.peer()); }, 21);
+    ends("a new connection", [&] { r.connect(); }, 22);
 }
 
 // A MSG_WTX announcement names the wtxid: the tx with that wtxid answers it.
@@ -202,11 +212,50 @@ TEST(DgbTxRelay, AWtxidAnnouncementIsAnsweredByItsTx)
     const uint256 txid = compute_txid(w);
     const uint256 wtxid = wtxid_of(w);
     ASSERT_NE(txid, wtxid);
-    r.node->handle(inv_of(p2p::inventory_type::wtx, wtxid), r.peer);
+    r.node->handle(inv_of(p2p::inventory_type::wtx, wtxid), r.peer());
     r.send(w);
     ASSERT_EQ(r.delivered.size(), 1u) << "the tx a MSG_WTX announcement named was dropped";
-    EXPECT_EQ(r.delivered[0].first, txid);
+    EXPECT_EQ(r.delivered[0], txid);
     EXPECT_EQ(r.node->unsolicited_tx_dropped(), 0u);
+}
+
+// The coin peer pool's asks (its retries, a caller's own fetches) go
+// through request_tx: each is a request of this connection, so its answer
+// is delivered once; a tx the pool's fetch filter does not want is not
+// requested, and its answer is dropped.
+TEST(DgbTxRelay, ThePoolsAsksAreRequestsAndItsFilterHolds)
+{
+    RelayRig r;
+    const MutableTransaction a = relay_tx(30);
+    const MutableTransaction b = relay_tx(31);
+    const MutableTransaction c = relay_tx(32);
+    r.node->request_tx(compute_txid(a));
+    r.node->request_tx(std::vector<uint256>{compute_txid(b), compute_txid(c)});
+    EXPECT_EQ(r.node->tx_requests_pending(), 3u) << "a pool ask is not a request of the connection";
+    r.send(a);
+    r.send(b);
+    r.send(c);
+    r.send(c);
+    ASSERT_EQ(r.delivered.size(), 3u) << "the answer to a pool ask was dropped";
+    EXPECT_EQ(r.delivered[0], compute_txid(a));
+    EXPECT_EQ(r.delivered[2], compute_txid(c));
+    EXPECT_EQ(r.node->unsolicited_tx_dropped(), 1u) << "a second answer to one ask was taken";
+
+    // Pooled: an announcement the filter refuses (another peer was asked)
+    // is not requested here.
+    std::vector<uint256> filtered;
+    r.node->set_fetch_filter([&](const uint256& h, bool is_block) {
+        if (!is_block)
+            filtered.push_back(h);
+        return false;
+    });
+    const MutableTransaction d = relay_tx(33);
+    r.announce(compute_txid(d));
+    ASSERT_EQ(filtered.size(), 1u) << "the fetch filter was not asked";
+    EXPECT_EQ(r.node->tx_requests_pending(), 0u) << "a tx the filter refused was requested";
+    r.send(d);
+    EXPECT_EQ(r.delivered.size(), 3u) << "the answer to a refused announcement was delivered";
+    EXPECT_EQ(r.node->unsolicited_tx_dropped(), 2u);
 }
 
 // The tracker: an answer is taken once, by txid or wtxid, at most kExpiry

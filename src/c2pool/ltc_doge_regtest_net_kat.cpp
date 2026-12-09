@@ -5,6 +5,8 @@
 #include <c2pool/ltc_doge_chain_net.hpp>
 #include <impl/ltc/address_encoding.hpp>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -14,8 +16,71 @@ static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { \
     std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
 
+// main_ltc.cpp's argument loop: the --regtest branch ends with `continue`.
+// Without it the argument fell through to "Unknown argument: --regtest" and
+// the node exited 1 at start (every --regtest run, e.g. the G3b harness).
+// A source pin, because this KAT links nothing; the run itself is the ctest
+// ltc_regtest_flag_parses (c2pool-ltc --regtest --help, rc 0).
+static void regtest_flag_is_consumed()
+{
+    std::ifstream f(MAIN_LTC_CPP);
+    CHECK(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto at = src.find("arg == \"--regtest\"");
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    const auto open = src.find('{', at);
+    int depth = 0;
+    size_t close = std::string::npos;
+    for (size_t i = open; i != std::string::npos && i < src.size(); ++i) {
+        if (src[i] == '{') ++depth;
+        else if (src[i] == '}' && --depth == 0) { close = i; break; }
+    }
+    CHECK(close != std::string::npos);
+    if (close == std::string::npos) return;
+    const std::string body = src.substr(open, close - open);
+    CHECK(body.find("coin_regtest = true;") != std::string::npos);
+    const auto cont = body.rfind("continue;");
+    CHECK(cont != std::string::npos);
+    // `continue` is the branch's last statement.
+    if (cont != std::string::npos)
+        CHECK(body.find_first_not_of(" \t\r\n", cont + 9) == std::string::npos);
+}
+
 int main()
 {
+    regtest_flag_is_consumed();
+    // The local daemon (protected peer) only from an explicit configuration:
+    // nothing configured (port -1 unset, 0 disabled) -> none, never a default
+    // 127.0.0.1 dial.
+    CHECK(!local_daemon_target("", -1, "127.0.0.1", 9333).has_value());
+    CHECK(!local_daemon_target("", 0, "127.0.0.1", 9333).has_value());
+    CHECK((local_daemon_target("192.168.86.197", -1, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9333})));
+    CHECK((local_daemon_target("192.168.86.197", 9444, "127.0.0.1", 9333)
+           == std::make_pair(std::string("192.168.86.197"), uint16_t{9444})));
+    CHECK((local_daemon_target("", 9444, "10.0.0.1", 9333)
+           == std::make_pair(std::string("10.0.0.1"), uint16_t{9444})));
+
+    // DOGE (a merged chain) the same: no --doge-p2p-*, --merged-coind-p2p-*
+    // or spec P2P port -> none, never the RPC host at 22556.
+    using P = std::pair<std::string, uint16_t>;
+    CHECK(!merged_daemon_target("DOGE", "", 0, "", -1, "127.0.0.1", 22556).has_value());
+    CHECK(!merged_daemon_target("DOGE", "", 0, "", -1, "", 22556).has_value());
+    CHECK((merged_daemon_target("DOGE", "192.168.86.24", 0, "", -1, "127.0.0.1", 22556)
+           == P("192.168.86.24", 22556)));
+    CHECK((merged_daemon_target("DOGE", "", 22557, "", -1, "10.0.0.2", 22556)
+           == P("10.0.0.2", 22557)));
+    CHECK((merged_daemon_target("DOGE", "", 0, "192.168.86.25", -1, "127.0.0.1", 22556)
+           == P("192.168.86.25", 22556)));
+    CHECK((merged_daemon_target("DOGE", "", 0, "", 22558, "10.0.0.3", 22556)
+           == P("10.0.0.3", 22558)));
+    CHECK((merged_daemon_target("DOGE", "192.168.86.24", 22559, "192.168.86.25", 22558, "127.0.0.1", 22556)
+           == P("192.168.86.24", 22559)));   // the DOGE flags first
+    CHECK(!merged_daemon_target("NMC", "192.168.86.24", 22559, "", -1, "127.0.0.1", 8334).has_value());
+
     // Pre-existing rows: byte-identical to the old main_ltc.cpp lambdas.
     CHECK(p2p_magic_hex("LTC",  false, false, false) == "fbc0b6db");
     CHECK(p2p_magic_hex("ltc",  true,  false, false) == "fdd2c8f1");

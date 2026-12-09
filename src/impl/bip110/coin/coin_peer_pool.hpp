@@ -99,15 +99,41 @@ inline int64_t peer_resolve_backoff_sec(int failures)
     return std::min<int64_t>(s, 1800);
 }
 
+/// The explicit peers exempt from the pool's one-per-group rule, one per
+/// --peer entry as Core makes one addnode connection per entry: each IP
+/// literal entry here, and the first resolved address of a host-name entry
+/// (add_resolved_peers adds it).
+inline std::vector<NetService> exempt_peers(const std::vector<NetService>& explicit_peers)
+{
+    std::vector<NetService> out;
+    for (const auto& ns : explicit_peers)
+        if (!is_peer_hostname(ns))
+            out.push_back(ns);
+    return out;
+}
+
+inline bool is_exempt_peer(const std::vector<NetService>& exempt, const PeerEndpoint& ep)
+{
+    for (const auto& ns : exempt)
+        if (auto e = PeerEndpoint::from(ns); e && *e == ep)
+            return true;
+    return false;
+}
+
 /// Put `resolved` (the addresses of the host-name entry `host`) right after
 /// that entry in `list`, so they keep its place among the explicit peers; one
-/// already in the list is not added again. Returns the number added.
+/// already in the list is not added again. The first of them joins `exempt`
+/// (when given). Returns the number added.
 inline size_t add_resolved_peers(std::vector<NetService>& list, const NetService& host,
-                                 const std::vector<NetService>& resolved)
+                                 const std::vector<NetService>& resolved,
+                                 std::vector<NetService>* exempt = nullptr)
 {
     auto at = std::find(list.begin(), list.end(), host);
     if (at == list.end())
         return 0;
+    if (exempt && !resolved.empty()
+        && std::find(exempt->begin(), exempt->end(), resolved.front()) == exempt->end())
+        exempt->push_back(resolved.front());
     size_t added = 0;
     auto pos = std::next(at);
     for (const auto& r : resolved) {
