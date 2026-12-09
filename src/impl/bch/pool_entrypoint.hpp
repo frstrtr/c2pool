@@ -62,6 +62,7 @@
 #include "coin/embedded_daemon.hpp"
 #include "stratum/work_source.hpp"
 #include "config_pool.hpp"      // bch::PoolConfig::get_donation_script
+#include "network_plan.hpp"     // bch::plan_network (--offline: pins only, no listener)
 #include "coin/template_builder.hpp" // bch::coin::get_block_subsidy (display Current Payouts subsidy)
 #include "dashboard_pplns.hpp"  // bch::dashboard::pplns_payouts_current — pool-wide Current Payouts read-model (#1508, read-only)
 #include "dashboard_sharechain.hpp" // bch::dashboard window / delta / tip / share detail / stats (read-only)
@@ -153,7 +154,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // --explorer / --no-explorer: /api/explorer
                              // (direct local requests only) and its body
                              // store (default on; the store needs --http).
-                             bool explorer_enabled = true)
+                             bool explorer_enabled = true,
+                             // --offline (network_plan.hpp): the pins only, no
+                             // dial from the address store, no listener.
+                             bool offline = false)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -266,10 +270,16 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         LOG_INFO << "[BCH-POOL] " << config.pool()->m_bootstrap_addrs.size()
                  << " pinned sharechain peer(s) (--sharechain-addnode)";
     }
-    node.core::Server::listen(PoolConfig::P2P_PORT);
+    const NetworkPlan net_plan = plan_network(NetworkPlanInputs{coin_p2p_discover, offline});
+    if (!net_plan.sharechain_store_dials)
+        node.set_target_outbound_peers(0);   // --offline: the pins only
+    if (net_plan.sharechain_listener)
+        node.core::Server::listen(PoolConfig::P2P_PORT);
     // listen() logs a failed bind and returns; it does not throw. Report what
     // actually happened, so a failed bind is not followed by a "listening" line.
-    if (const auto bound = node.core::Server::listen_port_or_none())
+    if (!net_plan.sharechain_listener)
+        LOG_INFO << "[BCH-POOL] sharechain NOT listening (--offline), pinned peers only";
+    else if (const auto bound = node.core::Server::listen_port_or_none())
         LOG_INFO << "[BCH-POOL] sharechain listening :" << *bound
                  << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
                  << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
