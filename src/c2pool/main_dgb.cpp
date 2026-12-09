@@ -2511,7 +2511,8 @@ int run_node(const core::CoinParams& params, bool testnet,
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
-        mi->set_p2p_port(effective_p2p_port);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here
@@ -3617,6 +3618,7 @@ int main(int argc, char** argv)
         if (rc.file_set("daemon_rpc.auth_file"))     rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         // web.explorer: the file turns the explorer off or on unless the CLI
         // said either.
         if (!explorer_cli && rc.file_set("web.explorer")) {

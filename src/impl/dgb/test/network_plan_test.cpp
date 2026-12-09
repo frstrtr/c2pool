@@ -121,6 +121,10 @@ TEST(DgbNetworkPlan, MainDgbRunsOnThePlan)
     // The plan is made first in run_node, and discovery follows it.
     const auto plan_at = s.find("const dgb::NetworkPlan net_plan = dgb::plan_network(");
     ASSERT_NE(plan_at, std::string::npos);
+    EXPECT_NE(s.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;"), std::string::npos)
+        << "the settings-file key coin_p2p.offline is applied";
+    EXPECT_NE(s.find("mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));"), std::string::npos)
+        << "/node_info reports the bound sharechain port, 0 with none";
     const auto discover_at = s.find("coin_p2p_discover = net_plan.coin_discover;", plan_at);
     ASSERT_NE(discover_at, std::string::npos);
     const auto ioc_at = s.find("io::io_context ioc;", plan_at);
