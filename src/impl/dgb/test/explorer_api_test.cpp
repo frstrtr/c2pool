@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <map>
 #include <fstream>
 #include <optional>
 #include <regex>
@@ -358,12 +359,14 @@ TEST(DgbExplorer, ABodyBelowTheServedHeightsIsNotKept)
     EXPECT_EQ(dgb::coin::explorer_getblock(chain, ring, rx::kBlockHash, net).at("partial"), true);
 }
 
-// One mainnet header per algo (multishield_v4_kat_test.cpp's fixture,
-// heights 24155880..24155888), linked on block 111 in this order (the chain
-// takes them trusted: their ids are not mainnet's, their version, time and
-// bits are). Each block's pow_algo, bits and difficulty are its own;
-// getblockchaininfo carries each algo's last difficulty, and `difficulty` is
-// scrypt's though the tip is sha256d.
+// Mainnet headers (multishield_v4_kat_test.cpp's fixture, heights
+// 24155880..24155888) linked on block 111 in this order, two of them odo,
+// over a groestl header (not mainnet's: groestl is not among today's five).
+// The chain takes them trusted: their ids are not mainnet's, their version,
+// time and bits are. Each block's pow_algo, bits and difficulty are its own;
+// getblockchaininfo carries the last difficulty of each of the five algos
+// seen first from the tip (the upper odo's; not the groestl below them), and
+// `difficulty` is scrypt's though the tip is sha256d.
 TEST(DgbExplorer, EachAlgoHasItsNameBitsAndDifficulty)
 {
     struct Row {
@@ -371,9 +374,11 @@ TEST(DgbExplorer, EachAlgoHasItsNameBitsAndDifficulty)
         const char* algo;
     };
     const Row rows[] = {
-        {536874498u, 1788581092u, 0x1b061689u, "odo"},       // 24155880
+        {536871938u, 1788581080u, 0x1a3fb7a5u, "groestl"},   // not mainnet's
         {536872450u, 1788581160u, 0x1a020fbfu, "skein"},     // 24155881
         {536870914u, 1788581167u, 0x1a5f80dau, "scrypt"},    // 24155885
+        {536874498u, 1788581092u, 0x1b061689u, "odo"},       // 24155880
+        {536874498u, 1788581164u, 0x1b062685u, "odo"},       // 24155884
         {536872962u, 1788581158u, 0x1a1db51cu, "qubit"},     // 24155883
         {714605058u, 1788581187u, 0x190a11d9u, "sha256d"},   // 24155888
     };
@@ -405,11 +410,16 @@ TEST(DgbExplorer, EachAlgoHasItsNameBitsAndDifficulty)
     const auto info = dgb::coin::explorer_getblockchaininfo(chain, net, ring);
     EXPECT_EQ(info.at("pow_algo"), "sha256d");
     const auto& d = info.at("difficulties");
-    EXPECT_EQ(d.size(), std::size(rows)) << "five algos at a time; block 111's scrypt is not the last scrypt";
-    for (const auto& r : rows) {
-        SCOPED_TRACE(r.algo);
-        ASSERT_TRUE(d.contains(r.algo));
-        EXPECT_NEAR(d.at(r.algo).get<double>(), core_difficulty(r.bits), core_difficulty(r.bits) * 1e-12);
+    const std::map<std::string, uint32_t> last_bits{
+        {"sha256d", 0x190a11d9u}, {"qubit", 0x1a1db51cu}, {"odo", 0x1b062685u},
+        {"scrypt", 0x1a5f80dau},  {"skein", 0x1a020fbfu}};
+    EXPECT_EQ(d.size(), last_bits.size()) << "five algos at a time";
+    EXPECT_FALSE(d.contains("groestl")) << "an algo below the five seen first";
+    for (const auto& [algo, bits] : last_bits) {
+        SCOPED_TRACE(algo);
+        ASSERT_TRUE(d.contains(algo));
+        EXPECT_NEAR(d.at(algo).get<double>(), core_difficulty(bits), core_difficulty(bits) * 1e-12)
+            << "not the algo's last header (block 111's scrypt, or the lower odo)";
     }
     const double scrypt = core_difficulty(0x1a5f80dau);
     EXPECT_NEAR(info.at("difficulty").get<double>(), scrypt, scrypt * 1e-12) << "scrypt's, not the tip's";
