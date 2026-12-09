@@ -349,6 +349,8 @@ void Actual::HANDLER(remember_tx)
             return;
         }
 
+        // reconstruct_won_block reads m_known_txs on the compute thread.
+        std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
         if (!m_known_txs.contains(tx_hash))
         {
             m_known_txs.emplace(tx_hash, std::move(full_tx));
