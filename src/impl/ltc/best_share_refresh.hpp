@@ -9,21 +9,26 @@
 // tip-driven dashboard feeds and one more window drop. The IO phase that
 // calls this does not wait for the dashboard.
 //
-// Order against the web server's tip caches:
-//   - a refresh on the debounce's leading edge queues its caches inside the
-//     call, so the feeds run behind them: the window feed is built with the
-//     tip's PPLNS snapshot in, and the drop removes a window body an HTTP
-//     read built before it;
-//   - a change coalesced into the 300 ms debounce window refreshes nothing in
-//     the call: its feeds may run ahead of the trailing refresh's caches,
-//     and the window feed then carries the PPLNS snapshots cached so far (the
-//     dashboard reads pplns_current for a share without one).
+// Order against the web server's tip caches: none is guaranteed.
+//   - A refresh on the debounce's leading edge queues its caches inside the
+//     call, ahead of the feeds handler. When both passes complete at their
+//     first run, the window feed is built with the tip's PPLNS snapshot in,
+//     and the drop removes a window body an HTTP read built before it.
+//   - The two passes retry independently. When the web server's pass meets a
+//     busy probe and this one does not, the feeds run first.
+//   - A change coalesced into the 300 ms debounce window refreshes nothing in
+//     the call: its feeds may run ahead of the trailing refresh's caches.
+// In the last two cases the window feed carries the PPLNS snapshots cached
+// so far (the dashboard reads pplns_current for a share without one).
 //
 // The pass (core/latest_event_pass.hpp): only the latest change's handler
-// runs it. On a busy tip feed (a think() cycle holds the tracker lock, every
-// feed would cache its empty busy answer) it runs nothing and runs again
-// LatestEventPass::kRetryInterval later; busy after the feeds, it runs again
-// and replaces them. Header-only, fenced to src/impl/ltc/.
+// runs it. A busy tip feed means a think() cycle holds the tracker lock and
+// every feed would cache its empty busy answer. Busy at the probe before the
+// feeds: nothing runs. Busy at the probe after them: some feeds may hold a
+// busy answer. In both cases the pass runs again
+// LatestEventPass::kRetryInterval later. A cycle that takes and releases the
+// lock between the two probes is not seen. Header-only, fenced to
+// src/impl/ltc/.
 // ============================================================================
 
 #include <core/latest_event_pass.hpp>

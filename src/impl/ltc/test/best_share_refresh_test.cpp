@@ -142,7 +142,7 @@ TEST(LtcBestShareRefresh, ABusySharechainAsksNoFeedAndThePassRunsAgain)
 }
 
 // The cycle takes the lock inside the pass: its feeds may hold busy answers,
-// so the pass runs again and replaces them.
+// so the pass runs again.
 TEST(LtcBestShareRefresh, ASharechainBusyInsideThePassRunsItAgain)
 {
     std::vector<std::string> log;
