@@ -136,6 +136,8 @@ void print_banner(const char* argv0)
         "                       fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
         "                       \"/\", JSON /node_info for health probes)\n"
+        "  --dashboard-dir PATH the dashboard's static files (default: web-static,\n"
+        "                       relative to the working directory)\n"
         "  --analytics-id ID    Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         "                       off by default. Every HTML page --http serves then shows\n"
         "                       a consent bar; only after a visitor accepts are GA4\n"
@@ -262,7 +264,8 @@ int run_embedded(bool coin_p2p_discover,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
                  const std::string& coin_externalip = std::string(),
-                 bool offline = false)
+                 bool offline = false,
+                 const std::string& dashboard_dir = "web-static")
 {
     core::log::Logger::init();
     if (offline)
@@ -2142,10 +2145,11 @@ int run_embedded(bool coin_p2p_discover,
         // script is set separately on the work_source above.
         if (!donation_address.empty())
             mi->set_payout_address(donation_address);
-        // Point static serving at the on-disk frontend (CWD-relative, same as
-        // btc/dgb): "/" -> web-static/dashboard.html. The deploy pairs a
-        // web-static copied from THIS commit next to the binary/CWD.
-        web_server->set_dashboard_dir("web-static");
+        // Static serving from the on-disk frontend: --dashboard-dir (default
+        // "web-static", relative to the working directory); "/" ->
+        // <dir>/dashboard.html. The deploy pairs a web-static copied from THIS
+        // commit.
+        web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Node fee card — configured node-owner fee percent.
         mi->set_pool_fee_percent(node_owner_fee_pct);
@@ -3176,6 +3180,9 @@ int main(int argc, char** argv)
     // exposing it is safe; --no-explorer disables both the gate and raw-block
     // retention). Consumed by explorer.py --coin bip110 --c2pool ...
     bool explorer_enabled = true;
+    // --dashboard-dir PATH: the dashboard's static files (default web-static,
+    // relative to the working directory).
+    std::string dashboard_dir = "web-static";
     {
         namespace cs = c2pool::settings;
         cs::ResolvedConfig rc;
@@ -3297,6 +3304,7 @@ int main(int argc, char** argv)
         else if (arg == "--serve-mempool-txs") { serve_mempool_txs = true; }
         else if (arg == "--no-serve-mempool-txs") { serve_mempool_txs = false; }
         else if (arg == "--bip110-sharechain") { sharechain_enabled = true; }
+        else if (arg == "--dashboard-dir" && i + 1 < argc) { dashboard_dir = argv[++i]; }
         else if (arg == "--explorer") { explorer_enabled = true; }
         else if (arg == "--no-explorer") { explorer_enabled = false; }
         else if (arg == "--sharechain-addnode" && i + 1 < argc) {
@@ -3332,7 +3340,7 @@ int main(int argc, char** argv)
                                                       explicit_peers.size(), sharechain_addnodes.size()});
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
-        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline);
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline, dashboard_dir);
     }
 
     print_banner(argv[0]);
