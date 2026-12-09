@@ -1692,7 +1692,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # requests, first body folded once, duplicates and caps, the stall fallback.
     add_executable(test_dash_p2p_node test_dash_p2p_node.cpp test_dash_coin_p2p_client.cpp test_dash_coin_peer_manager.cpp test_dash_coin_p2p_pool.cpp test_dash_qrinfo_wire.cpp test_dash_coin_peer_rearm.cpp test_dash_replay_bulk_fetch.cpp test_dash_spork.cpp test_dash_bulk_local_primary_kat.cpp test_dash_restart_reorg_supersede_kat.cpp test_dash_supersede_hint_equivalence.cpp test_dash_clean_drop_tails.cpp test_dash_drop_tails_bench.cpp test_dash_cmpct_client.cpp test_dash_tip_body_fanout.cpp)
     target_compile_definitions(test_dash_p2p_node PRIVATE
-        DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+        DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+        DASH_NODE_CPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.cpp")
     target_link_libraries(test_dash_p2p_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_block_replay   # E1: coin/vendor/blockencodings.cpp — the full p2p Handler
