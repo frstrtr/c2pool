@@ -1,0 +1,100 @@
+secp256k1-zkp, vendored from litecoind (unmodified)
+===================================================
+
+What:      the secp256k1-zkp library litecoind builds and links for MWEB
+           (Pedersen commitments, bulletproofs, Schnorr batch verification,
+           generators, aggsig). Litecoin Core keeps it in-tree at
+           src/secp256k1-zkp; there is no separate upstream repository pin.
+Upstream:  https://github.com/litecoin-project/litecoin
+Release:   v0.21.5.8 (tag object ee2aea3fc3fd95213d1a041d561b52e07ae6dc63)
+Commit:    ec1b6489a900d09cf5991e220dce089c77a232a2
+Path:      src/secp256k1-zkp
+Git tree:  55a3b6c49cfa3702ff22afbe6605217e475d9773
+           (git rev-parse ec1b6489a900d09cf5991e220dce089c77a232a2:src/secp256k1-zkp)
+License:   MIT, upstream/COPYING (verbatim copy: third_party/licenses/secp256k1-zkp.LICENSE)
+
+Source archive the tree was taken from:
+  https://github.com/litecoin-project/litecoin/archive/ec1b6489a900d09cf5991e220dce089c77a232a2.tar.gz
+  sha256 5acb39f038600ededb7e3e6d326bddbec61648c88ce3a2d561eb8e908bbafd25 (6585454 bytes)
+  GitHub generates archives on request and does not promise stable bytes;
+  the git tree id above is the pin that stays checkable.
+
+Difference to the litecoind v0.21.4 tree (1673a85cb4d90a80e28209a7c4d33422dab1439c,
+the release the canary referee runs): litecoin commit d7ab03d31c22, "secp256k1-zkp:
+release scratch frames on invalid proofs": two secp256k1_scratch_deallocate_frame
+calls on the return-0 paths of secp256k1_bulletproof_rangeproof_verify_impl, plus
+a test. Accept/reject results are the same in both trees.
+
+Layout
+------
+  upstream/         the tree above, byte for byte, minus one file (below);
+                    its own git tree id is 59433765e130d52fa8be6612a27ed5aceb7e4b69
+                    (git rev-parse HEAD:src/impl/ltc/third_party/secp256k1-zkp/upstream)
+  MANIFEST          per file: git mode, git blob id, sha256, path; "x" = not vendored
+  verify.py         checks upstream/ against MANIFEST and rebuilds the git tree id
+  verify_manifest.cmake
+                    build-time sha256 check (runs before the library compiles)
+  CMakeLists.txt    c2pool's build of the static library ltc_secp256k1_zkp
+  PROVENANCE.txt    this file
+CMakeLists.txt, verify.py, verify_manifest.cmake and this file are c2pool's
+own (AGPL-3.0-or-later); upstream/ stays MIT.
+
+Not vendored
+------------
+  src/tests.c       upstream's test runner; not built by c2pool. Its comment
+                    at line 1114 (on the Sage responses) matches a marker in
+                    ci/attribution-patterns.txt, which the attribution gate
+                    applies to every added line. Its blob id and sha256 stay in
+                    MANIFEST so the tree id can be rebuilt.
+
+Verify
+------
+  Offline, against MANIFEST (exit 0 = every vendored file matches, no extra
+  file, the tree id rebuilt from MANIFEST is 55a3b6c4... and the one rebuilt
+  from the vendored entries is 59433765...):
+      python3 src/impl/ltc/third_party/secp256k1-zkp/verify.py
+  Against upstream (needs the archive or a clone):
+      curl -L -o lc.tgz <archive URL above> && sha256sum lc.tgz
+      mkdir lc && tar -xzf lc.tgz -C lc
+      python3 src/impl/ltc/third_party/secp256k1-zkp/verify.py \
+          --upstream lc/litecoin-ec1b6489a900d09cf5991e220dce089c77a232a2/src/secp256k1-zkp
+  or, with a clone:
+      git -C litecoin rev-parse ec1b6489a900d09cf5991e220dce089c77a232a2:src/secp256k1-zkp
+      git -C litecoin ls-tree -r ec1b6489a900d09cf5991e220dce089c77a232a2 src/secp256k1-zkp
+  (blob ids = MANIFEST column 2).
+  .gitattributes sets -text on upstream/** so checkouts keep the bytes.
+
+Build configuration
+-------------------
+litecoind (configure.ac line 1775) configures it with
+  --disable-shared --with-pic --enable-benchmark=no --with-bignum=no
+  --enable-module-generator --enable-module-recovery --enable-module-commitment
+  --enable-module-bulletproof --enable-module-aggsig --enable-module-schnorrsig
+  --enable-module-extrakeys --enable-experimental --disable-jni
+  --disable-openssl-tests
+CMakeLists.txt passes the defines that produces: SECP256K1_BUILD, USE_NUM_NONE,
+USE_FIELD_INV_BUILTIN, USE_SCALAR_INV_BUILTIN, ENABLE_MODULE_{GENERATOR,RECOVERY,
+COMMITMENT,BULLETPROOF,AGGSIG,SCHNORRSIG,EXTRAKEYS}; with __int128:
+HAVE___INT128, USE_FIELD_5X52, USE_SCALAR_4X64 (else USE_FIELD_10X26,
+USE_SCALAR_8X32); USE_ASM_X86_64 when upstream's SECP_64BIT_ASM_CHECK snippet
+compiles. HAVE_CONFIG_H is not defined, so the stale upstream
+libsecp256k1-config.h files are never read. Not set: USE_ENDOMORPHISM
+(litecoind default off), USE_ECMULT_STATIC_PRECOMPUTATION (the ecmult_gen table
+is computed at context creation by the same code instead of by gen_context at
+build time).
+
+Use
+---
+ltc_secp256k1_zkp is EXCLUDE_FROM_ALL and today only the KAT ltc_mweb_zkp_kat
+(src/impl/ltc/test/mweb_zkp_kat_test.cpp) links it. It exports the secp256k1_*
+C API of this 2021-era tree; c2pool binaries also link the system libsecp256k1,
+whose secp256k1_* names overlap with different signatures. Linking both into
+one binary needs the exported names prefixed first (docs/design/ltc-mweb-native.md,
+phase 1).
+
+Bumping the pin
+---------------
+Extract the new litecoind tree, then
+    python3 verify.py --write-manifest <new src/secp256k1-zkp> --commit <sha>
+copy it over upstream/ (minus the EXCLUDED files in verify.py), update this file
+and rerun ltc_mweb_zkp_kat.

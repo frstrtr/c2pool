@@ -771,6 +771,19 @@ if (BUILD_TESTING)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
 endif()
 
+if (BUILD_TESTING AND GTest_FOUND)
+    # mweb_zkp_kat_test.cpp: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) verifies the bulletproofs of the
+    # MWEB outputs of mainnet block 3200603 with litecoind's verify call. Its own
+    # executable, listed in build.yml: it links ltc_secp256k1_zkp and nothing
+    # that links the system libsecp256k1 (see the library's CMakeLists.txt), so
+    # it cannot be folded into share_test.
+    add_executable(ltc_mweb_zkp_kat mweb_zkp_kat_test.cpp)
+    target_link_libraries(ltc_mweb_zkp_kat PRIVATE
+        ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+    gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ci-allowlist-exempt: ltc_embedded_bootstrap_gate  -- LIVE network gate; built +
 # run ONLY by .github/workflows/ltc-embedded-bootstrap-live-gate.yml (real DNS +
