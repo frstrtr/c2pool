@@ -802,9 +802,8 @@ std::vector<bip110::pool::ShareType> NodeImpl::handle_get_share(std::vector<uint
 void NodeImpl::register_template_txs(const uint256& share_hash,
                                      const nlohmann::json& template_txs)
 {
-    // Decode the GBT transactions[] (`data` = with-witness hex) OUTSIDE the node
-    // lock — the hex parse is the heavy part and must never run under
-    // m_tracker_mutex. Fail CLOSED on a malformed entry (retain nothing) rather
+    // Decode the GBT transactions[] (`data` = with-witness hex) before the
+    // m_known_txs change, which runs on the IO thread. Fail CLOSED on a malformed entry (retain nothing) rather
     // than poison the retention window.
     std::vector<coin::MutableTransaction> mtxs;
     try {

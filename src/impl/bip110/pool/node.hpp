@@ -15,7 +15,6 @@
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
-#include <core/known_txs_eviction.hpp>
 #include <sharechain/prepared_list.hpp>
 #include <c2pool/storage/sharechain_storage.hpp>
 
@@ -75,7 +74,7 @@ protected:
     // m_max_known_txs instead of the old wholesale clear() (which dropped every
     // forwardable tx byte at once -> canonical "referenced unknown transaction"
     // disconnect). Tx-forwarding only; no consensus/mint state. See
-    // core::evict_known_txs_to_cap (core/known_txs_eviction.hpp).
+    // bip110::pool::enforce_known_txs_cap (pool/known_txs_retention.hpp).
     std::deque<uint256> m_known_txs_order;
 
     // F3 template-tx retention window (bip110::pool::retain_template_txs). Rolling
@@ -85,8 +84,8 @@ protected:
     // new-tx stays forwardable (the F3 backable invariant). IO thread only,
     // like m_known_txs. Template txs are lifecycle-owned by this
     // window (erased only when they fall out of every retained set) and are
-    // deliberately NOT enrolled in m_known_txs_order, so the global cap eviction
-    // and this window never fight over the same entries. Tx-forwarding only.
+    // NOT enrolled in m_known_txs_order; the cap eviction skips every tx the
+    // window holds, a peer-learned one included. Tx-forwarding only.
     std::deque<std::set<uint256>> m_template_recent_sets;
     static constexpr std::size_t kTemplateRetainCap = 8;
 
@@ -449,11 +448,10 @@ public:
 
     /// F3: retain a freshly-minted share's TEMPLATE tx set so every referenced
     /// new-tx is forwardable (remember_tx) and the share is backable. Called
-    /// from create_share_fn on the stratum thread; it hands us the template tx
-    /// set (GBT transactions[] json) and NOTHING else — ownership of m_known_txs
-    /// stays here, and this takes m_tracker_mutex internally (the heavy hex
-    /// decode happens BEFORE the lock). See DASH #828: unlocked cross-thread
-    /// reads of node-owned structures racing think() are a live crash class.
+    /// from create_share_fn (the stratum submit, on the IO thread) with the
+    /// template tx set (GBT transactions[] json) and NOTHING else. The hex
+    /// decode runs in the caller's thread; the change to m_known_txs runs on
+    /// the IO thread (inline there, else posted to m_context).
     void register_template_txs(const uint256& share_hash,
                                const nlohmann::json& template_txs);
 

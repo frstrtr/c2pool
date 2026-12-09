@@ -25,7 +25,9 @@
 //       no lock guards it; register_template_txs posts from other threads;
 //       the handlers go through store_known_tx / find_known_tx;
 //   [9] the template window: its txs count toward neither the cap nor the
-//       eviction; a learned tx the window also holds stays.
+//       eviction; a learned tx the window also holds stays; the order list
+//       stays within 2 x the cache + 1024 when the window rotates learned
+//       txs out behind an old learned tx.
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_known_txs_cap_checks().
@@ -44,6 +46,7 @@
 
 #include <boost/asio.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <memory>
@@ -404,6 +407,23 @@ int run_bip110_known_txs_cap_checks()
             kexpect("[9] a learned tx the window also holds stays; the older learned go",
                     known.contains(tx_hash(5)) && !known.contains(tx_hash(4)) && !known.contains(tx_hash(6))
                         && newest && ev == 89 && known.size() == 11);
+        }
+        {
+            // An old learned tx at the front; 20,000 later learned txs pass
+            // through a template and leave with the window rotation.
+            std::map<uint256, int> known;
+            std::deque<uint256> order;
+            learn(known, order, 1);
+            std::size_t max_order = 0;
+            for (uint64_t i = 2; i <= 20'001; ++i) {
+                learn(known, order, i);
+                known.erase(tx_hash(i));   // retain_template_txs rotated it out
+                bip110::pool::enforce_known_txs_cap(known, order, Window{}, kWinCap);
+                max_order = std::max(max_order, order.size());
+            }
+            kexpect("[9] the order list stays within 2 x the cache + 1024",
+                    known.size() == 1 && max_order <= 2 * known.size() + 1024 + 1);
+            kexpect("[9] the old learned tx stays at the front", !order.empty() && order.front() == tx_hash(1));
         }
     }
     {
