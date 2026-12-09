@@ -7494,3 +7494,333 @@ TEST(DashMnBridgeCursor, LiveFollowRecordCarriesNoBridgeLedgers)
     EXPECT_EQ(r2.h.lane.ban_state_measured_at(), 0u);
     EXPECT_EQ(r2.h.lane.unmeasured_revives(), 0u);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// THE RESUME FOLD (#2219). A restored cursor that stands on the header tip has
+// no body to replay, so its set held until the next block. With the
+// ready-peers seam wired and a coin-P2P peer handshaked, the lane asks for the
+// masternode list AS OF the restored cursor, and the DIP-4-authenticated reply
+// ends the HOLD. Each KAT names the master behaviour or the mutant of this
+// change that turns it red.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+/// Process 1: replay 1519544..1519545 and publish, leaving the record at
+/// h=1519545 that every KAT below resumes from. Returns the published set.
+std::vector<std::pair<uint256, MNState>> run_first_process(
+    const MnBridgeCursorStore& store)
+{
+    CursorRun a(&store, 1519545);
+    a.run();
+    EXPECT_TRUE(a.h.published) << a.h.lane.status();
+    return a.h.published_set;
+}
+
+/// Process 2 over that record, with the per-height fold seams and the
+/// ready-peers seam wired as main_dash wires them. A fold request is answered
+/// from make_snapshot() attesting every masternode exactly as the restored set
+/// holds it, so an authenticated reply moves no validity bit; `bad_root` makes
+/// the header's merkle root disagree with the reply.
+struct ResumeFoldRun {
+    CursorRun r;
+    size_t peers{0};
+    bool   answer{true};      // answer a fold request inline
+    bool   bad_root{false};   // the header's merkle root disagrees with the reply
+    std::vector<uint256> asked;                      // fold requests, in order
+    std::map<uint256, HistoricalSnapshot> served;    // block hash -> reply
+    std::vector<std::pair<uint256, bool>> attest;
+
+    ResumeFoldRun(const MnBridgeCursorStore* store, uint32_t tip,
+                  const std::vector<std::pair<uint256, MNState>>& restored)
+        : r(store, tip)
+    {
+        for (const auto& [hash, st] : restored) attest.emplace_back(hash, st.isValid);
+        auto& lane = r.h.lane;
+        lane.set_ready_peers_fn([this]() -> size_t { return peers; });
+        lane.set_merkle_root_at_fn(
+            [this](const uint256& bh) -> std::optional<uint256> {
+                auto it = served.find(bh);
+                if (it == served.end()) return std::nullopt;
+                if (bad_root) return uint256S(kQ6);
+                return it->second.merkle_root;
+            });
+        lane.set_request_snapshot_fn([this](const uint256& bh) {
+            asked.push_back(bh);
+            if (answer) deliver(bh);
+        });
+    }
+
+    /// The reply for the block named `bh`, dated at the height our header
+    /// chain holds it at.
+    const HistoricalSnapshot& reply_for(const uint256& bh)
+    {
+        auto it = served.find(bh);
+        if (it != served.end()) return it->second;
+        uint32_t height = 0;
+        for (const auto& [ht, hh] : r.h.headers)
+            if (hh == bh) height = ht;
+        return served.emplace(bh, make_snapshot(bh, height, attest)).first->second;
+    }
+
+    bool deliver(const uint256& bh)
+    {
+        return r.h.lane.on_historical_snapshot(reply_for(bh).diff);
+    }
+};
+
+} // namespace
+
+// ── K1. Cursor ON the tip, a peer ready, no new block: the lane asks for the
+// list at the restored cursor and the authenticated reply ends the HOLD. The
+// published set is byte-identical to the one the first process published.
+// Red on master (no list is ever asked for at a restored cursor, so the set
+// holds until the next block) and on the mutant "maybe_arm_resume_fold()
+// returns false".
+TEST(DashMnResumeFold, CursorAtTheTipWithAPeerReadyPublishesOnTheFoldReply)
+{
+    TempCursorStore cs("rf-tip");
+    const auto before = run_first_process(cs.store);
+    ASSERT_TRUE(cs.exists());
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.peers = 1;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    ASSERT_EQ(lane.restored_at(), 1519545u);
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(f.asked[0], synth_block_hash(1519545))
+        << "the list must be asked for AS OF the restored cursor";
+    EXPECT_TRUE(f.r.h.requested.empty()) << "no block body is needed";
+    EXPECT_EQ(lane.replay_applied(), 0u);
+    EXPECT_EQ(lane.folds_applied(), 1u);
+    EXPECT_FALSE(lane.resume_fold_pending());
+    EXPECT_FALSE(lane.resume_verification_pending());
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519545u);
+    EXPECT_NE(lane.status().find("fold at the restored cursor"), std::string::npos)
+        << "the publish must name what falsified the restored set: "
+        << lane.status();
+
+    const auto want = as_map(before);
+    const auto got  = as_map(f.r.h.published_set);
+    ASSERT_EQ(got.size(), want.size());
+    for (const auto& [hash, st] : want) {
+        ASSERT_TRUE(got.count(hash)) << hash.GetHex().substr(0, 16);
+        EXPECT_EQ(mnstate_bytes(got.at(hash)), mnstate_bytes(st))
+            << "the resume fold changed " << hash.GetHex().substr(0, 16);
+    }
+}
+
+// ── K2. With no handshaked peer nothing is asked: the getmnlistd would go
+// nowhere. The first handshake is seen by service_tick() and the fold is
+// asked then, with the tip unchanged.
+// Red on the mutant "the m_ready_peers() == 0 test in maybe_arm_resume_fold()
+// removed" (one ask with zero peers) and on the mutant "the
+// maybe_arm_resume_fold() call in service_tick() removed" (no ask after the
+// handshake).
+TEST(DashMnResumeFold, ZeroReadyPeersAsksNothingThenTheFirstHandshakeAsks)
+{
+    TempCursorStore cs("rf-peers");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.cursor_restored()) << lane.restore_verdict();
+    EXPECT_TRUE(f.asked.empty()) << "asked with zero handshaked peers";
+    EXPECT_FALSE(lane.snapshot_pending());
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_FALSE(f.r.h.published);
+    EXPECT_NE(lane.waiting_for().find("resume-falsification@h=1519545"),
+              std::string::npos)
+        << lane.waiting_for();
+
+    lane.service_tick();
+    EXPECT_TRUE(f.asked.empty()) << "still no handshaked peer";
+
+    f.peers = 1;   // the first handshake completes; the tip has not moved
+    lane.service_tick();
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(f.asked[0], synth_block_hash(1519545));
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519545u);
+    EXPECT_EQ(lane.replay_applied(), 0u);
+}
+
+// ── K3. The tip moves while the resume fold is outstanding: the fold is
+// dropped and the ordinary path applies the new block, whose coinbase check
+// ends the HOLD. Dropping it is not a degraded fold point, and a late reply to
+// it is still claimed and never folded.
+// Red on the mutant "the abandon_resume_fold() call in pump() removed": the
+// lane stays paused behind the resume fold and asks for no body.
+TEST(DashMnResumeFold, TipMoveDropsTheOutstandingFoldAndTheBlockEndsTheHold)
+{
+    TempCursorStore cs("rf-tipmove");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.peers  = 1;
+    f.answer = false;   // the peer has not answered yet
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    ASSERT_TRUE(lane.snapshot_pending());
+    ASSERT_TRUE(lane.resume_fold_pending());
+    EXPECT_TRUE(f.r.h.requested.empty());
+    EXPECT_FALSE(f.r.h.published);
+
+    // A drive with the tip unchanged keeps waiting and asks for nothing more.
+    lane.pump();
+    EXPECT_EQ(f.asked.size(), 1u);
+    EXPECT_TRUE(lane.resume_fold_pending());
+
+    // The next block's header arrives. The tip fold that follows the applied
+    // block is answered inline.
+    f.answer = true;
+    f.r.h.tip = 1519546;
+    lane.pump();
+
+    EXPECT_FALSE(lane.resume_fold_pending());
+    ASSERT_EQ(f.r.h.requested.size(), 1u) << lane.status();
+    EXPECT_EQ(f.r.h.requested[0], 1519546u);
+    EXPECT_EQ(lane.replay_applied(), 1u);
+    EXPECT_FALSE(lane.resume_verification_pending());
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519546u);
+    ASSERT_EQ(f.asked.size(), 2u);
+    EXPECT_EQ(f.asked[1], synth_block_hash(1519546));
+    EXPECT_EQ(lane.abandoned_folds(), 0u) << "the resume fold is not a fold point";
+    EXPECT_EQ(lane.status().find("ABANDONED"), std::string::npos) << lane.status();
+
+    // The reply for the restored height finally arrives: claimed, not folded.
+    const uint32_t folds = lane.folds_applied();
+    EXPECT_TRUE(f.deliver(synth_block_hash(1519545)))
+        << "a late reply to the dropped resume fold must stay claimed";
+    EXPECT_EQ(lane.folds_applied(), folds);
+}
+
+// ── K4. The body of the block after the restored cursor reaches the lane
+// before the tip-change drive does: the resume fold is dropped and the body is
+// applied, not discarded behind the fold pause.
+// Red on the mutant "the abandon_resume_fold() call in on_block_connected()
+// removed": the body is dropped by the pause and nothing is applied.
+TEST(DashMnResumeFold, BodyArrivingFirstDropsTheOutstandingFoldAndIsApplied)
+{
+    TempCursorStore cs("rf-body");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.peers  = 1;
+    f.answer = false;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_TRUE(lane.resume_fold_pending()) << lane.status();
+
+    f.answer = true;
+    f.r.h.tip = 1519546;   // the header is held; pump() has not run for it yet
+    lane.on_block_connected(f.r.h.blocks.at(1519546), 1519546);
+
+    EXPECT_FALSE(lane.resume_fold_pending());
+    EXPECT_EQ(lane.replay_applied(), 1u) << lane.status();
+    EXPECT_EQ(lane.cursor_height(), 1519546u);
+    EXPECT_FALSE(lane.resume_verification_pending());
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519546u);
+    EXPECT_EQ(lane.abandoned_folds(), 0u);
+}
+
+// ── K5. A resume-fold reply that fails DIP-4 client verification is dropped
+// and the HOLD stays: nothing is published, the lane does not fail closed, the
+// persisted record is kept, and the resume fold is not asked again. The next
+// applied block still ends the HOLD.
+// Red on the mutant "the resume branch of the failed-verification path in
+// on_historical_snapshot() removed" (the lane fails closed and erases the
+// record, as an unauthenticated fold-point reply does) and on the mutant
+// "the m_resume_fold_asked test in maybe_arm_resume_fold() removed" (the
+// refused fold is asked again on every drive).
+TEST(DashMnResumeFold, UnauthenticatedResumeFoldReplyKeepsTheHoldAndTheRecord)
+{
+    TempCursorStore cs("rf-auth");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519545, before);
+    f.peers    = 1;
+    f.bad_root = true;
+    f.r.run();
+
+    auto& lane = f.r.h.lane;
+    ASSERT_EQ(f.asked.size(), 1u) << lane.status();
+    EXPECT_EQ(lane.state(), MnCheckpointLane::State::Bridging) << lane.status();
+    EXPECT_FALSE(f.r.h.published);
+    EXPECT_TRUE(lane.resume_verification_pending());
+    EXPECT_EQ(lane.folds_applied(), 0u);
+    EXPECT_FALSE(lane.snapshot_pending());
+    EXPECT_FALSE(lane.resume_fold_pending());
+    EXPECT_TRUE(cs.exists()) << "a refused reply must not erase the record";
+    EXPECT_NE(lane.waiting_for().find("resume-falsification@h=1519545"),
+              std::string::npos)
+        << lane.waiting_for();
+
+    // One resume fold per restore: the HOLD now waits for the next block.
+    lane.service_tick();
+    lane.pump();
+    EXPECT_EQ(f.asked.size(), 1u);
+
+    // The next block ends the HOLD.
+    f.bad_root = false;
+    f.r.h.tip  = 1519546;
+    lane.pump();
+    EXPECT_FALSE(lane.resume_verification_pending());
+    ASSERT_TRUE(f.r.h.published) << lane.status();
+    EXPECT_EQ(f.r.h.published_as_of, 1519546u);
+    EXPECT_EQ(lane.replay_applied(), 1u);
+}
+
+// ── K6. A restored cursor BELOW the tip asks for no resume fold: the first
+// applied body falsifies the set, as before. The body request dies locally
+// here (no route to any peer) while a peer is handshaked, so the
+// cursor-equals-tip test is the only guard left standing.
+// Red on the mutant "the m_restored_at != tip test in maybe_arm_resume_fold()
+// removed": service_tick() asks for the list at h=1519545.
+TEST(DashMnResumeFold, CursorBelowTheTipAsksForNoResumeFold)
+{
+    TempCursorStore cs("rf-below");
+    const auto before = run_first_process(cs.store);
+
+    ResumeFoldRun f(&cs.store, 1519546, before);
+    f.peers = 1;
+    auto& h = f.r.h;
+    bool route = false;
+    h.lane.set_request_block_fn([&h, &route](uint32_t ht) {
+        h.requested.push_back(ht);
+        if (!route) return false;
+        auto it = h.blocks.find(ht);
+        if (it != h.blocks.end()) h.lane.on_block_connected(it->second, ht);
+        return true;
+    });
+    f.r.run();
+
+    ASSERT_TRUE(h.lane.cursor_restored()) << h.lane.restore_verdict();
+    ASSERT_EQ(h.lane.restored_at(), 1519545u);
+    h.lane.service_tick();
+    h.lane.service_tick();
+    EXPECT_TRUE(f.asked.empty())
+        << "a fold was asked for at a restored cursor below the tip";
+    EXPECT_FALSE(h.published);
+    EXPECT_TRUE(h.lane.resume_verification_pending());
+
+    // The route comes back: the body is applied and its coinbase check ends
+    // the HOLD. The only fold asked is the tip fold after that block.
+    route = true;
+    h.lane.service_tick();
+    ASSERT_TRUE(h.published) << h.lane.status();
+    EXPECT_EQ(h.published_as_of, 1519546u);
+    EXPECT_EQ(h.lane.replay_applied(), 1u);
+    ASSERT_EQ(f.asked.size(), 1u);
+    EXPECT_EQ(f.asked[0], synth_block_hash(1519546));
+}
