@@ -207,13 +207,23 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 /// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
 /// /merged_broadcaster_status "peers") for a viewer that is not direct local.
 /// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
-/// included: a coin peer list names the hosts this node talks to. In each
-/// object row, the string value of an address key (addr, address, addrlocal,
-/// addrbind, host, ip, endpoint) becomes its core::mask_ip_endpoint() token,
-/// a host name too; any other string value that is an IP literal becomes its
-/// token as well. "" and the literal "private" (a row with no routable
-/// address) are kept. Rows that are not objects, and a value that is not an
-/// array, are left as they are.
+/// included: a coin peer list names the hosts this node talks to. The rule
+/// holds at every depth: objects and arrays inside the rows are walked, and a
+/// value that is not an array is walked from its top.
+///   - The string value of an address key (addr, address, addrlocal,
+///     addrbind, host, ip, endpoint, peer, remote) becomes its
+///     core::mask_ip_endpoint() token, a host name too.
+///   - Any other string that is an IP endpoint (an object value or an array
+///     element) becomes its token as well.
+///   - Under an address key a value that is not a string (a number, an
+///     object such as PeerEndpoint's {"host","port"}, an array) is null.
+///   - An object key that is an IP endpoint or "name:port" becomes its token.
+///   - "" and the literal "private" (a row with no routable address) are kept,
+///     and so are numbers, booleans, null and other strings under other keys.
+/// Known limit: NetService::to_string() writes an IPv6 peer as
+/// "2001:db8::5:9999" (no brackets), and the producers put it under "addr".
+/// Its token is taken over the whole string, port included: the value is
+/// masked, but its token is not the token of "[2001:db8::5]:9999".
 void mask_coin_peer_rows(nlohmann::json& rows);
 
 /// Best-tip snapshot of the sharechain.
