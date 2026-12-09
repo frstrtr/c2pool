@@ -1,49 +1,73 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ---------------------------------------------------------------------------
-// #965 call-site pin for main_ltc.cpp's stratum.bind split (host_port_args.hpp):
-// "[HOST:]PORT", only the port is used. v4 / host-name values give the port
-// as before; "[v6]:PORT" gives the port; an unbracketed value with two or more
-// colons is a host with no port and leaves the port unchanged. Rides the
-// allowlisted share_test executable.
+// #965 call-site pin for main_ltc.cpp's sharechain seed nodes (-n and the YAML
+// seed_nodes list), ltc::parse_seed_node (host_port_args.hpp): HOST:PORT or
+// [V6]:PORT, port required. v4 / host-name values give the host and the
+// std::stoi port they gave before; a value without a port, an unbracketed
+// value with two or more colons, a malformed bracket and a port std::stoi
+// refuses are refused (main_ltc exits with code 2), without an exception.
+// Rides the allowlisted share_test executable.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
-#include <stdexcept>
+#include <exception>
+#include <string>
 
 #include <impl/ltc/host_port_args.hpp>
 
 namespace
 {
 
-TEST(LtcHostPortArgs, StratumBindV4AndBarePort)
+::testing::AssertionResult seed_refused(const char* v)
 {
-    int port = 9327;
-    ltc::stratum_bind_port_setting("9328", port);
-    EXPECT_EQ(port, 9328);
-    ltc::stratum_bind_port_setting("0.0.0.0:9329", port);
-    EXPECT_EQ(port, 9329);
-    ltc::stratum_bind_port_setting("node.example:9330", port);
-    EXPECT_EQ(port, 9330);
-    ltc::stratum_bind_port_setting("0.0.0.0:", port);   // empty port: unchanged
-    EXPECT_EQ(port, 9330);
-    EXPECT_THROW(ltc::stratum_bind_port_setting("0.0.0.0:abc", port), std::invalid_argument);
+    try {
+        if (const auto t = ltc::parse_seed_node(v))
+            return ::testing::AssertionFailure() << "accepted (" << t->first << ", " << t->second << ")";
+    } catch (const std::exception& e) {
+        return ::testing::AssertionFailure() << "threw: " << e.what();
+    }
+    return ::testing::AssertionSuccess();
 }
 
-TEST(LtcHostPortArgs, StratumBindIPv6)
+TEST(LtcHostPortArgs, SeedNodeV4AndHostName)
 {
-    int port = 9327;
-    ltc::stratum_bind_port_setting("[::]:9331", port);
-    EXPECT_EQ(port, 9331);
-    // a v6 host without a port: unchanged
-    ltc::stratum_bind_port_setting("::1", port);
-    EXPECT_EQ(port, 9331);
-    ltc::stratum_bind_port_setting("fe80::1", port);
-    EXPECT_EQ(port, 9331);
-    ltc::stratum_bind_port_setting("2001:db8::1:9332", port);
-    EXPECT_EQ(port, 9331);
-    ltc::stratum_bind_port_setting("[::]", port);
-    EXPECT_EQ(port, 9331);
+    auto t = ltc::parse_seed_node("92.53.224.27:9326");
+    ASSERT_TRUE(t.has_value());
+    EXPECT_EQ(t->first, "92.53.224.27");
+    EXPECT_EQ(t->second, 9326);
+    t = ltc::parse_seed_node("node.example:19326");
+    ASSERT_TRUE(t.has_value());
+    EXPECT_EQ(t->first, "node.example");
+    EXPECT_EQ(t->second, 19326);
+    t = ltc::parse_seed_node("92.53.224.27:9327x");         // std::stoi's port, as before
+    ASSERT_TRUE(t.has_value());
+    EXPECT_EQ(t->second, 9327);
+    // no port (NetService's std::stoi threw before), junk, HOST:PORT:junk
+    EXPECT_TRUE(seed_refused("92.53.224.27"));
+    EXPECT_TRUE(seed_refused("node.example"));
+    EXPECT_TRUE(seed_refused("92.53.224.27:"));
+    EXPECT_TRUE(seed_refused("92.53.224.27:abc"));
+    EXPECT_TRUE(seed_refused("92.53.224.27:9326:"));
+    EXPECT_TRUE(seed_refused(""));
+}
+
+TEST(LtcHostPortArgs, SeedNodeIPv6)
+{
+    auto t = ltc::parse_seed_node("[2001:db8::1]:9326");
+    ASSERT_TRUE(t.has_value());
+    EXPECT_EQ(t->first, "2001:db8::1");
+    EXPECT_EQ(t->second, 9326);
+    // an unbracketed v6 (with or without a port) and a v6 without a port:
+    // refused (write [v6]:port)
+    EXPECT_TRUE(seed_refused("2001:db8::1:9326"));
+    EXPECT_TRUE(seed_refused("::1"));
+    EXPECT_TRUE(seed_refused("[::1]"));
+    // malformed bracket
+    EXPECT_TRUE(seed_refused("[1.2.3.4]junk"));
+    EXPECT_TRUE(seed_refused("[::1]:9326:9327"));
+    EXPECT_TRUE(seed_refused("[::1]:9326abc"));
+    EXPECT_TRUE(seed_refused("[::1"));
 }
 
 } // namespace
