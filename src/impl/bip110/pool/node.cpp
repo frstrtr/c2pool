@@ -410,6 +410,8 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                                            m_nonce, msg->m_nonce, msg->m_services,
                                            [this](const NetService& a) { close_connection(a); }))
             return std::nullopt;
+        // refuse_duplicate erases a stale m_peers entry.
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
         if (std::exchange(peer->m_version_waits, false))
             send_version(peer);
@@ -1338,6 +1340,15 @@ uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
 // stays on the verified head via best_share_hash().
 uint256 NodeImpl::advertised_best_share()
 {
+    // think()'s best share and the raw chain are the tracker's: read them like
+    // any reader (the compute thread holds the lock; elsewhere a shared
+    // try-lock, never a wait). Busy: the published best share (null when
+    // none); the re-advert timer and the next best-share change push the head
+    // once the lock is free.
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
+    if (!is_compute_thread() && !lock.try_lock())
+        return published_best_share();
+
     // Prefer think()s current best (verified or not) -- our canonical head.
     if (!m_best_share_hash.IsNull())
         return m_best_share_hash;

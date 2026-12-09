@@ -120,8 +120,10 @@ protected:
         // Lock-free best-share tip for the dashboard (set_best_share_hash_fn).
         // Published under the exclusive tracker lock, read off-lock by the web
         // thread — reading a plain uint256 is a benign torn-read at worst (no
-        // pointer deref), unlike best_share_hash()/advertised_best_share() which
-        // walk m_chain off-lock (the kr1z1s prune-vs-read UAF class).
+        // pointer deref). best_share_hash()/advertised_best_share() read the
+        // tracker itself, so they follow its reader discipline: the compute
+        // thread directly, any other thread under a shared try-lock, and the
+        // published best share while the lock is busy.
         uint256 best_share;
     };
     void publish_snapshot() {
@@ -182,7 +184,8 @@ protected:
     uint256 m_published_best;
     // m_peers is the IO thread's and not under the tracker lock; this mirror
     // lets best_share_hash() on the compute thread ask "any peers?" without
-    // touching the map. Stored after every m_peers insert/erase (node.cpp).
+    // touching the map. Stored after every m_peers insert/erase (node.cpp),
+    // refuse_duplicate's erase (pool/peer_link_rule.hpp) included.
     std::atomic<size_t> m_peer_count{0};
 
     // ── Lock-free peer-info snapshot (display-only) ──────────────────────
@@ -195,7 +198,8 @@ protected:
     // (publish_peer_info_snapshot, at every peer add/remove + the think
     // IO-phase for uptime freshness) and get_peer_info_json returns this copy
     // lock-free — it NEVER touches the live maps. Guarded by the existing
-    // m_snapshot_mutex (held only for the swap; never nested with the tracker).
+    // m_snapshot_mutex (held only for the swap). It is a leaf: it may be taken
+    // under the tracker lock, and the tracker lock is never taken under it.
     nlohmann::json m_peer_info_snapshot = nlohmann::json::array();
 
     // Identity of the compute thread (m_think_pool's single thread).
@@ -531,6 +535,9 @@ public:
     /// Returns our tallest RAW chain head so a connecting peer always learns we
     /// have a chain and pulls it; unlike best_share_hash() it does not collapse
     /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.
+    /// Takes the tracker's shared lock without waiting (the caller must not
+    /// hold m_tracker_mutex unless it is the compute thread); while the lock
+    /// is busy it returns published_best_share().
     uint256 advertised_best_share();
 
     /// Load persisted shares from LevelDB storage into the tracker.
