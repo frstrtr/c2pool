@@ -954,6 +954,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
         //   explicit --peer transport's connected peer is listed instead, so the
         //   feed is not empty while the node is connected to the BCH network.
+        //   The route applies the viewer rule to every entry of this list:
+        //   raw for a direct local viewer, a token per address for any other
+        //   (MiningInterface::rest_coin_peers).
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();

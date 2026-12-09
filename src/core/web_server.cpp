@@ -8393,7 +8393,7 @@ nlohmann::json MiningInterface::rest_web_version()
     return m_pool_version;
 }
 
-nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip)
+nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bool reveal_ips)
 {
     // Rate limit: max 6 requests per minute per IP
     auto now = std::chrono::steady_clock::now();
@@ -8427,7 +8427,35 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip)
     if (!m_coin_peers_fn)
         return nlohmann::json::object();
 
-    return m_coin_peers_fn();
+    nlohmann::json feed = m_coin_peers_fn();
+    if (reveal_ips)
+        return feed;   // direct local viewer: the lane's feed as it is
+
+    // Any other viewer: {"<coin>": ["ip:port", ...]} keeps its keys and list
+    // sizes. Every string of the feed is a peer address and becomes its token
+    // ("" is kept); a value that is not a string follows the coin peer row rule.
+    const auto mask_entry = [](nlohmann::json& entry) {
+        if (!entry.is_string()) {
+            core::mask_coin_peer_rows(entry);
+            return;
+        }
+        const std::string address = entry.get<std::string>();
+        if (!address.empty())
+            entry = core::mask_ip_endpoint(address);
+    };
+    if (!feed.is_object()) {
+        mask_entry(feed);
+        return feed;
+    }
+    for (auto& list : feed) {
+        if (!list.is_array()) {
+            mask_entry(list);
+            continue;
+        }
+        for (auto& entry : list)
+            mask_entry(entry);
+    }
+    return feed;
 }
 
 namespace {
@@ -11025,7 +11053,7 @@ nlohmann::json MiningInterface::rest_tracker_debug()
 
 // ──────────── Merged mining endpoints ────────────────────────────────────
 
-nlohmann::json MiningInterface::rest_merged_stats()
+nlohmann::json MiningInterface::rest_merged_stats(bool reveal_ips)
 {
     nlohmann::json result = nlohmann::json::object();
     if (!m_mm_manager || !m_mm_manager->has_chains()) {
@@ -11055,7 +11083,11 @@ nlohmann::json MiningInterface::rest_merged_stats()
         net["blocks_found"]   = m_mm_manager->get_chain_block_count(ci.chain_id);
         net["current_height"] = ci.current_height;
         net["current_tip"]    = ci.current_tip;
-        net["rpc_host"]       = ci.rpc_host;
+        // The merged daemon's configured host name or IP: a direct local
+        // viewer only. No token for the others: the dashboard does not read
+        // this key, and a host name is not an IP endpoint.
+        if (reveal_ips)
+            net["rpc_host"]   = ci.rpc_host;
         net["rpc_port"]       = ci.rpc_port;
         net["p2p_port"]       = ci.p2p_port;
         net["multiaddress"]   = ci.multiaddress;

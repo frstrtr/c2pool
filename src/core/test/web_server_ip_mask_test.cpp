@@ -1008,3 +1008,193 @@ TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
               core::mask_ip_endpoint("203.0.113.31"));
     EXPECT_NE(fetch(port, "/broadcaster_status").find("203.0.113.31:9333"), std::string::npos);
 }
+
+// ── /api/coin_peers and /merged_stats ───────────────────────────────────────
+//
+// /api/coin_peers is {"<coin>": ["ip:port", ...]}: the lane's tried coin
+// peers, and on BCH the one connected peer when there is no peer manager.
+// A viewer that is not direct local gets a token per address, the coin keys
+// and list sizes unchanged; a direct local viewer gets the feed as it is.
+// /merged_stats networks.<SYM>.rpc_host (the merged daemon's configured host
+// name or IP) is present only for a direct local viewer.
+
+namespace {
+
+// The LTC + DOGE feed shape (main_ltc.cpp): bracketed and unbracketed IPv6,
+// a host name and an empty entry among the addresses.
+nlohmann::json ltc_doge_coin_peers()
+{
+    return nlohmann::json{
+        {"ltc", nlohmann::json::array({"203.0.113.41:9333", "[2001:db8::43]:9333",
+                                       "seed.example.org:9333", ""})},
+        {"doge", nlohmann::json::array({"203.0.113.42:22556", "2001:db8::44:22556"})},
+    };
+}
+
+// The BCH feed shape with no peer manager (impl/bch/pool_entrypoint.hpp):
+// the connected peer alone under "bch".
+nlohmann::json bch_connected_peer_feed()
+{
+    return nlohmann::json{{"bch", nlohmann::json::array({"203.0.113.61:8333"})}};
+}
+
+const std::vector<std::string> kFeedRaw{"203.0.113.", "2001:db8", "seed.example.org"};
+
+// One GET of /api/coin_peers on a server of its own: the route answers one
+// request per viewer address in 10 seconds, and every test viewer is
+// 127.0.0.1.
+std::string fetch_coin_peers(const nlohmann::json& feed, const Headers& headers)
+{
+    net::io_context ioc;
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    ws.get_mining_interface()->set_coin_peers_fn([feed] { return feed; });
+    ws.start();
+    return fetch(ws.bound_port(), "/api/coin_peers", headers);
+}
+
+// /merged_stats over real HTTP for a DOGE daemon at `host`:22555. A proxied
+// viewer gets no "rpc_host" key and no `host` text; a direct local viewer
+// gets the configured value.
+void expect_merged_stats_rule(const std::string& host)
+{
+    net::io_context ioc;
+    c2pool::merged::MergedMiningManager mm(ioc);
+    {
+        auto b = std::make_unique<AuxStub>();
+        b->cfg.rpc_host = host;
+        b->cfg.rpc_port = 22555;
+        const auto cfg = b->cfg;
+        mm.add_chain(cfg, std::move(b));
+    }
+    ASSERT_TRUE(mm.has_chains());
+
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_merged_mining_manager(&mm);
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string body = fetch(port, "/merged_stats", kProxied);
+    EXPECT_EQ(body.find(host), std::string::npos) << body;
+    EXPECT_EQ(body.find("rpc_host"), std::string::npos) << body;
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_TRUE(j["networks"].contains("DOGE")) << body;
+    const nlohmann::json net_view = j["networks"]["DOGE"];
+    EXPECT_FALSE(net_view.contains("rpc_host")) << body;
+    EXPECT_EQ(net_view["chain_id"], 98);
+    EXPECT_EQ(net_view["rpc_port"], 22555);
+    EXPECT_EQ(net_view["multiaddress"], true);
+
+    const std::string local_body = fetch(port, "/merged_stats");
+    const auto local = nlohmann::json::parse(local_body);
+    ASSERT_TRUE(local["networks"].contains("DOGE")) << local_body;
+    EXPECT_EQ(local["networks"]["DOGE"]["rpc_host"], host) << local_body;
+    // The two views differ by that one key.
+    auto expected_keys = keys(net_view);
+    expected_keys.insert("rpc_host");
+    EXPECT_EQ(keys(local["networks"]["DOGE"]), expected_keys);
+    EXPECT_EQ(keys(local), keys(j));
+
+    // The default argument is the view without the host.
+    EXPECT_FALSE(mi->rest_merged_stats()["networks"]["DOGE"].contains("rpc_host"));
+    EXPECT_FALSE(mi->rest_merged_stats(/*reveal_ips=*/false)["networks"]["DOGE"].contains("rpc_host"));
+    EXPECT_EQ(mi->rest_merged_stats(/*reveal_ips=*/true)["networks"]["DOGE"]["rpc_host"], host);
+}
+
+}  // namespace
+
+// /api/coin_peers over real HTTP: a proxied viewer gets a token for every
+// address of every coin list; the keys and list sizes are those of the feed.
+TEST(IpMask, CoinPeersMaskedForProxiedViewer)
+{
+    const std::string body = fetch_coin_peers(ltc_doge_coin_peers(), kProxied);
+    expect_no_raw(body, kFeedRaw);
+
+    const auto j = nlohmann::json::parse(body);
+    EXPECT_EQ(keys(j), (std::set<std::string>{"doge", "ltc"})) << body;
+    ASSERT_EQ(j["ltc"].size(), 4u) << body;
+    ASSERT_EQ(j["doge"].size(), 2u) << body;
+    EXPECT_EQ(j["ltc"][0], core::mask_ip_endpoint("203.0.113.41"));
+    EXPECT_EQ(j["ltc"][1], core::mask_ip_endpoint("2001:db8::43"));
+    EXPECT_TRUE(is_token(j["ltc"][2].get<std::string>())) << body;   // the host name
+    EXPECT_EQ(j["ltc"][3], "");
+    EXPECT_EQ(j["doge"][0], core::mask_ip_endpoint("203.0.113.42"));
+    EXPECT_EQ(j["doge"][1], core::mask_ip_endpoint("2001:db8::44"));
+    for (const char* coin : {"ltc", "doge"})
+        for (const auto& e : j[coin])
+            EXPECT_TRUE(e.get<std::string>().empty() || is_token(e.get<std::string>())) << e.dump();
+}
+
+TEST(IpMask, CoinPeersRawForDirectLocalViewer)
+{
+    const std::string body = fetch_coin_peers(ltc_doge_coin_peers(), {});
+    EXPECT_NE(body.find("203.0.113.41:9333"), std::string::npos) << body;
+    EXPECT_EQ(nlohmann::json::parse(body), ltc_doge_coin_peers()) << body;
+}
+
+// The BCH feed with no peer manager: the connected peer follows the same
+// rule at the route.
+TEST(IpMask, CoinPeersBchConnectedPeerMaskedForProxiedViewer)
+{
+    const std::string body = fetch_coin_peers(bch_connected_peer_feed(), kProxied);
+    expect_no_raw(body, kFeedRaw);
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_EQ(j["bch"].size(), 1u) << body;
+    EXPECT_EQ(j["bch"][0], core::mask_ip_endpoint("203.0.113.61"));
+
+    const std::string local_body = fetch_coin_peers(bch_connected_peer_feed(), {});
+    EXPECT_NE(local_body.find("203.0.113.61:8333"), std::string::npos) << local_body;
+    EXPECT_EQ(nlohmann::json::parse(local_body), bch_connected_peer_feed()) << local_body;
+}
+
+// The default argument is the masked view; entries that are not strings
+// follow the coin peer row rule; the "one request in 10 seconds" answer and
+// the empty object of a node with no feed are the same for every viewer.
+TEST(IpMask, CoinPeersDefaultIsMaskedAndOtherShapesFollowTheRowRule)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_coin_peers_fn([] {
+        return nlohmann::json{
+            {"bch", nlohmann::json::array({"203.0.113.61:8333",
+                                           {{"addr", "203.0.113.62:8333"}, {"height", 900000}}})},
+            {"note", "203.0.113.63:8333"},
+        };
+    });
+    const auto def = mi.rest_coin_peers("198.51.100.1");
+    expect_no_raw(def.dump(), {"203.0.113."});
+    EXPECT_EQ(def["bch"][0], core::mask_ip_endpoint("203.0.113.61"));
+    EXPECT_EQ(def["bch"][1]["addr"], core::mask_ip_endpoint("203.0.113.62"));
+    EXPECT_EQ(def["bch"][1]["height"], 900000);
+    EXPECT_EQ(def["note"], core::mask_ip_endpoint("203.0.113.63"));
+
+    EXPECT_EQ(mi.rest_coin_peers("198.51.100.2", /*reveal_ips=*/false), def);
+    const auto raw = mi.rest_coin_peers("198.51.100.3", /*reveal_ips=*/true);
+    EXPECT_EQ(raw["bch"][0], "203.0.113.61:8333");
+    EXPECT_EQ(raw["bch"][1]["addr"], "203.0.113.62:8333");
+    EXPECT_EQ(raw["note"], "203.0.113.63:8333");
+
+    // A second request of one viewer address within 10 seconds.
+    const auto again = mi.rest_coin_peers("198.51.100.3", /*reveal_ips=*/true);
+    EXPECT_EQ(again["error"], "rate_limited");
+    EXPECT_TRUE(again.contains("retry_after"));
+
+    // No feed wired: an empty object for every viewer.
+    MiningInterface bare(/*testnet=*/false, /*node=*/nullptr,
+                         c2pool::address::Blockchain::LITECOIN);
+    EXPECT_EQ(bare.rest_coin_peers("198.51.100.4"), nlohmann::json::object());
+    EXPECT_EQ(bare.rest_coin_peers("198.51.100.5", /*reveal_ips=*/true), nlohmann::json::object());
+}
+
+// /merged_stats: "rpc_host" as an IP and as a host name.
+TEST(IpMask, MergedStatsRpcHostOnlyForDirectLocalViewer)
+{
+    expect_merged_stats_rule("203.0.113.50");
+}
+
+TEST(IpMask, MergedStatsRpcHostNameOnlyForDirectLocalViewer)
+{
+    expect_merged_stats_rule("dogecoind.internal.example");
+}

@@ -455,7 +455,11 @@ public:
     nlohmann::json rest_tracker_debug();             // /tracker_debug — debug sharechain info
 
     // Merged mining endpoints
-    nlohmann::json rest_merged_stats();              // /merged_stats — merged mining statistics
+    // /merged_stats — merged mining statistics. reveal_ips: networks.<SYM>
+    // carries "rpc_host" (the merged daemon's configured host name or IP)
+    // only for a direct local viewer; for any other viewer the key is absent.
+    // The default is the view without it.
+    nlohmann::json rest_merged_stats(bool reveal_ips = false);
     nlohmann::json rest_current_merged_payouts();    // /current_merged_payouts — cached wrapper (legacy shape)
     nlohmann::json rest_pplns_current();             // /pplns/current — spec §5.1 shape
     nlohmann::json rest_pplns_miner(const std::string& address);  // /pplns/miner/<addr> — spec §5.2
@@ -836,7 +840,12 @@ public:
     // Rate-limited per IP (6 req/min), returns random subset of tried peers.
     using coin_peers_fn_t = std::function<nlohmann::json()>;
     void set_coin_peers_fn(coin_peers_fn_t fn) { m_coin_peers_fn = std::move(fn); }
-    nlohmann::json rest_coin_peers(const std::string& remote_ip);
+    // reveal_ips: raw peer addresses only for a direct local viewer. For any
+    // other viewer each address of the feed (the lane's set, and on BCH the
+    // connected peer listed when there is no peer manager) is its
+    // core::mask_ip_endpoint() token; the coin keys and the list sizes are
+    // kept. The default is the masked view.
+    nlohmann::json rest_coin_peers(const std::string& remote_ip, bool reveal_ips = false);
 
     // D0.3 per-coin stats seam + D0.2 auto-detect. node_topology_fn, when set
     // by the wiring layer, feeds the real per-coin embedded-daemon topology
