@@ -7,7 +7,7 @@
 // src/c2pool/v37/test/owed_retired_fence/fence_w5_coinbase.cpp
 // One owed-ledger header, alone. Compiled twice by the v37 test CMake:
 //   with C2POOL_V37_OWED_RETIRED (the definition every v37 product target
-//   carries): the header's #error must stop the compile (WILL_FAIL test);
+//   carries): the header's own #error must fire (the test matches its text);
 //   without it (v37_owed_retired_fence_ctl): the same TU must compile, so the
 //   failure above is the fence and nothing else.
 // ---------------------------------------------------------------------------

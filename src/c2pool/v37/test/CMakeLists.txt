@@ -284,9 +284,15 @@ if (BUILD_TESTING)
     # OWED RETIRED -- the fence: v37_owed_retired_fence_kat (+ one per header)
     #   Every v37 product target carries C2POOL_V37_OWED_RETIRED (the configure-
     #   time assertion in src/c2pool/CMakeLists.txt), and each owed-ledger header
-    #   stops the compile with #error under it. One OBJECT target per header
-    #   (owed_retired_fence/fence_<header>.cpp: that header alone) carries the
-    #   definition; its test builds it and must FAIL (WILL_FAIL):
+    #   stops the compile with its own #error under it, whose text names that
+    #   header ("owed-retired fence: <header>.hpp"). One OBJECT target per
+    #   header (owed_retired_fence/fence_<header>.cpp: that header alone)
+    #   carries the definition; its test builds it and passes only when THAT
+    #   header's own #error text is in the output (PASS_REGULAR_EXPRESSION on
+    #   the phrase, which appears only inside that #error message: never the
+    #   bare file name, which an include trace also prints when a nested
+    #   header's #error fires, and no compiler location format, so it holds
+    #   under GCC and Clang):
     #     v37_owed_retired_fence_kat                         w4_settlement.hpp
     #     v37_owed_retired_fence_kat_<header>                the six others
     #   v37_owed_retired_fence_ctl builds the SAME seven TUs without the
@@ -310,14 +316,14 @@ if (BUILD_TESTING)
              COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
                      --target v37_owed_retired_fence_w4_settlement --parallel 1)
     set_tests_properties(v37_owed_retired_fence_kat PROPERTIES
-        WILL_FAIL TRUE
+        PASS_REGULAR_EXPRESSION "owed-retired fence: w4_settlement\\.hpp"
         RESOURCE_LOCK v37_owed_retired_fence_build)
     foreach(_h IN LISTS _v37_owed_fence_others)
         add_test(NAME v37_owed_retired_fence_kat_${_h}
                  COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
                          --target v37_owed_retired_fence_${_h} --parallel 1)
         set_tests_properties(v37_owed_retired_fence_kat_${_h} PROPERTIES
-            WILL_FAIL TRUE
+            PASS_REGULAR_EXPRESSION "owed-retired fence: ${_h}\\.hpp"
             RESOURCE_LOCK v37_owed_retired_fence_build)
     endforeach()
     add_library(v37_owed_retired_fence_ctl OBJECT EXCLUDE_FROM_ALL ${_v37_owed_fence_ctl_sources})

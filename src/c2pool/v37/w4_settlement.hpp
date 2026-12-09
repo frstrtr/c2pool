@@ -1,7 +1,7 @@
 #pragma once
 
 #if defined(C2POOL_V37_OWED_RETIRED)
-#error "owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
+#error "owed-retired fence: w4_settlement.hpp: owed payout retired: Path B is the only v37 mode; no v37 product target may include this owed-ledger header"
 #endif
 
 // V37 per-lane settlement — Track A2 bring-up step W4. CONSUMER-tree code:
