@@ -13,6 +13,7 @@
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
 #include <core/message.hpp>
+#include <core/log_text.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
 #include <core/known_txs_eviction.hpp>
@@ -928,7 +929,7 @@ public:
             stats.count_in(rmsg->m_command);
             if (stats.trace_enabled.load(std::memory_order_relaxed))
                 LOG_DEBUG_POOL << "[p2p-msg] in "
-                               << std::string(core::obs::trim_command(rmsg->m_command))
+                               << core::log_text(core::obs::trim_command(rmsg->m_command))
                                << " <- " << service.to_string();
         }
 

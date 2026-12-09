@@ -122,6 +122,7 @@
 #include <boost/asio.hpp>
 
 #include <core/config.hpp>
+#include <core/log_text.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>   // classify_address / AddrClass (#154 protected-local primary predicate)
 #include <core/random.hpp>
@@ -3674,8 +3675,8 @@ public:
             result = m_handler.parse(rmsg);
         } catch (const std::runtime_error& ec)
         {
-            LOG_ERROR << "[" << m_chain_label << "] handle(" << cmd
-                      << ") from " << peer->key << ": " << ec.what();
+            LOG_ERROR << "[" << m_chain_label << "] handle(" << core::log_text(cmd)
+                      << ") from " << peer->key << ": " << core::log_text(ec.what(), 512);
             if (have_block_hdr) note_undecodable_block(peer, block_hdr);
             return;
         } catch (const std::out_of_range&)
@@ -3697,7 +3698,7 @@ public:
             // commands), so it still cannot flood; repeats stay at DEBUG.
             if (peer->unhandled_seen.insert(cmd).second) {
                 LOG_WARNING << "[" << m_chain_label << "] peer " << peer->key
-                            << " DROPPED unhandled p2p command '" << cmd
+                            << " DROPPED unhandled p2p command '" << core::log_text(cmd)
                             << "' cause=not_in_handler_set value="
                             << (rmsg ? rmsg->m_data.size() : 0) << "B (first occurrence "
                                "for this peer; further drops log at debug). If this is a "
@@ -3705,7 +3706,7 @@ public:
                                "is silently dead — add the type to p2p::Handler.";
             } else {
                 LOG_DEBUG_COIND << "[" << m_chain_label << "] ignoring unhandled command '"
-                                << cmd << "' from " << peer->key << " ("
+                                << core::log_text(cmd) << "' from " << peer->key << " ("
                                 << (rmsg ? rmsg->m_data.size() : 0) << " bytes)";
             }
             return;
@@ -3714,8 +3715,8 @@ public:
             // Anything else out of the codec (std::length_error / bad_alloc /
             // ios_base::failure variants) — see the dispatch guard below for
             // why NOTHING may escape this function.
-            LOG_ERROR << "[" << m_chain_label << "] parse('" << cmd
-                      << "') threw: " << ec.what() << " — message dropped";
+            LOG_ERROR << "[" << m_chain_label << "] parse('" << core::log_text(cmd)
+                      << "') threw: " << core::log_text(ec.what(), 512) << " — message dropped";
             // R2: an allocation failure is ours, not a property of the bytes.
             if (have_block_hdr && !dynamic_cast<const std::bad_alloc*>(&ec))
                 note_undecodable_block(peer, block_hdr);
@@ -5970,7 +5971,7 @@ private:
                  << " version: proto=" << msg->m_version
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
-                 << " subver=" << msg->m_subversion;
+                 << " subver=" << core::log_text(msg->m_subversion);
         // MONOTONE across the pool: the height callback drives a sync-progress
         // gauge, and with N peers a lagging member would otherwise walk the
         // target backwards every time it (re)connected. Only a NEW best is
@@ -7021,14 +7022,14 @@ private:
 
     ADD_P2P_HANDLER(alert)
     {
-        LOG_WARNING << "[" << m_chain_label << "] alert: " << msg->m_signature;
+        LOG_WARNING << "[" << m_chain_label << "] alert: " << core::log_text(msg->m_signature);
     }
 
     ADD_P2P_HANDLER(reject)
     {
-        LOG_WARNING << "[" << m_chain_label << "] peer rejected " << msg->m_message
+        LOG_WARNING << "[" << m_chain_label << "] peer rejected " << core::log_text(msg->m_message)
                     << " (code=" << static_cast<int>(msg->m_ccode)
-                    << "): " << msg->m_reason
+                    << "): " << core::log_text(msg->m_reason)
                     << " hash=" << msg->m_data.GetHex();
     }
 

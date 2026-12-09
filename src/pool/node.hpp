@@ -9,6 +9,7 @@
 #include <pool/protocol.hpp>
 #include <pool/peer_link_rule.hpp>
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/factory.hpp>
 #include <core/socket.hpp>
 #include <core/message.hpp>
@@ -230,7 +231,7 @@ public:
             stats.count_in(rmsg->m_command);
             if (stats.trace_enabled.load(std::memory_order_relaxed))
                 LOG_DEBUG_POOL << "[p2p-msg] in "
-                               << std::string(core::obs::trim_command(rmsg->m_command))
+                               << core::log_text(core::obs::trim_command(rmsg->m_command))
                                << " <- " << service.to_string();
         }
 

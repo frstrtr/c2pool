@@ -7,6 +7,7 @@
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
 #include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
+#include "log_text.hpp"           // miner-supplied strings stay on one log line
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -1621,7 +1622,7 @@ void StratumSession::process_message(std::size_t bytes_read)
             line.pop_back();  // Remove \r if present
         }
         
-        LOG_TRACE << "[Stratum] Received: " << line;
+        LOG_TRACE << "[Stratum] Received: " << core::log_text(line, kMaxStratumLineBytes);
         
         auto request = nlohmann::json::parse(line);
         std::string method = request.value("method", "");
@@ -1675,7 +1676,7 @@ void StratumSession::process_message(std::size_t bytes_read)
         }
         
     } catch (const std::exception& e) {
-        LOG_ERROR << "Error processing Stratum message: " << e.what();
+        LOG_ERROR << "Error processing Stratum message: " << core::log_text(e.what(), 1024);
         send_error(-2, "Invalid JSON", nlohmann::json{});
     }
 }
@@ -1859,7 +1860,10 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // Whether this connection already mined for an identity: a re-authorize
         // to another one (even an empty login) gets new work at once.
         const bool had_identity = !username_.empty() || !merged_addresses_.empty();
-        username_ = params[0];
+        // Control bytes escaped: the login (and the worker name parsed from
+        // it) is logged here and by the work source on every lane. No address
+        // has a control byte, so no payout decision changes.
+        username_ = core::escape_control(params[0].get<std::string>());
         // The login key goes with the login: a re-authorize to a keyless login
         // (empty, P2WSH, P2TR) must not keep the previous login's key, which
         // its pseudoshares would be recorded under and its jobs sized by.
@@ -2322,7 +2326,7 @@ nlohmann::json StratumSession::handle_configure(const nlohmann::json& params, co
             try {
                 miner_mask = static_cast<uint32_t>(std::stoul(miner_mask_hex, nullptr, 16));
             } catch (...) {
-                LOG_WARNING << "[Stratum] Invalid version-rolling.mask from miner: " << miner_mask_hex;
+                LOG_WARNING << "[Stratum] Invalid version-rolling.mask from miner: " << core::log_text(miner_mask_hex);
                 miner_mask = 0;
             }
 
@@ -2563,7 +2567,7 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
                                                             addr).empty()) {
                     // Pays nothing (bad checksum, not an address): not stored,
                     // the chain keeps what it had.
-                    LOG_WARNING << "[Stratum] mining.set_merged_addresses: " << addr << " for chain_id="
+                    LOG_WARNING << "[Stratum] mining.set_merged_addresses: " << core::log_text(addr) << " for chain_id="
                                 << chain_id << " is not a valid address: ignored";
                     continue;
                 }
@@ -2638,15 +2642,17 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
         return response;
     }
     
-    std::string job_id      = params[1].get<std::string>();
-    std::string extranonce2 = params[2].get<std::string>();
-    std::string ntime       = params[3].get<std::string>();
-    std::string nonce       = params[4].get<std::string>();
+    // Control bytes escaped: these fields are logged here and by the work
+    // source. Neither a job id this server issued nor a hex field has one.
+    std::string job_id      = core::escape_control(params[1].get<std::string>());
+    std::string extranonce2 = core::escape_control(params[2].get<std::string>());
+    std::string ntime       = core::escape_control(params[3].get<std::string>());
+    std::string nonce       = core::escape_control(params[4].get<std::string>());
 
     // ASICBoost: optional 6th parameter is version_bits (hex mask of rolled bits)
     std::string version_bits;
     if (params.size() >= 6 && params[5].is_string())
-        version_bits = params[5].get<std::string>();
+        version_bits = core::escape_control(params[5].get<std::string>());
 
     // With duplicate submits refused, one header must have one spelling: the
     // coin parsers are lenient ("1", "0x1", "00000001zz" and 300 leading

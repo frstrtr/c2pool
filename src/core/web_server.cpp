@@ -5,6 +5,7 @@
 #include "web_server.hpp"
 #include "stratum_server.hpp"
 #include "analytics_tag.hpp"   // set_analytics_id: only a measurement ID is served
+#include "log_text.hpp"        // miner-supplied strings stay on one log line
 #include <system_error>
 #include <cctype>     // rewrite_payout_scheme_label: identifier-character test
 #include <algorithm>   // std::max — authorship only ever climbs, never downgrades
@@ -2799,7 +2800,8 @@ nlohmann::json MiningInterface::getwork(const std::string& request_id)
 
 nlohmann::json MiningInterface::submitwork(const std::string& nonce, const std::string& header, const std::string& mix, const std::string& request_id)
 {
-    LOG_INFO << "Work submission received - nonce: " << nonce << ", header: " << header;
+    LOG_INFO << "Work submission received - nonce: " << core::log_text(nonce)
+             << ", header: " << core::log_text(header);
     
     // Validate the submitted work by computing scrypt PoW hash
     bool work_valid = false;
@@ -14198,7 +14200,7 @@ void MiningInterface::set_donation_script_from_address(const std::string& addres
 
 nlohmann::json MiningInterface::mining_subscribe(const std::string& user_agent, const std::string& request_id)
 {
-    LOG_INFO << "Stratum mining.subscribe from: " << user_agent;
+    LOG_INFO << "Stratum mining.subscribe from: " << core::log_text(user_agent);
     
     // Return stratum subscription response
     return nlohmann::json::array({
@@ -14210,14 +14212,14 @@ nlohmann::json MiningInterface::mining_subscribe(const std::string& user_agent, 
 
 nlohmann::json MiningInterface::mining_authorize(const std::string& username, const std::string& password, const std::string& request_id)
 {
-    LOG_INFO << "Stratum mining.authorize for user: " << username;
+    LOG_INFO << "Stratum mining.authorize for user: " << core::log_text(username);
     
     // Validate the username as a payout address for the configured blockchain/network
     if (!is_valid_address(username)) {
         std::string blockchain_name = m_address_validator.get_blockchain_name(m_blockchain);
         LOG_WARNING << "Authorization failed: Invalid address for " 
                    << blockchain_name << " " 
-                   << (m_testnet ? "testnet" : "mainnet") << ": " << username;
+                   << (m_testnet ? "testnet" : "mainnet") << ": " << core::log_text(username);
         
         nlohmann::json error_response;
         error_response["result"] = false;
@@ -14229,7 +14231,7 @@ nlohmann::json MiningInterface::mining_authorize(const std::string& username, co
         return error_response;
     }
     
-    LOG_INFO << "Authorization successful for address: " << username;
+    LOG_INFO << "Authorization successful for address: " << core::log_text(username);
     return true;
 }
 
@@ -14281,33 +14283,37 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
     const std::map<uint32_t, std::vector<unsigned char>>& merged_addresses,
     const JobSnapshot* job)
 {
-    LOG_TRACE << "[Stratum] mining.submit " << username << " job=" << job_id
-              << " nonce=" << nonce << " en2=" << extranonce2;
+    LOG_TRACE << "[Stratum] mining.submit " << core::log_text(username)
+              << " job=" << core::log_text(job_id)
+              << " nonce=" << core::log_text(nonce) << " en2=" << core::log_text(extranonce2);
     
     // Basic share validation
     bool share_valid = true;
     
     // Validate hex parameters
     if (extranonce2.empty() || ntime.empty() || nonce.empty()) {
-        LOG_WARNING << "Invalid share parameters from " << username;
+        LOG_WARNING << "Invalid share parameters from " << core::log_text(username);
         return false;
     }
     
     // Validate nonce format (should be 8 hex chars)
     if (nonce.length() != 8) {
-        LOG_WARNING << "Invalid nonce length from " << username << ": " << nonce;
+        LOG_WARNING << "Invalid nonce length from " << core::log_text(username) << ": "
+                    << core::log_text(nonce);
         return false;
     }
     
     // Validate extranonce2 format
     if (extranonce2.length() != 8) {
-        LOG_WARNING << "Invalid extranonce2 length from " << username << ": " << extranonce2;
+        LOG_WARNING << "Invalid extranonce2 length from " << core::log_text(username) << ": "
+                    << core::log_text(extranonce2);
         return false;
     }
     
     // Validate timestamp format (should be 8 hex chars)
     if (ntime.length() != 8) {
-        LOG_WARNING << "Invalid ntime length from " << username << ": " << ntime;
+        LOG_WARNING << "Invalid ntime length from " << core::log_text(username) << ": "
+                    << core::log_text(ntime);
         return false;
     }
     
@@ -14316,7 +14322,8 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
     
     if (m_solo_mode) {
         // Solo mining mode - work directly with blockchain
-        LOG_INFO << "Solo mining share from " << username << " (difficulty: " << share_difficulty << ")";
+        LOG_INFO << "Solo mining share from " << core::log_text(username)
+                 << " (difficulty: " << share_difficulty << ")";
         
         // In solo mode, check if share meets network difficulty for block submission
         std::string payout_address = submit_miner(username);
@@ -14417,7 +14424,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
                         {
                             uint256 block_hash = Hash(std::span<const unsigned char>(block_bytes.data(), block_bytes.size()));
                             if (!already_submitted_block(block_hash)) {
-                                LOG_INFO << "[BLOCK] Parent block found by " << username
+                                LOG_INFO << "[BLOCK] Parent block found by " << core::log_text(username)
                                          << " hash=" << block_hash.GetHex().substr(0,16);
                                 auto submit_res = submitblock(block_hex, "", block_hex.substr(0, 160));
                                 if (!submit_res.contains("error")) {
@@ -14790,7 +14797,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
                             uint256 block_hash = Hash(std::span<const unsigned char>(block_bytes.data(), block_bytes.size()));
                             if (!already_submitted_block(block_hash)) {
                                 LOG_INFO << "[BLOCK] " << (merged_found ? "Twin" : "Parent")
-                                         << " block found by " << username
+                                         << " block found by " << core::log_text(username)
                                          << " hash=" << block_hash.GetHex().substr(0,16);
                                 // The block-submitted callback fires inside
                                 // submitblock() on this thread and records the
@@ -16012,7 +16019,8 @@ double MiningInterface::calculate_share_difficulty(
             for (auto b : header) { hdr_hex += HX[b>>4]; hdr_hex += HX[b&0xf]; }
             LOG_INFO << "[PoW-diag] header(80)=" << hdr_hex;
             LOG_INFO << "[PoW-diag] prevhash=" << prevhash_hex.substr(0,16) << "..."
-                     << " ntime=" << ntime << " nbits=" << nbits_hex << " nonce=" << nonce;
+                     << " ntime=" << core::log_text(ntime) << " nbits=" << nbits_hex
+                     << " nonce=" << core::log_text(nonce);
             ++dump_count;
         }
     }

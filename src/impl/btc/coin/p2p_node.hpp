@@ -14,6 +14,7 @@
 #include <boost/asio.hpp>
 
 #include <core/config.hpp>
+#include <core/log_text.hpp>
 #include <core/log.hpp>
 #include <core/random.hpp>
 #include <core/factory.hpp>
@@ -291,8 +292,8 @@ public:
             result = m_handler.parse(rmsg);
         } catch (const std::runtime_error& ec)
         {
-            LOG_ERROR << "NodeP2P handle(" << rmsg->m_command << ", "
-                      << rmsg->m_data.size() << " bytes): " << ec.what();
+            LOG_ERROR << "NodeP2P handle(" << core::log_text(rmsg->m_command) << ", "
+                      << rmsg->m_data.size() << " bytes): " << core::log_text(ec.what(), 512);
             // todo: error
             return;
         } catch (const std::out_of_range& ec)
@@ -639,7 +640,7 @@ private:
         LOG_INFO << "[" << m_chain_label << "] version: " << msg->m_command
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
-                 << " subver=" << msg->m_subversion;
+                 << " subver=" << core::log_text(msg->m_subversion);
         // Notify header chain of peer's tip height for fast-sync scrypt skip.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
@@ -736,7 +737,7 @@ private:
 
     ADD_P2P_HANDLER(alert)
     {
-        LOG_WARNING << "Handled message_alert signature: " << msg->m_signature;
+        LOG_WARNING << "Handled message_alert signature: " << core::log_text(msg->m_signature);
     }
 
     ADD_P2P_HANDLER(inv)
@@ -912,9 +913,9 @@ private:
 
     ADD_P2P_HANDLER(reject)
     {
-        LOG_WARNING << "Peer rejected " << msg->m_message
+        LOG_WARNING << "Peer rejected " << core::log_text(msg->m_message)
                     << " (code=" << static_cast<int>(msg->m_ccode)
-                    << "): " << msg->m_reason
+                    << "): " << core::log_text(msg->m_reason)
                     << " hash=" << msg->m_data.GetHex();
     }
 

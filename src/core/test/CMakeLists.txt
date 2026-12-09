@@ -367,6 +367,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # authorize only, armed again by a refused re-authorize, the same
     # deadline at a connection cap), and its suppressed-job retries end with
     # it. Same fold-into-core_test reasoning as every TU here.
+    # log_text_test.cpp: core::log_text / core::escape_control, and a stratum
+    # login and submit job id carrying \n \r logged one line per record
+    # through a real StratumServer. Same fold-into-core_test reasoning as
+    # every TU here.
     # stratum_handshake_deadline_test.cpp: core::stratum::HandshakeDeadline,
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
@@ -381,6 +385,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
         stratum_empty_login_refusal_test.cpp
+        log_text_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
