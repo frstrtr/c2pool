@@ -25,6 +25,7 @@ TEST(LTC_share_test, Init)
     std::cout << rshare.type << std::endl;
 
     auto share = ltc::load_share(rshare, NetService{"0.0.0.0", 0});
+    share.destroy();
 }
 // ---------------------------------------------------------------------------
 // Three-tier v35-phase wire-compat KATs (KAT-form of soak gates ST-2/ST-3,
