@@ -7,7 +7,8 @@
 // any payload byte. The payload is now read Socket::PAYLOAD_READ_CHUNK
 // (64 KiB) bytes at a time, each piece into a buffer just grown to hold it:
 //   * a header declaring 32 MiB followed by nothing holds at most one chunk;
-//   * a partly sent payload holds at most twice (bytes received + one chunk);
+//   * a partly sent payload holds at most twice (bytes received + one chunk),
+//     the capacity growing geometrically and never past the declared length;
 //   * every message is delivered byte-identical, across chunk boundaries;
 //   * a checksum mismatch and a length above the cap still end in an error;
 //   * the cap is a per-socket setting (Socket::set_max_message_length), and a
@@ -255,10 +256,50 @@ TEST(SocketPayload, PartlySentPayloadHoldsAtMostTwiceWhatArrived)
     EXPECT_EQ(p->payload.size(), issued);
     EXPECT_LE(p->payload.capacity(), 2 * (sent + kChunk));
     EXPECT_LT(p->payload.capacity(), size_t{declared});
+    // The capacity grows geometrically (64 KiB doubling to 2 MiB here), not
+    // one chunk at a time: a buffer sized to the bytes issued so far would
+    // copy the payload once per chunk.
+    EXPECT_GT(p->payload.capacity(), issued)
+        << "the capacity follows the bytes one chunk at a time";
     EXPECT_TRUE(std::equal(body.begin(), body.begin() + (sent / kChunk) * kChunk, p->payload.begin()))
         << "the received chunks differ from the bytes sent";
     EXPECT_TRUE(rig.comm.got.empty());
     EXPECT_TRUE(rig.comm.errors.empty());
+}
+
+// A payload declared 2*chunk+1 bytes long, sent up to its last byte: the
+// buffer for the last one-byte read is exactly the declared length (the
+// doubling stops at the declared length), and the message is delivered
+// byte-identical once the last byte arrives.
+TEST(SocketPayload, CapacityNeverExceedsTheDeclaredLength)
+{
+    Rig rig;
+    const size_t declared = 2 * kChunk + 1;
+    const auto body = pattern(declared, 11);
+    auto wire = frame("block", body);
+    const std::vector<std::byte> last(wire.end() - 1, wire.end());
+    wire.pop_back();
+    rig.send(std::move(wire));
+
+    ASSERT_TRUE(rig.run_until([&] { auto p = rig.inbound(); return p && p->payload.size() >= declared; }))
+        << "the payload reads stalled";
+    rig.settle();
+    {
+        auto p = rig.inbound();
+        ASSERT_TRUE(p);
+        EXPECT_EQ(p->message_length, declared);
+        EXPECT_EQ(p->payload.size(), declared);
+        EXPECT_EQ(p->payload.capacity(), declared)
+            << "the capacity went past the declared length";
+    }
+    EXPECT_TRUE(rig.comm.got.empty());
+
+    rig.send(last);
+    ASSERT_TRUE(rig.run_until([&] { return !rig.comm.got.empty() || !rig.comm.errors.empty(); }));
+    EXPECT_TRUE(rig.comm.errors.empty()) << rig.comm.errors.front();
+    ASSERT_EQ(rig.comm.got.size(), 1u);
+    EXPECT_EQ(rig.comm.got[0].command, "block");
+    EXPECT_TRUE(rig.comm.got[0].payload == body);
 }
 
 // Messages of 0, 1, chunk-1, chunk, chunk+1 and 3*chunk+7 payload bytes,

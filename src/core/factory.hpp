@@ -706,6 +706,10 @@ public:
 	// The payload length cap of every socket this node dials or accepts from
 	// here on, applied to EVERY component (Client and/or Server). Default
 	// Socket::DEFAULT_MAX_MESSAGE_LENGTH; call before connect()/listen().
+	// There is no Factory-level getter: each component keeps its own value
+	// (equal after this call), so read it per component, e.g.
+	// Server::max_message_length() / Client::max_message_length(), or on the
+	// socket itself (Socket::max_message_length()).
 	void set_max_message_length(uint32_t n)
 	{
 		(Components::set_max_message_length(n), ...);

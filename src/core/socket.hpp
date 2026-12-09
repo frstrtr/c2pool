@@ -77,7 +77,8 @@ private:
     // Largest payload length a header may declare (see read_length).
     uint32_t m_max_message_length {DEFAULT_MAX_MESSAGE_LENGTH};
 
-    // The message being read, for tests that look at its payload buffer.
+    // The message being read. Io thread only, test hook (SocketTestAccess):
+    // nothing in the read path uses it.
     std::weak_ptr<const Packet> m_inbound;
 
     // Node lifetime tracking — fundamental fix for the Bug 9 / Bug-3-family
