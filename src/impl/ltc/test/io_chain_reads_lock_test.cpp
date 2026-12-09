@@ -12,6 +12,8 @@
 // | free, share missing | false (download runs) | true |
 // | busy | false (download runs) | false (no parent this cycle) |
 //
+// Each busy read is counted (m_io_chain_busy) and logged every 100th.
+//
 // Folded into the EXISTING share_test target (same rule as
 // broadcast_lock_discipline_test.cpp).
 
@@ -47,6 +49,7 @@ struct TestNode : public ltc::NodeImpl
     using ltc::NodeImpl::peer_best_share_held;
     using ltc::NodeImpl::reply_should_ask_parent;
     using ltc::NodeImpl::m_tracker;
+    using ltc::NodeImpl::m_io_chain_busy;
 
     void add_share(const uint256& hash, const uint256& prev)
     {
@@ -125,6 +128,8 @@ TEST(LtcIoChainReads, AFreeTrackerAnswersMembership)
     EXPECT_TRUE(node->reply_should_ask_parent(H(9)));
     EXPECT_FALSE(node->reply_should_ask_parent(H(2)));
     EXPECT_FALSE(node->reply_should_ask_parent(uint256::ZERO));
+
+    EXPECT_EQ(node->m_io_chain_busy.load(), 0u) << "a free tracker counted a busy read";
 }
 
 TEST(LtcIoChainReads, ABusyTrackerIsNotReadAndNothingWaits)
@@ -142,9 +147,11 @@ TEST(LtcIoChainReads, ABusyTrackerIsNotReadAndNothingWaits)
 
         EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(1000))
             << "an IO-thread read waited for the compute thread";
+        EXPECT_EQ(node->m_io_chain_busy.load(), 3u) << "each busy read is counted once";
     }
     EXPECT_EQ(node->io_chain_contains(H(2)), std::optional<bool>(true));
     EXPECT_TRUE(node->reply_should_ask_parent(H(9)));
+    EXPECT_EQ(node->m_io_chain_busy.load(), 3u) << "a read with the lock free counted as busy";
 }
 
 // Run under ThreadSanitizer: the compute thread adds and removes shares under

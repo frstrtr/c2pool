@@ -1440,8 +1440,10 @@ protected:
 
     // Share-chain membership as an IO-thread handler may read it: under the
     // tracker lock taken with try_to_lock, never blocking. nullopt while the
-    // compute thread holds the lock.
+    // compute thread holds the lock, counted in m_io_chain_busy (logged
+    // every 100th).
     std::optional<bool> io_chain_contains(const uint256& hash) const;
+    mutable std::atomic<uint64_t> m_io_chain_busy{0};
     // A peer's advertised best share is held: false when it is not in the
     // chain or the chain cannot be read now (the download path runs).
     bool peer_best_share_held(const uint256& best) const;

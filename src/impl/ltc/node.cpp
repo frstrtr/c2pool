@@ -2169,8 +2169,13 @@ std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash) const
     // on the compute thread under the exclusive tracker lock. try_to_lock, as
     // the stops build below: the IO thread never waits for the compute thread.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    if (!lock.owns_lock()) {
+        const uint64_t busy = ++m_io_chain_busy;
+        if (busy % 100 == 1)
+            LOG_INFO << "[Pool] share-chain read deferred (tracker busy) for "
+                     << hash.ToString().substr(0, 16) << "; count=" << busy;
         return std::nullopt;
+    }
     return m_chain != nullptr && m_chain->contains(hash);
 }
 
