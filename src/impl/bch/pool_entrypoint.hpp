@@ -131,6 +131,10 @@ namespace bch
 inline void standup_pool_run(boost::asio::io_context& ioc,
                              Config& config,
                              uint32_t anchor_height,
+                             // --offline (network_plan.hpp): the pins only, no
+                             // dial from the address store, no listener. No
+                             // default: the caller always says.
+                             bool offline,
                              const std::string& stratum_addr = "0.0.0.0",
                              uint16_t stratum_port = 0,
                              bool is_testnet = false,
@@ -154,10 +158,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // --explorer / --no-explorer: /api/explorer
                              // (direct local requests only) and its body
                              // store (default on; the store needs --http).
-                             bool explorer_enabled = true,
-                             // --offline (network_plan.hpp): the pins only, no
-                             // dial from the address store, no listener.
-                             bool offline = false)
+                             bool explorer_enabled = true)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -934,7 +935,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         // core::Server::listen(P2P_PORT)), so advertise the real 9349 p2p_port
         // rather than a truthful-0 or a template constant.
         mi->set_worker_port(stratum_port);
-        mi->set_p2p_port(PoolConfig::P2P_PORT);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(node.core::Server::listen_port_or_none().value_or(0));
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (bch.voidbind, same UI as LTC/DASH). This lane

@@ -171,7 +171,6 @@ C2P_PARAM("sharechain.listen", Sharechain, HOSTPORT, RESTART, C_ALL, FROM_POOL_C
   C2P_ALIAS("sharechain.listen", BIN_LTC, "--port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_BTC, "--sharechain-port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_DGB, "--sharechain-port", VALUE)
-  C2P_ALIAS("sharechain.listen", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("sharechain.addnodes", Sharechain, LIST_HOSTPORT, RESTART, C_DASH|C_BTC|C_BIP110|C_BCH|C_DGB, LIT, "", HOSTPORT_V, "persistent outbound sharechain peers")
   C2P_ALIAS("sharechain.addnodes", BIN_DASH, "--addnode", VALUE)
@@ -304,10 +303,11 @@ C2P_PARAM("coin_p2p.ltc_connect", CoinP2P, STRING, RESTART, C_LTC, LIT, "", NONE
 C2P_PARAM("coin_p2p.doge_connect", CoinP2P, STRING, RESTART, C_LTC|C_DOGE, LIT, "", NONE, "dial only this DOGE peer IP[:PORT] (repeatable; Core -connect; no names)")
   C2P_ALIAS("coin_p2p.doge_connect", BIN_LTC, "--doge-connect", VALUE)
 
-C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off)")
+C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB|C_BCH, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off; bch: the --leg-c-capture-p2p daemon port)")
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--coind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--bitcoind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_DGB, "--coind-p2p-port", VALUE)
+  C2P_ALIAS("coin_p2p.port", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("daemon_rpc.endpoint", DaemonRpc, HOSTPORT, RESTART, C_DASH|C_BTC|C_DGB, LIT, "", HOSTPORT_V, "coin daemon RPC endpoint (empty=daemonless)")
   C2P_ALIAS("daemon_rpc.endpoint", BIN_DASH, "--coin-rpc", VALUE)

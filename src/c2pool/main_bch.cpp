@@ -845,12 +845,11 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
     std::cout << "\n";
 
     try {
-        bch::standup_pool_run(ioc, config, anchor_height,
+        bch::standup_pool_run(ioc, config, anchor_height, /*offline=*/offline,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover, abla_backfill_kbps, explorer_enabled,
-                              offline);
+                              coin_p2p_discover, abla_backfill_kbps, explorer_enabled);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -1135,6 +1134,7 @@ int main(int argc, char** argv)
             }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
         if (rc.file_set("embedded.abla_backfill_kbps"))
             abla_backfill_kbps = clamp_backfill_kbps(

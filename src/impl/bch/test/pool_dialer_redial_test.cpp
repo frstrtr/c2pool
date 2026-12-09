@@ -658,15 +658,21 @@ void OfflineWiring()
     const auto gate = mb.find("if (want_pool && host.empty() && !coin_p2p_discover) {", plan);
     CHECK(plan != std::string::npos && planned != std::string::npos && gate != std::string::npos && planned < gate,
           "the coin-peer gate sees the planned discovery");
+    const auto overlay = mb.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;");
+    CHECK(overlay != std::string::npos && overlay < plan, "the settings-file key coin_p2p.offline is applied");
     const auto run_pool = mb.find("int run_pool(");
     REQUIRE(run_pool != std::string::npos, "run_pool found");
     CHECK(mb.find("/*isolated=*/regtest || !net_plan.sharechain_default_seeds);", run_pool) != std::string::npos,
           "run_pool: no default seed offline");
     CHECK(mb.find("[pool] offline: coin P2P discovery off, no coin inbound listener", run_pool) != std::string::npos,
           "the offline line");
+    CHECK(mb.find("bch::standup_pool_run(ioc, config, anchor_height, /*offline=*/offline,", run_pool) != std::string::npos,
+          "run_pool hands --offline to standup_pool_run");
 
     const std::string ep = slurp(BCH_POOL_ENTRYPOINT_SRC);
     REQUIRE(!ep.empty(), "read " << BCH_POOL_ENTRYPOINT_SRC);
+    CHECK(ep.find("uint32_t anchor_height,") < ep.find("bool offline,") && ep.find("bool offline =") == std::string::npos,
+          "standup_pool_run takes offline with no default");
     const auto ep_plan = ep.find("const NetworkPlan net_plan = plan_network(NetworkPlanInputs{coin_p2p_discover, offline});");
     const auto zero = ep.find("if (!net_plan.sharechain_store_dials)\n        node.set_target_outbound_peers(0);", ep_plan);
     const auto guard = ep.find("if (net_plan.sharechain_listener)\n        node.core::Server::listen(PoolConfig::P2P_PORT);", ep_plan);
@@ -681,6 +687,8 @@ void OfflineWiring()
     CHECK(bind == ep.find("node.core::Server::listen(", guard)
               && ep.find("node.core::Server::listen(", bind + 1) == std::string::npos,
           "the one sharechain bind is the guarded one");
+    CHECK(ep.find("mi->set_p2p_port(node.core::Server::listen_port_or_none().value_or(0));") != std::string::npos,
+          "/node_info reports the bound sharechain port, 0 with none");
 }
 
 void run_case(const char* name, void (*fn)())
