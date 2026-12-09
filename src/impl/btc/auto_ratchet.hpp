@@ -42,12 +42,13 @@
 namespace btc
 {
 
-// Distinct-origin precondition (#920; the LTC guard, #930 + #1362, in the
-// form DASH took in #2052). A 95% supermajority is necessary but not
+// Distinct-origin precondition (#920; the LTC guard, #930 + #1362, with the
+// peer key DASH took in #2052). A 95% supermajority is necessary but not
 // sufficient to activate: the YES-votes in the window must trace to at least
 // MIN_DISTINCT_ORIGINS distinct origins. An origin is the self node (every
-// YES-vote this node minted, or restored from its own database, is ONE
-// origin) plus each distinct peer IP address among the received YES-votes.
+// YES-vote this node minted is ONE origin) plus each distinct peer IP address
+// among the received YES-votes. A share restored from the database has no
+// stored origin and adds none.
 //
 // Without it, a node alone on its sharechain (a fresh chain, a testnet, a
 // partitioned segment, a node whose peers all dropped) is 100% of its own
@@ -65,26 +66,28 @@ namespace btc
 // minimum from 1 origin to 2; it is not an identity check.
 inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 
-// Self origin == port 0, i.e. not received from a peer. A share minted here
-// carries NetService{} or 0.0.0.0:0, and a share restored from LevelDB at
-// startup carries NetService{"database", 0} (node.cpp); a share received from
-// a peer carries that connection's remote endpoint, whose port is never 0.
-// Restored shares therefore count as self, so after a restart a node alone on
-// its chain still sees ONE origin across the restored and the newly minted
-// part of the window.
+// Self origin: minted here, peer_addr NetService{} or 0.0.0.0:0 (port 0, and
+// not the restored marker). A share received from a peer carries that
+// connection's remote endpoint, whose port is never 0.
 inline bool is_self_origin(const NetService& peer_addr)
 {
-    return peer_addr.port() == 0;
+    return peer_addr.port() == 0 && !(peer_addr == restored_share_origin());
 }
 
 // The distinct origins of a window's YES-votes. Self counts once; every other
 // origin is keyed by its IP address alone, so one peer seen on several ports
-// (a reconnect from a new ephemeral port) is one origin.
+// (a reconnect from a new ephemeral port) is one origin. A restored share
+// adds no origin: it may have come from a peer or from here, and counting it
+// as either gave a node two origins after a restart (its reloaded votes plus
+// its new mints, or its one peer's reloaded votes plus that peer's new ones)
+// where it had one before.
 class YesVoteOrigins
 {
 public:
     void add(const NetService& peer_addr)
     {
+        if (peer_addr == restored_share_origin())
+            return;
         if (is_self_origin(peer_addr))
             self_ = true;
         else
@@ -228,7 +231,8 @@ private:
             data.share.invoke([&](auto* obj) {
                 if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
-                    yes_origins.add(obj->peer_addr);
+                    if (state_ == RatchetState::VOTING)   // read only there
+                        yes_origins.add(obj->peer_addr);
                 }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;

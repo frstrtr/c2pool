@@ -1688,7 +1688,7 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = btc::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            auto share = btc::load_share(static_cast<int64_t>(ver), ps, btc::restored_share_origin());
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });

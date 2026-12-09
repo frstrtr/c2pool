@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ---------------------------------------------------------------------------
 // #920: the BTC AutoRatchet activates V36 only when the window's YES-votes
-// trace to at least MIN_DISTINCT_ORIGINS (2) distinct origins. Self (port 0:
-// minted here or restored from the database) is one origin; each other
-// origin is one peer IP address. Driven through AutoRatchet::get_share_version
+// trace to at least MIN_DISTINCT_ORIGINS (2) distinct origins. Self (minted
+// here) is one origin; each other origin is one peer IP address; a share
+// restored from the database adds none. Driven through AutoRatchet::get_share_version
 // on a real ShareTracker holding a full CHAIN_LENGTH window, the call the node
 // makes for every job and mint. Rides btc_share_test.
 // ---------------------------------------------------------------------------
@@ -51,33 +51,47 @@ struct Outcome {
     int64_t mint;
 };
 
-// A full window of V35 shares, share i (0 = oldest) voting vote_of(i); the
-// ratchet's verdict on its tip.
+// A chain of V35 shares, share i (0 = oldest) voting vote_of(i), and one
+// ratchet (no state file: it starts VOTING).
+struct Rig {
+    btc::ShareTracker tracker;
+    btc::AutoRatchet ratchet;
+    uint256 tip = uint256::ZERO;
+    uint32_t next = 0;
+
+    void add(uint32_t count, const std::function<Vote(uint32_t)>& vote_of)
+    {
+        for (uint32_t k = 0; k < count; ++k, ++next) {
+            auto* s = new btc::PaddingBugfixShare(hash_of(next), tip);
+            s->m_bits = 0x1d00ffffu;
+            s->m_max_bits = 0x1d00ffffu;
+            s->m_min_header.m_bits = 0x1a00ffffu;
+            s->m_subsidy = 625000000ULL;
+            s->m_timestamp = 1700000000u + next;
+            s->m_absheight = next;
+            const Vote v = vote_of(next);
+            s->m_desired_version = v.desired;
+            s->peer_addr = v.from;
+            tracker.add(s);
+            tip = hash_of(next);
+        }
+    }
+    Outcome verdict()
+    {
+        const auto [mint, vote] = ratchet.get_share_version(tracker, tip);
+        EXPECT_EQ(vote, 36);
+        return {ratchet.state(), mint};
+    }
+};
+
+// The ratchet's verdict on a full window.
 Outcome run(const std::function<Vote(uint32_t)>& vote_of)
 {
-    btc::PoolConfig::is_testnet = false;
     const uint32_t len = btc::PoolConfig::chain_length();
-    btc::ShareTracker tracker;
-    uint256 prev = uint256::ZERO;
-    for (uint32_t i = 0; i < len; ++i) {
-        auto* s = new btc::PaddingBugfixShare(hash_of(i), prev);
-        s->m_bits = 0x1d00ffffu;
-        s->m_max_bits = 0x1d00ffffu;
-        s->m_min_header.m_bits = 0x1a00ffffu;
-        s->m_subsidy = 625000000ULL;
-        s->m_timestamp = 1700000000u + i;
-        s->m_absheight = i;
-        const Vote v = vote_of(i);
-        s->m_desired_version = v.desired;
-        s->peer_addr = v.from;
-        tracker.add(s);
-        prev = hash_of(i);
-    }
-    EXPECT_GE(tracker.chain.get_height(prev), static_cast<int32_t>(len));
-    btc::AutoRatchet ar;   // no state file: starts VOTING
-    const auto [mint, vote] = ar.get_share_version(tracker, prev);
-    EXPECT_EQ(vote, 36);
-    return {ar.state(), mint};
+    Rig rig;
+    rig.add(len, vote_of);
+    EXPECT_GE(rig.tracker.chain.get_height(rig.tip), static_cast<int32_t>(len));
+    return rig.verdict();
 }
 
 bool held(const Outcome& o) { return o.state == btc::RatchetState::VOTING && o.mint == 35; }
@@ -95,10 +109,17 @@ TEST(BtcRatchetDistinctOrigin, OriginCount)
 {
     btc::YesVoteOrigins o;
     EXPECT_EQ(o.count(), 0);
+    o.add(kRestored);
+    EXPECT_EQ(o.count(), 0) << "a restored share adds no origin";
     o.add(kSelf);
     o.add(kSelfAny);
     o.add(kRestored);
-    EXPECT_EQ(o.count(), 1) << "minted and restored shares are one self origin";
+    EXPECT_EQ(o.count(), 1) << "minted shares are one self origin";
+    EXPECT_TRUE(btc::is_self_origin(kSelf));
+    EXPECT_TRUE(btc::is_self_origin(kSelfAny));
+    EXPECT_FALSE(btc::is_self_origin(kRestored));
+    EXPECT_FALSE(btc::is_self_origin(kPeerA));
+    EXPECT_EQ(btc::restored_share_origin(), kRestored);
     o.add(kPeerA);
     o.add(kPeerAOtherPort);
     EXPECT_EQ(o.count(), 2) << "one peer IP on two ports is one origin";
@@ -149,8 +170,34 @@ TEST(BtcRatchetDistinctOrigin, OnlyYesVotesAddOrigins)
 TEST(BtcRatchetDistinctOrigin, TwoOriginsActivate)
 {
     EXPECT_TRUE(activated(run(alternate(kSelf, kPeerA)))) << "two-operator crossing";
-    EXPECT_TRUE(activated(run(alternate(kRestored, kPeerA)))) << "restored shares + one peer";
     EXPECT_TRUE(activated(run(alternate(kPeerA, kPeerB)))) << "two peers";
+    EXPECT_TRUE(activated(run([](uint32_t i) {
+        const NetService m[3] = {kRestored, kSelf, kPeerA};
+        return Vote{36, m[i % 3]};
+    }))) << "restored + self + one peer";
+}
+
+// After a restart the window comes back as restored shares. A node whose only
+// other origin was one peer, or a node alone, stays held.
+TEST(BtcRatchetDistinctOrigin, RestoredSharesAddNoOrigin)
+{
+    EXPECT_TRUE(held(run(alternate(kRestored, kPeerA)))) << "restored + one peer";
+    EXPECT_TRUE(held(run(alternate(kRestored, kSelf)))) << "restored + own mints";
+    EXPECT_TRUE(held(run([](uint32_t) { return Vote{36, kRestored}; }))) << "restored only";
+}
+
+// One ratchet on a growing chain: held on a self-only window, it activates
+// once a peer's YES-votes enter the window.
+TEST(BtcRatchetDistinctOrigin, ActivatesWhenASecondOriginArrives)
+{
+    const uint32_t len = btc::PoolConfig::chain_length();
+    Rig rig;
+    rig.add(len, [](uint32_t) { return Vote{36, kSelf}; });
+    EXPECT_TRUE(held(rig.verdict()));
+    rig.add(10, [](uint32_t) { return Vote{36, kSelf}; });
+    EXPECT_TRUE(held(rig.verdict()));
+    rig.add(10, [](uint32_t) { return Vote{36, kPeerA}; });
+    EXPECT_TRUE(activated(rig.verdict()));
 }
 
 // Origins do not override the 95% vote gate: two origins at 94% stay held.
