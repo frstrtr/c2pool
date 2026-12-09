@@ -13,7 +13,7 @@ import {
   createHttpTransport,
   createRealtime,
   createHoverZoomPanel,
-} from './dist/sharechain-explorer.js?v=7e5187f6';
+} from './dist/sharechain-explorer.js?v=6e15ffdd';
 
 const params   = new URL(location.href).searchParams;
 const qsBase   = params.get('base');

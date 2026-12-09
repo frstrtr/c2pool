@@ -16,6 +16,7 @@ import {
   buildFoundBlockStrip,
   renderFoundBlockStrip,
   safeBlockExplorerUrl,
+  UNKNOWN_FIELD,
   DEFAULT_FOUND_BLOCKS_CAP,
   MAX_FOUND_BLOCKS_CAP,
   type FoundBlockEntry,
@@ -464,6 +465,99 @@ test('render: one row per block hash, text and checked links only', () => {
   assert.equal(box.children.length, 1);
   renderFoundBlockStrip(box as unknown as HTMLElement, []);
   assert.equal(box.textContent, 'No blocks found yet');
+});
+
+// ── block detail: tx count, value, confirmations ───────────────────
+
+/** The detail texts of a rendered row. */
+function detailOf(e: FoundBlockEntry): { txs: string; value: string; conf: string } {
+  const box = new FakeDoc().createElement('section');
+  renderFoundBlockStrip(box as unknown as HTMLElement, [e]);
+  const row = box.children[0]!;
+  return {
+    txs: row.find('c2p-fb-txs')!.textContent,
+    value: row.find('c2p-fb-value')!.textContent,
+    conf: row.find('c2p-fb-conf')!.textContent,
+  };
+}
+
+test('detail: tx count, value and confirmations shown as the node serves them', () => {
+  const [e] = parseFoundBlocks([ltcRow(H('ad1'), 3_012_345, 1_700_000_000, {
+    tx_count: 1234, block_reward: 6.25184432, subsidy: 625184432, confirmations: 12,
+  })])!;
+  assert.equal(e!.txCount, 1234);
+  assert.equal(e!.value, 6.25184432, 'block_reward, in coins');
+  assert.equal(e!.confirmations, 12);
+  assert.deepEqual(detailOf(e!), { txs: '1,234 tx', value: '6.25184432 LTC', conf: '12 conf' });
+  // The node's own 0 (pending) is a value, not a missing field.
+  const [p] = parseFoundBlocks([ltcRow(H('ad2'), 3_012_346, 1_700_000_100, {
+    status: 'pending', tx_count: 1, block_reward: 0, confirmations: 0,
+  })])!;
+  assert.deepEqual(detailOf(p!), { txs: '1 tx', value: '0 LTC', conf: '0 conf' });
+});
+
+test('detail: a field the node does not send shows as "—", never a guess', () => {
+  // A peer-found row before its body was seen: tx_count null, no reward,
+  // no confirmations field -- on a confirmed block with a known height.
+  const row: Record<string, unknown> = ltcRow(H('ae1'), 3_012_345, 1_700_000_000, {
+    tx_count: null, block_reward: null, subsidy: 625184432, status: 'confirmed',
+  });
+  delete row.confirmations;
+  const [e] = parseFoundBlocks([row])!;
+  assert.equal(e!.txCount, null);
+  assert.equal(e!.value, null, 'subsidy is not read as the value');
+  assert.equal(e!.confirmations, null, 'not derived from status or height');
+  assert.deepEqual(detailOf(e!), {
+    txs: `${UNKNOWN_FIELD} tx`, value: `${UNKNOWN_FIELD} LTC`, conf: `${UNKNOWN_FIELD} conf`,
+  });
+  // Absent keys read the same as null.
+  const bare: Record<string, unknown> = { hash: H('ae2'), height: 5, ts: 1_700_000_000, chain: 'LTC' };
+  assert.deepEqual(detailOf(parseFoundBlocks([bare])![0]!), {
+    txs: `${UNKNOWN_FIELD} tx`, value: `${UNKNOWN_FIELD} LTC`, conf: `${UNKNOWN_FIELD} conf`,
+  });
+});
+
+test('detail: /recent_merged_blocks serves none of the three, so a merged entry shows "—"', () => {
+  const [d] = parseMergedBlocks([dogeRow(H('af1'), 6_308_393, 1_700_000_000, { verified: true })])!;
+  assert.equal(d!.txCount, null);
+  assert.equal(d!.value, null);
+  assert.equal(d!.confirmations, null, 'verified:true is not a confirmation count');
+  assert.deepEqual(detailOf(d!), {
+    txs: `${UNKNOWN_FIELD} tx`, value: `${UNKNOWN_FIELD} DOGE`, conf: `${UNKNOWN_FIELD} conf`,
+  });
+});
+
+test('detail: a malformed tx_count, block_reward or confirmations drops the row', () => {
+  const bad = [
+    { tx_count: -1 }, { tx_count: 1.5 }, { tx_count: '57' },
+    { block_reward: -1 }, { block_reward: '6.25' }, { block_reward: Number.POSITIVE_INFINITY },
+    { confirmations: -1 }, { confirmations: 2.5 }, { confirmations: '6' },
+  ].map((over, i) => ltcRow(H((0xb00 + i).toString(16)), 10 + i, 1_700_000_000 + i, over));
+  const good = ltcRow(H('bff'), 99, 1_700_000_099, { tx_count: 3, block_reward: 6.25, confirmations: 7 });
+  assert.deepEqual(hashes(parseFoundBlocks([...bad, good])!), [H('bff')]);
+});
+
+test('detail: a new confirmation count from the node re-renders the strip', async () => {
+  const L1 = H('c0f');
+  let confs = 3;
+  const transport = makeTransport({
+    window: () => ({ shares: [sh('0000000000000001')] }),
+    delta: () => ({ shares: [sh('0000000000000002')], tip: '0000000000000002' }),
+    recent: () => [ltcRow(L1, 700, 1_700_000_700, { confirmations: confs, tx_count: 9, block_reward: 6.5 })],
+  });
+  const box = new FakeDoc().createElement('section');
+  const o = new RealtimeOrchestrator({
+    transport, userContext: CONTEXT, containerWidth: () => 800, foundBlocksRefreshMs: 0,
+    onFoundBlocks: (e) => renderFoundBlockStrip(box as unknown as HTMLElement, e),
+  });
+  await o.start();
+  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '3 conf');
+  confs = 6;   // same status, more confirmations
+  transport.fireTip({ hash: '0000000000000002', height: 2 });
+  await settle();
+  assert.equal(o.getState().foundBlocks[0]!.confirmations, 6);
+  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '6 conf');
+  await o.stop();
 });
 
 test('safeBlockExplorerUrl: http(s) without markup characters only', () => {

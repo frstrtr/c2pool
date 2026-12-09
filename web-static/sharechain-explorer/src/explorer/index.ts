@@ -71,6 +71,7 @@ export {
   safeBlockExplorerUrl,
   DEFAULT_FOUND_BLOCKS_CAP,
   MAX_FOUND_BLOCKS_CAP,
+  UNKNOWN_FIELD,
   type FoundBlockEntry,
   type FoundBlockKind,
   type FoundBlockStatus,

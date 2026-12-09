@@ -9,10 +9,21 @@
 //
 //   /recent_blocks         the parent chain's ledger rows (e.g. LTC):
 //                          hash, height, ts, chain, status, share,
-//                          explorer_url
+//                          explorer_url, tx_count, block_reward,
+//                          confirmations
 //   /recent_merged_blocks  the merged chains' rows (e.g. DOGE): pow_hash
 //                          (the aux block hash), height, ts, symbol,
 //                          verified, explorer_url
+//
+// Block detail, shown as the node serves it and never computed here:
+//   tx_count       transactions in the block (null until the node has
+//                  seen the block body)
+//   block_reward   the block's coinbase value in whole coins (null when
+//                  not recorded)
+//   confirmations  the confirmation count the node last recorded for the
+//                  block (0 while pending or once orphaned)
+// /recent_merged_blocks serves none of the three: a merged entry shows
+// them as unknown.
 //
 // Status: a /recent_blocks row carries it ("pending" | "confirmed" |
 // "orphaned" | "stale"); a merged row's `verified` maps true ->
@@ -41,6 +52,12 @@ export interface FoundBlockEntry {
   explorerUrl: string | null;
   /** The share that solved the block (64 hex), when the node names it. */
   share: string | null;
+  /** Transactions in the block (tx_count); null when the node sends none. */
+  txCount: number | null;
+  /** Coinbase value in whole coins (block_reward); null when not sent. */
+  value: number | null;
+  /** The node's last recorded confirmation count; null when not sent. */
+  confirmations: number | null;
 }
 
 /** Entries the strip keeps by default. */
@@ -75,6 +92,21 @@ function tsOf(v: unknown): Field<number | null> {
   return v === 0 ? null : v;
 }
 
+/** A count the node serves as-is: an integer >= 0; null or absent =
+ *  not sent. */
+function countOf(v: unknown): Field<number | null> {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) return BAD;
+  return v;
+}
+
+/** An amount in coins: finite and >= 0; null or absent = not sent. */
+function amountOf(v: unknown): Field<number | null> {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return BAD;
+  return v;
+}
+
 function symbolOf(v: unknown, fallback: string | undefined): Field<string> {
   if (v === undefined || v === null || v === '') {
     return fallback !== undefined && SYMBOL.test(fallback) ? fallback : BAD;
@@ -104,7 +136,11 @@ export function parseFoundBlockRow(row: unknown, fallbackChain?: string): FoundB
   const ts = tsOf(row.ts);
   const chain = symbolOf(row.chain, fallbackChain);
   const st = row.status;
-  if (height === BAD || ts === BAD || chain === BAD) return null;
+  const txCount = countOf(row.tx_count);
+  const value = amountOf(row.block_reward);
+  const confirmations = countOf(row.confirmations);
+  if (height === BAD || ts === BAD || chain === BAD
+      || txCount === BAD || value === BAD || confirmations === BAD) return null;
   if (st !== undefined && st !== null && typeof st !== 'string') return null;
   // The node serves the four values; anything else reads as pending, as
   // the dashboard's Recent Blocks table does.
@@ -119,6 +155,9 @@ export function parseFoundBlockRow(row: unknown, fallbackChain?: string): FoundB
     status,
     explorerUrl: safeBlockExplorerUrl(row.explorer_url),
     share: hashOf(row.share),
+    txCount,
+    value,
+    confirmations,
   };
 }
 
@@ -142,6 +181,10 @@ export function parseMergedBlockRow(row: unknown, fallbackChain?: string): Found
     status: v === true ? 'confirmed' : v === false ? 'orphaned' : 'pending',
     explorerUrl: safeBlockExplorerUrl(row.explorer_url),
     share: null,
+    // Not served by /recent_merged_blocks.
+    txCount: null,
+    value: null,
+    confirmations: null,
   };
 }
 
@@ -221,7 +264,8 @@ export function sameFoundBlockStrip(
     const x = a[i]!, y = b[i]!;
     if (x.hash !== y.hash || x.chain !== y.chain || x.kind !== y.kind || x.height !== y.height
         || x.ts !== y.ts || x.status !== y.status || x.explorerUrl !== y.explorerUrl
-        || x.share !== y.share) return false;
+        || x.share !== y.share || x.txCount !== y.txCount || x.value !== y.value
+        || x.confirmations !== y.confirmations) return false;
   }
   return true;
 }
@@ -234,6 +278,10 @@ const STATUS_GLYPH: Readonly<Record<FoundBlockStatus, string>> = {
   orphaned: '✗',
   stale: '✗',
 };
+
+/** Shown for a detail field the node does not send. */
+export const UNKNOWN_FIELD = '—';
+const UNKNOWN = UNKNOWN_FIELD;
 
 const STATUS_TITLE: Readonly<Record<FoundBlockStatus, string>> = {
   confirmed: 'Confirmed on chain',
@@ -262,7 +310,9 @@ interface StripEl {
 
 /** Render the strip into `container`, replacing what it held. Rows are
  *  `div.c2p-found-block` with data-block-hash = the block hash; the
- *  hash links to the block explorer when the node gave an http(s) URL. */
+ *  hash links to the block explorer when the node gave an http(s) URL.
+ *  Each row ends with the block detail (.c2p-fb-txs, .c2p-fb-value,
+ *  .c2p-fb-conf), "—" for a field the node does not send. */
 export function renderFoundBlockStrip(
   container: HTMLElement,
   entries: readonly FoundBlockEntry[],
@@ -313,6 +363,17 @@ export function renderFoundBlockStrip(
     const st = el('span', 'c2p-fb-status', `${STATUS_GLYPH[e.status]} ${e.status}`);
     st.setAttribute('title', STATUS_TITLE[e.status]);
     row.appendChild(st);
+    // Block detail as the node serves it; "—" when it sends none.
+    const txs = el('span', 'c2p-fb-txs', `${e.txCount !== null ? e.txCount.toLocaleString('en-US') : UNKNOWN} tx`);
+    txs.setAttribute('title', 'Transactions in the block');
+    row.appendChild(txs);
+    const val = el('span', 'c2p-fb-value',
+      `${e.value !== null ? e.value.toLocaleString('en-US', { maximumFractionDigits: 8 }) : UNKNOWN} ${e.chain}`);
+    val.setAttribute('title', 'Block value (coinbase)');
+    row.appendChild(val);
+    const conf = el('span', 'c2p-fb-conf', `${e.confirmations !== null ? e.confirmations.toLocaleString('en-US') : UNKNOWN} conf`);
+    conf.setAttribute('title', 'Confirmations the node last recorded');
+    row.appendChild(conf);
     root.appendChild(row);
   }
 }

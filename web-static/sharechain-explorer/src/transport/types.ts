@@ -39,6 +39,12 @@ export interface WireFoundBlockRow {
   status?: 'pending' | 'confirmed' | 'orphaned' | 'stale';
   share?: string | null;
   explorer_url?: string | null;
+  /** Transactions in the block; null until the node has seen its body. */
+  tx_count?: number | null;
+  /** Coinbase value in whole coins; null when not recorded. */
+  block_reward?: number | null;
+  /** The confirmation count the node last recorded. */
+  confirmations?: number;
 }
 
 /** A /recent_merged_blocks row: a found block of a merged-mined (aux)
