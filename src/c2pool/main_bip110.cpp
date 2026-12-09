@@ -21,6 +21,7 @@
 #endif
 #include <cassert>   // sharechain dial/accept lifetime arm assertion
 #include <impl/bip110/params.hpp>
+#include <impl/bip110/host_port_args.hpp>  // --peer/--http/--stratum/--sharechain-addnode split (#965)
 #include <impl/bip110/pow.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
 #include <impl/btc/coin/header_source_step.hpp>   // header-sync driver tick rule (shared with c2pool-btc)
@@ -3185,11 +3186,7 @@ int main(int argc, char** argv)
         node_owner_fee_pct = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee_pct);
     }
 
-    auto parse_hostport = [](const std::string& v, std::string& h, uint16_t& p) {
-        auto c = v.rfind(':');
-        if (c == std::string::npos) { p = static_cast<uint16_t>(std::stoi(v)); }
-        else { h = v.substr(0, c); p = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
-    };
+    const auto parse_hostport = bip110::split_bind_arg;   // [HOST:]PORT (#965)
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -3225,14 +3222,7 @@ int main(int argc, char** argv)
             // the port correctly (bare std::stoi stopped at the first '.',
             // yielding 0 and silently disabling the listener). A bare `--stratum
             // 9336` is still accepted.
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
-            }
+            bip110::split_bind_arg(argv[++i], stratum_addr, stratum_port);
         }
         else if (arg == "--no-stratum") { stratum_port = 0; }
         else if (arg == "--analytics-id" && i + 1 < argc) {
@@ -3304,14 +3294,13 @@ int main(int argc, char** argv)
             // (pool-P2P, :9337) peer override; overrides the OurBeacon default
             // seed list. Mirrors main_btc.cpp --sharechain-addnode.
             std::string ep = argv[++i];
-            auto colon = ep.rfind(':');
-            if (colon == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!bip110::split_required_host_port(ep, ep_host, ep_port)) {
                 std::fprintf(stderr, "--sharechain-addnode requires HOST:PORT\n");
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, colon),
-                static_cast<uint16_t>(std::stoi(ep.substr(colon + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
     }
 
